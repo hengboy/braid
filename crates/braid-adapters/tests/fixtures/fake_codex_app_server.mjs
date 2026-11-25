@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+// Dependency-free fake `codex app-server` used by the provider-adapter subprocess harness.
+// It speaks the real JSON-RPC 2.0 stdio protocol: one JSON object per line on stdin/stdout.
+import { appendFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2);
+
+// Health probe paths: the adapter invokes the same executable with these argument sets.
+if (args.includes("--version")) {
+  process.stdout.write("codex-cli 9.9.9-fake\n");
+  process.exit(0);
+}
+if (args.includes("login") && args.includes("status")) {
+  process.stdout.write(`${JSON.stringify({ loggedIn: true })}\n`);
+  process.exit(0);
+}
+
+const env = process.env;
+const logPath = env.FAKE_CODEX_LOG;
+const THREAD_ID = "thread-fake-1";
+const SESSION_ID = "session-fake-1";
+const ITEM_ID = "item-1";
+
+// Every received frame is appended as one JSON line so tests can audit the exact wire traffic.
+function record(frame) {
+  if (!logPath) return;
+  try {
+    appendFileSync(logPath, `${JSON.stringify(frame)}\n`);
+  } catch {
+    // Frame logging is best-effort and must never perturb the protocol.
+  }
+}
+
+function send(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+function reply(id, result) {
+  send({ jsonrpc: "2.0", id, result });
+}
+
+function notify(method, params) {
+  send({ jsonrpc: "2.0", method, params });
+}
+
+function completeTurn() {
+  notify("item/completed", {
+    item: { id: ITEM_ID, type: "agentMessage", text: "hello from fake" },
+  });
+  notify("turn/completed", {
+    threadId: THREAD_ID,
+    usage: { inputTokens: 1, outputTokens: 2 },
+  });
+}
+
+// Both legacy (`ExecCommandApproval`) and current
+// (`Item/commandExecution/requestApproval`) server-request method names are supported.
+let pendingApproval = null;
+
+function handleTurnStart(id) {
+  notify("turn/started", { threadId: THREAD_ID });
+  notify("item/started", { item: { id: ITEM_ID, type: "agentMessage" } });
+  notify("item/agentMessage/delta", {
+    threadId: THREAD_ID,
+    itemId: ITEM_ID,
+    delta: "hello from fake",
+  });
+
+  if (env.FAKE_CODEX_AUTH_ERROR === "1") {
+    notify("error", { code: "auth_required", message: "login expired" });
+    return;
+  }
+
+  if (env.FAKE_CODEX_APPROVAL === "1") {
+    pendingApproval = env.FAKE_CODEX_APPROVAL_METHOD || "ExecCommandApproval";
+    const params =
+      pendingApproval === "ExecCommandApproval" || pendingApproval === "ApplyPatchApproval"
+        ? { threadId: THREAD_ID, callId: "call-1", command: ["ls"], cwd: "/tmp" }
+        : {
+            threadId: THREAD_ID,
+            itemId: ITEM_ID,
+            callId: "call-1",
+            command: ["ls"],
+            cwd: "/tmp",
+          };
+    send({ jsonrpc: "2.0", id: 900, method: pendingApproval, params });
+    return;
+  }
+
+  completeTurn();
+}
+
+// Recover the steered text from whichever documented params shape the adapter uses.
+function steerText(params) {
+  if (!params) return "";
+  const candidates = [
+    params.text,
+    params.input,
+    params.message,
+    params.prompt,
+    params.input?.text,
+    params.userMessage?.text,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.length > 0) return candidate;
+  }
+  const strings = [];
+  (function walk(value) {
+    if (typeof value === "string") {
+      if (value.length > 0) strings.push(value);
+    } else if (value && typeof value === "object") {
+      for (const key of Object.keys(value)) walk(value[key]);
+    }
+  })(params);
+  return strings.join(" ");
+}
+
+// A live grandchild lets the cancellation test prove the whole process tree is reaped.
+let child = null;
+if (env.FAKE_CODEX_CHILD === "1") {
+  child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
+  if (env.FAKE_CODEX_CHILD_PID_FILE) {
+    writeFileSync(env.FAKE_CODEX_CHILD_PID_FILE, String(child.pid));
+  }
+  if (env.FAKE_CODEX_APP_SERVER_PID_FILE) {
+    writeFileSync(env.FAKE_CODEX_APP_SERVER_PID_FILE, String(process.pid));
+  }
+}
+
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (child && child.pid) {
+    try {
+      process.kill(child.pid, "SIGKILL");
+    } catch {
+      // The child may already have exited.
+    }
+  }
+  process.exit(0);
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+process.on("exit", shutdown);
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+lines.on("line", (line) => {
+  if (!line.trim()) return;
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  record(frame);
+
+  // A response to our pending server request has an id and a result, but no method.
+  if (pendingApproval && frame.method === undefined && String(frame.id) === "900") {
+    pendingApproval = null;
+    completeTurn();
+    return;
+  }
+
+  switch (frame.method) {
+    case "initialize":
+      reply(frame.id, { userAgent: "fake-codex" });
+      break;
+    case "thread/start":
+    case "thread/resume":
+      reply(frame.id, {
+        thread: { id: THREAD_ID, sessionId: SESSION_ID },
+      });
+      break;
+    case "turn/start":
+      handleTurnStart(frame.id);
+      break;
+    case "turn/steer":
+      reply(frame.id, { accepted: true });
+      notify("item/agentMessage/delta", {
+        threadId: THREAD_ID,
+        itemId: ITEM_ID,
+        delta: steerText(frame.params),
+      });
+      break;
+    case "turn/interrupt":
+      reply(frame.id, {});
+      setImmediate(shutdown);
+      break;
+    default:
+      if (frame.id !== undefined && frame.jsonrpc === "2.0") {
+        reply(frame.id, {});
+      }
+  }
+});
+
+lines.on("close", shutdown);

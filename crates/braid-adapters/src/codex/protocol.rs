@@ -1,0 +1,204 @@
+//! Wire shapes of the `codex app-server` JSON-RPC 2.0 protocol.
+//!
+//! One JSON object per line travels in each direction. The adapter sends requests and responses and
+//! receives responses plus server-initiated notifications and approval requests.
+
+use std::time::Duration;
+
+use braid_core::ports::AdapterError;
+use braid_protocol::domain::{ApprovalRequest, ToolCallStatus, TurnUsage};
+use serde_json::{Value, json};
+use tokio::io::BufReader;
+use tokio::process::ChildStdout;
+
+use crate::process;
+
+/// How long the handshake may take before the adapter gives up on a silent provider.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Builds a request frame.
+pub(crate) fn request(id: u64, method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+}
+
+/// Builds a response frame to a server-initiated request.
+pub(crate) fn response(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+/// Waits for the response frame carrying `id`, skipping notifications and other responses.
+pub(crate) async fn await_response(
+    reader: &mut BufReader<ChildStdout>,
+    id: u64,
+) -> Result<Value, AdapterError> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        loop {
+            let Some(line) = process::read_line(reader)
+                .await
+                .map_err(|error| AdapterError::Io(error.to_string()))?
+            else {
+                return Err(AdapterError::Io(
+                    "provider closed stdout during the handshake".to_owned(),
+                ));
+            };
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame.get("method").is_some() {
+                continue;
+            }
+            if frame.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = frame.get("error") {
+                return Err(AdapterError::Protocol(error.to_string()));
+            }
+            return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
+        }
+    })
+    .await
+    .map_err(|_| AdapterError::Io("timed out waiting for the provider handshake".to_owned()))?
+}
+
+/// Whether `method` is a server-initiated approval request.
+pub(crate) fn is_approval_method(method: &str) -> bool {
+    matches!(
+        method,
+        "ExecCommandApproval"
+            | "ApplyPatchApproval"
+            | "Item/commandExecution/requestApproval"
+            | "Item/fileChange/requestApproval"
+    ) || method.ends_with("requestApproval")
+}
+
+/// Stringifies a JSON-RPC id so it can travel as the normalised `request_id`.
+pub(crate) fn id_to_string(id: &Value) -> String {
+    match id {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Normalises a server approval request into the provider-neutral shape.
+pub(crate) fn approval_request(method: &str, params: &Value) -> ApprovalRequest {
+    let tool_name = match method {
+        "ExecCommandApproval" => Some("exec_command".to_owned()),
+        "ApplyPatchApproval" => Some("apply_patch".to_owned()),
+        "Item/commandExecution/requestApproval" => Some("command_execution".to_owned()),
+        "Item/fileChange/requestApproval" => Some("file_change".to_owned()),
+        other => Some(other.to_owned()),
+    };
+    ApprovalRequest {
+        tool_name,
+        command: command_text(params.get("command")),
+        payload: params.clone(),
+    }
+}
+
+/// Joins an argv-style command or returns a plain command string.
+pub(crate) fn command_text(command: Option<&Value>) -> Option<String> {
+    match command? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => {
+            let joined = parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!joined.is_empty()).then_some(joined)
+        }
+        _ => None,
+    }
+}
+
+/// Extracts the incremental text carried by a delta notification.
+pub(crate) fn delta_text(params: &Value) -> Option<String> {
+    params
+        .get("delta")
+        .or_else(|| params.get("text"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extracts the item id from a notification `params` object.
+pub(crate) fn item_id(params: &Value) -> String {
+    params
+        .get("itemId")
+        .or_else(|| params.get("item_id"))
+        .or_else(|| params.get("callId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Whether a `item/started`/`item/completed` item is a tool invocation rather than assistant text.
+pub(crate) fn is_tool_item(item: &Value) -> bool {
+    !matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("agentMessage" | "reasoning" | "userMessage" | "system") | None
+    )
+}
+
+/// The item's own identifier.
+pub(crate) fn item_own_id(item: &Value) -> String {
+    item.get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The item's tool name, falling back to its protocol type.
+pub(crate) fn item_name(item: &Value) -> String {
+    item.get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("tool")
+        .to_owned()
+}
+
+/// Terminal status reported by a completed tool item.
+pub(crate) fn tool_status(item: &Value) -> ToolCallStatus {
+    match item.get("status").and_then(Value::as_str) {
+        Some("failed") => ToolCallStatus::Failed,
+        Some("cancelled" | "declined") => ToolCallStatus::Cancelled,
+        _ => ToolCallStatus::Completed,
+    }
+}
+
+/// Best-effort textual output preview of a completed tool item.
+pub(crate) fn tool_output_preview(item: &Value) -> Option<String> {
+    ["aggregatedOutput", "output"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+/// Maps a `usage` object with camelCase token counts into the normalised usage type.
+pub(crate) fn usage(value: Option<&Value>) -> Option<TurnUsage> {
+    let value = value?;
+    let input = value
+        .get("inputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let output = value
+        .get("outputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    Some(TurnUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: input + output,
+        cost_usd: None,
+    })
+}
+
+/// Whether an error code or message indicates lost or missing credentials.
+pub(crate) fn is_auth_failure(code: &str, message: &str) -> bool {
+    let combined = format!("{code} {message}").to_lowercase();
+    ["auth", "login", "unauthorized", "api key"]
+        .iter()
+        .any(|needle| combined.contains(needle))
+}

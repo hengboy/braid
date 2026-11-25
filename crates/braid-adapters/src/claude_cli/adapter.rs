@@ -1,0 +1,563 @@
+//! Native adapter for the Claude Code `stream-json` CLI protocol.
+//!
+//! The adapter starts `claude -p --output-format stream-json --input-format stream-json --verbose
+//! --permission-prompt-tool stdio`, writes user frames as NDJSON and answers `control_request`
+//! permission prompts with `control_response` frames. All per-session environment values, notably
+//! `CLAUDE_CONFIG_DIR`, are applied to the child only.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
+    TurnHandle, UserInputAnswers,
+};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
+    PermissionMode, ToolCallStatus,
+};
+use braid_protocol::host::{
+    ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
+};
+use serde_json::Value;
+use tokio::process::ChildStdin;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+use crate::executable;
+use crate::process::{self, ActivityMonitor, ManagedProcess};
+
+use super::protocol;
+
+/// Default silence budget before the streaming watchdog fails a turn.
+const DEFAULT_STREAMING_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Protocol flags every interactive `stream-json` turn needs.
+const BASE_ARGS: [&str; 8] = [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--input-format",
+    "stream-json",
+    "--verbose",
+    "--permission-prompt-tool",
+    "stdio",
+];
+
+/// Per-turn state shared by the reader, watchdog and public adapter calls.
+struct TurnRuntime {
+    process: Arc<ManagedProcess>,
+    stdin: AsyncMutex<ChildStdin>,
+    session: Mutex<Option<String>>,
+    pending: Mutex<HashMap<String, Value>>,
+    monitor: Arc<ActivityMonitor>,
+}
+
+impl TurnRuntime {
+    async fn write(&self, frame: &Value) -> Result<(), AdapterError> {
+        let mut stdin = self.stdin.lock().await;
+        process::write_frame(&mut stdin, frame).await
+    }
+}
+
+/// Live turns of one adapter instance, keyed by Braid turn id.
+#[derive(Default)]
+struct TurnTable {
+    turns: Mutex<HashMap<String, Arc<TurnRuntime>>>,
+}
+
+impl TurnTable {
+    fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(turn_id, runtime);
+    }
+
+    fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(turn_id)
+            .cloned()
+    }
+
+    fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(turn_id)
+    }
+}
+
+/// Drives a locally installed `claude` CLI through its bidirectional `stream-json` protocol.
+pub struct ClaudeCliAdapter {
+    program: Option<PathBuf>,
+    extra_args: Vec<String>,
+    env: Vec<(String, String)>,
+    streaming_timeout: Duration,
+    turns: Arc<TurnTable>,
+}
+
+impl Default for ClaudeCliAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClaudeCliAdapter {
+    /// Resolves `claude` on `PATH`.
+    pub fn new() -> Self {
+        Self {
+            program: executable::find_executable("claude"),
+            extra_args: Vec::new(),
+            env: Vec::new(),
+            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            turns: Arc::new(TurnTable::default()),
+        }
+    }
+
+    /// Uses an explicit program and argument prefix instead of the `PATH` lookup.
+    pub fn with_command(program: impl Into<String>, extra_args: Vec<String>) -> Self {
+        Self {
+            program: Some(PathBuf::from(program.into())),
+            extra_args,
+            env: Vec::new(),
+            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            turns: Arc::new(TurnTable::default()),
+        }
+    }
+
+    /// Adds an environment variable that is applied to the child only.
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Overrides the silence budget used by the streaming watchdog.
+    pub fn with_streaming_timeout(mut self, timeout: Duration) -> Self {
+        self.streaming_timeout = timeout;
+        self
+    }
+
+    fn program(&self) -> Result<String, AdapterError> {
+        self.program
+            .as_ref()
+            .map(|program| program.to_string_lossy().into_owned())
+            .ok_or_else(|| AdapterError::Spawn("`claude` was not found on PATH".to_owned()))
+    }
+
+    fn probe_args(&self, tail: &[&str]) -> Vec<String> {
+        let mut args = self.extra_args.clone();
+        args.extend(tail.iter().map(|arg| (*arg).to_owned()));
+        args
+    }
+
+    fn turn_args(&self, ctx: &TurnContext) -> Vec<String> {
+        let mut args = self.extra_args.clone();
+        args.extend(BASE_ARGS.iter().map(|arg| (*arg).to_owned()));
+        if let Some(session) = ctx.provider_session_id.as_deref() {
+            args.push("--resume".to_owned());
+            args.push(session.to_owned());
+        }
+        if ctx.interaction_mode == InteractionMode::Plan {
+            args.push("--permission-mode".to_owned());
+            args.push("plan".to_owned());
+        }
+        if ctx.permission_mode == PermissionMode::FullAccess {
+            args.push("--dangerously-skip-permissions".to_owned());
+        }
+        args
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for ClaudeCliAdapter {
+    fn provider_id(&self) -> &'static str {
+        "claude"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_active_steering: true,
+            supports_queued_messages: true,
+            supports_interrupt_restart: true,
+            supports_active_approval: true,
+            supports_reasoning_effort: true,
+            supports_plan_mode: true,
+            supports_session_resume: true,
+        }
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        let Some(program) = self.program.as_ref() else {
+            return ProviderHealth {
+                status: ProviderHealthStatus::NotInstalled,
+                detail: Some("`claude` was not found on PATH".to_owned()),
+            };
+        };
+        let program = program.to_string_lossy().into_owned();
+        let Some(version) =
+            executable::probe_version(&program, &self.probe_args(&["--version"])).await
+        else {
+            return ProviderHealth {
+                status: ProviderHealthStatus::NotInstalled,
+                detail: Some(format!("`{program}` did not report a version")),
+            };
+        };
+        match executable::probe_login(&program, &self.probe_args(&["auth", "status"])).await {
+            Some(true) => ProviderHealth {
+                status: ProviderHealthStatus::Ready,
+                detail: Some(version),
+            },
+            Some(false) => ProviderHealth {
+                status: ProviderHealthStatus::Unauthenticated,
+                detail: Some(format!("{version} (not logged in)")),
+            },
+            None => ProviderHealth {
+                status: ProviderHealthStatus::Error,
+                detail: Some(format!("{version} (login status unknown)")),
+            },
+        }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        Ok(vec![
+            ModelDescriptor {
+                model_id: "claude-sonnet-4-5".to_owned(),
+                display_name: "Claude Sonnet 4.5".to_owned(),
+                reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+                default_reasoning_effort: Some("medium".to_owned()),
+            },
+            ModelDescriptor {
+                model_id: "claude-opus-4-1".to_owned(),
+                display_name: "Claude Opus 4.1".to_owned(),
+                reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+                default_reasoning_effort: Some("high".to_owned()),
+            },
+        ])
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        let program = self.program()?;
+        let args = self.turn_args(&ctx);
+        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &self.env)?;
+        process::spawn_stderr_drain(io.stderr, "claude");
+
+        let mut stdin = io.stdin;
+        let mut stdout = io.stdout;
+        let session = ctx.provider_session_id.clone();
+        process::write_frame(
+            &mut stdin,
+            &protocol::user_frame(&ctx.user_message.text, session.as_deref()),
+        )
+        .await?;
+
+        let runtime = Arc::new(TurnRuntime {
+            process: process.clone(),
+            stdin: AsyncMutex::new(stdin),
+            session: Mutex::new(session.clone()),
+            pending: Mutex::new(HashMap::new()),
+            monitor: Arc::new(ActivityMonitor::new()),
+        });
+
+        let reader_runtime = runtime.clone();
+        let reader_tx = tx.clone();
+        let monitor = runtime.monitor.clone();
+        tokio::spawn(async move {
+            loop {
+                if monitor.is_cancelled() {
+                    break;
+                }
+                let line = match process::read_line(&mut stdout).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                monitor.touch();
+                if handle_frame(&reader_runtime, &frame, &reader_tx).await {
+                    break;
+                }
+            }
+        });
+        process::spawn_streaming_watchdog(
+            runtime.monitor.clone(),
+            runtime.process.clone(),
+            self.streaming_timeout,
+            tx,
+            "claude",
+        );
+        self.turns.insert(ctx.turn_id.clone(), runtime);
+
+        Ok(TurnHandle {
+            thread_id: ctx.thread_id,
+            turn_id: ctx.turn_id,
+            provider_session_id: session,
+        })
+    }
+
+    async fn steer_turn(
+        &self,
+        handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let session = runtime
+            .session
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        runtime.monitor.touch();
+        runtime
+            .write(&protocol::user_frame(&input.text, session.as_deref()))
+            .await?;
+        Ok(SteerAck { accepted: true })
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        let Some(runtime) = self.turns.remove(&handle.turn_id) else {
+            return Ok(());
+        };
+        runtime.monitor.cancel();
+        runtime.process.terminate().await;
+        Ok(())
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let removed = runtime
+            .pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id);
+        if removed.is_none() {
+            return Err(AdapterError::Protocol(format!(
+                "no pending approval {request_id}"
+            )));
+        }
+        let allowed = matches!(
+            decision.outcome,
+            ApprovalOutcome::Approved | ApprovalOutcome::Answered
+        );
+        let response = protocol::control_response(request_id, allowed, decision.answer.as_deref());
+        runtime.write(&response).await?;
+        runtime.monitor.resume();
+        Ok(())
+    }
+
+    async fn respond_user_input(
+        &self,
+        _handle: &TurnHandle,
+        _request_id: &str,
+        _answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(
+            "claude stream-json has no structured user-input request".to_owned(),
+        ))
+    }
+}
+
+async fn send(tx: &mpsc::Sender<NormalizedAgentEvent>, event: NormalizedAgentEvent) {
+    let _ = tx.send(event).await;
+}
+
+/// Translates one incoming NDJSON frame, returning `true` when the reader must stop.
+async fn handle_frame(
+    runtime: &TurnRuntime,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) -> bool {
+    let kind = frame
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match kind {
+        "system" => {
+            if frame.get("subtype").and_then(Value::as_str) == Some("init") {
+                let session_id = frame
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                *runtime
+                    .session
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = session_id.clone();
+                send(
+                    tx,
+                    NormalizedAgentEvent::TurnStarted {
+                        provider_session_id: session_id,
+                    },
+                )
+                .await;
+            }
+            false
+        }
+        "assistant" => {
+            if let Some(content) = frame.pointer("/message/content").and_then(Value::as_array) {
+                for part in content {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(text) = part
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|t| !t.is_empty())
+                            {
+                                send(
+                                    tx,
+                                    NormalizedAgentEvent::TextDelta {
+                                        text: text.to_owned(),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        Some("tool_use") => {
+                            send(
+                                tx,
+                                NormalizedAgentEvent::ToolStarted {
+                                    tool_call_id: part
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    name: part
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool")
+                                        .to_owned(),
+                                    input: part.get("input").cloned().unwrap_or(Value::Null),
+                                },
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }
+        "user" => {
+            if let Some(content) = frame.pointer("/message/content").and_then(Value::as_array) {
+                for part in content {
+                    if part.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let failed = part
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ToolCompleted {
+                            tool_call_id: part
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            status: if failed {
+                                ToolCallStatus::Failed
+                            } else {
+                                ToolCallStatus::Completed
+                            },
+                            output_preview: protocol::result_preview(part.get("content")),
+                        },
+                    )
+                    .await;
+                }
+            }
+            false
+        }
+        "control_request" => {
+            let request_id = frame
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let request = frame.get("request").cloned().unwrap_or(Value::Null);
+            runtime.monitor.pause();
+            runtime
+                .pending
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(request_id.clone(), request.clone());
+            send(
+                tx,
+                NormalizedAgentEvent::ApprovalRequested {
+                    request_id,
+                    kind: ApprovalKind::ToolApproval,
+                    request: ApprovalRequest {
+                        tool_name: request
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        command: protocol::command_text(request.get("input")),
+                        payload: request,
+                    },
+                },
+            )
+            .await;
+            false
+        }
+        "result" => {
+            let subtype = frame
+                .get("subtype")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if subtype == "success" {
+                runtime.monitor.finish();
+                send(
+                    tx,
+                    NormalizedAgentEvent::TurnCompleted {
+                        usage: protocol::usage(frame.get("usage")),
+                    },
+                )
+                .await;
+                return false;
+            }
+            let message = frame
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or("claude reported an error")
+                .to_owned();
+            runtime.monitor.finish();
+            if protocol::mentions_auth(&message) {
+                send(tx, NormalizedAgentEvent::AuthRequired { message }).await;
+            } else {
+                send(
+                    tx,
+                    NormalizedAgentEvent::TurnFailed {
+                        error_code: subtype,
+                        message,
+                    },
+                )
+                .await;
+            }
+            runtime.process.terminate().await;
+            true
+        }
+        _ => false,
+    }
+}
