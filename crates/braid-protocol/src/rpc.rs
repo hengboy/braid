@@ -120,6 +120,9 @@ pub struct ThreadSubscribeParams {
 }
 
 /// Parameters for submitting a user message with an explicit dispatch decision.
+///
+/// The optional provider, model and reasoning overrides apply to the Turn this
+/// message starts or steers; when omitted the thread's own selection is used.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
@@ -128,6 +131,9 @@ pub struct MessageSubmitParams {
     pub message: UserMessage,
     pub dispatch_mode: DispatchMode,
     pub delivery_intent: DeliveryIntent,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 /// All client-to-host commands accepted over `/ws/rpc`.

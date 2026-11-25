@@ -1,0 +1,497 @@
+//! Memory-bounded accumulation of one running turn.
+//!
+//! A turn streams an unbounded amount of text and tool output, but the host must never let one
+//! turn exhaust its memory. This buffer keeps the newest state in memory, spills oversized tool
+//! output and overflowing text to the content-addressed blob store, and exposes a snapshot that a
+//! reconnecting client merges with committed events to recover without a gap.
+
+use std::collections::BTreeMap;
+
+use braid_protocol::domain::{ServerEvent, ToolCallProgress, ToolCallStatus};
+use braid_protocol::rpc::TurnHotSnapshot;
+
+use crate::blob_store::BlobStore;
+use crate::error::CoreError;
+
+/// Bytes of head and tail kept from a spilled tool output.
+const TOOL_PREVIEW_EDGE_BYTES: usize = 4096;
+
+/// Memory and checkpoint budgets of an [`ActiveTurnBuffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotBufferLimits {
+    /// Hard cap on the bytes one buffer may keep in memory.
+    pub max_bytes: usize,
+    /// Output size above which a single tool call spills to the blob store.
+    pub tool_blob_threshold: usize,
+    /// Newest text bytes retained in memory once the buffer overflows.
+    pub trailing_window_bytes: usize,
+    /// Minimum spacing between lightweight checkpoints.
+    pub checkpoint_interval_ms: i64,
+}
+
+impl Default for HotBufferLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 4 * 1024 * 1024,
+            tool_blob_threshold: 256 * 1024,
+            trailing_window_bytes: 64 * 1024,
+            checkpoint_interval_ms: 5_000,
+        }
+    }
+}
+
+/// The in-flight state of one turn.
+///
+/// Every field is private because the buffer maintains one invariant across them: the estimated
+/// footprint never exceeds [`HotBufferLimits::max_bytes`], so a caller cannot append text that the
+/// buffer has not accounted for. Tools are ordered by id so a snapshot is stable across reads.
+pub struct ActiveTurnBuffer {
+    thread_id: String,
+    turn_id: String,
+    base_seq: i64,
+    delta_seq: u64,
+    text: String,
+    reasoning: String,
+    active_tools: BTreeMap<String, ToolCallProgress>,
+    approx_bytes: usize,
+    overflow_blob_sha256: Option<String>,
+    reasoning_blob_sha256: Option<String>,
+    overflow_truncated: bool,
+    checkpoint_pending: bool,
+    last_checkpoint_ms: i64,
+    blob_store: BlobStore,
+    limits: HotBufferLimits,
+}
+
+impl ActiveTurnBuffer {
+    /// Create a buffer for one turn.
+    ///
+    /// `base_seq` is the committed sequence the turn starts from, so a snapshot taken later can be
+    /// matched against the event log without replaying older frames.
+    pub fn new(
+        thread_id: impl Into<String>,
+        turn_id: impl Into<String>,
+        base_seq: i64,
+        blob_store: BlobStore,
+        limits: HotBufferLimits,
+    ) -> Self {
+        Self {
+            thread_id: thread_id.into(),
+            turn_id: turn_id.into(),
+            base_seq,
+            delta_seq: 0,
+            text: String::new(),
+            reasoning: String::new(),
+            active_tools: BTreeMap::new(),
+            approx_bytes: 0,
+            overflow_blob_sha256: None,
+            reasoning_blob_sha256: None,
+            overflow_truncated: false,
+            checkpoint_pending: false,
+            last_checkpoint_ms: 0,
+            blob_store,
+            limits,
+        }
+    }
+
+    /// Thread this buffer belongs to.
+    pub fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    /// Turn this buffer belongs to.
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    /// Committed sequence the turn started from.
+    pub fn base_seq(&self) -> i64 {
+        self.base_seq
+    }
+
+    /// Monotonic transient sequence of this turn.
+    pub fn delta_seq(&self) -> u64 {
+        self.delta_seq
+    }
+
+    /// Current estimated memory footprint in bytes.
+    pub fn approx_bytes(&self) -> usize {
+        self.approx_bytes
+    }
+
+    /// Append an assistant text delta and return the event describing it.
+    pub async fn push_text(&mut self, text: &str) -> Result<ServerEvent, CoreError> {
+        self.delta_seq = self.delta_seq.saturating_add(1);
+        let delta_seq = self.delta_seq;
+        self.text.push_str(text);
+        self.ensure_under_cap().await?;
+        Ok(ServerEvent::TextDelta {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            delta_seq,
+            text: text.to_owned(),
+        })
+    }
+
+    /// Append a reasoning delta and return the event describing it.
+    pub async fn push_reasoning(&mut self, text: &str) -> Result<ServerEvent, CoreError> {
+        self.delta_seq = self.delta_seq.saturating_add(1);
+        let delta_seq = self.delta_seq;
+        self.reasoning.push_str(text);
+        self.ensure_under_cap().await?;
+        Ok(ServerEvent::ReasoningDelta {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            delta_seq,
+            text: text.to_owned(),
+        })
+    }
+
+    /// Record that a tool call started.
+    pub fn tool_started(&mut self, tool_call_id: &str, name: &str) {
+        self.active_tools.insert(
+            tool_call_id.to_owned(),
+            ToolCallProgress {
+                tool_call_id: tool_call_id.to_owned(),
+                name: name.to_owned(),
+                status: ToolCallStatus::Running,
+                output_preview: None,
+                blob_sha256: None,
+            },
+        );
+        self.recompute();
+    }
+
+    /// Append tool output and return the resulting progress event.
+    ///
+    /// Output grows in memory only up to the blob threshold; past it the full output is stored by
+    /// digest and the event carries a head/tail preview, so a client can render the tail while
+    /// fetching the whole blob on demand. Returns `None` when the tool is unknown to the buffer.
+    pub async fn push_tool_output(
+        &mut self,
+        tool_call_id: &str,
+        chunk: &str,
+    ) -> Result<Option<ServerEvent>, CoreError> {
+        let Some(existing) = self.active_tools.get_mut(tool_call_id) else {
+            return Ok(None);
+        };
+        let final_output = !matches!(existing.status, ToolCallStatus::Running);
+        let mut output = existing.output_preview.take().unwrap_or_default();
+        output.push_str(chunk);
+
+        let threshold = self.limits.tool_blob_threshold;
+        let spilled = if output.len() > threshold {
+            Some(self.blob_store.put(output.as_bytes()).await?)
+        } else {
+            None
+        };
+        let Some(progress) = self.active_tools.get_mut(tool_call_id) else {
+            return Ok(None);
+        };
+        match spilled {
+            Some(digest) => {
+                progress.blob_sha256 = Some(digest);
+                progress.output_preview = Some(head_tail_preview(&output, TOOL_PREVIEW_EDGE_BYTES));
+            }
+            None => progress.output_preview = Some(output),
+        }
+        let progress = progress.clone();
+        if final_output {
+            self.checkpoint_pending = true;
+        }
+        self.ensure_under_cap().await?;
+        Ok(Some(ServerEvent::ToolProgress {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            progress,
+        }))
+    }
+
+    /// Record that a tool call reached a terminal status.
+    ///
+    /// A terminal tool call advances durable progress, so it makes the next
+    /// [`Self::checkpoint_if_due`] call report due even inside the minimum interval.
+    pub fn tool_completed(&mut self, tool_call_id: &str, status: ToolCallStatus) {
+        match self.active_tools.get_mut(tool_call_id) {
+            Some(progress) => progress.status = status,
+            None => {
+                self.active_tools.insert(
+                    tool_call_id.to_owned(),
+                    ToolCallProgress {
+                        tool_call_id: tool_call_id.to_owned(),
+                        name: String::new(),
+                        status,
+                        output_preview: None,
+                        blob_sha256: None,
+                    },
+                );
+            }
+        }
+        self.checkpoint_pending = true;
+        self.recompute();
+    }
+
+    /// Snapshot the buffer for a reconnecting client.
+    pub fn snapshot(&self) -> TurnHotSnapshot {
+        TurnHotSnapshot {
+            turn_id: self.turn_id.clone(),
+            delta_seq: self.delta_seq,
+            text: self.text.clone(),
+            reasoning: self.reasoning.clone(),
+            active_tools: self.active_tools.values().cloned().collect(),
+            approx_bytes: self.approx_bytes as u64,
+            overflow_blob_sha256: self.overflow_blob_sha256.clone(),
+            overflow_truncated: self.overflow_truncated,
+        }
+    }
+
+    /// Emit a lightweight checkpoint when the configured interval has elapsed.
+    ///
+    /// A completed tool call (or the final output of one) advances durable progress, so it also
+    /// makes the checkpoint due immediately; either trigger consumes the pending marker, after
+    /// which the minimum spacing applies again.
+    pub async fn checkpoint_if_due(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<Option<ServerEvent>, CoreError> {
+        let interval_elapsed =
+            now_ms.saturating_sub(self.last_checkpoint_ms) >= self.limits.checkpoint_interval_ms;
+        if !self.checkpoint_pending && !interval_elapsed {
+            return Ok(None);
+        }
+        self.checkpoint_pending = false;
+        self.last_checkpoint_ms = now_ms;
+        Ok(Some(ServerEvent::Checkpoint {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            checkpoint_id: format!("{}-{}", self.turn_id, self.delta_seq),
+        }))
+    }
+
+    /// Bring the buffer back under its memory cap.
+    ///
+    /// Text and reasoning are spilled oldest-first and only their newest trailing window stays in
+    /// memory; tool previews are shed before any tool entry is dropped, and blob references are
+    /// preserved throughout so the full content remains reachable. A spill appends only the part
+    /// that is about to leave memory to the existing overflow blob, so the recorded digest always
+    /// addresses the complete text written so far without duplicating the retained window. Once a
+    /// stream has spilled, every later push trims it back to that window too.
+    pub async fn ensure_under_cap(&mut self) -> Result<(), CoreError> {
+        self.recompute();
+        self.trim_overflowed_windows().await?;
+        if self.approx_bytes <= self.limits.max_bytes {
+            return Ok(());
+        }
+
+        self.spill_text().await?;
+        if self.approx_bytes <= self.limits.max_bytes {
+            return Ok(());
+        }
+
+        self.spill_reasoning().await?;
+        if self.approx_bytes <= self.limits.max_bytes {
+            return Ok(());
+        }
+
+        // A retained window larger than half the cap can leave both streams unspillable by the
+        // prefix rule above while their sum still exceeds it; move the remnants out as well.
+        self.spill_remaining_text().await?;
+        if self.approx_bytes <= self.limits.max_bytes {
+            return Ok(());
+        }
+        self.spill_remaining_reasoning().await?;
+        if self.approx_bytes <= self.limits.max_bytes {
+            return Ok(());
+        }
+
+        while self.approx_bytes > self.limits.max_bytes {
+            let preview_owner = self.active_tools.iter().find_map(|(id, progress)| {
+                progress
+                    .output_preview
+                    .as_deref()
+                    .is_some_and(|preview| !preview.is_empty())
+                    .then(|| id.clone())
+            });
+            if let Some(id) = preview_owner {
+                if let Some(progress) = self.active_tools.get_mut(&id) {
+                    progress.output_preview = None;
+                }
+                self.recompute();
+                continue;
+            }
+            let Some(id) = self.active_tools.keys().next().cloned() else {
+                break;
+            };
+            self.active_tools.remove(&id);
+            self.recompute();
+        }
+        Ok(())
+    }
+
+    /// Keep a stream that already overflowed inside its trailing window on every later push.
+    ///
+    /// Letting a spilled stream grow back towards the cap would make the retained window depend on
+    /// where a push happened to land; trimming eagerly keeps the newest bytes in memory and the
+    /// older ones addressable through the blob digest.
+    async fn trim_overflowed_windows(&mut self) -> Result<(), CoreError> {
+        if self.overflow_blob_sha256.is_some() && self.text.len() > self.trailing_limit() {
+            self.spill_text().await?;
+        }
+        if self.reasoning_blob_sha256.is_some() && self.reasoning.len() > self.trailing_limit() {
+            self.spill_reasoning().await?;
+        }
+        Ok(())
+    }
+
+    /// Move the assistant text that does not fit in the trailing window into the overflow blob.
+    async fn spill_text(&mut self) -> Result<(), CoreError> {
+        let keep = self.trailing_limit();
+        let Some(prefix) = take_spillable_prefix(&mut self.text, keep) else {
+            return Ok(());
+        };
+        let digest = self
+            .append_to_chain(self.overflow_blob_sha256.clone(), prefix.as_bytes())
+            .await?;
+        self.overflow_blob_sha256 = Some(digest);
+        self.overflow_truncated = true;
+        self.recompute();
+        Ok(())
+    }
+
+    /// Move the reasoning text that does not fit in the trailing window into its own blob chain.
+    ///
+    /// Reasoning keeps a separate chain from the answer text so the digest exposed in the snapshot
+    /// always addresses the assistant's answer rather than a mixture of the two streams.
+    async fn spill_reasoning(&mut self) -> Result<(), CoreError> {
+        let keep = self.trailing_limit();
+        let Some(prefix) = take_spillable_prefix(&mut self.reasoning, keep) else {
+            return Ok(());
+        };
+        let digest = self
+            .append_to_chain(self.reasoning_blob_sha256.clone(), prefix.as_bytes())
+            .await?;
+        self.reasoning_blob_sha256 = Some(digest);
+        self.overflow_truncated = true;
+        self.recompute();
+        Ok(())
+    }
+
+    /// Move every remaining assistant text byte into the overflow blob.
+    async fn spill_remaining_text(&mut self) -> Result<(), CoreError> {
+        if self.text.is_empty() {
+            return Ok(());
+        }
+        let remaining = std::mem::take(&mut self.text);
+        let digest = self
+            .append_to_chain(self.overflow_blob_sha256.clone(), remaining.as_bytes())
+            .await?;
+        self.overflow_blob_sha256 = Some(digest);
+        self.overflow_truncated = true;
+        self.recompute();
+        Ok(())
+    }
+
+    /// Move every remaining reasoning byte into its own overflow blob chain.
+    async fn spill_remaining_reasoning(&mut self) -> Result<(), CoreError> {
+        if self.reasoning.is_empty() {
+            return Ok(());
+        }
+        let remaining = std::mem::take(&mut self.reasoning);
+        let digest = self
+            .append_to_chain(self.reasoning_blob_sha256.clone(), remaining.as_bytes())
+            .await?;
+        self.reasoning_blob_sha256 = Some(digest);
+        self.overflow_truncated = true;
+        self.recompute();
+        Ok(())
+    }
+
+    /// Append `chunk` to the blob named by `previous` and return the new digest.
+    async fn append_to_chain(
+        &self,
+        previous: Option<String>,
+        chunk: &[u8],
+    ) -> Result<String, CoreError> {
+        let bytes = match previous {
+            Some(digest) => {
+                let mut combined = match self.blob_store.get(&digest).await {
+                    Ok(bytes) => bytes,
+                    // A missing predecessor only loses history that is no longer addressable;
+                    // rewriting the reachable part is better than failing the turn.
+                    Err(CoreError::NotFound) => Vec::new(),
+                    Err(error) => return Err(error),
+                };
+                combined.extend_from_slice(chunk);
+                combined
+            }
+            None => chunk.to_vec(),
+        };
+        self.blob_store.put(&bytes).await
+    }
+
+    fn trailing_limit(&self) -> usize {
+        self.limits.trailing_window_bytes.min(self.limits.max_bytes)
+    }
+
+    fn recompute(&mut self) {
+        let mut bytes = self.text.len() + self.reasoning.len();
+        for progress in self.active_tools.values() {
+            bytes += progress.tool_call_id.len() + progress.name.len();
+            if let Some(preview) = &progress.output_preview {
+                bytes += preview.len();
+            }
+            if let Some(digest) = &progress.blob_sha256 {
+                bytes += digest.len();
+            }
+        }
+        self.approx_bytes = bytes;
+    }
+}
+
+/// Split off the prefix of `value` that no longer fits in the retained `keep` bytes.
+///
+/// The returned prefix starts at a character boundary and the remainder stays in `value` with at
+/// most `keep` bytes; a character straddling that boundary moves into the prefix instead of
+/// leaving the window slightly oversized.
+fn take_spillable_prefix(value: &mut String, keep: usize) -> Option<String> {
+    if value.len() <= keep {
+        return None;
+    }
+    let split = ceil_char_boundary(value, value.len() - keep);
+    if split == 0 {
+        return None;
+    }
+    let prefix = value[..split].to_owned();
+    value.replace_range(..split, "");
+    Some(prefix)
+}
+
+/// First and last `edge` bytes of `value`, joined by a truncation marker.
+fn head_tail_preview(value: &str, edge: usize) -> String {
+    if value.len() <= edge.saturating_mul(2) {
+        return value.to_owned();
+    }
+    let head_end = floor_char_boundary(value, edge);
+    let tail_start = ceil_char_boundary(value, value.len() - edge);
+    format!("{}\n…\n{}", &value[..head_end], &value[tail_start..])
+}
+
+fn floor_char_boundary(value: &str, mut index: usize) -> usize {
+    if index >= value.len() {
+        return value.len();
+    }
+    while !value.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(value: &str, mut index: usize) -> usize {
+    if index >= value.len() {
+        return value.len();
+    }
+    while !value.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}

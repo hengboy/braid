@@ -40,8 +40,11 @@ export type HelloResult = { host: HostDescriptor, session_id: string, };
 
 /**
  * Parameters for submitting a user message with an explicit dispatch decision.
+ *
+ * The optional provider, model and reasoning overrides apply to the Turn this
+ * message starts or steers; when omitted the thread's own selection is used.
  */
-export type MessageSubmitParams = { thread_id: string, message: UserMessage, dispatch_mode: DispatchMode, delivery_intent: DeliveryIntent, };
+export type MessageSubmitParams = { thread_id: string, message: UserMessage, dispatch_mode: DispatchMode, delivery_intent: DeliveryIntent, provider: string | null, model: string | null, reasoning_effort: string | null, };
 
 /**
  * The structured error object carried by a JSON-RPC error frame.

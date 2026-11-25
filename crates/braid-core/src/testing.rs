@@ -1,0 +1,362 @@
+//! In-memory provider doubles for host tests.
+//!
+//! A [`MockProvider`] records every call the runtime makes and plays back a queued
+//! [`MockTurnScript`] instead of driving a real agent process. Scripts can hold a turn at its
+//! start, wait for an approval decision, wait for cancellation or fail on demand, which lets a
+//! test observe the runtime's state transitions without a subprocess.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use async_trait::async_trait;
+use braid_protocol::domain::ApprovalDecision;
+use braid_protocol::host::{
+    ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
+};
+use tokio::sync::{Notify, mpsc};
+
+use crate::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
+    TurnContext, TurnHandle, UserInputAnswers,
+};
+
+/// A scripted turn played back by [`MockProvider`].
+///
+/// The default script starts, emits nothing and completes, which is what most dispatch tests
+/// need; every other behaviour is opt-in through a field.
+#[derive(Clone, Debug, Default)]
+pub struct MockTurnScript {
+    /// Hold the turn before it reports `TurnStarted` until [`MockProvider::release_start`].
+    pub gate_start: bool,
+    /// Events streamed in order after the turn reports that it started.
+    pub events: Vec<NormalizedAgentEvent>,
+    /// Wait for one approval decision per emitted approval request before completing.
+    pub await_approval: bool,
+    /// Wait for cancellation and never complete on its own.
+    pub hold_until_cancel: bool,
+    /// Fail the turn with this error code and message instead of completing.
+    pub fail: Option<(String, String)>,
+}
+
+#[derive(Default)]
+struct MockState {
+    scripts: VecDeque<MockTurnScript>,
+    contexts: Vec<TurnContext>,
+    steers: Vec<SteerInput>,
+    decisions: Vec<ApprovalDecision>,
+    approvals_per_turn: HashMap<String, usize>,
+    cancelled: HashSet<String>,
+    starts: usize,
+    cancels: usize,
+}
+
+struct MockShared {
+    state: Mutex<MockState>,
+    start_gate: Notify,
+    cancel_notify: Notify,
+    approval_notify: Notify,
+    gate_open: AtomicBool,
+}
+
+/// A provider adapter that records calls and plays queued scripts.
+pub struct MockProvider {
+    provider_id: &'static str,
+    capabilities: ProviderCapabilities,
+    shared: Arc<MockShared>,
+}
+
+impl MockProvider {
+    /// Create a provider with a fixed id and capability set.
+    pub fn new(provider_id: &'static str, capabilities: ProviderCapabilities) -> Self {
+        Self {
+            provider_id,
+            capabilities,
+            shared: Arc::new(MockShared {
+                state: Mutex::new(MockState::default()),
+                start_gate: Notify::new(),
+                cancel_notify: Notify::new(),
+                approval_notify: Notify::new(),
+                gate_open: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Queue the script for the next started turn; an unqueued turn completes immediately.
+    pub fn queue_turn(&self, script: MockTurnScript) {
+        lock(&self.shared.state).scripts.push_back(script);
+    }
+
+    /// Release every turn currently waiting at its start gate.
+    ///
+    /// The gate also stays open, so later turns of the same provider start without waiting.
+    pub fn release_start(&self) {
+        self.shared.gate_open.store(true, Ordering::SeqCst);
+        self.shared.start_gate.notify_waiters();
+        self.shared.start_gate.notify_one();
+    }
+
+    /// Number of turns this provider was asked to start.
+    pub fn start_calls(&self) -> usize {
+        lock(&self.shared.state).starts
+    }
+
+    /// Steering inputs received so far.
+    pub fn steer_inputs(&self) -> Vec<SteerInput> {
+        lock(&self.shared.state).steers.clone()
+    }
+
+    /// Number of cancellation requests received.
+    pub fn cancel_calls(&self) -> usize {
+        lock(&self.shared.state).cancels
+    }
+
+    /// Approval decisions received so far, in arrival order.
+    pub fn approval_decisions(&self) -> Vec<ApprovalDecision> {
+        lock(&self.shared.state).decisions.clone()
+    }
+
+    /// Turn contexts received so far, in start order.
+    pub fn contexts(&self) -> Vec<TurnContext> {
+        lock(&self.shared.state).contexts.clone()
+    }
+
+    fn state(&self) -> MutexGuard<'_, MockState> {
+        lock(&self.shared.state)
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for MockProvider {
+    fn provider_id(&self) -> &'static str {
+        self.provider_id
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.capabilities.clone()
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        ProviderHealth {
+            status: ProviderHealthStatus::Ready,
+            detail: None,
+        }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        Ok(Vec::new())
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        let script = {
+            let mut state = self.state();
+            state.starts += 1;
+            state.contexts.push(ctx.clone());
+            state.scripts.pop_front().unwrap_or_default()
+        };
+        let handle = TurnHandle {
+            thread_id: ctx.thread_id.clone(),
+            turn_id: ctx.turn_id.clone(),
+            provider_session_id: Some(format!("mock-session-{}", ctx.turn_id)),
+        };
+        let shared = self.shared.clone();
+        let scripted_handle = handle.clone();
+        tokio::spawn(async move {
+            play_script(shared, scripted_handle, script, tx).await;
+        });
+        Ok(handle)
+    }
+
+    async fn steer_turn(
+        &self,
+        _handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        self.state().steers.push(input);
+        Ok(SteerAck { accepted: true })
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        {
+            let mut state = self.state();
+            state.cancels += 1;
+            state.cancelled.insert(handle.turn_id.clone());
+        }
+        self.shared.cancel_notify.notify_waiters();
+        self.shared.cancel_notify.notify_one();
+        Ok(())
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        _request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        {
+            let mut state = self.state();
+            state.decisions.push(decision);
+            *state
+                .approvals_per_turn
+                .entry(handle.turn_id.clone())
+                .or_default() += 1;
+        }
+        self.shared.approval_notify.notify_waiters();
+        self.shared.approval_notify.notify_one();
+        Ok(())
+    }
+
+    async fn respond_user_input(
+        &self,
+        _handle: &TurnHandle,
+        _request_id: &str,
+        _answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        Ok(())
+    }
+}
+
+/// Plays one queued script against the event channel.
+///
+/// The turn reports `TurnStarted` only after the start gate opens so the runtime can observe the
+/// preparing window; cancellation is checked at every wait point and ends the script without a
+/// completion event.
+async fn play_script(
+    shared: Arc<MockShared>,
+    handle: TurnHandle,
+    script: MockTurnScript,
+    tx: mpsc::Sender<NormalizedAgentEvent>,
+) {
+    if script.gate_start {
+        while !shared.gate_open.load(Ordering::SeqCst) {
+            if is_cancelled(&shared, &handle.turn_id) {
+                return;
+            }
+            tokio::select! {
+                _ = shared.start_gate.notified() => {}
+                _ = shared.cancel_notify.notified() => {}
+            }
+        }
+    }
+    if is_cancelled(&shared, &handle.turn_id) {
+        return;
+    }
+
+    let started = NormalizedAgentEvent::TurnStarted {
+        provider_session_id: handle.provider_session_id.clone(),
+    };
+    if tx.send(started).await.is_err() {
+        return;
+    }
+
+    let approvals_needed = script
+        .events
+        .iter()
+        .filter(|event| matches!(event, NormalizedAgentEvent::ApprovalRequested { .. }))
+        .count();
+    for event in script.events {
+        if is_cancelled(&shared, &handle.turn_id) {
+            return;
+        }
+        if tx.send(event).await.is_err() {
+            return;
+        }
+    }
+
+    if let Some((error_code, message)) = script.fail {
+        let _ = tx
+            .send(NormalizedAgentEvent::TurnFailed {
+                error_code,
+                message,
+            })
+            .await;
+        return;
+    }
+
+    if script.await_approval {
+        loop {
+            if is_cancelled(&shared, &handle.turn_id) {
+                return;
+            }
+            let resolved = lock(&shared.state)
+                .approvals_per_turn
+                .get(&handle.turn_id)
+                .copied()
+                .unwrap_or(0);
+            if resolved >= approvals_needed {
+                break;
+            }
+            tokio::select! {
+                _ = shared.approval_notify.notified() => {}
+                _ = shared.cancel_notify.notified() => {}
+            }
+        }
+    }
+
+    if script.hold_until_cancel {
+        loop {
+            if is_cancelled(&shared, &handle.turn_id) {
+                return;
+            }
+            shared.cancel_notify.notified().await;
+        }
+    }
+
+    let _ = tx
+        .send(NormalizedAgentEvent::TurnCompleted { usage: None })
+        .await;
+}
+
+fn is_cancelled(shared: &MockShared, turn_id: &str) -> bool {
+    lock(&shared.state).cancelled.contains(turn_id)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// A registry over a fixed set of [`MockProvider`]s.
+pub struct MockRegistry {
+    providers: Vec<Arc<MockProvider>>,
+    by_id: HashMap<String, Arc<MockProvider>>,
+}
+
+impl MockRegistry {
+    /// Build a registry from already constructed providers.
+    pub fn new(providers: Vec<Arc<MockProvider>>) -> Self {
+        let by_id = providers
+            .iter()
+            .map(|provider| (provider.provider_id.to_owned(), provider.clone()))
+            .collect();
+        Self { providers, by_id }
+    }
+}
+
+impl ProviderRegistry for MockRegistry {
+    fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        self.by_id
+            .get(provider_id)
+            .map(|provider| provider.clone() as Arc<dyn ProviderAdapter>)
+    }
+
+    fn summaries(&self) -> Vec<ProviderSummary> {
+        self.providers
+            .iter()
+            .map(|provider| ProviderSummary {
+                provider_id: provider.provider_id.to_owned(),
+                display_name: provider.provider_id.to_owned(),
+                version: None,
+                health: ProviderHealth {
+                    status: ProviderHealthStatus::Ready,
+                    detail: None,
+                },
+                capabilities: provider.capabilities.clone(),
+                models: Vec::new(),
+            })
+            .collect()
+    }
+}
