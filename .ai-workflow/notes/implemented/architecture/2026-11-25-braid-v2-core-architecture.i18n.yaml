@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (.ai-workflow/notes/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+# ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-11-25-braid-v2-core-architecture.md
+2026-11-25-braid-v2-core-architecture.md: c6fb49f8c896c1ac21dd8f04810481f61c414718
+2026-11-25-braid-v2-core-architecture.zh.md: 2231cdc8341271fc3e9e4e78ceffc0e6e4491877

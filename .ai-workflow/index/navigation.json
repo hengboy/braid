@@ -1,5 +1,560 @@
 {
   "version": 1,
-  "module_roots": [],
-  "features": []
+  "module_roots": [
+    {
+      "id": "protocol",
+      "path": "crates/braid-protocol",
+      "owner_role": "backend",
+      "responsibility": "Canonical braid.v1 wire schema, forward-compatible wire enums and the TypeScript export binary.",
+      "language": "rust",
+      "entry_kinds": ["file"]
+    },
+    {
+      "id": "core-runtime",
+      "path": "crates/braid-core",
+      "owner_role": "backend",
+      "responsibility": "SQLite persistence, host identity, credentials, blob storage and the serial turn runtime.",
+      "language": "rust",
+      "entry_kinds": ["file"]
+    },
+    {
+      "id": "adapters",
+      "path": "crates/braid-adapters",
+      "owner_role": "backend",
+      "responsibility": "Native stdio drivers for installed coding-agent CLIs and the provider registry.",
+      "language": "rust",
+      "entry_kinds": ["file"]
+    },
+    {
+      "id": "server",
+      "path": "crates/braid-server",
+      "owner_role": "backend",
+      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane, static hosting and auth enforcement.",
+      "language": "rust",
+      "entry_kinds": ["file"]
+    },
+    {
+      "id": "cli",
+      "path": "crates/braid-cli",
+      "owner_role": "backend",
+      "responsibility": "Headless host binary with serve, pairing and device administration commands.",
+      "language": "rust",
+      "entry_kinds": ["file"]
+    },
+    {
+      "id": "desktop-shell",
+      "path": "src-tauri",
+      "owner_role": "backend",
+      "responsibility": "Thin Tauri 2 window that runs the embedded host and exposes the native IPC surface.",
+      "language": "rust",
+      "entry_kinds": ["file"]
+    },
+    {
+      "id": "client-runtime",
+      "path": "packages/client-runtime",
+      "owner_role": "frontend",
+      "responsibility": "UI-free per-host state store, RPC client, HTTP client and query keys.",
+      "language": "typescript",
+      "entry_kinds": ["file"]
+    },
+    {
+      "id": "workbench-ui",
+      "path": "src",
+      "owner_role": "frontend",
+      "responsibility": "React workbench, feature views and the platform boundary between browser and desktop environments.",
+      "language": "typescript",
+      "entry_kinds": ["file"]
+    }
+  ],
+  "features": [
+    {
+      "id": "protocol",
+      "name": "braid.v1 wire protocol and generated bindings",
+      "aliases": ["protocol", "wire-schema", "braid.v1", "protocol-ts"],
+      "module_root": "protocol",
+      "entries": ["crates/braid-protocol/src/lib.rs"],
+      "symbols": [
+        {
+          "file": "crates/braid-protocol/src/lib.rs",
+          "name": "PROTOCOL_VERSION",
+          "kind": "constant",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/lib.rs",
+          "name": "WS_SUBPROTOCOL",
+          "kind": "constant",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "ServerEvent",
+          "kind": "enum",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/rpc.rs",
+          "name": "Command",
+          "kind": "enum",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/host.rs",
+          "name": "HostDescriptor",
+          "kind": "struct",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "crates/braid-protocol/src/domain.rs",
+        "crates/braid-protocol/src/error.rs",
+        "crates/braid-protocol/src/host.rs",
+        "crates/braid-protocol/src/http.rs",
+        "crates/braid-protocol/src/rpc.rs",
+        "crates/braid-protocol/src/bin/export_ts.rs",
+        "packages/protocol-ts/src/index.ts",
+        "packages/protocol-ts/src/domain.d.ts",
+        "packages/protocol-ts/src/rpc.d.ts",
+        "scripts/verify-protocol-ts.sh"
+      ],
+      "tests": ["crates/braid-protocol/tests/protocol_compat.rs"],
+      "depends_on": [],
+      "relations": [],
+      "owner_role": "backend",
+      "responsibility": "Defines every wire type once, generates the TypeScript copy and fails the build on binding drift.",
+      "read_scope": [
+        "crates/braid-protocol/src/bin/export_ts.rs",
+        "crates/braid-protocol/src/domain.rs",
+        "crates/braid-protocol/src/error.rs",
+        "crates/braid-protocol/src/host.rs",
+        "crates/braid-protocol/src/http.rs",
+        "crates/braid-protocol/src/lib.rs",
+        "crates/braid-protocol/src/rpc.rs",
+        "crates/braid-protocol/tests/protocol_compat.rs",
+        "packages/protocol-ts/src/domain.d.ts",
+        "packages/protocol-ts/src/index.ts",
+        "packages/protocol-ts/src/rpc.d.ts",
+        "scripts/verify-protocol-ts.sh"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "core-runtime",
+      "name": "Host core storage and turn runtime",
+      "aliases": ["core-runtime", "braid-core", "runtime", "storage", "orchestrator", "hot-buffer", "outbox"],
+      "module_root": "core-runtime",
+      "entries": ["crates/braid-core/src/lib.rs"],
+      "symbols": [
+        {
+          "file": "crates/braid-core/src/storage.rs",
+          "name": "Storage",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/auth.rs",
+          "name": "TokenService",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/blob_store.rs",
+          "name": "BlobStore",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/orchestrator.rs",
+          "name": "Runtime",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/supervisor.rs",
+          "name": "ActiveRunSupervisor",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/event_bus.rs",
+          "name": "EventBus",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/hot_buffer.rs",
+          "name": "ActiveTurnBuffer",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/worker.rs",
+          "name": "OutboxWorker",
+          "kind": "struct",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "crates/braid-core/migrations/0001_initial_schema.sql",
+        "crates/braid-core/src/auth.rs",
+        "crates/braid-core/src/blob_store.rs",
+        "crates/braid-core/src/host_identity.rs",
+        "crates/braid-core/src/ports.rs",
+        "crates/braid-core/src/runtime/approval_router.rs",
+        "crates/braid-core/src/runtime/dispatch_policy.rs",
+        "crates/braid-core/src/runtime/event_bus.rs",
+        "crates/braid-core/src/runtime/hot_buffer.rs",
+        "crates/braid-core/src/runtime/mod.rs",
+        "crates/braid-core/src/runtime/orchestrator.rs",
+        "crates/braid-core/src/runtime/supervisor.rs",
+        "crates/braid-core/src/runtime/worker.rs",
+        "crates/braid-core/src/storage.rs"
+      ],
+      "tests": [
+        "crates/braid-core/tests/hot_buffer_and_subscribe_tests.rs",
+        "crates/braid-core/tests/orchestrator_and_concurrency_tests.rs",
+        "crates/braid-core/tests/storage_and_auth_tests.rs"
+      ],
+      "depends_on": ["protocol"],
+      "relations": [],
+      "owner_role": "backend",
+      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision and bounded hot state.",
+      "read_scope": [
+        "crates/braid-core/migrations/0001_initial_schema.sql",
+        "crates/braid-core/src/auth.rs",
+        "crates/braid-core/src/blob_store.rs",
+        "crates/braid-core/src/host_identity.rs",
+        "crates/braid-core/src/lib.rs",
+        "crates/braid-core/src/ports.rs",
+        "crates/braid-core/src/runtime/approval_router.rs",
+        "crates/braid-core/src/runtime/dispatch_policy.rs",
+        "crates/braid-core/src/runtime/event_bus.rs",
+        "crates/braid-core/src/runtime/hot_buffer.rs",
+        "crates/braid-core/src/runtime/mod.rs",
+        "crates/braid-core/src/runtime/orchestrator.rs",
+        "crates/braid-core/src/runtime/supervisor.rs",
+        "crates/braid-core/src/runtime/worker.rs",
+        "crates/braid-core/src/storage.rs",
+        "crates/braid-core/tests/hot_buffer_and_subscribe_tests.rs",
+        "crates/braid-core/tests/orchestrator_and_concurrency_tests.rs",
+        "crates/braid-core/tests/storage_and_auth_tests.rs"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "adapters",
+      "name": "Native Track A provider adapters",
+      "aliases": ["adapters", "braid-adapters", "codex", "claude-cli", "provider-registry"],
+      "module_root": "adapters",
+      "entries": ["crates/braid-adapters/src/lib.rs"],
+      "symbols": [
+        {
+          "file": "crates/braid-adapters/src/registry.rs",
+          "name": "AdapterRegistry",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-adapters/src/codex/adapter.rs",
+          "name": "CodexAdapter",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-adapters/src/claude_cli/adapter.rs",
+          "name": "ClaudeCliAdapter",
+          "kind": "struct",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "crates/braid-adapters/src/claude_cli/adapter.rs",
+        "crates/braid-adapters/src/claude_cli/protocol.rs",
+        "crates/braid-adapters/src/codex/adapter.rs",
+        "crates/braid-adapters/src/codex/protocol.rs",
+        "crates/braid-adapters/src/executable.rs",
+        "crates/braid-adapters/src/process.rs",
+        "crates/braid-adapters/src/registry.rs"
+      ],
+      "tests": [
+        "crates/braid-adapters/tests/claude_cli_adapter_tests.rs",
+        "crates/braid-adapters/tests/codex_adapter_tests.rs",
+        "crates/braid-adapters/tests/live_cli_smoke.rs"
+      ],
+      "depends_on": ["protocol", "core-runtime"],
+      "relations": [],
+      "owner_role": "backend",
+      "responsibility": "Drives Codex app-server and Claude Code stream-json over stdio and normalises their events for the runtime.",
+      "read_scope": [
+        "crates/braid-adapters/src/claude_cli/adapter.rs",
+        "crates/braid-adapters/src/claude_cli/protocol.rs",
+        "crates/braid-adapters/src/codex/adapter.rs",
+        "crates/braid-adapters/src/codex/protocol.rs",
+        "crates/braid-adapters/src/executable.rs",
+        "crates/braid-adapters/src/lib.rs",
+        "crates/braid-adapters/src/process.rs",
+        "crates/braid-adapters/src/registry.rs",
+        "crates/braid-adapters/tests/claude_cli_adapter_tests.rs",
+        "crates/braid-adapters/tests/codex_adapter_tests.rs",
+        "crates/braid-adapters/tests/live_cli_smoke.rs"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "server",
+      "name": "Axum control and data plane",
+      "aliases": ["server", "braid-server", "ws-rpc", "http-api", "pairing", "cswsh"],
+      "module_root": "server",
+      "entries": ["crates/braid-server/src/lib.rs"],
+      "symbols": [
+        {
+          "file": "crates/braid-server/src/router.rs",
+          "name": "build_router",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-server/src/router.rs",
+          "name": "serve",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-server/src/state.rs",
+          "name": "ServerState",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-server/src/config.rs",
+          "name": "ServerConfig",
+          "kind": "struct",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "crates/braid-server/src/api_auth.rs",
+        "crates/braid-server/src/api_blobs.rs",
+        "crates/braid-server/src/api_health.rs",
+        "crates/braid-server/src/api_projects.rs",
+        "crates/braid-server/src/config.rs",
+        "crates/braid-server/src/router.rs",
+        "crates/braid-server/src/state.rs",
+        "crates/braid-server/src/ws_rpc.rs"
+      ],
+      "tests": ["crates/braid-server/tests/server_ws_and_auth_tests.rs"],
+      "depends_on": ["protocol", "core-runtime", "adapters"],
+      "relations": [],
+      "owner_role": "backend",
+      "responsibility": "Serves the wire protocol without owning state, and enforces Origin, subprotocol token, pairing and fail-closed binding rules.",
+      "read_scope": [
+        "crates/braid-server/src/api_auth.rs",
+        "crates/braid-server/src/api_blobs.rs",
+        "crates/braid-server/src/api_health.rs",
+        "crates/braid-server/src/api_projects.rs",
+        "crates/braid-server/src/config.rs",
+        "crates/braid-server/src/lib.rs",
+        "crates/braid-server/src/router.rs",
+        "crates/braid-server/src/state.rs",
+        "crates/braid-server/src/ws_rpc.rs",
+        "crates/braid-server/tests/server_ws_and_auth_tests.rs"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "cli",
+      "name": "Headless host binary",
+      "aliases": ["cli", "braid-cli", "headless-host", "serve"],
+      "module_root": "cli",
+      "entries": ["crates/braid-cli/src/main.rs"],
+      "symbols": [],
+      "related_files": [
+        "crates/braid-cli/src/logging.rs",
+        "crates/braid-cli/src/secret_file.rs"
+      ],
+      "tests": ["crates/braid-cli/tests/cli_serve_and_crash_recovery_tests.rs"],
+      "depends_on": ["protocol", "core-runtime", "adapters", "server"],
+      "relations": [],
+      "owner_role": "backend",
+      "responsibility": "Serves the host without a window and mints or revokes device credentials from the same data directory.",
+      "read_scope": [
+        "crates/braid-cli/src/logging.rs",
+        "crates/braid-cli/src/main.rs",
+        "crates/braid-cli/src/secret_file.rs",
+        "crates/braid-cli/tests/cli_serve_and_crash_recovery_tests.rs"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "desktop-shell",
+      "name": "Tauri desktop shell with embedded host",
+      "aliases": ["desktop-shell", "tauri", "braid-desktop", "embedded-host", "native-ipc"],
+      "module_root": "desktop-shell",
+      "entries": ["src-tauri/src/lib.rs"],
+      "symbols": [
+        {
+          "file": "src-tauri/src/lib.rs",
+          "name": "start_local_host",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src-tauri/src/lib.rs",
+          "name": "LocalHostHandle",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "src-tauri/src/commands/mod.rs",
+          "name": "get_local_host_endpoint",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src-tauri/src/secret.rs",
+          "name": "KeyringSecretStore",
+          "kind": "struct",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "src-tauri/build.rs",
+        "src-tauri/capabilities/default.json",
+        "src-tauri/src/commands/mod.rs",
+        "src-tauri/src/main.rs",
+        "src-tauri/src/secret.rs",
+        "src-tauri/tauri.conf.json"
+      ],
+      "tests": ["src-tauri/tests/ipc_and_embedded_host_tests.rs"],
+      "depends_on": ["protocol", "core-runtime", "adapters", "server"],
+      "relations": [],
+      "owner_role": "backend",
+      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, loads the built workbench and exposes only native window, dialog and tray commands.",
+      "read_scope": [
+        "src-tauri/build.rs",
+        "src-tauri/capabilities/default.json",
+        "src-tauri/src/commands/mod.rs",
+        "src-tauri/src/lib.rs",
+        "src-tauri/src/main.rs",
+        "src-tauri/src/secret.rs",
+        "src-tauri/tests/ipc_and_embedded_host_tests.rs",
+        "src-tauri/tauri.conf.json"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "client-runtime",
+      "name": "Frontend host state and transports",
+      "aliases": ["client-runtime", "frontend-runtime", "store", "rpc-client", "http-client"],
+      "module_root": "client-runtime",
+      "entries": ["packages/client-runtime/src/index.ts"],
+      "symbols": [
+        {
+          "file": "packages/client-runtime/src/store.ts",
+          "name": "createBraidStore",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/rpc-client.ts",
+          "name": "RpcClient",
+          "kind": "class",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient",
+          "kind": "class",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/queries.ts",
+          "name": "projectKeys",
+          "kind": "variable",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "packages/client-runtime/src/http-client.ts",
+        "packages/client-runtime/src/queries.ts",
+        "packages/client-runtime/src/rpc-client.ts",
+        "packages/client-runtime/src/store.ts"
+      ],
+      "tests": ["packages/client-runtime/tests/runtime.test.ts"],
+      "depends_on": ["protocol"],
+      "relations": [],
+      "owner_role": "frontend",
+      "responsibility": "Keeps per-host state isolated, applies committed events in sequence and resynchronises gaps without importing React or Tauri.",
+      "read_scope": [
+        "packages/client-runtime/src/http-client.ts",
+        "packages/client-runtime/src/index.ts",
+        "packages/client-runtime/src/queries.ts",
+        "packages/client-runtime/src/rpc-client.ts",
+        "packages/client-runtime/src/store.ts",
+        "packages/client-runtime/tests/runtime.test.ts"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "workbench-ui",
+      "name": "React workbench and platform boundary",
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog"],
+      "module_root": "workbench-ui",
+      "entries": ["src/main.tsx"],
+      "symbols": [
+        {
+          "file": "src/app/App.tsx",
+          "name": "App",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/platform/index.ts",
+          "name": "getPlatform",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/platform/types.ts",
+          "name": "Platform",
+          "kind": "interface",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "src/app/App.tsx",
+        "src/app/providers.tsx",
+        "src/features/host-status/HostHeader.tsx",
+        "src/features/pairing/PairDialog.tsx",
+        "src/features/projects/ProjectSidebar.tsx",
+        "src/features/thread/Composer.tsx",
+        "src/features/thread/ThreadWorkspace.tsx",
+        "src/platform/index.ts",
+        "src/platform/tauri-adapter.ts",
+        "src/platform/types.ts",
+        "src/platform/web-adapter.ts"
+      ],
+      "tests": ["src/__tests__/app-flow.test.tsx"],
+      "depends_on": ["client-runtime"],
+      "relations": [],
+      "owner_role": "frontend",
+      "responsibility": "Renders projects, threads, streaming turns and approval cards, and confines environment-specific behavior behind the platform adapter.",
+      "read_scope": [
+        "src/__tests__/app-flow.test.tsx",
+        "src/app/App.tsx",
+        "src/app/providers.tsx",
+        "src/features/host-status/HostHeader.tsx",
+        "src/features/pairing/PairDialog.tsx",
+        "src/features/projects/ProjectSidebar.tsx",
+        "src/features/thread/Composer.tsx",
+        "src/features/thread/ThreadWorkspace.tsx",
+        "src/main.tsx",
+        "src/platform/index.ts",
+        "src/platform/tauri-adapter.ts",
+        "src/platform/types.ts",
+        "src/platform/web-adapter.ts"
+      ],
+      "shared_entry": false
+    }
+  ]
 }
