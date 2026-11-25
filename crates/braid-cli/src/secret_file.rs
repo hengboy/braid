@@ -159,3 +159,81 @@ fn write_values(path: &Path, values: &BTreeMap<String, String>) -> Result<(), Se
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn set_then_get_round_trips_and_is_private() {
+        let directory = tempfile::tempdir().expect("temporary data directory");
+        let path = directory.path().join("secret");
+        let store = FileSecretStore::new(&path);
+
+        store.set("k", "v").await.expect("set");
+        assert_eq!(store.get("k").await.expect("get"), Some("v".to_owned()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("secret metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "secret file must be owner-only");
+        }
+
+        store.delete("k").await.expect("delete");
+        assert_eq!(store.get("k").await.expect("get after delete"), None);
+    }
+
+    #[tokio::test]
+    async fn env_token_is_read_but_not_required() {
+        let previous = std::env::var_os(AUTH_TOKEN_ENV);
+        // SAFETY: no other test in this binary mutates BRAID_AUTH_TOKEN, and the original
+        // value is restored before this test ends.
+        unsafe { std::env::remove_var(AUTH_TOKEN_ENV) };
+
+        let directory = tempfile::tempdir().expect("temporary data directory");
+        let store = FileSecretStore::new(directory.path().join("secret"));
+
+        assert_eq!(
+            store.get(AUTH_TOKEN_KEY).await.expect("get without env"),
+            None
+        );
+        store
+            .set(AUTH_TOKEN_KEY, "from-file")
+            .await
+            .expect("set auth token");
+        assert_eq!(
+            store.get(AUTH_TOKEN_KEY).await.expect("get from file"),
+            Some("from-file".to_owned())
+        );
+
+        // SAFETY: restores the process environment captured at the start of this test.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(AUTH_TOKEN_ENV, value),
+                None => std::env::remove_var(AUTH_TOKEN_ENV),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn atomic_write_replaces_value() {
+        let directory = tempfile::tempdir().expect("temporary data directory");
+        let path = directory.path().join("secret");
+        let store = FileSecretStore::new(&path);
+
+        store.set("k", "v1").await.expect("set v1");
+        store.set("k", "v2").await.expect("set v2");
+        assert_eq!(store.get("k").await.expect("get"), Some("v2".to_owned()));
+
+        let files: Vec<_> = std::fs::read_dir(directory.path())
+            .expect("read directory")
+            .map(|entry| entry.expect("directory entry").path())
+            .collect();
+        assert_eq!(files, vec![path], "atomic write must leave one document");
+    }
+}
