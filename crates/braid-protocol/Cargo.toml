@@ -1,0 +1,19 @@
+[package]
+name = "braid-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Canonical Braid wire schema, RPC frames, HTTP DTOs and TypeScript bindings."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ts-rs.workspace = true
+
+[[bin]]
+name = "export-ts"
+path = "src/bin/export_ts.rs"
+
+[dev-dependencies]
+serde_json.workspace = true

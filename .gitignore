@@ -2,3 +2,8 @@
 .worktrees/
 /.idea/
 /.localdocs/
+target/
+node_modules/
+dist/
+*.db-wal
+*.db-shm
