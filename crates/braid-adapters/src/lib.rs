@@ -1,4 +1,4 @@
-//! Native Track A provider adapters.
+//! Native L3 provider adapters.
 //!
 //! Each adapter drives a locally installed agent CLI over its own stdio protocol and normalises
 //! the wire traffic into [`braid_core::ports::NormalizedAgentEvent`]s. The crate depends only on

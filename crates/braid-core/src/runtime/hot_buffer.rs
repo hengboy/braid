@@ -166,24 +166,38 @@ impl ActiveTurnBuffer {
     ///
     /// Output grows in memory only up to the blob threshold; past it the full output is stored by
     /// digest and the event carries a head/tail preview, so a client can render the tail while
-    /// fetching the whole blob on demand. Returns `None` when the tool is unknown to the buffer.
+    /// fetching the whole blob on demand. Once spilled, later chunks extend the stored blob itself
+    /// so its digest always addresses the complete output. Returns `None` when the tool is unknown
+    /// to the buffer.
     pub async fn push_tool_output(
         &mut self,
         tool_call_id: &str,
         chunk: &str,
     ) -> Result<Option<ServerEvent>, CoreError> {
-        let Some(existing) = self.active_tools.get_mut(tool_call_id) else {
-            return Ok(None);
+        let (final_output, previous_blob, mut preview) = {
+            let Some(existing) = self.active_tools.get_mut(tool_call_id) else {
+                return Ok(None);
+            };
+            (
+                !matches!(existing.status, ToolCallStatus::Running),
+                existing.blob_sha256.clone(),
+                existing.output_preview.take().unwrap_or_default(),
+            )
         };
-        let final_output = !matches!(existing.status, ToolCallStatus::Running);
-        let mut output = existing.output_preview.take().unwrap_or_default();
-        output.push_str(chunk);
+        preview.push_str(chunk);
 
         let threshold = self.limits.tool_blob_threshold;
-        let spilled = if output.len() > threshold {
-            Some(self.blob_store.put(output.as_bytes()).await?)
-        } else {
-            None
+        let spilled = match previous_blob {
+            // The in-memory field is only a head/tail preview, so re-accumulating from it after a
+            // spill would lose the middle and address an incomplete digest; append to the blob.
+            Some(previous) => Some(
+                self.append_to_chain(Some(previous), chunk.as_bytes())
+                    .await?,
+            ),
+            None if preview.len() > threshold => {
+                Some(self.blob_store.put(preview.as_bytes()).await?)
+            }
+            None => None,
         };
         let Some(progress) = self.active_tools.get_mut(tool_call_id) else {
             return Ok(None);
@@ -191,9 +205,10 @@ impl ActiveTurnBuffer {
         match spilled {
             Some(digest) => {
                 progress.blob_sha256 = Some(digest);
-                progress.output_preview = Some(head_tail_preview(&output, TOOL_PREVIEW_EDGE_BYTES));
+                progress.output_preview =
+                    Some(head_tail_preview(&preview, TOOL_PREVIEW_EDGE_BYTES));
             }
-            None => progress.output_preview = Some(output),
+            None => progress.output_preview = Some(preview),
         }
         let progress = progress.clone();
         if final_output {
@@ -205,6 +220,33 @@ impl ActiveTurnBuffer {
             turn_id: self.turn_id.clone(),
             progress,
         }))
+    }
+
+    /// Feed a completion-only output for a tool the buffer has no output for.
+    ///
+    /// Some adapters report a tool's result only in its terminal frame. Routing that result through
+    /// the normal accumulation path keeps the preview, and the spilled blob for a large result,
+    /// reachable; output already delivered through deltas is never duplicated. Returns the progress
+    /// event, or `None` when the tool already had output.
+    pub async fn push_completion_output(
+        &mut self,
+        tool_call_id: &str,
+        chunk: &str,
+    ) -> Result<Option<ServerEvent>, CoreError> {
+        let has_output = self.active_tools.get(tool_call_id).is_some_and(|progress| {
+            progress.blob_sha256.is_some()
+                || progress
+                    .output_preview
+                    .as_deref()
+                    .is_some_and(|preview| !preview.is_empty())
+        });
+        if has_output {
+            return Ok(None);
+        }
+        if !self.active_tools.contains_key(tool_call_id) {
+            self.tool_started(tool_call_id, "");
+        }
+        self.push_tool_output(tool_call_id, chunk).await
     }
 
     /// Record that a tool call reached a terminal status.

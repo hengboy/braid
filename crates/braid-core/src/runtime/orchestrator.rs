@@ -262,6 +262,22 @@ impl Outcome {
             error: None,
         }
     }
+
+    /// A command rejected as invalid without touching any state.
+    fn rejected(thread_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            thread_id: thread_id.into(),
+            events: Vec::new(),
+            data: json!({}),
+            actions: Vec::new(),
+            status: CommandStatus::Rejected,
+            error: Some(ErrorBody {
+                code: ErrorCode::InvalidRequest,
+                message: message.into(),
+                detail: None,
+            }),
+        }
+    }
 }
 
 /// The one loop that applies commands and provider events in arrival order.
@@ -337,12 +353,18 @@ impl Actor {
                     .await?
             }
             Command::ApprovalRespond {
+                thread_id,
                 approval_id,
                 decision,
-                ..
             } => {
-                self.plan_approval_respond(&mut transaction, &approval_id, decision, now)
-                    .await?
+                self.plan_approval_respond(
+                    &mut transaction,
+                    &thread_id,
+                    &approval_id,
+                    decision,
+                    now,
+                )
+                .await?
             }
             // These commands are served by the transport that owns the connection.
             Command::SessionHello(_) | Command::ThreadSubscribe(_) | Command::Unknown => Outcome {
@@ -528,6 +550,20 @@ impl Actor {
         params: MessageSubmitParams,
         now: i64,
     ) -> Result<Outcome, CoreError> {
+        if params.message.text.trim().is_empty() {
+            return Ok(Outcome {
+                thread_id: params.thread_id,
+                events: Vec::new(),
+                data: json!({}),
+                actions: Vec::new(),
+                status: CommandStatus::Rejected,
+                error: Some(ErrorBody {
+                    code: ErrorCode::ValidationFailed,
+                    message: "message text must not be empty".to_owned(),
+                    detail: None,
+                }),
+            });
+        }
         let thread = load_thread(transaction, &params.thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
@@ -811,6 +847,12 @@ impl Actor {
         let turn = load_turn(transaction, turn_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        if turn.thread_id != thread_id {
+            return Ok(Outcome::rejected(
+                thread_id,
+                format!("turn `{turn_id}` does not belong to thread `{thread_id}`"),
+            ));
+        }
         let mut outcome = Outcome::accepted(thread_id);
 
         if is_active(turn.status) {
@@ -905,6 +947,12 @@ impl Actor {
         let turn = load_turn(transaction, turn_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        if turn.thread_id != thread_id {
+            return Ok(Outcome::rejected(
+                thread_id,
+                format!("turn `{turn_id}` does not belong to thread `{thread_id}`"),
+            ));
+        }
         let mut outcome = Outcome::accepted(thread_id);
         if turn.status != TurnStatus::Queued {
             outcome.data = json!({ "turn_id": turn_id, "status": turn.status.as_str() });
@@ -991,6 +1039,7 @@ impl Actor {
     async fn plan_approval_respond(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
         approval_id: &str,
         decision: ApprovalDecision,
         now: i64,
@@ -998,6 +1047,12 @@ impl Actor {
         let mut approval = load_approval(transaction, approval_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        if approval.thread_id != thread_id {
+            return Ok(Outcome::rejected(
+                thread_id,
+                format!("approval `{approval_id}` does not belong to thread `{thread_id}`"),
+            ));
+        }
         if approval.status != ApprovalStatus::Pending {
             let mut outcome = Outcome::accepted(approval.thread_id.clone());
             outcome.status = CommandStatus::AlreadyAccepted;
@@ -1338,6 +1393,14 @@ impl Actor {
         };
         let (progress, checkpoint) = {
             let mut guard = buffer.lock().await;
+            if let Some(preview) = output_preview
+                .as_deref()
+                .filter(|preview| !preview.is_empty())
+            {
+                // An adapter may report a tool's result only in its terminal frame; route it
+                // through the buffer so the preview, and any spilled blob, reaches the client.
+                guard.push_completion_output(&tool_call_id, preview).await?;
+            }
             guard.tool_completed(&tool_call_id, status);
             let progress = guard
                 .snapshot()

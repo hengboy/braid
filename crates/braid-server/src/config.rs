@@ -35,11 +35,11 @@ impl ServerConfig {
         }
     }
 
-    /// Reject a non-loopback bind that has no credential and no active pairing flow.
+    /// Reject a non-loopback bind unless it is explicitly allowed, pairing is required or an
+    /// ephemeral credential from [`MEMORY_TOKEN_ENV`] is present.
     ///
-    /// A loopback listener is always valid. A remote one needs either an explicit opt-in, an
-    /// active pairing flow or an ephemeral credential from [`MEMORY_TOKEN_ENV`]; persisted device
-    /// tokens are checked by the server before it binds because that state lives in the database.
+    /// A loopback listener is always valid. Persisted device tokens are not consulted here;
+    /// the host entry point enforces credential existence before binding a listener.
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.bind.ip().is_loopback()
             || self.allow_non_loopback

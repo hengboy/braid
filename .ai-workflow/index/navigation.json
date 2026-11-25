@@ -243,7 +243,7 @@
     },
     {
       "id": "adapters",
-      "name": "Native Track A provider adapters",
+      "name": "Native L3 provider adapters",
       "aliases": ["adapters", "braid-adapters", "codex", "claude-cli", "provider-registry"],
       "module_root": "adapters",
       "entries": ["crates/braid-adapters/src/lib.rs"],

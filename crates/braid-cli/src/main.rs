@@ -117,14 +117,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         .context("load the host identity")?;
 
     let secrets = FileSecretStore::new(data_dir.join("secret"));
+    // A credential inherited from the environment belongs to this process only: it authorizes the
+    // current run and is never written into the data directory. The file remains a read fallback
+    // for an operator-supplied secret.
     let memory_token = match secret_file::environment_token() {
-        Some(token) => {
-            secrets
-                .set(secret_file::AUTH_TOKEN_KEY, &token)
-                .await
-                .context("persist the host credential")?;
-            Some(token)
-        }
+        Some(token) => Some(token),
         None => secrets
             .get(secret_file::AUTH_TOKEN_KEY)
             .await

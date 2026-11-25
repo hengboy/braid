@@ -10,7 +10,8 @@ use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::domain::{ApprovalStatus, ThreadStatus, TurnStatus};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
@@ -487,4 +488,272 @@ async fn sigkill_restart_reconciles_unfinished_turns() {
         .expect("thread survives restart");
     assert_eq!(thread.status, ThreadStatus::Interrupted);
     assert!(thread.queue_held, "recovery must hold the queue");
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .arg("-p")
+        .arg(pid.to_string())
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+async fn ws_connect(address: &str, token: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.expect("ws connect");
+    let request = format!(
+        "GET /ws/rpc HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: braid.v1, auth.{token}\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("ws handshake write");
+    let mut bytes = Vec::new();
+    let mut one = [0u8; 1];
+    loop {
+        stream.read_exact(&mut one).await.expect("ws handshake read");
+        bytes.push(one[0]);
+        if bytes.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let banner = String::from_utf8_lossy(&bytes);
+    assert!(banner.starts_with("HTTP/1.1 101"), "ws upgrade failed: {banner}");
+    assert!(banner.to_ascii_lowercase().contains("braid.v1"), "server must echo braid.v1");
+    stream
+}
+
+#[cfg(unix)]
+async fn ws_send(stream: &mut TcpStream, value: &Value) {
+    let payload = serde_json::to_vec(value).expect("rpc encode");
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x81);
+    match payload.len() {
+        0..=125 => frame.push(0x80 | payload.len() as u8),
+        126..=65535 => {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        _ => {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+    }
+    frame.extend_from_slice(&[0u8; 4]);
+    frame.extend_from_slice(&payload);
+    stream.write_all(&frame).await.expect("ws frame write");
+}
+
+#[cfg(unix)]
+async fn ws_read(stream: &mut TcpStream) -> Value {
+    loop {
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head).await.expect("ws frame header");
+        let opcode = head[0] & 0x0f;
+        let masked = head[1] & 0x80 != 0;
+        let mut len = (head[1] & 0x7f) as u64;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.expect("ws extended length");
+            len = u16::from_be_bytes(ext) as u64;
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await.expect("ws extended length");
+            len = u64::from_be_bytes(ext);
+        }
+        let mask = if masked {
+            let mut bytes = [0u8; 4];
+            stream.read_exact(&mut bytes).await.expect("ws mask");
+            bytes
+        } else {
+            [0u8; 4]
+        };
+        let mut payload = vec![0u8; len as usize];
+        stream.read_exact(&mut payload).await.expect("ws payload");
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+        if opcode != 0x1 {
+            continue;
+        }
+        return serde_json::from_slice(&payload).expect("ws json frame");
+    }
+}
+
+#[cfg(unix)]
+async fn ws_call(stream: &mut TcpStream, id: u64, method: &str, params: Value) -> Value {
+    ws_send(stream, &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await;
+    loop {
+        let frame = timeout(Duration::from_secs(10), ws_read(stream))
+            .await
+            .expect("rpc response timeout");
+        if frame.get("id").and_then(Value::as_u64) == Some(id) {
+            assert!(frame.get("error").is_none(), "rpc error: {frame}");
+            return frame.get("result").cloned().unwrap_or(Value::Null);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_terminates_active_turn_children() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().expect("temp HOME");
+    let bin = tempfile::tempdir().expect("temp bin");
+    let wrapper_pid_file = bin.path().join("wrapper.pid");
+    let child_pid_file = bin.path().join("child.pid");
+    let script = r#"#!/bin/sh
+case "$1" in
+  --version) echo 'codex 1.0.0-test'; exit 0 ;;
+  login) echo '{"loggedIn":true}'; exit 0 ;;
+  app-server)
+    echo $$ > "$BRAID_TEST_WRAPPER_PID"
+    /bin/sh -c 'echo $$ > "$1"; exec sleep 300' sh "$BRAID_TEST_CHILD_PID" &
+    while IFS= read -r line; do
+      case "$line" in
+        *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+        *'"method":"thread/start"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"test-thread","sessionId":"test-session"}}}' ;;
+      esac
+    done
+    ;;
+esac
+"#;
+    let wrapper = bin.path().join("codex");
+    std::fs::write(&wrapper, script).expect("write codex wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("make codex wrapper executable");
+
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (mut child, address, code) = spawn_serve_env(
+        home.path(),
+        &["--bind", "127.0.0.1:0", "--pair"],
+        &[
+            ("PATH", path.as_str()),
+            ("BRAID_TEST_WRAPPER_PID", wrapper_pid_file.to_str().expect("wrapper pid path")),
+            ("BRAID_TEST_CHILD_PID", child_pid_file.to_str().expect("child pid path")),
+        ],
+    )
+    .await;
+    let server_pid = child.id().expect("server pid");
+    let client = reqwest::Client::new();
+    let token = redeem(&client, &address, &code).await;
+
+    let project = client
+        .post(format!("http://{address}/api/projects"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "sigterm",
+            "root_path": home.path().to_string_lossy(),
+            "default_branch": "main",
+        }))
+        .send()
+        .await
+        .expect("create project")
+        .json::<Value>()
+        .await
+        .expect("project response");
+    let project_id = project["project_id"].as_str().expect("project id").to_owned();
+
+    let mut ws = ws_connect(&address, &token).await;
+    let thread = ws_call(
+        &mut ws,
+        1,
+        "thread.create",
+        json!({
+            "project_id": project_id,
+            "title": "SIGTERM cleanup",
+            "provider": "codex",
+            "model": "gpt-5-codex",
+            "reasoning_effort": null,
+            "permission_mode": "supervised",
+            "interaction_mode": "normal",
+        }),
+    )
+    .await;
+    let thread_id = thread["data"]["thread_id"].as_str().expect("thread id").to_owned();
+    let submitted = ws_call(
+        &mut ws,
+        2,
+        "message.submit",
+        json!({
+            "thread_id": thread_id,
+            "message": { "text": "stay alive", "attachments": [] },
+            "dispatch_mode": "start_immediately",
+            "delivery_intent": "auto",
+            "provider": null,
+            "model": null,
+            "reasoning_effort": null,
+        }),
+    )
+    .await;
+    assert_eq!(submitted["status"], "accepted", "turn submission must be accepted");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !child_pid_file.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let turns_diag: Value = client
+        .get(format!("http://{address}/api/threads/{thread_id}/turns"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("read turns")
+        .json()
+        .await
+        .expect("turns response");
+    assert!(
+        child_pid_file.exists(),
+        "codex wrapper must record its child pid; turns: {turns_diag}"
+    );
+    let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
+        .expect("codex wrapper must record its child pid")
+        .trim()
+        .parse()
+        .expect("numeric child pid");
+    assert!(process_alive(child_pid), "codex child must be alive before SIGTERM");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut active = false;
+    while Instant::now() < deadline {
+        let turns: Value = client
+            .get(format!("http://{address}/api/threads/{thread_id}/turns"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("read turns")
+            .json()
+            .await
+            .expect("turns response");
+        if turns["turns"].as_array().is_some_and(|list| {
+            list.iter().any(|turn| matches!(turn["status"].as_str().unwrap_or_default(), "preparing" | "running"))
+        }) {
+            active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(active, "turn must be active before SIGTERM");
+
+    kill(server_pid, libc::SIGTERM);
+    let reaper = tokio::spawn(async move { child.wait().await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !process_alive(server_pid) && !process_alive(child_pid) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = timeout(Duration::from_secs(2), reaper).await;
+    assert!(!process_alive(server_pid), "server must exit after SIGTERM");
+    assert!(!process_alive(child_pid), "codex child must be terminated with the host");
 }

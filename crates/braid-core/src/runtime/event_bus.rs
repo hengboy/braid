@@ -229,11 +229,6 @@ impl Subscription {
     }
 }
 
-/// Free-function form of [`Subscription::should_deliver`] for callers that prefer it.
-pub fn should_deliver(subscription: &Subscription, envelope: &EventEnvelope) -> bool {
-    subscription.should_deliver(envelope)
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }

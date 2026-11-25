@@ -874,3 +874,20 @@ async fn auth_required_marks_thread_and_emits_event() {
     assert!(events.iter().any(|e| matches!(e.event, ServerEvent::AuthRequired { .. })));
     rig.handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn empty_prompt_is_rejected_with_validation_error() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let response = rig.send("m-empty", "   ").await;
+    assert_eq!(response.status, CommandStatus::Rejected);
+    assert_eq!(
+        response
+            .error
+            .expect("rejection must carry a structured error")
+            .code,
+        braid_protocol::error::ErrorCode::ValidationFailed
+    );
+    assert!(rig.storage.list_turns(&rig.tid).await.expect("turns").is_empty());
+    assert_eq!(rig.provider.start_calls(), 0);
+    rig.handle.shutdown().await;
+}

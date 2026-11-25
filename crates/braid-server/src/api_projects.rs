@@ -30,7 +30,8 @@ const THREADS_SQL: &str = "SELECT COALESCE(json_group_array(json_object(\
      'interaction_mode', interaction_mode, \
      'queue_held', CASE WHEN queue_held <> 0 THEN json('true') ELSE json('false') END, \
      'last_event_seq', last_event_seq, 'updated_at', updated_at\
-     )), '[]') FROM (SELECT * FROM proj_threads ORDER BY updated_at DESC)";
+     )), '[]') FROM (SELECT * FROM proj_threads WHERE project_id = {project_id} \
+     ORDER BY updated_at DESC)";
 
 const TURNS_SQL: &str = "SELECT COALESCE(json_group_array(json_object(\
      'turn_id', turn_id, 'thread_id', thread_id, 'ordinal', ordinal, 'status', status, \
@@ -40,7 +41,7 @@ const TURNS_SQL: &str = "SELECT COALESCE(json_group_array(json_object(\
      'usage', CASE WHEN usage_json IS NULL THEN NULL ELSE json(usage_json) END, \
      'error_code', error_code, 'created_at', created_at, 'started_at', started_at, \
      'finished_at', finished_at\
-     )), '[]') FROM (SELECT * FROM proj_turns ORDER BY ordinal)";
+     )), '[]') FROM (SELECT * FROM proj_turns WHERE thread_id = {thread_id} ORDER BY ordinal)";
 
 /// List every registered project.
 pub(crate) async fn list_projects(
@@ -78,11 +79,8 @@ pub(crate) async fn list_threads(
     State(state): State<Arc<ServerState>>,
     Path(project_id): Path<String>,
 ) -> Result<Json<ThreadsResponse>, ApiError> {
-    let threads = load::<Thread>(&state, THREADS_SQL)
-        .await?
-        .into_iter()
-        .filter(|thread| thread.project_id == project_id)
-        .collect();
+    let sql = THREADS_SQL.replace("{project_id}", &sql_text(&project_id));
+    let threads = load::<Thread>(&state, &sql).await?;
     Ok(Json(ThreadsResponse { threads }))
 }
 
@@ -91,12 +89,17 @@ pub(crate) async fn list_turns(
     State(state): State<Arc<ServerState>>,
     Path(thread_id): Path<String>,
 ) -> Result<Json<TurnsResponse>, ApiError> {
-    let turns = load::<Turn>(&state, TURNS_SQL)
-        .await?
-        .into_iter()
-        .filter(|turn| turn.thread_id == thread_id)
-        .collect();
+    let sql = TURNS_SQL.replace("{thread_id}", &sql_text(&thread_id));
+    let turns = load::<Turn>(&state, &sql).await?;
     Ok(Json(TurnsResponse { turns }))
+}
+
+/// Quote `value` as a SQLite text literal, doubling any embedded quote.
+///
+/// The listing runs through a single JSON aggregate that takes no bound parameters, so the path
+/// segment reaches the query as a literal; quoting keeps it data instead of SQL.
+fn sql_text(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// Read and decode the single JSON array produced by one aggregate query.

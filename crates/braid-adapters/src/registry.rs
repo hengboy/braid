@@ -19,11 +19,6 @@ pub struct AdapterRegistry {
 }
 
 impl AdapterRegistry {
-    /// Creates an empty registry; `discover` adds the built-in adapters.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Creates a registry over explicitly registered adapters.
     pub fn with_providers(providers: Vec<Arc<dyn ProviderAdapter>>) -> Self {
         Self {

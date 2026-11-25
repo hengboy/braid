@@ -22,12 +22,12 @@ Braid 在一个工作台之后托管若干本机安装的编码智能体，该�
 - `src-tauri`（L5b）是轻量 Tauri 2 外壳：它在自行选择的回环端口上启动同一套内嵌 server，在进程内存中持有全新的 256 位令牌，在绑定前对账崩溃的 turn，通过 `keyring-core` 存储凭据，暴露四组原生 IPC（端点、目录与编辑器访问、窗口控制、托盘角标），并把构建好的 `dist/` 载入窗口。
 - 前端依次堆叠生成的 `packages/protocol-ts`（F1）、`packages/client-runtime`（F2：按宿主隔离的状态、RPC 与 HTTP 客户端）、`src/platform`（F3：环境边界）与 `src/`（F4：工作台 UI）。`client-runtime` 既不引入 React 也不引入 Tauri，所有 `@tauri-apps/*` 引入都留在 `src/platform/tauri-adapter.ts` 内。
 - 任何非法的 Braid crate 依赖边、L5 以下的 Tauri 依赖、跨 feature 的深层 UI 引入以及 Vercel AI SDK 依赖都会让 `scripts/verify-arch-boundaries.sh` 失败；生成绑定与 Rust 源码不一致会让 `scripts/verify-protocol-ts.sh` 失败。
-- 命令与读取走不同通道：所有状态变更经 WebSocket JSON-RPC 命令路径进入单一有界通道，由单一 actor 处理；分页读取、blob、健康检查与配对则走 `/api`。
+- 命令与读取走不同通道：所有状态变更经 WebSocket JSON-RPC 命令路径进入单一有界通道，由单一 actor 处理；投影读取、blob、健康检查与配对则走 `/api`。
 - WebSocket 握手校验浏览器 `Origin`，仅通过 `Sec-WebSocket-Protocol`（或同源会话 cookie）接受设备令牌，拒绝任何查询串，并且只回显 `braid.v1`。设备令牌仅以 SHA-256 摘要持久化，一次性配对码具备五分钟有效期、建议性文件锁、原子重命名与按地址退避，兑换为加固的会话 cookie。
 - SQLite 以 WAL 模式运行，一个写连接与四个读连接，承载 `0001_initial_schema.sql` 的十二张表：命令回执、事件日志、六个投影、checkpoint、附件、设备令牌与 outbox。
 - 长时间运行的 turn 至多被监督一次。`ActiveRunSupervisor` 拥有每个活动 turn，启动对账在监听器接受任何连接之前，用一个事务把每个未完成 turn 转为 `interrupted`；只有短小且幂等的副作用进入 `outbox_effects`，由 `OutboxWorker` 在可续租且有重试上限的租约下认领。
 - 运行中的 turn 在 `ActiveTurnBuffer` 中最多保留 4 MiB，超过 256 KiB 的工具输出与溢出文本写入 blob 存储，并保留 64 KiB 的尾部窗口；订阅者先挂接接收端，再读取水位、热快照与待决审批，因此重连只精确补放缺口。
-- Track A 适配器用 Rust 讲各 CLI 自己的协议：Codex `app-server` JSON-RPC 与 Claude Code `stream-json`，共享可执行文件发现、进程树回收与流式看门狗。
+- L3 Provider 适配层用 Rust 讲各 CLI 自己的协议：Codex `app-server` JSON-RPC 与 Claude Code `stream-json`，共享可执行文件发现、进程树回收与流式看门狗。
 - 工作台只构建一次到 `dist/`，由 `src-tauri/tauri.conf.json` 载入，也可由 `braid serve --web-dist` 以同源方式托管；平台边界为桌面宿主解析回环端点与原生窗口操作，因此不存在第二套前端产物。
 
 ## Alternatives considered
