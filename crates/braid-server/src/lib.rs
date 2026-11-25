@@ -1,0 +1,19 @@
+//! Axum host server: a JSON-RPC WebSocket control plane at `/ws/rpc`, an authenticated HTTP
+//! data plane under `/api`, and optional static hosting of a built web client.
+//!
+//! The crate is a transport layer only. Persistence, authentication, blob storage and turn
+//! scheduling stay in [`braid_core`]; this crate turns their APIs into the wire contract defined
+//! by [`braid_protocol`] and enforces the CSWSH, Origin, pairing and fail-closed binding rules.
+
+mod api_auth;
+mod api_blobs;
+mod api_health;
+mod api_projects;
+pub mod config;
+pub mod router;
+pub mod state;
+pub mod ws_rpc;
+
+pub use config::ServerConfig;
+pub use router::{ServerHandle, build_router, serve};
+pub use state::ServerState;

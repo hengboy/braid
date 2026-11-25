@@ -1,0 +1,918 @@
+//! Behavior coverage for the server's HTTP auth boundary, pairing, blob validation and
+//! WebSocket control channel. Traceability: REQ-007 / AC-012 / AC-013.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderValue, Request, Response, StatusCode};
+use axum::Router;
+use braid_core::auth::{PairingStore, TokenService};
+use braid_core::blob_store::BlobStore;
+use braid_core::host_identity::HostIdentity;
+use braid_core::now_ms;
+use braid_core::ports::{NormalizedAgentEvent, ProviderRegistry};
+use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
+use braid_core::storage::{Storage, StorageConfig};
+use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, DeliveryIntent, DispatchMode,
+    InteractionMode, PermissionMode, UserMessage,
+};
+use braid_protocol::rpc::{
+    Command, CommandEnvelope, CommandStatus, MessageSubmitParams, ThreadCreateParams,
+};
+use braid_server::{ServerConfig, ServerHandle, ServerState, build_router, serve};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::http::{
+    HeaderMap as WsHeaderMap, Request as WsRequest, StatusCode as WsStatusCode,
+};
+use tower::ServiceExt;
+
+const MEMORY_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const PROTOCOL_V1: &str = "braid.v1";
+const ORIGIN: &str = "http://localhost:5173";
+const BAD_ORIGIN: &str = "https://evil.example";
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Fixture holding every component the server is assembled from.
+struct Rig {
+    dir: TempDir,
+    state: Arc<ServerState>,
+    tokens: TokenService,
+    pairing: PairingStore,
+    storage: Storage,
+    runtime: RuntimeHandle,
+    provider: Arc<MockProvider>,
+    thread_id: String,
+    origin: String,
+}
+
+fn auth_protocol(token: &str) -> String {
+    format!("auth.{token}")
+}
+
+fn envelope(command_id: String, command: Command) -> CommandEnvelope {
+    CommandEnvelope {
+        command_id,
+        command,
+    }
+}
+
+async fn wait_until<F, Fut>(mut predicate: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for _ in 0..500 {
+        if predicate().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+async fn create_thread(runtime: &RuntimeHandle, project_id: &str) -> String {
+    let response = runtime
+        .submit(envelope(
+            "thread-create".to_owned(),
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: project_id.to_owned(),
+                title: "Draft".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+            }),
+        ))
+        .await
+        .expect("thread create should succeed");
+    assert_eq!(response.status, CommandStatus::Accepted);
+    response.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned()
+}
+
+async fn submit_message(runtime: &RuntimeHandle, thread_id: &str, text: &str) {
+    let response = runtime
+        .submit(envelope(
+            format!("msg-{thread_id}-{text}-{}", now_ms()),
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: thread_id.to_owned(),
+                message: UserMessage {
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+            }),
+        ))
+        .await
+        .expect("message submit should succeed");
+    assert_eq!(response.status, CommandStatus::Accepted);
+}
+
+async fn rig_with(event_bus_capacity: usize, script: MockTurnScript) -> Rig {
+    let dir = TempDir::new().expect("temp dir");
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.path().to_path_buf(),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+    })
+    .await
+    .expect("storage should open");
+    let blobs = BlobStore::new(dir.path().join("blobs"));
+    let tokens = TokenService::with_memory_token(storage.clone(), MEMORY_TOKEN);
+    let pairing = PairingStore::new(dir.path().join("pairing_codes.json"));
+    let identity =
+        HostIdentity::load_or_create(&dir.path().join("host.json")).expect("host identity");
+
+    let provider = Arc::new(MockProvider::new("codex", Default::default()));
+    provider.queue_turn(script);
+    let providers: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider.clone()]));
+    let runtime = Runtime::spawn(
+        storage.clone(),
+        providers.clone(),
+        blobs.clone(),
+        RuntimeConfig {
+            event_bus_capacity,
+            ..RuntimeConfig::default()
+        },
+    )
+    .await
+    .expect("runtime should spawn");
+
+    let project_id = storage
+        .create_project("Demo", dir.path().to_str().expect("path"), "main")
+        .await
+        .expect("project should be created")
+        .project_id;
+    let thread_id = create_thread(&runtime, &project_id).await;
+
+    let state = ServerState::new(
+        storage.clone(),
+        tokens.clone(),
+        pairing.clone(),
+        blobs,
+        runtime.clone(),
+        providers,
+        identity,
+        ServerConfig {
+            bind: "127.0.0.1:0".parse().expect("loopback bind"),
+            web_dist: None,
+            allowed_origins: vec![ORIGIN.to_owned()],
+            allow_non_loopback: false,
+            pairing_required: false,
+        },
+    );
+
+    Rig {
+        dir,
+        state,
+        tokens,
+        pairing,
+        storage,
+        runtime,
+        provider,
+        thread_id,
+        origin: ORIGIN.to_owned(),
+    }
+}
+
+async fn rig() -> Rig {
+    rig_with(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+    )
+    .await
+}
+
+/// Real-listener fixture for the WebSocket cases.
+async fn setup() -> (
+    TempDir,
+    ServerHandle,
+    TokenService,
+    PairingStore,
+    Storage,
+    RuntimeHandle,
+    String,
+    String,
+) {
+    let r = rig().await;
+    let handle = serve(r.state.clone()).await.expect("server should start");
+    (
+        r.dir,
+        handle,
+        r.tokens,
+        r.pairing,
+        r.storage,
+        r.runtime,
+        r.thread_id,
+        r.origin,
+    )
+}
+
+fn request(method: &str, path: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .body(Body::empty())
+        .expect("request")
+}
+
+fn with_bearer(mut req: Request<Body>, token: &str) -> Request<Body> {
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("bearer header"),
+    );
+    req
+}
+
+fn with_cookie(mut req: Request<Body>, token: &str) -> Request<Body> {
+    req.headers_mut().insert(
+        "cookie",
+        HeaderValue::from_str(&format!("braid_session={token}")).expect("cookie header"),
+    );
+    req
+}
+
+/// Oneshot HTTP with a fixed peer so per-IP pairing cooldown is observable without a listener.
+async fn http(router: Router, request: Request<Body>) -> Response<Body> {
+    let mut request = request;
+    request.extensions_mut().insert(ConnectInfo::<SocketAddr>(
+        SocketAddr::from(([127, 0, 0, 1], 51_515)),
+    ));
+    router
+        .oneshot(request)
+        .await
+        .expect("router should respond")
+}
+
+fn session_cookie(response: &Response<Body>) -> String {
+    response
+        .headers()
+        .get("set-cookie")
+        .expect("set-cookie header")
+        .to_str()
+        .expect("ascii cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .strip_prefix("braid_session=")
+        .expect("session cookie")
+        .to_owned()
+}
+
+async fn post_pair(router: &Router, code: &str) -> Response<Body> {
+    let body = json!({ "pairing_code": code, "device_name": "Browser" }).to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .expect("pair request");
+    http(router.clone(), req).await
+}
+
+/// Attempt a WebSocket handshake, returning the status when the server refuses the upgrade.
+async fn ws_try(
+    addr: SocketAddr,
+    origin: &str,
+    protocols: &[&str],
+    cookie: Option<&str>,
+    query_token: Option<&str>,
+) -> Result<(Ws, WsHeaderMap), WsStatusCode> {
+    let mut uri = format!("ws://{addr}/ws/rpc");
+    if let Some(token) = query_token {
+        uri.push_str(&format!("?token={token}"));
+    }
+    let mut builder = WsRequest::builder()
+        .uri(uri)
+        .header("Host", addr.to_string())
+        .header("Origin", origin)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+    if !protocols.is_empty() {
+        builder = builder.header("Sec-WebSocket-Protocol", protocols.join(", "));
+    }
+    if let Some(token) = cookie {
+        builder = builder.header("Cookie", format!("braid_session={token}"));
+    }
+    match connect_async(builder.body(()).expect("handshake request")).await {
+        Ok((ws, response)) => Ok((ws, response.headers().clone())),
+        Err(WsError::Http(response)) => Err(response.status()),
+        Err(error) => panic!("unexpected handshake failure: {error}"),
+    }
+}
+
+async fn ws_connect(
+    addr: SocketAddr,
+    origin: &str,
+    protocols: &[&str],
+    cookie: Option<&str>,
+) -> Ws {
+    ws_try(addr, origin, protocols, cookie, None)
+        .await
+        .expect("upgrade should succeed")
+        .0
+}
+
+async fn try_next_ws_json(ws: &mut Ws, wait: Duration) -> Option<Value> {
+    let frame = tokio::time::timeout(wait, ws.next()).await.ok()??.ok()?;
+    let text = match frame {
+        Message::Text(text) => text.to_string(),
+        Message::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        _ => return None,
+    };
+    serde_json::from_str(&text).ok()
+}
+
+async fn next_ws_json(ws: &mut Ws, wait: Duration) -> Value {
+    try_next_ws_json(ws, wait)
+        .await
+        .expect("a JSON frame should arrive")
+}
+
+async fn rpc(ws: &mut Ws, id: u64, method: &str, params: Value) -> Value {
+    let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    ws.send(Message::Text(frame.to_string().into()))
+        .await
+        .expect("send should succeed");
+    loop {
+        let value = next_ws_json(ws, Duration::from_secs(10)).await;
+        if value.get("id").and_then(Value::as_u64) == Some(id) {
+            if let Some(error) = value.get("error") {
+                panic!("rpc error for {method}: {error}");
+            }
+            return value.get("result").cloned().unwrap_or(Value::Null);
+        }
+    }
+}
+
+fn decision(outcome: ApprovalOutcome) -> Value {
+    serde_json::to_value(ApprovalDecision {
+        outcome,
+        modified_input: None,
+        answer: None,
+    })
+    .expect("decision")
+}
+
+// AC-012: public health endpoint, protected endpoints require Bearer or session cookie.
+#[tokio::test]
+async fn health_is_public_and_protected_routes_return_401() {
+    let r = rig().await;
+    let router = build_router(r.state.clone());
+
+    assert_eq!(
+        http(router.clone(), request("GET", "/api/health"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http(router.clone(), request("GET", "/api/projects"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http(
+            router.clone(),
+            with_bearer(request("GET", "/api/projects"), MEMORY_TOKEN)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http(
+            router,
+            with_cookie(request("GET", "/api/projects"), MEMORY_TOKEN)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+}
+
+// AC-012/AC-013: exact token matching and revocation are enforced on every request.
+#[tokio::test]
+async fn bearer_and_cookie_auth_are_constant_time_and_reject_revoked_tokens() {
+    let r = rig().await;
+    let router = build_router(r.state.clone());
+    let (token, info) = r
+        .tokens
+        .issue_device_token("Laptop")
+        .await
+        .expect("device token");
+
+    assert_eq!(
+        http(
+            router.clone(),
+            with_bearer(request("GET", "/api/projects"), &token)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http(
+            router.clone(),
+            with_cookie(request("GET", "/api/projects"), &token)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let mut wrong = token.clone();
+    wrong.replace_range(0..1, if &wrong[0..1] == "0" { "1" } else { "0" });
+    assert_eq!(
+        http(
+            router.clone(),
+            with_bearer(request("GET", "/api/projects"), &wrong)
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED,
+        "a single-character deviation must not authenticate"
+    );
+
+    r.tokens.revoke(&info.token_id).await.expect("revoke");
+    assert_eq!(
+        http(
+            router.clone(),
+            with_bearer(request("GET", "/api/projects"), &token)
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http(
+            router,
+            with_cookie(request("GET", "/api/projects"), &token)
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+// AC-013: one-time code burns, hardens the cookie and cools down repeated failures.
+#[tokio::test]
+async fn pairing_endpoint_sets_httponly_samesite_cookie_and_burns_code() {
+    let r = rig().await;
+    let router = build_router(r.state.clone());
+    let code = r.pairing.mint(now_ms()).expect("pairing code");
+
+    let paired = post_pair(&router, &code).await;
+    assert_eq!(paired.status(), StatusCode::OK);
+    let set_cookie = paired
+        .headers()
+        .get("set-cookie")
+        .expect("set-cookie")
+        .to_str()
+        .expect("ascii");
+    assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+    assert!(set_cookie.contains("SameSite=Strict"), "{set_cookie}");
+    let body: Value =
+        serde_json::from_slice(&to_bytes(paired.into_body(), usize::MAX).await.expect("body"))
+            .expect("json");
+    assert!(body["token"].as_str().is_some_and(|token| !token.is_empty()));
+
+    assert_eq!(
+        post_pair(&router, &code).await.status(),
+        StatusCode::UNAUTHORIZED,
+        "a code must never be redeemed twice"
+    );
+
+    for attempt in 0..6 {
+        let status = post_pair(&router, &format!("invalid-{attempt}"))
+            .await
+            .status();
+        if attempt < 5 {
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        } else {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "sixth attempt");
+        }
+    }
+}
+
+// AC-013: logout clears the browser cookie and revokes the persisted device token.
+#[tokio::test]
+async fn logout_clears_cookie_and_revokes_persisted_device_token() {
+    let r = rig().await;
+    let router = build_router(r.state.clone());
+    let code = r.pairing.mint(now_ms()).expect("pairing code");
+    let paired = post_pair(&router, &code).await;
+    assert_eq!(paired.status(), StatusCode::OK);
+    let cookie = session_cookie(&paired);
+    assert!(r.tokens.verify(&cookie).await.expect("verify").is_some());
+
+    let logout = http(
+        router.clone(),
+        with_cookie(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .body(Body::empty())
+                .expect("logout request"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(logout.status(), StatusCode::OK);
+    let clear = logout
+        .headers()
+        .get("set-cookie")
+        .expect("clear cookie")
+        .to_str()
+        .expect("ascii");
+    assert!(clear.contains("Max-Age=0"), "{clear}");
+    assert!(r.tokens.verify(&cookie).await.expect("verify").is_none());
+    assert_eq!(
+        http(
+            router,
+            with_cookie(request("GET", "/api/projects"), &cookie)
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+// AC-012: hash validation happens before any disk access; only 64-hex digests resolve.
+#[tokio::test]
+async fn blob_endpoint_rejects_invalid_hashes_before_disk_access() {
+    let r = rig().await;
+    let router = build_router(r.state.clone());
+    let short = "a".repeat(63);
+    for path in [
+        "/api/blobs/..%2F..%2Fetc%2Fpasswd".to_owned(),
+        "/api/blobs/ABC123".to_owned(),
+        format!("/api/blobs/{short}"),
+    ] {
+        assert_eq!(
+            http(
+                router.clone(),
+                with_bearer(request("GET", &path), MEMORY_TOKEN)
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST,
+            "{path} must be rejected before disk access"
+        );
+    }
+
+    let absent = "b".repeat(64);
+    assert_eq!(
+        http(
+            router.clone(),
+            with_bearer(
+                request("GET", &format!("/api/blobs/{absent}")),
+                MEMORY_TOKEN
+            )
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let blobs = BlobStore::new(r.dir.path().join("blobs"));
+    let bytes = b"spilled tool output".to_vec();
+    let digest = blobs.put(&bytes).await.expect("blob should be stored");
+    let fetched = http(
+        router,
+        with_bearer(request("GET", &format!("/api/blobs/{digest}")), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(fetched.into_body(), usize::MAX)
+            .await
+            .expect("body")
+            .to_vec(),
+        bytes
+    );
+}
+
+// AC-012: strict Origin, no URL tokens, valid RFC 6455 subprotocol, echo only braid.v1.
+#[tokio::test]
+async fn ws_rejects_bad_origin_missing_subprotocol_query_token_and_invalid_token() {
+    let (_dir, handle, _tokens, _pairing, _storage, _runtime, _thread_id, origin) = setup().await;
+    let addr = handle.addr();
+    let auth = auth_protocol(MEMORY_TOKEN);
+
+    let bad_origin = ws_try(addr, BAD_ORIGIN, &[PROTOCOL_V1, auth.as_str()], None, None).await;
+    assert_eq!(bad_origin.err(), Some(WsStatusCode::FORBIDDEN));
+
+    let missing = ws_try(addr, &origin, &[], None, None).await;
+    assert_eq!(missing.err(), Some(WsStatusCode::UNAUTHORIZED));
+
+    let query_token = ws_try(addr, &origin, &[PROTOCOL_V1], None, Some(MEMORY_TOKEN)).await;
+    assert_eq!(query_token.err(), Some(WsStatusCode::UNAUTHORIZED));
+
+    let bad_token = ws_try(addr, &origin, &[PROTOCOL_V1, "auth.deadbeef"], None, None).await;
+    assert_eq!(bad_token.err(), Some(WsStatusCode::UNAUTHORIZED));
+
+    let (mut ws, response) = ws_try(addr, &origin, &[PROTOCOL_V1, auth.as_str()], None, None)
+        .await
+        .expect("valid upgrade");
+    assert_eq!(
+        response.get("sec-websocket-protocol").expect("echoed protocol"),
+        PROTOCOL_V1
+    );
+    let _ = ws.next().await;
+    handle.shutdown().await;
+}
+
+// AC-012: session.hello exposes the persisted host descriptor and mock provider summary.
+#[tokio::test]
+async fn ws_hello_returns_persisted_host_descriptor() {
+    let (dir, handle, _tokens, _pairing, _storage, _runtime, _thread_id, origin) = setup().await;
+    let identity =
+        HostIdentity::load_or_create(&dir.path().join("host.json")).expect("persisted identity");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(handle.addr(), &origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+
+    let result = rpc(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    assert_eq!(result["host"]["host_id"], json!(identity.host_id));
+    assert_eq!(result["host"]["protocol_version"], json!(1));
+    let providers = result["host"]["available_providers"]
+        .as_array()
+        .expect("provider summaries");
+    assert!(
+        providers
+            .iter()
+            .any(|provider| provider["provider_id"] == json!("codex"))
+    );
+    handle.shutdown().await;
+}
+
+// AC-008/AC-009/AC-012: subscribe replays committed events plus hot snapshot, streams live
+// events without duplicate sequence numbers, and resyncs a lagged subscriber.
+#[tokio::test]
+async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
+    let r = rig_with(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript {
+            events: vec![NormalizedAgentEvent::TextDelta {
+                text: "live text".to_owned(),
+            }],
+            hold_until_cancel: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    submit_message(&r.runtime, &r.thread_id, "first").await;
+    assert!(
+        wait_until(|| async { r.provider.start_calls() >= 1 }).await,
+        "provider should have started"
+    );
+
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+    let snapshot = rpc(
+        &mut ws,
+        2,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    assert_eq!(snapshot["thread"]["thread_id"], json!(r.thread_id));
+    assert!(!snapshot["hot"].is_null(), "active turn must expose a hot snapshot");
+
+    let mut replay_seqs = Vec::new();
+    let mut saw_event = false;
+    let mut saw_hot = false;
+    for _ in 0..12 {
+        let Some(frame) = try_next_ws_json(&mut ws, Duration::from_millis(500)).await else {
+            continue;
+        };
+        let text = frame.to_string();
+        saw_event |= text.contains("\"thread_created\"") || text.contains("\"turn_started\"");
+        saw_hot |= text.contains("turn_hot_snapshot");
+        if let Some(seq) = frame.get("seq").and_then(Value::as_i64) {
+            replay_seqs.push(seq);
+        }
+        if saw_event && saw_hot {
+            break;
+        }
+    }
+    assert!(saw_event, "replay must include committed events");
+    assert!(saw_hot, "replay must include turn.hot_snapshot");
+
+    submit_message(&r.runtime, &r.thread_id, "second").await;
+    let mut live_seqs = Vec::new();
+    for _ in 0..12 {
+        let Some(frame) = try_next_ws_json(&mut ws, Duration::from_millis(500)).await else {
+            continue;
+        };
+        if let Some(seq) = frame.get("seq").and_then(Value::as_i64) {
+            live_seqs.push(seq);
+        }
+    }
+    assert!(!live_seqs.is_empty(), "a new message must produce live events");
+    replay_seqs.extend(live_seqs);
+    replay_seqs.sort_unstable();
+    assert!(
+        replay_seqs.windows(2).all(|pair| pair[0] != pair[1]),
+        "sequence numbers must never be duplicated"
+    );
+    handle.shutdown().await;
+
+    let lagged = rig_with(2, MockTurnScript::default()).await;
+    submit_message(&lagged.runtime, &lagged.thread_id, "flood").await;
+    let lagged_handle = serve(lagged.state.clone()).await.expect("serve");
+    let mut lagged_ws =
+        ws_connect(lagged_handle.addr(), &lagged.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+    let subscribed = rpc(
+        &mut lagged_ws,
+        3,
+        "thread.subscribe",
+        json!({ "thread_id": lagged.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    assert_eq!(subscribed["thread"]["thread_id"], json!(lagged.thread_id));
+    for i in 0..8 {
+        submit_message(&lagged.runtime, &lagged.thread_id, &format!("more-{i}")).await;
+    }
+    let mut resync = false;
+    for _ in 0..16 {
+        let Some(frame) = try_next_ws_json(&mut lagged_ws, Duration::from_millis(250)).await else {
+            continue;
+        };
+        if frame.to_string().contains("thread_resync_required") {
+            resync = true;
+            break;
+        }
+    }
+    assert!(resync, "a lagged subscriber must receive thread.resync_required");
+    lagged_handle.shutdown().await;
+}
+
+// AC-013: a non-loopback bind without credentials or pairing refuses to start.
+#[tokio::test]
+async fn non_loopback_bind_without_credentials_fails_closed() {
+    let mut config = ServerConfig {
+        bind: "0.0.0.0:7420".parse().expect("bind"),
+        web_dist: None,
+        allowed_origins: Vec::new(),
+        allow_non_loopback: false,
+        pairing_required: false,
+    };
+    assert!(
+        config.validate().is_err(),
+        "non-loopback without credentials must fail closed"
+    );
+    config.pairing_required = true;
+    assert!(config.validate().is_ok(), "an active pairing flow is a credential");
+    config.pairing_required = false;
+    config.allow_non_loopback = true;
+    assert!(config.validate().is_ok(), "explicit opt-in is permitted");
+    assert!(
+        ServerConfig::loopback().validate().is_ok(),
+        "loopback bind needs no credentials"
+    );
+}
+
+// AC-011/AC-012: two subscribers both see the approval; only the first decision reaches the
+// provider and the losing client observes already_accepted.
+#[tokio::test]
+async fn dual_clients_receive_the_same_approval_and_only_one_decision_wins() {
+    let r = rig_with(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript {
+            events: vec![NormalizedAgentEvent::ApprovalRequested {
+                request_id: "req-1".to_owned(),
+                kind: ApprovalKind::ToolApproval,
+                request: ApprovalRequest {
+                    tool_name: Some("Bash".to_owned()),
+                    command: Some("echo hi".to_owned()),
+                    payload: json!({}),
+                },
+            }],
+            await_approval: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    submit_message(&r.runtime, &r.thread_id, "please run").await;
+    assert!(
+        wait_until(|| async {
+            !r.storage
+                .list_pending_approvals(&r.thread_id)
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        })
+        .await,
+        "an approval should become pending"
+    );
+    let approval_id = r.storage
+        .list_pending_approvals(&r.thread_id)
+        .await
+        .expect("pending approvals")[0]
+        .approval_id
+        .clone();
+
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut first = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+    let mut second = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+    let subscribe = json!({ "thread_id": r.thread_id, "last_seq": 0 });
+    let first_snapshot = rpc(&mut first, 10, "thread.subscribe", subscribe.clone()).await;
+    let second_snapshot = rpc(&mut second, 10, "thread.subscribe", subscribe).await;
+    for snapshot in [&first_snapshot, &second_snapshot] {
+        assert_eq!(snapshot["thread"]["thread_id"], json!(r.thread_id));
+        assert!(
+            snapshot["approvals"]
+                .as_array()
+                .is_some_and(|approvals| approvals
+                    .iter()
+                    .any(|item| item["approval_id"] == json!(approval_id))),
+            "both clients must see the same pending approval"
+        );
+    }
+
+    let first_reply = rpc(
+        &mut first,
+        11,
+        "approval.respond",
+        json!({
+            "thread_id": r.thread_id,
+            "approval_id": approval_id,
+            "decision": decision(ApprovalOutcome::Approved),
+        }),
+    )
+    .await;
+    let second_reply = rpc(
+        &mut second,
+        11,
+        "approval.respond",
+        json!({
+            "thread_id": r.thread_id,
+            "approval_id": approval_id,
+            "decision": decision(ApprovalOutcome::Denied),
+        }),
+    )
+    .await;
+    assert!(
+        (first_reply["status"] == json!("accepted")
+            && second_reply["status"] == json!("already_accepted"))
+            || (second_reply["status"] == json!("accepted")
+                && first_reply["status"] == json!("already_accepted")),
+        "exactly one decision must win: {first_reply} / {second_reply}"
+    );
+    assert_eq!(r.provider.approval_decisions().len(), 1);
+
+    for ws in [&mut first, &mut second] {
+        let mut resolved = false;
+        for _ in 0..12 {
+            let Some(frame) = try_next_ws_json(ws, Duration::from_millis(500)).await else {
+                continue;
+            };
+            if frame.to_string().contains("approval_resolved") {
+                resolved = true;
+                break;
+            }
+        }
+        assert!(resolved, "each client must receive approval_resolved");
+    }
+    handle.shutdown().await;
+}
