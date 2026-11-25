@@ -5,8 +5,10 @@ export type PlatformMode = "tauri" | "web";
 export type WindowControlAction = "minimize" | "maximize" | "close";
 
 /**
- * Endpoint of the local host. The token is held in memory by the caller and
- * never written to persistent browser storage.
+ * Connection info for the local host, as the workbench consumes it. Adapters
+ * translate their environment's own endpoint shape into these fields. The
+ * token is held in memory by the caller and never written to persistent
+ * browser storage.
  */
 export type LocalHostEndpoint = {
   base_url: string;
