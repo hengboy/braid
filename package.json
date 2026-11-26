@@ -9,6 +9,10 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e": "node scripts/verify-browser-e2e.js",
+    "verify": "node scripts/verify.js",
+    "verify:fast": "node scripts/verify.js --fast",
+    "verify:diff": "node scripts/verify.js --diff",
+    "hooks:install": "git config core.hooksPath .githooks",
     "typecheck": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json",
     "lint": "biome check ."
   },
