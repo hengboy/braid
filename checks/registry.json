@@ -45,6 +45,39 @@
       "review_by": "2027-11-26"
     },
     {
+      "id": "check-registry",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-registry.js"],
+      "covers": "Registry metadata, fixture ownership, review and freeze dates and the single CI gate step",
+      "blind": "Does not run registered checks or inspect their behavior.",
+      "owner": "backend",
+      "invariant": "Every registered check declares complete metadata, owns its fixture and stays within its review date.",
+      "review_by": "2027-11-26"
+    },
+    {
+      "id": "check-suite",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-suite.js"],
+      "covers": "Fixture directions for rule checks and the recorded incident corpus",
+      "blind": "Cannot see a defect that no fixture or incident reproduces.",
+      "owner": "backend",
+      "invariant": "Every active rule reports both directions and every incident produces its expected findings.",
+      "review_by": "2027-11-26"
+    },
+    {
+      "id": "check-unit-tests",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "--test", "checks/tests"],
+      "covers": "Runner, changed-file selection and registry validation unit tests",
+      "blind": "Does not execute the registered gate commands or the browser end-to-end suite.",
+      "owner": "backend",
+      "invariant": "Every test file under checks/tests passes under the Node test runner.",
+      "review_by": "2027-11-26"
+    },
+    {
       "id": "rust-clippy",
       "kind": "command",
       "tier": "full",

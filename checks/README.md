@@ -131,24 +131,127 @@ command is never spawned and its rule module is never imported. Freezing is an
 escape hatch for a known-broken check, not a pass: the metadata gate rejects an
 expired freeze.
 
+## Metadata validation
+
+`node scripts/check-registry.js [--today YYYY-MM-DD]` validates
+`checks/registry.json`, the fixture directories under `checks/fixtures/` and
+`.github/workflows/ci.yml` without running any check. `--today` supplies the
+UTC comparison date and defaults to the current UTC date.
+
+It rejects:
+
+- a missing `id`, `kind`, `tier`, `covers`, `blind`, `owner`, `invariant` or
+  `review_by` field, and a malformed command or module;
+- a duplicate check identifier;
+- a `review_by` or `frozen_until` value that is not a valid `YYYY-MM-DD` date,
+  or that falls before the supplied UTC today;
+- a command or rule module that re-enters `scripts/verify.js` or `pnpm verify`;
+- a fixture directory with no registered check, and a rule check with no
+  fixture directory;
+- CI text without exactly one `run: pnpm verify` step, or with any other direct
+  gate command such as `cargo test|clippy|fmt`,
+  `pnpm test|build|typecheck|lint`, `biome`, `scripts/verify-*`,
+  `node scripts/verify.js` or `node --test`.
+
+Every problem prints one line naming the check id (or `registry`) and the field.
+Exit `0` is clean, `1` reports at least one metadata problem and `2` marks an
+invalid invocation.
+
+## Fixture self-tests
+
+`node scripts/check-suite.js` exercises the checks themselves. A fixture case
+file lives at `checks/fixtures/<check-id>/cases.json`:
+
+```json
+{
+  "cases": [
+    {
+      "name": "disallowed dependency fails",
+      "files": { "crates/braid-protocol/Cargo.toml": "...content..." },
+      "argv": ["bash", "{{root}}/scripts/verify-arch-boundaries.sh", "--root", "{{case}}"],
+      "expect": { "exit": 1 }
+    }
+  ]
+}
+```
+
+`files` maps a relative path to full content and is materialized in a fresh
+temporary directory per case. A command check runs `argv`, or its registered
+`command` when `argv` is absent, with the case directory as the working
+directory and `{{root}}` (project root) and `{{case}}` (case directory)
+expanded in every argument. A rule check is imported from the project root and
+called with `{ root: caseDirectory, changedFiles: changed ?? null }`; its
+findings are collected from `findings[].code`, and a bare string finding is
+accepted.
+
+A case passes only when every declared expectation matches exactly. `expect.exit`
+compares the exit code; `expect.findings` compares the finding-code multiset
+after sorting both lists, so a duplicated code must be declared as often as it
+is produced. A mismatch fails the run with a line naming
+`<check id> / <case name>`.
+
+Every active rule check needs at least one case with a non-empty expected
+finding list and one case with an empty list; otherwise the suite fails naming
+the check. A frozen check is reported `FROZEN` and its cases are not run. A
+malformed `cases.json` or an unknown fixture directory also fails with a clear
+line.
+
+## Incident corpus
+
+`checks/incidents/<date>-<slug>/case.json` records an escaped defect and the
+check that must catch it:
+
+```json
+{
+  "name": "unregistered native IPC command",
+  "check": "tauri-command-registry",
+  "files": { "src/features/example/view.tsx": "invoke(\"missing_command\");\n" },
+  "changed": ["src/features/example/view.tsx"],
+  "expect": { "findings": ["missing-command"] }
+}
+```
+
+The suite materializes the files, runs the target check the same way as a
+fixture case and requires every listed finding code to appear with the expected
+multiplicity. A missing finding fails with a line naming the check and the
+incident. A frozen target check is reported as frozen and does not fail the
+suite. See `checks/incidents/README.md` for when to record one.
+
+The suite exits `0` when every executed case, rule direction and incident
+matches and `1` on any mismatch, malformed input or unknown check; it always
+prints a final summary.
+
+## Architecture check root
+
+`bash scripts/verify-arch-boundaries.sh [--strict-final] [--root <dir>]`
+validates the repository by default. `--root <dir>` validates the given
+directory instead, which lets a fixture exercise the real script against a
+synthetic tree; it is mutually exclusive with `--strict-final`. An unknown
+argument or a missing `--root` value exits `2`.
+
 ## Layout
 
 ```text
 checks/
   registry.json              registered checks and their metadata
   README.md                  this document
-  tests/                     Node unit and behavior tests for the runner and rules
-  fixtures/<check-id>/cases.json   per-rule good and bad cases (self-test suite)
+  tests/                     Node unit and behavior tests for the runner, diff scope and metadata validator
+  fixtures/<check-id>/cases.json   per-check good and bad cases (self-test suite)
   incidents/<date>-<slug>/case.json  escaped defects the checks must catch
+  incidents/README.md        incident format and recording policy
   rules/<name>.js            diff-aware rule modules
 scripts/
   verify.js                  the runner
+  check-registry.js          registry, fixture and CI metadata validator
+  check-suite.js             fixture and incident self-test suite
   lib/changed.js             pure changed-file helpers
   lib/output.js              pure output-bounding helpers
 ```
 
 Fixtures and incidents are consumed by the self-test suite. Every active rule
-needs a case that must find a violation and a case that must stay clean.
+needs a case that must find a violation and a case that must stay clean. The
+fast tier registers `check-registry`, `check-suite` and `check-unit-tests`, so
+`pnpm verify:fast` validates the check library itself.
 
 ## Adding a check
 
@@ -158,7 +261,8 @@ needs a case that must find a violation and a case that must stay clean.
    regeneration in the full tier.
 3. Declare the blind spot honestly. A broad claim that cannot fail is worse
    than a narrow check with a named gap.
-4. Add a fixture with a failing and a passing case for a new rule.
+4. Add a fixture with a failing and a passing case for a new rule, and for a
+   command check when the command accepts an isolated root.
 5. Set `review_by` no further out than the next annual review.
 6. Run `pnpm verify:fast` and `pnpm verify`.
 

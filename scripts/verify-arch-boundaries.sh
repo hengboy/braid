@@ -1,18 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
-
 strict_final=0
-for arg in "$@"; do
-  case "$arg" in
-    --strict-final) strict_final=1 ;;
+root_dir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --strict-final)
+      strict_final=1
+      shift
+      ;;
+    --root)
+      if [ "$#" -lt 2 ] || [ "${2#--}" != "$2" ]; then
+        echo "verify-arch-boundaries: --root requires a directory" >&2
+        exit 2
+      fi
+      root_dir=$2
+      shift 2
+      ;;
     *)
-      echo "verify-arch-boundaries: unknown argument: $arg" >&2
+      echo "verify-arch-boundaries: unknown argument: $1" >&2
       exit 2
       ;;
   esac
 done
+
+if [ "$strict_final" -eq 1 ] && [ -n "$root_dir" ]; then
+  echo "verify-arch-boundaries: --strict-final and --root are mutually exclusive" >&2
+  exit 2
+fi
+
+if [ -n "$root_dir" ]; then
+  if [ ! -d "$root_dir" ]; then
+    echo "verify-arch-boundaries: --root is not a directory: $root_dir" >&2
+    exit 2
+  fi
+  cd "$root_dir"
+else
+  cd "$(dirname "$0")/.."
+fi
 
 failures=0
 fail() {

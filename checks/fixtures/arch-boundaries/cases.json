@@ -1,0 +1,30 @@
+{
+  "cases": [
+    {
+      "name": "braid-core dependency in braid-protocol fails",
+      "files": {
+        "crates/braid-protocol/Cargo.toml": "[package]\nname = \"braid-protocol\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbraid-core = { path = \"../braid-core\" }\n"
+      },
+      "argv": [
+        "bash",
+        "{{root}}/scripts/verify-arch-boundaries.sh",
+        "--root",
+        "{{case}}"
+      ],
+      "expect": { "exit": 1 }
+    },
+    {
+      "name": "zero braid dependencies passes",
+      "files": {
+        "crates/braid-protocol/Cargo.toml": "[package]\nname = \"braid-protocol\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n"
+      },
+      "argv": [
+        "bash",
+        "{{root}}/scripts/verify-arch-boundaries.sh",
+        "--root",
+        "{{case}}"
+      ],
+      "expect": { "exit": 0 }
+    }
+  ]
+}
