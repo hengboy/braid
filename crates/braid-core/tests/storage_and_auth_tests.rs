@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use braid_core::auth::{AuthContext, PairingStore, TokenService};
+use braid_core::auth::{AuthContext, AuthTokenInfo, PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::config::HostConfig;
 use braid_core::error::CoreError;
@@ -458,6 +458,171 @@ async fn revoked_device_tokens_are_rejected_immediately() {
     assert!(
         listed[0].revoked_at.is_some(),
         "revocation timestamp must be set"
+    );
+}
+
+async fn seed_last_used_at(storage: &Storage, token_id: &str, value: i64) {
+    let affected = storage
+        .execute_write(&format!(
+            "UPDATE auth_tokens SET last_used_at = {value} WHERE token_id = {}",
+            sql_text(token_id)
+        ))
+        .await
+        .expect("seed last_used_at");
+    assert_eq!(affected, 1, "the issued token must exist");
+}
+
+fn listed_last_used_at(tokens: &[AuthTokenInfo], token_id: &str) -> Option<i64> {
+    tokens
+        .iter()
+        .find(|token| token.token_id == token_id)
+        .unwrap_or_else(|| panic!("token {token_id} must be listed"))
+        .last_used_at
+}
+
+#[tokio::test]
+async fn invalid_tokens_never_block_on_the_write_pool() {
+    // REQ-002 / AC-004
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let service = TokenService::new(storage.clone());
+
+    let pinned_writer = storage
+        .write_pool()
+        .begin()
+        .await
+        .expect("pin the single writer connection");
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.verify("not-a-real-token"),
+    )
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "invalid token verification must not block on the write pool"
+    );
+    assert!(
+        outcome
+            .expect("verification harness deadline")
+            .expect("verify invalid token")
+            .is_none(),
+        "invalid token must return Ok(None)"
+    );
+    drop(pinned_writer);
+}
+
+#[tokio::test]
+async fn unknown_well_formed_hex_tokens_never_block_on_the_write_pool() {
+    // REQ-002 / AC-004
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let service = TokenService::new(storage.clone());
+    let unknown = "0".repeat(64);
+
+    let pinned_writer = storage
+        .write_pool()
+        .begin()
+        .await
+        .expect("pin the single writer connection");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), service.verify(&unknown)).await;
+    assert!(
+        outcome.is_ok(),
+        "a well-formed unknown token must not block on the write pool"
+    );
+    assert!(
+        outcome
+            .expect("verification harness deadline")
+            .expect("verify unknown token")
+            .is_none(),
+        "unknown 64-hex token must return Ok(None)"
+    );
+    drop(pinned_writer);
+}
+
+#[tokio::test]
+async fn freshly_used_tokens_skip_redundant_last_used_at_writes() {
+    // REQ-002 / AC-004
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let service = TokenService::new(storage.clone());
+    let (token, info) = service
+        .issue_device_token("Fresh")
+        .await
+        .expect("issue device token");
+    let seeded = braid_core::now_ms();
+    seed_last_used_at(&storage, &info.token_id, seeded).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    service
+        .verify(&token)
+        .await
+        .expect("verify fresh token")
+        .expect("fresh token must verify");
+
+    let listed = service.list_tokens().await.expect("list tokens");
+    assert_eq!(
+        listed_last_used_at(&listed, &info.token_id),
+        Some(seeded),
+        "verification inside the throttle window must not advance last_used_at"
+    );
+}
+
+#[tokio::test]
+async fn stale_tokens_refresh_last_used_at_on_verification() {
+    // REQ-002 / AC-004
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let service = TokenService::new(storage.clone());
+    let (token, info) = service
+        .issue_device_token("Stale")
+        .await
+        .expect("issue device token");
+    let seeded = braid_core::now_ms() - 61_000;
+    seed_last_used_at(&storage, &info.token_id, seeded).await;
+
+    service
+        .verify(&token)
+        .await
+        .expect("verify stale token")
+        .expect("stale token must verify");
+
+    let listed = service.list_tokens().await.expect("list tokens");
+    let refreshed = listed_last_used_at(&listed, &info.token_id);
+    assert!(refreshed.is_some(), "verification must record a use time");
+    assert!(
+        refreshed.expect("refreshed timestamp") > seeded,
+        "stale usage must advance last_used_at beyond {seeded}"
+    );
+}
+
+#[tokio::test]
+async fn revocation_is_immediate_after_last_used_at_refresh() {
+    // REQ-002 / AC-004
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let service = TokenService::new(storage.clone());
+    let (token, info) = service
+        .issue_device_token("Revoked")
+        .await
+        .expect("issue device token");
+    seed_last_used_at(&storage, &info.token_id, braid_core::now_ms() - 61_000).await;
+
+    service
+        .verify(&token)
+        .await
+        .expect("verify before revocation")
+        .expect("token must verify before revocation");
+    service.revoke(&info.token_id).await.expect("revoke token");
+
+    assert!(
+        service
+            .verify(&token)
+            .await
+            .expect("verify after revocation")
+            .is_none(),
+        "revocation must take effect on the very next verification"
     );
 }
 
