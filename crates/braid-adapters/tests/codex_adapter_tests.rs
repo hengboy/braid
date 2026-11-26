@@ -311,6 +311,85 @@ async fn thread_resume_reuses_existing_session() {
     );
 }
 
+#[tokio::test]
+async fn two_turns_on_one_thread_resume_with_the_wire_thread_id() {
+    let dir = temp_dir("two-turn-resume");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log);
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let started = next_until(&mut rx, Duration::from_secs(10), |event| {
+        matches!(event, NormalizedAgentEvent::TurnStarted { .. })
+    })
+    .await
+    .expect("first turn should emit TurnStarted");
+    match started {
+        NormalizedAgentEvent::TurnStarted {
+            provider_session_id,
+        } => assert_eq!(
+            provider_session_id.as_deref(),
+            Some("thread-fake-1"),
+            "first turn must expose the wire thread id, not the provider sessionId: {provider_session_id:?}"
+        ),
+        _ => unreachable!(),
+    }
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "first turn should complete"
+    );
+
+    assert_eq!(
+        handle.provider_session_id.as_deref(),
+        Some("thread-fake-1"),
+        "persisted session must be the wire thread id: {:?}",
+        handle.provider_session_id
+    );
+    assert_ne!(
+        handle.provider_session_id.as_deref(),
+        Some("session-fake-1"),
+        "the distinct provider sessionId must never be persisted as a resume key"
+    );
+
+    let persisted = handle
+        .provider_session_id
+        .clone()
+        .expect("persisted provider session");
+    let (_second, mut second_rx) = start(&adapter, &dir, Some(&persisted)).await;
+    assert!(
+        next_until(&mut second_rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "second turn should complete"
+    );
+
+    let frames = log_frames(&log);
+    let resume = frame_for(&frames, "thread/resume").expect("thread/resume frame should be logged");
+    assert_eq!(
+        resume.pointer("/params/threadId").and_then(Value::as_str),
+        Some(persisted.as_str()),
+        "thread/resume must carry the persisted wire thread id: {resume}"
+    );
+    let start_count = frames
+        .iter()
+        .filter(|frame| frame.get("method").and_then(Value::as_str) == Some("thread/start"))
+        .count();
+    assert_eq!(start_count, 1, "only the first turn should start a thread");
+    let resume_count = frames
+        .iter()
+        .filter(|frame| frame.get("method").and_then(Value::as_str) == Some("thread/resume"))
+        .count();
+    assert_eq!(
+        resume_count, 1,
+        "only the second turn should resume a thread"
+    );
+}
+
 async fn approval_round_trip(method: &str) {
     let dir = temp_dir("approval");
     let log = dir.join("frames.log");
@@ -392,9 +471,11 @@ async fn approval_round_trip(method: &str) {
 
 #[tokio::test]
 async fn supervised_approval_round_trip_and_watchdog_pause() {
-    // Legacy and current server-request names must both be understood by the adapter.
+    // Every documented server-request name must be understood by the adapter, including the
+    // patch-approval callback that guards file writes.
     approval_round_trip("ExecCommandApproval").await;
     approval_round_trip("Item/commandExecution/requestApproval").await;
+    approval_round_trip("ApplyPatchApproval").await;
 }
 
 #[tokio::test]

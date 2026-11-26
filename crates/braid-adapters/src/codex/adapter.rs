@@ -305,19 +305,9 @@ impl ProviderAdapter for CodexAdapter {
         process::write_frame(&mut stdin, &protocol::request(thread_id, method, params)).await?;
         let response = protocol::await_response(&mut stdout, thread_id).await?;
 
-        let provider_session_id = response
-            .pointer("/thread/sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| {
-                response
-                    .pointer("/thread/id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .or_else(|| session.clone());
-        // `thread/resume` accepts the wire thread id, which the response reports as
-        // `thread.id`; `sessionId` is not a resume key, so the previous session is the fallback.
+        // `thread/resume` takes the wire thread id reported as `thread.id`; `thread.sessionId` is
+        // a distinct provider identifier and is not a resume key. The persisted session must
+        // therefore be the wire thread id so release, resume and persistence agree.
         let wire_thread_id = response
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -326,7 +316,7 @@ impl ProviderAdapter for CodexAdapter {
             .unwrap_or_else(|| ctx.thread_id.clone());
 
         tx.send(NormalizedAgentEvent::TurnStarted {
-            provider_session_id: provider_session_id.clone(),
+            provider_session_id: Some(wire_thread_id.clone()),
         })
         .await
         .map_err(|_| AdapterError::Cancelled)?;
