@@ -48,6 +48,92 @@ const BAD_ORIGIN: &str = "https://evil.example";
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Test client that keeps frames it has already read.
+///
+/// A socket delivers command responses and subscribed events on one stream, so waiting for a
+/// response can consume events that arrived first. Discarding them makes a later assertion depend
+/// on arrival order; buffering them lets a test read the response and still observe every event.
+struct Client {
+    ws: Ws,
+    /// Event frames read while waiting for a response, in arrival order.
+    events: Vec<Value>,
+}
+
+impl Client {
+    fn new(ws: Ws) -> Self {
+        Self {
+            ws,
+            events: Vec::new(),
+        }
+    }
+
+    /// Send one frame.
+    async fn send(&mut self, frame: Value) {
+        self.ws
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .expect("send should succeed");
+    }
+
+    /// Read the next JSON frame from the socket.
+    async fn next_json(&mut self, wait: Duration) -> Option<Value> {
+        let frame = tokio::time::timeout(wait, self.ws.next())
+            .await
+            .ok()??
+            .ok()?;
+        let text = match frame {
+            Message::Text(text) => text.to_string(),
+            Message::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            _ => return None,
+        };
+        serde_json::from_str(&text).ok()
+    }
+
+    /// Wait for the response carrying `id`, buffering any event frame that arrives first.
+    async fn response(&mut self, id: u64, method: &str) -> Value {
+        loop {
+            let value = self
+                .next_json(Duration::from_secs(10))
+                .await
+                .expect("a JSON frame should arrive");
+            if value.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = value.get("error") {
+                    panic!("rpc error for {method}: {error}");
+                }
+                return value.get("result").cloned().unwrap_or(Value::Null);
+            }
+            if value.get("method").and_then(Value::as_str) == Some("braid.event") {
+                self.events.push(value);
+            }
+        }
+    }
+
+    /// Whether a buffered or newly arriving event satisfies `matches`.
+    async fn wait_for_event<F>(&mut self, wait: Duration, matches: F) -> bool
+    where
+        F: Fn(&Value) -> bool,
+    {
+        if let Some(index) = self.events.iter().position(&matches) {
+            self.events.remove(index);
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < deadline {
+            let Some(value) = self.next_json(Duration::from_millis(250)).await else {
+                continue;
+            };
+            if value.get("method").and_then(Value::as_str) != Some("braid.event") {
+                continue;
+            }
+            if matches(&value) {
+                return true;
+            }
+            self.events.push(value);
+        }
+        false
+    }
+}
+
 /// Fixture holding every component the server is assembled from.
 struct Rig {
     dir: TempDir,
@@ -301,7 +387,7 @@ async fn ws_try(
     protocols: &[&str],
     cookie: Option<&str>,
     query_token: Option<&str>,
-) -> Result<(Ws, WsHeaderMap), WsStatusCode> {
+) -> Result<(Client, WsHeaderMap), WsStatusCode> {
     let mut uri = format!("ws://{addr}/ws/rpc");
     if let Some(token) = query_token {
         uri.push_str(&format!("?token={token}"));
@@ -321,7 +407,7 @@ async fn ws_try(
         builder = builder.header("Cookie", format!("braid_session={token}"));
     }
     match connect_async(builder.body(()).expect("handshake request")).await {
-        Ok((ws, response)) => Ok((ws, response.headers().clone())),
+        Ok((ws, response)) => Ok((Client::new(ws), response.headers().clone())),
         Err(WsError::Http(response)) => Err(response.status()),
         Err(error) => panic!("unexpected handshake failure: {error}"),
     }
@@ -332,43 +418,17 @@ async fn ws_connect(
     origin: &str,
     protocols: &[&str],
     cookie: Option<&str>,
-) -> Ws {
+) -> Client {
     ws_try(addr, origin, protocols, cookie, None)
         .await
         .expect("upgrade should succeed")
         .0
 }
 
-async fn try_next_ws_json(ws: &mut Ws, wait: Duration) -> Option<Value> {
-    let frame = tokio::time::timeout(wait, ws.next()).await.ok()??.ok()?;
-    let text = match frame {
-        Message::Text(text) => text.to_string(),
-        Message::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        _ => return None,
-    };
-    serde_json::from_str(&text).ok()
-}
-
-async fn next_ws_json(ws: &mut Ws, wait: Duration) -> Value {
-    try_next_ws_json(ws, wait)
-        .await
-        .expect("a JSON frame should arrive")
-}
-
-async fn rpc(ws: &mut Ws, id: u64, method: &str, params: Value) -> Value {
+async fn rpc(client: &mut Client, id: u64, method: &str, params: Value) -> Value {
     let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-    ws.send(Message::Text(frame.to_string().into()))
-        .await
-        .expect("send should succeed");
-    loop {
-        let value = next_ws_json(ws, Duration::from_secs(10)).await;
-        if value.get("id").and_then(Value::as_u64) == Some(id) {
-            if let Some(error) = value.get("error") {
-                panic!("rpc error for {method}: {error}");
-            }
-            return value.get("result").cloned().unwrap_or(Value::Null);
-        }
-    }
+    client.send(frame).await;
+    client.response(id, method).await
 }
 
 fn decision(outcome: ApprovalOutcome) -> Value {
@@ -646,7 +706,7 @@ async fn ws_rejects_bad_origin_missing_subprotocol_query_token_and_invalid_token
         response.get("sec-websocket-protocol").expect("echoed protocol"),
         PROTOCOL_V1
     );
-    let _ = ws.next().await;
+    let _ = ws.next_json(Duration::from_secs(5)).await;
     handle.shutdown().await;
 }
 
@@ -721,7 +781,7 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
     let mut saw_event = false;
     let mut saw_hot = false;
     for _ in 0..12 {
-        let Some(frame) = try_next_ws_json(&mut ws, Duration::from_millis(500)).await else {
+        let Some(frame) = ws.next_json(Duration::from_millis(500)).await else {
             continue;
         };
         let text = frame.to_string();
@@ -740,7 +800,7 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
     submit_message(&r.runtime, &r.thread_id, "second").await;
     let mut live_seqs = Vec::new();
     for _ in 0..12 {
-        let Some(frame) = try_next_ws_json(&mut ws, Duration::from_millis(500)).await else {
+        let Some(frame) = ws.next_json(Duration::from_millis(500)).await else {
             continue;
         };
         if let Some(seq) = frame.get("seq").and_then(Value::as_i64) {
@@ -774,7 +834,7 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
     }
     let mut resync = false;
     for _ in 0..16 {
-        let Some(frame) = try_next_ws_json(&mut lagged_ws, Duration::from_millis(250)).await else {
+        let Some(frame) = lagged_ws.next_json(Duration::from_millis(250)).await else {
             continue;
         };
         if frame.to_string().contains("thread_resync_required") {
@@ -901,18 +961,18 @@ async fn dual_clients_receive_the_same_approval_and_only_one_decision_wins() {
     );
     assert_eq!(r.provider.approval_decisions().len(), 1);
 
-    for ws in [&mut first, &mut second] {
-        let mut resolved = false;
-        for _ in 0..12 {
-            let Some(frame) = try_next_ws_json(ws, Duration::from_millis(500)).await else {
-                continue;
-            };
-            if frame.to_string().contains("approval_resolved") {
-                resolved = true;
-                break;
-            }
-        }
-        assert!(resolved, "each client must receive approval_resolved");
+    for client in [&mut first, &mut second] {
+        assert!(
+            client
+                .wait_for_event(Duration::from_secs(5), |frame| {
+                    frame.get("event")
+                        .and_then(|event| event.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("approval_resolved")
+                })
+                .await,
+            "each client must receive approval_resolved"
+        );
     }
     handle.shutdown().await;
 }
