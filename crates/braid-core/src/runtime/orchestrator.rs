@@ -339,7 +339,7 @@ impl RuntimeSink for ChannelSink {
 enum Action {
     Dispatch {
         thread: Thread,
-        turn: Turn,
+        turn: Box<Turn>,
         cwd: PathBuf,
     },
     Steer {
@@ -812,19 +812,19 @@ impl Actor {
             .clone()
             .unwrap_or_else(|| thread.provider.clone());
         let mut replaced_session = None;
-        if provider != thread.provider {
-            if let Some(session_id) = thread.provider_session_id.clone() {
-                sqlx::query(
-                    "UPDATE proj_threads SET provider_session_id = NULL, updated_at = ? \
+        if provider != thread.provider
+            && let Some(session_id) = thread.provider_session_id.clone()
+        {
+            sqlx::query(
+                "UPDATE proj_threads SET provider_session_id = NULL, updated_at = ? \
                      WHERE thread_id = ?",
-                )
-                .bind(now)
-                .bind(&thread.thread_id)
-                .execute(&mut **transaction)
-                .await?;
-                thread_after.provider_session_id = None;
-                replaced_session = Some((thread.provider.clone(), session_id));
-            }
+            )
+            .bind(now)
+            .bind(&thread.thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            thread_after.provider_session_id = None;
+            replaced_session = Some((thread.provider.clone(), session_id));
         }
 
         let turns = list_turns(transaction, &thread.thread_id).await?;
@@ -927,7 +927,7 @@ impl Actor {
                 ));
                 outcome.actions.push(Action::Dispatch {
                     thread: thread_after.clone(),
-                    turn: turn.clone(),
+                    turn: Box::new(turn.clone()),
                     cwd,
                 });
                 if first_turn {
@@ -1111,7 +1111,7 @@ impl Actor {
                 });
                 outcome.actions.push(Action::Dispatch {
                     thread: thread_after.clone(),
-                    turn: turn.clone(),
+                    turn: Box::new(turn.clone()),
                     cwd,
                 });
                 outcome.data = json!({
@@ -1235,7 +1235,7 @@ impl Actor {
                 ));
                 outcome.actions.push(Action::Dispatch {
                     thread: thread_after,
-                    turn: next,
+                    turn: Box::new(next),
                     cwd,
                 });
             }
@@ -1393,7 +1393,7 @@ impl Actor {
             ));
             outcome.actions.push(Action::Dispatch {
                 thread: thread_after,
-                turn: next,
+                turn: Box::new(next),
                 cwd,
             });
         }
@@ -1973,7 +1973,7 @@ impl Actor {
             ));
             actions.push(Action::Dispatch {
                 thread: thread_after,
-                turn: promoted,
+                turn: Box::new(promoted),
                 cwd,
             });
         } else if current_thread.status == ThreadStatus::AuthRequired {
@@ -1990,7 +1990,7 @@ impl Actor {
                 ));
                 actions.push(Action::Dispatch {
                     thread: thread_after,
-                    turn: next,
+                    turn: Box::new(next),
                     cwd,
                 });
             } else {
@@ -2613,10 +2613,9 @@ async fn queued_ids(
     transaction: &mut Transaction<'_, Sqlite>,
     thread_id: &str,
 ) -> Result<Vec<String>, CoreError> {
-    let sql = format!(
-        "SELECT turn_id FROM proj_turns WHERE thread_id = ? AND status = 'queued' \
+    let sql = "SELECT turn_id FROM proj_turns WHERE thread_id = ? AND status = 'queued' \
          ORDER BY queue_position IS NULL, queue_position, created_at"
-    );
+        .to_string();
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(thread_id)
         .fetch_all(&mut **transaction)

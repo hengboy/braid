@@ -150,13 +150,13 @@ impl TokenService {
             return Ok(None);
         }
 
-        if let Some(memory) = &self.memory_token {
-            if bool::from(memory.as_bytes().ct_eq(token.as_bytes())) {
-                return Ok(Some(AuthContext {
-                    token_id: None,
-                    device_name: LOCAL_DEVICE_NAME.to_string(),
-                }));
-            }
+        if let Some(memory) = &self.memory_token
+            && bool::from(memory.as_bytes().ct_eq(token.as_bytes()))
+        {
+            return Ok(Some(AuthContext {
+                token_id: None,
+                device_name: LOCAL_DEVICE_NAME.to_string(),
+            }));
         }
 
         let token_hash = sha256_hex(token);
@@ -441,10 +441,10 @@ impl PairingStore {
             return Err(error.into());
         }
 
-        if let Some(parent) = self.path.parent() {
-            if let Ok(directory) = std::fs::File::open(parent) {
-                let _ = directory.sync_all();
-            }
+        if let Some(parent) = self.path.parent()
+            && let Ok(directory) = std::fs::File::open(parent)
+        {
+            let _ = directory.sync_all();
         }
         Ok(())
     }

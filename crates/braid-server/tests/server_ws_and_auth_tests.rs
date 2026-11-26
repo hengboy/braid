@@ -1399,11 +1399,10 @@ async fn spilled_turn_output_is_retrievable_over_http() {
             .expect("list turns")
             .into_iter()
             .find(|turn| turn.status == TurnStatus::Completed)
+            && let Some(found) = turn.assistant_blob_sha256
         {
-            if let Some(found) = turn.assistant_blob_sha256 {
-                digest = Some(found);
-                break;
-            }
+            digest = Some(found);
+            break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

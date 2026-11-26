@@ -57,7 +57,7 @@ fn known_thread_status_round_trips() {
     let status: ThreadStatus = serde_json::from_value(json!("waiting_approval")).unwrap();
     assert!(matches!(status, ThreadStatus::WaitingApproval));
     assert_eq!(
-        serde_json::to_value(&status).unwrap(),
+        serde_json::to_value(status).unwrap(),
         json!("waiting_approval")
     );
 }
@@ -72,7 +72,7 @@ fn unknown_turn_status_maps_to_unknown() {
 fn known_turn_status_round_trips() {
     let status: TurnStatus = serde_json::from_value(json!("queued")).unwrap();
     assert!(matches!(status, TurnStatus::Queued));
-    assert_eq!(serde_json::to_value(&status).unwrap(), json!("queued"));
+    assert_eq!(serde_json::to_value(status).unwrap(), json!("queued"));
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn unknown_permission_mode_maps_to_unknown() {
 fn known_permission_mode_round_trips() {
     let mode: PermissionMode = serde_json::from_value(json!("supervised")).unwrap();
     assert!(matches!(mode, PermissionMode::Supervised));
-    assert_eq!(serde_json::to_value(&mode).unwrap(), json!("supervised"));
+    assert_eq!(serde_json::to_value(mode).unwrap(), json!("supervised"));
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn approval_unknown_status_keeps_approval_id() {
 #[test]
 fn known_error_code_round_trips() {
     let code: ErrorCode = serde_json::from_value(json!("rate_limited")).unwrap();
-    assert_eq!(serde_json::to_value(&code).unwrap(), json!("rate_limited"));
+    assert_eq!(serde_json::to_value(code).unwrap(), json!("rate_limited"));
 }
 
 #[test]
@@ -492,13 +492,13 @@ fn command_envelope_keeps_command_id_for_unknown_method() {
 #[test]
 fn unknown_host_kind_decodes_to_unknown() {
     let kind: HostKind = serde_json::from_value(json!("orbital")).unwrap();
-    assert_eq!(serde_json::to_value(&kind).unwrap(), json!("unknown"));
+    assert_eq!(serde_json::to_value(kind).unwrap(), json!("unknown"));
 }
 
 #[test]
 fn unknown_provider_health_status_decodes_to_unknown() {
     let status: ProviderHealthStatus = serde_json::from_value(json!("degraded")).unwrap();
-    assert_eq!(serde_json::to_value(&status).unwrap(), json!("unknown"));
+    assert_eq!(serde_json::to_value(status).unwrap(), json!("unknown"));
 }
 
 #[test]

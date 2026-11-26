@@ -379,7 +379,6 @@ impl Storage {
     }
 
     /// Look up one thread by identifier.
-
     pub async fn get_thread(&self, thread_id: &str) -> Result<Option<Thread>, CoreError> {
         let sql = format!("SELECT {THREAD_COLUMNS} FROM proj_threads WHERE thread_id = ?");
         let rows = self

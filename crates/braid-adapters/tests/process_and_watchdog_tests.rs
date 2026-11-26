@@ -7,7 +7,6 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use braid_adapters::claude_cli::ClaudeCliAdapter;
@@ -17,23 +16,17 @@ use braid_protocol::domain::{
     ApprovalDecision, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
 };
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 const HARNESS: Duration = Duration::from_secs(5);
 const LONG_STREAMING: Duration = Duration::from_secs(10);
 
 // PATH is process-global: the symlink test's mutation window must not overlap any other spawn
 // that resolves its program through PATH in this binary.
-static PATH_LOCK: Mutex<()> = Mutex::new(());
-
-fn path_lock() -> MutexGuard<'static, ()> {
-    PATH_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+static PATH_LOCK: Mutex<()> = Mutex::const_new(());
 
 async fn with_path_lock<T>(future: impl Future<Output = T>) -> T {
-    let _guard = path_lock();
+    let _guard = PATH_LOCK.lock().await;
     future.await
 }
 
@@ -144,8 +137,8 @@ async fn terminal(
 }
 
 #[cfg(unix)]
-fn alive(pid: &str) -> bool {
-    let _guard = path_lock();
+async fn alive(pid: &str) -> bool {
+    let _guard = PATH_LOCK.lock().await;
     StdCommand::new("ps")
         .args(["-p", pid])
         .stdout(Stdio::null())
@@ -159,7 +152,7 @@ fn alive(pid: &str) -> bool {
 async fn wait_gone(pid: &str, limit: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
-        if !alive(pid) {
+        if !alive(pid).await {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -440,7 +433,10 @@ async fn idle_reaper_reaps_only_completed_children() {
         "turn should complete: {done:?}"
     );
     let idle_pid = logged_pid(&dir, "completed");
-    assert!(alive(&idle_pid), "completed child should stay until reaped");
+    assert!(
+        alive(&idle_pid).await,
+        "completed child should stay until reaped"
+    );
 
     let (tx_active, mut rx_active) = mpsc::channel(64);
     with_path_lock(cli.start_turn(
@@ -470,14 +466,17 @@ async fn idle_reaper_reaps_only_completed_children() {
     .await
     .expect("active turn should start and request approval");
     let active_pid = logged_pid(&dir, "active");
-    assert!(alive(&active_pid), "active child should be alive");
+    assert!(alive(&active_pid).await, "active child should be alive");
 
     let _ = cli.reap_idle_once().await;
     assert!(
         wait_gone(&idle_pid, Duration::from_secs(3)).await,
         "completed idle child should be reaped"
     );
-    assert!(alive(&active_pid), "active turn's child must not be reaped");
+    assert!(
+        alive(&active_pid).await,
+        "active turn's child must not be reaped"
+    );
 
     cli.close_session(&session.expect("active session"))
         .await
@@ -516,7 +515,7 @@ async fn explicit_close_terminates_a_completed_child_without_waiting_for_idle_re
     .expect("turn should complete");
     let pid = logged_pid(&dir, "close");
     assert!(
-        alive(&pid),
+        alive(&pid).await,
         "completed child should stay alive before close"
     );
 
@@ -576,7 +575,7 @@ async fn cancel_reaps_a_grandchild_that_the_fixture_never_kills() {
         .to_owned();
     let leader = logged_pid(&dir, "tree");
     assert!(
-        alive(&leader) && alive(&grandchild),
+        alive(&leader).await && alive(&grandchild).await,
         "tree should be live before cancel"
     );
 
@@ -657,8 +656,8 @@ impl Drop for PathGuard {
 }
 
 #[cfg(unix)]
-#[test]
-fn find_executable_observes_a_replaced_symlink_target() {
+#[tokio::test]
+async fn find_executable_observes_a_replaced_symlink_target() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = temp_dir("realpath");
@@ -681,7 +680,7 @@ fn find_executable_observes_a_replaced_symlink_target() {
     std::os::unix::fs::symlink(v1.join("tool"), &link).expect("create first symlink");
 
     let previous = std::env::var_os("PATH");
-    let _path_lock = path_lock();
+    let _path_lock = PATH_LOCK.lock().await;
     let _guard = PathGuard(previous);
     // SAFETY: PATH_LOCK serializes this mutation with every other PATH consumer in the binary,
     // and PathGuard restores the original value before releasing the lock.

@@ -128,18 +128,13 @@ async fn credential(state: &ServerState, headers: &HeaderMap) -> Option<AuthCont
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
+        && let Some(token) = value.strip_prefix("Bearer ")
+        && let Ok(Some(context)) = state.tokens.verify(token.trim()).await
     {
-        if let Some(token) = value.strip_prefix("Bearer ") {
-            if let Ok(Some(context)) = state.tokens.verify(token.trim()).await {
-                return Some(context);
-            }
-        }
+        return Some(context);
     }
     let token = session_cookie(headers)?;
-    match state.tokens.verify(token).await {
-        Ok(context) => context,
-        Err(_) => None,
-    }
+    state.tokens.verify(token).await.unwrap_or_default()
 }
 
 /// Extract the `braid_session` value from any Cookie header.

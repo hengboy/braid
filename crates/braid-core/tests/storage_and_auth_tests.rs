@@ -1338,8 +1338,7 @@ fn malformed_or_wrong_typed_host_config_fails_closed() {
         let home = tempfile::tempdir().expect("isolated home");
         write_config(home.path(), contents);
         let error = HostConfig::load_from(&isolated_config_path(home.path()))
-            .err()
-            .expect("invalid config must fail closed");
+            .expect_err("invalid config must fail closed");
         assert!(
             !error.to_string().is_empty(),
             "the failure must include a readable reason"

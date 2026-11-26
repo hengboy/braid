@@ -15,6 +15,17 @@ use braid_protocol::host::ProviderHealthStatus;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+/// One permission/interaction pair and the CLI flags it must produce:
+/// `(permission, interaction, --permission-mode value, host prompts, dangerous skip, allow dangerous skip)`.
+type ModeCase = (
+    PermissionMode,
+    InteractionMode,
+    Option<&'static str>,
+    bool,
+    bool,
+    bool,
+);
+
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_claude_cli.mjs")
 }
@@ -581,14 +592,7 @@ async fn base_flags_appear_once_on_every_started_turn() {
 
 #[tokio::test]
 async fn all_four_permission_and_interaction_pairs_map_exactly() {
-    let cases: [(
-        PermissionMode,
-        InteractionMode,
-        Option<&str>,
-        bool,
-        bool,
-        bool,
-    ); 4] = [
+    let cases: [ModeCase; 4] = [
         (
             PermissionMode::Supervised,
             InteractionMode::Normal,

@@ -718,19 +718,19 @@ async fn handle_frame(
             false
         }
         "item/started" => {
-            if let Some(item) = params.get("item") {
-                if protocol::is_tool_item(item) {
-                    runtime.monitor.set_stage(ActivityStage::ToolRunning);
-                    send(
-                        tx,
-                        NormalizedAgentEvent::ToolStarted {
-                            tool_call_id: protocol::item_own_id(item),
-                            name: protocol::item_name(item),
-                            input: item.clone(),
-                        },
-                    )
-                    .await;
-                }
+            if let Some(item) = params.get("item")
+                && protocol::is_tool_item(item)
+            {
+                runtime.monitor.set_stage(ActivityStage::ToolRunning);
+                send(
+                    tx,
+                    NormalizedAgentEvent::ToolStarted {
+                        tool_call_id: protocol::item_own_id(item),
+                        name: protocol::item_name(item),
+                        input: item.clone(),
+                    },
+                )
+                .await;
             }
             false
         }
@@ -749,19 +749,19 @@ async fn handle_frame(
             false
         }
         "item/completed" => {
-            if let Some(item) = params.get("item") {
-                if protocol::is_tool_item(item) {
-                    send(
-                        tx,
-                        NormalizedAgentEvent::ToolCompleted {
-                            tool_call_id: protocol::item_own_id(item),
-                            status: protocol::tool_status(item),
-                            output_preview: protocol::tool_output_preview(item),
-                        },
-                    )
-                    .await;
-                    runtime.monitor.set_stage(ActivityStage::Streaming);
-                }
+            if let Some(item) = params.get("item")
+                && protocol::is_tool_item(item)
+            {
+                send(
+                    tx,
+                    NormalizedAgentEvent::ToolCompleted {
+                        tool_call_id: protocol::item_own_id(item),
+                        status: protocol::tool_status(item),
+                        output_preview: protocol::tool_output_preview(item),
+                    },
+                )
+                .await;
+                runtime.monitor.set_stage(ActivityStage::Streaming);
             }
             false
         }

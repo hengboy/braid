@@ -701,11 +701,11 @@ async fn cancel_terminates_the_process_tree() {
 
     let mut child_pid = None;
     for _ in 0..50 {
-        if let Ok(raw) = std::fs::read_to_string(&child_pid_file) {
-            if let Ok(pid) = raw.trim().parse::<u32>() {
-                child_pid = Some(pid);
-                break;
-            }
+        if let Ok(raw) = std::fs::read_to_string(&child_pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            child_pid = Some(pid);
+            break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -887,11 +887,11 @@ async fn close_session_terminates_tracked_session_processes() {
 
     let mut child_pid = None;
     for _ in 0..50 {
-        if let Ok(raw) = std::fs::read_to_string(&child_pid_file) {
-            if let Ok(pid) = raw.trim().parse::<u32>() {
-                child_pid = Some(pid);
-                break;
-            }
+        if let Ok(raw) = std::fs::read_to_string(&child_pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            child_pid = Some(pid);
+            break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

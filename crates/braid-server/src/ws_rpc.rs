@@ -428,7 +428,7 @@ fn host_descriptor(state: &ServerState) -> HostDescriptor {
     HostDescriptor {
         host_id: state.identity.host_id.clone(),
         display_name: state.identity.display_name.clone(),
-        kind: state.config.host_kind.clone(),
+        kind: state.config.host_kind,
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         server_version: env!("CARGO_PKG_VERSION").to_owned(),

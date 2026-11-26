@@ -338,10 +338,10 @@ impl Drop for ManagedProcess {
     fn drop(&mut self) {
         #[cfg(unix)]
         signal_group(self.pid, libc::SIGKILL);
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(child) = guard.as_mut() {
-                let _ = child.start_kill();
-            }
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(child) = guard.as_mut()
+        {
+            let _ = child.start_kill();
         }
     }
 }

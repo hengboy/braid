@@ -98,7 +98,7 @@ async fn spawn_serve_env(
         }
     });
 
-    let wants_pair = args.iter().any(|arg| *arg == "--pair");
+    let wants_pair = args.contains(&"--pair");
     let mut address = String::new();
     let mut code = String::new();
     loop {

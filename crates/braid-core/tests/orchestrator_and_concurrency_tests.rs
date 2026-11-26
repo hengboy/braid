@@ -1429,7 +1429,7 @@ async fn plan_interaction_override_preserves_supervised_permission_and_reaches_p
     assert!(
         wait_until(|| {
             let provider = rig.provider.clone();
-            async move { provider.contexts().len() >= 1 }
+            async move { !provider.contexts().is_empty() }
         })
         .await
     );
@@ -1487,7 +1487,7 @@ async fn full_access_override_preserves_normal_interaction_and_reaches_provider(
     assert!(
         wait_until(|| {
             let provider = rig.provider.clone();
-            async move { provider.contexts().len() >= 1 }
+            async move { !provider.contexts().is_empty() }
         })
         .await
     );
