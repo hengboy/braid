@@ -87,6 +87,20 @@ function isThreadSubscribeResult(
 }
 
 /**
+ * Reads the thread a `thread_create` command returned. The host answers with
+ * the committed row, either directly under `data` or nested as `data.thread`.
+ */
+function createdThreadFromCommand(result: unknown): Thread | null {
+  const data = asRecord(asRecord(result)?.data);
+  for (const candidate of [data, asRecord(data?.thread)]) {
+    if (candidate && typeof candidate.thread_id === "string") {
+      return candidate as unknown as Thread;
+    }
+  }
+  return null;
+}
+
+/**
  * Root workbench. It subscribes to the shared client store through
  * `useSyncExternalStore`, loads the REST projections through TanStack Query,
  * and wires RPC commands, thread subscriptions and committed event
@@ -226,9 +240,15 @@ export function App({ client }: AppProps) {
       client.store.setProjects(client.hostId, [...current, created]);
     }
     setExplicitProjectId(created.project_id);
+    // A fresh project has no cached thread page, so the selected-project query
+    // loads the committed rows once the new id becomes the active key.
+    await queryClient.prefetchQuery({
+      queryKey: threadKeys.list(client.hostId, created.project_id).queryKey,
+      queryFn: () => client.http.listThreads(created.project_id),
+    });
   };
 
-  const newThread = () => {
+  const newThread = async () => {
     if (!selectedProjectId) {
       return;
     }
@@ -237,14 +257,40 @@ export function App({ client }: AppProps) {
         (candidate) => candidate.health.status === "ready",
       ) ?? descriptor?.available_providers[0];
     const model = provider?.models[0];
-    runCommand({
-      method: "thread_create",
-      project_id: selectedProjectId,
-      provider: provider?.provider_id ?? "codex",
-      model: model?.model_id ?? "",
-      reasoning_effort: model?.default_reasoning_effort ?? null,
-      permission_mode: "supervised",
-      interaction_mode: "normal",
+    let result: unknown;
+    try {
+      result = await client.submit({
+        method: "thread_create",
+        project_id: selectedProjectId,
+        provider: provider?.provider_id ?? "codex",
+        model: model?.model_id ?? "",
+        reasoning_effort: model?.default_reasoning_effort ?? null,
+        permission_mode: "supervised",
+        interaction_mode: "normal",
+        command_id: nextCommandId(),
+      });
+    } catch {
+      // Command failures surface as host events; keep the composer usable.
+      return;
+    }
+    const created = createdThreadFromCommand(result);
+    if (!created) {
+      return;
+    }
+    const current = client.store.getState().hosts[client.hostId]?.threads ?? [];
+    if (!current.some((thread) => thread.thread_id === created.thread_id)) {
+      client.store.setThreads(client.hostId, selectedProjectId, [
+        ...current,
+        created,
+      ]);
+    }
+    setExplicitThreadId(created.thread_id);
+    // `thread_created` is committed to the new thread's own stream, which this
+    // client subscribes to only after selecting the thread. Merging the command
+    // result shows the row now, and this mutation refresh reconciles it with the
+    // committed projection.
+    await queryClient.invalidateQueries({
+      queryKey: threadKeys.list(client.hostId, selectedProjectId).queryKey,
     });
   };
 
