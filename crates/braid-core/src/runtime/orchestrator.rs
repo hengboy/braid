@@ -254,6 +254,21 @@ impl RuntimeHandle {
             .await?;
         let turns = self.storage.list_turns(thread_id).await?;
         let queued_turns = self.storage.list_queued_turns(thread_id).await?;
+        let mut action_approvals = Vec::new();
+        for record in self
+            .storage
+            .list_pending_action_approvals(&thread.workspace_id)
+            .await?
+        {
+            action_approvals.push(crate::storage::action_approval_to_wire(&record)?);
+        }
+        let attachments = self
+            .storage
+            .list_attachments(thread_id)
+            .await?
+            .iter()
+            .map(|record| crate::storage::attachment_to_wire(record, thread_id))
+            .collect();
         Ok(ThreadSubscribeResult {
             thread,
             turns,
@@ -261,6 +276,8 @@ impl RuntimeHandle {
             approvals: subscription.approvals,
             committed_seq: subscription.committed_seq,
             hot: subscription.hot,
+            action_approvals,
+            attachments,
         })
     }
 
@@ -518,19 +535,21 @@ impl Actor {
                 resolved
             }
             // These commands are served by the transport that owns the connection.
-            Command::SessionHello(_) | Command::ThreadSubscribe(_) | Command::Unknown => Outcome {
-                thread_id: String::new(),
-                events: Vec::new(),
-                data: json!({}),
-                actions: Vec::new(),
-                status: CommandStatus::Rejected,
-                error: Some(ErrorBody {
-                    code: ErrorCode::Unsupported,
-                    message: "command is not handled by the serial runtime".to_owned(),
-                    detail: None,
-                }),
-                terminal_cleanup: None,
-            },
+            Command::SessionHello(_) | Command::ThreadSubscribe(_) | Command::Unknown => {
+                not_handled_by_runtime()
+            }
+            // Workspace, checkpoint and Quick Action commands are owned by the runtime slice that
+            // implements their lifecycle; until then they are rejected explicitly rather than
+            // silently succeeding or being swallowed by a wildcard.
+            Command::QueuedTurnEdit { .. }
+            | Command::QueuedTurnReorder { .. }
+            | Command::QueuedTurnPromoteToSteer { .. }
+            | Command::WorkspaceMerge { .. }
+            | Command::WorkspaceClean { .. }
+            | Command::CheckpointRestore { .. }
+            | Command::CheckpointUndoRestore { .. }
+            | Command::QuickActionRun { .. }
+            | Command::ActionApprovalRespond { .. } => not_handled_by_runtime(),
         };
 
         let receipt = serde_json::to_string(&outcome.data)?;
@@ -958,6 +977,7 @@ impl Actor {
                     input: SteerInput {
                         text: params.message.text.clone(),
                         attachments: params.message.attachments.clone(),
+                        resolved_attachments: Vec::new(),
                     },
                 });
                 outcome.data = json!({
@@ -1626,6 +1646,7 @@ impl Actor {
                 input: SteerInput {
                     text: promoted.user_message.text.clone(),
                     attachments: promoted.user_message.attachments.clone(),
+                    resolved_attachments: Vec::new(),
                 },
             });
             events.push(("turn_updated", ServerEvent::TurnUpdated { turn: promoted }));
@@ -2379,6 +2400,23 @@ fn resolved_status(outcome: ApprovalOutcome) -> ApprovalStatus {
     }
 }
 
+/// Rejection returned by a command this runtime build does not execute.
+fn not_handled_by_runtime() -> Outcome {
+    Outcome {
+        thread_id: String::new(),
+        events: Vec::new(),
+        data: json!({}),
+        actions: Vec::new(),
+        status: CommandStatus::Rejected,
+        error: Some(ErrorBody {
+            code: ErrorCode::Unsupported,
+            message: "command is not handled by the serial runtime".to_owned(),
+            detail: None,
+        }),
+        terminal_cleanup: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_turn(
     thread_id: &str,
@@ -2413,6 +2451,8 @@ fn build_turn(
         assistant_blob_sha256: None,
         checkpoint_id: None,
         tool_calls: Vec::new(),
+        rolled_back_at: None,
+        rolled_back_by_checkpoint_id: None,
     }
 }
 

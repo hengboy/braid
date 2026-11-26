@@ -16,6 +16,7 @@ pub mod ports;
 pub mod runtime;
 pub mod storage;
 pub mod testing;
+pub mod trust;
 
 pub use config::HostConfig;
 

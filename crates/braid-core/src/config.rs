@@ -1,9 +1,11 @@
 //! Optional host configuration loaded from `<data dir>/config.toml`.
 //!
 //! Every key is optional. A missing file or a missing key falls back to the documented default,
-//! while a malformed document, a value of the wrong type or an interval/timeout of zero fails
-//! closed: a zero interval would make the corresponding background loop spin, so startup must
-//! refuse it rather than run it. Unknown keys are ignored so a newer config file stays readable.
+//! while a malformed document, a value of the wrong type, an interval/timeout of zero or an
+//! unsafe worktree root fails closed: a zero quota would disarm a bound and a relative or
+//! filesystem-root worktree directory would place managed checkouts outside the host's own
+//! state, so startup must refuse either rather than run it. Unknown keys are ignored so a newer
+//! config file stays readable.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +15,9 @@ use crate::error::CoreError;
 
 /// File name of the host configuration inside the data directory.
 const CONFIG_FILE: &str = "config.toml";
+
+/// Subdirectory of the host data directory that holds isolated worktrees.
+const WORKTREES_DIR: &str = "worktrees";
 
 /// Tunables an operator may override for one host.
 ///
@@ -36,6 +41,24 @@ pub struct HostConfig {
     pub watchdog_tool_timeout_secs: u64,
     /// Age at which a completed idle subprocess is reaped, in seconds.
     pub idle_process_reap_secs: u64,
+    /// Directory that holds every isolated worktree this host creates.
+    pub worktrees_directory: PathBuf,
+    /// Directories that held worktrees before a move and still count as managed roots.
+    pub previous_worktrees_directories: Vec<PathBuf>,
+    /// Largest single file a checkpoint snapshot may include.
+    pub checkpoint_max_file_bytes: u64,
+    /// Largest number of untracked files a checkpoint snapshot may include.
+    pub checkpoint_max_untracked: u64,
+    /// Number of turn checkpoints a thread keeps before age-based pruning applies.
+    pub checkpoint_max_count: u64,
+    /// Age in days after which a checkpoint beyond `checkpoint_max_count` is collectable.
+    pub checkpoint_max_age_days: u64,
+    /// Upper bound on concurrent workspace file watchers.
+    pub max_watchers: u64,
+    /// Upper bound on concurrently running terminal sessions.
+    pub max_pty_sessions: u64,
+    /// Largest attachment this host accepts and forwards to a provider.
+    pub max_attachment_bytes: u64,
 }
 
 impl Default for HostConfig {
@@ -49,6 +72,15 @@ impl Default for HostConfig {
             watchdog_reasoning_timeout_secs: 300,
             watchdog_tool_timeout_secs: 600,
             idle_process_reap_secs: 300,
+            worktrees_directory: crate::storage::default_data_dir().join(WORKTREES_DIR),
+            previous_worktrees_directories: Vec::new(),
+            checkpoint_max_file_bytes: 10 * 1024 * 1024,
+            checkpoint_max_untracked: 5_000,
+            checkpoint_max_count: 50,
+            checkpoint_max_age_days: 7,
+            max_watchers: 16,
+            max_pty_sessions: 16,
+            max_attachment_bytes: 10 * 1024 * 1024,
         }
     }
 }
@@ -150,8 +182,94 @@ impl HostConfig {
             defaults.idle_process_reap_secs,
         )?;
 
+        if let Some(value) = table.get("worktrees_directory") {
+            config.worktrees_directory = absolute_directory(path, "worktrees_directory", value)?;
+        }
+        validate_worktree_root(path, "worktrees_directory", &config.worktrees_directory)?;
+
+        if let Some(value) = table.get("previous_worktrees_directories") {
+            let roots = value.as_array().ok_or_else(|| {
+                invalid(
+                    path,
+                    "key `previous_worktrees_directories` must be an array of strings",
+                )
+            })?;
+            let mut parsed = Vec::with_capacity(roots.len());
+            for root in roots {
+                parsed.push(absolute_directory(
+                    path,
+                    "previous_worktrees_directories",
+                    root,
+                )?);
+            }
+            config.previous_worktrees_directories = parsed;
+        }
+        for root in &config.previous_worktrees_directories {
+            validate_worktree_root(path, "previous_worktrees_directories", root)?;
+        }
+
+        config.checkpoint_max_file_bytes = positive_integer(
+            path,
+            table,
+            "checkpoint_max_file_bytes",
+            defaults.checkpoint_max_file_bytes,
+        )?;
+        config.checkpoint_max_untracked = positive_integer(
+            path,
+            table,
+            "checkpoint_max_untracked",
+            defaults.checkpoint_max_untracked,
+        )?;
+        config.checkpoint_max_count = positive_integer(
+            path,
+            table,
+            "checkpoint_max_count",
+            defaults.checkpoint_max_count,
+        )?;
+        config.checkpoint_max_age_days = positive_integer(
+            path,
+            table,
+            "checkpoint_max_age_days",
+            defaults.checkpoint_max_age_days,
+        )?;
+        config.max_watchers = positive_integer(path, table, "max_watchers", defaults.max_watchers)?;
+        config.max_pty_sessions =
+            positive_integer(path, table, "max_pty_sessions", defaults.max_pty_sessions)?;
+        config.max_attachment_bytes = positive_integer(
+            path,
+            table,
+            "max_attachment_bytes",
+            defaults.max_attachment_bytes,
+        )?;
+
         Ok(config)
     }
+}
+
+/// Read one worktree root, rejecting a non-string and a relative path.
+fn absolute_directory(path: &Path, key: &str, value: &toml::Value) -> Result<PathBuf, CoreError> {
+    let raw = value
+        .as_str()
+        .ok_or_else(|| invalid(path, &format!("key `{key}` must be a string")))?;
+    let root = PathBuf::from(raw);
+    if !root.is_absolute() {
+        return Err(invalid(
+            path,
+            &format!("key `{key}` must be an absolute path"),
+        ));
+    }
+    Ok(root)
+}
+
+/// Reject a filesystem root such as `/`, which would make every path a managed worktree.
+fn validate_worktree_root(path: &Path, key: &str, root: &Path) -> Result<(), CoreError> {
+    if root.parent().is_none() {
+        return Err(invalid(
+            path,
+            &format!("key `{key}` must not be a filesystem root"),
+        ));
+    }
+    Ok(())
 }
 
 /// Read an optional interval key, rejecting a non-integer, a negative value and zero.

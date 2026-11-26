@@ -70,6 +70,43 @@ impl BlobStore {
             Err(error) => Err(error.into()),
         }
     }
+
+    /// Delete one blob, reporting whether a file was actually removed.
+    ///
+    /// A digest that is already absent is not an error: reference counting runs concurrently with
+    /// uploads, so "nothing to delete" is the expected steady state.
+    pub async fn remove(&self, sha256: &str) -> Result<bool, CoreError> {
+        let path = self.path_for(sha256)?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Digests of every blob currently stored, used by reference-counted cleanup.
+    ///
+    /// A missing directory means the store has never written anything, so the list is empty; the
+    /// returned names are validated digests, which keeps a stray file out of any deletion decision.
+    pub fn digests(&self) -> Result<Vec<String>, CoreError> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut digests = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if is_sha256_hex(name) {
+                digests.push(name.to_string());
+            }
+        }
+        Ok(digests)
+    }
 }
 
 fn is_sha256_hex(value: &str) -> bool {

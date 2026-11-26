@@ -135,6 +135,7 @@ async fn create_thread(
                 reasoning_effort: None,
                 permission_mode: permission,
                 interaction_mode: interaction,
+                workspace_mode: None,
             }),
         ))
         .await
@@ -819,6 +820,7 @@ async fn duplicate_command_id_emits_once() {
             reasoning_effort: None,
             permission_mode: PermissionMode::Supervised,
             interaction_mode: InteractionMode::Normal,
+            workspace_mode: None,
         }),
     );
     let first = rig
@@ -2075,8 +2077,8 @@ impl ProviderAdapter for RecordingProvider {
         self.inner.fork_session(session_id).await
     }
 
-    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
-        self.inner.rewind(session_id, checkpoint_id).await
+    async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
+        self.inner.rewind(session_id, num_turns).await
     }
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
@@ -2625,8 +2627,8 @@ impl ProviderAdapter for DrivingProvider {
         self.inner.fork_session(session_id).await
     }
 
-    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
-        self.inner.rewind(session_id, checkpoint_id).await
+    async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
+        self.inner.rewind(session_id, num_turns).await
     }
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {

@@ -5,14 +5,15 @@
 //! storage outside the core. Events are normalised here so the runtime never has to understand a
 //! provider's own wire format.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, InteractionMode, PermissionMode,
-    ToolCallStatus, TurnUsage, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, CheckpointKind, InteractionMode,
+    PermissionMode, QuickActionCommand, ToolCallStatus, TurnUsage, UserMessage,
 };
+use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
 };
@@ -90,6 +91,38 @@ pub struct TurnContext {
     /// provider-specific state such as `CLAUDE_CONFIG_DIR` without mutating the host process
     /// environment and leaking it into other sessions.
     pub env: Vec<(String, String)>,
+    /// Attachments resolved to on-disk blobs for this turn.
+    pub resolved_attachments: Vec<ResolvedAttachment>,
+}
+
+/// An attachment resolved from its persisted digest to a readable local file.
+///
+/// Adapters receive the file path so they can pass it through unchanged, and can encode the bytes
+/// themselves when a provider expects inline data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedAttachment {
+    /// Attachment identifier the upload was recorded under.
+    pub attachment_id: String,
+    /// Sanitized original file name.
+    pub filename: String,
+    /// Media type reported at upload time.
+    pub mime_type: String,
+    /// Exact file size in bytes.
+    pub size_bytes: i64,
+    /// Content digest of the stored file.
+    pub sha256: String,
+    /// Path of the blob holding the file content.
+    pub path: PathBuf,
+}
+
+impl ResolvedAttachment {
+    /// Base64-encode the attachment bytes for a provider that inlines them.
+    pub fn encode_base64(&self) -> Result<String, AdapterError> {
+        use base64::Engine;
+        let bytes = std::fs::read(&self.path)
+            .map_err(|error| AdapterError::Io(format!("attachment read failed: {error}")))?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
 }
 
 /// A live turn as identified by its adapter.
@@ -110,6 +143,8 @@ pub struct SteerInput {
     pub text: String,
     /// Attachment digests carried with the steer input.
     pub attachments: Vec<String>,
+    /// Attachments resolved to on-disk blobs for this steer input.
+    pub resolved_attachments: Vec<ResolvedAttachment>,
 }
 
 /// Result of asking an adapter to steer a running turn.
@@ -224,11 +259,12 @@ pub trait ProviderAdapter: Send + Sync {
         )))
     }
 
-    /// Rewind the named provider session to a previously recorded checkpoint.
+    /// Rewind the named provider session by the given number of turns.
     ///
-    /// The checkpoint identifiers are provider-defined; adapters without rewind support report
-    /// unavailability rather than leaving a partially applied rollback.
-    async fn rewind(&self, _session_id: &str, _checkpoint_id: &str) -> Result<(), AdapterError> {
+    /// The count is the number of turns the caller just soft-rolled-back in the provider's own
+    /// conversation, so an adapter can truncate exactly that suffix. Adapters without rewind
+    /// support report unavailability rather than leaving a partially applied rollback.
+    async fn rewind(&self, _session_id: &str, _num_turns: u64) -> Result<(), AdapterError> {
         Err(AdapterError::Unsupported(format!(
             "{} does not support session rewind",
             self.provider_id()
@@ -300,4 +336,243 @@ pub trait SecretStore: Send + Sync {
 
     /// Remove a value; removing a missing key succeeds.
     async fn delete(&self, key: &str) -> Result<(), SecretError>;
+}
+
+/// Failure returned by a host port, carrying the wire error code the caller must surface.
+///
+/// Git, watcher and terminal implementations live outside this crate, so they report failures
+/// through one type that already names the client-visible classification instead of forcing the
+/// runtime to translate implementation-specific errors.
+#[derive(Debug, thiserror::Error)]
+#[error("{code:?}: {message}")]
+pub struct PortError {
+    /// Wire classification of the failure.
+    pub code: ErrorCode,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+impl PortError {
+    /// Build a failure with an explicit wire code.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// A resource quota refused the operation.
+    pub fn quota_exceeded(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::QuotaExceeded, message)
+    }
+
+    /// The requested workspace, checkpoint or session does not exist.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    /// The request is not allowed for the current persisted state.
+    pub fn invalid_state(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidState, message)
+    }
+
+    /// The caller supplied an unacceptable value.
+    pub fn validation_failed(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ValidationFailed, message)
+    }
+
+    /// The project is not a Git repository this host can isolate.
+    pub fn git_unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::GitUnavailable, message)
+    }
+}
+
+/// A managed worktree the host asks Git to create.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeRequest {
+    /// Project the worktree belongs to.
+    pub project_id: String,
+    /// Repository root that owns the shared object database.
+    pub repository_root: PathBuf,
+    /// Branch the worktree starts from.
+    pub base_branch: String,
+    /// Prefix for the generated branch name; implementations keep it a valid short branch.
+    pub branch_prefix: String,
+    /// Workspace identifier the host already recorded.
+    pub workspace_id: String,
+}
+
+/// A created isolated worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeCheckout {
+    /// Branch checked out in the new worktree.
+    pub branch_name: String,
+    /// Directory holding the working tree.
+    pub worktree_path: PathBuf,
+}
+
+/// One checkpoint snapshot request from the runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointRequest {
+    /// Project whose repository holds the snapshot ref.
+    pub project_id: String,
+    /// Thread the snapshot belongs to.
+    pub thread_id: String,
+    /// Identifier to record in the ref name.
+    pub checkpoint_id: String,
+    /// Worktree whose files are captured.
+    pub worktree_path: PathBuf,
+    /// Whether this is a turn baseline or a hidden pre-rollback baseline.
+    pub kind: CheckpointKind,
+    /// Largest single file the snapshot may include.
+    pub max_file_bytes: u64,
+    /// Largest number of untracked files the snapshot may include.
+    pub max_untracked: u64,
+}
+
+/// The commit a checkpoint resolved to, plus the paths it had to skip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointSnapshot {
+    /// Reference holding the snapshot commit.
+    pub git_ref: String,
+    /// Commit the snapshot resolved to.
+    pub commit_sha: String,
+    /// Paths excluded by the circuit breakers.
+    pub skipped_files: Vec<String>,
+}
+
+/// A request to restore a worktree to a checkpoint snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointRestoreRequest {
+    /// Project whose repository holds the snapshot ref.
+    pub project_id: String,
+    /// Worktree whose files are aligned.
+    pub worktree_path: PathBuf,
+    /// Commit to restore.
+    pub commit_sha: String,
+    /// Whether paths missing from the snapshot may be deleted as well.
+    pub confirm_skipped_files: bool,
+}
+
+/// Outcome of aligning a worktree with a snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointRestoreOutcome {
+    /// Paths the snapshot does not know about and that would have to change.
+    pub affected_skipped_files: Vec<String>,
+    /// Whether the caller must confirm the affected paths before anything is written.
+    pub requires_confirmation: bool,
+}
+
+/// A checkpoint reference to delete from the repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointDeletion {
+    /// Project whose repository holds the reference.
+    pub project_id: String,
+    /// Fully qualified reference to delete.
+    pub git_ref: String,
+}
+
+/// A request to merge an isolated worktree into a target branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeMergeRequest {
+    /// Project whose repository performs the merge.
+    pub project_id: String,
+    /// Worktree whose branch is merged.
+    pub worktree_path: PathBuf,
+    /// Branch that receives the merge.
+    pub merge_target_branch: String,
+}
+
+/// Result of merging an isolated worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeMergeOutcome {
+    /// Commit created by the merge.
+    pub merged_commit_sha: String,
+}
+
+/// Git operations the runtime drives for isolated worktrees and checkpoints.
+///
+/// Implementations own the repository lock, the temporary index and the `refs/braid/*` namespace,
+/// so the runtime only decides when an operation is allowed.
+#[async_trait]
+pub trait GitWorkspacePort: Send + Sync {
+    /// Create an isolated worktree and return its branch and directory.
+    async fn create_worktree(
+        &self,
+        request: WorktreeRequest,
+    ) -> Result<WorktreeCheckout, PortError>;
+
+    /// Remove a managed worktree, refusing a dirty tree unless `force` is set.
+    async fn remove_worktree(
+        &self,
+        project_id: &str,
+        worktree_path: &Path,
+        force: bool,
+    ) -> Result<(), PortError>;
+
+    /// Merge an isolated worktree's branch into a target branch.
+    async fn merge_worktree(
+        &self,
+        request: WorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, PortError>;
+
+    /// Capture a checkpoint snapshot without touching the user's real Git index.
+    async fn create_checkpoint(
+        &self,
+        request: CheckpointRequest,
+    ) -> Result<CheckpointSnapshot, PortError>;
+
+    /// Align a worktree with a snapshot, reporting skipped paths before writing.
+    async fn restore_checkpoint(
+        &self,
+        request: CheckpointRestoreRequest,
+    ) -> Result<CheckpointRestoreOutcome, PortError>;
+
+    /// Delete a checkpoint reference.
+    async fn delete_checkpoint(&self, request: CheckpointDeletion) -> Result<(), PortError>;
+}
+
+/// Workspace file watching the runtime drives as threads subscribe.
+#[async_trait]
+pub trait WorkspaceWatcherPort: Send + Sync {
+    /// Start watching a workspace, evicting the least recently used watcher over the cap.
+    async fn watch(&self, workspace_id: &str, path: &Path) -> Result<(), PortError>;
+
+    /// Stop watching a workspace; an unknown workspace is not an error.
+    async fn unwatch(&self, workspace_id: &str) -> Result<(), PortError>;
+
+    /// Refresh a workspace's recency so it survives the next eviction.
+    async fn touch(&self, workspace_id: &str) -> Result<(), PortError>;
+}
+
+/// A Quick Action the runtime asks a terminal engine to run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuickActionSpawnRequest {
+    /// Workspace whose terminal sessions are used.
+    pub workspace_id: String,
+    /// Directory the commands run in.
+    pub worktree_path: PathBuf,
+    /// Action identifier shown to the operator.
+    pub action_id: String,
+    /// Normalized commands to run in order.
+    pub commands: Vec<QuickActionCommand>,
+}
+
+/// Workspace terminal sessions the runtime drives for Quick Actions.
+///
+/// Only a running session counts against the configured cap; an exited session keeps its bounded
+/// replay buffer until it is closed, purged with its workspace, or evicted by retention.
+#[async_trait]
+pub trait QuickActionRunnerPort: Send + Sync {
+    /// Spawn a workspace action and return the terminal session identifier.
+    async fn spawn_action(&self, request: QuickActionSpawnRequest) -> Result<String, PortError>;
+
+    /// Terminate one session and release its resources.
+    async fn close_session(&self, session_id: &str) -> Result<(), PortError>;
+
+    /// Whether the workspace still has a running session.
+    async fn has_running_pty(&self, workspace_id: &str) -> Result<bool, PortError>;
+
+    /// Drop every exited replay buffer retained for the workspace.
+    async fn purge_exited_for_workspace(&self, workspace_id: &str) -> Result<(), PortError>;
 }

@@ -1,14 +1,17 @@
 //! SQLite persistence with isolated read and write pools.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
-    Approval, ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, InteractionMode,
-    PermissionMode, Project, ServerEvent, Thread, ThreadStatus, ToolCallProgress, Turn, TurnStatus,
-    TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Approval, ApprovalDecision,
+    ApprovalKind, ApprovalRequest, ApprovalStatus, CheckpointKind, InteractionMode, PermissionMode,
+    Project, QuickActionCommand, ServerEvent, Thread, ThreadStatus, ToolCallProgress, Turn,
+    TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
+use braid_protocol::http::AttachmentInfo;
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::query::Query;
 use sqlx::sqlite::{
@@ -18,12 +21,17 @@ use sqlx::sqlite::{
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use uuid::Uuid;
 
+use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::runtime::event_bus::{StreamSnapshotReader, thread_stream_id};
 
 /// Selected columns of a persisted project, in the order [`project_from_row`] reads them.
 pub(crate) const PROJECT_COLUMNS: &str =
-    "project_id, name, root_path, default_branch, created_at, updated_at";
+    "project_id, name, root_path, default_branch, created_at, updated_at, auto_worktree";
+
+/// Selected columns of a persisted workspace, in the order [`workspace_from_row`] reads them.
+pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, status, branch_name, \
+     worktree_path, created_at, updated_at, base_branch";
 
 /// Selected columns of a persisted thread, in the order [`thread_from_row`] reads them.
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
@@ -34,20 +42,41 @@ pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, ti
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
      steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, usage_json, \
      error_code, created_at, started_at, finished_at, checkpoint_id, assistant_message, \
-     reasoning_summary, assistant_blob_sha256, tool_calls_json";
+     reasoning_summary, assistant_blob_sha256, tool_calls_json, rolled_back_at, \
+     rolled_back_by_checkpoint_id";
 
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
 pub(crate) const APPROVAL_COLUMNS: &str = "approval_id, thread_id, turn_id, kind, status, \
      request_json, decision_json, resolved_by_client, created_at, resolved_at";
 
+/// Selected columns of a persisted checkpoint, in the order [`checkpoint_from_row`] reads them.
+pub(crate) const CHECKPOINT_COLUMNS: &str = "checkpoint_id, thread_id, turn_id, kind, git_ref, \
+     commit_sha, skipped_files_json, captured_max_turn_ordinal, created_at";
+
+/// Selected columns of a persisted attachment, in the order [`attachment_from_row`] reads them.
+pub(crate) const ATTACHMENT_COLUMNS: &str =
+    "attachment_id, thread_id, sha256, filename, mime_type, size_bytes, created_at";
+
+/// Selected columns of a persisted Quick Action approval, in the order
+/// [`action_approval_from_row`] reads them.
+pub(crate) const ACTION_APPROVAL_COLUMNS: &str = "approval_id, project_id, workspace_id, \
+     thread_id, action_id, canonical_commands_json, command_sha256, status, outcome, created_at, \
+     resolved_at";
+
 /// How many SQLite virtual-machine instructions may run between timeout checks.
 const PROGRESS_INSTRUCTIONS: i32 = 1_000;
 /// File name of the database inside the data directory.
 const DATABASE_FILE: &str = "braid.db";
+/// Subdirectory of the data directory that holds content-addressed blobs.
+const BLOB_DIRECTORY: &str = "blobs";
 /// Connections allowed in the writer pool; a single writer serialises every mutation.
 const WRITE_CONNECTIONS: u32 = 1;
 /// Connections allowed in the reader pool.
 const READ_CONNECTIONS: u32 = 4;
+/// Milliseconds in one day, used by checkpoint age predicates.
+const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+/// Age after which an unreferenced attachment row becomes collectable.
+const ATTACHMENT_ORPHAN_AGE_MS: i64 = DAY_MS;
 
 /// Configuration of a [`Storage`] instance.
 #[derive(Clone, Debug)]
@@ -84,6 +113,82 @@ pub struct MaintenanceReport {
     pub receipts_purged: u64,
     /// Whether the passive WAL checkpoint ran in this pass.
     pub checkpoint_ran: bool,
+    /// Number of orphaned attachment rows deleted.
+    pub attachments_purged: u64,
+    /// Number of blob files deleted because nothing referenced them.
+    pub blobs_purged: u64,
+}
+
+/// A persisted checkpoint snapshot, including whether it is a turn or pre-rollback baseline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointInfo {
+    /// Checkpoint identifier.
+    pub checkpoint_id: String,
+    /// Thread the snapshot belongs to.
+    pub thread_id: String,
+    /// Turn the snapshot was captured for.
+    pub turn_id: String,
+    /// Baseline kind this snapshot represents.
+    pub kind: CheckpointKind,
+    /// Git reference holding the snapshot commit.
+    pub git_ref: String,
+    /// Commit the snapshot resolved to.
+    pub commit_sha: String,
+    /// JSON array of paths the snapshot had to skip.
+    pub skipped_files_json: String,
+    /// Highest turn ordinal present when a pre-rollback snapshot was captured.
+    pub captured_max_turn_ordinal: Option<i64>,
+    /// Capture time in epoch milliseconds.
+    pub created_at: i64,
+}
+
+/// A persisted attachment row referencing one content-addressed blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentRecord {
+    /// Attachment identifier.
+    pub attachment_id: String,
+    /// Thread the upload was attributed to; absent for an orphaned row.
+    pub thread_id: Option<String>,
+    /// Digest of the stored file content.
+    pub sha256: String,
+    /// Sanitized original file name.
+    pub filename: String,
+    /// Media type reported at upload time.
+    pub mime_type: String,
+    /// Exact file size in bytes.
+    pub size_bytes: i64,
+    /// Upload time in epoch milliseconds.
+    pub created_at: i64,
+}
+
+/// A persisted Quick Action approval and its immutable command snapshot.
+///
+/// The row is workspace-scoped and intentionally has no thread foreign key, so an approval for a
+/// workspace survives thread cleanup and can be cancelled in bulk when the workspace is cleaned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionApprovalRecord {
+    /// Approval identifier.
+    pub approval_id: String,
+    /// Project the approval belongs to.
+    pub project_id: String,
+    /// Workspace whose commands would run.
+    pub workspace_id: String,
+    /// Thread that requested the action, when one did.
+    pub thread_id: Option<String>,
+    /// Action identifier declared by the workspace config file.
+    pub action_id: String,
+    /// JSON snapshot of the normalized commands, replayed instead of re-reading the file.
+    pub canonical_commands_json: String,
+    /// Digest of the same normalized commands.
+    pub command_sha256: String,
+    /// Current resolution state.
+    pub status: ActionApprovalStatus,
+    /// Decision recorded when the approval was resolved.
+    pub outcome: Option<ActionApprovalOutcome>,
+    /// Request time in epoch milliseconds.
+    pub created_at: i64,
+    /// Resolution time in epoch milliseconds.
+    pub resolved_at: Option<i64>,
 }
 
 /// A host's local database with a serial writer pool and a read-only reader pool.
@@ -153,6 +258,11 @@ impl Storage {
     /// Directory holding the database and other host state.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Content-addressed store holding attachment and spilled-output blobs of this host.
+    pub fn blob_store(&self) -> BlobStore {
+        BlobStore::new(self.data_dir.join(BLOB_DIRECTORY))
     }
 
     /// Serial writer pool.
@@ -253,6 +363,7 @@ impl Storage {
             default_branch: default_branch.to_string(),
             created_at: timestamp,
             updated_at: timestamp,
+            auto_worktree: Some(false),
         };
         let workspace = Workspace {
             workspace_id: Uuid::now_v7().to_string(),
@@ -263,13 +374,14 @@ impl Storage {
             worktree_path: root_path.to_string(),
             created_at: timestamp,
             updated_at: timestamp,
+            base_branch: None,
         };
 
         let mut transaction = self.write_pool.begin().await?;
         sqlx::query(
             "INSERT INTO proj_projects \
-             (project_id, name, root_path, default_branch, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+             (project_id, name, root_path, default_branch, created_at, updated_at, auto_worktree) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&project.project_id)
         .bind(&project.name)
@@ -277,6 +389,7 @@ impl Storage {
         .bind(&project.default_branch)
         .bind(project.created_at)
         .bind(project.updated_at)
+        .bind(i64::from(project.auto_worktree.unwrap_or(false)))
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
@@ -301,31 +414,14 @@ impl Storage {
 
     /// List the workspaces of a project ordered by creation.
     pub async fn list_workspaces(&self, project_id: &str) -> Result<Vec<Workspace>, CoreError> {
+        let sql = format!(
+            "SELECT {WORKSPACE_COLUMNS} FROM proj_workspaces WHERE project_id = ? \
+             ORDER BY created_at, workspace_id"
+        );
         let rows = self
-            .fetch_all_read(
-                sqlx::query(
-                    "SELECT workspace_id, project_id, kind, status, branch_name, worktree_path, \
-                     created_at, updated_at FROM proj_workspaces WHERE project_id = ? \
-                     ORDER BY created_at, workspace_id",
-                )
-                .bind(project_id),
-            )
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
             .await?;
-
-        let mut workspaces = Vec::with_capacity(rows.len());
-        for row in &rows {
-            workspaces.push(Workspace {
-                workspace_id: row.try_get("workspace_id")?,
-                project_id: row.try_get("project_id")?,
-                kind: decode_wire_enum(row.try_get::<String, _>("kind")?.as_str())?,
-                status: decode_wire_enum(row.try_get::<String, _>("status")?.as_str())?,
-                branch_name: row.try_get("branch_name")?,
-                worktree_path: row.try_get("worktree_path")?,
-                created_at: row.try_get("created_at")?,
-                updated_at: row.try_get("updated_at")?,
-            });
-        }
-        Ok(workspaces)
+        rows.iter().map(workspace_from_row).collect()
     }
 
     /// Delete command receipts older than the configured TTL and return how many were removed.
@@ -348,14 +444,111 @@ impl Storage {
         Ok(())
     }
 
-    /// Checkpoint the WAL and prune expired receipts.
+    /// Checkpoint the WAL, prune expired receipts and collect orphaned attachments and blobs.
+    ///
+    /// An attachment row is collectable when it lost its thread binding or is older than 24 hours
+    /// and no queued or completed user message refers to it. A blob file is deleted only when
+    /// neither an attachment row nor a persisted assistant answer still addresses its digest.
     pub async fn maintenance(&self) -> Result<MaintenanceReport, CoreError> {
         self.wal_checkpoint_passive().await?;
         let receipts_purged = self.purge_expired_receipts(crate::now_ms()).await?;
+        let attachments_purged = self.purge_orphan_attachments(crate::now_ms()).await?;
+        let blobs_purged = self.purge_unreferenced_blobs().await?;
         Ok(MaintenanceReport {
             receipts_purged,
             checkpoint_ran: true,
+            attachments_purged,
+            blobs_purged,
         })
+    }
+
+    /// Delete attachment rows that no user message still refers to and that are orphaned.
+    async fn purge_orphan_attachments(&self, now_ms: i64) -> Result<u64, CoreError> {
+        let cutoff = now_ms.saturating_sub(ATTACHMENT_ORPHAN_AGE_MS);
+        let referenced = self.referenced_attachment_ids().await?;
+
+        let rows = self
+            .fetch_all_read(sqlx::query(
+                "SELECT attachment_id, thread_id, created_at FROM attachments",
+            ))
+            .await?;
+        let mut purge = Vec::new();
+        for row in &rows {
+            let attachment_id: String = row.try_get("attachment_id")?;
+            let thread_id: Option<String> = row.try_get("thread_id")?;
+            let created_at: i64 = row.try_get("created_at")?;
+            let orphaned = thread_id.is_none();
+            let stale = created_at <= cutoff && !referenced.contains(&attachment_id);
+            if orphaned || stale {
+                purge.push(attachment_id);
+            }
+        }
+        if purge.is_empty() {
+            return Ok(0);
+        }
+
+        let mut transaction = self.write_pool.begin().await?;
+        for attachment_id in &purge {
+            sqlx::query("DELETE FROM attachments WHERE attachment_id = ?")
+                .bind(attachment_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        transaction.commit().await?;
+        Ok(purge.len() as u64)
+    }
+
+    /// Attachment identifiers still named by a persisted user message.
+    async fn referenced_attachment_ids(&self) -> Result<HashSet<String>, CoreError> {
+        let rows = self
+            .fetch_all_read(sqlx::query("SELECT user_message_json FROM proj_turns"))
+            .await?;
+        let mut referenced = HashSet::new();
+        for row in &rows {
+            let raw: String = row.try_get("user_message_json")?;
+            let Ok(message) = serde_json::from_str::<UserMessage>(&raw) else {
+                continue;
+            };
+            referenced.extend(message.attachments);
+        }
+        Ok(referenced)
+    }
+
+    /// Delete blob files whose digest no attachment row and no assistant answer addresses.
+    async fn purge_unreferenced_blobs(&self) -> Result<u64, CoreError> {
+        let blob_store = self.blob_store();
+        let digests = blob_store.digests()?;
+        if digests.is_empty() {
+            return Ok(0);
+        }
+
+        let attachments = self
+            .fetch_all_read(sqlx::query("SELECT DISTINCT sha256 FROM attachments"))
+            .await?;
+        let mut referenced: HashSet<String> = HashSet::new();
+        for row in &attachments {
+            referenced.insert(row.try_get::<String, _>("sha256")?);
+        }
+        let answers = self
+            .fetch_all_read(sqlx::query(
+                "SELECT DISTINCT assistant_blob_sha256 FROM proj_turns \
+                 WHERE assistant_blob_sha256 IS NOT NULL",
+            ))
+            .await?;
+        for row in &answers {
+            referenced.insert(row.try_get::<String, _>("assistant_blob_sha256")?);
+        }
+
+        let mut deleted = 0u64;
+        for digest in digests {
+            if referenced.contains(&digest) {
+                continue;
+            }
+            if blob_store.remove(&digest).await? {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
     }
 
     /// List every registered project ordered by creation, then by identifier.
@@ -415,6 +608,336 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(thread_id))
             .await?;
         rows.iter().map(turn_from_row).collect()
+    }
+
+    /// Persist a project's isolated-worktree policy and return the refreshed projection.
+    pub async fn set_project_auto_worktree(
+        &self,
+        project_id: &str,
+        auto_worktree: bool,
+    ) -> Result<Project, CoreError> {
+        let updated_at = crate::now_ms();
+        let affected = sqlx::query(
+            "UPDATE proj_projects SET auto_worktree = ?, updated_at = ? WHERE project_id = ?",
+        )
+        .bind(i64::from(auto_worktree))
+        .bind(updated_at)
+        .bind(project_id)
+        .execute(&self.write_pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        self.require_project(project_id).await
+    }
+
+    /// Record the branch an isolated worktree was cut from and return the refreshed projection.
+    pub async fn set_workspace_base_branch(
+        &self,
+        workspace_id: &str,
+        base_branch: &str,
+    ) -> Result<Workspace, CoreError> {
+        let updated_at = crate::now_ms();
+        let affected = sqlx::query(
+            "UPDATE proj_workspaces SET base_branch = ?, updated_at = ? WHERE workspace_id = ?",
+        )
+        .bind(base_branch)
+        .bind(updated_at)
+        .bind(workspace_id)
+        .execute(&self.write_pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        self.require_workspace(workspace_id).await
+    }
+
+    /// Mark a terminal turn as conversation-soft-rolled-back and return the refreshed row.
+    pub async fn mark_turn_rolled_back(
+        &self,
+        turn_id: &str,
+        rolled_back_at: i64,
+        rolled_back_by_checkpoint_id: &str,
+    ) -> Result<Turn, CoreError> {
+        let affected = sqlx::query(
+            "UPDATE proj_turns SET rolled_back_at = ?, rolled_back_by_checkpoint_id = ? \
+             WHERE turn_id = ?",
+        )
+        .bind(rolled_back_at)
+        .bind(rolled_back_by_checkpoint_id)
+        .bind(turn_id)
+        .execute(&self.write_pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        self.get_turn(turn_id).await?.ok_or(CoreError::NotFound)
+    }
+
+    /// Look up one checkpoint by identifier.
+    pub async fn get_checkpoint(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointInfo>, CoreError> {
+        let sql = format!("SELECT {CHECKPOINT_COLUMNS} FROM checkpoints WHERE checkpoint_id = ?");
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(checkpoint_id))
+            .await?;
+        rows.first().map(checkpoint_from_row).transpose()
+    }
+
+    /// Delete collectable checkpoints and clear the turns that referenced them.
+    ///
+    /// A thread with an active or queued turn is skipped entirely, because pruning its snapshot
+    /// refs would strip the baseline a live restore depends on. For the remaining threads, a
+    /// `turn` checkpoint is collectable only when its rank by capture time is beyond `max_count`
+    /// and its age reaches `max_age_days`; a `pre_rollback` snapshot keeps only the most recently
+    /// inserted one. The returned identifiers are the deleted rows.
+    pub async fn prune_checkpoints(
+        &self,
+        max_count: u64,
+        max_age_days: u64,
+    ) -> Result<Vec<String>, CoreError> {
+        let max_age_ms = i64::try_from(max_age_days)
+            .unwrap_or(i64::MAX / DAY_MS)
+            .saturating_mul(DAY_MS);
+        let cutoff = crate::now_ms().saturating_sub(max_age_ms);
+        let threads = self
+            .fetch_all_read(sqlx::query("SELECT DISTINCT thread_id FROM checkpoints"))
+            .await?;
+
+        let mut pruned: Vec<String> = Vec::new();
+        let mut transaction = self.write_pool.begin().await?;
+        for row in &threads {
+            let thread_id: String = row.try_get("thread_id")?;
+            let busy = sqlx::query(
+                "SELECT COUNT(*) FROM proj_turns WHERE thread_id = ? \
+                 AND status IN ('preparing', 'running', 'waiting_approval', 'queued')",
+            )
+            .bind(&thread_id)
+            .fetch_one(&mut *transaction)
+            .await?
+            .try_get::<i64, _>(0)?;
+            if busy > 0 {
+                continue;
+            }
+
+            let turns = sqlx::query(
+                "SELECT checkpoint_id, created_at FROM checkpoints \
+                 WHERE thread_id = ? AND kind = 'turn' ORDER BY created_at DESC, rowid DESC",
+            )
+            .bind(&thread_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+            for (index, turn) in turns.iter().enumerate() {
+                let rank = index as u64 + 1;
+                let created_at: i64 = turn.try_get("created_at")?;
+                if rank > max_count && created_at <= cutoff {
+                    pruned.push(turn.try_get("checkpoint_id")?);
+                }
+            }
+
+            let pre_rollbacks = sqlx::query(
+                "SELECT checkpoint_id FROM checkpoints \
+                 WHERE thread_id = ? AND kind = 'pre_rollback' ORDER BY rowid DESC",
+            )
+            .bind(&thread_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+            for pre_rollback in pre_rollbacks.iter().skip(1) {
+                pruned.push(pre_rollback.try_get("checkpoint_id")?);
+            }
+        }
+
+        for checkpoint_id in &pruned {
+            sqlx::query("UPDATE proj_turns SET checkpoint_id = NULL WHERE checkpoint_id = ?")
+                .bind(checkpoint_id)
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("DELETE FROM checkpoints WHERE checkpoint_id = ?")
+                .bind(checkpoint_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        transaction.commit().await?;
+        Ok(pruned)
+    }
+
+    /// Record an attachment row referencing an already stored blob.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_attachment(
+        &self,
+        attachment_id: &str,
+        thread_id: Option<&str>,
+        sha256: &str,
+        filename: &str,
+        mime_type: &str,
+        size_bytes: i64,
+        created_at: i64,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO attachments \
+             (attachment_id, thread_id, sha256, filename, mime_type, size_bytes, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(attachment_id)
+        .bind(thread_id)
+        .bind(sha256)
+        .bind(filename)
+        .bind(mime_type)
+        .bind(size_bytes)
+        .bind(created_at)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Attachments attributed to a thread, oldest first.
+    pub async fn list_attachments(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<AttachmentRecord>, CoreError> {
+        let sql = format!(
+            "SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE thread_id = ? \
+             ORDER BY created_at, attachment_id"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(thread_id))
+            .await?;
+        rows.iter().map(attachment_from_row).collect()
+    }
+
+    /// Look up one attachment by identifier.
+    pub async fn get_attachment(
+        &self,
+        attachment_id: &str,
+    ) -> Result<Option<AttachmentRecord>, CoreError> {
+        let sql = format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE attachment_id = ?");
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(attachment_id))
+            .await?;
+        rows.first().map(attachment_from_row).transpose()
+    }
+
+    /// Persist a Quick Action approval request with its immutable command snapshot.
+    pub async fn insert_action_approval(
+        &self,
+        approval: &ActionApprovalRecord,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO proj_action_approvals \
+             (approval_id, project_id, workspace_id, thread_id, action_id, \
+              canonical_commands_json, command_sha256, status, outcome, created_at, resolved_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&approval.approval_id)
+        .bind(&approval.project_id)
+        .bind(&approval.workspace_id)
+        .bind(&approval.thread_id)
+        .bind(&approval.action_id)
+        .bind(&approval.canonical_commands_json)
+        .bind(&approval.command_sha256)
+        .bind(approval.status.as_str())
+        .bind(approval.outcome.map(|outcome| outcome.as_str()))
+        .bind(approval.created_at)
+        .bind(approval.resolved_at)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Look up one Quick Action approval by identifier.
+    pub async fn get_action_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<ActionApprovalRecord>, CoreError> {
+        let sql = format!(
+            "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals \
+             WHERE approval_id = ?"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(approval_id))
+            .await?;
+        rows.first().map(action_approval_from_row).transpose()
+    }
+
+    /// Pending Quick Action approvals of one workspace, oldest first.
+    pub async fn list_pending_action_approvals(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<ActionApprovalRecord>, CoreError> {
+        let sql = format!(
+            "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals \
+             WHERE workspace_id = ? AND status = 'pending' ORDER BY created_at, approval_id"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(workspace_id))
+            .await?;
+        rows.iter().map(action_approval_from_row).collect()
+    }
+
+    /// Cancel every pending Quick Action approval of one workspace, returning their identifiers.
+    ///
+    /// Cancellation is workspace-scoped so cleaning one worktree can never resolve an approval
+    /// that belongs to a different checkout.
+    pub async fn cancel_pending_action_approvals(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        let resolved_at = crate::now_ms();
+        let sql = format!(
+            "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals \
+             WHERE workspace_id = ? AND status = 'pending' ORDER BY created_at, approval_id"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(workspace_id))
+            .await?;
+        let mut cancelled = Vec::with_capacity(rows.len());
+        for row in &rows {
+            cancelled.push(row.try_get::<String, _>("approval_id")?);
+        }
+        if cancelled.is_empty() {
+            return Ok(cancelled);
+        }
+
+        let mut transaction = self.write_pool.begin().await?;
+        for approval_id in &cancelled {
+            sqlx::query(
+                "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
+                 WHERE approval_id = ? AND status = 'pending'",
+            )
+            .bind(resolved_at)
+            .bind(approval_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(cancelled)
+    }
+
+    async fn require_project(&self, project_id: &str) -> Result<Project, CoreError> {
+        let sql = format!("SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE project_id = ?");
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
+            .await?;
+        rows.first()
+            .map(project_from_row)
+            .transpose()?
+            .ok_or(CoreError::NotFound)
+    }
+
+    async fn require_workspace(&self, workspace_id: &str) -> Result<Workspace, CoreError> {
+        let sql = format!("SELECT {WORKSPACE_COLUMNS} FROM proj_workspaces WHERE workspace_id = ?");
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(workspace_id))
+            .await?;
+        rows.first()
+            .map(workspace_from_row)
+            .transpose()?
+            .ok_or(CoreError::NotFound)
     }
 
     /// Overwrite a turn's durable outputs and terminal state inside `transaction`.
@@ -663,7 +1186,106 @@ pub(crate) fn project_from_row(row: &SqliteRow) -> Result<Project, CoreError> {
         default_branch: row.try_get("default_branch")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+        auto_worktree: Some(row.try_get::<i64, _>("auto_worktree")? != 0),
     })
+}
+
+/// Decode a workspace projection row selected with [`WORKSPACE_COLUMNS`].
+pub(crate) fn workspace_from_row(row: &SqliteRow) -> Result<Workspace, CoreError> {
+    Ok(Workspace {
+        workspace_id: row.try_get("workspace_id")?,
+        project_id: row.try_get("project_id")?,
+        kind: decode_wire_enum(row.try_get::<String, _>("kind")?.as_str())?,
+        status: decode_wire_enum(row.try_get::<String, _>("status")?.as_str())?,
+        branch_name: row.try_get("branch_name")?,
+        worktree_path: row.try_get("worktree_path")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        base_branch: row.try_get("base_branch")?,
+    })
+}
+
+/// Decode a checkpoint row selected with [`CHECKPOINT_COLUMNS`].
+pub(crate) fn checkpoint_from_row(row: &SqliteRow) -> Result<CheckpointInfo, CoreError> {
+    Ok(CheckpointInfo {
+        checkpoint_id: row.try_get("checkpoint_id")?,
+        thread_id: row.try_get("thread_id")?,
+        turn_id: row.try_get("turn_id")?,
+        kind: decode_wire_enum(row.try_get::<String, _>("kind")?.as_str())?,
+        git_ref: row.try_get("git_ref")?,
+        commit_sha: row.try_get("commit_sha")?,
+        skipped_files_json: row.try_get("skipped_files_json")?,
+        captured_max_turn_ordinal: row.try_get("captured_max_turn_ordinal")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Decode an attachment row selected with [`ATTACHMENT_COLUMNS`].
+pub(crate) fn attachment_from_row(row: &SqliteRow) -> Result<AttachmentRecord, CoreError> {
+    Ok(AttachmentRecord {
+        attachment_id: row.try_get("attachment_id")?,
+        thread_id: row.try_get("thread_id")?,
+        sha256: row.try_get("sha256")?,
+        filename: row.try_get("filename")?,
+        mime_type: row.try_get("mime_type")?,
+        size_bytes: row.try_get("size_bytes")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Decode a Quick Action approval row selected with [`ACTION_APPROVAL_COLUMNS`].
+pub(crate) fn action_approval_from_row(row: &SqliteRow) -> Result<ActionApprovalRecord, CoreError> {
+    let outcome = match row.try_get::<Option<String>, _>("outcome")? {
+        Some(raw) => Some(decode_wire_enum::<ActionApprovalOutcome>(&raw)?),
+        None => None,
+    };
+    Ok(ActionApprovalRecord {
+        approval_id: row.try_get("approval_id")?,
+        project_id: row.try_get("project_id")?,
+        workspace_id: row.try_get("workspace_id")?,
+        thread_id: row.try_get("thread_id")?,
+        action_id: row.try_get("action_id")?,
+        canonical_commands_json: row.try_get("canonical_commands_json")?,
+        command_sha256: row.try_get("command_sha256")?,
+        status: decode_wire_enum(row.try_get::<String, _>("status")?.as_str())?,
+        outcome,
+        created_at: row.try_get("created_at")?,
+        resolved_at: row.try_get("resolved_at")?,
+    })
+}
+
+/// Project a persisted approval into the wire shape clients render.
+///
+/// The stored snapshot is the authority: the wire value carries the same normalized commands the
+/// host would replay, never the current contents of `.braid/config.toml`.
+pub fn action_approval_to_wire(record: &ActionApprovalRecord) -> Result<ActionApproval, CoreError> {
+    let commands: Vec<QuickActionCommand> = serde_json::from_str(&record.canonical_commands_json)?;
+    let mut canonical_commands = Vec::with_capacity(commands.len());
+    for command in &commands {
+        canonical_commands.push(serde_json::to_string(command)?);
+    }
+    Ok(ActionApproval {
+        approval_id: record.approval_id.clone(),
+        workspace_id: record.workspace_id.clone(),
+        thread_id: record.thread_id.clone(),
+        action_id: record.action_id.clone(),
+        command_sha256: record.command_sha256.clone(),
+        canonical_commands,
+        status: record.status,
+    })
+}
+
+/// Project a persisted attachment into the wire shape, binding it to its owning thread.
+pub fn attachment_to_wire(record: &AttachmentRecord, thread_id: &str) -> AttachmentInfo {
+    AttachmentInfo {
+        attachment_id: record.attachment_id.clone(),
+        thread_id: thread_id.to_string(),
+        name: record.filename.clone(),
+        mime_type: record.mime_type.clone(),
+        size_bytes: record.size_bytes.max(0) as u64,
+        sha256: record.sha256.clone(),
+        created_at: record.created_at,
+    }
 }
 
 /// Decode a turn projection row selected with [`TURN_COLUMNS`].
@@ -706,6 +1328,8 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         assistant_blob_sha256: row.try_get("assistant_blob_sha256")?,
         checkpoint_id: row.try_get("checkpoint_id")?,
         tool_calls,
+        rolled_back_at: row.try_get("rolled_back_at")?,
+        rolled_back_by_checkpoint_id: row.try_get("rolled_back_by_checkpoint_id")?,
     })
 }
 

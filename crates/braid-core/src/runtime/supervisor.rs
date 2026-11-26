@@ -132,6 +132,7 @@ impl ActiveRunSupervisor {
             interaction_mode: thread.interaction_mode,
             cwd,
             env: Vec::new(),
+            resolved_attachments: Vec::new(),
         };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
         let handle = match adapter.start_turn(context, events).await {
