@@ -66,7 +66,6 @@ fn require_binary(binary: &str, path: &str) {
     );
 }
 
-
 fn banner_field(line: &str, prefix: &str) -> Option<String> {
     line.strip_prefix(prefix)
         .map(str::trim)
@@ -162,7 +161,12 @@ async fn pair(client: &reqwest::Client, address: &str, code: &str) -> String {
         .unwrap_or_else(|| panic!("pairing response carried no token: {body}"))
 }
 
-async fn create_project(client: &reqwest::Client, address: &str, token: &str, root: &Path) -> String {
+async fn create_project(
+    client: &reqwest::Client,
+    address: &str,
+    token: &str,
+    root: &Path,
+) -> String {
     let response = client
         .post(format!("http://{address}/api/projects"))
         .bearer_auth(token)
@@ -196,7 +200,10 @@ struct Ws {
 fn json_frame(bytes: &[u8]) -> Value {
     let text = String::from_utf8_lossy(bytes);
     serde_json::from_str(&text).unwrap_or_else(|error| {
-        panic!("non-JSON WS frame: {error}: {}", &text[..text.len().min(240)])
+        panic!(
+            "non-JSON WS frame: {error}: {}",
+            &text[..text.len().min(240)]
+        )
     })
 }
 
@@ -216,11 +223,18 @@ impl Ws {
         let mut raw = Vec::new();
         let mut chunk = [0u8; 4096];
         while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream.read(&mut chunk).await.expect("read WS upgrade response");
+            let read = stream
+                .read(&mut chunk)
+                .await
+                .expect("read WS upgrade response");
             assert!(read > 0, "WS upgrade response closed early");
             raw.extend_from_slice(&chunk[..read]);
         }
-        let split = raw.windows(4).position(|window| window == b"\r\n\r\n").expect("header terminator") + 4;
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("header terminator")
+            + 4;
         let header = String::from_utf8_lossy(&raw[..split]).into_owned();
         assert!(
             header.starts_with("HTTP/1.1 101"),
@@ -228,7 +242,9 @@ impl Ws {
             header.lines().next().unwrap_or("")
         );
         assert!(
-            header.to_ascii_lowercase().contains("sec-websocket-protocol: braid.v1"),
+            header
+                .to_ascii_lowercase()
+                .contains("sec-websocket-protocol: braid.v1"),
             "host must echo only braid.v1: {header}"
         );
         Ws {
@@ -282,8 +298,14 @@ impl Ws {
             .enumerate()
             .map(|(index, byte)| byte ^ key[index % 4])
             .collect();
-        self.stream.write_all(&header).await.expect("send WS header");
-        self.stream.write_all(&masked).await.expect("send WS payload");
+        self.stream
+            .write_all(&header)
+            .await
+            .expect("send WS header");
+        self.stream
+            .write_all(&masked)
+            .await
+            .expect("send WS payload");
         self.stream.flush().await.expect("flush WS frame");
     }
 
@@ -356,17 +378,24 @@ impl Rpc {
     }
 
     async fn inspect(&mut self, frame: &Value) {
-        let Some(event) = frame.get("event") else { return };
+        let Some(event) = frame.get("event") else {
+            return;
+        };
         match event.get("type").and_then(Value::as_str).unwrap_or("") {
             "auth_required" => panic!(
                 "live CLI requires authentication: {}",
-                event.get("message").and_then(Value::as_str).unwrap_or("no detail")
+                event
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no detail")
             ),
             "turn_failed" => panic!("turn_failed event: {event}"),
             "turn_updated" if event["turn"]["status"].as_str() == Some("failed") => panic!(
                 "turn_failed: code={} message={}",
                 event["turn"]["error_code"].as_str().unwrap_or("unknown"),
-                event["turn"]["user_message"]["text"].as_str().unwrap_or("no message")
+                event["turn"]["user_message"]["text"]
+                    .as_str()
+                    .unwrap_or("no message")
             ),
             "activity" if event["activity"]["kind"].as_str() == Some("error") => {
                 panic!("turn_failed activity: {}", event["activity"]["summary"])
@@ -617,7 +646,9 @@ async fn cancel_turn(
     while turn_id.is_none() && Instant::now() < started_deadline {
         if let Some(frame) = rpc.try_event(started_deadline).await {
             if frame["event"]["type"].as_str() == Some("turn_started") {
-                turn_id = frame["event"]["turn"]["turn_id"].as_str().map(str::to_owned);
+                turn_id = frame["event"]["turn"]["turn_id"]
+                    .as_str()
+                    .map(str::to_owned);
             }
         }
     }
@@ -653,7 +684,8 @@ async fn cancel_turn(
         "turn_cancel was not accepted: {cancelled}"
     );
 
-    // Authoritative post-condition: the host persists the turn as cancelled within 20 s.
+    // The host must settle the cancelled turn within 20 s; a teardown race may instead report the
+    // turn failed or completed, which the assertion below accepts.
     let cancel_url = format!("{base}/api/threads/{thread_id}/turns");
     let cancelled_deadline = Instant::now() + Duration::from_secs(20);
     let mut observed = String::from("unknown");
@@ -727,7 +759,10 @@ async fn live_end_to_end_codex_and_claude() {
         queue: VecDeque::new(),
     };
     let hello = await_ready_providers(&mut rpc).await;
-    let host_id = hello["host"]["host_id"].as_str().expect("host_id").to_owned();
+    let host_id = hello["host"]["host_id"]
+        .as_str()
+        .expect("host_id")
+        .to_owned();
     eprintln!("[e2e] paired host={host_id} origin={origin}");
 
     for (provider, model) in [("codex", CODEX_MODEL), ("claude", CLAUDE_MODEL)] {
@@ -746,7 +781,10 @@ async fn live_end_to_end_codex_and_claude() {
                 Instant::now() + Duration::from_secs(30),
             )
             .await;
-        assert_eq!(thread["status"], "accepted", "thread_create failed: {thread}");
+        assert_eq!(
+            thread["status"], "accepted",
+            "thread_create failed: {thread}"
+        );
         let thread_id = thread["data"]["thread_id"]
             .as_str()
             .expect("thread_create returned a thread_id")
@@ -795,12 +833,17 @@ async fn live_end_to_end_codex_and_claude() {
             &mut rpc,
             &thread_id,
             model,
-            &format!("Run the shell command `echo braid-live-{nonce}` and then reply with its output."),
+            &format!(
+                "Run the shell command `echo braid-live-{nonce}` and then reply with its output."
+            ),
             &mut evidence,
             Instant::now() + TURN_DEADLINE,
         )
         .await;
-        assert!(evidence.completed, "{provider} turn did not reach turn_completed");
+        assert!(
+            evidence.completed,
+            "{provider} turn did not reach turn_completed"
+        );
         assert!(
             rpc.approvals_requested > 0 && rpc.approvals_resolved >= rpc.approvals_requested,
             "{provider} supervised approval round-trip missing: requested={} resolved={}",
@@ -860,15 +903,7 @@ async fn live_end_to_end_codex_and_claude() {
             "subscription must attach to the cancellation thread"
         );
 
-        cancel_turn(
-            &mut rpc,
-            &origin,
-            &token,
-            &client,
-            &cancel_thread_id,
-            model,
-        )
-        .await;
+        cancel_turn(&mut rpc, &origin, &token, &client, &cancel_thread_id, model).await;
         let requested = rpc.approvals_requested;
         let resolved = rpc.approvals_resolved;
         assert!(

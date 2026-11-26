@@ -577,8 +577,9 @@ async fn handle_frame(
                 },
             )
             .await;
-            // The child stays alive so the just-completed turn can still be steered or
-            // cancelled; a later resume of the same session releases it first.
+            // The child is left running because the resumed provider session keeps its
+            // rollout/writer lock until the process exits; the next turn on the same session
+            // releases it before spawning its own process.
             false
         }
         "error" => {

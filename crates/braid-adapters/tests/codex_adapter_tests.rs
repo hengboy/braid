@@ -128,9 +128,12 @@ fn frame_for<'a>(frames: &'a [Value], method: &str) -> Option<&'a Value> {
 fn has_string_field(value: &Value, key: &str, expected: &str) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(name, child)| {
-            (name == key && child.as_str() == Some(expected)) || has_string_field(child, key, expected)
+            (name == key && child.as_str() == Some(expected))
+                || has_string_field(child, key, expected)
         }),
-        Value::Array(items) => items.iter().any(|child| has_string_field(child, key, expected)),
+        Value::Array(items) => items
+            .iter()
+            .any(|child| has_string_field(child, key, expected)),
         _ => false,
     }
 }
@@ -141,9 +144,16 @@ async fn probe_health_reports_installed_authenticated_fake() {
     let health = adapter(&dir.join("probe.log")).probe_health().await;
     // The frozen ProviderHealth type carries installation/auth as `status` and the
     // probed version string in `detail`.
-    assert_eq!(health.status, ProviderHealthStatus::Ready, "fake CLI is installed and logged in");
+    assert_eq!(
+        health.status,
+        ProviderHealthStatus::Ready,
+        "fake CLI is installed and logged in"
+    );
     let detail = health.detail.unwrap_or_default();
-    assert!(detail.contains("fake"), "probe should expose the fake CLI version, got {detail}");
+    assert!(
+        detail.contains("fake"),
+        "probe should expose the fake CLI version, got {detail}"
+    );
 }
 
 #[cfg(unix)]
@@ -227,7 +237,9 @@ async fn start_turn_streams_text_and_propagates_effort() {
     .await
     .expect("TurnStarted should arrive");
     match started {
-        NormalizedAgentEvent::TurnStarted { provider_session_id } => assert!(
+        NormalizedAgentEvent::TurnStarted {
+            provider_session_id,
+        } => assert!(
             matches!(
                 provider_session_id.as_deref(),
                 Some("thread-fake-1" | "session-fake-1")
@@ -253,7 +265,8 @@ async fn start_turn_streams_text_and_propagates_effort() {
     );
 
     let frames = log_frames(&log);
-    let start_frame = frame_for(&frames, "thread/start").expect("thread/start frame should be logged");
+    let start_frame =
+        frame_for(&frames, "thread/start").expect("thread/start frame should be logged");
     let params = start_frame.get("params").unwrap_or(start_frame);
     assert!(
         has_string_field(params, "effort", "high"),
@@ -261,8 +274,12 @@ async fn start_turn_streams_text_and_propagates_effort() {
     );
     let wire = params.to_string();
     assert!(
-        wire.contains("on-request") || wire.contains("untrusted"),
-        "supervised mode must map to an approval policy: {params}"
+        wire.contains("\"untrusted\""),
+        "supervised mode must require approval for every command: {params}"
+    );
+    assert!(
+        !wire.contains("on-request") && !wire.contains("\"never\""),
+        "supervised mode must not allow commands without approval: {params}"
     );
 }
 
@@ -494,7 +511,10 @@ async fn cancel_terminates_the_process_tree() {
         .parse::<u32>()
         .expect("fixture pid should be numeric");
 
-    adapter.cancel(&handle).await.expect("cancel should succeed");
+    adapter
+        .cancel(&handle)
+        .await
+        .expect("cancel should succeed");
 
     for _ in 0..50 {
         if process_gone(child_pid) && process_gone(server_pid) {
@@ -502,8 +522,14 @@ async fn cancel_terminates_the_process_tree() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(process_gone(child_pid), "child process must be gone after cancel");
-    assert!(process_gone(server_pid), "adapter subprocess must be gone after cancel");
+    assert!(
+        process_gone(child_pid),
+        "child process must be gone after cancel"
+    );
+    assert!(
+        process_gone(server_pid),
+        "adapter subprocess must be gone after cancel"
+    );
 
     let mut after = Vec::new();
     collect_for(&mut rx, Duration::from_millis(500), &mut after).await;
