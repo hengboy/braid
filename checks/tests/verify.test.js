@@ -115,6 +115,34 @@ test("a frozen check reports frozen and never spawns its command", (t) => {
   );
 });
 
+test("a frozen check ending today reports frozen and never spawns its command", (t) => {
+  const id = "frozen-today-check";
+  const app = fixture(t, (root) => {
+    const marker = path.join(root, "frozen-today-marker");
+    return [
+      commandCheck(
+        id,
+        [
+          process.execPath,
+          "-e",
+          `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'x')`,
+        ],
+        { frozen_until: utcDate(0) },
+      ),
+    ];
+  });
+  const result = app.run();
+  const output = combined(result);
+  assert.equal(result.status, 0, output);
+  assert.ok(output.includes(id), `expected output to name ${id}`);
+  assert.match(output, /frozen/i, "expected output to report frozen");
+  assert.equal(
+    fs.existsSync(path.join(app.root, "frozen-today-marker")),
+    false,
+    "a check frozen through today must not spawn its command",
+  );
+});
+
 test("a missing executable exits 1 and names the check id", (t) => {
   const id = "missing-tool-check";
   const app = fixture(t, [

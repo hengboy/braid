@@ -68,6 +68,25 @@
         "exit": 1,
         "findings": ["missing-command", "missing-command"]
       }
+    },
+    {
+      "name": "bare handler entry parses as its own name",
+      "files": {
+        "src/app.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callAlpha(): Promise<void> {\n  await invoke(\"alpha\");\n}\n",
+        "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn alpha() {}\n",
+        "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![alpha];\n}\n"
+      },
+      "expect": { "exit": 0, "findings": [] }
+    },
+    {
+      "name": "an empty changed set yields no findings",
+      "files": {
+        "src/app.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callGhost(): Promise<void> {\n  await invoke(\"ghost\");\n}\n",
+        "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn alpha() {}\n",
+        "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![commands::alpha];\n}\n"
+      },
+      "changed": [],
+      "expect": { "exit": 0, "findings": [] }
     }
   ]
 }

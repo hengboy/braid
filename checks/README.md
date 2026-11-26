@@ -49,7 +49,9 @@ and otherwise the array of repo-relative changed paths from `--diff` or
 changed and yields zero findings; `null` must never be coerced to an empty
 array, because that would hide whole-repository violations. A rule returns
 `true` or `{ ok: true }` to pass, and `{ ok: false, findings: [...] }` to fail.
-A rule that throws is a failure, never a pass.
+A rule that throws is a failure, never a pass. A rule may also return a
+`blindSpots` array; that array is internal metadata for the rule's own fixture
+and unit tests and the runner does not print it.
 
 ## Tiers
 
@@ -101,9 +103,10 @@ command's combined output, and the summary. Output is never unbounded.
 }
 ```
 
-`status` is `passed`, `failed` or `frozen`. `exitCode` is `null` for a frozen
-check, a missing executable or a rule check. Everything that is not the report
-goes to stderr.
+`status` is `passed`, `failed` or `frozen`. `exitCode` is the spawned process
+exit code for a command check and `0` or `1` for a rule check; it is `null` only
+for a frozen check, a missing executable and a rule module that cannot be called.
+Everything that is not the report goes to stderr.
 
 ## Diff scope and environment
 
@@ -236,9 +239,10 @@ sites from `src/**/*.ts` and `src/**/*.tsx`, then reports:
 | `orphan-registration` | A handler entry has no command function. |
 
 A dynamic first argument, an `invoke` call whose argument cannot be proven to
-be a string literal, commands produced by macros and macro-generated
-registrations are blind spots, never findings. Findings are ordered by path,
-line and code.
+be a string literal, commands produced by macros, macro-generated registrations
+and item forms the attribute-to-`fn` scan does not recognize, such as a
+block-comment separator or `const fn`, are blind spots, never findings. Findings
+are ordered by path, line and code.
 
 With `changedFiles: null` the rule scans the whole repository. An array,
 including an empty one, restricts findings to those repo-relative paths after

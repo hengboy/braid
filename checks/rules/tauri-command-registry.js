@@ -207,7 +207,10 @@ function collectHandlerEntries(root) {
       const item = raw.trim();
       if (item.length === 0) return;
       const entry = item.replace(/::<[^>]*>$/, "");
-      const name = entry.slice(entry.lastIndexOf("::") + 2).trim();
+      const separator = entry.lastIndexOf("::");
+      const name = (
+        separator === -1 ? entry : entry.slice(separator + 2)
+      ).trim();
       if (name.length === 0) return;
       entries.push({
         name,
