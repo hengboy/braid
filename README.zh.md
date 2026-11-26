@@ -48,6 +48,222 @@ Braid 是一个本地多智能体工作台。一个 Rust 宿主进程驱动你�
 `react-dom` 或 `@tauri-apps/*`，且 `@tauri-apps/*` 只允许在 `src/platform/tauri-adapter.ts`
 中导入。
 
+## 整体架构设计
+
+Braid 以「一台机器一个宿主」为单位。单个 Rust 进程持有数据库、智能体子进程与调度权；浏览器或
+WebView 只能经由 HTTP 与 WebSocket 接口访问它。这一形态由五条约束推出：
+
+| 约束 | 落点 |
+| --- | --- |
+| 持久化状态只有一个写入者 | `braid-core` 在单个 SQLite 事务里应用每条命令 |
+| 智能体工作不可重试 | `ActiveRunSupervisor` 让轮次至多执行一次；崩溃后以 `interrupted` 收尾 |
+| 线协议只有一个权威来源 | `braid-protocol` 定义，`packages/protocol-ts` 由生成得到 |
+| 传输层不持有状态 | `braid-server` 只做翻译与校验，从不持久化 |
+| 内存占用有上限 | `ActiveTurnBuffer` 把单个轮次限制在 4 MiB，溢出写入 blob |
+
+### 进程拓扑
+
+两个入口按同一顺序装配同一批 crate：打开数据目录、构建运行时、对账崩溃遗留的轮次，最后绑定
+监听地址。不同的只是监听器外面的那层进程。
+
+```text
+  braid serve | pair | auth           src-tauri (Tauri 2)
+  \                                   /
+      `--------- same assembly path ---------'
+                       |
+                      braid-server
+             /ws/rpc   /api   static dist/
+                       |
+                     braid-core runtime
+   serial actor / ActiveRunSupervisor / EventBus / OutboxWorker
+                       |
+        +-----------------------------------+
+        |                                   |
+        ~/.braid/                           braid-adapters
+        braid.db (SQLite, WAL)              codex app-server
+        blobs/  host.json                   claude stream-json
+        pairing_codes.json  secret
+```
+
+无界面二进制从 `BRAID_AUTH_TOKEN` 或 `secret` 文档取得凭据。桌面外壳改为按进程生成 256 位随机
+令牌，只保留在内存中，并通过一条原生 IPC 命令交给 WebView，因此永不落盘。
+
+### 运行时组件
+
+| 组件 | 模块 | 职责 | 不变量 |
+| --- | --- | --- | --- |
+| 串行 actor | `braid-core/src/runtime/orchestrator.rs` | 在同一条有序路径上应用命令与 provider 事件 | 每条命令一个事务，覆盖回执、事件与投影 |
+| 轮次监管 | `braid-core/src/runtime/supervisor.rs` | 启动、steer、取消并应答运行中的 provider 轮次 | 至多一次，崩溃后绝不重放 |
+| 轮次缓冲区 | `braid-core/src/runtime/hot_buffer.rs` | 持有进行中的文本、推理与工具进度 | 4 MiB 上限、256 KiB 工具溢写、64 KiB 尾部窗口 |
+| 事件总线 | `braid-core/src/runtime/event_bus.rs` | 为订阅方排序已提交事件与瞬时事件 | 先订阅后快照，不丢帧也不重复帧 |
+| 审批路由 | `braid-core/src/runtime/approval_router.rs` | 唤醒阻塞在人工决策上的轮次 | 首个决策生效，重复应答无副作用 |
+| Outbox worker | `braid-core/src/runtime/worker.rs` | 执行短小且幂等的副作用 | 租约领取、有限重试，绝不承载智能体轮次 |
+| 存储 | `braid-core/src/storage.rs` | 迁移、投影、回执与 blob 访问 | 一个写连接、四个只读连接 |
+
+### 持久化模型
+
+所有状态都在同一个数据库里。下表按创建它们的迁移分组。
+
+| 分组 | 表 | 作用 |
+| --- | --- | --- |
+| 命令与事件日志 | `command_receipts`、`events`、`outbox_effects` | 幂等回执、有序历史、带租约的副作用 |
+| 领域投影 | `proj_projects`、`proj_workspaces`、`proj_threads`、`proj_turns`、`proj_approvals` | 每个接口读取的读模型 |
+| 访问控制 | `auth_tokens` | 已配对设备令牌的 SHA-256 摘要 |
+| 预留 | `proj_pull_requests`、`checkpoints`、`attachments` | 已定义形态，先于使用它们的功能存在 |
+
+WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，使追加写入在各表间保持顺序可
+比。读取走只读连接池；一旦读路径试图写入，SQLite 层直接失败而不是静默成功。
+
+### 归属边界
+
+- `braid-core` 只依赖线协议 crate：不依赖适配器、不依赖传输层、不依赖桌面外壳。
+- `braid-adapters` 可以调用 `braid-core` 的 Ports，但从不打开数据库。
+- `braid-server` 可以读取核心 API，但不持有自己的持久状态。
+- `src-tauri` 只保留四组 IPC（端点、目录与编辑器、窗口控制、托盘徽标）；业务逻辑留在 HTTP 与
+  WebSocket 接口之后。
+- `packages/client-runtime` 一次只认识一个宿主，且不导入 React 与任何 Tauri 包。
+
+## 通信架构设计
+
+Braid 按载荷形态而不是按方便程度划分通道。控制流量小、有序且双向；读取幂等且可缓存；大体积字节
+以摘要寻址。把它们分开，才能让 4 MiB 的工具输出不拖慢一次审批决策。
+
+| 通道 | 协议 | 方向 | 承载 |
+| --- | --- | --- | --- |
+| `/ws/rpc` | WebSocket 上的 JSON-RPC 2.0 | 双向 | 命令、订阅、已提交与瞬时事件 |
+| `/api/*` | HTTP/JSON | 请求/响应 | 身份、配对、设备管理、读投影、blob 字节 |
+| 静态资源 | HTTP | 请求/响应 | 构建产物工作台（`dist/`） |
+| Tauri IPC | `invoke` | WebView → 外壳 | 端点、目录与编辑器、窗口控制、托盘徽标 |
+
+只有 `/api/health` 与 `/api/auth/pair` 不需要认证；其余 `/api` 路由与 `/ws/rpc` 都需要有效凭据：
+内存宿主令牌、已配对设备令牌或同源会话 Cookie。所有路由都启用响应压缩，并限制请求体为 16 MiB。
+
+### 握手与认证
+
+套接字在读到任何一帧之前就完成认证。失败返回普通 HTTP 状态码而非 JSON-RPC 错误，因此未认证的
+对端无法得知协议内容。
+
+```text
+  GET /ws/rpc
+    Sec-WebSocket-Protocol: braid.v1, auth.<token>
+    Origin: <page origin>
+  |
+  +--> origin present but neither same-origin nor allow-listed ... 403
+  +--> query string present ...................................... 401
+  +--> braid.v1 missing from the subprotocols ................... 401
+  +--> no valid auth.<token> and no session cookie .............. 401
+  |
+  +--> 101 Switching Protocols: echo braid.v1 only
+       braid.ready { host, session_id } follows immediately
+```
+
+- 令牌只接受 `auth.<token>` 子协议或同源 `braid_session` Cookie 两种形式；查询串里的凭据一律拒绝。
+- 宿主只回显 `braid.v1`，绝不选择其他子协议。
+- 缺少 `Origin` 的非浏览器客户端允许连接；带 `Origin` 时必须等于 `Host` 或显式加入白名单。
+- 非回环绑定在监听器打开前，必须已存在已配对设备、进行中的配对流程或内存凭据。
+- 配对把一次性配对码换成持久化设备令牌，并设置 `HttpOnly` + `SameSite=Strict` 的 Cookie；数据库
+  只保存令牌的 SHA-256 摘要。
+
+### 帧契约
+
+每一帧都是 JSON 对象；没有位置参数，也没有长度前缀。
+
+| 帧 | 形态 | 含义 |
+| --- | --- | --- |
+| 请求 | `{jsonrpc,id,method,params}` | 一次客户端调用 |
+| 成功 | `{jsonrpc,id,result}` | 调用已完成 |
+| 失败 | `{jsonrpc,id,error:{code,message,data}}` | 调用被拒绝 |
+| 就绪 | `{jsonrpc,method:"braid.ready",params:{host,session_id}}` | 套接字建立后主动推送一次 |
+| 事件 | `{jsonrpc,method:"braid.event",seq,stream_id,event}` | 一条已提交或瞬时服务端事件 |
+
+`seq` 是事件在其流中的已提交位置，`stream_id` 为 `thread:<id>`。热快照这类瞬时帧携带 `seq: 0`，
+因为它不在日志中。
+
+方法同时接受带点与下划线两种写法（`thread.subscribe` 与 `thread_subscribe`），使手写客户端与
+生成的绑定保持兼容。
+
+### 命令路径
+
+```text
+    client                 server                     serial actor
+    |                      |                          |
+    |  1 command           |                          |
+    +--------------------->|                          |
+    |                      |  2 map to a Command      |
+    |                      |    stamp command_id      |
+    |                      +------------------------->|
+    |                      |                          |  3 one transaction
+    |                      |                          |    receipt, events, projections
+    |                      |                          |  4 commit
+    |                      |  5 publish  <-------------------------+
+    |  6 response  <---------------------+
+    |                      |                          |
+```
+
+1. 客户端发送方法与参数。
+2. `braid-server` 校验形态，把方法映射为 `Command` 变体，并为该帧打上 `command_id`。
+3. 命令进入运行时的有界通道。除此之外没有别的路径能改动持久状态。
+4. actor 在同一个事务里写入回执、事件与投影更新。
+5. 提交成功之后才发布事件、启动或 steer provider 轮次、安排 outbox 工作。
+6. 响应先于该命令产生的事件抵达客户端，因为命令路径与事件转发共用每条连接上的一把门闩。
+
+回执以 `command_id` 为键，因此运行时已记录过的 `command_id` 返回 `already_accepted` 而不会执行
+两次。`rejected` 携带结构化 `ErrorBody`，且不改动任何状态。
+
+### 订阅与补发
+
+订阅方既不能丢帧，也不能重复。整套机制就是下面的读取顺序：
+
+1. 先给广播通道挂上实时接收器。
+2. 读取该线程的已提交水位。
+3. 若存在活跃轮次，取它的热快照。
+4. 读取待处理审批。
+5. 载入满足 `last_seq < seq <= committed_seq` 的已提交事件。
+
+第 2–5 步期间发布的事件会留在接收器队列里。随后按两条规则过滤投递：已提交帧若不高于捕获的水位，
+说明已被补发覆盖；文本或推理增量若不高于快照的 `delta_seq`，说明已体现在快照中。
+`thread.subscribe` 的应答携带线程、轮次、排队轮次、待处理审批、`committed_seq` 与 `hot` 快照，
+因此重连的客户端可用一次有序握手重建完整视图。
+
+订阅方落后超过广播容量时，宿主发出 `thread_resync_required`，客户端从自己的最后序号重新订阅，
+而不是猜测丢失了什么。
+
+### Provider 数据面
+
+智能体流量从不直接进入控制通道。适配器持有自己的子进程，把 provider 自身协议翻译成
+`NormalizedAgentEvent`，再由 actor 在同一条有序路径上应用。
+
+| Provider | 启动方式 | 传输 | 分帧 |
+| --- | --- | --- | --- |
+| Codex | `codex app-server` | stdio | JSON-RPC 2.0，握手含 `initialize`、`thread/start`、`turn/start` |
+| Claude Code | `claude -p --output-format stream-json --input-format stream-json --verbose` | stdio | NDJSON，审批走 `control_request`/`control_response` |
+
+每个轮次持有独立的长生命周期子进程。在 Unix 上子进程自成进程组，因此取消能覆盖整棵进程树；
+所有平台上终止都是分阶段的：先优雅停止，再等待有限宽限期，最后强制杀死，因此不会留下孤儿进程。
+事件流向为 适配器 → `mpsc`（1024）→ actor → 数据库与事件总线；适配器自身从不写入状态。
+
+### 审批、取消与 steer
+
+审批先持久化再广播，因此稍后接入的客户端仍然能看到它。决策沿同一条命令路径返回，提交成功后才通过
+内存路由唤醒被阻塞的轮次；首个决策生效，后续重复应答无副作用。
+
+取消与 steer 复用这条路径。正在停止的轮次、斜杠命令与切换 provider 都无法合并进运行中的轮次，
+因此派发策略会把它们排队。由于决策函数是纯函数，两个持有不同视图的客户端会收敛到同一结果。
+
+### 版本协商与失败行为
+
+双方都声明 `protocol_version` 与 `min_compatible_protocol`，当前均为 `1`，`WS_SUBPROTOCOL` 为
+`braid.v1`。如果宿主要求的最低版本高于客户端所说版本，客户端拒绝该宿主并停止重试；增量字段与未知
+枚举字符串则降级为 `Unknown`，而不是让整帧解码失败。
+
+| 失败 | 可观察行为 |
+| --- | --- |
+| 事件流断档 | 收到 `thread_resync_required`，客户端从 `lastSeq` 重新订阅 |
+| 套接字断开 | 从 1 s 到 30 s 的指数退避重连，成功后重新 `session.hello` |
+| provider 中途静默退出 | 流式看门狗判定该轮次失败，且绝不自动重放 |
+| 宿主重启 | 未完成轮次在监听器绑定前转为 `interrupted` |
+| 副作用失败 | 带租约的有限重试，之后进入 `dead_letter` |
+
 ## 环境要求
 
 | 工具 | 版本 | 用途 |
@@ -104,16 +320,6 @@ cargo run --manifest-path src-tauri/Cargo.toml   # 开发运行
 cargo tauri build                                # 打包（需要 Tauri CLI）
 ```
 
-## 一次请求的流转
-
-1. 工作台通过 `/ws/rpc` 提交 JSON-RPC 命令；帧内携带 `command_id`，使重试保持幂等。
-2. 服务端把它转发进由单个串行 actor 持有的有界通道。
-3. 该 actor 在同一个 SQLite 事务里写入回执、事件与投影，然后发布已提交事件。
-4. 订阅方从 `last_seq` 续接，在一次有序握手内收到已提交积压、热快照与待处理审批。
-
-读取走另一条通道：项目、线程、轮次、blob、健康检查与配对都在 `/api` 下。只有 `/api/health` 与
-`/api/auth/pair` 不需要认证。
-
 ## 数据目录
 
 宿主持久化的全部内容都位于 `~/.braid`（以仅属主可访问的权限创建）：
@@ -153,6 +359,8 @@ cargo tauri build                                # 打包（需要 Tauri CLI）
 
 ## 维持分层的硬性规则
 
+上面的设计章节解释了这些规则为何成立；本节是日常操作的检查清单。
+
 **协议只有一个权威来源。** `crates/braid-protocol` 定义全部线协议类型。绝不手工编辑
 `packages/protocol-ts`，请重新生成：
 
@@ -161,21 +369,17 @@ cargo run -p braid-protocol --bin export-ts    # 写入
 bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 ```
 
-线协议变更必须保持增量式。网络结构体容忍缺失字段与未知字段，已知集合之外的枚举字符串会反序列化为
-`Unknown` 而不是失败。重命名字段或删除字段属于破坏性变更，需要提升协议版本；`PROTOCOL_VERSION`
-与 `MIN_COMPATIBLE_PROTOCOL` 用于协商对端，`WS_SUBPROTOCOL` 为 `braid.v1`。
+线协议变更必须保持增量式：重命名或删除字段属于破坏性变更，需要提升协议版本；`PROTOCOL_VERSION`、
+`MIN_COMPATIBLE_PROTOCOL` 与 `WS_SUBPROTOCOL` 负责对端协商。
 
-**持久化状态只有一个写入者。** 单串行 actor 在同一个事务中应用每次状态变更。长生命周期轮次至多
-被监督执行一次：启动对账会在监听器绑定之前把未完成轮次转为 `interrupted`、取消待处理审批、暂停
-线程队列，且永不自动重放轮次。只有短小且幂等的副作用才进入 `outbox_effects`，由可续租约、有限重试
-的 worker 领取。
+**一个写入者，一个事务。** 不是由串行 actor 应用的状态变更都是缺陷；长生命周期轮次绝不进入
+`outbox_effects`。
 
-**内存占用有上限。** `ActiveTurnBuffer` 把单个轮次限制在 4 MiB，工具输出超过 256 KiB 及溢出文本
-写入 blob 存储，并保留 64 KiB 的尾部窗口。
+**两个数字约束轮次的内存占用：** 4 MiB 缓冲区上限与 256 KiB 工具溢写阈值。两者都是配置项
+（`HotBufferLimits`），改动其中任何一个都是对宿主最坏轮次的决策，而不是局部微调。
 
-**传输层不持有状态。** `braid-server` 只把核心 API 翻译成线协议契约，并执行 Origin、子协议令牌、
-配对与默认拒绝绑定规则。业务逻辑留在 HTTP 与 WebSocket 接口之后；桌面 IPC 面仅限于端点获取、
-目录与编辑器访问、窗口控制与托盘徽标。
+**传输层不持有状态。** `braid-server` 可以翻译与校验，但不可以持久化。同一条边界也把业务逻辑挡在
+四组桌面 IPC 命令之外。
 
 ## 扩展指引
 
