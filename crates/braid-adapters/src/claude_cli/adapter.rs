@@ -1,11 +1,16 @@
 //! Native adapter for the Claude Code `stream-json` CLI protocol.
 //!
 //! The adapter starts `claude -p --output-format stream-json --input-format stream-json --verbose
-//! --permission-prompt-tool stdio`, writes user frames as NDJSON and answers `control_request`
-//! permission prompts with `control_response` frames. Supervised turns add `--permission-mode
-//! manual --permission-prompts host` so every tool is routed to that stdio prompt rather than being
-//! pre-approved by host settings. All per-session environment values, notably `CLAUDE_CONFIG_DIR`,
-//! are applied to the child only.
+//! --permission-prompt-tool stdio`, forwards the selected model and optional reasoning effort,
+//! requests partial messages on every turn, writes user frames as NDJSON and answers
+//! `control_request` permission prompts with `control_response` frames. Permission and interaction
+//! modes are orthogonal: supervised turns prompt through `--permission-mode manual
+//! --permission-prompts host` (or keep plan mode with the same host prompts), full-access plan
+//! turns add `--allow-dangerously-skip-permissions` and full-access normal turns use
+//! `--dangerously-skip-permissions`. Partial `thinking_delta`/`text_delta` frames and final
+//! `thinking` blocks stream as reasoning and text, and final `assistant` text already delivered
+//! through partial deltas is not repeated. All per-session environment values, notably
+//! `CLAUDE_CONFIG_DIR`, are applied to the child only.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,12 +60,38 @@ struct TurnRuntime {
     session: Mutex<Option<String>>,
     pending: Mutex<HashMap<String, Value>>,
     monitor: Arc<ActivityMonitor>,
+    /// Text already delivered through partial frames, used to suppress the repeated final
+    /// `assistant` text. Each match is consumed so later messages still stream normally.
+    streamed_text: Mutex<String>,
 }
 
 impl TurnRuntime {
     async fn write(&self, frame: &Value) -> Result<(), AdapterError> {
         let mut stdin = self.stdin.lock().await;
         process::write_frame(&mut stdin, frame).await
+    }
+
+    /// Records `text` as a live partial delta.
+    fn record_streamed(&self, text: &str) {
+        self.streamed_text
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push_str(text);
+    }
+
+    /// Returns `true` when `text` was already delivered as partial deltas, consuming it from the
+    /// tracked stream so a genuinely repeated later message is not suppressed.
+    fn take_streamed(&self, text: &str) -> bool {
+        let mut streamed = self
+            .streamed_text
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !streamed.ends_with(text) {
+            return false;
+        }
+        let remaining = streamed.len() - text.len();
+        streamed.truncate(remaining);
+        true
     }
 }
 
@@ -192,22 +223,56 @@ impl ClaudeCliAdapter {
             args.push("--resume".to_owned());
             args.push(session.to_owned());
         }
-        if ctx.interaction_mode == InteractionMode::Plan {
-            args.push("--permission-mode".to_owned());
-            args.push("plan".to_owned());
-        } else if ctx.permission_mode == PermissionMode::Supervised {
-            // `manual` turns every tool into a permission prompt, and `host` routes that prompt to
-            // the `stdio` permission-prompt tool so each one arrives as a `control_request`
-            // instead of being pre-approved by host settings or auto-allowed by `default`.
-            args.push("--permission-mode".to_owned());
-            args.push("manual".to_owned());
+        // The selected model is always forwarded verbatim, including the CLI's own default, so the
+        // child never silently falls back to a different model than the one the user picked.
+        args.push("--model".to_owned());
+        args.push(ctx.model.clone());
+        if let Some(effort) = ctx
+            .reasoning_effort
+            .as_deref()
+            .filter(|effort| !effort.is_empty())
+        {
+            args.push("--effort".to_owned());
+            args.push(effort.to_owned());
+        }
+        // Partial frames are the only source of live text and thinking, so they are requested on
+        // every turn; the final `assistant` message is then deduplicated against them.
+        args.push("--include-partial-messages".to_owned());
+        push_permission_args(&mut args, ctx.permission_mode, ctx.interaction_mode);
+        args
+    }
+}
+
+/// Appends the permission flags for one interaction/permission pair.
+///
+/// Supervised turns use `manual`, which turns every tool into a permission prompt, plus `host`
+/// prompts so each request arrives as a `control_request` on the `stdio` permission-prompt tool
+/// instead of being pre-approved by host settings. Plan mode keeps the plan-only gate and grants a
+/// bypass only through `--allow-dangerously-skip-permissions`, which still prompts before taking
+/// effect. An unrecognized permission value counts as supervised so a newer peer never silently
+/// bypasses approvals.
+fn push_permission_args(
+    args: &mut Vec<String>,
+    permission: PermissionMode,
+    interaction: InteractionMode,
+) {
+    let supervised = permission != PermissionMode::FullAccess;
+    if interaction == InteractionMode::Plan {
+        args.push("--permission-mode".to_owned());
+        args.push("plan".to_owned());
+        if supervised {
             args.push("--permission-prompts".to_owned());
             args.push("host".to_owned());
+        } else {
+            args.push("--allow-dangerously-skip-permissions".to_owned());
         }
-        if ctx.permission_mode == PermissionMode::FullAccess {
-            args.push("--dangerously-skip-permissions".to_owned());
-        }
-        args
+    } else if supervised {
+        args.push("--permission-mode".to_owned());
+        args.push("manual".to_owned());
+        args.push("--permission-prompts".to_owned());
+        args.push("host".to_owned());
+    } else {
+        args.push("--dangerously-skip-permissions".to_owned());
     }
 }
 
@@ -291,7 +356,11 @@ impl ProviderAdapter for ClaudeCliAdapter {
 
         let program = self.program()?;
         let args = self.turn_args(&ctx);
-        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &self.env)?;
+        // Session-scoped variables are merged over the adapter defaults and applied to the child
+        // only, so two sessions can hold distinct provider state without touching the host env.
+        let mut env = self.env.clone();
+        env.extend(ctx.env.iter().cloned());
+        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &env)?;
         process::spawn_stderr_drain(io.stderr, "claude");
 
         let mut stdin = io.stdin;
@@ -309,6 +378,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             session: Mutex::new(session.clone()),
             pending: Mutex::new(HashMap::new()),
             monitor: Arc::new(ActivityMonitor::new()),
+            streamed_text: Mutex::new(String::new()),
         });
 
         let reader_runtime = runtime.clone();
@@ -378,6 +448,16 @@ impl ProviderAdapter for ClaudeCliAdapter {
         };
         runtime.monitor.cancel();
         runtime.process.terminate().await;
+        Ok(())
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        // A finished turn leaves its child running so the provider session keeps its writer lock
+        // until the next resume; an explicit close must therefore terminate idle turns too.
+        for runtime in self.turns.take_session(Some(session_id)) {
+            runtime.monitor.cancel();
+            runtime.process.terminate().await;
+        }
         Ok(())
     }
 
@@ -458,6 +538,49 @@ async fn handle_frame(
             }
             false
         }
+        "stream_event" => {
+            // Partial frames carry the live text and thinking of the current content block; only
+            // the inner `content_block_delta` events are meaningful here.
+            let delta = frame.pointer("/event/delta");
+            match delta
+                .and_then(|delta| delta.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("text_delta") => {
+                    if let Some(text) = delta
+                        .and_then(|delta| delta.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        runtime.record_streamed(text);
+                        send(
+                            tx,
+                            NormalizedAgentEvent::TextDelta {
+                                text: text.to_owned(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(text) = delta
+                        .and_then(|delta| delta.get("thinking"))
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        send(
+                            tx,
+                            NormalizedAgentEvent::ReasoningDelta {
+                                text: text.to_owned(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                _ => {}
+            }
+            false
+        }
         "assistant" => {
             if let Some(content) = frame.pointer("/message/content").and_then(Value::as_array) {
                 for part in content {
@@ -468,9 +591,27 @@ async fn handle_frame(
                                 .and_then(Value::as_str)
                                 .filter(|t| !t.is_empty())
                             {
+                                if runtime.take_streamed(text) {
+                                    continue;
+                                }
                                 send(
                                     tx,
                                     NormalizedAgentEvent::TextDelta {
+                                        text: text.to_owned(),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(text) = part
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .filter(|t| !t.is_empty())
+                            {
+                                send(
+                                    tx,
+                                    NormalizedAgentEvent::ReasoningDelta {
                                         text: text.to_owned(),
                                     },
                                 )

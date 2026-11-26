@@ -7,6 +7,10 @@ import { createInterface } from "node:readline";
 const SESSION = "session-fake-claude";
 const args = process.argv.slice(2);
 const logPath = process.env.FAKE_CLAUDE_LOG;
+const echoKeys = (process.env.FAKE_CLAUDE_ECHO_ENV ?? "")
+  .split(",")
+  .map((key) => key.trim())
+  .filter(Boolean);
 
 function log(entry) {
   if (!logPath) return;
@@ -61,6 +65,11 @@ if (args.includes("auth") && args.includes("status")) {
 
 log({ pid: process.pid });
 log({ argv: args, config_dir: process.env.CLAUDE_CONFIG_DIR ?? null });
+if (echoKeys.length > 0) {
+  const envEcho = {};
+  for (const key of echoKeys) envEcho[key] = process.env[key] ?? null;
+  log({ env_echo: envEcho });
+}
 
 let spawnedChild = null;
 if (process.env.FAKE_CLAUDE_CHILD === "1") {
@@ -87,6 +96,50 @@ let resolveControl = null;
 
 async function runFirstTurn() {
   emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
+
+  if (process.env.FAKE_CLAUDE_DELTAS === "1") {
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: "partial thought " },
+      },
+      session_id: SESSION,
+    });
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 1,
+        delta: { type: "text_delta", text: "dedup " },
+      },
+      session_id: SESSION,
+    });
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 1,
+        delta: { type: "text_delta", text: "answer" },
+      },
+      session_id: SESSION,
+    });
+    emit({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "final thought" },
+          { type: "text", text: "dedup answer" },
+        ],
+      },
+      session_id: SESSION,
+    });
+    emit(successResult());
+    return;
+  }
+
   emit({
     type: "assistant",
     message: {

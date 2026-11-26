@@ -5,7 +5,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use braid_adapters::claude_cli::ClaudeCliAdapter;
-use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext};
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext,
+};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
 };
@@ -31,6 +33,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         permission_mode: PermissionMode::Supervised,
         interaction_mode: InteractionMode::Normal,
         cwd: dir.to_path_buf(),
+        env: Vec::new(),
     }
 }
 
@@ -64,6 +67,16 @@ fn argv_of(lines: &[Value]) -> Vec<String> {
 
 fn has_arg(argv: &[String], arg: &str) -> bool {
     argv.iter().any(|value| value == arg)
+}
+
+fn count_arg(argv: &[String], arg: &str) -> usize {
+    argv.iter().filter(|value| value.as_str() == arg).count()
+}
+
+fn count_pair(argv: &[String], flag: &str, value: &str) -> usize {
+    argv.windows(2)
+        .filter(|pair| pair[0] == flag && pair[1] == value)
+        .count()
 }
 
 fn value_after(argv: &[String], flag: &str) -> Option<String> {
@@ -525,4 +538,392 @@ async fn cancel_terminates_the_process_tree() {
             "turn completed after cancel: {event:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn base_flags_appear_once_on_every_started_turn() {
+    for session in [None, Some("session-base-flags")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir
+            .path()
+            .join(format!("base-{}.log", session.unwrap_or("fresh")));
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter(&log)
+            .start_turn(ctx(dir.path(), session), tx)
+            .await
+            .expect("start base-flags turn");
+        let _ = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+        let argv = argv_of(&log_lines(&log));
+        for flag in ["-p", "--verbose", "--permission-prompt-tool"] {
+            assert_eq!(count_arg(&argv, flag), 1, "{flag} count in {argv:?}");
+        }
+        assert_eq!(count_arg(&argv, "stdio"), 1, "stdio count in {argv:?}");
+        assert_eq!(
+            count_pair(&argv, "--output-format", "stream-json"),
+            1,
+            "output-format count in {argv:?}"
+        );
+        assert_eq!(
+            count_pair(&argv, "--input-format", "stream-json"),
+            1,
+            "input-format count in {argv:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn all_four_permission_and_interaction_pairs_map_exactly() {
+    let cases: [(PermissionMode, InteractionMode, Option<&str>, bool, bool, bool); 4] = [
+        (
+            PermissionMode::Supervised,
+            InteractionMode::Normal,
+            Some("manual"),
+            true,
+            false,
+            false,
+        ),
+        (
+            PermissionMode::Supervised,
+            InteractionMode::Plan,
+            Some("plan"),
+            true,
+            false,
+            false,
+        ),
+        (
+            PermissionMode::FullAccess,
+            InteractionMode::Plan,
+            Some("plan"),
+            false,
+            false,
+            true,
+        ),
+        (
+            PermissionMode::FullAccess,
+            InteractionMode::Normal,
+            None,
+            false,
+            true,
+            false,
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (
+        index,
+        (permission, interaction, mode_value, host_prompts, dangerous, allow_dangerous),
+    ) in cases.into_iter().enumerate()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(format!("modes-{index}.log"));
+        let mut turn_ctx = ctx(dir.path(), None);
+        turn_ctx.permission_mode = permission;
+        turn_ctx.interaction_mode = interaction;
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter(&log)
+            .start_turn(turn_ctx, tx)
+            .await
+            .expect("start orthogonal-mode turn");
+        let _ = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+        let argv = argv_of(&log_lines(&log));
+        match mode_value {
+            Some(expected)
+                if value_after(&argv, "--permission-mode").as_deref() != Some(expected) =>
+            {
+                problems.push(format!(
+                    "case {index} mode expected {expected:?}: {argv:?}"
+                ));
+            }
+            None if has_arg(&argv, "--permission-mode") => {
+                problems.push(format!("case {index} has unexpected mode flag: {argv:?}"));
+            }
+            _ => {}
+        }
+        if value_after(&argv, "--permission-prompts").as_deref()
+            != host_prompts.then_some("host")
+        {
+            problems.push(format!("case {index} host prompts: {argv:?}"));
+        }
+        if has_arg(&argv, "--dangerously-skip-permissions") != dangerous {
+            problems.push(format!("case {index} dangerous skip: {argv:?}"));
+        }
+        if has_arg(&argv, "--allow-dangerously-skip-permissions") != allow_dangerous {
+            problems.push(format!("case {index} allow dangerous skip: {argv:?}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "orthogonal flag mismatches:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn selection_flags_follow_context_model_and_effort() {
+    let cases: [(&str, Option<&str>, Option<&str>); 3] = [
+        ("claude-opus-4-1-custom", Some("high"), Some("high")),
+        ("claude-sonnet-4-5", None, None),
+        ("claude-fake", Some(""), None),
+    ];
+    let mut problems = Vec::new();
+    for (index, (model, effort, expected_effort)) in cases.into_iter().enumerate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(format!("selection-{index}.log"));
+        let mut turn_ctx = ctx(dir.path(), None);
+        turn_ctx.model = model.to_owned();
+        turn_ctx.reasoning_effort = effort.map(str::to_owned);
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter(&log)
+            .start_turn(turn_ctx, tx)
+            .await
+            .expect("start selection turn");
+        let _ = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+        let argv = argv_of(&log_lines(&log));
+        if value_after(&argv, "--model").as_deref() != Some(model)
+            || count_arg(&argv, "--model") != 1
+        {
+            problems.push(format!("case {index} model expected {model:?}: {argv:?}"));
+        }
+        if value_after(&argv, "--effort").as_deref() != expected_effort {
+            problems.push(format!(
+                "case {index} effort expected {expected_effort:?}: {argv:?}"
+            ));
+        }
+        if count_arg(&argv, "--include-partial-messages") != 1 {
+            problems.push(format!(
+                "case {index} missing --include-partial-messages: {argv:?}"
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "selection flag mismatches:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn context_env_reaches_child_without_mutating_host() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_dir = dir.path().join("session-a-config");
+    let config_dir_value = config_dir.to_string_lossy().into_owned();
+    let log = dir.path().join("env.log");
+    let host_config_before = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let host_custom_before = std::env::var("BRAID_TEST_SESSION_ENV").ok();
+    let cli = adapter(&log).with_env(
+        "FAKE_CLAUDE_ECHO_ENV",
+        "CLAUDE_CONFIG_DIR,BRAID_TEST_SESSION_ENV",
+    );
+    let mut turn_ctx = ctx(dir.path(), None);
+    turn_ctx.env = vec![
+        ("CLAUDE_CONFIG_DIR".to_owned(), config_dir_value.clone()),
+        ("BRAID_TEST_SESSION_ENV".to_owned(), "session-a".to_owned()),
+    ];
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(turn_ctx, tx)
+        .await
+        .expect("start per-session env turn");
+    let _ = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let lines = log_lines(&log);
+    let echoed = lines
+        .iter()
+        .find_map(|entry| entry.get("env_echo")?.as_object())
+        .expect("fixture should echo requested env keys");
+    assert_eq!(
+        echoed
+            .get("CLAUDE_CONFIG_DIR")
+            .and_then(Value::as_str),
+        Some(config_dir_value.as_str()),
+        "child config dir: {echoed:?}"
+    );
+    assert_eq!(
+        echoed
+            .get("BRAID_TEST_SESSION_ENV")
+            .and_then(Value::as_str),
+        Some("session-a"),
+        "child custom env: {echoed:?}"
+    );
+    assert_eq!(
+        std::env::var("CLAUDE_CONFIG_DIR").ok(),
+        host_config_before,
+        "host CLAUDE_CONFIG_DIR was mutated"
+    );
+    assert_eq!(
+        std::env::var("BRAID_TEST_SESSION_ENV").ok(),
+        host_custom_before,
+        "host custom env was mutated"
+    );
+}
+
+#[tokio::test]
+async fn thinking_blocks_and_partial_deltas_stream_without_duplicate_final_text() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("deltas.log");
+    let cli = adapter(&log).with_env("FAKE_CLAUDE_DELTAS", "1");
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start delta turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let reasoning = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ReasoningDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let chunks = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let text = chunks.concat();
+    let mut problems = Vec::new();
+    if !chunks.contains(&"dedup ") || !chunks.contains(&"answer") {
+        problems.push(format!("partial text_delta chunks missing: {chunks:?}"));
+    }
+    if text != "dedup answer" {
+        problems.push(format!("text deltas joined to {text:?}"));
+    }
+    if text.matches("dedup answer").count() != 1 {
+        problems.push(format!("final assistant text was duplicated: {text:?}"));
+    }
+    if !reasoning.contains("partial thought") {
+        problems.push(format!("partial thinking_delta missing: {reasoning:?}"));
+    }
+    if !reasoning.contains("final thought") {
+        problems.push(format!("final thinking block missing: {reasoning:?}"));
+    }
+    if !events
+        .iter()
+        .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+    {
+        problems.push(format!("turn did not complete: {events:?}"));
+    }
+    assert!(
+        problems.is_empty(),
+        "thinking/delta mismatches:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn list_models_returns_complete_descriptors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models = adapter(&dir.path().join("models.log"))
+        .list_models()
+        .await
+        .expect("list models");
+    assert!(!models.is_empty(), "model list must not be empty");
+    for model in models {
+        assert!(
+            !model.model_id.trim().is_empty(),
+            "empty model_id: {model:?}"
+        );
+        assert!(
+            !model.display_name.trim().is_empty(),
+            "empty display_name: {model:?}"
+        );
+        assert!(
+            !model.reasoning_efforts.is_empty(),
+            "empty reasoning_efforts: {model:?}"
+        );
+        assert!(
+            model
+                .reasoning_efforts
+                .iter()
+                .all(|effort| !effort.trim().is_empty()),
+            "empty effort entry: {model:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fork_and_rewind_report_unsupported() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cli = adapter(&dir.path().join("unsupported.log"));
+    assert!(
+        matches!(
+            cli.fork_session("session-fake-claude").await,
+            Err(AdapterError::Unsupported(_))
+        ),
+        "fork_session must report Unsupported"
+    );
+    assert!(
+        matches!(
+            cli.rewind("session-fake-claude", "checkpoint-1").await,
+            Err(AdapterError::Unsupported(_))
+        ),
+        "rewind must report Unsupported"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn close_session_terminates_the_tracked_session_child() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("close.log");
+    let child_pid_file = dir.path().join("close-child.pid");
+    let cli = adapter(&log)
+        .with_env("FAKE_CLAUDE_CHILD", "1")
+        .with_env(
+            "FAKE_CLAUDE_CHILD_PID_FILE",
+            child_pid_file.to_string_lossy(),
+        );
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start close-session turn");
+    let session_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TurnStarted {
+                    provider_session_id: Some(id),
+                }) => break id,
+                Some(_) => {}
+                None => panic!("stream closed before TurnStarted"),
+            }
+        }
+    })
+    .await
+    .expect("TurnStarted with a session id");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if child_pid_file.exists()
+                && log_lines(&log).iter().any(|entry| entry.get("pid").is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fixture should log its pid and spawn a child");
+    let adapter_pid = log_lines(&log)
+        .iter()
+        .find_map(|entry| entry.get("pid").and_then(Value::as_u64))
+        .expect("adapter pid logged")
+        .to_string();
+    let child_pid = std::fs::read_to_string(&child_pid_file)
+        .expect("child pid file")
+        .trim()
+        .to_owned();
+    assert!(process_alive(&adapter_pid), "adapter pid should be alive");
+    assert!(process_alive(&child_pid), "child pid should be alive");
+
+    cli.close_session(&session_id)
+        .await
+        .expect("close session");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !process_alive(&adapter_pid) && !process_alive(&child_pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("close_session should terminate adapter and child within 5s");
 }
