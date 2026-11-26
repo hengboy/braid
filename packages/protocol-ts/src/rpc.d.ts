@@ -5,6 +5,9 @@ import type { ErrorBody } from "./http";
 
 /**
  * All client-to-host commands accepted over `/ws/rpc`.
+ *
+ * A `method` introduced by a newer client degrades to the `Unknown` fallback, while a known
+ * method with a malformed payload is still rejected.
  */
 export type Command = { "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, } | { "method": "unknown" };
 
@@ -20,6 +23,8 @@ export type CommandResponse = { command_id: string, status: CommandStatus, data:
 
 /**
  * Whether a command was accepted, rejected or already applied.
+ *
+ * A status introduced by a newer host degrades to the `Unknown` fallback.
  */
 export type CommandStatus = "accepted" | "rejected" | "already_accepted" | "unknown";
 
@@ -44,7 +49,7 @@ export type HelloResult = { host: HostDescriptor, session_id: string, };
  * The optional provider, model and reasoning overrides apply to the Turn this
  * message starts or steers; when omitted the thread's own selection is used.
  */
-export type MessageSubmitParams = { thread_id: string, message: UserMessage, dispatch_mode: DispatchMode, delivery_intent: DeliveryIntent, provider: string | null, model: string | null, reasoning_effort: string | null, };
+export type MessageSubmitParams = { thread_id: string, message: UserMessage, dispatch_mode: DispatchMode, delivery_intent: DeliveryIntent, provider: string | null, model: string | null, reasoning_effort: string | null, permission_mode?: PermissionMode | null, interaction_mode?: InteractionMode | null, };
 
 /**
  * The structured error object carried by a JSON-RPC error frame.
@@ -89,4 +94,4 @@ export type ThreadSubscribeResult = { thread: Thread, turns: Array<Turn>, queued
 /**
  * The active-turn hot buffer snapshot returned when subscribing mid-stream.
  */
-export type TurnHotSnapshot = { turn_id: string, delta_seq: number, text: string, reasoning: string, active_tools: Array<ToolCallProgress>, approx_bytes: number, overflow_blob_sha256: string | null, overflow_truncated: boolean, };
+export type TurnHotSnapshot = { turn_id: string, delta_seq: number, base_seq: number, text: string, reasoning: string, active_tools: Array<ToolCallProgress>, approx_bytes: number, overflow_blob_sha256: string | null, overflow_truncated: boolean, };

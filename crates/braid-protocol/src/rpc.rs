@@ -134,10 +134,19 @@ pub struct MessageSubmitParams {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub interaction_mode: Option<InteractionMode>,
 }
 
 /// All client-to-host commands accepted over `/ws/rpc`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+///
+/// A `method` introduced by a newer client degrades to the `Unknown` fallback, while a known
+/// method with a malformed payload is still rejected.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[serde(tag = "method", rename_all = "snake_case")]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub enum Command {
@@ -163,8 +172,102 @@ pub enum Command {
         decision: ApprovalDecision,
     },
     /// Forward-compatibility fallback for methods introduced by a newer client.
-    #[serde(other)]
     Unknown,
+}
+
+/// Wire method names this build understands, matching [`Command`]'s `snake_case` renaming.
+const KNOWN_COMMAND_METHODS: &[&str] = &[
+    "session_hello",
+    "thread_create",
+    "thread_subscribe",
+    "message_submit",
+    "turn_cancel",
+    "queued_turn_cancel",
+    "queue_resume",
+    "approval_respond",
+];
+
+/// Decodable mirror of the known [`Command`] variants.
+#[derive(Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+enum KnownCommand {
+    SessionHello(HelloParams),
+    ThreadCreate(ThreadCreateParams),
+    ThreadSubscribe(ThreadSubscribeParams),
+    MessageSubmit(MessageSubmitParams),
+    TurnCancel {
+        thread_id: String,
+        turn_id: String,
+        hold_queue: bool,
+    },
+    QueuedTurnCancel {
+        thread_id: String,
+        turn_id: String,
+    },
+    QueueResume {
+        thread_id: String,
+    },
+    ApprovalRespond {
+        thread_id: String,
+        approval_id: String,
+        decision: ApprovalDecision,
+    },
+}
+
+impl From<KnownCommand> for Command {
+    fn from(command: KnownCommand) -> Self {
+        match command {
+            KnownCommand::SessionHello(params) => Self::SessionHello(params),
+            KnownCommand::ThreadCreate(params) => Self::ThreadCreate(params),
+            KnownCommand::ThreadSubscribe(params) => Self::ThreadSubscribe(params),
+            KnownCommand::MessageSubmit(params) => Self::MessageSubmit(params),
+            KnownCommand::TurnCancel {
+                thread_id,
+                turn_id,
+                hold_queue,
+            } => Self::TurnCancel {
+                thread_id,
+                turn_id,
+                hold_queue,
+            },
+            KnownCommand::QueuedTurnCancel {
+                thread_id,
+                turn_id,
+            } => Self::QueuedTurnCancel {
+                thread_id,
+                turn_id,
+            },
+            KnownCommand::QueueResume { thread_id } => Self::QueueResume { thread_id },
+            KnownCommand::ApprovalRespond {
+                thread_id,
+                approval_id,
+                decision,
+            } => Self::ApprovalRespond {
+                thread_id,
+                approval_id,
+                decision,
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Command {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if value
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|method| !KNOWN_COMMAND_METHODS.contains(&method))
+        {
+            return Ok(Self::Unknown);
+        }
+        serde_json::from_value::<KnownCommand>(value)
+            .map(Into::into)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl Default for Command {
@@ -184,7 +287,9 @@ pub struct CommandEnvelope {
 }
 
 /// Whether a command was accepted, rejected or already applied.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, TS)]
+///
+/// A status introduced by a newer host degrades to the `Unknown` fallback.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub enum CommandStatus {
@@ -192,8 +297,29 @@ pub enum CommandStatus {
     Rejected,
     AlreadyAccepted,
     /// Forward-compatibility fallback for statuses introduced by a newer host.
-    #[serde(other)]
     Unknown,
+}
+
+impl CommandStatus {
+    /// Wire text this build recognizes, excluding the `Unknown` fallback.
+    const KNOWN: &'static [(&'static str, Self)] = &[
+        ("accepted", Self::Accepted),
+        ("rejected", Self::Rejected),
+        ("already_accepted", Self::AlreadyAccepted),
+    ];
+}
+
+impl<'de> Deserialize<'de> for CommandStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <std::string::String as Deserialize>::deserialize(deserializer)?;
+        Ok(Self::KNOWN
+            .iter()
+            .find_map(|(text, status)| (*text == raw).then_some(*status))
+            .unwrap_or(Self::Unknown))
+    }
 }
 
 impl Default for CommandStatus {
@@ -231,6 +357,8 @@ pub struct EventEnvelope {
 pub struct TurnHotSnapshot {
     pub turn_id: String,
     pub delta_seq: u64,
+    #[serde(default)]
+    pub base_seq: i64,
     pub text: String,
     pub reasoning: String,
     pub active_tools: Vec<ToolCallProgress>,

@@ -7,7 +7,7 @@ license.workspace = true
 description = "Native provider adapters that drive locally installed agent CLIs over their stdio protocols."
 
 [dependencies]
-braid-core = { path = "../braid-core" }
+braid-core.workspace = true
 braid-protocol.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true

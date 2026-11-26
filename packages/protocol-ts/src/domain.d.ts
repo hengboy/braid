@@ -68,8 +68,11 @@ export type Project = { project_id: string, name: string, root_path: string, def
 
 /**
  * Everything a host pushes to subscribed clients over `/ws/rpc`.
+ *
+ * An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
+ * payload is still rejected.
  */
-export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, } | { "type": "unknown" };
+export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "unknown" };
 
 /**
  * A durable conversation that outlives any single agent subprocess.
@@ -94,7 +97,7 @@ export type ToolCallStatus = "running" | "completed" | "failed" | "cancelled" | 
 /**
  * One user-agent exchange, including first-class queued turns.
  */
-export type Turn = { turn_id: string, thread_id: string, ordinal: number, status: TurnStatus, queue_position: number | null, steer_when_ready_turn_id: string | null, provider: string, model: string, reasoning_effort: string | null, user_message: UserMessage, usage: TurnUsage | null, error_code: string | null, created_at: number, started_at: number | null, finished_at: number | null, };
+export type Turn = { turn_id: string, thread_id: string, ordinal: number, status: TurnStatus, queue_position: number | null, steer_when_ready_turn_id: string | null, provider: string, model: string, reasoning_effort: string | null, user_message: UserMessage, usage: TurnUsage | null, error_code: string | null, created_at: number, started_at: number | null, finished_at: number | null, assistant_message?: string | null, reasoning_summary?: string | null, assistant_blob_sha256?: string | null, checkpoint_id?: string | null, tool_calls: Array<ToolCallProgress>, };
 
 /**
  * Persisted turn lifecycle state, including the first-class queued state.

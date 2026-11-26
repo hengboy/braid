@@ -219,6 +219,20 @@ pub struct Turn {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub assistant_message: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_summary: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub assistant_blob_sha256: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCallProgress>,
 }
 
 /// The prompt and attachments that started a turn.
@@ -308,7 +322,10 @@ pub struct Activity {
 }
 
 /// Everything a host pushes to subscribed clients over `/ws/rpc`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+///
+/// An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
+/// payload is still rejected.
+#[derive(Serialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
 pub enum ServerEvent {
@@ -360,9 +377,223 @@ pub enum ServerEvent {
         thread_id: String,
         turn_id: String,
         checkpoint_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        progress_summary: Option<String>,
     },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
-    #[serde(other)]
     #[default]
     Unknown,
+}
+
+/// Wire tags this build understands, matching [`ServerEvent`]'s `snake_case` renaming.
+const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
+    "thread_created",
+    "thread_updated",
+    "turn_queued",
+    "turn_started",
+    "turn_updated",
+    "turn_completed",
+    "turn_interrupted",
+    "text_delta",
+    "reasoning_delta",
+    "turn_hot_snapshot",
+    "tool_progress",
+    "activity",
+    "approval_requested",
+    "approval_resolved",
+    "queue_changed",
+    "auth_required",
+    "thread_resync_required",
+    "checkpoint",
+];
+
+/// Decodable mirror of the known [`ServerEvent`] variants.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum KnownServerEvent {
+    ThreadCreated {
+        thread: Thread,
+    },
+    ThreadUpdated {
+        thread: Thread,
+    },
+    TurnQueued {
+        turn: Turn,
+    },
+    TurnStarted {
+        turn: Turn,
+    },
+    TurnUpdated {
+        turn: Turn,
+    },
+    TurnCompleted {
+        turn: Turn,
+    },
+    TurnInterrupted {
+        thread_id: String,
+        turn_id: String,
+    },
+    TextDelta {
+        thread_id: String,
+        turn_id: String,
+        delta_seq: u64,
+        text: String,
+    },
+    ReasoningDelta {
+        thread_id: String,
+        turn_id: String,
+        delta_seq: u64,
+        text: String,
+    },
+    TurnHotSnapshot {
+        thread_id: String,
+        snapshot: TurnHotSnapshot,
+    },
+    ToolProgress {
+        thread_id: String,
+        turn_id: String,
+        progress: ToolCallProgress,
+    },
+    Activity {
+        activity: Activity,
+    },
+    ApprovalRequested {
+        approval: Approval,
+    },
+    ApprovalResolved {
+        approval: Approval,
+    },
+    QueueChanged {
+        thread_id: String,
+        queue_held: bool,
+        queued_turn_ids: Vec<String>,
+    },
+    AuthRequired {
+        thread_id: String,
+        provider: String,
+        message: String,
+    },
+    ThreadResyncRequired {
+        thread_id: String,
+    },
+    Checkpoint {
+        thread_id: String,
+        turn_id: String,
+        checkpoint_id: String,
+        #[serde(default)]
+        progress_summary: Option<String>,
+    },
+}
+
+impl From<KnownServerEvent> for ServerEvent {
+    fn from(event: KnownServerEvent) -> Self {
+        match event {
+            KnownServerEvent::ThreadCreated { thread } => Self::ThreadCreated { thread },
+            KnownServerEvent::ThreadUpdated { thread } => Self::ThreadUpdated { thread },
+            KnownServerEvent::TurnQueued { turn } => Self::TurnQueued { turn },
+            KnownServerEvent::TurnStarted { turn } => Self::TurnStarted { turn },
+            KnownServerEvent::TurnUpdated { turn } => Self::TurnUpdated { turn },
+            KnownServerEvent::TurnCompleted { turn } => Self::TurnCompleted { turn },
+            KnownServerEvent::TurnInterrupted {
+                thread_id,
+                turn_id,
+            } => Self::TurnInterrupted {
+                thread_id,
+                turn_id,
+            },
+            KnownServerEvent::TextDelta {
+                thread_id,
+                turn_id,
+                delta_seq,
+                text,
+            } => Self::TextDelta {
+                thread_id,
+                turn_id,
+                delta_seq,
+                text,
+            },
+            KnownServerEvent::ReasoningDelta {
+                thread_id,
+                turn_id,
+                delta_seq,
+                text,
+            } => Self::ReasoningDelta {
+                thread_id,
+                turn_id,
+                delta_seq,
+                text,
+            },
+            KnownServerEvent::TurnHotSnapshot {
+                thread_id,
+                snapshot,
+            } => Self::TurnHotSnapshot {
+                thread_id,
+                snapshot,
+            },
+            KnownServerEvent::ToolProgress {
+                thread_id,
+                turn_id,
+                progress,
+            } => Self::ToolProgress {
+                thread_id,
+                turn_id,
+                progress,
+            },
+            KnownServerEvent::Activity { activity } => Self::Activity { activity },
+            KnownServerEvent::ApprovalRequested { approval } => Self::ApprovalRequested { approval },
+            KnownServerEvent::ApprovalResolved { approval } => Self::ApprovalResolved { approval },
+            KnownServerEvent::QueueChanged {
+                thread_id,
+                queue_held,
+                queued_turn_ids,
+            } => Self::QueueChanged {
+                thread_id,
+                queue_held,
+                queued_turn_ids,
+            },
+            KnownServerEvent::AuthRequired {
+                thread_id,
+                provider,
+                message,
+            } => Self::AuthRequired {
+                thread_id,
+                provider,
+                message,
+            },
+            KnownServerEvent::ThreadResyncRequired { thread_id } => {
+                Self::ThreadResyncRequired { thread_id }
+            }
+            KnownServerEvent::Checkpoint {
+                thread_id,
+                turn_id,
+                checkpoint_id,
+                progress_summary,
+            } => Self::Checkpoint {
+                thread_id,
+                turn_id,
+                checkpoint_id,
+                progress_summary,
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|tag| !KNOWN_SERVER_EVENT_TAGS.contains(&tag))
+        {
+            return Ok(Self::Unknown);
+        }
+        serde_json::from_value::<KnownServerEvent>(value)
+            .map(Into::into)
+            .map_err(serde::de::Error::custom)
+    }
 }

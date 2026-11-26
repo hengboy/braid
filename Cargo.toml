@@ -12,7 +12,10 @@ license = "MIT"
 # Single source of truth for every third-party crate the workspace will consume.
 # Entries are resolved only once a member enables them with `workspace = true`.
 [workspace.dependencies]
+braid-adapters = { path = "crates/braid-adapters" }
+braid-core = { path = "crates/braid-core" }
 braid-protocol = { path = "crates/braid-protocol" }
+braid-server = { path = "crates/braid-server" }
 
 async-trait = "0.1"
 anyhow = "1.0.105"
@@ -66,6 +69,11 @@ tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 keyring-core = "1.0.1"
 apple-native-keyring-store = "1"

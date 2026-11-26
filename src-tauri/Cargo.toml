@@ -14,10 +14,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
-braid-adapters = { path = "../crates/braid-adapters" }
-braid-core = { path = "../crates/braid-core" }
-braid-protocol = { path = "../crates/braid-protocol" }
-braid-server = { path = "../crates/braid-server" }
+braid-adapters.workspace = true
+braid-core.workspace = true
+braid-protocol.workspace = true
+braid-server.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 keyring-core.workspace = true
