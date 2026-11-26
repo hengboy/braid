@@ -21,6 +21,11 @@ uuid.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# `CreateJobObjectW` lives behind the `Win32_Security` feature because it takes a
+# `SECURITY_ATTRIBUTES` pointer, which the workspace declaration does not enable.
+windows-sys = { workspace = true, features = ["Win32_Security"] }
+
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true

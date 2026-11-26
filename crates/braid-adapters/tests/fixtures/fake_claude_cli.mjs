@@ -1,7 +1,7 @@
 // Deterministic fake `claude` CLI: version/auth probes plus bidirectional NDJSON streaming.
 
 import { spawn } from "node:child_process";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const SESSION = "session-fake-claude";
@@ -78,6 +78,15 @@ if (process.env.FAKE_CLAUDE_CHILD === "1") {
   if (pidFile) writeFileSync(pidFile, `${spawnedChild.pid}\n`);
 }
 
+// A grandchild the fixture never kills itself: only the adapter's process-group signal can
+// reap it, which proves tree cleanup instead of relying on fixture cooperation.
+let orphanChild = null;
+if (process.env.FAKE_CLAUDE_TREE_CHILD === "1") {
+  orphanChild = spawn("sleep", ["300"], { stdio: "ignore" });
+  const treePidFile = process.env.FAKE_CLAUDE_CHILD_PID_FILE;
+  if (treePidFile) writeFileSync(treePidFile, `${orphanChild.pid}\n`);
+}
+
 function shutdown() {
   if (spawnedChild && !spawnedChild.killed) {
     try {
@@ -138,6 +147,45 @@ async function runFirstTurn() {
     });
     emit(successResult());
     return;
+  }
+
+  if (process.env.FAKE_CLAUDE_STAGE === "tool") {
+    emit({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "stage-tool", name: "Bash", input: { command: "sleep 30" } },
+        ],
+      },
+      session_id: SESSION,
+    });
+    await new Promise(() => {});
+  }
+
+  if (process.env.FAKE_CLAUDE_STAGE === "reasoning") {
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: "thinking without output" },
+      },
+      session_id: SESSION,
+    });
+    await new Promise(() => {});
+  }
+
+  if (process.env.FAKE_CLAUDE_STDERR_AUTH === "1") {
+    process.stderr.write("Not logged in. Run /login to authenticate.\n");
+    await new Promise(() => {});
+  }
+
+  if (process.env.FAKE_CLAUDE_STDOUT_EOF === "1") {
+    // Closing the descriptor itself is what an early provider exit looks like to the adapter; a
+    // stream-level `end()` leaves the pipe open for the parent.
+    closeSync(1);
+    await new Promise(() => {});
   }
 
   emit({

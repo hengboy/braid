@@ -34,12 +34,11 @@ use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::executable;
-use crate::process::{self, ActivityMonitor, ManagedProcess};
+use crate::process::{
+    self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WatchdogTimeouts,
+};
 
 use super::protocol;
-
-/// Default silence budget before the streaming watchdog fails a turn.
-const DEFAULT_STREAMING_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Protocol flags every interactive `stream-json` turn needs.
 const BASE_ARGS: [&str; 8] = [
@@ -151,6 +150,36 @@ impl TurnTable {
             .filter_map(|turn_id| turns.remove(&turn_id))
             .collect()
     }
+
+    /// Removes the turns that finished at least `idle` ago so the idle reaper can release them.
+    ///
+    /// Active turns stay tracked because their monitor has not reached a terminal state.
+    fn take_idle(&self, idle: Duration) -> Vec<Arc<TurnRuntime>> {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let ids: Vec<String> = turns
+            .iter()
+            .filter(|(_, runtime)| runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|turn_id| turns.remove(&turn_id))
+            .collect()
+    }
+
+    /// Shortest remaining idle budget among the finished turns.
+    ///
+    /// `None` means no tracked turn has finished, so there is nothing to wait for.
+    fn next_idle_wait(&self, idle: Duration) -> Option<Duration> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .filter_map(|runtime| runtime.monitor.idle_wait(idle))
+            .min()
+    }
 }
 
 /// Drives a locally installed `claude` CLI through its bidirectional `stream-json` protocol.
@@ -158,7 +187,8 @@ pub struct ClaudeCliAdapter {
     program: Option<PathBuf>,
     extra_args: Vec<String>,
     env: Vec<(String, String)>,
-    streaming_timeout: Duration,
+    watchdog: WatchdogTimeouts,
+    idle_reap: Duration,
     turns: Arc<TurnTable>,
 }
 
@@ -175,7 +205,8 @@ impl ClaudeCliAdapter {
             program: executable::find_executable("claude"),
             extra_args: Vec::new(),
             env: Vec::new(),
-            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            watchdog: WatchdogTimeouts::default(),
+            idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
         }
     }
@@ -186,7 +217,8 @@ impl ClaudeCliAdapter {
             program: Some(PathBuf::from(program.into())),
             extra_args,
             env: Vec::new(),
-            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            watchdog: WatchdogTimeouts::default(),
+            idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
         }
     }
@@ -197,10 +229,53 @@ impl ClaudeCliAdapter {
         self
     }
 
-    /// Overrides the silence budget used by the streaming watchdog.
+    /// Overrides the silence budget of the default streaming stage only.
     pub fn with_streaming_timeout(mut self, timeout: Duration) -> Self {
-        self.streaming_timeout = timeout;
+        self.watchdog.streaming = timeout;
         self
+    }
+
+    /// Overrides the stage-aware silence budgets as `(streaming, reasoning, tool_running)`.
+    pub fn with_watchdog_timeouts(
+        mut self,
+        streaming: Duration,
+        reasoning: Duration,
+        tool_running: Duration,
+    ) -> Self {
+        self.watchdog = WatchdogTimeouts {
+            streaming,
+            reasoning,
+            tool_running,
+        };
+        self
+    }
+
+    /// Overrides how long a completed child may stay idle before the reaper terminates it.
+    pub fn with_idle_reap_secs(mut self, timeout: Duration) -> Self {
+        self.idle_reap = timeout;
+        self
+    }
+
+    /// Terminates completed children that have been idle for longer than the configured budget.
+    ///
+    /// The pass waits out the remaining budget of children that already finished, then terminates
+    /// them together. Active turns are never touched, and an explicit
+    /// [`ProviderAdapter::close_session`] keeps terminating its session immediately instead of
+    /// waiting for this budget.
+    pub async fn reap_idle_once(&self) {
+        loop {
+            let Some(wait) = self.turns.next_idle_wait(self.idle_reap) else {
+                return;
+            };
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            for runtime in self.turns.take_idle(self.idle_reap) {
+                runtime.process.terminate().await;
+            }
+            return;
+        }
     }
 
     fn program(&self) -> Result<String, AdapterError> {
@@ -361,7 +436,16 @@ impl ProviderAdapter for ClaudeCliAdapter {
         let mut env = self.env.clone();
         env.extend(ctx.env.iter().cloned());
         let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &env)?;
-        process::spawn_stderr_drain(io.stderr, "claude");
+        let monitor = Arc::new(ActivityMonitor::new());
+        process::spawn_stderr_drain(
+            io.stderr,
+            "claude",
+            Some(StderrAuthProbe {
+                tx: tx.clone(),
+                process: process.clone(),
+                monitor: monitor.clone(),
+            }),
+        );
 
         let mut stdin = io.stdin;
         let mut stdout = io.stdout;
@@ -377,13 +461,12 @@ impl ProviderAdapter for ClaudeCliAdapter {
             stdin: AsyncMutex::new(stdin),
             session: Mutex::new(session.clone()),
             pending: Mutex::new(HashMap::new()),
-            monitor: Arc::new(ActivityMonitor::new()),
+            monitor: monitor.clone(),
             streamed_text: Mutex::new(String::new()),
         });
 
         let reader_runtime = runtime.clone();
         let reader_tx = tx.clone();
-        let monitor = runtime.monitor.clone();
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
         tokio::spawn(async move {
             loop {
@@ -405,11 +488,18 @@ impl ProviderAdapter for ClaudeCliAdapter {
                     break;
                 }
             }
+            process::fail_on_closed_stream(
+                &monitor,
+                &reader_runtime.process,
+                &reader_tx,
+                "claude",
+            )
+            .await;
         });
         process::spawn_streaming_watchdog(
             runtime.monitor.clone(),
             runtime.process.clone(),
-            self.streaming_timeout,
+            self.watchdog,
             tx,
             "claude",
         );
@@ -552,6 +642,7 @@ async fn handle_frame(
                         .and_then(Value::as_str)
                         .filter(|text| !text.is_empty())
                     {
+                        runtime.monitor.set_stage(ActivityStage::Streaming);
                         runtime.record_streamed(text);
                         send(
                             tx,
@@ -568,6 +659,7 @@ async fn handle_frame(
                         .and_then(Value::as_str)
                         .filter(|text| !text.is_empty())
                     {
+                        runtime.monitor.set_stage(ActivityStage::Reasoning);
                         send(
                             tx,
                             NormalizedAgentEvent::ReasoningDelta {
@@ -591,6 +683,7 @@ async fn handle_frame(
                                 .and_then(Value::as_str)
                                 .filter(|t| !t.is_empty())
                             {
+                                runtime.monitor.set_stage(ActivityStage::Streaming);
                                 if runtime.take_streamed(text) {
                                     continue;
                                 }
@@ -609,6 +702,7 @@ async fn handle_frame(
                                 .and_then(Value::as_str)
                                 .filter(|t| !t.is_empty())
                             {
+                                runtime.monitor.set_stage(ActivityStage::Reasoning);
                                 send(
                                     tx,
                                     NormalizedAgentEvent::ReasoningDelta {
@@ -619,6 +713,7 @@ async fn handle_frame(
                             }
                         }
                         Some("tool_use") => {
+                            runtime.monitor.set_stage(ActivityStage::ToolRunning);
                             send(
                                 tx,
                                 NormalizedAgentEvent::ToolStarted {
@@ -670,6 +765,7 @@ async fn handle_frame(
                         },
                     )
                     .await;
+                    runtime.monitor.set_stage(ActivityStage::Streaming);
                 }
             }
             false

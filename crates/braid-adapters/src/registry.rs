@@ -4,18 +4,37 @@
 //! from their health, version, model and capability probes.
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use braid_core::ports::{ProviderAdapter, ProviderRegistry};
 use braid_protocol::host::{ProviderHealthStatus, ProviderSummary};
 
 use crate::claude_cli::ClaudeCliAdapter;
 use crate::codex::CodexAdapter;
+use crate::process::{DEFAULT_IDLE_REAP, WatchdogTimeouts};
+
+/// Configurable runtime budgets applied to the adapters the registry creates itself.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeLimits {
+    pub watchdog: WatchdogTimeouts,
+    pub idle_reap: Duration,
+}
+
+impl Default for RuntimeLimits {
+    fn default() -> Self {
+        Self {
+            watchdog: WatchdogTimeouts::default(),
+            idle_reap: DEFAULT_IDLE_REAP,
+        }
+    }
+}
 
 /// The provider adapters of one host, with lazily refreshed summaries.
 #[derive(Default)]
 pub struct AdapterRegistry {
     providers: RwLock<Vec<Arc<dyn ProviderAdapter>>>,
     summaries: RwLock<Vec<ProviderSummary>>,
+    limits: RuntimeLimits,
 }
 
 impl AdapterRegistry {
@@ -24,7 +43,17 @@ impl AdapterRegistry {
         Self {
             providers: RwLock::new(providers),
             summaries: RwLock::new(Vec::new()),
+            limits: RuntimeLimits::default(),
         }
+    }
+
+    /// Applies configurable watchdog and idle-reap budgets to the built-in adapters.
+    ///
+    /// Only adapters the registry instantiates for missing providers use these limits; explicitly
+    /// registered adapters keep their own configuration.
+    pub fn with_runtime_limits(mut self, limits: RuntimeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Probes every known adapter and caches the resulting summaries.
@@ -66,17 +95,34 @@ impl AdapterRegistry {
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
+        let limits = self.limits;
         if !adapters
             .iter()
             .any(|adapter| adapter.provider_id() == "codex")
         {
-            adapters.push(Arc::new(CodexAdapter::new()));
+            adapters.push(Arc::new(
+                CodexAdapter::new()
+                    .with_watchdog_timeouts(
+                        limits.watchdog.streaming,
+                        limits.watchdog.reasoning,
+                        limits.watchdog.tool_running,
+                    )
+                    .with_idle_reap_secs(limits.idle_reap),
+            ));
         }
         if !adapters
             .iter()
             .any(|adapter| adapter.provider_id() == "claude")
         {
-            adapters.push(Arc::new(ClaudeCliAdapter::new()));
+            adapters.push(Arc::new(
+                ClaudeCliAdapter::new()
+                    .with_watchdog_timeouts(
+                        limits.watchdog.streaming,
+                        limits.watchdog.reasoning,
+                        limits.watchdog.tool_running,
+                    )
+                    .with_idle_reap_secs(limits.idle_reap),
+            ));
         }
         adapters
     }

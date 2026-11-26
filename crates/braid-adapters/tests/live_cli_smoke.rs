@@ -145,6 +145,7 @@ async fn cancel_half<A: ProviderAdapter>(adapter: &A, provider: &str, model: &st
         permission_mode: PermissionMode::Supervised,
         interaction_mode: InteractionMode::Normal,
         cwd: dir.path().to_path_buf(),
+        env: Vec::new(),
     };
     let (tx, mut rx) = mpsc::channel::<NormalizedAgentEvent>(64);
     let handle = adapter
@@ -293,6 +294,7 @@ async fn run_suite<A: ProviderAdapter>(adapter: A, provider: &str, model: &str) 
         permission_mode: PermissionMode::Supervised,
         interaction_mode: InteractionMode::Normal,
         cwd: dir.path().to_path_buf(),
+        env: Vec::new(),
     };
     assert_eq!(
         ctx.permission_mode,
