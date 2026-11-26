@@ -8,8 +8,8 @@ use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind, ProviderHealthStatus};
 use braid_protocol::http::ErrorBody;
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams, RpcErrorResponse,
-    RpcRequest, RpcSuccess, TurnHotSnapshot,
+    Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams,
+    RpcErrorResponse, RpcRequest, RpcSuccess, TurnHotSnapshot,
 };
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
 
@@ -56,7 +56,10 @@ fn unknown_thread_status_maps_to_unknown() {
 fn known_thread_status_round_trips() {
     let status: ThreadStatus = serde_json::from_value(json!("waiting_approval")).unwrap();
     assert!(matches!(status, ThreadStatus::WaitingApproval));
-    assert_eq!(serde_json::to_value(&status).unwrap(), json!("waiting_approval"));
+    assert_eq!(
+        serde_json::to_value(&status).unwrap(),
+        json!("waiting_approval")
+    );
 }
 
 #[test]
@@ -392,7 +395,10 @@ fn default_turn_writes_null_persisted_outputs() {
         "assistant_blob_sha256",
         "checkpoint_id",
     ] {
-        assert!(value.get(field).is_some(), "{field} must appear on the wire");
+        assert!(
+            value.get(field).is_some(),
+            "{field} must appear on the wire"
+        );
         assert_eq!(value[field], json!(null), "{field} must serialize as null");
     }
 }

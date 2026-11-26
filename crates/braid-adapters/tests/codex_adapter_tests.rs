@@ -520,8 +520,16 @@ async fn approval_spelling_round_trip(method: &str, approve: bool) {
     else {
         unreachable!()
     };
-    assert_eq!(request_id.as_str(), "900", "provider request id must be preserved");
-    assert_eq!(*kind, ApprovalKind::ToolApproval, "{method} is a tool approval");
+    assert_eq!(
+        request_id.as_str(),
+        "900",
+        "provider request id must be preserved"
+    );
+    assert_eq!(
+        *kind,
+        ApprovalKind::ToolApproval,
+        "{method} is a tool approval"
+    );
     assert!(
         request.tool_name.is_some() || request.command.is_some(),
         "approval must describe the tool or command: {request:?}"
@@ -570,7 +578,9 @@ async fn approval_spelling_round_trip(method: &str, approve: bool) {
     );
     let expected = if approve { "allow" } else { "deny" };
     assert_eq!(
-        responses[0].pointer("/result/decision").and_then(Value::as_str),
+        responses[0]
+            .pointer("/result/decision")
+            .and_then(Value::as_str),
         Some(expected),
         "{method} response must reflect the client decision: {}",
         responses[0]
@@ -837,7 +847,10 @@ async fn list_models_returns_non_empty_valid_descriptors() {
         );
         assert!(
             !model.reasoning_efforts.is_empty()
-                && model.reasoning_efforts.iter().all(|effort| !effort.is_empty()),
+                && model
+                    .reasoning_efforts
+                    .iter()
+                    .all(|effort| !effort.is_empty()),
             "reasoning_efforts must be non-empty with non-empty entries for {}",
             model.model_id
         );

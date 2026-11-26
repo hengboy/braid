@@ -89,8 +89,7 @@ pub fn decide(
             // the turn to become ready instead of steering early; an explicit request keeps its
             // queueing behaviour.
             DispatchMode::StartImmediately
-                if caps.supports_active_steering
-                    && matches!(req.intent, DeliveryIntent::Auto) =>
+                if caps.supports_active_steering && matches!(req.intent, DeliveryIntent::Auto) =>
             {
                 return DispatchDecision::StageForReady {
                     target_turn_id: active.turn_id.clone(),

@@ -5,7 +5,7 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::domain::{
-    Approval, ApprovalDecision, DispatchMode, DeliveryIntent, InteractionMode, PermissionMode,
+    Approval, ApprovalDecision, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
     ServerEvent, Thread, ToolCallProgress, Turn, UserMessage,
 };
 use crate::host::HostDescriptor;
@@ -235,13 +235,9 @@ impl From<KnownCommand> for Command {
                 turn_id,
                 hold_queue,
             },
-            KnownCommand::QueuedTurnCancel {
-                thread_id,
-                turn_id,
-            } => Self::QueuedTurnCancel {
-                thread_id,
-                turn_id,
-            },
+            KnownCommand::QueuedTurnCancel { thread_id, turn_id } => {
+                Self::QueuedTurnCancel { thread_id, turn_id }
+            }
             KnownCommand::QueueResume { thread_id } => Self::QueueResume { thread_id },
             KnownCommand::ApprovalRespond {
                 thread_id,

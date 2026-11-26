@@ -513,13 +513,8 @@ impl ProviderAdapter for ClaudeCliAdapter {
                     break;
                 }
             }
-            process::fail_on_closed_stream(
-                &monitor,
-                &reader_runtime.process,
-                &reader_tx,
-                "claude",
-            )
-            .await;
+            process::fail_on_closed_stream(&monitor, &reader_runtime.process, &reader_tx, "claude")
+                .await;
         });
         process::spawn_streaming_watchdog(
             runtime.monitor.clone(),

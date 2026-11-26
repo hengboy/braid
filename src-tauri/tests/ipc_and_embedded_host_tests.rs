@@ -74,10 +74,7 @@ async fn embedded_host_binds_loopback_with_ephemeral_token_and_releases_it() {
     assert!(ready.is_some(), "the accepted socket sends a ready frame");
     let _ = stream.close(None).await;
 
-    let addr = endpoint
-        .http_url
-        .trim_start_matches("http://")
-        .to_owned();
+    let addr = endpoint.http_url.trim_start_matches("http://").to_owned();
     handle.shutdown().await;
     assert!(
         tokio::net::TcpStream::connect(&addr).await.is_err(),
@@ -189,7 +186,11 @@ idle_process_reap_secs = 60
 
     let origins = handle.allowed_origins();
     assert!(origins.iter().any(|origin| origin == "https://app.example"));
-    assert!(origins.iter().any(|origin| origin == "https://admin.example"));
+    assert!(
+        origins
+            .iter()
+            .any(|origin| origin == "https://admin.example")
+    );
 
     let limits = handle.runtime_limits();
     assert_eq!(limits.outbox_poll_interval_ms, 250);
@@ -269,13 +270,23 @@ async fn injected_secret_store_round_trips_without_a_keychain_prompt() {
 fn debug_build_allows_vite_origins_and_config_declares_dev_url() {
     let origins = braid_desktop_lib::allowed_origins();
     assert!(origins.iter().any(|origin| origin == "tauri://localhost"));
-    assert!(origins.iter().any(|origin| origin == "http://tauri.localhost"));
+    assert!(
+        origins
+            .iter()
+            .any(|origin| origin == "http://tauri.localhost")
+    );
     #[cfg(debug_assertions)]
     {
-        assert!(origins.iter().any(|origin| origin == "http://localhost:5173"));
-        assert!(origins
-            .iter()
-            .any(|origin| origin == "http://127.0.0.1:5173"));
+        assert!(
+            origins
+                .iter()
+                .any(|origin| origin == "http://localhost:5173")
+        );
+        assert!(
+            origins
+                .iter()
+                .any(|origin| origin == "http://127.0.0.1:5173")
+        );
     }
 
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -374,8 +385,14 @@ fn rotating_logs_are_created_and_redact_credentials_but_keep_uuids() {
     let home = isolated_braid_home();
     let log_file = logging::init_for_data_dir(home.path()).expect("rotate log init");
     assert!(log_file.starts_with(home.path().join("logs")));
-    assert_eq!(log_file.extension().and_then(|ext| ext.to_str()), Some("log"));
-    assert!(log_file.exists(), "the rolling appender must create a log file");
+    assert_eq!(
+        log_file.extension().and_then(|ext| ext.to_str()),
+        Some("log")
+    );
+    assert!(
+        log_file.exists(),
+        "the rolling appender must create a log file"
+    );
 
     let uuid = "550e8400-e29b-41d4-a716-446655440000";
     let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -389,8 +406,14 @@ fn rotating_logs_are_created_and_redact_credentials_but_keep_uuids() {
     );
 
     let redacted = logging::redact(&probe);
-    assert!(redacted.contains(uuid), "UUID must stay readable: {redacted}");
-    assert!(!redacted.contains(hex), "64-hex token must be masked: {redacted}");
+    assert!(
+        redacted.contains(uuid),
+        "UUID must stay readable: {redacted}"
+    );
+    assert!(
+        !redacted.contains(hex),
+        "64-hex token must be masked: {redacted}"
+    );
     assert!(
         !redacted.contains(base64url),
         "long Base64URL token must be masked: {redacted}"

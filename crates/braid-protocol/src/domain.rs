@@ -329,13 +329,28 @@ pub struct Activity {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
 pub enum ServerEvent {
-    ThreadCreated { thread: Thread },
-    ThreadUpdated { thread: Thread },
-    TurnQueued { turn: Turn },
-    TurnStarted { turn: Turn },
-    TurnUpdated { turn: Turn },
-    TurnCompleted { turn: Turn },
-    TurnInterrupted { thread_id: String, turn_id: String },
+    ThreadCreated {
+        thread: Thread,
+    },
+    ThreadUpdated {
+        thread: Thread,
+    },
+    TurnQueued {
+        turn: Turn,
+    },
+    TurnStarted {
+        turn: Turn,
+    },
+    TurnUpdated {
+        turn: Turn,
+    },
+    TurnCompleted {
+        turn: Turn,
+    },
+    TurnInterrupted {
+        thread_id: String,
+        turn_id: String,
+    },
     TextDelta {
         thread_id: String,
         turn_id: String,
@@ -357,9 +372,15 @@ pub enum ServerEvent {
         turn_id: String,
         progress: ToolCallProgress,
     },
-    Activity { activity: Activity },
-    ApprovalRequested { approval: Approval },
-    ApprovalResolved { approval: Approval },
+    Activity {
+        activity: Activity,
+    },
+    ApprovalRequested {
+        approval: Approval,
+    },
+    ApprovalResolved {
+        approval: Approval,
+    },
     QueueChanged {
         thread_id: String,
         queue_held: bool,
@@ -495,13 +516,9 @@ impl From<KnownServerEvent> for ServerEvent {
             KnownServerEvent::TurnStarted { turn } => Self::TurnStarted { turn },
             KnownServerEvent::TurnUpdated { turn } => Self::TurnUpdated { turn },
             KnownServerEvent::TurnCompleted { turn } => Self::TurnCompleted { turn },
-            KnownServerEvent::TurnInterrupted {
-                thread_id,
-                turn_id,
-            } => Self::TurnInterrupted {
-                thread_id,
-                turn_id,
-            },
+            KnownServerEvent::TurnInterrupted { thread_id, turn_id } => {
+                Self::TurnInterrupted { thread_id, turn_id }
+            }
             KnownServerEvent::TextDelta {
                 thread_id,
                 turn_id,
@@ -541,7 +558,9 @@ impl From<KnownServerEvent> for ServerEvent {
                 progress,
             },
             KnownServerEvent::Activity { activity } => Self::Activity { activity },
-            KnownServerEvent::ApprovalRequested { approval } => Self::ApprovalRequested { approval },
+            KnownServerEvent::ApprovalRequested { approval } => {
+                Self::ApprovalRequested { approval }
+            }
             KnownServerEvent::ApprovalResolved { approval } => Self::ApprovalResolved { approval },
             KnownServerEvent::QueueChanged {
                 thread_id,

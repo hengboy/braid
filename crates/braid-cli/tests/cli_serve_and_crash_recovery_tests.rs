@@ -146,7 +146,8 @@ async fn redeem(client: &reqwest::Client, address: &str, code: &str) -> String {
 #[tokio::test]
 async fn serve_and_pair_across_processes() {
     let home = tempfile::tempdir().expect("temp HOME");
-    let (mut child, address, code) = spawn_serve(home.path(), &["--bind", "127.0.0.1:0", "--pair"]).await;
+    let (mut child, address, code) =
+        spawn_serve(home.path(), &["--bind", "127.0.0.1:0", "--pair"]).await;
     assert!(!code.is_empty(), "--pair must print a pairing code");
 
     let client = reqwest::Client::new();
@@ -179,7 +180,8 @@ async fn serve_and_pair_across_processes() {
 #[tokio::test]
 async fn auth_list_and_revoke_blocks_running_server() {
     let home = tempfile::tempdir().expect("temp HOME");
-    let (mut child, address, code) = spawn_serve(home.path(), &["--bind", "127.0.0.1:0", "--pair"]).await;
+    let (mut child, address, code) =
+        spawn_serve(home.path(), &["--bind", "127.0.0.1:0", "--pair"]).await;
     let client = reqwest::Client::new();
     let token = redeem(&client, &address, &code).await;
 
@@ -199,7 +201,10 @@ async fn auth_list_and_revoke_blocks_running_server() {
     assert!(row.get("device_name").is_some());
     assert!(row.get("created_at").is_some());
     assert!(row.get("revoked_at").is_some());
-    let token_id = row["token_id"].as_str().expect("string token_id").to_string();
+    let token_id = row["token_id"]
+        .as_str()
+        .expect("string token_id")
+        .to_string();
 
     let revoked = braid()
         .env("HOME", home.path())
@@ -207,7 +212,10 @@ async fn auth_list_and_revoke_blocks_running_server() {
         .output()
         .await
         .expect("braid auth revoke");
-    assert!(revoked.status.success(), "auth revoke must exit successfully");
+    assert!(
+        revoked.status.success(),
+        "auth revoke must exit successfully"
+    );
     assert!(
         String::from_utf8_lossy(&revoked.stdout).contains(&format!("revoked {token_id}")),
         "auth revoke confirms the revoked token id"
@@ -258,7 +266,11 @@ async fn env_token_and_private_secret_file() {
         .await
         .expect("Bearer BRAID_AUTH_TOKEN request")
         .status();
-    assert_eq!(status, StatusCode::OK, "BRAID_AUTH_TOKEN must work as Bearer");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "BRAID_AUTH_TOKEN must work as Bearer"
+    );
 
     let secret = home.path().join(".braid").join("secret");
     if secret.exists() {
@@ -347,8 +359,14 @@ async fn logs_redact_tokens() {
     stdout_task.abort();
     stderr_task.abort();
     let logs = captured.lock().expect("log buffer").clone();
-    assert!(!logs.contains(&nonce), "raw auth token must be redacted from logs");
-    assert!(!logs.contains(&code), "pairing code must be redacted from logs");
+    assert!(
+        !logs.contains(&nonce),
+        "raw auth token must be redacted from logs"
+    );
+    assert!(
+        !logs.contains(&code),
+        "pairing code must be redacted from logs"
+    );
 }
 
 #[tokio::test]
@@ -416,7 +434,10 @@ async fn sigkill_restart_reconciles_unfinished_turns() {
     .expect("insert thread");
 
     let message = json!({ "text": "seed", "attachments": [] }).to_string();
-    for (ordinal, status) in ["preparing", "running", "waiting_approval"].iter().enumerate() {
+    for (ordinal, status) in ["preparing", "running", "waiting_approval"]
+        .iter()
+        .enumerate()
+    {
         let turn_id = format!("turn-active-{ordinal}");
         seed.execute_write(&format!(
             "INSERT INTO proj_turns (turn_id, thread_id, ordinal, status, queue_position, \
@@ -474,7 +495,11 @@ async fn sigkill_restart_reconciles_unfinished_turns() {
         .await
         .expect("read queued turn")
         .expect("queued turn survives restart");
-    assert_eq!(queued.status, TurnStatus::Queued, "queued turns stay untouched");
+    assert_eq!(
+        queued.status,
+        TurnStatus::Queued,
+        "queued turns stay untouched"
+    );
     let approval = reopened
         .get_approval("approval-pending")
         .await
@@ -513,15 +538,24 @@ async fn ws_connect(address: &str, token: &str) -> TcpStream {
     let mut bytes = Vec::new();
     let mut one = [0u8; 1];
     loop {
-        stream.read_exact(&mut one).await.expect("ws handshake read");
+        stream
+            .read_exact(&mut one)
+            .await
+            .expect("ws handshake read");
         bytes.push(one[0]);
         if bytes.ends_with(b"\r\n\r\n") {
             break;
         }
     }
     let banner = String::from_utf8_lossy(&bytes);
-    assert!(banner.starts_with("HTTP/1.1 101"), "ws upgrade failed: {banner}");
-    assert!(banner.to_ascii_lowercase().contains("braid.v1"), "server must echo braid.v1");
+    assert!(
+        banner.starts_with("HTTP/1.1 101"),
+        "ws upgrade failed: {banner}"
+    );
+    assert!(
+        banner.to_ascii_lowercase().contains("braid.v1"),
+        "server must echo braid.v1"
+    );
     stream
 }
 
@@ -556,11 +590,17 @@ async fn ws_read(stream: &mut TcpStream) -> Value {
         let mut len = (head[1] & 0x7f) as u64;
         if len == 126 {
             let mut ext = [0u8; 2];
-            stream.read_exact(&mut ext).await.expect("ws extended length");
+            stream
+                .read_exact(&mut ext)
+                .await
+                .expect("ws extended length");
             len = u16::from_be_bytes(ext) as u64;
         } else if len == 127 {
             let mut ext = [0u8; 8];
-            stream.read_exact(&mut ext).await.expect("ws extended length");
+            stream
+                .read_exact(&mut ext)
+                .await
+                .expect("ws extended length");
             len = u64::from_be_bytes(ext);
         }
         let mask = if masked {
@@ -584,7 +624,11 @@ async fn ws_read(stream: &mut TcpStream) -> Value {
 
 #[cfg(unix)]
 async fn ws_call(stream: &mut TcpStream, id: u64, method: &str, params: Value) -> Value {
-    ws_send(stream, &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await;
+    ws_send(
+        stream,
+        &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+    )
+    .await;
     loop {
         let frame = timeout(Duration::from_secs(10), ws_read(stream))
             .await
@@ -636,8 +680,14 @@ esac
         &["--bind", "127.0.0.1:0", "--pair"],
         &[
             ("PATH", path.as_str()),
-            ("BRAID_TEST_WRAPPER_PID", wrapper_pid_file.to_str().expect("wrapper pid path")),
-            ("BRAID_TEST_CHILD_PID", child_pid_file.to_str().expect("child pid path")),
+            (
+                "BRAID_TEST_WRAPPER_PID",
+                wrapper_pid_file.to_str().expect("wrapper pid path"),
+            ),
+            (
+                "BRAID_TEST_CHILD_PID",
+                child_pid_file.to_str().expect("child pid path"),
+            ),
         ],
     )
     .await;
@@ -659,7 +709,10 @@ esac
         .json::<Value>()
         .await
         .expect("project response");
-    let project_id = project["project_id"].as_str().expect("project id").to_owned();
+    let project_id = project["project_id"]
+        .as_str()
+        .expect("project id")
+        .to_owned();
 
     let mut ws = ws_connect(&address, &token).await;
     let thread = ws_call(
@@ -677,7 +730,10 @@ esac
         }),
     )
     .await;
-    let thread_id = thread["data"]["thread_id"].as_str().expect("thread id").to_owned();
+    let thread_id = thread["data"]["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
     let submitted = ws_call(
         &mut ws,
         2,
@@ -693,7 +749,10 @@ esac
         }),
     )
     .await;
-    assert_eq!(submitted["status"], "accepted", "turn submission must be accepted");
+    assert_eq!(
+        submitted["status"], "accepted",
+        "turn submission must be accepted"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while !child_pid_file.exists() && Instant::now() < deadline {
@@ -717,7 +776,10 @@ esac
         .trim()
         .parse()
         .expect("numeric child pid");
-    assert!(process_alive(child_pid), "codex child must be alive before SIGTERM");
+    assert!(
+        process_alive(child_pid),
+        "codex child must be alive before SIGTERM"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut active = false;
@@ -732,7 +794,12 @@ esac
             .await
             .expect("turns response");
         if turns["turns"].as_array().is_some_and(|list| {
-            list.iter().any(|turn| matches!(turn["status"].as_str().unwrap_or_default(), "preparing" | "running"))
+            list.iter().any(|turn| {
+                matches!(
+                    turn["status"].as_str().unwrap_or_default(),
+                    "preparing" | "running"
+                )
+            })
         }) {
             active = true;
             break;
@@ -755,7 +822,10 @@ esac
     }
     let _ = timeout(Duration::from_secs(2), reaper).await;
     assert!(!process_alive(server_pid), "server must exit after SIGTERM");
-    assert!(!process_alive(child_pid), "codex child must be terminated with the host");
+    assert!(
+        !process_alive(child_pid),
+        "codex child must be terminated with the host"
+    );
 }
 
 /// Write an optional host config inside an isolated HOME.
@@ -787,7 +857,10 @@ async fn ws_handshake(address: &str, token: &str, origin: &str) -> (TcpStream, S
     let mut bytes = Vec::new();
     let mut one = [0u8; 1];
     loop {
-        stream.read_exact(&mut one).await.expect("ws handshake read");
+        stream
+            .read_exact(&mut one)
+            .await
+            .expect("ws handshake read");
         bytes.push(one[0]);
         if bytes.ends_with(b"\r\n\r\n") {
             break;
@@ -826,7 +899,11 @@ async fn config_toml_applies_display_name_and_allowed_origins() {
         .await
         .expect("health request")
         .status();
-    assert_eq!(health, StatusCode::OK, "a configured host must serve health");
+    assert_eq!(
+        health,
+        StatusCode::OK,
+        "a configured host must serve health"
+    );
 
     let (_stream, banner) = ws_handshake(&address, &token, configured_origin).await;
     assert!(
@@ -846,7 +923,8 @@ async fn config_toml_applies_display_name_and_allowed_origins() {
     )
     .await;
     assert_eq!(
-        hello["host"]["display_name"], json!("Configured Lab Host"),
+        hello["host"]["display_name"],
+        json!("Configured Lab Host"),
         "config.toml display_name must reach session.hello: {hello}"
     );
 
@@ -884,7 +962,10 @@ async fn absent_config_toml_uses_documented_defaults() {
         .as_str()
         .expect("a default display name")
         .to_owned();
-    assert!(!display.is_empty(), "the default display name must not be empty");
+    assert!(
+        !display.is_empty(),
+        "the default display name must not be empty"
+    );
     assert_ne!(display, "Configured Lab Host");
 
     let (_rejected, banner) = ws_handshake(&address, &token, "https://evil.example").await;
@@ -899,11 +980,7 @@ async fn absent_config_toml_uses_documented_defaults() {
 #[tokio::test]
 async fn invalid_config_toml_fails_closed_before_binding() {
     for (label, contents, key) in [
-        (
-            "malformed",
-            "display_name = [unterminated\n",
-            "config",
-        ),
+        ("malformed", "display_name = [unterminated\n", "config"),
         ("wrong type", "display_name = 42\n", "display_name"),
         (
             "zero interval",
@@ -923,7 +1000,10 @@ async fn invalid_config_toml_fails_closed_before_binding() {
         .await
         .expect("invalid config must fail promptly")
         .expect("spawn braid serve");
-        assert!(!result.status.success(), "{label}: startup must exit non-zero");
+        assert!(
+            !result.status.success(),
+            "{label}: startup must exit non-zero"
+        );
         let stdout = String::from_utf8_lossy(&result.stdout);
         assert!(
             !stdout.contains("braid listening on http://"),
@@ -948,8 +1028,7 @@ async fn paired_non_loopback_host_restarts_without_pair_flag() {
     let token = redeem(&client, &dial_address(&address), &code).await;
     first.kill().await.ok();
 
-    let (mut second, restarted, _) =
-        spawn_serve(home.path(), &["--bind", "0.0.0.0:0"]).await;
+    let (mut second, restarted, _) = spawn_serve(home.path(), &["--bind", "0.0.0.0:0"]).await;
     let status = client
         .get(format!("http://{}/api/projects", dial_address(&restarted)))
         .bearer_auth(&token)
@@ -1143,7 +1222,13 @@ async fn rotating_logs_redact_credentials_and_keep_uuid() {
         combined.contains(correlation_id),
         "a standard UUID correlation_id must survive verbatim: {combined}"
     );
-    for secret in [hex_token.as_str(), base64url, authorization, cookie, subprotocol] {
+    for secret in [
+        hex_token.as_str(),
+        base64url,
+        authorization,
+        cookie,
+        subprotocol,
+    ] {
         assert!(
             !combined.contains(secret),
             "credential must not reach the log file: {secret}"
@@ -1172,10 +1257,7 @@ async fn env_token_authorizes_non_loopback_bind_without_pair_or_file_secret() {
     )
     .await;
     let status = reqwest::Client::new()
-        .get(format!(
-            "http://{}/api/health",
-            dial_address(&address)
-        ))
+        .get(format!("http://{}/api/health", dial_address(&address)))
         .bearer_auth(&token)
         .send()
         .await

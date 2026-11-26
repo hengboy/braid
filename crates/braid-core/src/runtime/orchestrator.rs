@@ -629,10 +629,7 @@ impl Actor {
         self.finalize(
             transaction,
             &thread_id,
-            &[(
-                "thread_updated",
-                ServerEvent::ThreadUpdated { thread },
-            )],
+            &[("thread_updated", ServerEvent::ThreadUpdated { thread })],
             None,
             now,
         )
@@ -1186,8 +1183,7 @@ impl Actor {
                 turn_id: turn_id.to_owned(),
             });
 
-            let approvals =
-                cancel_pending_approvals(transaction, thread_id, turn_id, now).await?;
+            let approvals = cancel_pending_approvals(transaction, thread_id, turn_id, now).await?;
 
             outcome
                 .events
@@ -1632,13 +1628,9 @@ impl Actor {
                     attachments: promoted.user_message.attachments.clone(),
                 },
             });
-            events.push((
-                "turn_updated",
-                ServerEvent::TurnUpdated { turn: promoted },
-            ));
+            events.push(("turn_updated", ServerEvent::TurnUpdated { turn: promoted }));
         }
-        let demoted =
-            demote_staged(&mut transaction, &thread_id, staged_turns.collect()).await?;
+        let demoted = demote_staged(&mut transaction, &thread_id, staged_turns.collect()).await?;
         for turn in demoted {
             events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
         }
@@ -2075,10 +2067,7 @@ impl Actor {
             .ok_or(CoreError::NotFound)?;
         let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
 
-        let mut events = vec![(
-            "turn_updated",
-            ServerEvent::TurnUpdated { turn: failed },
-        )];
+        let mut events = vec![("turn_updated", ServerEvent::TurnUpdated { turn: failed })];
         for turn in demoted {
             events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
         }
@@ -2164,10 +2153,7 @@ impl Actor {
             .ok_or(CoreError::NotFound)?;
         let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
 
-        let mut events = vec![(
-            "turn_updated",
-            ServerEvent::TurnUpdated { turn: failed },
-        )];
+        let mut events = vec![("turn_updated", ServerEvent::TurnUpdated { turn: failed })];
         for turn in demoted {
             events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
         }

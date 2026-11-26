@@ -48,7 +48,10 @@ fn log_lines(path: &Path) -> Vec<Value> {
     content
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("bad log line {line}: {error}")))
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("bad log line {line}: {error}"))
+        })
         .collect()
 }
 
@@ -323,7 +326,9 @@ async fn supervised_control_request_round_trip_and_watchdog_pause() {
     tokio::time::timeout(Duration::from_secs(5), async {
         while approval.is_none() {
             match rx.recv().await {
-                Some(event @ NormalizedAgentEvent::ApprovalRequested { .. }) => approval = Some(event),
+                Some(event @ NormalizedAgentEvent::ApprovalRequested { .. }) => {
+                    approval = Some(event)
+                }
                 Some(_) => {}
                 None => panic!("event stream closed before approval"),
             }
@@ -483,9 +488,10 @@ async fn cancel_terminates_the_process_tree() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("cancel.log");
     let child_pid_file = dir.path().join("child.pid");
-    let cli = adapter(&log)
-        .with_env("FAKE_CLAUDE_CHILD", "1")
-        .with_env("FAKE_CLAUDE_CHILD_PID_FILE", child_pid_file.to_string_lossy());
+    let cli = adapter(&log).with_env("FAKE_CLAUDE_CHILD", "1").with_env(
+        "FAKE_CLAUDE_CHILD_PID_FILE",
+        child_pid_file.to_string_lossy(),
+    );
     let (tx, mut rx) = mpsc::channel(64);
     let handle = cli
         .start_turn(ctx(dir.path(), None), tx)
@@ -495,7 +501,9 @@ async fn cancel_terminates_the_process_tree() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if child_pid_file.exists()
-                && log_lines(&log).iter().any(|entry| entry.get("pid").is_some())
+                && log_lines(&log)
+                    .iter()
+                    .any(|entry| entry.get("pid").is_some())
             {
                 break;
             }
@@ -573,7 +581,14 @@ async fn base_flags_appear_once_on_every_started_turn() {
 
 #[tokio::test]
 async fn all_four_permission_and_interaction_pairs_map_exactly() {
-    let cases: [(PermissionMode, InteractionMode, Option<&str>, bool, bool, bool); 4] = [
+    let cases: [(
+        PermissionMode,
+        InteractionMode,
+        Option<&str>,
+        bool,
+        bool,
+        bool,
+    ); 4] = [
         (
             PermissionMode::Supervised,
             InteractionMode::Normal,
@@ -608,10 +623,8 @@ async fn all_four_permission_and_interaction_pairs_map_exactly() {
         ),
     ];
     let mut problems = Vec::new();
-    for (
-        index,
-        (permission, interaction, mode_value, host_prompts, dangerous, allow_dangerous),
-    ) in cases.into_iter().enumerate()
+    for (index, (permission, interaction, mode_value, host_prompts, dangerous, allow_dangerous)) in
+        cases.into_iter().enumerate()
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join(format!("modes-{index}.log"));
@@ -629,18 +642,14 @@ async fn all_four_permission_and_interaction_pairs_map_exactly() {
             Some(expected)
                 if value_after(&argv, "--permission-mode").as_deref() != Some(expected) =>
             {
-                problems.push(format!(
-                    "case {index} mode expected {expected:?}: {argv:?}"
-                ));
+                problems.push(format!("case {index} mode expected {expected:?}: {argv:?}"));
             }
             None if has_arg(&argv, "--permission-mode") => {
                 problems.push(format!("case {index} has unexpected mode flag: {argv:?}"));
             }
             _ => {}
         }
-        if value_after(&argv, "--permission-prompts").as_deref()
-            != host_prompts.then_some("host")
-        {
+        if value_after(&argv, "--permission-prompts").as_deref() != host_prompts.then_some("host") {
             problems.push(format!("case {index} host prompts: {argv:?}"));
         }
         if has_arg(&argv, "--dangerously-skip-permissions") != dangerous {
@@ -729,16 +738,12 @@ async fn context_env_reaches_child_without_mutating_host() {
         .find_map(|entry| entry.get("env_echo")?.as_object())
         .expect("fixture should echo requested env keys");
     assert_eq!(
-        echoed
-            .get("CLAUDE_CONFIG_DIR")
-            .and_then(Value::as_str),
+        echoed.get("CLAUDE_CONFIG_DIR").and_then(Value::as_str),
         Some(config_dir_value.as_str()),
         "child config dir: {echoed:?}"
     );
     assert_eq!(
-        echoed
-            .get("BRAID_TEST_SESSION_ENV")
-            .and_then(Value::as_str),
+        echoed.get("BRAID_TEST_SESSION_ENV").and_then(Value::as_str),
         Some("session-a"),
         "child custom env: {echoed:?}"
     );
@@ -841,7 +846,9 @@ async fn assistant_message_with_two_text_parts_keeps_both_without_duplicating_th
         problems.push(format!("text deltas joined to {text:?}"));
     }
     if text.matches("dedup answer").count() != 1 {
-        problems.push(format!("the first final text part was duplicated: {text:?}"));
+        problems.push(format!(
+            "the first final text part was duplicated: {text:?}"
+        ));
     }
     if !events
         .iter()
@@ -913,12 +920,10 @@ async fn close_session_terminates_the_tracked_session_child() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("close.log");
     let child_pid_file = dir.path().join("close-child.pid");
-    let cli = adapter(&log)
-        .with_env("FAKE_CLAUDE_CHILD", "1")
-        .with_env(
-            "FAKE_CLAUDE_CHILD_PID_FILE",
-            child_pid_file.to_string_lossy(),
-        );
+    let cli = adapter(&log).with_env("FAKE_CLAUDE_CHILD", "1").with_env(
+        "FAKE_CLAUDE_CHILD_PID_FILE",
+        child_pid_file.to_string_lossy(),
+    );
     let (tx, mut rx) = mpsc::channel(64);
     cli.start_turn(ctx(dir.path(), None), tx)
         .await
@@ -939,7 +944,9 @@ async fn close_session_terminates_the_tracked_session_child() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if child_pid_file.exists()
-                && log_lines(&log).iter().any(|entry| entry.get("pid").is_some())
+                && log_lines(&log)
+                    .iter()
+                    .any(|entry| entry.get("pid").is_some())
             {
                 break;
             }
@@ -960,9 +967,7 @@ async fn close_session_terminates_the_tracked_session_child() {
     assert!(process_alive(&adapter_pid), "adapter pid should be alive");
     assert!(process_alive(&child_pid), "child pid should be alive");
 
-    cli.close_session(&session_id)
-        .await
-        .expect("close session");
+    cli.close_session(&session_id).await.expect("close session");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !process_alive(&adapter_pid) && !process_alive(&child_pid) {

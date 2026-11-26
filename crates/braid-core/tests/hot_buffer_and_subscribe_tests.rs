@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use braid_core::blob_store::BlobStore;
-use braid_core::runtime::event_bus::{thread_stream_id, EventBus};
+use braid_core::runtime::event_bus::{EventBus, thread_stream_id};
 use braid_core::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
 use braid_core::runtime::supervisor::ActiveRunSupervisor;
 use braid_core::storage::{Storage, StorageConfig};
@@ -226,11 +226,18 @@ async fn tool_output_above_256kb_spills_to_blob_with_preview() {
         ServerEvent::ToolProgress { progress, .. } => progress,
         other => panic!("expected ToolProgress, got {other:?}"),
     };
-    let digest = progress.blob_sha256.expect("large output must spill to a blob");
-    let preview = progress.output_preview.expect("spilled output keeps a preview");
+    let digest = progress
+        .blob_sha256
+        .expect("large output must spill to a blob");
+    let preview = progress
+        .output_preview
+        .expect("spilled output keeps a preview");
     assert!(preview.len() < 20 * KIB, "preview must stay under 20 KiB");
 
-    let stored = store.get(&digest).await.expect("blob should be retrievable");
+    let stored = store
+        .get(&digest)
+        .await
+        .expect("blob should be retrievable");
     assert_eq!(stored.len(), 300 * KIB, "blob keeps the full output");
     assert_eq!(stored, content.as_bytes());
 
@@ -264,9 +271,14 @@ async fn ten_megabyte_tool_output_never_exceeds_memory_cap() {
         .active_tools
         .first()
         .expect("tool should remain in the snapshot");
-    let digest = tool.blob_sha256.as_ref().expect("final tool must have a blob hash");
+    let digest = tool
+        .blob_sha256
+        .as_ref()
+        .expect("final tool must have a blob hash");
     assert!(
-        tool.output_preview.as_ref().is_some_and(|p| p.len() <= 64 * KIB),
+        tool.output_preview
+            .as_ref()
+            .is_some_and(|p| p.len() <= 64 * KIB),
         "preview must be no longer than 64 KiB"
     );
     store.get(digest).await.expect("blob should be retrievable");
@@ -306,8 +318,14 @@ async fn six_megabyte_text_stream_spills_and_keeps_64kb_window() {
         .expect("overflow must be spilled");
     assert!(snapshot.overflow_truncated, "overflow marker must be set");
     assert!(snapshot.approx_bytes as usize <= 4 * MIB);
-    let spilled = store.get(digest).await.expect("overflow blob should be readable");
-    assert!(spilled.len() >= 4 * MIB, "spilled text must cover the overflow");
+    let spilled = store
+        .get(digest)
+        .await
+        .expect("overflow blob should be readable");
+    assert!(
+        spilled.len() >= 4 * MIB,
+        "spilled text must cover the overflow"
+    );
 }
 
 #[tokio::test]
@@ -356,7 +374,9 @@ async fn checkpoints_are_due_after_five_seconds_and_after_tool_completion() {
     );
     let due = created + interval + margin;
     match buf.checkpoint_if_due(due).await.expect("checkpoint") {
-        Some(ServerEvent::Checkpoint { thread_id, turn_id, .. }) => {
+        Some(ServerEvent::Checkpoint {
+            thread_id, turn_id, ..
+        }) => {
             assert_eq!(thread_id, "t-1");
             assert_eq!(turn_id, "turn-1");
         }
@@ -396,7 +416,9 @@ async fn hot_snapshot_reports_turn_id_and_delta_seq() {
     let bus = EventBus::new();
     bus.register_buffer(std::sync::Arc::new(tokio::sync::Mutex::new(buf)));
 
-    let snapshot = bus.hot_snapshot("t-1").expect("snapshot should be available");
+    let snapshot = bus
+        .hot_snapshot("t-1")
+        .expect("snapshot should be available");
     assert_eq!(snapshot.turn_id, "turn-1");
     assert!(snapshot.delta_seq >= 1);
     assert!(snapshot.text.contains("hello"));
@@ -417,7 +439,9 @@ async fn subscribe_before_snapshot_replays_gap_and_dedupes() {
     let duplicate = EventEnvelope {
         seq: 2,
         stream_id: thread_stream_id("t-1"),
-        event: ServerEvent::ThreadResyncRequired { thread_id: "t-1".into() },
+        event: ServerEvent::ThreadResyncRequired {
+            thread_id: "t-1".into(),
+        },
     };
     let transient = EventEnvelope {
         seq: 0,
@@ -442,13 +466,26 @@ async fn subscribe_before_snapshot_replays_gap_and_dedupes() {
         .expect("subscription should open");
     assert_eq!(subscription.committed_seq, 2);
     let replayed: Vec<i64> = subscription.replay.iter().map(|e| e.seq).collect();
-    assert_eq!(replayed, vec![1, 2], "replay fills (last_seq, committed_seq]");
+    assert_eq!(
+        replayed,
+        vec![1, 2],
+        "replay fills (last_seq, committed_seq]"
+    );
     assert!(subscription.hot.is_some());
     assert!(subscription.approvals.is_empty());
 
-    assert!(!subscription.should_deliver(&duplicate), "committed frame is deduped");
-    assert!(!subscription.should_deliver(&transient), "hot delta is deduped");
-    let newer_committed = EventEnvelope { seq: 3, ..duplicate.clone() };
+    assert!(
+        !subscription.should_deliver(&duplicate),
+        "committed frame is deduped"
+    );
+    assert!(
+        !subscription.should_deliver(&transient),
+        "hot delta is deduped"
+    );
+    let newer_committed = EventEnvelope {
+        seq: 3,
+        ..duplicate.clone()
+    };
     assert!(subscription.should_deliver(&newer_committed));
     let newer_delta = EventEnvelope {
         seq: 0,
@@ -464,7 +501,10 @@ async fn subscribe_before_snapshot_replays_gap_and_dedupes() {
 
     assert_eq!(rx.try_recv().expect("first live frame"), duplicate);
     assert_eq!(rx.try_recv().expect("second live frame"), transient);
-    assert!(rx.try_recv().is_err(), "only two live frames were broadcast");
+    assert!(
+        rx.try_recv().is_err(),
+        "only two live frames were broadcast"
+    );
 }
 
 #[tokio::test]
@@ -491,7 +531,9 @@ async fn slow_consumer_lag_is_observable_for_resync() {
         bus.broadcast(EventEnvelope {
             seq,
             stream_id: thread_stream_id("t-1"),
-            event: ServerEvent::ThreadResyncRequired { thread_id: "t-1".into() },
+            event: ServerEvent::ThreadResyncRequired {
+                thread_id: "t-1".into(),
+            },
         });
     }
     assert!(
@@ -523,11 +565,16 @@ async fn blob_spill_is_content_addressed_and_retrievable() {
         }
     }
 
-    assert_eq!(hashes[0], hashes[1], "identical content must share one digest");
+    assert_eq!(
+        hashes[0], hashes[1],
+        "identical content must share one digest"
+    );
     let digest = &hashes[0];
     assert_eq!(digest.len(), 64, "digest must be 64 hex characters");
     assert!(
-        digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "digest must be lowercase hex"
     );
     assert_eq!(
@@ -612,9 +659,14 @@ async fn checkpoint_progress_summary_reports_sequence_bytes_and_tools() {
         .expect("checkpoint should be observable")
         .expect("a completed tool forces a checkpoint");
     match event {
-        ServerEvent::Checkpoint { progress_summary, .. } => {
+        ServerEvent::Checkpoint {
+            progress_summary, ..
+        } => {
             let summary = progress_summary.expect("progress summary must be present");
-            assert!(!summary.trim().is_empty(), "progress summary must be non-empty");
+            assert!(
+                !summary.trim().is_empty(),
+                "progress summary must be non-empty"
+            );
             assert!(
                 summary.contains(&delta_seq.to_string()),
                 "progress summary must mention delta sequence {delta_seq}: {summary}"
@@ -646,7 +698,9 @@ async fn tool_output_above_a_small_threshold_spills_with_head_tail_preview() {
     match event {
         ServerEvent::ToolProgress { progress, .. } => {
             let digest = progress.blob_sha256.expect("large output must spill");
-            let preview = progress.output_preview.expect("spilled output keeps a preview");
+            let preview = progress
+                .output_preview
+                .expect("spilled output keeps a preview");
             assert!(
                 preview.len() < content.len() / 4,
                 "preview must be much smaller than the original output"
@@ -690,7 +744,10 @@ async fn cumulative_text_spill_reconstructs_full_text_from_blob_and_window() {
         .overflow_blob_sha256
         .clone()
         .expect("overflow must spill to a blob");
-    let spilled = store.get(&digest).await.expect("overflow blob should be readable");
+    let spilled = store
+        .get(&digest)
+        .await
+        .expect("overflow blob should be readable");
     let mut reconstructed = String::new();
     reconstructed.push_str(std::str::from_utf8(&spilled).expect("spilled bytes are UTF-8"));
     reconstructed.push_str(&snapshot.text);
@@ -718,7 +775,9 @@ async fn terminal_getters_expose_buffered_outputs_and_tool_status() {
         buf.push_text(&chunk).await.expect("push should succeed");
         pushed.push_str(&chunk);
     }
-    buf.push_reasoning("thought").await.expect("push should succeed");
+    buf.push_reasoning("thought")
+        .await
+        .expect("push should succeed");
 
     let big = "t".repeat(16 * KIB);
     buf.tool_started("c", "Bash");
@@ -753,7 +812,11 @@ async fn terminal_getters_expose_buffered_outputs_and_tool_status() {
         .to_owned();
     let spilled = store.get(&overflow).await.expect("overflow blob readable");
     assert_eq!(
-        format!("{}{}", String::from_utf8(spilled).expect("utf8"), buf.assistant_text()),
+        format!(
+            "{}{}",
+            String::from_utf8(spilled).expect("utf8"),
+            buf.assistant_text()
+        ),
         pushed,
         "persistable outputs must reconstruct the full answer"
     );
@@ -838,7 +901,8 @@ async fn subscription_approvals_come_from_the_in_memory_mirror() {
         .await
         .expect("subscription should open");
     assert_eq!(
-        opened.approvals, vec![approval.clone()],
+        opened.approvals,
+        vec![approval.clone()],
         "the mirrored pending approval must be in the snapshot"
     );
     assert!(
@@ -865,7 +929,8 @@ async fn subscription_approvals_come_from_the_in_memory_mirror() {
         .await
         .expect("other subscription should open");
     assert_eq!(
-        other_opened.approvals, vec![other],
+        other_opened.approvals,
+        vec![other],
         "a thread sees only its own mirrored approvals"
     );
 }
@@ -875,7 +940,13 @@ async fn subscription_hot_snapshot_carries_the_buffer_base_sequence() {
     let dir = tempfile::tempdir().expect("temp dir");
     let storage = open_storage(dir.path()).await;
     let base_seq = 137;
-    let mut buf = buffer_with(dir.path(), "hot-base", "turn-base", base_seq, small_limits());
+    let mut buf = buffer_with(
+        dir.path(),
+        "hot-base",
+        "turn-base",
+        base_seq,
+        small_limits(),
+    );
     buf.push_text("hello").await.expect("push should succeed");
     let bus = EventBus::new();
     bus.register_buffer(std::sync::Arc::new(tokio::sync::Mutex::new(buf)));
@@ -884,7 +955,9 @@ async fn subscription_hot_snapshot_carries_the_buffer_base_sequence() {
         .open_subscription(&storage, "hot-base", 0)
         .await
         .expect("subscription should open");
-    let hot = subscription.hot.expect("registered buffer must be snapshotted");
+    let hot = subscription
+        .hot
+        .expect("registered buffer must be snapshotted");
     assert_eq!(
         hot.base_seq, base_seq,
         "the hot snapshot must carry the buffer's base sequence"
@@ -912,7 +985,10 @@ async fn reconciliation_before_warm_up_leaves_no_orphan_approvals() {
         .await
         .expect("subscription should open");
     assert!(
-        !subscription.approvals.iter().any(|a| a.approval_id == orphan_a),
+        !subscription
+            .approvals
+            .iter()
+            .any(|a| a.approval_id == orphan_a),
         "an orphan cancelled during reconciliation must not appear in a snapshot"
     );
     assert!(
@@ -928,7 +1004,9 @@ async fn reconciliation_before_warm_up_leaves_no_orphan_approvals() {
         "reconciliation must cancel the persisted approval"
     );
     assert!(
-        bus.pending_approvals("orphan-B").iter().all(|a| a.approval_id != orphan_b),
+        bus.pending_approvals("orphan-B")
+            .iter()
+            .all(|a| a.approval_id != orphan_b),
         "an unrelated thread's cancelled approval must not be mirrored"
     );
     assert!(
@@ -969,5 +1047,9 @@ async fn lagged_raw_receiver_recovers_by_replaying_all_committed_events() {
         "replay must restore every committed event exactly once and in order"
     );
     let seqs: Vec<i64> = recovered.replay.iter().map(|e| e.seq).collect();
-    assert_eq!(seqs, vec![1, 2, 3, 4, 5], "no gaps, duplicates or reordering");
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3, 4, 5],
+        "no gaps, duplicates or reordering"
+    );
 }

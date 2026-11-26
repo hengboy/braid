@@ -77,11 +77,7 @@ fn context(dir: &Path, turn: &str, extra_env: Vec<(String, String)>) -> TurnCont
 }
 
 /// The expected public builder takes `(streaming, reasoning, tool_running)` in that order.
-fn adapter(
-    streaming: Duration,
-    reasoning: Duration,
-    tool_running: Duration,
-) -> ClaudeCliAdapter {
+fn adapter(streaming: Duration, reasoning: Duration, tool_running: Duration) -> ClaudeCliAdapter {
     ClaudeCliAdapter::with_command("node", vec![fixture().to_string_lossy().into_owned()])
         .with_watchdog_timeouts(streaming, reasoning, tool_running)
 }
@@ -462,9 +458,9 @@ async fn idle_reaper_reaps_only_completed_children() {
     tokio::time::timeout(HARNESS, async {
         while session.is_none() || !approving {
             match rx_active.recv().await {
-                Some(NormalizedAgentEvent::TurnStarted { provider_session_id }) => {
-                    session = provider_session_id
-                }
+                Some(NormalizedAgentEvent::TurnStarted {
+                    provider_session_id,
+                }) => session = provider_session_id,
                 Some(NormalizedAgentEvent::ApprovalRequested { .. }) => approving = true,
                 Some(_) => {}
                 None => panic!("active turn stream closed"),
@@ -481,10 +477,7 @@ async fn idle_reaper_reaps_only_completed_children() {
         wait_gone(&idle_pid, Duration::from_secs(3)).await,
         "completed idle child should be reaped"
     );
-    assert!(
-        alive(&active_pid),
-        "active turn's child must not be reaped"
-    );
+    assert!(alive(&active_pid), "active turn's child must not be reaped");
 
     cli.close_session(&session.expect("active session"))
         .await
@@ -510,9 +503,9 @@ async fn explicit_close_terminates_a_completed_child_without_waiting_for_idle_re
     tokio::time::timeout(HARNESS, async {
         loop {
             match rx.recv().await {
-                Some(NormalizedAgentEvent::TurnStarted { provider_session_id }) => {
-                    session = provider_session_id
-                }
+                Some(NormalizedAgentEvent::TurnStarted {
+                    provider_session_id,
+                }) => session = provider_session_id,
                 Some(event) if is_terminal(&event) => break,
                 Some(_) => {}
                 None => panic!("event stream closed before completion"),
@@ -522,7 +515,10 @@ async fn explicit_close_terminates_a_completed_child_without_waiting_for_idle_re
     .await
     .expect("turn should complete");
     let pid = logged_pid(&dir, "close");
-    assert!(alive(&pid), "completed child should stay alive before close");
+    assert!(
+        alive(&pid),
+        "completed child should stay alive before close"
+    );
 
     cli.close_session(&session.expect("completed session"))
         .await
@@ -579,7 +575,10 @@ async fn cancel_reaps_a_grandchild_that_the_fixture_never_kills() {
         .trim()
         .to_owned();
     let leader = logged_pid(&dir, "tree");
-    assert!(alive(&leader) && alive(&grandchild), "tree should be live before cancel");
+    assert!(
+        alive(&leader) && alive(&grandchild),
+        "tree should be live before cancel"
+    );
 
     cli.cancel(&handle).await.expect("cancel turn");
     assert!(

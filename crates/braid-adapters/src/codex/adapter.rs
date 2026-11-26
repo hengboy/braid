@@ -300,7 +300,11 @@ async fn exchange_request(
     method: &str,
     params: Value,
 ) -> Result<Value, AdapterError> {
-    process::write_frame(stdin, &protocol::request(ONESHOT_REQUEST_ID, method, params)).await?;
+    process::write_frame(
+        stdin,
+        &protocol::request(ONESHOT_REQUEST_ID, method, params),
+    )
+    .await?;
     protocol::await_response(stdout, ONESHOT_REQUEST_ID).await
 }
 

@@ -199,7 +199,11 @@ impl ActiveRunSupervisor {
                                     )
                                     .await
                             }
-                            _ => adapter.respond_approval(&handle, &request_id, decision).await,
+                            _ => {
+                                adapter
+                                    .respond_approval(&handle, &request_id, decision)
+                                    .await
+                            }
                         };
                         if let Err(error) = result {
                             tracing::warn!(

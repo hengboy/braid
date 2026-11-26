@@ -664,4 +664,3 @@ pub async fn fail_on_closed_stream(
         .await;
     process.terminate().await;
 }
-

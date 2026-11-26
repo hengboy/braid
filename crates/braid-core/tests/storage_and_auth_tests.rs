@@ -21,7 +21,9 @@ fn config(dir: &Path) -> StorageConfig {
 }
 
 async fn open_storage(dir: &Path) -> Storage {
-    Storage::open(config(dir)).await.expect("storage should open")
+    Storage::open(config(dir))
+        .await
+        .expect("storage should open")
 }
 
 #[tokio::test]
@@ -72,7 +74,10 @@ async fn schema_has_twelve_tables_and_indexes() {
         "auth_tokens",
         "outbox_effects",
     ] {
-        assert!(tables.iter().any(|name| name == table), "missing table {table}");
+        assert!(
+            tables.iter().any(|name| name == table),
+            "missing table {table}"
+        );
     }
 
     let indexes = storage
@@ -91,7 +96,10 @@ async fn schema_has_twelve_tables_and_indexes() {
         "idx_attachments_sha",
         "idx_outbox_pending",
     ] {
-        assert!(indexes.iter().any(|name| name == index), "missing index {index}");
+        assert!(
+            indexes.iter().any(|name| name == index),
+            "missing index {index}"
+        );
     }
 }
 
@@ -255,7 +263,8 @@ async fn host_identity_is_stable_uuid_v7_with_private_file() {
     assert_eq!(first.host_id, second.host_id, "host id must be stable");
     assert_eq!(first.host_id.len(), 36);
     assert_eq!(
-        first.host_id.as_bytes()[14], b'7',
+        first.host_id.as_bytes()[14],
+        b'7',
         "host id must carry the UUIDv7 version nibble"
     );
     assert!(!first.display_name.is_empty());
@@ -293,7 +302,10 @@ async fn blob_store_round_trips_and_deduplicates() {
 
     let path = store.path_for(&sha).expect("blob path");
     assert!(path.exists(), "blob file must be present");
-    assert_eq!(path.file_name().and_then(|s| s.to_str()), Some(sha.as_str()));
+    assert_eq!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some(sha.as_str())
+    );
     let copies = std::fs::read_dir(path.parent().expect("blob parent"))
         .expect("blob directory")
         .filter_map(Result::ok)
@@ -313,8 +325,14 @@ async fn blob_store_rejects_invalid_hashes_before_io() {
     let short = "a".repeat(63);
     let upper = "A".repeat(64);
     for bad in ["../etc/passwd", "ABC123", short.as_str(), upper.as_str()] {
-        let err = store.get(bad).await.expect_err("invalid hash must be rejected");
-        assert!(matches!(err, CoreError::InvalidHash), "hash {bad} must be InvalidHash");
+        let err = store
+            .get(bad)
+            .await
+            .expect_err("invalid hash must be rejected");
+        assert!(
+            matches!(err, CoreError::InvalidHash),
+            "hash {bad} must be InvalidHash"
+        );
     }
 
     let missing = "0".repeat(64);
@@ -493,11 +511,8 @@ async fn invalid_tokens_never_block_on_the_write_pool() {
         .await
         .expect("pin the single writer connection");
 
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(2),
-        service.verify("not-a-real-token"),
-    )
-    .await;
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(2), service.verify("not-a-real-token")).await;
     assert!(
         outcome.is_ok(),
         "invalid token verification must not block on the write pool"
@@ -692,7 +707,11 @@ async fn pairing_codes_are_burned_across_process_instances() {
         .await
         .expect("redeem via second instance");
     assert!(
-        service.verify(&token).await.expect("verify token").is_some(),
+        service
+            .verify(&token)
+            .await
+            .expect("verify token")
+            .is_some(),
         "cross-instance redemption must issue a valid token"
     );
 
@@ -741,7 +760,11 @@ async fn five_invalid_pairing_attempts_trigger_exponential_cooldown() {
         .await
         .expect("redeem after cooldown elapsed");
     assert!(
-        service.verify(&token).await.expect("verify token").is_some(),
+        service
+            .verify(&token)
+            .await
+            .expect("verify token")
+            .is_some(),
         "post-cooldown token must verify"
     );
 }
@@ -1017,7 +1040,10 @@ async fn completed_turn_outputs_round_trip_through_get_and_list() {
         fetched.assistant_blob_sha256.as_deref(),
         Some(blob_sha.as_str())
     );
-    assert_eq!(fetched.checkpoint_id.as_deref(), Some("checkpoint-outputs-42"));
+    assert_eq!(
+        fetched.checkpoint_id.as_deref(),
+        Some("checkpoint-outputs-42")
+    );
     assert_eq!(fetched.tool_calls, tool_calls);
 
     let listed = storage.list_turns(thread_id).await.expect("list turns");
@@ -1098,7 +1124,10 @@ async fn list_queries_return_complete_rows_with_quoted_ids() {
     insert_project_row(&storage, "alpha-project", "Alpha", base + 5_000).await;
 
     let projects = storage.list_projects().await.expect("list projects");
-    let ids: Vec<&str> = projects.iter().map(|project| project.project_id.as_str()).collect();
+    let ids: Vec<&str> = projects
+        .iter()
+        .map(|project| project.project_id.as_str())
+        .collect();
     assert_eq!(ids, vec![project_a, project_b, "alpha-project"]);
     assert_eq!(projects[0].name, "O'Brien");
     assert_eq!(projects[0].root_path, format!("/repos/{project_a}"));
@@ -1135,7 +1164,11 @@ async fn list_queries_return_complete_rows_with_quoted_ids() {
         .list_threads(project_a)
         .await
         .expect("list project threads");
-    assert_eq!(threads.len(), 1, "only the quoted project's thread is returned");
+    assert_eq!(
+        threads.len(),
+        1,
+        "only the quoted project's thread is returned"
+    );
     let thread = &threads[0];
     let expected_session = format!("session-{thread_a}");
     assert_eq!(thread.thread_id, thread_a);
@@ -1144,7 +1177,10 @@ async fn list_queries_return_complete_rows_with_quoted_ids() {
     assert_eq!(thread.title, "O'Brien thread");
     assert_eq!(thread.status, ThreadStatus::Idle);
     assert_eq!(thread.provider, "claude");
-    assert_eq!(thread.provider_session_id.as_deref(), Some(expected_session.as_str()));
+    assert_eq!(
+        thread.provider_session_id.as_deref(),
+        Some(expected_session.as_str())
+    );
     assert_eq!(thread.model, "claude-sonnet-4");
     assert_eq!(thread.reasoning_effort.as_deref(), Some("high"));
     assert_eq!(thread.permission_mode, PermissionMode::Supervised);
@@ -1205,7 +1241,10 @@ async fn list_queries_return_complete_rows_with_quoted_ids() {
         turn.reasoning_summary.as_deref(),
         Some("Parameterized lookup confirmed")
     );
-    assert_eq!(turn.assistant_blob_sha256.as_deref(), Some(blob_sha.as_str()));
+    assert_eq!(
+        turn.assistant_blob_sha256.as_deref(),
+        Some(blob_sha.as_str())
+    );
     assert_eq!(turn.checkpoint_id.as_deref(), Some("checkpoint-list-7"));
     assert_eq!(turn.tool_calls.len(), 1);
     assert_eq!(turn.tool_calls[0].name, "grep");

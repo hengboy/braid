@@ -9,7 +9,9 @@ use axum::Json;
 use axum::extract::{Path, State};
 use braid_protocol::domain::Project;
 use braid_protocol::error::ErrorCode;
-use braid_protocol::http::{CreateProjectRequest, ProjectsResponse, ThreadsResponse, TurnsResponse};
+use braid_protocol::http::{
+    CreateProjectRequest, ProjectsResponse, ThreadsResponse, TurnsResponse,
+};
 
 use crate::router::ApiError;
 use crate::state::ServerState;

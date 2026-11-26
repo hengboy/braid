@@ -236,7 +236,10 @@ async fn handle_request(
             };
             let command_id = client_command_id.unwrap_or_else(next_command_id);
             let span = tracing::info_span!("rpc_command", correlation_id = %command_id);
-            let envelope = CommandEnvelope { command_id, command };
+            let envelope = CommandEnvelope {
+                command_id,
+                command,
+            };
             let _guard = gate.lock().await;
             let frame = match state.runtime.submit(envelope).instrument(span).await {
                 Ok(response) => success(id, json!(response)),
