@@ -141,7 +141,7 @@
     {
       "id": "core-runtime",
       "name": "Host core storage and turn runtime",
-      "aliases": ["core-runtime", "braid-core", "runtime", "storage", "orchestrator", "hot-buffer", "outbox"],
+      "aliases": ["core-runtime", "braid-core", "runtime", "storage", "host-config", "orchestrator", "hot-buffer", "outbox"],
       "module_root": "core-runtime",
       "entries": ["crates/braid-core/src/lib.rs"],
       "symbols": [
@@ -154,6 +154,12 @@
         {
           "file": "crates/braid-core/src/auth.rs",
           "name": "TokenService",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/config.rs",
+          "name": "HostConfig",
           "kind": "struct",
           "visibility": "public"
         },
@@ -195,9 +201,12 @@
         }
       ],
       "related_files": [
+        "crates/braid-core/build.rs",
         "crates/braid-core/migrations/0001_initial_schema.sql",
+        "crates/braid-core/migrations/0002_turn_outputs.sql",
         "crates/braid-core/src/auth.rs",
         "crates/braid-core/src/blob_store.rs",
+        "crates/braid-core/src/config.rs",
         "crates/braid-core/src/host_identity.rs",
         "crates/braid-core/src/ports.rs",
         "crates/braid-core/src/runtime/approval_router.rs",
@@ -218,11 +227,14 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision and bounded hot state.",
+      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs and bounded hot state.",
       "read_scope": [
+        "crates/braid-core/build.rs",
         "crates/braid-core/migrations/0001_initial_schema.sql",
+        "crates/braid-core/migrations/0002_turn_outputs.sql",
         "crates/braid-core/src/auth.rs",
         "crates/braid-core/src/blob_store.rs",
+        "crates/braid-core/src/config.rs",
         "crates/braid-core/src/host_identity.rs",
         "crates/braid-core/src/lib.rs",
         "crates/braid-core/src/ports.rs",
@@ -265,6 +277,18 @@
           "name": "ClaudeCliAdapter",
           "kind": "struct",
           "visibility": "public"
+        },
+        {
+          "file": "crates/braid-adapters/src/process.rs",
+          "name": "WatchdogTimeouts",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-adapters/src/process.rs",
+          "name": "ActivityStage",
+          "kind": "enum",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -279,12 +303,13 @@
       "tests": [
         "crates/braid-adapters/tests/claude_cli_adapter_tests.rs",
         "crates/braid-adapters/tests/codex_adapter_tests.rs",
-        "crates/braid-adapters/tests/live_cli_smoke.rs"
+        "crates/braid-adapters/tests/live_cli_smoke.rs",
+        "crates/braid-adapters/tests/process_and_watchdog_tests.rs"
       ],
       "depends_on": ["protocol", "core-runtime"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Drives Codex app-server and Claude Code stream-json over stdio and normalises their events for the runtime.",
+      "responsibility": "Drives Codex app-server and Claude Code stream-json over stdio, supervises subprocesses with a staged watchdog and normalises their events for the runtime.",
       "read_scope": [
         "crates/braid-adapters/src/claude_cli/adapter.rs",
         "crates/braid-adapters/src/claude_cli/protocol.rs",
@@ -296,7 +321,8 @@
         "crates/braid-adapters/src/registry.rs",
         "crates/braid-adapters/tests/claude_cli_adapter_tests.rs",
         "crates/braid-adapters/tests/codex_adapter_tests.rs",
-        "crates/braid-adapters/tests/live_cli_smoke.rs"
+        "crates/braid-adapters/tests/live_cli_smoke.rs",
+        "crates/braid-adapters/tests/process_and_watchdog_tests.rs"
       ],
       "shared_entry": false
     },
@@ -346,7 +372,7 @@
       "depends_on": ["protocol", "core-runtime", "adapters"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Serves the wire protocol without owning state, and enforces Origin, subprotocol token, pairing and fail-closed binding rules.",
+      "responsibility": "Serves the wire protocol without owning state, and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
       "read_scope": [
         "crates/braid-server/src/api_auth.rs",
         "crates/braid-server/src/api_blobs.rs",
@@ -415,12 +441,19 @@
           "name": "KeyringSecretStore",
           "kind": "struct",
           "visibility": "public"
+        },
+        {
+          "file": "src-tauri/src/logging.rs",
+          "name": "init_for_data_dir",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
         "src-tauri/build.rs",
         "src-tauri/capabilities/default.json",
         "src-tauri/src/commands/mod.rs",
+        "src-tauri/src/logging.rs",
         "src-tauri/src/main.rs",
         "src-tauri/src/secret.rs",
         "src-tauri/tauri.conf.json"
@@ -435,6 +468,7 @@
         "src-tauri/capabilities/default.json",
         "src-tauri/src/commands/mod.rs",
         "src-tauri/src/lib.rs",
+        "src-tauri/src/logging.rs",
         "src-tauri/src/main.rs",
         "src-tauri/src/secret.rs",
         "src-tauri/tests/ipc_and_embedded_host_tests.rs",
@@ -524,6 +558,8 @@
       "related_files": [
         "src/app/App.tsx",
         "src/app/providers.tsx",
+        "src/components/ui/checkbox.tsx",
+        "src/components/ui/dialog.tsx",
         "src/features/host-status/HostHeader.tsx",
         "src/features/pairing/PairDialog.tsx",
         "src/features/projects/ProjectSidebar.tsx",
@@ -534,15 +570,18 @@
         "src/platform/types.ts",
         "src/platform/web-adapter.ts"
       ],
-      "tests": ["src/__tests__/app-flow.test.tsx"],
+      "tests": ["scripts/verify-browser-e2e.js", "src/__tests__/app-flow.test.tsx"],
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
       "responsibility": "Renders projects, threads, streaming turns and approval cards, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
+        "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
         "src/app/App.tsx",
         "src/app/providers.tsx",
+        "src/components/ui/checkbox.tsx",
+        "src/components/ui/dialog.tsx",
         "src/features/host-status/HostHeader.tsx",
         "src/features/pairing/PairDialog.tsx",
         "src/features/projects/ProjectSidebar.tsx",
