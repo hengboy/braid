@@ -165,6 +165,7 @@ impl ActiveRunSupervisor {
         let forward_adapter = adapter;
         let buffer_for_task = buffer;
         let forwarder = tokio::spawn(async move {
+            let mut terminated = false;
             while let Some(event) = received.recv().await {
                 let approval_request = match &event {
                     NormalizedAgentEvent::ApprovalRequested {
@@ -219,12 +220,18 @@ impl ActiveRunSupervisor {
                 );
                 sink.agent_event(forward_turn.clone(), event).await;
                 if terminal {
+                    terminated = true;
                     break;
                 }
             }
-            if let Some(current) = bus.buffer_for(&forward_thread) {
-                if Arc::ptr_eq(&current, &buffer_for_task) {
-                    bus.remove_buffer(&forward_thread);
+            // A terminal event is persisted together with the buffer contents it describes, so the
+            // runtime releases that buffer after its own transaction commits. Only a stream that
+            // ends without a terminal event has nobody else to release it.
+            if !terminated {
+                if let Some(current) = bus.buffer_for(&forward_thread) {
+                    if Arc::ptr_eq(&current, &buffer_for_task) {
+                        bus.remove_buffer(&forward_thread);
+                    }
                 }
             }
             lock(&runs).remove(&forward_turn);

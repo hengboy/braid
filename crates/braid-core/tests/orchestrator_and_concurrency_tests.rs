@@ -1929,3 +1929,520 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
     assert!(tool.provider.user_input_answers().is_empty());
     tool.handle.shutdown().await;
 }
+
+// AC-006 / AC-002 terminal cleanup: a turn that buffered partial output and pended an approval
+// must, on cancel, provider failure and auth abort, persist that output, cancel the approval, clear
+// the in-memory waiter and hot buffer, and emit the full cleanup event set in one committed batch.
+const PARTIAL_TEXT: &str = "partial answer preserved across terminal cleanup";
+const TOOL_CALL_ID: &str = "call-cleanup";
+const REQUEST_ID: &str = "req-cleanup";
+
+fn buffered_cleanup_events() -> Vec<NormalizedAgentEvent> {
+    vec![
+        NormalizedAgentEvent::ToolStarted {
+            tool_call_id: TOOL_CALL_ID.to_owned(),
+            name: "Bash".to_owned(),
+            input: json!({}),
+        },
+        NormalizedAgentEvent::ToolOutput {
+            tool_call_id: TOOL_CALL_ID.to_owned(),
+            chunk: "ls output".to_owned(),
+        },
+        NormalizedAgentEvent::TextDelta {
+            text: PARTIAL_TEXT.to_owned(),
+        },
+        NormalizedAgentEvent::ApprovalRequested {
+            request_id: REQUEST_ID.to_owned(),
+            kind: ApprovalKind::ToolApproval,
+            request: ApprovalRequest {
+                tool_name: Some("Bash".to_owned()),
+                command: Some("ls".to_owned()),
+                payload: json!({}),
+            },
+        },
+    ]
+}
+
+fn buffered_cleanup_script() -> MockTurnScript {
+    MockTurnScript {
+        events: buffered_cleanup_events(),
+        await_approval: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    }
+}
+
+async fn committed_event_types(storage: &Storage, thread_id: &str) -> Vec<String> {
+    storage
+        .read_string_column(&format!(
+            "SELECT event_type FROM events WHERE stream_id = 'thread:{thread_id}' ORDER BY seq"
+        ))
+        .await
+        .expect("committed event types")
+}
+
+async fn committed_payloads(storage: &Storage, thread_id: &str, event_type: &str) -> Vec<Value> {
+    storage
+        .read_string_column(&format!(
+            "SELECT payload_json FROM events WHERE stream_id = 'thread:{thread_id}' \
+             AND event_type = '{event_type}' ORDER BY seq"
+        ))
+        .await
+        .expect("committed event payloads")
+        .iter()
+        .map(|raw| serde_json::from_str::<Value>(raw).expect("committed event json"))
+        .collect()
+}
+
+async fn wait_for_pending(storage: &Storage, thread_id: &str) -> Approval {
+    let wait_storage = storage.clone();
+    let wait_tid = thread_id.to_owned();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let tid = wait_tid.clone();
+            async move { pending_approvals(&storage, &tid).await.len() == 1 }
+        })
+        .await,
+        "one approval must pend before the terminal transition"
+    );
+    pending_approvals(storage, thread_id).await.remove(0)
+}
+
+// Test-local adapter double: keep the provider event sender so the test can inject a terminal
+// event only after it has observed the approval row as pending. The queued script still streams the
+// buffered tool and text events and pauses on the approval, exactly like the real provider path.
+struct DrivingProvider {
+    inner: Arc<MockProvider>,
+    sender: Mutex<Option<mpsc::Sender<NormalizedAgentEvent>>>,
+}
+
+impl DrivingProvider {
+    fn new(capabilities: ProviderCapabilities) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(MockProvider::new("codex", capabilities)),
+            sender: Mutex::new(None),
+        })
+    }
+
+    fn queue_turn(&self, script: MockTurnScript) {
+        self.inner.queue_turn(script);
+    }
+
+    fn approval_decisions(&self) -> Vec<ApprovalDecision> {
+        self.inner.approval_decisions()
+    }
+
+    async fn emit(&self, event: NormalizedAgentEvent) {
+        let sender = self
+            .sender
+            .lock()
+            .expect("sender lock")
+            .clone()
+            .expect("turn event sender captured by start_turn");
+        sender.send(event).await.expect("provider event accepted");
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderAdapter for DrivingProvider {
+    fn provider_id(&self) -> &'static str {
+        self.inner.provider_id()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        self.inner.probe_health().await
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        self.inner.list_models().await
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        *self.sender.lock().expect("sender lock") = Some(tx.clone());
+        self.inner.start_turn(ctx, tx).await
+    }
+
+    async fn steer_turn(
+        &self,
+        handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        self.inner.steer_turn(handle, input).await
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        self.inner.cancel(handle).await
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        self.inner.respond_approval(handle, request_id, decision).await
+    }
+
+    async fn respond_user_input(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        self.inner.respond_user_input(handle, request_id, answers).await
+    }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        self.inner.fork_session(session_id).await
+    }
+
+    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
+        self.inner.rewind(session_id, checkpoint_id).await
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        self.inner.close_session(session_id).await
+    }
+}
+
+struct DrivingRegistry {
+    provider: Arc<DrivingProvider>,
+}
+
+impl ProviderRegistry for DrivingRegistry {
+    fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        (provider_id == self.provider.provider_id())
+            .then(|| self.provider.clone() as Arc<dyn ProviderAdapter>)
+    }
+
+    fn summaries(&self) -> Vec<ProviderSummary> {
+        Vec::new()
+    }
+}
+
+struct CleanupRig {
+    _dir: tempfile::TempDir,
+    storage: Storage,
+    handle: RuntimeHandle,
+    provider: Arc<DrivingProvider>,
+    tid: String,
+}
+
+impl CleanupRig {
+    async fn new(script: MockTurnScript) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let provider = DrivingProvider::new(supervised_caps());
+        provider.queue_turn(script);
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(DrivingRegistry {
+            provider: provider.clone(),
+        });
+        let storage = open_storage(dir.path()).await;
+        let blobs = BlobStore::new(dir.path().join("blobs"));
+        let handle = Runtime::spawn(storage.clone(), registry, blobs, RuntimeConfig::default())
+            .await
+            .expect("runtime should spawn");
+        let pid = project(&storage).await;
+        let tid = create_thread(
+            &handle,
+            "cleanup-thread-create",
+            &pid,
+            "codex",
+            PermissionMode::Supervised,
+            InteractionMode::Normal,
+        )
+        .await;
+        Self {
+            _dir: dir,
+            storage,
+            handle,
+            provider,
+            tid,
+        }
+    }
+
+    async fn submit(&self, id: &str, command: Command) -> CommandResponse {
+        self.handle.submit(envelope(id, command)).await.expect("submit")
+    }
+
+    async fn send(&self, id: &str) -> String {
+        let response = self.submit(
+            id,
+            message(
+                &self.tid,
+                "run a command",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        response.data["turn_id"].as_str().expect("turn id").to_owned()
+    }
+
+    async fn approval(&self) -> Approval {
+        wait_for_pending(&self.storage, &self.tid).await
+    }
+
+    async fn wait_turn(&self, turn_id: &str, expected: TurnStatus) {
+        let storage = self.storage.clone();
+        let turn_id = turn_id.to_owned();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { turn_status(&storage, &turn_id).await == Some(expected) }
+            })
+            .await,
+            "turn must reach the terminal state"
+        );
+    }
+}
+
+async fn assert_terminal_cleanup(
+    storage: &Storage,
+    handle: &RuntimeHandle,
+    thread_id: &str,
+    turn_id: &str,
+    approval_id: &str,
+    expected: TurnStatus,
+) {
+    let turn = storage
+        .get_turn(turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(turn.status, expected, "turn reached the wrong terminal status");
+    let persisted = turn
+        .assistant_message
+        .as_deref()
+        .expect("buffered partial text must be persisted");
+    assert!(!persisted.is_empty() && persisted.contains(PARTIAL_TEXT));
+    assert!(
+        turn.tool_calls
+            .iter()
+            .any(|call| call.tool_call_id == TOOL_CALL_ID && call.name == "Bash"),
+        "the emitted tool must be persisted in the terminal turn"
+    );
+    assert!(turn.finished_at.is_some(), "terminal turn must record finished_at");
+
+    let types = committed_event_types(storage, thread_id).await;
+    for required in ["turn_updated", "approval_resolved", "thread_updated", "queue_changed"] {
+        assert!(
+            types.iter().any(|event_type| event_type == required),
+            "committed stream must contain {required}"
+        );
+    }
+    assert!(
+        committed_payloads(storage, thread_id, "turn_updated")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["turn"]["turn_id"].as_str() == Some(turn_id)
+                    && payload["turn"]["assistant_message"].as_str() == Some(persisted)
+                    && payload["turn"]["status"].as_str() == Some(expected.as_str())
+            }),
+        "turn_updated must carry the persisted buffered output"
+    );
+    assert!(
+        committed_payloads(storage, thread_id, "approval_resolved")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["approval"]["approval_id"].as_str() == Some(approval_id)
+                    && payload["approval"]["status"].as_str() == Some("cancelled")
+            }),
+        "approval_resolved must carry the cancelled approval"
+    );
+    assert!(
+        committed_payloads(storage, thread_id, "queue_changed")
+            .await
+            .iter()
+            .any(|payload| payload["queue_held"].as_bool() == Some(true)),
+        "queue_changed must report the held queue"
+    );
+
+    assert_eq!(
+        storage
+            .get_approval(approval_id)
+            .await
+            .expect("approval lookup")
+            .expect("approval exists")
+            .status,
+        ApprovalStatus::Cancelled
+    );
+    assert!(pending_approvals(storage, thread_id).await.is_empty());
+    let request_id = approval_id
+        .split_once(':')
+        .map(|(_, request)| request)
+        .unwrap_or(approval_id);
+    assert!(
+        !handle.approval_router().is_pending(approval_id)
+            && !handle.approval_router().is_pending(request_id),
+        "no approval waiter may survive the terminal transition"
+    );
+    assert!(
+        handle.bus().buffer_for(thread_id).is_none(),
+        "the hot buffer must be released"
+    );
+    assert!(
+        storage
+            .get_thread(thread_id)
+            .await
+            .expect("thread lookup")
+            .expect("thread exists")
+            .queue_held,
+        "the thread queue must be held"
+    );
+}
+
+#[tokio::test]
+async fn cancel_of_waiting_approval_turn_persists_output_and_releases_waiters() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("cleanup-cancel-submit").await;
+    let approval = rig.approval().await;
+    assert_eq!(
+        turn_status(&rig.storage, &turn_id).await,
+        Some(TurnStatus::WaitingApproval),
+        "the turn must be awaiting the approval before cancellation"
+    );
+
+    let cancelled = rig
+        .submit(
+            "cleanup-cancel",
+            Command::TurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: true,
+            },
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+
+    assert_terminal_cleanup(
+        &rig.storage,
+        &rig.handle,
+        &rig.tid,
+        &turn_id,
+        &approval.approval_id,
+        TurnStatus::Cancelled,
+    )
+    .await;
+
+    let late = rig
+        .submit(
+            "cleanup-cancel-late-respond",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: None,
+            },
+        )
+        .await;
+    assert_eq!(late.status, CommandStatus::AlreadyAccepted);
+    assert!(
+        rig.provider.approval_decisions().is_empty(),
+        "a late response must not reach the provider"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_waiting_approval_turn_persists_output_and_releases_waiters() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("cleanup-fail-submit").await;
+    let approval = rig.approval().await;
+
+    rig.provider
+        .emit(NormalizedAgentEvent::TurnFailed {
+            error_code: "provider_error".to_owned(),
+            message: "boom".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+
+    assert_terminal_cleanup(
+        &rig.storage,
+        &rig.handle,
+        &rig.tid,
+        &turn_id,
+        &approval.approval_id,
+        TurnStatus::Failed,
+    )
+    .await;
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_aborted_waiting_approval_turn_persists_output_and_releases_waiters() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("cleanup-auth-submit").await;
+    let approval = rig.approval().await;
+
+    rig.provider
+        .emit(NormalizedAgentEvent::AuthRequired {
+            message: "login expired".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+    let storage = rig.storage.clone();
+    let tid = rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::AuthRequired)
+            }
+        })
+        .await,
+        "auth abort must move the thread to auth_required"
+    );
+
+    assert_terminal_cleanup(
+        &rig.storage,
+        &rig.handle,
+        &rig.tid,
+        &turn_id,
+        &approval.approval_id,
+        TurnStatus::Failed,
+    )
+    .await;
+    assert_eq!(
+        rig.storage
+            .get_turn(&turn_id)
+            .await
+            .expect("turn lookup")
+            .expect("turn exists")
+            .error_code
+            .as_deref(),
+        Some("auth_required")
+    );
+    let types = committed_event_types(&rig.storage, &rig.tid).await;
+    assert!(types.iter().any(|event_type| event_type == "auth_required"));
+    assert!(types.iter().any(|event_type| event_type == "activity"));
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "activity")
+            .await
+            .iter()
+            .any(|payload| payload["activity"]["kind"].as_str() == Some("auth_required"))
+    );
+    rig.handle.shutdown().await;
+}

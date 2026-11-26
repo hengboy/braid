@@ -59,6 +59,7 @@ pub struct EventBus {
     sender: broadcast::Sender<EventEnvelope>,
     committed: Arc<Mutex<HashMap<String, i64>>>,
     buffers: Arc<Mutex<HashMap<String, BufferHandle>>>,
+    pending_approvals: Arc<Mutex<HashMap<String, Vec<Approval>>>>,
 }
 
 impl Default for EventBus {
@@ -80,6 +81,7 @@ impl EventBus {
             sender,
             committed: Arc::new(Mutex::new(HashMap::new())),
             buffers: Arc::new(Mutex::new(HashMap::new())),
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -137,6 +139,55 @@ impl EventBus {
         self.buffers().remove(thread_id);
     }
 
+    /// Mirror a newly pending approval so a subscription can list it without touching storage.
+    ///
+    /// The orchestrator, as the single writer, calls this only after the approval row committed; a
+    /// repeat of the same approval identifier replaces the mirrored value rather than duplicating
+    /// it.
+    pub fn insert_pending_approval(&self, approval: &Approval) {
+        let mut pending = self.pending_approval_map();
+        let entries = pending
+            .entry(approval.thread_id.clone())
+            .or_insert_with(Vec::new);
+        match entries
+            .iter_mut()
+            .find(|existing| existing.approval_id == approval.approval_id)
+        {
+            Some(existing) => *existing = approval.clone(),
+            None => entries.push(approval.clone()),
+        }
+    }
+
+    /// Forget approvals of a thread that are no longer pending.
+    ///
+    /// Removal is synchronous and happens before a terminal transition releases the turn, so a
+    /// subscription that opens afterwards can never see an approval the runtime has already
+    /// cancelled or resolved.
+    pub fn remove_pending_approvals(&self, thread_id: &str, approval_ids: &[String]) {
+        if approval_ids.is_empty() {
+            return;
+        }
+        let mut pending = self.pending_approval_map();
+        let empty = {
+            let Some(entries) = pending.get_mut(thread_id) else {
+                return;
+            };
+            entries.retain(|approval| !approval_ids.contains(&approval.approval_id));
+            entries.is_empty()
+        };
+        if empty {
+            pending.remove(thread_id);
+        }
+    }
+
+    /// Approvals mirrored as pending for a thread.
+    pub fn pending_approvals(&self, thread_id: &str) -> Vec<Approval> {
+        self.pending_approval_map()
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Non-blocking snapshot of a thread's hot buffer.
     ///
     /// Returns `None` when no buffer is registered or the buffer is being written right now; a
@@ -188,6 +239,10 @@ impl EventBus {
 
     fn buffers(&self) -> MutexGuard<'_, HashMap<String, BufferHandle>> {
         lock(&self.buffers)
+    }
+
+    fn pending_approval_map(&self) -> MutexGuard<'_, HashMap<String, Vec<Approval>>> {
+        lock(&self.pending_approvals)
     }
 }
 
