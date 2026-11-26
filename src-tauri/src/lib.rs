@@ -6,21 +6,27 @@
 //! authentication, provider dispatch and the wire protocol all stay in the shared crates.
 
 pub mod commands;
+pub mod logging;
 pub mod secret;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use braid_adapters::registry::AdapterRegistry;
+use braid_adapters::process::WatchdogTimeouts;
+use braid_adapters::registry::{AdapterRegistry, RuntimeLimits as AdapterRuntimeLimits};
+use braid_core::HostConfig;
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
-use braid_core::ports::ProviderRegistry;
+use braid_core::ports::{ProviderRegistry, SecretStore};
 use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
+use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind};
+use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION};
 use braid_server::{ServerConfig, ServerHandle, ServerState, serve};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -30,7 +36,7 @@ const PROBE_BUDGET: Duration = Duration::from_secs(4);
 /// Upper bound on embedded startup, including database migration and provider probing.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Browser origins the desktop webview may present to the control channel.
-const ALLOWED_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
+const TAURI_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
 
 /// Everything a webview needs to reach the embedded host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,15 +51,134 @@ pub struct LocalHostEndpoint {
     pub session_token: String,
 }
 
+/// Interval and timeout budgets the embedded host applies to its background work.
+///
+/// The values come from `config.toml` and are mirrored into the runtime's outbox and
+/// maintenance loops and into the adapter watchdog and idle-subprocess reaper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeLimits {
+    /// Spacing between outbox worker polls in milliseconds.
+    pub outbox_poll_interval_ms: u64,
+    /// Spacing between background maintenance passes in seconds.
+    pub maintenance_interval_secs: u64,
+    /// Silence tolerated while a turn streams text, in seconds.
+    pub watchdog_streaming_timeout_secs: u64,
+    /// Silence tolerated while a turn only produces reasoning, in seconds.
+    pub watchdog_reasoning_timeout_secs: u64,
+    /// Runtime allowed for a single tool call, in seconds.
+    pub watchdog_tool_timeout_secs: u64,
+    /// Age at which a completed idle subprocess is reaped, in seconds.
+    pub idle_process_reap_secs: u64,
+}
+
+impl RuntimeLimits {
+    fn from_config(config: &HostConfig) -> Self {
+        Self {
+            outbox_poll_interval_ms: config.outbox_poll_interval_ms,
+            maintenance_interval_secs: config.maintenance_interval_secs,
+            watchdog_streaming_timeout_secs: config.watchdog_streaming_timeout_secs,
+            watchdog_reasoning_timeout_secs: config.watchdog_reasoning_timeout_secs,
+            watchdog_tool_timeout_secs: config.watchdog_tool_timeout_secs,
+            idle_process_reap_secs: config.idle_process_reap_secs,
+        }
+    }
+
+    /// Project the configured budgets onto the shared watchdog and reaper settings.
+    fn adapter_limits(self) -> AdapterRuntimeLimits {
+        AdapterRuntimeLimits {
+            watchdog: WatchdogTimeouts {
+                streaming: Duration::from_secs(self.watchdog_streaming_timeout_secs),
+                reasoning: Duration::from_secs(self.watchdog_reasoning_timeout_secs),
+                tool_running: Duration::from_secs(self.watchdog_tool_timeout_secs),
+            },
+            idle_reap: Duration::from_secs(self.idle_process_reap_secs),
+        }
+    }
+}
+
+/// Whether an exit request may proceed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitAction {
+    /// Keep the application running; the host stays serving.
+    Block,
+    /// Let the application exit; the host is shut down first.
+    Allow,
+}
+
+/// Origins the embedded server accepts, including the Vite dev servers in debug builds.
+pub fn allowed_origins() -> Vec<String> {
+    let mut origins: Vec<String> = TAURI_ORIGINS
+        .iter()
+        .map(|origin| (*origin).to_owned())
+        .collect();
+    #[cfg(debug_assertions)]
+    {
+        origins.push("http://localhost:5173".to_owned());
+        origins.push("http://127.0.0.1:5173".to_owned());
+    }
+    origins
+}
+
+/// Merge the built-in origins with the ones configured for this host, dropping duplicates.
+fn merge_origins(configured: &[String]) -> Vec<String> {
+    let mut origins = allowed_origins();
+    for origin in configured {
+        if !origins.contains(origin) {
+            origins.push(origin.clone());
+        }
+    }
+    origins
+}
+
+/// Decide whether an exit request is blocked by an active turn.
+///
+/// An active turn keeps the host alive unless the user explicitly confirmed the exit; an idle
+/// host always allows the exit.
+pub fn decide_exit_request(has_active_turn: bool, confirmed: bool) -> ExitAction {
+    if has_active_turn && !confirmed {
+        ExitAction::Block
+    } else {
+        ExitAction::Allow
+    }
+}
+
+/// Apply an exit request to `handle`, shutting the embedded host down when the exit is allowed.
+pub async fn handle_exit_request(
+    handle: &LocalHostHandle,
+    has_active_turn: bool,
+    confirmed: bool,
+) -> ExitAction {
+    let action = decide_exit_request(has_active_turn, confirmed);
+    if action == ExitAction::Allow {
+        handle.shutdown().await;
+    }
+    action
+}
+
 /// Shutdown signal and worker thread of one embedded host.
 struct HostService {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<Result<()>>>,
 }
 
+/// Everything the parent thread needs to expose the started host.
+struct StartedHost {
+    endpoint: LocalHostEndpoint,
+    descriptor: HostDescriptor,
+    limits: RuntimeLimits,
+    origins: Vec<String>,
+    storage: Storage,
+}
+
 /// Handle to the embedded local host started for this process.
 pub struct LocalHostHandle {
     endpoint: LocalHostEndpoint,
+    descriptor: HostDescriptor,
+    limits: RuntimeLimits,
+    origins: Vec<String>,
+    storage: Storage,
+    secret_store: Arc<dyn SecretStore>,
+    runtime_shutdown: AtomicBool,
     service: Mutex<Option<HostService>>,
 }
 
@@ -61,6 +186,45 @@ impl LocalHostHandle {
     /// The endpoint and in-memory credential the webview should use.
     pub fn endpoint(&self) -> LocalHostEndpoint {
         self.endpoint.clone()
+    }
+
+    /// Host identity and capabilities the embedded server advertises.
+    pub fn descriptor(&self) -> HostDescriptor {
+        self.descriptor.clone()
+    }
+
+    /// Interval and timeout budgets applied to this host.
+    pub fn runtime_limits(&self) -> RuntimeLimits {
+        self.limits
+    }
+
+    /// Origins the embedded server accepts, including any configured extras.
+    pub fn allowed_origins(&self) -> Vec<String> {
+        self.origins.clone()
+    }
+
+    /// Credential store injected into this host.
+    ///
+    /// The store is never used for the ephemeral desktop session token, which stays in memory.
+    pub fn secret_store(&self) -> Arc<dyn SecretStore> {
+        Arc::clone(&self.secret_store)
+    }
+
+    /// Whether the turn runtime has been shut down.
+    pub fn runtime_is_shutdown(&self) -> bool {
+        self.runtime_shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Whether any turn is currently preparing, running or waiting for an approval.
+    pub async fn has_active_turn(&self) -> bool {
+        self.storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM proj_turns \
+                 WHERE status IN ('preparing', 'running', 'waiting_approval')",
+            )
+            .await
+            .unwrap_or(0)
+            > 0
     }
 
     /// Stop accepting requests, cancel supervised turns and release the listener.
@@ -75,19 +239,19 @@ impl LocalHostHandle {
                 .unwrap_or_else(|poison| poison.into_inner());
             slot.take()
         };
-        let Some(mut service) = service else {
-            return;
-        };
-        if let Some(signal) = service.shutdown.take() {
-            let _ = signal.send(());
-        }
-        if let Some(thread) = service.thread.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                let _ = tokio::task::spawn_blocking(move || thread.join()).await;
-            } else {
-                let _ = thread.join();
+        if let Some(mut service) = service {
+            if let Some(signal) = service.shutdown.take() {
+                let _ = signal.send(());
+            }
+            if let Some(thread) = service.thread.take() {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+                } else {
+                    let _ = thread.join();
+                }
             }
         }
+        self.runtime_shutdown.store(true, Ordering::SeqCst);
     }
 }
 
@@ -96,9 +260,24 @@ impl LocalHostHandle {
 /// The host runs on its own worker thread and runtime, so this function can be called from a
 /// plain `main`, a Tauri setup hook or an async test without requiring a webview. Startup
 /// reconciliation of turns that survived a crash completes before the listener accepts a client.
+/// A malformed or zero-interval `config.toml` fails closed before the listener binds.
 pub fn start_local_host(data_dir: PathBuf) -> std::result::Result<LocalHostHandle, String> {
+    let store = secret::native_store()
+        .map(|store| Arc::new(store) as Arc<dyn SecretStore>)
+        .map_err(|error| format!("initialize the desktop credential store: {error}"))?;
+    start_local_host_with_secret_store(data_dir, store)
+}
+
+/// Start the embedded host with an explicit credential store.
+///
+/// The injected store is the one reachable through the returned handle; it is not consulted for
+/// the ephemeral session token, which is generated fresh for this process.
+pub fn start_local_host_with_secret_store(
+    data_dir: PathBuf,
+    secret_store: Arc<dyn SecretStore>,
+) -> std::result::Result<LocalHostHandle, String> {
     let (ready_tx, ready_rx) =
-        std::sync::mpsc::sync_channel::<std::result::Result<LocalHostEndpoint, String>>(1);
+        std::sync::mpsc::sync_channel::<std::result::Result<StartedHost, String>>(1);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
     let thread = std::thread::Builder::new()
@@ -109,8 +288,14 @@ pub fn start_local_host(data_dir: PathBuf) -> std::result::Result<LocalHostHandl
                 .build()
                 .context("build the embedded host runtime")?;
             runtime.block_on(async move {
-                let (endpoint, server, runtime_handle) = start_host(data_dir).await?;
-                if ready_tx.send(Ok(endpoint)).is_err() {
+                let (started, server, runtime_handle) = match start_host(data_dir).await {
+                    Ok(parts) => parts,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("{error:#}")));
+                        return Ok(());
+                    }
+                };
+                if ready_tx.send(Ok(started)).is_err() {
                     return Ok(());
                 }
                 let _ = shutdown_rx.await;
@@ -122,8 +307,14 @@ pub fn start_local_host(data_dir: PathBuf) -> std::result::Result<LocalHostHandl
         .map_err(|error| format!("spawn embedded host thread: {error}"))?;
 
     match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
-        Ok(Ok(endpoint)) => Ok(LocalHostHandle {
-            endpoint,
+        Ok(Ok(started)) => Ok(LocalHostHandle {
+            endpoint: started.endpoint,
+            descriptor: started.descriptor,
+            limits: started.limits,
+            origins: started.origins,
+            storage: started.storage,
+            secret_store,
+            runtime_shutdown: AtomicBool::new(false),
             service: Mutex::new(Some(HostService {
                 shutdown: Some(shutdown_tx),
                 thread: Some(thread),
@@ -142,7 +333,13 @@ pub fn start_local_host(data_dir: PathBuf) -> std::result::Result<LocalHostHandl
 }
 
 /// Assemble and bind the embedded host on the calling runtime.
-async fn start_host(data_dir: PathBuf) -> Result<(LocalHostEndpoint, ServerHandle, RuntimeHandle)> {
+async fn start_host(
+    data_dir: PathBuf,
+) -> Result<(StartedHost, ServerHandle, RuntimeHandle)> {
+    let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
+        .context("load the host configuration")?;
+    let limits = RuntimeLimits::from_config(&config);
+
     let storage = Storage::open(StorageConfig {
         data_dir: data_dir.clone(),
         ..StorageConfig::default()
@@ -151,15 +348,19 @@ async fn start_host(data_dir: PathBuf) -> Result<(LocalHostEndpoint, ServerHandl
     .context("open the host database")?;
     let pairing = PairingStore::new(data_dir.join("pairing_codes.json"));
     let blobs = BlobStore::new(data_dir.join("blobs"));
-    let identity =
+    let mut identity =
         HostIdentity::load_or_create(&data_dir.join("host.json")).context("load host identity")?;
+    if let Some(display_name) = config.display_name.clone() {
+        identity.display_name = display_name;
+    }
 
     // The desktop credential never touches disk: a fresh 256-bit token is generated for this
     // process and handed to the webview through native IPC.
     let session_token = TokenService::generate_token();
     let tokens = TokenService::with_memory_token(storage.clone(), &session_token);
 
-    let registry = Arc::new(AdapterRegistry::default());
+    let registry =
+        Arc::new(AdapterRegistry::default().with_runtime_limits(limits.adapter_limits()));
     if tokio::time::timeout(PROBE_BUDGET, registry.discover())
         .await
         .is_err()
@@ -178,7 +379,11 @@ async fn start_host(data_dir: PathBuf) -> Result<(LocalHostEndpoint, ServerHandl
         storage.clone(),
         Arc::clone(&providers),
         blobs.clone(),
-        RuntimeConfig::default(),
+        RuntimeConfig {
+            outbox_poll_interval: Duration::from_millis(limits.outbox_poll_interval_ms),
+            maintenance_interval: Duration::from_secs(limits.maintenance_interval_secs),
+            ..RuntimeConfig::default()
+        },
     )
     .await
     .context("start the turn runtime")?;
@@ -188,16 +393,19 @@ async fn start_host(data_dir: PathBuf) -> Result<(LocalHostEndpoint, ServerHandl
         .await
         .context("reconcile turns that survived a crash")?;
 
+    let origins = merge_origins(&config.allowed_origins);
+    let descriptor = host_descriptor(&identity, providers.as_ref());
     let config = ServerConfig {
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         web_dist: None,
-        allowed_origins: ALLOWED_ORIGINS.iter().map(|origin| origin.to_string()).collect(),
+        allowed_origins: origins.clone(),
         allow_non_loopback: false,
         pairing_required: false,
+        host_kind: HostKind::LocalEmbedded,
     };
     let host_id = identity.host_id.clone();
     let state = ServerState::new(
-        storage,
+        storage.clone(),
         tokens,
         pairing,
         blobs,
@@ -214,17 +422,54 @@ async fn start_host(data_dir: PathBuf) -> Result<(LocalHostEndpoint, ServerHandl
         http_url: format!("http://{addr}"),
         session_token,
     };
-    Ok((endpoint, server, runtime_handle))
+    let started = StartedHost {
+        endpoint,
+        descriptor,
+        limits,
+        origins,
+        storage,
+    };
+    Ok((started, server, runtime_handle))
+}
+
+/// Describe the embedded host the same way the WebSocket handshake does.
+fn host_descriptor(identity: &HostIdentity, providers: &dyn ProviderRegistry) -> HostDescriptor {
+    HostDescriptor {
+        host_id: identity.host_id.clone(),
+        display_name: identity.display_name.clone(),
+        kind: HostKind::LocalEmbedded,
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_compatible_protocol: MIN_COMPATIBLE_PROTOCOL,
+        available_providers: providers.summaries(),
+        capabilities: HostCapabilities {
+            supports_pty: false,
+            supports_steering: true,
+            supports_queued_messages: true,
+            supports_paginated_diff: false,
+            supports_attachments: false,
+            max_attachment_bytes: 0,
+            supports_sdk_bridge: false,
+        },
+    }
 }
 
 /// Run the Tauri application that hosts the embedded local server.
 pub fn run() {
+    let data_dir = default_data_dir();
+    if let Err(error) = logging::init_for_data_dir(&data_dir) {
+        eprintln!("desktop file logging is unavailable: {error}");
+    }
+
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let handle =
-                start_local_host(default_data_dir()).map_err(std::io::Error::other)?;
+                start_local_host(data_dir.clone()).map_err(std::io::Error::other)?;
+            let store = handle.secret_store();
             app.manage(handle);
-            app.manage(secret::native_store()?);
+            app.manage(store);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -236,11 +481,28 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the Braid desktop shell")
-        .run(|app_handle, event| {
-            if matches!(event, tauri::RunEvent::Exit)
-                && let Some(handle) = app_handle.try_state::<LocalHostHandle>()
-            {
-                tauri::async_runtime::block_on(handle.shutdown());
+        .run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                let Some(handle) = app_handle.try_state::<LocalHostHandle>() else {
+                    return;
+                };
+                let has_active_turn = tauri::async_runtime::block_on(handle.has_active_turn());
+                // A programmatic exit carries an exit code and counts as user confirmation.
+                let confirmed = code.is_some();
+                let action = tauri::async_runtime::block_on(handle_exit_request(
+                    &handle,
+                    has_active_turn,
+                    confirmed,
+                ));
+                if action == ExitAction::Block {
+                    api.prevent_exit();
+                }
             }
+            tauri::RunEvent::Exit => {
+                if let Some(handle) = app_handle.try_state::<LocalHostHandle>() {
+                    tauri::async_runtime::block_on(handle.shutdown());
+                }
+            }
+            _ => {}
         });
 }

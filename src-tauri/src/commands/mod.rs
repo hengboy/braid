@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, State, Window};
 
 use crate::LocalHostHandle;
@@ -61,11 +62,18 @@ pub fn window_control(window: Window, action: String) -> Result<(), String> {
     operation.map_err(|error| error.to_string())
 }
 
-/// Publish the cross-host pending-approval count for the tray badge.
+/// Publish the cross-host pending-approval count and tray tooltip.
 #[tauri::command]
 pub fn update_tray_badge(app: AppHandle, count: Option<u32>) -> Result<(), String> {
-    app.emit("braid://tray-badge", tray_badge_text(count))
-        .map_err(|error| error.to_string())
+    let (badge, tooltip) = tray_badge(count);
+    app.emit(
+        "braid://tray-badge",
+        TrayBadgePayload {
+            badge,
+            tooltip,
+        },
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Snapshot the endpoint without requiring any desktop state.
@@ -88,9 +96,30 @@ pub fn resolve_window_action(action: &str) -> Result<WindowAction, String> {
     }
 }
 
+/// Tray payload carrying both the numeric badge and its accessible tooltip.
+#[derive(Clone, Debug, Serialize)]
+struct TrayBadgePayload {
+    badge: Option<String>,
+    tooltip: String,
+}
+
+/// Map a pending-approval count to the tray badge label and tooltip.
+///
+/// Absent and zero counts hide the badge and keep a neutral tooltip. Every representable count
+/// renders as its decimal string, so no input can overflow or panic.
+pub fn tray_badge(count: Option<u32>) -> (Option<String>, String) {
+    match count {
+        Some(pending) if pending > 0 => (
+            Some(pending.to_string()),
+            format!("{pending} pending approval(s)"),
+        ),
+        _ => (None, "No pending approvals".to_owned()),
+    }
+}
+
 /// Render the tray badge label, hiding a zero or absent count.
 pub fn tray_badge_text(count: Option<u32>) -> Option<String> {
-    count.filter(|count| *count > 0).map(|count| count.to_string())
+    tray_badge(count).0
 }
 
 /// Validate and launch an external editor for `path`.
