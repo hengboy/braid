@@ -1,0 +1,485 @@
+import type {
+  HelloParams,
+  HelloResult,
+  HostDescriptor,
+  RpcErrorObject,
+  RpcId,
+  ServerEvent,
+} from "@braid/protocol-ts";
+
+/** Protocol version this client speaks and requires. */
+const PROTOCOL_VERSION = 1;
+const CLIENT_NAME = "braid-client-runtime";
+const SUBPROTOCOL = "braid.v1";
+const SOCKET_OPEN = 1;
+const BASE_RECONNECT_DELAY_MS = 1_000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
+
+/** Minimal structural surface of a `WebSocket` the runtime depends on. */
+export type RpcSocket = {
+  readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  onopen?: () => void;
+  onmessage?: (data: string) => void;
+  onclose?: () => void;
+  onerror?: () => void;
+};
+
+export type MakeSocket = (url: string, protocols: string[]) => RpcSocket;
+
+export type RpcClientOptions = {
+  hostId: string;
+  url: string;
+  /** Device token sent as the `auth.<token>` subprotocol; never persisted. */
+  token?: string;
+  makeSocket?: MakeSocket;
+  baseReconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+};
+
+/** A committed server event frame; the envelope fields are flat on the frame. */
+export type BraidEventFrame = {
+  jsonrpc: string;
+  method: "braid.event";
+  seq: number;
+  stream_id: string;
+  event: ServerEvent;
+};
+
+type JsonRpcFrame = {
+  jsonrpc: "2.0";
+  id?: RpcId;
+  method: string;
+  params?: unknown;
+};
+
+type Handshake = {
+  resolve: (descriptor: HostDescriptor) => void;
+  reject: (error: Error) => void;
+};
+
+type PendingRequest = {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+};
+
+/** Error frame returned by the host for a failed JSON-RPC command. */
+export class RpcCommandError extends Error {
+  readonly code: number;
+  readonly data: unknown;
+
+  constructor(error: RpcErrorObject) {
+    super(error.message);
+    this.name = "RpcCommandError";
+    this.code = error.code;
+    this.data = error.data;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function defaultMakeSocket(url: string, protocols: string[]): RpcSocket {
+  const WebSocketCtor = globalThis.WebSocket;
+  if (!WebSocketCtor) {
+    throw new Error("WebSocket is not available in this environment");
+  }
+  return new WebSocketCtor(url, protocols) as unknown as RpcSocket;
+}
+
+function toHelloResult(value: unknown): HelloResult | null {
+  if (!isRecord(value) || !isRecord(value.host)) {
+    return null;
+  }
+  const { host, session_id: sessionId } = value;
+  if (
+    typeof host.host_id !== "string" ||
+    typeof host.min_compatible_protocol !== "number"
+  ) {
+    return null;
+  }
+  if (typeof sessionId !== "string") {
+    return null;
+  }
+  return { host: host as unknown as HostDescriptor, session_id: sessionId };
+}
+
+function toRpcError(raw: Record<string, unknown>): RpcErrorObject {
+  return {
+    code: typeof raw.code === "number" ? raw.code : 0,
+    message:
+      typeof raw.message === "string" ? raw.message : "unknown JSON-RPC error",
+    data: raw.data ?? null,
+  };
+}
+
+function errorOf(cause: unknown): Error {
+  return cause instanceof Error ? cause : new Error(String(cause));
+}
+
+/**
+ * One JSON-RPC 2.0 client for a host's `/ws/rpc` endpoint. It negotiates the
+ * `braid.v1` subprotocol, verifies `session.hello` compatibility, correlates
+ * request ids, dispatches committed event frames, and reconnects with
+ * exponential backoff after an unexpected close.
+ */
+export class RpcClient {
+  readonly hostId: string;
+  descriptor?: HostDescriptor;
+  sessionId?: string;
+
+  private readonly url: string;
+  private readonly token?: string;
+  private readonly makeSocket: MakeSocket;
+  private readonly baseReconnectDelayMs: number;
+  private readonly maxReconnectDelayMs: number;
+  private readonly pending = new Map<number, PendingRequest>();
+  private readonly eventListeners = new Set<(frame: BraidEventFrame) => void>();
+  private readonly resyncListeners = new Set<(threadId: string) => void>();
+
+  private socket?: RpcSocket;
+  private handshake?: Handshake;
+  private helloId?: number;
+  private nextRequestId = 1;
+  private reconnectAttempt = 0;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private closed = false;
+  private suppressReconnect = false;
+
+  constructor(options: RpcClientOptions) {
+    this.hostId = options.hostId;
+    this.url = options.url;
+    this.token = options.token;
+    this.makeSocket = options.makeSocket ?? defaultMakeSocket;
+    this.baseReconnectDelayMs =
+      options.baseReconnectDelayMs ?? BASE_RECONNECT_DELAY_MS;
+    this.maxReconnectDelayMs =
+      options.maxReconnectDelayMs ?? MAX_RECONNECT_DELAY_MS;
+  }
+
+  /** Connects and resolves with the host descriptor from `session.hello`. */
+  connect(): Promise<HostDescriptor> {
+    if (
+      this.socket &&
+      this.socket.readyState === SOCKET_OPEN &&
+      this.descriptor
+    ) {
+      return Promise.resolve(this.descriptor);
+    }
+    this.closed = false;
+    this.suppressReconnect = false;
+    this.reconnectAttempt = 0;
+    return this.open();
+  }
+
+  /** Closes the connection and stops reconnecting. */
+  close(): void {
+    this.closed = true;
+    this.cancelReconnect();
+    this.rejectHandshake(new Error("rpc client closed"));
+    this.rejectPending(new Error("rpc client closed"));
+    this.closeSocket();
+  }
+
+  onEvent(listener: (frame: BraidEventFrame) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  /** Called with the thread id when the host asks for a fresh subscription. */
+  onResync(listener: (threadId: string) => void): () => void {
+    this.resyncListeners.add(listener);
+    return () => {
+      this.resyncListeners.delete(listener);
+    };
+  }
+
+  /** Sends a command envelope and resolves with its JSON-RPC result. */
+  request<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    commandId?: string,
+  ): Promise<T> {
+    const socket = this.socket;
+    if (!socket || socket.readyState !== SOCKET_OPEN) {
+      return Promise.reject(new Error("rpc client is not connected"));
+    }
+    const id = this.takeRequestId();
+    const frame: JsonRpcFrame = {
+      jsonrpc: "2.0",
+      id,
+      method,
+      params:
+        commandId === undefined ? params : { ...params, command_id: commandId },
+    };
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, {
+        resolve: (value) => {
+          resolve(value as T);
+        },
+        reject,
+      });
+      try {
+        socket.send(JSON.stringify(frame));
+      } catch (cause) {
+        this.pending.delete(id);
+        reject(errorOf(cause));
+      }
+    });
+  }
+
+  /** Re-subscribes a thread from the last committed sequence it observed. */
+  subscribeThread(threadId: string, lastSeq: number): Promise<unknown> {
+    return this.request("thread_subscribe", {
+      thread_id: threadId,
+      last_seq: lastSeq,
+    });
+  }
+
+  private protocols(): string[] {
+    return this.token ? [SUBPROTOCOL, `auth.${this.token}`] : [SUBPROTOCOL];
+  }
+
+  private takeRequestId(): number {
+    const id = this.nextRequestId;
+    this.nextRequestId += 1;
+    return id;
+  }
+
+  private open(): Promise<HostDescriptor> {
+    let socket: RpcSocket;
+    try {
+      socket = this.makeSocket(this.url, this.protocols());
+    } catch (cause) {
+      return Promise.reject(errorOf(cause));
+    }
+    this.socket = socket;
+    return new Promise<HostDescriptor>((resolve, reject) => {
+      this.handshake = { resolve, reject };
+      socket.onopen = () => {
+        this.sendHello(socket);
+      };
+      socket.onmessage = (data) => {
+        this.handleMessage(socket, data);
+      };
+      socket.onclose = () => {
+        this.handleClose(socket);
+      };
+      socket.onerror = () => {
+        // A failing socket always emits `close` afterwards; reconnect there.
+      };
+    });
+  }
+
+  private sendHello(socket: RpcSocket): void {
+    if (socket !== this.socket || !this.handshake) {
+      return;
+    }
+    const id = this.takeRequestId();
+    this.helloId = id;
+    const params: HelloParams = {
+      client_name: CLIENT_NAME,
+      protocol_version: PROTOCOL_VERSION,
+      min_compatible_protocol: PROTOCOL_VERSION,
+    };
+    try {
+      socket.send(
+        JSON.stringify({ jsonrpc: "2.0", id, method: "session.hello", params }),
+      );
+    } catch (cause) {
+      this.failHandshake(errorOf(cause));
+    }
+  }
+
+  private handleMessage(socket: RpcSocket, data: string): void {
+    if (socket !== this.socket) {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (!isRecord(parsed)) {
+      return;
+    }
+    if (parsed.method === "braid.event") {
+      this.handleEventFrame(parsed);
+      return;
+    }
+    const { id } = parsed;
+    if (typeof id !== "number" && typeof id !== "string") {
+      return;
+    }
+    if (isRecord(parsed.error)) {
+      this.handleErrorFrame(id, parsed.error);
+      return;
+    }
+    if ("result" in parsed) {
+      this.handleResultFrame(id, parsed.result);
+    }
+  }
+
+  private handleEventFrame(raw: Record<string, unknown>): void {
+    const { seq, stream_id: streamId, event } = raw;
+    if (
+      typeof seq !== "number" ||
+      typeof streamId !== "string" ||
+      !isRecord(event)
+    ) {
+      return;
+    }
+    if (typeof event.type !== "string") {
+      return;
+    }
+    const frame: BraidEventFrame = {
+      jsonrpc: typeof raw.jsonrpc === "string" ? raw.jsonrpc : "2.0",
+      method: "braid.event",
+      seq,
+      stream_id: streamId,
+      event: event as ServerEvent,
+    };
+    for (const listener of this.eventListeners) {
+      listener(frame);
+    }
+    if (frame.event.type === "thread_resync_required") {
+      for (const listener of this.resyncListeners) {
+        listener(frame.event.thread_id);
+      }
+    }
+  }
+
+  private handleResultFrame(id: RpcId, result: unknown): void {
+    if (this.helloId === id) {
+      this.completeHello(result);
+      return;
+    }
+    const key = typeof id === "number" ? id : Number(id);
+    const pending = this.pending.get(key);
+    if (!pending) {
+      return;
+    }
+    this.pending.delete(key);
+    pending.resolve(result);
+  }
+
+  private handleErrorFrame(id: RpcId, rawError: Record<string, unknown>): void {
+    const error = new RpcCommandError(toRpcError(rawError));
+    if (this.helloId === id) {
+      this.failHandshake(error);
+      return;
+    }
+    const key = typeof id === "number" ? id : Number(id);
+    const pending = this.pending.get(key);
+    if (!pending) {
+      return;
+    }
+    this.pending.delete(key);
+    pending.reject(error);
+  }
+
+  private completeHello(result: unknown): void {
+    const handshake = this.handshake;
+    if (!handshake) {
+      return;
+    }
+    const hello = toHelloResult(result);
+    if (!hello) {
+      this.failHandshake(
+        new Error("host returned an invalid session.hello result"),
+      );
+      return;
+    }
+    if (hello.host.min_compatible_protocol > PROTOCOL_VERSION) {
+      // Version skew is fatal for this host: block the connection, do not retry.
+      this.suppressReconnect = true;
+      this.failHandshake(
+        new Error(
+          `host ${hello.host.host_id} requires protocol >= ${hello.host.min_compatible_protocol}; client speaks ${PROTOCOL_VERSION}`,
+        ),
+      );
+      return;
+    }
+    this.handshake = undefined;
+    this.helloId = undefined;
+    this.descriptor = hello.host;
+    this.sessionId = hello.session_id;
+    handshake.resolve(hello.host);
+  }
+
+  private failHandshake(error: Error): void {
+    this.rejectHandshake(error);
+    this.closeSocket();
+    if (!this.closed && !this.suppressReconnect) {
+      this.scheduleReconnect();
+    }
+  }
+
+  private rejectHandshake(error: Error): void {
+    const handshake = this.handshake;
+    this.handshake = undefined;
+    this.helloId = undefined;
+    handshake?.reject(error);
+  }
+
+  private handleClose(socket: RpcSocket): void {
+    if (this.socket !== socket) {
+      return;
+    }
+    this.socket = undefined;
+    this.rejectHandshake(new Error("connection closed during session.hello"));
+    this.rejectPending(new Error("connection closed"));
+    if (this.closed || this.suppressReconnect) {
+      return;
+    }
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== undefined) {
+      return;
+    }
+    const attempt = this.reconnectAttempt;
+    this.reconnectAttempt += 1;
+    const delay = Math.min(
+      this.baseReconnectDelayMs * 2 ** attempt,
+      this.maxReconnectDelayMs,
+    );
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.closed) {
+        return;
+      }
+      this.open().catch(() => {
+        if (!this.closed && !this.suppressReconnect) {
+          this.scheduleReconnect();
+        }
+      });
+    }, delay);
+  }
+
+  private cancelReconnect(): void {
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+  }
+
+  private closeSocket(): void {
+    const socket = this.socket;
+    this.socket = undefined;
+    socket?.close();
+  }
+
+  private rejectPending(error: Error): void {
+    for (const pending of this.pending.values()) {
+      pending.reject(error);
+    }
+    this.pending.clear();
+  }
+}

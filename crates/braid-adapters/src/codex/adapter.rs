@@ -1,0 +1,610 @@
+//! Native adapter for OpenAI Codex's `app-server` JSON-RPC 2.0 protocol.
+//!
+//! The adapter spawns `codex app-server`, performs the `initialize` and `thread/start` (or
+//! `thread/resume`) handshake, then streams `turn/start` notifications into normalised events. A
+//! per-turn runtime keeps the child's stdin, pending approval ids and activity monitor so steering,
+//! approval responses and cancellation can reach the same process.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
+    TurnHandle, UserInputAnswers,
+};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
+};
+use braid_protocol::host::{
+    ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
+};
+use serde_json::{Value, json};
+use tokio::io::BufReader;
+use tokio::process::ChildStdin;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+use crate::executable;
+use crate::process::{self, ActivityMonitor, ManagedProcess};
+
+use super::protocol;
+
+/// Default silence budget before the streaming watchdog fails a turn.
+const DEFAULT_STREAMING_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Per-turn state shared by the reader, watchdog and public adapter calls.
+struct TurnRuntime {
+    thread_id: String,
+    process: Arc<ManagedProcess>,
+    stdin: AsyncMutex<ChildStdin>,
+    pending: Mutex<HashMap<String, Value>>,
+    monitor: Arc<ActivityMonitor>,
+    next_id: AtomicU64,
+}
+
+impl TurnRuntime {
+    async fn write(&self, frame: &Value) -> Result<(), AdapterError> {
+        let mut stdin = self.stdin.lock().await;
+        process::write_frame(&mut stdin, frame).await
+    }
+
+    fn next_request_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// Live turns of one adapter instance, keyed by Braid turn id.
+#[derive(Default)]
+struct TurnTable {
+    turns: Mutex<HashMap<String, Arc<TurnRuntime>>>,
+}
+
+impl TurnTable {
+    fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(turn_id, runtime);
+    }
+
+    fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(turn_id)
+            .cloned()
+    }
+
+    fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(turn_id)
+    }
+
+    /// Removes and returns the turns bound to a provider session so their child processes can be
+    /// released before a new process resumes that session; a resumed session's rollout writer
+    /// lock is only released when the previous process exits.
+    fn take_session(&self, session: Option<&str>) -> Vec<Arc<TurnRuntime>> {
+        let Some(session) = session else {
+            return Vec::new();
+        };
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let ids: Vec<String> = turns
+            .iter()
+            .filter(|(_, runtime)| runtime.thread_id == session)
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|turn_id| turns.remove(&turn_id))
+            .collect()
+    }
+}
+
+/// Drives a locally installed `codex` binary through its `app-server` protocol.
+pub struct CodexAdapter {
+    program: Option<PathBuf>,
+    extra_args: Vec<String>,
+    env: Vec<(String, String)>,
+    streaming_timeout: Duration,
+    turns: Arc<TurnTable>,
+}
+
+impl Default for CodexAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CodexAdapter {
+    /// Resolves `codex` on `PATH`.
+    pub fn new() -> Self {
+        Self {
+            program: executable::find_executable("codex"),
+            extra_args: Vec::new(),
+            env: Vec::new(),
+            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            turns: Arc::new(TurnTable::default()),
+        }
+    }
+
+    /// Uses an explicit program and argument prefix instead of the `PATH` lookup.
+    ///
+    /// The prefix precedes the protocol argument, which keeps test doubles and wrapper scripts
+    /// addressable without special-casing them in the adapter.
+    pub fn with_command(program: impl Into<String>, extra_args: Vec<String>) -> Self {
+        Self {
+            program: Some(PathBuf::from(program.into())),
+            extra_args,
+            env: Vec::new(),
+            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            turns: Arc::new(TurnTable::default()),
+        }
+    }
+
+    /// Adds an environment variable that is applied to the child only.
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Overrides the silence budget used by the streaming watchdog.
+    pub fn with_streaming_timeout(mut self, timeout: Duration) -> Self {
+        self.streaming_timeout = timeout;
+        self
+    }
+
+    fn program(&self) -> Result<String, AdapterError> {
+        self.program
+            .as_ref()
+            .map(|program| program.to_string_lossy().into_owned())
+            .ok_or_else(|| AdapterError::Spawn("`codex` was not found on PATH".to_owned()))
+    }
+
+    fn probe_args(&self, tail: &[&str]) -> Vec<String> {
+        let mut args = self.extra_args.clone();
+        args.extend(tail.iter().map(|arg| (*arg).to_owned()));
+        args
+    }
+}
+
+fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
+    // Supervised turns must use `untrusted`: `on-request` lets the model run commands without
+    // ever raising an approval request, which silently bypasses human approval.
+    let approval_policy = match ctx.permission_mode {
+        PermissionMode::FullAccess => "never",
+        _ => "untrusted",
+    };
+    let sandbox = match ctx.interaction_mode {
+        InteractionMode::Plan => "read-only",
+        _ => "workspace-write",
+    };
+    let mut params = json!({
+        "cwd": ctx.cwd.to_string_lossy(),
+        "model": ctx.model,
+        "effort": ctx.reasoning_effort,
+        "approvalPolicy": approval_policy,
+        "sandbox": sandbox,
+    });
+    if let Some(session) = session {
+        params["threadId"] = Value::String(session.to_owned());
+    }
+    params
+}
+
+#[async_trait]
+impl ProviderAdapter for CodexAdapter {
+    fn provider_id(&self) -> &'static str {
+        "codex"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_active_steering: true,
+            supports_queued_messages: true,
+            supports_interrupt_restart: true,
+            supports_active_approval: true,
+            supports_reasoning_effort: true,
+            supports_plan_mode: true,
+            supports_session_resume: true,
+        }
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        let Some(program) = self.program.as_ref() else {
+            return ProviderHealth {
+                status: ProviderHealthStatus::NotInstalled,
+                detail: Some("`codex` was not found on PATH".to_owned()),
+            };
+        };
+        let program = program.to_string_lossy().into_owned();
+        let Some(version) =
+            executable::probe_version(&program, &self.probe_args(&["--version"])).await
+        else {
+            return ProviderHealth {
+                status: ProviderHealthStatus::NotInstalled,
+                detail: Some(format!("`{program}` did not report a version")),
+            };
+        };
+        match executable::probe_login(&program, &self.probe_args(&["login", "status"])).await {
+            Some(true) => ProviderHealth {
+                status: ProviderHealthStatus::Ready,
+                detail: Some(version),
+            },
+            Some(false) => ProviderHealth {
+                status: ProviderHealthStatus::Unauthenticated,
+                detail: Some(format!("{version} (not logged in)")),
+            },
+            None => ProviderHealth {
+                status: ProviderHealthStatus::Error,
+                detail: Some(format!("{version} (login status unknown)")),
+            },
+        }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        Ok(vec![
+            ModelDescriptor {
+                model_id: "gpt-5-codex".to_owned(),
+                display_name: "GPT-5 Codex".to_owned(),
+                reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+                default_reasoning_effort: Some("medium".to_owned()),
+            },
+            ModelDescriptor {
+                model_id: "gpt-5".to_owned(),
+                display_name: "GPT-5".to_owned(),
+                reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+                default_reasoning_effort: Some("medium".to_owned()),
+            },
+        ])
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        // A resumed provider session is still owned by the previous child process, which holds
+        // its rollout/writer lock until it exits; release it before starting a new process.
+        for stale in self.turns.take_session(ctx.provider_session_id.as_deref()) {
+            stale.process.terminate().await;
+        }
+
+        let program = self.program()?;
+        let mut args = self.extra_args.clone();
+        args.push("app-server".to_owned());
+        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &self.env)?;
+        process::spawn_stderr_drain(io.stderr, "codex");
+
+        let mut stdin = io.stdin;
+        let mut stdout: BufReader<tokio::process::ChildStdout> = io.stdout;
+
+        let init_id = 1;
+        let initialize = json!({
+            "clientInfo": { "name": "braid", "version": env!("CARGO_PKG_VERSION") },
+        });
+        process::write_frame(
+            &mut stdin,
+            &protocol::request(init_id, "initialize", initialize),
+        )
+        .await?;
+        protocol::await_response(&mut stdout, init_id).await?;
+
+        let session = ctx.provider_session_id.clone();
+        let thread_id = 2;
+        let (method, params) = match session.as_deref() {
+            Some(session) => ("thread/resume", thread_params(&ctx, Some(session))),
+            None => ("thread/start", thread_params(&ctx, None)),
+        };
+        process::write_frame(&mut stdin, &protocol::request(thread_id, method, params)).await?;
+        let response = protocol::await_response(&mut stdout, thread_id).await?;
+
+        // `thread/resume` takes the wire thread id reported as `thread.id`; `thread.sessionId` is
+        // a distinct provider identifier and is not a resume key. The persisted session must
+        // therefore be the wire thread id so release, resume and persistence agree.
+        let wire_thread_id = response
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| session.clone())
+            .unwrap_or_else(|| ctx.thread_id.clone());
+
+        tx.send(NormalizedAgentEvent::TurnStarted {
+            provider_session_id: Some(wire_thread_id.clone()),
+        })
+        .await
+        .map_err(|_| AdapterError::Cancelled)?;
+
+        let runtime = Arc::new(TurnRuntime {
+            thread_id: wire_thread_id.clone(),
+            process: process.clone(),
+            stdin: AsyncMutex::new(stdin),
+            pending: Mutex::new(HashMap::new()),
+            monitor: Arc::new(ActivityMonitor::new()),
+            next_id: AtomicU64::new(3),
+        });
+
+        let turn_start_id = runtime.next_request_id();
+        runtime
+            .write(&protocol::request(
+                turn_start_id,
+                "turn/start",
+                json!({
+                    "threadId": runtime.thread_id,
+                    "input": [{ "type": "text", "text": ctx.user_message.text }],
+                    "effort": ctx.reasoning_effort,
+                }),
+            ))
+            .await?;
+
+        let reader_runtime = runtime.clone();
+        let reader_tx = tx.clone();
+        let monitor = runtime.monitor.clone();
+        self.turns.insert(ctx.turn_id.clone(), runtime.clone());
+        tokio::spawn(async move {
+            loop {
+                if monitor.is_cancelled() {
+                    break;
+                }
+                let line = match process::read_line(&mut stdout).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                monitor.touch();
+                if handle_frame(&reader_runtime, &frame, &reader_tx).await {
+                    break;
+                }
+            }
+        });
+        process::spawn_streaming_watchdog(
+            runtime.monitor.clone(),
+            runtime.process.clone(),
+            self.streaming_timeout,
+            tx,
+            "codex",
+        );
+
+        Ok(TurnHandle {
+            thread_id: ctx.thread_id,
+            turn_id: ctx.turn_id,
+            provider_session_id: Some(wire_thread_id),
+        })
+    }
+
+    async fn steer_turn(
+        &self,
+        handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        runtime.monitor.touch();
+        let id = runtime.next_request_id();
+        runtime
+            .write(&protocol::request(
+                id,
+                "turn/steer",
+                json!({ "threadId": runtime.thread_id, "text": input.text }),
+            ))
+            .await?;
+        Ok(SteerAck { accepted: true })
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        let Some(runtime) = self.turns.remove(&handle.turn_id) else {
+            return Ok(());
+        };
+        runtime.monitor.cancel();
+        let id = runtime.next_request_id();
+        let _ = runtime
+            .write(&protocol::request(
+                id,
+                "turn/interrupt",
+                json!({ "threadId": runtime.thread_id }),
+            ))
+            .await;
+        runtime.process.terminate().await;
+        Ok(())
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let raw_id = runtime
+            .pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id)
+            .ok_or_else(|| AdapterError::Protocol(format!("no pending approval {request_id}")))?;
+        let allowed = matches!(
+            decision.outcome,
+            ApprovalOutcome::Approved | ApprovalOutcome::Answered
+        );
+        let result = if allowed {
+            json!({ "decision": "allow" })
+        } else {
+            json!({ "decision": "deny" })
+        };
+        runtime.write(&protocol::response(raw_id, result)).await?;
+        runtime.monitor.resume();
+        Ok(())
+    }
+
+    async fn respond_user_input(
+        &self,
+        _handle: &TurnHandle,
+        _request_id: &str,
+        _answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(
+            "codex app-server has no structured user-input request".to_owned(),
+        ))
+    }
+}
+
+async fn send(tx: &mpsc::Sender<NormalizedAgentEvent>, event: NormalizedAgentEvent) {
+    let _ = tx.send(event).await;
+}
+
+/// Translates one incoming frame, returning `true` when the reader must stop.
+async fn handle_frame(
+    runtime: &TurnRuntime,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) -> bool {
+    let Some(method) = frame.get("method").and_then(Value::as_str) else {
+        return false;
+    };
+    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+
+    if protocol::is_approval_method(method) {
+        runtime.monitor.pause();
+        let raw_id = frame.get("id").cloned().unwrap_or(Value::Null);
+        let request_id = protocol::id_to_string(&raw_id);
+        let request = protocol::approval_request(method, &params);
+        runtime
+            .pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(request_id.clone(), raw_id);
+        send(
+            tx,
+            NormalizedAgentEvent::ApprovalRequested {
+                request_id,
+                kind: ApprovalKind::ToolApproval,
+                request,
+            },
+        )
+        .await;
+        return false;
+    }
+
+    match method {
+        "item/agentMessage/delta" => {
+            if let Some(text) = protocol::delta_text(&params) {
+                send(tx, NormalizedAgentEvent::TextDelta { text }).await;
+            }
+            false
+        }
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            if let Some(text) = protocol::delta_text(&params) {
+                send(tx, NormalizedAgentEvent::ReasoningDelta { text }).await;
+            }
+            false
+        }
+        "item/started" => {
+            if let Some(item) = params.get("item") {
+                if protocol::is_tool_item(item) {
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ToolStarted {
+                            tool_call_id: protocol::item_own_id(item),
+                            name: protocol::item_name(item),
+                            input: item.clone(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            false
+        }
+        "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+            if let Some(chunk) = protocol::delta_text(&params) {
+                send(
+                    tx,
+                    NormalizedAgentEvent::ToolOutput {
+                        tool_call_id: protocol::item_id(&params),
+                        chunk,
+                    },
+                )
+                .await;
+            }
+            false
+        }
+        "item/completed" => {
+            if let Some(item) = params.get("item") {
+                if protocol::is_tool_item(item) {
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ToolCompleted {
+                            tool_call_id: protocol::item_own_id(item),
+                            status: protocol::tool_status(item),
+                            output_preview: protocol::tool_output_preview(item),
+                        },
+                    )
+                    .await;
+                }
+            }
+            false
+        }
+        "turn/completed" => {
+            runtime.monitor.finish();
+            send(
+                tx,
+                NormalizedAgentEvent::TurnCompleted {
+                    usage: protocol::usage(params.get("usage")),
+                },
+            )
+            .await;
+            // The child is left running because the resumed provider session keeps its
+            // rollout/writer lock until the process exits; the next turn on the same session
+            // releases it before spawning its own process.
+            false
+        }
+        "error" => {
+            let code = params
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("provider_error")
+                .to_owned();
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("provider reported an error")
+                .to_owned();
+            runtime.monitor.finish();
+            if protocol::is_auth_failure(&code, &message) {
+                send(
+                    tx,
+                    NormalizedAgentEvent::AuthRequired {
+                        message: format!("{code}: {message}"),
+                    },
+                )
+                .await;
+            } else {
+                send(
+                    tx,
+                    NormalizedAgentEvent::TurnFailed {
+                        error_code: code,
+                        message,
+                    },
+                )
+                .await;
+            }
+            runtime.process.terminate().await;
+            true
+        }
+        _ => false,
+    }
+}

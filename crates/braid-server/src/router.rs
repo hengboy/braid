@@ -1,0 +1,245 @@
+//! Router assembly, middleware stack, listener lifecycle and the shared HTTP error shape.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use braid_core::error::CoreError;
+use braid_protocol::error::ErrorCode;
+use braid_protocol::http::ErrorBody;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::TraceLayer;
+
+use crate::api_auth;
+use crate::api_blobs;
+use crate::api_health;
+use crate::api_projects;
+use crate::config::memory_credential_present;
+use crate::state::ServerState;
+use crate::ws_rpc;
+
+/// Largest request body accepted by any endpoint; bulk data belongs in blobs.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// An HTTP failure rendered as the canonical [`ErrorBody`].
+pub(crate) struct ApiError {
+    status: StatusCode,
+    body: ErrorBody,
+}
+
+impl ApiError {
+    /// Build an error with an explicit status and code.
+    pub(crate) fn new(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: ErrorBody {
+                code,
+                message: message.into(),
+                detail: None,
+            },
+        }
+    }
+
+    /// A caller-supplied value was rejected.
+    pub(crate) fn bad_request(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    /// No credential was presented or it is invalid or revoked.
+    pub(crate) fn unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthenticated,
+            "authentication required",
+        )
+    }
+
+    /// The addressed record does not exist.
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)
+    }
+}
+
+impl From<CoreError> for ApiError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::InvalidHash => Self::bad_request(ErrorCode::BlobInvalidHash, "invalid hash"),
+            CoreError::NotFound => Self::not_found("not found"),
+            CoreError::Unauthorized(message) => Self::new(
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::Unauthenticated,
+                message,
+            ),
+            CoreError::RateLimited(message) => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::RateLimited,
+                message,
+            ),
+            CoreError::InvalidInput(message) => {
+                Self::bad_request(ErrorCode::ValidationFailed, message)
+            }
+            CoreError::InvalidState(message) => {
+                Self::new(StatusCode::CONFLICT, ErrorCode::InvalidState, message)
+            }
+            other => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                other.to_string(),
+            ),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, axum::Json(self.body)).into_response()
+    }
+}
+
+/// Build the complete application router for `state`.
+pub fn build_router(state: Arc<ServerState>) -> Router {
+    let protected = Router::new()
+        .route("/auth/logout", post(api_auth::logout))
+        .route("/auth/tokens", get(api_auth::list_tokens))
+        .route("/auth/tokens/{token_id}", delete(api_auth::revoke_token))
+        .route(
+            "/projects",
+            get(api_projects::list_projects).post(api_projects::create_project),
+        )
+        .route(
+            "/projects/{project_id}/threads",
+            get(api_projects::list_threads),
+        )
+        .route("/threads/{thread_id}/turns", get(api_projects::list_turns))
+        .route("/blobs/{sha256}", get(api_blobs::get_blob))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            api_auth::require_auth,
+        ));
+
+    let public = Router::new()
+        .route("/health", get(api_health::health))
+        .route("/auth/pair", post(api_auth::pair));
+
+    let mut router = Router::new()
+        .nest("/api", public.merge(protected))
+        .route("/ws/rpc", get(ws_rpc::handler))
+        .with_state(state.clone());
+
+    if let Some(web_dist) = &state.config.web_dist {
+        let index = web_dist.join("index.html");
+        router = router
+            .fallback_service(ServeDir::new(web_dist).not_found_service(ServeFile::new(index)));
+    }
+
+    router
+        .layer(CompressionLayer::new())
+        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+        .layer(cors_layer(&state.config.allowed_origins))
+        .layer(TraceLayer::new_for_http())
+}
+
+/// A running listener that can be addressed and shut down.
+pub struct ServerHandle {
+    addr: SocketAddr,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ServerHandle {
+    /// Address the listener actually bound, including the resolved ephemeral port.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stop serving and release the listener. Calling it again is a no-op.
+    pub async fn shutdown(&self) {
+        let mut slot = self.task.lock().await;
+        if let Some(task) = slot.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+/// Bind the configured address and serve until the returned handle is shut down.
+///
+/// A non-loopback bind is refused before the socket is opened unless a paired device, a memory
+/// credential or an active pairing flow exists, so an unauthenticated listener is never exposed.
+pub async fn serve(state: Arc<ServerState>) -> Result<ServerHandle, CoreError> {
+    ensure_bindable(&state).await?;
+    let listener = tokio::net::TcpListener::bind(state.config.bind).await?;
+    let addr = listener.local_addr()?;
+    let router = build_router(state);
+    let task = tokio::spawn(async move {
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(error) = axum::serve(listener, service).await {
+            tracing::error!(%error, "server stopped serving");
+        }
+    });
+    Ok(ServerHandle {
+        addr,
+        task: Mutex::new(Some(task)),
+    })
+}
+
+/// Fail closed before binding an address reachable from other machines.
+async fn ensure_bindable(state: &ServerState) -> Result<(), CoreError> {
+    let config = &state.config;
+    if config.bind.ip().is_loopback()
+        || config.allow_non_loopback
+        || config.pairing_required
+        || memory_credential_present()
+    {
+        return Ok(());
+    }
+    let has_device = state
+        .tokens
+        .list_tokens()
+        .await?
+        .iter()
+        .any(|token| token.revoked_at.is_none());
+    if has_device {
+        return Ok(());
+    }
+    Err(CoreError::Unauthorized(
+        "refusing to bind a non-loopback address without credentials or an active pairing flow"
+            .to_owned(),
+    ))
+}
+
+/// Browser CORS policy: the same exact origins allowed for the WebSocket, with credentials.
+fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    let origins: Vec<HeaderValue> = allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect();
+    let layer = CorsLayer::new()
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::DELETE,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::COOKIE,
+        ]);
+    if origins.is_empty() {
+        layer.allow_origin(Any)
+    } else {
+        layer
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_credentials(true)
+    }
+}

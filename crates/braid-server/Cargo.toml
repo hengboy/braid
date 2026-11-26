@@ -1,0 +1,26 @@
+[package]
+name = "braid-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Axum host server exposing the Braid HTTP data plane and the JSON-RPC WebSocket control plane."
+
+[dependencies]
+braid-core = { path = "../braid-core" }
+braid-protocol.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio-tungstenite.workspace = true
+tower.workspace = true

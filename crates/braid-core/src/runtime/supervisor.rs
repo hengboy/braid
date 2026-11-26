@@ -1,0 +1,461 @@
+//! At-most-once supervision of live provider turns.
+//!
+//! Long-lived agent work is never retried through the outbox: a turn either finishes, fails or is
+//! cancelled inside this supervisor, and a host restart converts whatever survived into an
+//! interrupted turn before any connection is accepted. The supervisor owns the adapter handles,
+//! forwards normalised events to the runtime sink, and bridges persisted approval decisions back to
+//! the turn that is blocked on them.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use braid_protocol::domain::{
+    Approval, ApprovalDecision, ApprovalOutcome, ApprovalRequest, ApprovalStatus, ServerEvent,
+    Thread, Turn,
+};
+use braid_protocol::rpc::EventEnvelope;
+use sqlx::{Row, Sqlite};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::blob_store::BlobStore;
+use crate::error::CoreError;
+use crate::ports::{
+    NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput, TurnContext,
+};
+use crate::runtime::RuntimeSink;
+use crate::runtime::approval_router::ApprovalRouter;
+use crate::runtime::event_bus::{EventBus, thread_stream_id};
+use crate::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
+use crate::storage::Storage;
+
+/// Depth of the channel between an adapter and its forwarding task.
+const EVENT_CHANNEL_DEPTH: usize = 1024;
+
+/// Counts produced by startup reconciliation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Turns moved from an active status to `interrupted`.
+    pub turns_interrupted: usize,
+    /// Pending approvals that were cancelled.
+    pub approvals_cancelled: usize,
+    /// Queued turns left untouched for the user to resume.
+    pub queued_preserved: usize,
+}
+
+struct ActiveRun {
+    handle: crate::ports::TurnHandle,
+    adapter: Arc<dyn ProviderAdapter>,
+    forwarder: Option<JoinHandle<()>>,
+}
+
+/// Owns every running turn of this host.
+pub struct ActiveRunSupervisor {
+    storage: Storage,
+    providers: Arc<dyn ProviderRegistry>,
+    blobs: BlobStore,
+    bus: Arc<EventBus>,
+    router: Arc<ApprovalRouter>,
+    sink: Arc<dyn RuntimeSink>,
+    limits: HotBufferLimits,
+    runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
+}
+
+impl ActiveRunSupervisor {
+    /// Assemble a supervisor; it stays inert until a turn is dispatched.
+    pub fn new(
+        storage: Storage,
+        providers: Arc<dyn ProviderRegistry>,
+        blobs: BlobStore,
+        bus: Arc<EventBus>,
+        router: Arc<ApprovalRouter>,
+        sink: Arc<dyn RuntimeSink>,
+        limits: HotBufferLimits,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            storage,
+            providers,
+            blobs,
+            bus,
+            router,
+            sink,
+            limits,
+            runs: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Storage this supervisor persists through.
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// Start the provider turn described by `turn` and forward its events to the sink.
+    ///
+    /// A provider that cannot be resolved or started is reported through the sink as a failed turn
+    /// so the caller has one observable failure path instead of an error that bypasses the state
+    /// machine.
+    pub async fn dispatch(
+        &self,
+        thread: &Thread,
+        turn: &Turn,
+        cwd: PathBuf,
+    ) -> Result<(), CoreError> {
+        let Some(adapter) = self.providers.get(&turn.provider) else {
+            self.report_failure(
+                &turn.turn_id,
+                "provider_not_found",
+                format!("no adapter registered for provider `{}`", turn.provider),
+            )
+            .await;
+            return Ok(());
+        };
+
+        let buffer = Arc::new(AsyncMutex::new(ActiveTurnBuffer::new(
+            thread.thread_id.clone(),
+            turn.turn_id.clone(),
+            thread.last_event_seq,
+            self.blobs.clone(),
+            self.limits,
+        )));
+        self.bus.register_buffer(buffer.clone());
+
+        let context = TurnContext {
+            thread_id: thread.thread_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            provider_session_id: thread.provider_session_id.clone(),
+            user_message: turn.user_message.clone(),
+            model: turn.model.clone(),
+            reasoning_effort: turn.reasoning_effort.clone(),
+            permission_mode: thread.permission_mode,
+            interaction_mode: thread.interaction_mode,
+            cwd,
+        };
+        let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
+        let handle = match adapter.start_turn(context, events).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.bus.remove_buffer(&thread.thread_id);
+                self.report_failure(&turn.turn_id, "start_failed", error.to_string())
+                    .await;
+                return Ok(());
+            }
+        };
+
+        let turn_id = turn.turn_id.clone();
+        let thread_id = thread.thread_id.clone();
+        lock(&self.runs).insert(
+            turn_id.clone(),
+            ActiveRun {
+                handle: handle.clone(),
+                adapter: adapter.clone(),
+                forwarder: None,
+            },
+        );
+
+        let runs = self.runs.clone();
+        let bus = self.bus.clone();
+        let router = self.router.clone();
+        let sink = self.sink.clone();
+        let forward_turn = turn_id.clone();
+        let forward_thread = thread_id.clone();
+        let forward_handle = handle;
+        let forward_adapter = adapter;
+        let buffer_for_task = buffer;
+        let forwarder = tokio::spawn(async move {
+            while let Some(event) = received.recv().await {
+                let approval_request = match &event {
+                    NormalizedAgentEvent::ApprovalRequested { request_id, .. } => {
+                        Some(request_id.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(request_id) = approval_request {
+                    // Register before forwarding so a decision that arrives while the sink is still
+                    // persisting the request is queued instead of lost.
+                    let decision = router.register(&request_id);
+                    sink.agent_event(forward_turn.clone(), event).await;
+                    let adapter = forward_adapter.clone();
+                    let handle = forward_handle.clone();
+                    tokio::spawn(async move {
+                        if let Ok(decision) = decision.await {
+                            let _ = adapter
+                                .respond_approval(&handle, &request_id, decision)
+                                .await;
+                        }
+                    });
+                    continue;
+                }
+
+                let terminal = matches!(
+                    event,
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                );
+                sink.agent_event(forward_turn.clone(), event).await;
+                if terminal {
+                    break;
+                }
+            }
+            if let Some(current) = bus.buffer_for(&forward_thread) {
+                if Arc::ptr_eq(&current, &buffer_for_task) {
+                    bus.remove_buffer(&forward_thread);
+                }
+            }
+            lock(&runs).remove(&forward_turn);
+        });
+        match lock(&self.runs).get_mut(&turn_id) {
+            Some(run) => run.forwarder = Some(forwarder),
+            None => forwarder.abort(),
+        }
+        Ok(())
+    }
+
+    /// Inject a message into a running turn.
+    pub async fn steer(&self, turn_id: &str, input: SteerInput) -> Result<SteerAck, CoreError> {
+        let (handle, adapter) = self
+            .run(turn_id)
+            .ok_or_else(|| CoreError::InvalidState(format!("turn `{turn_id}` is not active")))?;
+        adapter
+            .steer_turn(&handle, input)
+            .await
+            .map_err(|error| CoreError::Provider(error.to_string()))
+    }
+
+    /// Cancel a running turn; an already finished turn is not an error.
+    pub async fn cancel(&self, turn_id: &str) -> Result<(), CoreError> {
+        let Some((handle, adapter)) = self.run(turn_id) else {
+            return Ok(());
+        };
+        adapter
+            .cancel(&handle)
+            .await
+            .map_err(|error| CoreError::Provider(error.to_string()))
+    }
+
+    /// Whether a turn is currently supervised.
+    pub fn is_active(&self, turn_id: &str) -> bool {
+        lock(&self.runs).contains_key(turn_id)
+    }
+
+    /// Cancel every supervised turn and stop forwarding their events.
+    pub async fn shutdown(&self) {
+        let runs: Vec<ActiveRun> = {
+            let mut map = lock(&self.runs);
+            map.drain().map(|(_, run)| run).collect()
+        };
+        for run in runs {
+            let _ = run.adapter.cancel(&run.handle).await;
+            if let Some(forwarder) = run.forwarder {
+                forwarder.abort();
+            }
+        }
+    }
+
+    /// Convert every turn that survived a host crash into an interrupted turn.
+    ///
+    /// The whole reconciliation commits in one write transaction: unfinished turns become
+    /// `interrupted`, each produces a `TurnInterrupted` event on its thread stream, pending
+    /// approvals are cancelled with an `ApprovalResolved` event, their threads are marked
+    /// interrupted with the queue held, and queued turns are left exactly as they were. No provider
+    /// is contacted, because replaying a turn that may already have run a destructive tool is worse
+    /// than letting the user decide to resume it.
+    pub async fn reconcile_startup(
+        storage: &Storage,
+        bus: &EventBus,
+    ) -> Result<ReconcileReport, CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = storage.write_pool().begin().await?;
+        let mut published: Vec<(String, EventEnvelope)> = Vec::new();
+        let mut turns_interrupted = 0usize;
+
+        let unfinished = sqlx::query(
+            "SELECT turn_id, thread_id FROM proj_turns \
+             WHERE status IN ('preparing', 'running', 'waiting_approval') \
+             ORDER BY thread_id, ordinal",
+        )
+        .fetch_all(&mut *transaction)
+        .await?;
+        for row in &unfinished {
+            let turn_id: String = row.try_get("turn_id")?;
+            let thread_id: String = row.try_get("thread_id")?;
+            sqlx::query(
+                "UPDATE proj_turns SET status = 'interrupted', finished_at = ? WHERE turn_id = ?",
+            )
+            .bind(now)
+            .bind(&turn_id)
+            .execute(&mut *transaction)
+            .await?;
+            let event = ServerEvent::TurnInterrupted {
+                thread_id: thread_id.clone(),
+                turn_id,
+            };
+            let seq = insert_event(
+                &mut transaction,
+                &thread_id,
+                "turn_interrupted",
+                &event,
+                now,
+            )
+            .await?;
+            mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
+            let stream_id = thread_stream_id(&thread_id);
+            published.push((
+                thread_id,
+                EventEnvelope {
+                    seq,
+                    stream_id,
+                    event,
+                },
+            ));
+            turns_interrupted += 1;
+        }
+
+        let mut approvals_cancelled = 0usize;
+        let pending = sqlx::query(
+            "SELECT approval_id, thread_id, turn_id, kind, request_json, created_at \
+             FROM proj_approvals WHERE status = 'pending'",
+        )
+        .fetch_all(&mut *transaction)
+        .await?;
+        for row in &pending {
+            let approval_id: String = row.try_get("approval_id")?;
+            let thread_id: String = row.try_get("thread_id")?;
+            let turn_id: String = row.try_get("turn_id")?;
+            let kind_raw: String = row.try_get("kind")?;
+            let request_json: String = row.try_get("request_json")?;
+            let created_at: i64 = row.try_get("created_at")?;
+
+            let decision = ApprovalDecision {
+                outcome: ApprovalOutcome::Cancelled,
+                modified_input: None,
+                answer: None,
+            };
+            sqlx::query(
+                "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, resolved_at = ? \
+                 WHERE approval_id = ?",
+            )
+            .bind(serde_json::to_string(&decision)?)
+            .bind(now)
+            .bind(&approval_id)
+            .execute(&mut *transaction)
+            .await?;
+
+            let event = ServerEvent::ApprovalResolved {
+                approval: Approval {
+                    approval_id,
+                    thread_id: thread_id.clone(),
+                    turn_id,
+                    kind: decode_wire(kind_raw)?,
+                    status: ApprovalStatus::Cancelled,
+                    request: serde_json::from_str::<ApprovalRequest>(&request_json)?,
+                    decision: Some(decision),
+                    resolved_by_client: None,
+                    created_at,
+                    resolved_at: Some(now),
+                },
+            };
+            let seq = insert_event(
+                &mut transaction,
+                &thread_id,
+                "approval_resolved",
+                &event,
+                now,
+            )
+            .await?;
+            mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
+            let stream_id = thread_stream_id(&thread_id);
+            published.push((
+                thread_id,
+                EventEnvelope {
+                    seq,
+                    stream_id,
+                    event,
+                },
+            ));
+            approvals_cancelled += 1;
+        }
+
+        let queued_preserved: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE status = 'queued'")
+                .fetch_one(&mut *transaction)
+                .await?;
+        transaction.commit().await?;
+
+        for (thread_id, envelope) in published {
+            bus.set_committed_seq(&thread_id, envelope.seq);
+            bus.broadcast(envelope);
+        }
+
+        Ok(ReconcileReport {
+            turns_interrupted,
+            approvals_cancelled,
+            queued_preserved: queued_preserved as usize,
+        })
+    }
+
+    async fn report_failure(&self, turn_id: &str, error_code: &str, message: String) {
+        self.sink
+            .agent_event(
+                turn_id.to_owned(),
+                NormalizedAgentEvent::TurnFailed {
+                    error_code: error_code.to_owned(),
+                    message,
+                },
+            )
+            .await;
+    }
+
+    fn run(&self, turn_id: &str) -> Option<(crate::ports::TurnHandle, Arc<dyn ProviderAdapter>)> {
+        lock(&self.runs)
+            .get(turn_id)
+            .map(|run| (run.handle.clone(), run.adapter.clone()))
+    }
+}
+
+async fn insert_event(
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    thread_id: &str,
+    event_type: &str,
+    event: &ServerEvent,
+    now: i64,
+) -> Result<i64, CoreError> {
+    let result = sqlx::query(
+        "INSERT INTO events (event_id, stream_id, schema_version, event_type, payload_json, created_at) \
+         VALUES (?, ?, 1, ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(thread_stream_id(thread_id))
+    .bind(event_type)
+    .bind(serde_json::to_string(event)?)
+    .bind(now)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+async fn mark_thread_interrupted(
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    thread_id: &str,
+    seq: i64,
+    now: i64,
+) -> Result<(), CoreError> {
+    sqlx::query(
+        "UPDATE proj_threads SET status = 'interrupted', queue_held = 1, \
+         last_event_seq = ?, updated_at = ? WHERE thread_id = ?",
+    )
+    .bind(seq)
+    .bind(now)
+    .bind(thread_id)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+fn decode_wire<T: serde::de::DeserializeOwned>(raw: String) -> Result<T, CoreError> {
+    Ok(serde_json::from_value(serde_json::Value::String(raw))?)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}

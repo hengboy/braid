@@ -1,0 +1,623 @@
+//! Behavioral suite for the Codex `app-server` provider adapter.
+//!
+//! The adapter under test is built through its public `CodexAdapter` API with the
+//! dependency-free `fake_codex_app_server.mjs` subprocess as the executable. Per-instance
+//! environment for that subprocess is supplied with `CodexAdapter::with_env`: the shared
+//! `adapter()` helper installs `FAKE_CODEX_LOG`, and individual tests add their own flags.
+
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::time::Duration;
+
+use braid_adapters::codex::CodexAdapter;
+use braid_core::ports::{
+    NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext, TurnHandle,
+};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
+};
+use braid_protocol::host::ProviderHealthStatus;
+use serde_json::Value;
+use tokio::sync::mpsc::Receiver;
+use tokio::time::{Instant, timeout};
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_codex_app_server.mjs")
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after the epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("braid-codex-{tag}-{nanos}"));
+    std::fs::create_dir_all(&dir).expect("temp dir should be created");
+    dir
+}
+
+/// Builds an adapter whose spawned processes write their received frames to `log`.
+fn adapter(log: &Path) -> CodexAdapter {
+    CodexAdapter::with_command("node", vec![fixture().to_string_lossy().into_owned()])
+        .with_env("FAKE_CODEX_LOG", log.to_string_lossy().into_owned())
+}
+
+fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
+    TurnContext {
+        thread_id: "thread-test".into(),
+        turn_id: "turn-test".into(),
+        provider_session_id: session.map(str::to_owned),
+        user_message: UserMessage {
+            text: "hi".into(),
+            attachments: vec![],
+        },
+        model: "gpt-fake".into(),
+        reasoning_effort: Some("high".into()),
+        permission_mode: PermissionMode::Supervised,
+        interaction_mode: InteractionMode::Normal,
+        cwd: dir.to_path_buf(),
+    }
+}
+
+async fn start(
+    adapter: &CodexAdapter,
+    dir: &Path,
+    session: Option<&str>,
+) -> (TurnHandle, Receiver<NormalizedAgentEvent>) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<NormalizedAgentEvent>(64);
+    let handle = adapter
+        .start_turn(ctx(dir, session), tx)
+        .await
+        .expect("start_turn should succeed");
+    (handle, rx)
+}
+
+async fn next_until<F>(
+    rx: &mut Receiver<NormalizedAgentEvent>,
+    limit: Duration,
+    mut pred: F,
+) -> Option<NormalizedAgentEvent>
+where
+    F: FnMut(&NormalizedAgentEvent) -> bool,
+{
+    let deadline = Instant::now() + limit;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match timeout(remaining, rx.recv()).await {
+            Ok(Some(event)) if pred(&event) => return Some(event),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
+async fn collect_for(
+    rx: &mut Receiver<NormalizedAgentEvent>,
+    limit: Duration,
+    seen: &mut Vec<NormalizedAgentEvent>,
+) {
+    let deadline = Instant::now() + limit;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match timeout(remaining, rx.recv()).await {
+            Ok(Some(event)) => seen.push(event),
+            Ok(None) | Err(_) => return,
+        }
+    }
+}
+
+fn log_frames(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn frame_for<'a>(frames: &'a [Value], method: &str) -> Option<&'a Value> {
+    frames
+        .iter()
+        .find(|frame| frame.get("method").and_then(Value::as_str) == Some(method))
+}
+
+fn has_string_field(value: &Value, key: &str, expected: &str) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(name, child)| {
+            (name == key && child.as_str() == Some(expected))
+                || has_string_field(child, key, expected)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|child| has_string_field(child, key, expected)),
+        _ => false,
+    }
+}
+
+#[tokio::test]
+async fn probe_health_reports_installed_authenticated_fake() {
+    let dir = temp_dir("health");
+    let health = adapter(&dir.join("probe.log")).probe_health().await;
+    // The frozen ProviderHealth type carries installation/auth as `status` and the
+    // probed version string in `detail`.
+    assert_eq!(
+        health.status,
+        ProviderHealthStatus::Ready,
+        "fake CLI is installed and logged in"
+    );
+    let detail = health.detail.unwrap_or_default();
+    assert!(
+        detail.contains("fake"),
+        "probe should expose the fake CLI version, got {detail}"
+    );
+}
+
+#[cfg(unix)]
+fn executable_script(tag: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = temp_dir(tag).join("codex.sh");
+    std::fs::write(&path, body).expect("script should be written");
+    let mut permissions = std::fs::metadata(&path)
+        .expect("script metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).expect("script should be executable");
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_health_accepts_api_key_login() {
+    let api_key = executable_script(
+        "api-key-login",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 'codex-cli 0.172.0'
+elif [ "$1" = "login" ]; then
+  echo 'API key configured - sk-test-abcd'
+  exit 0
+fi
+"#,
+    );
+    let health = CodexAdapter::with_command(api_key, vec![])
+        .probe_health()
+        .await;
+    assert_eq!(
+        health.status,
+        ProviderHealthStatus::Ready,
+        "API-key login must count as authenticated: {:?}",
+        health.detail
+    );
+    assert!(
+        health
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("0.172.0"),
+        "probe detail should carry the CLI version: {:?}",
+        health.detail
+    );
+
+    let logged_out = executable_script(
+        "logged-out",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 'codex-cli 0.172.0'
+elif [ "$1" = "login" ]; then
+  echo 'Not logged in'
+  exit 1
+fi
+"#,
+    );
+    let health = CodexAdapter::with_command(logged_out, vec![])
+        .probe_health()
+        .await;
+    assert_eq!(
+        health.status,
+        ProviderHealthStatus::Unauthenticated,
+        "missing login must not be reported as ready: {:?}",
+        health.detail
+    );
+}
+
+#[tokio::test]
+async fn start_turn_streams_text_and_propagates_effort() {
+    let dir = temp_dir("stream");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log);
+    let (_handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let started = next_until(&mut rx, Duration::from_secs(10), |event| {
+        matches!(event, NormalizedAgentEvent::TurnStarted { .. })
+    })
+    .await
+    .expect("TurnStarted should arrive");
+    match started {
+        NormalizedAgentEvent::TurnStarted {
+            provider_session_id,
+        } => assert!(
+            matches!(
+                provider_session_id.as_deref(),
+                Some("thread-fake-1" | "session-fake-1")
+            ),
+            "start should expose the provider session id: {provider_session_id:?}"
+        ),
+        _ => unreachable!(),
+    }
+
+    let delta = next_until(&mut rx, Duration::from_secs(10), |event| {
+        matches!(event, NormalizedAgentEvent::TextDelta { text } if text.contains("hello from fake"))
+    })
+    .await
+    .expect("TextDelta with fake output should arrive");
+    assert!(matches!(delta, NormalizedAgentEvent::TextDelta { .. }));
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "turn should complete"
+    );
+
+    let frames = log_frames(&log);
+    let start_frame =
+        frame_for(&frames, "thread/start").expect("thread/start frame should be logged");
+    let params = start_frame.get("params").unwrap_or(start_frame);
+    assert!(
+        has_string_field(params, "effort", "high"),
+        "reasoning effort must reach the provider: {params}"
+    );
+    let wire = params.to_string();
+    assert!(
+        wire.contains("\"untrusted\""),
+        "supervised mode must require approval for every command: {params}"
+    );
+    assert!(
+        !wire.contains("on-request") && !wire.contains("\"never\""),
+        "supervised mode must not allow commands without approval: {params}"
+    );
+}
+
+#[tokio::test]
+async fn thread_resume_reuses_existing_session() {
+    let dir = temp_dir("resume");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log);
+    let (_handle, mut rx) = start(&adapter, &dir, Some("session-existing")).await;
+
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "resumed turn should complete"
+    );
+
+    let frames = log_frames(&log);
+    let resume = frame_for(&frames, "thread/resume").expect("thread/resume frame should be logged");
+    assert!(
+        resume.to_string().contains("session-existing"),
+        "resume must carry the existing provider session id: {resume}"
+    );
+    assert!(
+        frame_for(&frames, "thread/start").is_none(),
+        "an existing session must not start a fresh thread"
+    );
+}
+
+#[tokio::test]
+async fn two_turns_on_one_thread_resume_with_the_wire_thread_id() {
+    let dir = temp_dir("two-turn-resume");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log);
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let started = next_until(&mut rx, Duration::from_secs(10), |event| {
+        matches!(event, NormalizedAgentEvent::TurnStarted { .. })
+    })
+    .await
+    .expect("first turn should emit TurnStarted");
+    match started {
+        NormalizedAgentEvent::TurnStarted {
+            provider_session_id,
+        } => assert_eq!(
+            provider_session_id.as_deref(),
+            Some("thread-fake-1"),
+            "first turn must expose the wire thread id, not the provider sessionId: {provider_session_id:?}"
+        ),
+        _ => unreachable!(),
+    }
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "first turn should complete"
+    );
+
+    assert_eq!(
+        handle.provider_session_id.as_deref(),
+        Some("thread-fake-1"),
+        "persisted session must be the wire thread id: {:?}",
+        handle.provider_session_id
+    );
+    assert_ne!(
+        handle.provider_session_id.as_deref(),
+        Some("session-fake-1"),
+        "the distinct provider sessionId must never be persisted as a resume key"
+    );
+
+    let persisted = handle
+        .provider_session_id
+        .clone()
+        .expect("persisted provider session");
+    let (_second, mut second_rx) = start(&adapter, &dir, Some(&persisted)).await;
+    assert!(
+        next_until(&mut second_rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "second turn should complete"
+    );
+
+    let frames = log_frames(&log);
+    let resume = frame_for(&frames, "thread/resume").expect("thread/resume frame should be logged");
+    assert_eq!(
+        resume.pointer("/params/threadId").and_then(Value::as_str),
+        Some(persisted.as_str()),
+        "thread/resume must carry the persisted wire thread id: {resume}"
+    );
+    let start_count = frames
+        .iter()
+        .filter(|frame| frame.get("method").and_then(Value::as_str) == Some("thread/start"))
+        .count();
+    assert_eq!(start_count, 1, "only the first turn should start a thread");
+    let resume_count = frames
+        .iter()
+        .filter(|frame| frame.get("method").and_then(Value::as_str) == Some("thread/resume"))
+        .count();
+    assert_eq!(
+        resume_count, 1,
+        "only the second turn should resume a thread"
+    );
+}
+
+async fn approval_round_trip(method: &str) {
+    let dir = temp_dir("approval");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log)
+        .with_env("FAKE_CODEX_APPROVAL", "1")
+        .with_env("FAKE_CODEX_APPROVAL_METHOD", method)
+        .with_streaming_timeout(Duration::from_millis(150));
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let approval = next_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(event, NormalizedAgentEvent::ApprovalRequested { .. })
+    })
+    .await
+    .expect("ApprovalRequested should arrive");
+    match approval {
+        NormalizedAgentEvent::ApprovalRequested {
+            request_id,
+            kind,
+            request,
+        } => {
+            assert_eq!(request_id, "900", "fixture request id must be preserved");
+            assert_eq!(kind, ApprovalKind::ToolApproval);
+            assert!(
+                request.tool_name.is_some() || request.command.is_some(),
+                "approval should describe the tool or command: {request:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    // Longer than the streaming timeout: the watchdog must pause while awaiting a human.
+    let mut seen = Vec::new();
+    collect_for(&mut rx, Duration::from_millis(300), &mut seen).await;
+    assert!(
+        !seen.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnFailed { .. } | NormalizedAgentEvent::AuthRequired { .. }
+        )),
+        "waiting for approval must not trip the streaming watchdog: {seen:?}"
+    );
+
+    adapter
+        .respond_approval(
+            &handle,
+            "900",
+            ApprovalDecision {
+                outcome: ApprovalOutcome::Approved,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("respond_approval should succeed");
+    assert!(
+        next_until(&mut rx, Duration::from_secs(5), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "turn should complete after approval"
+    );
+
+    let frames = log_frames(&log);
+    let response = frames
+        .iter()
+        .find(|frame| {
+            frame.get("method").is_none()
+                && frame
+                    .get("id")
+                    .map(|id| id.to_string().trim_matches('"') == "900")
+                    .unwrap_or(false)
+        })
+        .expect("approval response should be logged");
+    let wire = response.to_string();
+    assert!(
+        wire.contains("allow") || wire.to_lowercase().contains("approv"),
+        "approval response should carry an allow/approved decision: {response}"
+    );
+}
+
+#[tokio::test]
+async fn supervised_approval_round_trip_and_watchdog_pause() {
+    // Every documented server-request name must be understood by the adapter, including the
+    // patch-approval callback that guards file writes.
+    approval_round_trip("ExecCommandApproval").await;
+    approval_round_trip("Item/commandExecution/requestApproval").await;
+    approval_round_trip("ApplyPatchApproval").await;
+}
+
+#[tokio::test]
+async fn steer_turn_forwards_text_to_the_provider() {
+    let dir = temp_dir("steer");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log);
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TurnStarted { .. })
+        })
+        .await
+        .is_some(),
+        "turn should start before steering"
+    );
+
+    let ack = adapter
+        .steer_turn(
+            &handle,
+            SteerInput {
+                text: "adjust".into(),
+                attachments: vec![],
+            },
+        )
+        .await
+        .expect("steer_turn should succeed");
+    assert!(ack.accepted, "provider should accept the steer");
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TextDelta { text } if text.contains("adjust"))
+        })
+        .await
+        .is_some(),
+        "steered text should be streamed back"
+    );
+
+    let frames = log_frames(&log);
+    let steer = frame_for(&frames, "turn/steer").expect("turn/steer frame should be logged");
+    assert!(
+        steer.to_string().contains("adjust"),
+        "turn/steer must carry the steered text: {steer}"
+    );
+}
+
+#[tokio::test]
+async fn auth_required_error_maps_to_auth_event() {
+    let dir = temp_dir("auth");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log).with_env("FAKE_CODEX_AUTH_ERROR", "1");
+    let (_handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let auth = next_until(&mut rx, Duration::from_secs(10), |event| {
+        matches!(event, NormalizedAgentEvent::AuthRequired { message } if !message.is_empty())
+    })
+    .await
+    .expect("AuthRequired with a message should arrive");
+    assert!(matches!(auth, NormalizedAgentEvent::AuthRequired { .. }));
+}
+
+#[cfg(unix)]
+fn process_gone(pid: u32) -> bool {
+    // `ps` exits non-success when the pid no longer exists.
+    !StdCommand::new("ps")
+        .args(["-p", &pid.to_string()])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_terminates_the_process_tree() {
+    let dir = temp_dir("cancel");
+    let child_pid_file = dir.join("child.pid");
+    let server_pid_file = dir.join("server.pid");
+    let adapter = adapter(&dir.join("frames.log"))
+        .with_env("FAKE_CODEX_CHILD", "1")
+        .with_env(
+            "FAKE_CODEX_CHILD_PID_FILE",
+            child_pid_file.to_string_lossy().into_owned(),
+        )
+        .with_env(
+            "FAKE_CODEX_APP_SERVER_PID_FILE",
+            server_pid_file.to_string_lossy().into_owned(),
+        )
+        .with_env("FAKE_CODEX_APPROVAL", "1");
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    assert!(
+        next_until(&mut rx, Duration::from_secs(5), |event| {
+            matches!(event, NormalizedAgentEvent::ApprovalRequested { .. })
+        })
+        .await
+        .is_some(),
+        "turn must be live before cancellation"
+    );
+
+    let mut child_pid = None;
+    for _ in 0..50 {
+        if let Ok(raw) = std::fs::read_to_string(&child_pid_file) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                child_pid = Some(pid);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let child_pid = child_pid.expect("fixture should publish its child pid");
+    let server_pid = std::fs::read_to_string(&server_pid_file)
+        .expect("fixture should publish its own pid")
+        .trim()
+        .parse::<u32>()
+        .expect("fixture pid should be numeric");
+
+    adapter
+        .cancel(&handle)
+        .await
+        .expect("cancel should succeed");
+
+    for _ in 0..50 {
+        if process_gone(child_pid) && process_gone(server_pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        process_gone(child_pid),
+        "child process must be gone after cancel"
+    );
+    assert!(
+        process_gone(server_pid),
+        "adapter subprocess must be gone after cancel"
+    );
+
+    let mut after = Vec::new();
+    collect_for(&mut rx, Duration::from_millis(500), &mut after).await;
+    assert!(
+        !after
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "no TurnCompleted may arrive after cancellation: {after:?}"
+    );
+}

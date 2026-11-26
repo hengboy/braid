@@ -1,0 +1,163 @@
+// Deterministic fake `claude` CLI: version/auth probes plus bidirectional NDJSON streaming.
+
+import { spawn } from "node:child_process";
+import { appendFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const SESSION = "session-fake-claude";
+const args = process.argv.slice(2);
+const logPath = process.env.FAKE_CLAUDE_LOG;
+
+function log(entry) {
+  if (!logPath) return;
+  appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
+}
+
+function emit(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+function textOf(frame) {
+  const content = frame?.message?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((part) => part?.type === "text")
+      .map((part) => part.text ?? "")
+      .join("");
+  }
+  return "";
+}
+
+function successResult() {
+  return {
+    type: "result",
+    subtype: "success",
+    result: "done",
+    session_id: SESSION,
+    usage: { input_tokens: 1, output_tokens: 2 },
+  };
+}
+
+function authErrorResult() {
+  return {
+    type: "result",
+    subtype: "error",
+    is_error: true,
+    result: "Invalid API key. Please run /login",
+    session_id: SESSION,
+  };
+}
+
+if (args.includes("--version")) {
+  process.stdout.write("2.1.0 (Claude Code fake)\n");
+  process.exit(0);
+}
+
+if (args.includes("auth") && args.includes("status")) {
+  process.stdout.write('{"loggedIn":true}\n');
+  process.exit(0);
+}
+
+log({ pid: process.pid });
+log({ argv: args, config_dir: process.env.CLAUDE_CONFIG_DIR ?? null });
+
+let spawnedChild = null;
+if (process.env.FAKE_CLAUDE_CHILD === "1") {
+  spawnedChild = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
+  const pidFile = process.env.FAKE_CLAUDE_CHILD_PID_FILE;
+  if (pidFile) writeFileSync(pidFile, `${spawnedChild.pid}\n`);
+}
+
+function shutdown() {
+  if (spawnedChild && !spawnedChild.killed) {
+    try {
+      spawnedChild.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+  process.exit(0);
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+
+let firstUserSeen = false;
+let resolveControl = null;
+
+async function runFirstTurn() {
+  emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
+  emit({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "hello from claude fake" }],
+    },
+  });
+
+  if (process.env.FAKE_CLAUDE_APPROVAL === "1") {
+    emit({
+      type: "control_request",
+      request_id: "req-1",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        input: { command: "ls" },
+      },
+    });
+    await new Promise((resolve) => {
+      resolveControl = resolve;
+    });
+  }
+
+  if (process.env.FAKE_CLAUDE_AUTH_ERROR === "1") {
+    emit(authErrorResult());
+    return;
+  }
+
+  emit({
+    type: "user",
+    message: {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "tool-1", content: "ok" }],
+    },
+  });
+  emit(successResult());
+}
+
+function runSteeredTurn(text) {
+  emit({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: `steered: ${text}` }],
+    },
+  });
+  emit(successResult());
+}
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("line", (line) => {
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+
+  if (frame?.type === "control_response") {
+    log(frame);
+    const resolve = resolveControl;
+    resolveControl = null;
+    if (resolve) resolve(frame);
+    return;
+  }
+
+  if (frame?.type !== "user") return;
+  if (!firstUserSeen) {
+    firstUserSeen = true;
+    void runFirstTurn();
+    return;
+  }
+  runSteeredTurn(textOf(frame));
+});

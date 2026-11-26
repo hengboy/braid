@@ -1,0 +1,102 @@
+//! Host self-description and provider capability negotiation.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+wire_enum! {
+    /// How a client reaches this host.
+    #[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
+    HostKind {
+        LocalEmbedded => "local_embedded",
+        RemoteHeadless => "remote_headless",
+    }
+}
+
+wire_enum! {
+    /// Result of probing a locally installed agent CLI.
+    #[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
+    ProviderHealthStatus {
+        Ready => "ready",
+        NotInstalled => "not_installed",
+        Unauthenticated => "unauthenticated",
+        Error => "error",
+    }
+}
+
+/// Host identity and capabilities exchanged during `session.hello`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
+pub struct HostDescriptor {
+    pub host_id: String,
+    pub display_name: String,
+    pub kind: HostKind,
+    pub os: String,
+    pub arch: String,
+    pub server_version: String,
+    pub protocol_version: u32,
+    pub min_compatible_protocol: u32,
+    pub available_providers: Vec<ProviderSummary>,
+    pub capabilities: HostCapabilities,
+}
+
+/// A probed agent provider with its health and capability bits.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
+pub struct ProviderSummary {
+    pub provider_id: String,
+    pub display_name: String,
+    pub version: Option<String>,
+    pub health: ProviderHealth,
+    pub capabilities: ProviderCapabilities,
+    pub models: Vec<ModelDescriptor>,
+}
+
+/// Capability bits that decide how concurrently submitted messages are dispatched.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
+pub struct ProviderCapabilities {
+    pub supports_active_steering: bool,
+    pub supports_queued_messages: bool,
+    pub supports_interrupt_restart: bool,
+    pub supports_active_approval: bool,
+    pub supports_reasoning_effort: bool,
+    pub supports_plan_mode: bool,
+    pub supports_session_resume: bool,
+}
+
+/// Host-wide capabilities advertised to clients.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
+pub struct HostCapabilities {
+    pub supports_pty: bool,
+    pub supports_steering: bool,
+    pub supports_queued_messages: bool,
+    pub supports_paginated_diff: bool,
+    pub supports_attachments: bool,
+    pub max_attachment_bytes: u64,
+    pub supports_sdk_bridge: bool,
+}
+
+/// A model offered by a provider, with its supported reasoning levels.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
+pub struct ModelDescriptor {
+    pub model_id: String,
+    pub display_name: String,
+    pub reasoning_efforts: Vec<String>,
+    pub default_reasoning_effort: Option<String>,
+}
+
+/// Current health of one provider probe.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
+pub struct ProviderHealth {
+    pub status: ProviderHealthStatus,
+    pub detail: Option<String>,
+}

@@ -1,0 +1,42 @@
+import type { Platform } from "./types";
+
+function currentOrigin(): string {
+  if (typeof window === "undefined") {
+    return "http://127.0.0.1";
+  }
+  return window.location.origin;
+}
+
+/**
+ * Same-origin browser adapter. Pairing is redeemed through the host's HTTP
+ * API, which sets an HttpOnly cookie, so no token ever reaches the page.
+ * Directories are typed manually because the browser has no native picker.
+ */
+export function createWebAdapter(): Platform {
+  return {
+    mode: "web",
+    async getLocalHostEndpoint() {
+      const baseUrl = currentOrigin();
+      const url = new URL(baseUrl);
+      const wsProtocol = url.protocol === "https:" ? "wss:" : "ws:";
+      return {
+        base_url: baseUrl,
+        ws_url: `${wsProtocol}//${url.host}/ws/rpc`,
+      };
+    },
+    async pickDirectory() {
+      return null;
+    },
+    async openInExternalEditor() {
+      throw new Error(
+        "opening an external editor is not available in browser mode",
+      );
+    },
+    async windowControl() {
+      // Browsers own their window chrome; nothing to delegate.
+    },
+    async updateTrayBadge() {
+      // No tray exists in browser mode.
+    },
+  };
+}

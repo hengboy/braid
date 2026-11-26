@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run frontend tests
+        run: pnpm test
+
+      - name: Build frontend bundle
+        run: pnpm build
+
+      - name: Lint with Biome
+        run: pnpm exec biome check .
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.91"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run headless Rust tests
+        run: cargo test --locked
+
+      - name: Run desktop shell tests
+        if: hashFiles('src-tauri/Cargo.toml') != ''
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Verify protocol TypeScript bindings
+        run: bash scripts/verify-protocol-ts.sh
+
+      - name: Verify architecture boundaries
+        run: bash scripts/verify-arch-boundaries.sh --strict-final
