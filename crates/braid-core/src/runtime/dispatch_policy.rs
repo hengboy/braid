@@ -62,20 +62,36 @@ pub fn decide(
     let Some(active) = active else {
         return DispatchDecision::StartImmediately;
     };
+    // A turn whose provider run has not finished is still winding down even when its persisted
+    // status is already terminal, so nothing may be merged into it or started beside it.
+    if active.stopping {
+        return DispatchDecision::QueueAfterActive;
+    }
     if is_terminal(active.status) {
         return DispatchDecision::StartImmediately;
     }
 
-    // A stopping turn, a slash maintenance command and a provider switch can never be merged into
-    // the running turn, so they queue regardless of what the client asked for.
+    // A slash maintenance command and a provider switch can never be merged into the running turn,
+    // so they queue regardless of what the client asked for.
     let provider_switch = matches!(&req.provider, Some(provider) if provider != current_provider);
-    if active.stopping || req.text.trim_start().starts_with('/') || provider_switch {
+    if req.text.trim_start().starts_with('/') || provider_switch {
         return DispatchDecision::QueueAfterActive;
     }
 
     if active.status == TurnStatus::Preparing {
         match req.requested {
             DispatchMode::SteerActive if caps.supports_active_steering => {
+                return DispatchDecision::StageForReady {
+                    target_turn_id: active.turn_id.clone(),
+                };
+            }
+            // Auto delivery may not be merged into a turn that is still preparing, so it waits for
+            // the turn to become ready instead of steering early; an explicit request keeps its
+            // queueing behaviour.
+            DispatchMode::StartImmediately
+                if caps.supports_active_steering
+                    && matches!(req.intent, DeliveryIntent::Auto) =>
+            {
                 return DispatchDecision::StageForReady {
                     target_turn_id: active.turn_id.clone(),
                 };

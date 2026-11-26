@@ -646,17 +646,33 @@ impl Actor {
         }
 
         let turns = list_turns(transaction, &thread.thread_id).await?;
-        let active = turns
+        // A turn whose persisted status is already terminal but whose provider run is still
+        // supervised is in stop teardown: the supervisor drops it only once the provider reports
+        // back or its process ends, so a concurrent submission must not start beside it.
+        let active_turn = turns
             .iter()
             .filter(|turn| is_active(turn.status))
             .min_by_key(|turn| turn.ordinal)
-            .cloned();
-        let active_turn = active.as_ref().map(|turn| ActiveTurn {
-            turn_id: turn.turn_id.clone(),
-            status: turn.status,
-            provider: turn.provider.clone(),
-            stopping: false,
-        });
+            .map(|turn| ActiveTurn {
+                turn_id: turn.turn_id.clone(),
+                status: turn.status,
+                provider: turn.provider.clone(),
+                stopping: false,
+            })
+            .or_else(|| {
+                turns
+                    .iter()
+                    .filter(|turn| {
+                        is_terminal(turn.status) && self.supervisor.is_active(&turn.turn_id)
+                    })
+                    .min_by_key(|turn| turn.ordinal)
+                    .map(|turn| ActiveTurn {
+                        turn_id: turn.turn_id.clone(),
+                        status: turn.status,
+                        provider: turn.provider.clone(),
+                        stopping: true,
+                    })
+            });
         // Capabilities belong to the provider the submitted turn will actually run on.
         let caps = self
             .providers
@@ -1326,29 +1342,37 @@ impl Actor {
         let staged = list_staged(&mut transaction, &thread_id, &turn_id).await?;
         let mut events = vec![("turn_started", ServerEvent::TurnStarted { turn: updated })];
         let mut actions = Vec::new();
-        for mut staged_turn in staged {
+        let mut staged_turns = staged.into_iter();
+        // Only the first staged message joins the turn that just became ready; the remaining ones
+        // can no longer be steered, so they rejoin the ordinary queue without a stage marker.
+        if let Some(mut promoted) = staged_turns.next() {
             sqlx::query(
                 "UPDATE proj_turns SET status = 'completed', steer_when_ready_turn_id = NULL, \
                  finished_at = ? WHERE turn_id = ?",
             )
             .bind(now)
-            .bind(&staged_turn.turn_id)
+            .bind(&promoted.turn_id)
             .execute(&mut *transaction)
             .await?;
-            staged_turn.status = TurnStatus::Completed;
-            staged_turn.steer_when_ready_turn_id = None;
-            staged_turn.finished_at = Some(now);
+            promoted.status = TurnStatus::Completed;
+            promoted.steer_when_ready_turn_id = None;
+            promoted.finished_at = Some(now);
             actions.push(Action::Steer {
                 turn_id: turn_id.clone(),
                 input: SteerInput {
-                    text: staged_turn.user_message.text.clone(),
-                    attachments: staged_turn.user_message.attachments.clone(),
+                    text: promoted.user_message.text.clone(),
+                    attachments: promoted.user_message.attachments.clone(),
                 },
             });
             events.push((
                 "turn_updated",
-                ServerEvent::TurnUpdated { turn: staged_turn },
+                ServerEvent::TurnUpdated { turn: promoted },
             ));
+        }
+        let demoted =
+            demote_staged(&mut transaction, &thread_id, staged_turns.collect()).await?;
+        for turn in demoted {
+            events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
         }
         if !actions.is_empty() {
             let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
@@ -1619,8 +1643,9 @@ impl Actor {
             ServerEvent::TurnCompleted { turn: completed },
         )];
         let mut actions = Vec::new();
+        let mut staged_turns = staged.into_iter();
 
-        if let Some(mut promoted) = staged.into_iter().next() {
+        if let Some(mut promoted) = staged_turns.next() {
             sqlx::query(
                 "UPDATE proj_turns SET status = 'preparing', steer_when_ready_turn_id = NULL, \
                  queue_position = NULL WHERE turn_id = ?",
@@ -1638,6 +1663,10 @@ impl Actor {
             promoted.status = TurnStatus::Preparing;
             promoted.steer_when_ready_turn_id = None;
             promoted.queue_position = None;
+            // Whatever could not be handed to the promoted turn becomes an ordinary queued turn,
+            // because a finished target can no longer receive a staged message.
+            let demoted =
+                demote_staged(&mut transaction, &thread_id, staged_turns.collect()).await?;
 
             let thread_after = load_thread(&mut transaction, &thread_id)
                 .await?
@@ -1650,6 +1679,9 @@ impl Actor {
                     turn: promoted.clone(),
                 },
             ));
+            for turn in demoted {
+                events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+            }
             events.push((
                 "queue_changed",
                 ServerEvent::QueueChanged {
@@ -1736,14 +1768,28 @@ impl Actor {
         .bind(&thread_id)
         .execute(&mut *transaction)
         .await?;
-        self.finalize(
-            transaction,
-            &thread_id,
-            &[("turn_updated", ServerEvent::TurnUpdated { turn: failed })],
-            None,
-            now,
-        )
-        .await
+        // A staged message can never reach a failed turn, so it becomes an ordinary queued turn
+        // instead of keeping a marker that points at a finished turn.
+        let staged = list_staged(&mut transaction, &thread_id, &failed.turn_id).await?;
+        let had_staged = !staged.is_empty();
+        let demoted = demote_staged(&mut transaction, &thread_id, staged).await?;
+        let mut events = vec![("turn_updated", ServerEvent::TurnUpdated { turn: failed })];
+        for turn in demoted {
+            events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+        }
+        if had_staged {
+            let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
+            events.push((
+                "queue_changed",
+                ServerEvent::QueueChanged {
+                    thread_id: thread_id.clone(),
+                    queue_held: true,
+                    queued_turn_ids,
+                },
+            ));
+        }
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await
     }
 
     async fn agent_auth_required(
@@ -1762,21 +1808,39 @@ impl Actor {
         .bind(&thread_id)
         .execute(&mut *transaction)
         .await?;
-        self.finalize(
-            transaction,
-            &thread_id,
-            &[(
-                "auth_required",
-                ServerEvent::AuthRequired {
+        // No staged message can reach a turn that lost its credentials, so it rejoins the queue
+        // without a marker that would point at a finished turn.
+        let staged = list_staged(&mut transaction, &thread_id, &turn.turn_id).await?;
+        let had_staged = !staged.is_empty();
+        let demoted = demote_staged(&mut transaction, &thread_id, staged).await?;
+        let mut events = vec![(
+            "auth_required",
+            ServerEvent::AuthRequired {
+                thread_id: thread_id.clone(),
+                provider,
+                message,
+            },
+        )];
+        for turn in demoted {
+            events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+        }
+        if had_staged {
+            let queue_held = load_thread(&mut transaction, &thread_id)
+                .await?
+                .map(|thread| thread.queue_held)
+                .unwrap_or(false);
+            let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
+            events.push((
+                "queue_changed",
+                ServerEvent::QueueChanged {
                     thread_id: thread_id.clone(),
-                    provider,
-                    message,
+                    queue_held,
+                    queued_turn_ids,
                 },
-            )],
-            None,
-            now,
-        )
-        .await
+            ));
+        }
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await
     }
 }
 
@@ -1784,6 +1848,16 @@ fn is_active(status: TurnStatus) -> bool {
     matches!(
         status,
         TurnStatus::Preparing | TurnStatus::Running | TurnStatus::WaitingApproval
+    )
+}
+
+fn is_terminal(status: TurnStatus) -> bool {
+    matches!(
+        status,
+        TurnStatus::Completed
+            | TurnStatus::Failed
+            | TurnStatus::Cancelled
+            | TurnStatus::Interrupted
     )
 }
 
@@ -1975,7 +2049,7 @@ async fn list_staged(
     let sql = format!(
         "SELECT {TURN_COLUMNS} FROM proj_turns \
          WHERE thread_id = ? AND status = 'queued' AND steer_when_ready_turn_id = ? \
-         ORDER BY created_at, ordinal"
+         ORDER BY ordinal"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(thread_id)
@@ -1983,6 +2057,54 @@ async fn list_staged(
         .fetch_all(&mut **transaction)
         .await?;
     rows.iter().map(turn_from_row).collect()
+}
+
+/// Turn staged messages that can no longer be steered into ordinary queued turns.
+///
+/// Each row loses its stage marker and takes the next dense queue position after the thread's
+/// existing queued turns, so a message staged against a ready or finished turn can never stay
+/// orphaned. The returned turns carry their demoted state for the events the caller emits.
+async fn demote_staged(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    staged: Vec<Turn>,
+) -> Result<Vec<Turn>, CoreError> {
+    if staged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut position = next_queue_position(transaction, thread_id).await?;
+    let mut demoted = Vec::with_capacity(staged.len());
+    for mut turn in staged {
+        sqlx::query(
+            "UPDATE proj_turns SET status = 'queued', steer_when_ready_turn_id = NULL, \
+             queue_position = ? WHERE turn_id = ?",
+        )
+        .bind(position)
+        .bind(&turn.turn_id)
+        .execute(&mut **transaction)
+        .await?;
+        turn.status = TurnStatus::Queued;
+        turn.steer_when_ready_turn_id = None;
+        turn.queue_position = Some(position);
+        position += 1;
+        demoted.push(turn);
+    }
+    Ok(demoted)
+}
+
+/// Next free queue position for an ordinary queued turn of the thread.
+async fn next_queue_position(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<u32, CoreError> {
+    let highest: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(queue_position), 0) FROM proj_turns \
+         WHERE thread_id = ? AND status = 'queued' AND steer_when_ready_turn_id IS NULL",
+    )
+    .bind(thread_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    Ok(highest as u32 + 1)
 }
 
 async fn queued_ids(

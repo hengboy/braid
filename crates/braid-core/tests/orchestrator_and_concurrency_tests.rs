@@ -379,9 +379,22 @@ async fn idle_message_starts_immediately() {
 
 #[tokio::test]
 async fn race_a_auto_prefers_steering_when_active() {
-    let rig = Rig::new(caps(true, true, true), Some(gated())).await;
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    })).await;
     let first = rig.send("m-1", "first").await;
     assert!(rig.active(first.data["turn_id"].as_str().expect("turn id")).await);
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    rig.provider.release_start();
+    let wait_storage = rig.storage.clone();
+    assert!(wait_until(move || {
+        let storage = wait_storage.clone();
+        let id = first_id.clone();
+        async move { turn_status(&storage, &id).await == Some(TurnStatus::Running) }
+    })
+    .await);
     let second = rig.send("m-2", "steer me").await;
     assert_eq!(second.data["dispatch"], "steer_active");
     assert_eq!(rig.storage.list_turns(&rig.tid).await.expect("turns").len(), 1);
@@ -1153,5 +1166,269 @@ async fn fresh_turn_context_has_empty_session_environment() {
         context.env.is_empty(),
         "a fresh turn must start with no session-specific environment"
     );
+    rig.handle.shutdown().await;
+}
+
+// AC-005(c): a submission made while a real cancellation is in flight must be forced into the
+// queue, not steered into or started alongside the stopping turn.
+#[tokio::test]
+async fn stopping_teardown_forces_queued_submission_end_to_end() {
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        gate_cancel: true,
+        ..Default::default()
+    })).await;
+    let first = rig.send("stop-first", "hold this turn").await;
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.active(&first_id).await);
+    rig.provider.release_start();
+    assert!(rig.status(&first_id, TurnStatus::Running).await);
+
+    let handle = rig.handle.clone();
+    let cancel_thread = rig.tid.clone();
+    let cancel_turn = first_id.clone();
+    let cancel_task = tokio::spawn(async move {
+        handle
+            .submit(envelope(
+                "stop-cancel",
+                Command::TurnCancel {
+                    thread_id: cancel_thread,
+                    turn_id: cancel_turn,
+                    hold_queue: false,
+                },
+            ))
+            .await
+            .expect("cancel submit")
+    });
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            async move { provider.cancel_calls() >= 1 }
+        })
+        .await,
+        "the provider cancel must be in flight"
+    );
+
+    let cancel_response = cancel_task.await.expect("cancel task join");
+    assert_eq!(cancel_response.status, CommandStatus::Accepted);
+
+    let handle = rig.handle.clone();
+    let submit_thread = rig.tid.clone();
+    let submit_task = tokio::spawn(async move {
+        handle
+            .submit(envelope(
+                "stop-during-teardown",
+                message(
+                    &submit_thread,
+                    "during teardown",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .await
+            .expect("message submit")
+    });
+    let response = submit_task.await.expect("submit task join");
+    assert_eq!(
+        response.data["dispatch"], "queue_after_active",
+        "a submission during stopping teardown must be forced into the queue"
+    );
+    let queued_id = response.data["queued_turn_id"]
+        .as_str()
+        .expect("queued turn id")
+        .to_owned();
+    let queued = rig
+        .storage
+        .get_turn(&queued_id)
+        .await
+        .expect("queued lookup")
+        .expect("queued turn exists");
+    assert_eq!(queued.status, TurnStatus::Queued);
+    assert_eq!(queued.user_message.text, "during teardown");
+    assert!(queued.steer_when_ready_turn_id.is_none());
+    assert_eq!(rig.provider.start_calls(), 1, "no turn may start during teardown");
+
+    rig.provider.release_cancel();
+    assert!(rig.status(&first_id, TurnStatus::Cancelled).await);
+    rig.handle.shutdown().await;
+}
+
+// AC-005(d): auto delivery against a preparing, steering-capable turn stages until ready.
+#[tokio::test]
+async fn auto_delivery_against_preparing_turn_stages_in_policy() {
+    let preparing = ActiveTurn {
+        turn_id: "turn-preparing".to_owned(),
+        status: TurnStatus::Preparing,
+        provider: "codex".to_owned(),
+        stopping: false,
+    };
+    let request = DispatchRequest {
+        requested: DispatchMode::StartImmediately,
+        intent: DeliveryIntent::Auto,
+        provider: None,
+        text: "auto message".to_owned(),
+    };
+    assert_eq!(
+        decide(Some(&preparing), &caps(true, true, true), &request, "codex"),
+        DispatchDecision::StageForReady {
+            target_turn_id: "turn-preparing".to_owned(),
+        },
+        "start_immediately + auto against a preparing turn must stage, not steer early"
+    );
+}
+
+#[tokio::test]
+async fn auto_delivery_against_preparing_turn_stages_and_steers_when_ready() {
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    })).await;
+    let first = rig.send("auto-first", "target turn").await;
+    let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&target_id, TurnStatus::Preparing).await);
+
+    let staged = rig.send("auto-staged", "stage auto").await;
+    assert_eq!(
+        staged.data["dispatch"], "stage_for_ready",
+        "auto delivery against a preparing turn must stage rather than steer early"
+    );
+    let staged_id = staged.data["queued_turn_id"]
+        .as_str()
+        .expect("staged turn id")
+        .to_owned();
+    let staged_row = rig
+        .storage
+        .get_turn(&staged_id)
+        .await
+        .expect("staged lookup")
+        .expect("staged turn exists");
+    assert_eq!(staged_row.status, TurnStatus::Queued);
+    assert_eq!(
+        staged_row.steer_when_ready_turn_id.as_deref(),
+        Some(target_id.as_str())
+    );
+
+    rig.provider.release_start();
+    assert!(rig.status(&target_id, TurnStatus::Running).await);
+    assert!(rig.steered("stage auto").await);
+    let after = rig
+        .storage
+        .get_turn(&staged_id)
+        .await
+        .expect("staged lookup after ready")
+        .expect("staged turn exists");
+    assert!(after.steer_when_ready_turn_id.is_none());
+    assert_ne!(after.status, TurnStatus::Queued);
+    rig.handle.shutdown().await;
+}
+
+// AC-005(e): only the first of several staged messages joins the ready turn; the rest become
+// ordinary ordered queued turns with no dangling stage marker.
+#[tokio::test]
+async fn multiple_staged_steers_converge_to_one_steer_and_one_ordered_queued_turn() {
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    })).await;
+    let first = rig.send("multi-first", "target turn").await;
+    let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&target_id, TurnStatus::Preparing).await);
+
+    let a = rig.steer("multi-stage-a", "first staged").await;
+    let b = rig.steer("multi-stage-b", "second staged").await;
+    assert_eq!(a.data["dispatch"], "stage_for_ready");
+    assert_eq!(b.data["dispatch"], "stage_for_ready");
+    let a_id = a.data["queued_turn_id"].as_str().expect("id").to_owned();
+    let b_id = b.data["queued_turn_id"].as_str().expect("id").to_owned();
+
+    rig.provider.release_start();
+    assert!(rig.status(&target_id, TurnStatus::Running).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let inputs = rig.provider.steer_inputs();
+    assert_eq!(
+        inputs.len(),
+        1,
+        "exactly one staged message may be steered into the ready turn"
+    );
+    assert_eq!(inputs[0].text, "first staged");
+
+    let turns = rig.storage.list_turns(&rig.tid).await.expect("turns after ready");
+    let a_after = turns.iter().find(|turn| turn.turn_id == a_id).expect("first staged after");
+    let b_after = turns.iter().find(|turn| turn.turn_id == b_id).expect("second staged after");
+    assert!(a_after.steer_when_ready_turn_id.is_none());
+    assert_ne!(a_after.status, TurnStatus::Queued);
+    assert_eq!(
+        b_after.status, TurnStatus::Queued,
+        "the second staged message must become an ordinary queued turn"
+    );
+    assert!(b_after.steer_when_ready_turn_id.is_none());
+    let position = b_after.queue_position.expect("monotonic queue position");
+    let max_other = turns
+        .iter()
+        .filter(|turn| turn.turn_id != b_id && turn.status == TurnStatus::Queued)
+        .filter_map(|turn| turn.queue_position)
+        .max()
+        .unwrap_or(0);
+    assert!(position > max_other, "the demoted turn must sort after existing queued turns");
+    let orphaned = turns
+        .iter()
+        .filter(|turn| turn.steer_when_ready_turn_id.as_deref() == Some(target_id.as_str()))
+        .count();
+    assert_eq!(orphaned, 0, "no staged row may be left orphaned");
+    rig.handle.shutdown().await;
+}
+
+// AC-005(e): when the staged target completes, the demoted second message must dequeue on its own
+// instead of remaining queued forever with a dangling stage marker. The mock always reports
+// TurnStarted before TurnCompleted, so the drivable ending is ready-then-complete.
+#[tokio::test]
+async fn demoted_second_staged_message_starts_after_target_completes() {
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        ..Default::default()
+    })).await;
+    let first = rig.send("complete-first", "target turn").await;
+    let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&target_id, TurnStatus::Preparing).await);
+
+    let a = rig.steer("complete-stage-a", "first staged").await;
+    let b = rig.steer("complete-stage-b", "second staged").await;
+    assert_eq!(a.data["dispatch"], "stage_for_ready");
+    assert_eq!(b.data["dispatch"], "stage_for_ready");
+    let b_id = b.data["queued_turn_id"].as_str().expect("id").to_owned();
+
+    rig.provider.release_start();
+    assert!(rig.status(&target_id, TurnStatus::Completed).await);
+    assert!(
+        rig.start_calls(2).await,
+        "the demoted second staged message must start as its own turn"
+    );
+    let second = rig
+        .storage
+        .get_turn(&b_id)
+        .await
+        .expect("second lookup")
+        .expect("second turn exists");
+    assert!(matches!(
+        second.status,
+        TurnStatus::Preparing | TurnStatus::Running | TurnStatus::Completed
+    ));
+    assert!(second.steer_when_ready_turn_id.is_none());
+    assert_eq!(second.user_message.text, "second staged");
+    let orphaned = rig
+        .storage
+        .list_turns(&rig.tid)
+        .await
+        .expect("turns")
+        .iter()
+        .any(|turn| turn.steer_when_ready_turn_id.as_deref() == Some(target_id.as_str()));
+    assert!(!orphaned, "no staged row may retain a dangling marker");
     rig.handle.shutdown().await;
 }
