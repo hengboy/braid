@@ -1306,3 +1306,72 @@ async fn empty_allowed_origins_preflight_never_emits_wildcard_cors() {
         "empty allowed_origins must not emit a wildcard CORS origin"
     );
 }
+
+// AC-002: a completed turn whose assistant stream passed the buffer cap persists its full answer
+// to a blob, and the HTTP blob endpoint serves the original bytes in full.
+#[tokio::test]
+async fn spilled_turn_output_is_retrievable_over_http() {
+    let chunk = "assistant overflow payload ".repeat(40_000);
+    let script = MockTurnScript {
+        events: (0..5)
+            .map(|index| NormalizedAgentEvent::TextDelta {
+                text: format!("{chunk}{index}"),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let r = rig_with(RuntimeConfig::default().event_bus_capacity, script).await;
+    submit_message(&r.runtime, &r.thread_id, "produce a spilled answer").await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut digest = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(turn) = r
+            .storage
+            .list_turns(&r.thread_id)
+            .await
+            .expect("list turns")
+            .into_iter()
+            .find(|turn| turn.status == TurnStatus::Completed)
+        {
+            if let Some(found) = turn.assistant_blob_sha256 {
+                digest = Some(found);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let digest = digest.expect("a completed overflowing turn must expose assistant_blob_sha256");
+    assert_eq!(digest.len(), 64, "the digest must be a lowercase SHA-256 hex value");
+
+    let router = build_router(r.state.clone());
+    let fetched = http(
+        router.clone(),
+        with_bearer(
+            request("GET", &format!("/api/blobs/{digest}")),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(fetched.status(), StatusCode::OK, "the spilled blob must be served");
+    let body = to_bytes(fetched.into_body(), usize::MAX)
+        .await
+        .expect("blob body")
+        .to_vec();
+    let expected = (0..5).map(|index| format!("{chunk}{index}")).collect::<String>();
+    assert_eq!(
+        String::from_utf8(body).expect("blob must be UTF-8"),
+        expected,
+        "HTTP must return the complete original assistant stream"
+    );
+
+    let unknown = http(
+        router,
+        with_bearer(
+            request("GET", &format!("/api/blobs/{}", "b".repeat(64))),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND, "an unknown digest must 404");
+}

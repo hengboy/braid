@@ -757,3 +757,404 @@ esac
     assert!(!process_alive(server_pid), "server must exit after SIGTERM");
     assert!(!process_alive(child_pid), "codex child must be terminated with the host");
 }
+
+/// Write an optional host config inside an isolated HOME.
+fn write_config(home: &Path, contents: &str) {
+    let dir = home.join(".braid");
+    std::fs::create_dir_all(&dir).expect("create isolated .braid");
+    std::fs::write(dir.join("config.toml"), contents).expect("write isolated config.toml");
+}
+
+/// A wildcard bind prints `0.0.0.0:<port>`; dial it through loopback.
+fn dial_address(address: &str) -> String {
+    match address.strip_prefix("0.0.0.0:") {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => address.to_owned(),
+    }
+}
+
+/// Perform a raw WS upgrade with an explicit Origin, returning the stream and response banner.
+#[cfg(unix)]
+async fn ws_handshake(address: &str, token: &str, origin: &str) -> (TcpStream, String) {
+    let mut stream = TcpStream::connect(address).await.expect("ws connect");
+    let request = format!(
+        "GET /ws/rpc HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: braid.v1, auth.{token}\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("ws handshake write");
+    let mut bytes = Vec::new();
+    let mut one = [0u8; 1];
+    loop {
+        stream.read_exact(&mut one).await.expect("ws handshake read");
+        bytes.push(one[0]);
+        if bytes.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    (stream, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// AC-011: `~/.braid/config.toml` reaches the host descriptor and the origin allow-list.
+#[cfg(unix)]
+#[tokio::test]
+async fn config_toml_applies_display_name_and_allowed_origins() {
+    let home = tempfile::tempdir().expect("temp HOME");
+    let configured_origin = "http://config.example:5173";
+    write_config(
+        home.path(),
+        &format!(
+            "display_name = \"Configured Lab Host\"\n\
+             allowed_origins = [\"{configured_origin}\"]\n\
+             outbox_poll_interval_ms = 20\n\
+             maintenance_interval_secs = 1\n\
+             watchdog_streaming_timeout_secs = 2\n\
+             watchdog_reasoning_timeout_secs = 3\n\
+             watchdog_tool_timeout_secs = 4\n\
+             idle_process_reap_secs = 5\n"
+        ),
+    );
+    let (mut child, address, code) =
+        spawn_serve(home.path(), &["--bind", "127.0.0.1:0", "--pair"]).await;
+    let client = reqwest::Client::new();
+    let token = redeem(&client, &address, &code).await;
+
+    let health = client
+        .get(format!("http://{address}/api/health"))
+        .send()
+        .await
+        .expect("health request")
+        .status();
+    assert_eq!(health, StatusCode::OK, "a configured host must serve health");
+
+    let (_stream, banner) = ws_handshake(&address, &token, configured_origin).await;
+    assert!(
+        banner.starts_with("HTTP/1.1 101"),
+        "a configured origin must be accepted: {banner}"
+    );
+    let mut ws = ws_connect(&address, &token).await;
+    let hello = ws_call(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "config-test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    assert_eq!(
+        hello["host"]["display_name"], json!("Configured Lab Host"),
+        "config.toml display_name must reach session.hello: {hello}"
+    );
+
+    let (_rejected, banner) = ws_handshake(&address, &token, "https://evil.example").await;
+    assert!(
+        banner.starts_with("HTTP/1.1 403"),
+        "an origin outside the configured list must be refused: {banner}"
+    );
+    child.kill().await.ok();
+}
+
+/// AC-011: with no config file, the documented defaults apply and no extra origin is allowed.
+#[cfg(unix)]
+#[tokio::test]
+async fn absent_config_toml_uses_documented_defaults() {
+    let home = tempfile::tempdir().expect("temp HOME");
+    let (mut child, address, code) =
+        spawn_serve(home.path(), &["--bind", "127.0.0.1:0", "--pair"]).await;
+    let client = reqwest::Client::new();
+    let token = redeem(&client, &address, &code).await;
+
+    let mut ws = ws_connect(&address, &token).await;
+    let hello = ws_call(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "defaults-test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    let display = hello["host"]["display_name"]
+        .as_str()
+        .expect("a default display name")
+        .to_owned();
+    assert!(!display.is_empty(), "the default display name must not be empty");
+    assert_ne!(display, "Configured Lab Host");
+
+    let (_rejected, banner) = ws_handshake(&address, &token, "https://evil.example").await;
+    assert!(
+        banner.starts_with("HTTP/1.1 403"),
+        "default allowed_origins is empty: {banner}"
+    );
+    child.kill().await.ok();
+}
+
+/// AC-011: malformed TOML, a wrong value type and a zero interval all fail before binding.
+#[tokio::test]
+async fn invalid_config_toml_fails_closed_before_binding() {
+    for (label, contents, key) in [
+        (
+            "malformed",
+            "display_name = [unterminated\n",
+            "config",
+        ),
+        ("wrong type", "display_name = 42\n", "display_name"),
+        (
+            "zero interval",
+            "outbox_poll_interval_ms = 0\n",
+            "outbox_poll_interval_ms",
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temp HOME");
+        write_config(home.path(), contents);
+        let result = timeout(
+            Duration::from_secs(10),
+            braid()
+                .env("HOME", home.path())
+                .args(["serve", "--bind", "127.0.0.1:0"])
+                .output(),
+        )
+        .await
+        .expect("invalid config must fail promptly")
+        .expect("spawn braid serve");
+        assert!(!result.status.success(), "{label}: startup must exit non-zero");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            !stdout.contains("braid listening on http://"),
+            "{label}: no listener may be printed: {stdout}"
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr).to_ascii_lowercase();
+        assert!(
+            stderr.contains(key),
+            "{label}: the error must name `{key}`: {stderr}"
+        );
+    }
+}
+
+/// AC-011: a host paired once on a wildcard address restarts there without `--pair`.
+#[cfg(unix)]
+#[tokio::test]
+async fn paired_non_loopback_host_restarts_without_pair_flag() {
+    let home = tempfile::tempdir().expect("temp HOME");
+    let (mut first, address, code) =
+        spawn_serve(home.path(), &["--bind", "0.0.0.0:0", "--pair"]).await;
+    let client = reqwest::Client::new();
+    let token = redeem(&client, &dial_address(&address), &code).await;
+    first.kill().await.ok();
+
+    let (mut second, restarted, _) =
+        spawn_serve(home.path(), &["--bind", "0.0.0.0:0"]).await;
+    let status = client
+        .get(format!("http://{}/api/projects", dial_address(&restarted)))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("paired restart request")
+        .status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a persisted device token must authorize the restarted non-loopback host"
+    );
+    second.kill().await.ok();
+}
+
+/// AC-011: a non-loopback host whose only token is revoked must fail closed.
+#[tokio::test]
+async fn revoked_only_token_non_loopback_start_fails_closed() {
+    let home = tempfile::tempdir().expect("temp HOME");
+    let (mut child, address, code) =
+        spawn_serve(home.path(), &["--bind", "127.0.0.1:0", "--pair"]).await;
+    let client = reqwest::Client::new();
+    let _ = redeem(&client, &address, &code).await;
+
+    let listed = braid()
+        .env("HOME", home.path())
+        .args(["auth", "list"])
+        .output()
+        .await
+        .expect("auth list");
+    assert!(listed.status.success(), "auth list must succeed");
+    let row = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| value.get("token_id").is_some())
+        .expect("a paired device is listed");
+    let token_id = row["token_id"].as_str().expect("token id").to_owned();
+    let revoked = braid()
+        .env("HOME", home.path())
+        .args(["auth", "revoke", &token_id])
+        .output()
+        .await
+        .expect("auth revoke");
+    assert!(revoked.status.success());
+    child.kill().await.ok();
+
+    let result = timeout(
+        Duration::from_secs(10),
+        braid()
+            .env("HOME", home.path())
+            .args(["serve", "--bind", "0.0.0.0:0"])
+            .output(),
+    )
+    .await
+    .expect("revoked-credential start must fail promptly")
+    .expect("spawn braid serve");
+    assert!(
+        !result.status.success(),
+        "an all-revoked host must not bind non-loopback"
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        !stdout.contains("braid listening on http://"),
+        "no listener may be printed: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr).to_ascii_lowercase();
+    assert!(
+        stderr.contains("auth") || stderr.contains("pair") || stderr.contains("token"),
+        "the failure must explain the missing credential: {stderr}"
+    );
+}
+
+/// AC-003/AC-011: a short configured outbox interval runs the title effect in the background.
+#[tokio::test]
+async fn short_outbox_interval_derives_title_without_manual_pass() {
+    let home = tempfile::tempdir().expect("temp HOME");
+    write_config(
+        home.path(),
+        "outbox_poll_interval_ms = 20\nmaintenance_interval_secs = 1\n",
+    );
+    let data_dir = home.path().join(".braid");
+    let config = StorageConfig {
+        data_dir: data_dir.clone(),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    let seed = Storage::open(config.clone()).await.expect("seed storage");
+    let project = seed
+        .create_project("interval", "/tmp/interval", "main")
+        .await
+        .expect("create project");
+    let workspace_id = seed
+        .list_workspaces(&project.project_id)
+        .await
+        .expect("list workspaces")[0]
+        .workspace_id
+        .clone();
+    let thread_id = "thread-interval-propagation";
+    seed.execute_write(&format!(
+        "INSERT INTO proj_threads (thread_id, project_id, workspace_id, title, status, provider, \
+         provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
+         queue_held, last_event_seq, updated_at) VALUES ('{thread_id}', '{pid}', '{wid}', 'Draft', \
+         'working', 'codex', NULL, 'model', NULL, 'supervised', 'normal', 0, 0, {now})",
+        pid = project.project_id,
+        wid = workspace_id,
+    ))
+    .await
+    .expect("insert thread");
+    seed.execute_write(&format!(
+        "INSERT INTO outbox_effects (effect_id, effect_type, dedupe_key, payload_json, status, \
+         locked_until, retry_count, max_retries, created_at, updated_at) VALUES \
+         ('effect-title', 'gen_title', NULL, \
+         '{{\"thread_id\":\"{thread_id}\",\"text\":\"poll driven title\"}}', 'pending', NULL, 0, 5, \
+         {now}, {now})"
+    ))
+    .await
+    .expect("insert pending title effect");
+    drop(seed);
+
+    let (mut child, _, _) = spawn_serve(home.path(), &["--bind", "127.0.0.1:0"]).await;
+    let reopened = Storage::open(config).await.expect("reopen storage");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut titled = false;
+    while Instant::now() < deadline {
+        if reopened
+            .get_thread(thread_id)
+            .await
+            .expect("read thread")
+            .is_some_and(|thread| thread.title == "poll driven title")
+        {
+            titled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        titled,
+        "the background worker must derive the title without a manual outbox pass"
+    );
+    child.kill().await.ok();
+}
+
+/// AC-011: rotating logs under `~/.braid/logs` redact credentials but preserve UUID correlation ids.
+///
+/// Requires the binary probe helper `BRAID_LOG_PROBE`: after logging is initialized, its value is
+/// emitted verbatim through `logging::redact` on one tracing line.
+#[tokio::test]
+async fn rotating_logs_redact_credentials_and_keep_uuid() {
+    let home = tempfile::tempdir().expect("temp HOME");
+    let hex_token = "0123456789abcdef".repeat(4);
+    let base64url = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5";
+    let authorization = "AuthSecretValue_9xY8zW7vU6tS5rQ4pO3nM2lK1jH0gF";
+    let cookie = "CookieSecretValue_5aB4cD3eF2gH1iJ0kL9mN8oP7q";
+    let subprotocol = "ProtocolSecretValue_1z2y3x4w5v6u7t8s9r0q";
+    let correlation_id = "550e8400-e29b-41d4-a716-446655440000";
+    let payload = format!(
+        "probe token={hex_token} b64={base64url} Authorization: Bearer {authorization} \
+         Cookie: braid_session={cookie} Sec-WebSocket-Protocol: braid.v1, auth.{subprotocol} \
+         correlation_id={correlation_id}"
+    );
+
+    let (mut child, _, _) = spawn_serve_env(
+        home.path(),
+        &["--bind", "127.0.0.1:0"],
+        &[("BRAID_LOG_PROBE", payload.as_str())],
+    )
+    .await;
+    kill(child.id().expect("host pid"), libc::SIGTERM);
+    let _ = timeout(Duration::from_secs(5), child.wait()).await;
+    if child.try_wait().expect("try_wait").is_none() {
+        child.kill().await.ok();
+    }
+
+    let log_dir = home.path().join(".braid").join("logs");
+    assert!(log_dir.exists(), "a rotating log directory must be created");
+    let mut combined = String::new();
+    let mut file_count = 0;
+    for entry in std::fs::read_dir(&log_dir).expect("read log directory") {
+        let path = entry.expect("log entry").path();
+        if path.is_file() {
+            file_count += 1;
+            combined.push_str(&std::fs::read_to_string(&path).expect("read log file"));
+        }
+    }
+    assert!(file_count > 0, "the rotating logger must create a log file");
+    assert!(
+        combined.contains(correlation_id),
+        "a standard UUID correlation_id must survive verbatim: {combined}"
+    );
+    for secret in [hex_token.as_str(), base64url, authorization, cookie, subprotocol] {
+        assert!(
+            !combined.contains(secret),
+            "credential must not reach the log file: {secret}"
+        );
+    }
+    assert!(
+        !combined.contains(&format!("auth.{subprotocol}")),
+        "the auth. subprotocol must be redacted"
+    );
+    assert!(
+        combined.contains("[redacted]"),
+        "redaction must leave a visible marker: {combined}"
+    );
+}

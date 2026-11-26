@@ -9,18 +9,21 @@ mod logging;
 mod secret_file;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use braid_adapters::registry::AdapterRegistry;
+use anyhow::{Context, Result, bail};
+use braid_adapters::process::WatchdogTimeouts;
+use braid_adapters::registry::{AdapterRegistry, RuntimeLimits};
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
+use braid_core::config::HostConfig;
 use braid_core::host_identity::HostIdentity;
 use braid_core::ports::{ProviderRegistry, SecretStore};
 use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeConfig};
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
+use braid_protocol::host::HostKind;
 use braid_server::{ServerConfig, ServerState, serve as serve_host};
 use clap::{Parser, Subcommand};
 
@@ -84,37 +87,37 @@ enum AuthAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    logging::init_logging();
-    match Cli::parse().command {
-        Command::Serve(args) => run_serve(args).await,
-        Command::Pair => run_pair().await,
-        Command::Auth { action } => run_auth(action).await,
-    }
+    let command = Cli::parse().command;
+    // Every subcommand resolves the same data directory, so administration always targets the
+    // database, secret and pairing state the host itself uses.
+    let data_dir = default_data_dir();
+    let log_handle = logging::init_logging(&data_dir);
+    let result = match command {
+        Command::Serve(args) => run_serve(args, data_dir).await,
+        Command::Pair => run_pair(&data_dir).await,
+        Command::Auth { action } => run_auth(action, &data_dir).await,
+    };
+    log_handle.flush();
+    result
 }
 
 /// Serve the local host until the process is asked to stop.
-async fn run_serve(args: ServeArgs) -> Result<()> {
-    let data_dir = default_data_dir();
+async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
+    // The configuration is resolved before any state is opened: a malformed document or a zero
+    // interval must stop startup rather than leave a half-configured host running.
+    let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
+        .context("load the host configuration")?;
 
-    // The binding rule is checked before any state is opened, so an unauthenticated remote bind
-    // never reaches the listener and fails within the operator's short timeout. No extra origin is
-    // allow-listed: a browser reaches the host through the same authority it was served from.
-    let listener = ServerConfig {
-        bind: args.bind,
-        web_dist: args.web_dist.clone(),
-        allowed_origins: Vec::new(),
-        allow_non_loopback: false,
-        pairing_required: args.pair,
-    };
-    listener.validate().context("refusing to bind")?;
-
-    let storage = Storage::open(storage_config(data_dir.clone()))
+    let storage = Storage::open(storage_config(&data_dir))
         .await
         .context("open the host database")?;
     let pairing = PairingStore::new(data_dir.join("pairing_codes.json"));
     let blobs = BlobStore::new(data_dir.join("blobs"));
-    let identity = HostIdentity::load_or_create(&data_dir.join("host.json"))
+    let mut identity = HostIdentity::load_or_create(&data_dir.join("host.json"))
         .context("load the host identity")?;
+    if let Some(display_name) = &config.display_name {
+        identity.display_name = display_name.clone();
+    }
 
     let secrets = FileSecretStore::new(data_dir.join("secret"));
     // A credential inherited from the environment belongs to this process only: it authorizes the
@@ -133,7 +136,32 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         None => TokenService::new(storage.clone()),
     };
 
-    let registry = Arc::new(AdapterRegistry::default());
+    // The decision runs after the database is open so a host paired in an earlier run can bind
+    // remotely again without repeating `--pair`.
+    ensure_bindable(args.bind, args.pair, &tokens, &secrets)
+        .await
+        .context("refusing to bind")?;
+
+    let listener = ServerConfig {
+        bind: args.bind,
+        web_dist: args.web_dist.clone(),
+        allowed_origins: config.allowed_origins.clone(),
+        allow_non_loopback: !args.bind.ip().is_loopback(),
+        pairing_required: args.pair,
+        host_kind: HostKind::RemoteHeadless,
+    };
+    listener.validate().context("refusing to bind")?;
+
+    let registry = Arc::new(
+        AdapterRegistry::default().with_runtime_limits(RuntimeLimits {
+            watchdog: WatchdogTimeouts {
+                streaming: Duration::from_secs(config.watchdog_streaming_timeout_secs),
+                reasoning: Duration::from_secs(config.watchdog_reasoning_timeout_secs),
+                tool_running: Duration::from_secs(config.watchdog_tool_timeout_secs),
+            },
+            idle_reap: Duration::from_secs(config.idle_process_reap_secs),
+        }),
+    );
     match tokio::time::timeout(PROBE_BUDGET, registry.discover()).await {
         Ok(_) => {}
         Err(_) => {
@@ -152,7 +180,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         storage.clone(),
         Arc::clone(&providers),
         blobs.clone(),
-        RuntimeConfig::default(),
+        RuntimeConfig {
+            outbox_poll_interval: Duration::from_millis(config.outbox_poll_interval_ms),
+            maintenance_interval: Duration::from_secs(config.maintenance_interval_secs),
+            ..RuntimeConfig::default()
+        },
     )
     .await
     .context("start the turn runtime")?;
@@ -189,9 +221,47 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a non-loopback bind that no credential could authenticate.
+///
+/// A loopback listener is always allowed because the operating system keeps it local. A remote
+/// listener is accepted when the host already holds an unrevoked device token, a stored auth
+/// secret (the file prefers a per-run `BRAID_AUTH_TOKEN`) or the operator asked for `--pair`.
+async fn ensure_bindable(
+    bind: SocketAddr,
+    pair: bool,
+    tokens: &TokenService,
+    secrets: &FileSecretStore,
+) -> Result<()> {
+    if bind.ip().is_loopback() || pair {
+        return Ok(());
+    }
+    if secrets
+        .get(secret_file::AUTH_TOKEN_KEY)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Ok(());
+    }
+    let paired = tokens
+        .list_tokens()
+        .await
+        .context("read device tokens")?
+        .iter()
+        .any(|token| token.revoked_at.is_none());
+    if paired {
+        return Ok(());
+    }
+    bail!(
+        "binding a non-loopback address requires a paired device, an auth token or an active \
+         pairing flow; run `braid serve --pair` to pair a client"
+    )
+}
+
 /// Mint a pairing code that a running host can redeem.
-async fn run_pair() -> Result<()> {
-    let pairing = PairingStore::new(default_data_dir().join("pairing_codes.json"));
+async fn run_pair(data_dir: &Path) -> Result<()> {
+    let pairing = PairingStore::new(data_dir.join("pairing_codes.json"));
     let code = pairing
         .mint(braid_core::now_ms())
         .context("mint a pairing code")?;
@@ -200,8 +270,7 @@ async fn run_pair() -> Result<()> {
 }
 
 /// List or revoke persisted device tokens.
-async fn run_auth(action: AuthAction) -> Result<()> {
-    let data_dir = default_data_dir();
+async fn run_auth(action: AuthAction, data_dir: &Path) -> Result<()> {
     let storage = Storage::open(storage_config(data_dir))
         .await
         .context("open the host database")?;
@@ -233,9 +302,9 @@ async fn run_auth(action: AuthAction) -> Result<()> {
 }
 
 /// Storage configuration rooted at the host data directory.
-fn storage_config(data_dir: PathBuf) -> StorageConfig {
+fn storage_config(data_dir: &Path) -> StorageConfig {
     StorageConfig {
-        data_dir,
+        data_dir: data_dir.to_path_buf(),
         ..StorageConfig::default()
     }
 }
