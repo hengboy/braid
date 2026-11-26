@@ -65,14 +65,30 @@ fn envelope(command_id: &str, command: Command) -> CommandEnvelope {
     }
 }
 
-async fn runtime(dir: &Path, providers: Vec<Arc<MockProvider>>) -> (Storage, RuntimeHandle) {
+fn fast_runtime_config() -> RuntimeConfig {
+    RuntimeConfig {
+        outbox_poll_interval: Duration::from_millis(20),
+        maintenance_interval: Duration::from_millis(50),
+        ..RuntimeConfig::default()
+    }
+}
+
+async fn runtime_with_config(
+    dir: &Path,
+    providers: Vec<Arc<MockProvider>>,
+    config: RuntimeConfig,
+) -> (Storage, RuntimeHandle) {
     let storage = open_storage(dir).await;
     let blobs = BlobStore::new(dir.join("blobs"));
     let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(providers));
-    let handle = Runtime::spawn(storage.clone(), registry, blobs, RuntimeConfig::default())
+    let handle = Runtime::spawn(storage.clone(), registry, blobs, config)
         .await
         .expect("runtime should spawn");
     (storage, handle)
+}
+
+async fn runtime(dir: &Path, providers: Vec<Arc<MockProvider>>) -> (Storage, RuntimeHandle) {
+    runtime_with_config(dir, providers, RuntimeConfig::default()).await
 }
 
 async fn wait_until<F, Fut>(mut predicate: F) -> bool
@@ -191,12 +207,28 @@ struct Rig {
 
 impl Rig {
     async fn new(capabilities: ProviderCapabilities, script: Option<MockTurnScript>) -> Self {
+        Self::new_with_config(capabilities, script, RuntimeConfig::default()).await
+    }
+
+    async fn new_background(
+        capabilities: ProviderCapabilities,
+        script: Option<MockTurnScript>,
+    ) -> Self {
+        Self::new_with_config(capabilities, script, fast_runtime_config()).await
+    }
+
+    async fn new_with_config(
+        capabilities: ProviderCapabilities,
+        script: Option<MockTurnScript>,
+        config: RuntimeConfig,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let provider = Arc::new(MockProvider::new("codex", capabilities));
         if let Some(script) = script {
             provider.queue_turn(script);
         }
-        let (storage, handle) = runtime(dir.path(), vec![provider.clone()]).await;
+        let (storage, handle) =
+            runtime_with_config(dir.path(), vec![provider.clone()], config).await;
         let pid = project(&storage).await;
         let tid = create_thread(
             &handle,
@@ -2443,6 +2475,247 @@ async fn auth_aborted_waiting_approval_turn_persists_output_and_releases_waiters
             .await
             .iter()
             .any(|payload| payload["activity"]["kind"].as_str() == Some("auth_required"))
+    );
+    rig.handle.shutdown().await;
+}
+
+async fn gen_title_payloads(storage: &Storage) -> Vec<Value> {
+    storage
+        .read_string_column(
+            "SELECT payload_json FROM outbox_effects WHERE effect_type='gen_title'",
+        )
+        .await
+        .expect("gen_title payloads")
+        .iter()
+        .map(|raw| serde_json::from_str::<Value>(raw).expect("gen_title json"))
+        .collect()
+}
+
+// AC-003: the first accepted message puts its gen_title effect in the committed state before the
+// command returns; a rejected message and later messages on the same thread add nothing.
+#[tokio::test]
+async fn first_message_commits_exactly_one_gen_title_effect() {
+    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
+    let rejected = rig.send("outbox-empty", "   ").await;
+    assert_eq!(rejected.status, CommandStatus::Rejected);
+    assert!(gen_title_payloads(&rig.storage).await.is_empty());
+
+    let text = "Derive this title\nsecond line is not part of it";
+    let accepted = rig.send("outbox-first", text).await;
+    assert_eq!(accepted.status, CommandStatus::Accepted);
+    let payloads = gen_title_payloads(&rig.storage).await;
+    assert_eq!(
+        payloads.len(),
+        1,
+        "the first message must leave exactly one gen_title effect without any manual outbox pass"
+    );
+    assert_eq!(payloads[0]["thread_id"].as_str(), Some(rig.tid.as_str()));
+    assert_eq!(payloads[0]["text"].as_str(), Some(text));
+
+    let second = rig.queue("outbox-second", "a later message").await;
+    assert_eq!(second.status, CommandStatus::Accepted);
+    assert_eq!(
+        gen_title_payloads(&rig.storage).await.len(),
+        1,
+        "a second message on the same thread must not enqueue another gen_title"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-003: the runtime polls outbox effects itself and publishes the derived title on the thread
+// stream; no test code calls run_outbox_once.
+#[tokio::test]
+async fn background_outbox_derives_and_broadcasts_thread_title() {
+    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
+    let first_line = "Automatic title from first message";
+    let accepted = rig
+        .send("bg-title-first", &format!("{first_line}\nsecond line"))
+        .await;
+    assert_eq!(accepted.status, CommandStatus::Accepted);
+
+    let storage = rig.storage.clone();
+    let tid = rig.tid.clone();
+    let expected = first_line.to_owned();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            let expected = expected.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.title == expected)
+            }
+        })
+        .await,
+        "the background outbox must update the persisted title without a manual outbox pass"
+    );
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|entry| matches!(
+                &entry.event,
+                ServerEvent::ThreadUpdated { thread } if thread.title.as_str() == first_line
+            ))
+            .count(),
+        1,
+        "the committed thread stream must carry one thread_updated with the derived title"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-003: maintenance runs on a background timer and prunes only receipts older than seven days.
+#[tokio::test]
+async fn background_maintenance_purges_only_expired_receipts() {
+    let rig = Rig::new_background(caps(true, true, true), None).await;
+    let now = now_ms();
+    let expired = "maintenance-expired";
+    let recent = "maintenance-recent";
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO command_receipts (command_id, accepted_at, result_json) \
+             VALUES ('{expired}', {}, '{{}}')",
+            now - 8 * 24 * 60 * 60 * 1000
+        ))
+        .await
+        .expect("insert expired receipt");
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO command_receipts (command_id, accepted_at, result_json) \
+             VALUES ('{recent}', {now}, '{{}}')"
+        ))
+        .await
+        .expect("insert recent receipt");
+
+    let storage = rig.storage.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            async move {
+                storage
+                    .read_scalar_i64(&format!(
+                        "SELECT COUNT(*) FROM command_receipts WHERE command_id='{expired}'"
+                    ))
+                    .await
+                    .is_ok_and(|count| count == 0)
+            }
+        })
+        .await,
+        "background maintenance must purge a receipt older than seven days"
+    );
+    assert_eq!(
+        rig.storage
+            .read_scalar_i64(&format!(
+                "SELECT COUNT(*) FROM command_receipts WHERE command_id='{recent}'"
+            ))
+            .await
+            .expect("recent receipt count"),
+        1,
+        "a recent receipt must survive background maintenance"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-003: shutdown completes promptly, stops the loops and drops the command channel.
+#[tokio::test]
+async fn shutdown_stops_background_loops_and_rejects_later_commands() {
+    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
+    let submitted = rig.send("bg-shutdown-first", "hold this turn").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+
+    tokio::time::timeout(Duration::from_secs(2), rig.handle.shutdown())
+        .await
+        .expect("shutdown must finish within the bounded timeout");
+    let late = rig
+        .handle
+        .submit(envelope(
+            "after-shutdown",
+            message(
+                &rig.tid,
+                "late message",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await;
+    assert!(
+        late.is_err(),
+        "a shut-down runtime must reject commands because its actor is gone"
+    );
+}
+
+// AC-002: crash reconciliation keeps every persisted output of an interrupted turn intact.
+#[tokio::test]
+async fn startup_reconciliation_preserves_persisted_turn_outputs() {
+    const TURN_ID: &str = "turn-crashed-with-outputs";
+    const ANSWER: &str = "answer that survived the crash";
+    const REASONING: &str = "reasoning that survived the crash";
+    const BLOB_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CHECKPOINT: &str = "checkpoint-7";
+
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let now = now_ms();
+    let msg = "{\"text\":\"start\",\"attachments\":[]}";
+    let tool_calls_json = serde_json::to_string(&json!([{
+        "tool_call_id": "call-preserved",
+        "name": "Bash",
+        "status": "completed",
+        "output_preview": "ok",
+        "blob_sha256": null
+    }]))
+    .expect("tool calls json");
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, \
+              assistant_message, reasoning_summary, assistant_blob_sha256, checkpoint_id, \
+              tool_calls_json, created_at) \
+             VALUES ('{TURN_ID}', '{}', 1, 'running', 'codex', 'model-a', '{msg}', \
+              '{ANSWER}', '{REASONING}', '{BLOB_SHA}', '{CHECKPOINT}', '{tool_calls_json}', {now})",
+            rig.tid
+        ))
+        .await
+        .expect("insert running turn with persisted outputs");
+
+    let bus = EventBus::new();
+    let report = ActiveRunSupervisor::reconcile_startup(&rig.storage, &bus)
+        .await
+        .expect("reconciliation");
+    assert_eq!(report.turns_interrupted, 1);
+    let turn = rig
+        .storage
+        .get_turn(TURN_ID)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(turn.status, TurnStatus::Interrupted);
+    assert_eq!(turn.assistant_message.as_deref(), Some(ANSWER));
+    assert_eq!(turn.reasoning_summary.as_deref(), Some(REASONING));
+    assert_eq!(turn.assistant_blob_sha256.as_deref(), Some(BLOB_SHA));
+    assert_eq!(turn.checkpoint_id.as_deref(), Some(CHECKPOINT));
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].tool_call_id, "call-preserved");
+    assert_eq!(turn.tool_calls[0].name, "Bash");
+
+    let types = committed_event_types(&rig.storage, &rig.tid).await;
+    assert_eq!(
+        types
+            .iter()
+            .filter(|event_type| event_type.as_str() == "turn_interrupted")
+            .count(),
+        1,
+        "reconciliation must append exactly one turn_interrupted event for the crashed turn"
     );
     rig.handle.shutdown().await;
 }

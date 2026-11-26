@@ -81,8 +81,8 @@ impl Runtime {
         outbox.register(
             "gen_title",
             Arc::new(GenTitleHandler {
-                storage: storage.clone(),
                 handle: tokio::runtime::Handle::current(),
+                requests: tx.clone(),
             }),
         );
 
@@ -96,6 +96,22 @@ impl Runtime {
         };
         tokio::spawn(async move { actor.run(rx).await });
 
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let background = Arc::new(BackgroundTasks {
+            stop,
+            handles: std::sync::Mutex::new(Vec::new()),
+        });
+        background.push(tokio::spawn(run_outbox_loop(
+            outbox.clone(),
+            config.outbox_poll_interval,
+            stop_rx.clone(),
+        )));
+        background.push(tokio::spawn(run_maintenance_loop(
+            storage.clone(),
+            config.maintenance_interval,
+            stop_rx,
+        )));
+
         Ok(RuntimeHandle {
             tx,
             bus,
@@ -103,7 +119,86 @@ impl Runtime {
             router,
             supervisor,
             outbox,
+            background,
         })
+    }
+}
+
+/// Periodic runtime work that shutdown must stop before it returns.
+struct BackgroundTasks {
+    stop: tokio::sync::watch::Sender<bool>,
+    handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl BackgroundTasks {
+    fn push(&self, handle: tokio::task::JoinHandle<()>) {
+        self.handles
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(handle);
+    }
+
+    /// Signal both loops and wait for each to finish.
+    ///
+    /// Shutdown calls this only after the actor has replied, so a loop that is finishing an effect
+    /// can still reach the actor instead of racing its stop.
+    async fn stop(&self) {
+        let _ = self.stop.send(true);
+        let handles = std::mem::take(
+            &mut *self
+                .handles
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Poll the outbox on a fixed cadence until the runtime stops.
+///
+/// An empty poll is the steady state, so only a failed pass is reported.
+async fn run_outbox_loop(
+    outbox: OutboxWorker,
+    interval: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = stop.changed() => break,
+        }
+        if *stop.borrow() {
+            break;
+        }
+        if let Err(error) = outbox.run_once(crate::now_ms()).await {
+            tracing::warn!(%error, "background outbox pass failed");
+        }
+    }
+}
+
+/// Run the storage maintenance pass on a fixed cadence until the runtime stops.
+async fn run_maintenance_loop(
+    storage: Storage,
+    interval: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = stop.changed() => break,
+        }
+        if *stop.borrow() {
+            break;
+        }
+        if let Err(error) = storage.maintenance().await {
+            tracing::warn!(%error, "background storage maintenance failed");
+        }
     }
 }
 
@@ -116,6 +211,7 @@ pub struct RuntimeHandle {
     router: Arc<ApprovalRouter>,
     supervisor: Arc<ActiveRunSupervisor>,
     outbox: OutboxWorker,
+    background: Arc<BackgroundTasks>,
 }
 
 impl RuntimeHandle {
@@ -171,7 +267,10 @@ impl RuntimeHandle {
         self.storage.outbox_effect_type(&effect_id).await
     }
 
-    /// Stop the actor and cancel every supervised provider turn.
+    /// Stop the actor, cancel every supervised provider turn and join the background loops.
+    ///
+    /// The actor replies before the loops are signalled, so an in-flight effect can still finish
+    /// its actor request; the call returns only after every loop has stopped.
     pub async fn shutdown(&self) {
         let (reply, stopped) = oneshot::channel();
         if self
@@ -183,6 +282,7 @@ impl RuntimeHandle {
             let _ = stopped.await;
         }
         self.supervisor.shutdown().await;
+        self.background.stop().await;
     }
 
     /// Shared event bus of this runtime.
@@ -207,6 +307,12 @@ enum RuntimeRequest {
     Agent {
         turn_id: String,
         event: NormalizedAgentEvent,
+    },
+    /// Rewrite a thread's title and publish the committed update.
+    RenameThread {
+        thread_id: String,
+        title: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
     },
     /// Stop the actor after the current request.
     Shutdown { reply: oneshot::Sender<()> },
@@ -242,10 +348,6 @@ enum Action {
         request_id: String,
         kind: ApprovalKind,
         decision: ApprovalDecision,
-    },
-    EnqueueGenTitle {
-        thread_id: String,
-        text: String,
     },
     /// Terminate a provider session that the committed command replaced.
     CloseProviderSession {
@@ -329,6 +431,14 @@ impl Actor {
                     if let Err(error) = self.handle_agent(turn_id, event).await {
                         tracing::warn!(%error, "agent event was not applied");
                     }
+                }
+                RuntimeRequest::RenameThread {
+                    thread_id,
+                    title,
+                    reply,
+                } => {
+                    let result = self.rename_thread(thread_id, title).await;
+                    let _ = reply.send(result);
                 }
                 RuntimeRequest::Shutdown { reply } => {
                     let _ = reply.send(());
@@ -492,6 +602,37 @@ impl Actor {
         Ok(())
     }
 
+    /// Persist a derived title as the thread projection, commit one update event and publish it.
+    ///
+    /// The reply is sent by the caller only after this returns, so a title change reaches the event
+    /// stream before the effect that produced it is marked done.
+    async fn rename_thread(&self, thread_id: String, title: String) -> Result<(), CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut thread = load_thread(&mut transaction, &thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        sqlx::query("UPDATE proj_threads SET title = ?, updated_at = ? WHERE thread_id = ?")
+            .bind(&title)
+            .bind(now)
+            .bind(&thread_id)
+            .execute(&mut *transaction)
+            .await?;
+        thread.title = title;
+        thread.updated_at = now;
+        self.finalize(
+            transaction,
+            &thread_id,
+            &[(
+                "thread_updated",
+                ServerEvent::ThreadUpdated { thread },
+            )],
+            None,
+            now,
+        )
+        .await
+    }
+
     async fn execute(&self, actions: Vec<Action>) {
         for action in actions {
             match action {
@@ -523,16 +664,6 @@ impl Actor {
                             kind = kind.as_str(),
                             "resolved approval no longer had a waiting turn"
                         );
-                    }
-                }
-                Action::EnqueueGenTitle { thread_id, text } => {
-                    let payload = json!({ "thread_id": thread_id, "text": text });
-                    if let Err(error) = self
-                        .outbox
-                        .enqueue("gen_title", Some(&thread_id), payload, TITLE_RETRIES)
-                        .await
-                    {
-                        tracing::warn!(%error, "enqueueing the title derivation failed");
                     }
                 }
                 Action::CloseProviderSession {
@@ -797,10 +928,20 @@ impl Actor {
                     cwd,
                 });
                 if first_turn {
-                    outcome.actions.push(Action::EnqueueGenTitle {
-                        thread_id: thread.thread_id.clone(),
-                        text: params.message.text.clone(),
-                    });
+                    // The follow-up work commits with the turn that schedules it, so a crash cannot
+                    // persist one without the other.
+                    self.outbox
+                        .enqueue_in_tx(
+                            transaction,
+                            "gen_title",
+                            Some(&thread.thread_id),
+                            json!({
+                                "thread_id": thread.thread_id.clone(),
+                                "text": params.message.text.clone(),
+                            }),
+                            TITLE_RETRIES,
+                        )
+                        .await?;
                 }
                 outcome.data = json!({
                     "dispatch": "start_immediately",
@@ -2525,8 +2666,8 @@ fn derive_title(text: &str) -> String {
 
 /// Outbox effect that turns a thread's first message into its title.
 struct GenTitleHandler {
-    storage: Storage,
     handle: tokio::runtime::Handle,
+    requests: mpsc::Sender<RuntimeRequest>,
 }
 
 impl EffectHandler for GenTitleHandler {
@@ -2541,16 +2682,22 @@ impl EffectHandler for GenTitleHandler {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let title = derive_title(text);
-        let storage = self.storage.clone();
-        let now = crate::now_ms();
+        let requests = self.requests.clone();
+        // The actor owns the projection write, the committed event and its broadcast, so the
+        // handler only asks for the rename and waits for that transaction to finish.
         self.handle.block_on(async move {
-            sqlx::query("UPDATE proj_threads SET title = ?, updated_at = ? WHERE thread_id = ?")
-                .bind(title)
-                .bind(now)
-                .bind(thread_id)
-                .execute(storage.write_pool())
+            let (reply, response) = oneshot::channel();
+            requests
+                .send(RuntimeRequest::RenameThread {
+                    thread_id,
+                    title,
+                    reply,
+                })
                 .await
-                .map(|_| ())
+                .map_err(|_| "runtime is not accepting thread updates".to_owned())?;
+            response
+                .await
+                .map_err(|_| "runtime stopped before renaming the thread".to_owned())?
                 .map_err(|error| error.to_string())
         })
     }
