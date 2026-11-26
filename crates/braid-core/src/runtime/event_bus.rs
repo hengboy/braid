@@ -2,9 +2,9 @@
 //!
 //! Committed events are broadcast on one channel shared by every connected client, and each thread
 //! keeps at most one in-flight [`ActiveTurnBuffer`]. A subscription attaches its receiver before it
-//! reads the committed watermark, the hot snapshot and pending approvals; anything that arrives
-//! between those reads is deduplicated against the snapshot, which is what makes a mid-stream
-//! reconnect exact instead of approximate.
+//! reads the committed watermark, the hot snapshot and the mirrored pending approvals; anything that
+//! arrives between those reads is deduplicated against the snapshot, which is what makes a
+//! mid-stream reconnect exact instead of approximate.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,10 +12,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 use braid_protocol::domain::{Approval, ServerEvent};
 use braid_protocol::rpc::{EventEnvelope, TurnHotSnapshot};
+use sqlx::AssertSqlSafe;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use crate::error::CoreError;
 use crate::runtime::hot_buffer::ActiveTurnBuffer;
+use crate::storage::{APPROVAL_COLUMNS, Storage, approval_from_row};
 
 /// Broadcast capacity used by [`EventBus::new`].
 ///
@@ -53,13 +55,23 @@ pub fn thread_stream_id(thread_id: &str) -> String {
     format!("thread:{thread_id}")
 }
 
+/// Mutable in-memory state of the bus.
+///
+/// Every field shares one lock so a subscription observes the committed watermark, the hot
+/// snapshot and the per-thread pending-approval mirror as a single consistent state. No async work
+/// ever runs while the lock is held.
+#[derive(Default)]
+struct BusState {
+    committed: HashMap<String, i64>,
+    buffers: HashMap<String, BufferHandle>,
+    pending_approvals: HashMap<String, Vec<Approval>>,
+}
+
 /// Fan-out point for committed and transient events.
 #[derive(Clone)]
 pub struct EventBus {
     sender: broadcast::Sender<EventEnvelope>,
-    committed: Arc<Mutex<HashMap<String, i64>>>,
-    buffers: Arc<Mutex<HashMap<String, BufferHandle>>>,
-    pending_approvals: Arc<Mutex<HashMap<String, Vec<Approval>>>>,
+    state: Arc<Mutex<BusState>>,
 }
 
 impl Default for EventBus {
@@ -79,9 +91,7 @@ impl EventBus {
         let (sender, _receiver) = broadcast::channel(capacity.max(1));
         Self {
             sender,
-            committed: Arc::new(Mutex::new(HashMap::new())),
-            buffers: Arc::new(Mutex::new(HashMap::new())),
-            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(BusState::default())),
         }
     }
 
@@ -102,8 +112,8 @@ impl EventBus {
     ///
     /// The watermark only moves forward, so a late report of an older sequence cannot roll it back.
     pub fn set_committed_seq(&self, thread_id: &str, seq: i64) {
-        let mut committed = self.committed();
-        let entry = committed.entry(thread_id.to_owned()).or_insert(seq);
+        let mut state = self.state();
+        let entry = state.committed.entry(thread_id.to_owned()).or_insert(seq);
         if seq > *entry {
             *entry = seq;
         }
@@ -111,7 +121,11 @@ impl EventBus {
 
     /// Highest committed sequence known for a thread, or `0` when it has none.
     pub fn committed_seq(&self, thread_id: &str) -> i64 {
-        self.committed().get(thread_id).copied().unwrap_or_default()
+        self.state()
+            .committed
+            .get(thread_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Register the in-flight buffer of a thread.
@@ -126,17 +140,17 @@ impl EventBus {
         };
         let thread_id = guard.thread_id().to_owned();
         drop(guard);
-        self.buffers().insert(thread_id, buffer);
+        self.state().buffers.insert(thread_id, buffer);
     }
 
     /// Buffer currently registered for a thread.
     pub fn buffer_for(&self, thread_id: &str) -> Option<BufferHandle> {
-        self.buffers().get(thread_id).cloned()
+        self.state().buffers.get(thread_id).cloned()
     }
 
     /// Drop the buffer registered for a thread.
     pub fn remove_buffer(&self, thread_id: &str) {
-        self.buffers().remove(thread_id);
+        self.state().buffers.remove(thread_id);
     }
 
     /// Mirror a newly pending approval so a subscription can list it without touching storage.
@@ -145,8 +159,9 @@ impl EventBus {
     /// repeat of the same approval identifier replaces the mirrored value rather than duplicating
     /// it.
     pub fn insert_pending_approval(&self, approval: &Approval) {
-        let mut pending = self.pending_approval_map();
-        let entries = pending
+        let mut state = self.state();
+        let entries = state
+            .pending_approvals
             .entry(approval.thread_id.clone())
             .or_insert_with(Vec::new);
         match entries
@@ -167,25 +182,51 @@ impl EventBus {
         if approval_ids.is_empty() {
             return;
         }
-        let mut pending = self.pending_approval_map();
+        let mut state = self.state();
         let empty = {
-            let Some(entries) = pending.get_mut(thread_id) else {
+            let Some(entries) = state.pending_approvals.get_mut(thread_id) else {
                 return;
             };
             entries.retain(|approval| !approval_ids.contains(&approval.approval_id));
             entries.is_empty()
         };
         if empty {
-            pending.remove(thread_id);
+            state.pending_approvals.remove(thread_id);
         }
     }
 
     /// Approvals mirrored as pending for a thread.
     pub fn pending_approvals(&self, thread_id: &str) -> Vec<Approval> {
-        self.pending_approval_map()
+        self.state()
+            .pending_approvals
             .get(thread_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Replace the whole pending-approval mirror from the durable pending set, grouped by thread.
+    ///
+    /// Startup reconciliation calls this only after its transaction committed and its cancellation
+    /// events were broadcast, so an approval it cancelled can never re-enter the mirror. The
+    /// database read happens before the lock is taken.
+    pub async fn warm_pending_approvals(&self, storage: &Storage) -> Result<(), CoreError> {
+        let sql = format!(
+            "SELECT {APPROVAL_COLUMNS} FROM proj_approvals WHERE status = 'pending' \
+             ORDER BY created_at, approval_id"
+        );
+        let rows = sqlx::query(AssertSqlSafe(sql))
+            .fetch_all(storage.read_pool())
+            .await?;
+        let mut mirror: HashMap<String, Vec<Approval>> = HashMap::new();
+        for row in &rows {
+            let approval = approval_from_row(row)?;
+            mirror
+                .entry(approval.thread_id.clone())
+                .or_insert_with(Vec::new)
+                .push(approval);
+        }
+        self.state().pending_approvals = mirror;
+        Ok(())
     }
 
     /// Non-blocking snapshot of a thread's hot buffer.
@@ -201,10 +242,11 @@ impl EventBus {
 
     /// Open a subscription that cannot miss or duplicate a frame.
     ///
-    /// Order matters: the receiver attaches first, then the committed watermark, hot snapshot and
-    /// pending approvals are read, and finally the committed events after `last_seq` are loaded.
-    /// Frames published during those reads stay queued on the receiver and are filtered by
-    /// [`Subscription::should_deliver`].
+    /// Order matters: the receiver attaches first, the durable watermark is read outside every
+    /// lock, then the hot buffer is borrowed and the watermark, hot snapshot and pending approvals
+    /// are read in one in-memory critical section. Finally the committed events after `last_seq`
+    /// are loaded. Frames published during those reads stay queued on the receiver and are filtered
+    /// by [`Subscription::should_deliver`].
     pub async fn open_subscription<S>(
         &self,
         storage: &S,
@@ -215,16 +257,38 @@ impl EventBus {
         S: StreamSnapshotReader + ?Sized,
     {
         let rx = self.subscribe_raw();
-        let committed_seq = storage.committed_seq(thread_id).await?;
-        let hot = match self.buffer_for(thread_id) {
-            Some(buffer) => Some(buffer.lock().await.snapshot()),
+        let durable_seq = storage.committed_seq(thread_id).await?;
+        // Waiting for the hot-buffer writer before the snapshot means the critical section below
+        // contains no await, so a delta that lands afterwards stays on the live receiver instead of
+        // racing the snapshot it belongs to.
+        let buffer = self.state().buffers.get(thread_id).cloned();
+        let hot_guard = match &buffer {
+            Some(buffer) => Some(buffer.lock().await),
             None => None,
         };
-        let approvals = storage.list_pending_approvals(thread_id).await?;
+        let (committed_seq, hot, approvals) = {
+            let mut state = self.state();
+            let committed_seq = state
+                .committed
+                .get(thread_id)
+                .copied()
+                .unwrap_or_default()
+                .max(durable_seq);
+            state.committed.insert(thread_id.to_owned(), committed_seq);
+            let hot = hot_guard.as_ref().map(|guard| guard.snapshot());
+            let approvals = state
+                .pending_approvals
+                .get(thread_id)
+                .cloned()
+                .unwrap_or_default();
+            (committed_seq, hot, approvals)
+        };
+        drop(hot_guard);
         let replay = storage
             .events_after(&thread_stream_id(thread_id), last_seq, committed_seq)
             .await?;
         Ok(Subscription {
+            thread_id: thread_id.to_owned(),
             rx,
             committed_seq,
             hot,
@@ -233,28 +297,25 @@ impl EventBus {
         })
     }
 
-    fn committed(&self) -> MutexGuard<'_, HashMap<String, i64>> {
-        lock(&self.committed)
-    }
-
-    fn buffers(&self) -> MutexGuard<'_, HashMap<String, BufferHandle>> {
-        lock(&self.buffers)
-    }
-
-    fn pending_approval_map(&self) -> MutexGuard<'_, HashMap<String, Vec<Approval>>> {
-        lock(&self.pending_approvals)
+    fn state(&self) -> MutexGuard<'_, BusState> {
+        lock(&self.state)
     }
 }
 
 /// Everything a freshly opened subscription needs to catch a client up.
 pub struct Subscription {
+    /// Thread whose stream this subscription serves.
+    ///
+    /// It is the only stream the subscription may deliver: a frame owned by another thread is
+    /// dropped outright instead of reaching the client that subscribed here.
+    pub thread_id: String,
     /// Live frames published after this subscription attached.
     pub rx: broadcast::Receiver<EventEnvelope>,
     /// Highest committed sequence captured when the subscription opened.
     pub committed_seq: i64,
     /// Hot state of the thread's active turn, when one is running.
     pub hot: Option<TurnHotSnapshot>,
-    /// Approvals still awaiting a decision.
+    /// Approvals still awaiting a decision, read from the in-memory mirror.
     pub approvals: Vec<Approval>,
     /// Committed events after the client's `last_seq`, up to `committed_seq`.
     pub replay: Vec<EventEnvelope>,
@@ -263,9 +324,13 @@ pub struct Subscription {
 impl Subscription {
     /// Whether a live frame still has to be delivered.
     ///
-    /// Committed frames at or below the captured watermark are already covered by `replay`, and
-    /// turn deltas at or below the snapshot's transient sequence are already reflected in `hot`.
+    /// A frame from a different thread's stream never passes. Committed frames at or below the
+    /// captured watermark are already covered by `replay`, and turn deltas at or below the
+    /// snapshot's transient sequence are already reflected in `hot`.
     pub fn should_deliver(&self, envelope: &EventEnvelope) -> bool {
+        if envelope.stream_id != thread_stream_id(&self.thread_id) {
+            return false;
+        }
         if envelope.seq > 0 && envelope.seq <= self.committed_seq {
             return false;
         }

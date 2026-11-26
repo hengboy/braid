@@ -424,6 +424,9 @@ impl ActiveRunSupervisor {
             bus.set_committed_seq(&thread_id, envelope.seq);
             bus.broadcast(envelope);
         }
+        // The mirror is warmed only after the cancellations above are durable and published, so an
+        // approval reconciled away here can never be mirrored back into a fresh subscription.
+        bus.warm_pending_approvals(storage).await?;
 
         Ok(ReconcileReport {
             turns_interrupted,

@@ -6,8 +6,12 @@ use std::time::Duration;
 use braid_core::blob_store::BlobStore;
 use braid_core::runtime::event_bus::{thread_stream_id, EventBus};
 use braid_core::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
+use braid_core::runtime::supervisor::ActiveRunSupervisor;
 use braid_core::storage::{Storage, StorageConfig};
-use braid_protocol::domain::{ServerEvent, ToolCallStatus, WorkspaceKind};
+use braid_protocol::domain::{
+    Approval, ApprovalKind, ApprovalRequest, ApprovalStatus, ServerEvent, ToolCallStatus,
+    WorkspaceKind,
+};
 use braid_protocol::rpc::EventEnvelope;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -107,6 +111,102 @@ async fn seed_committed_events(storage: &Storage) {
             .await
             .expect("committed event should be inserted");
     }
+}
+
+async fn seed_extra_thread(storage: &Storage, thread_id: &str) {
+    let project_id = storage
+        .read_string_column("SELECT project_id FROM proj_projects LIMIT 1")
+        .await
+        .expect("project should exist")
+        .into_iter()
+        .next()
+        .expect("a seeded project must exist");
+    let workspace_id = storage
+        .read_string_column("SELECT workspace_id FROM proj_workspaces WHERE kind = 'main' LIMIT 1")
+        .await
+        .expect("workspace should exist")
+        .into_iter()
+        .next()
+        .expect("a main workspace must exist");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_threads \
+             (thread_id, project_id, workspace_id, title, status, provider, model, \
+              permission_mode, interaction_mode, updated_at) \
+             VALUES ('{thread_id}', '{project_id}', '{workspace_id}', 'seed', 'active', 'codex', \
+             'gpt-5', 'supervised', 'normal', 1)"
+        ))
+        .await
+        .expect("extra thread row should be inserted");
+}
+
+async fn seed_committed_burst(
+    storage: &Storage,
+    thread_id: &str,
+    count: i64,
+) -> Vec<EventEnvelope> {
+    let stream_id = thread_stream_id(thread_id);
+    let mut events = Vec::with_capacity(count as usize);
+    for seq in 1..=count {
+        let event = ServerEvent::ThreadResyncRequired {
+            thread_id: thread_id.to_owned(),
+        };
+        let payload = serde_json::to_string(&event).expect("event should serialize");
+        storage
+            .execute_write(&format!(
+                "INSERT INTO events \
+                 (seq, event_id, stream_id, event_type, payload_json, created_at) \
+                 VALUES ({seq}, 'burst-{thread_id}-{seq}', '{stream_id}', \
+                 'thread_resync_required', '{payload}', {seq})"
+            ))
+            .await
+            .expect("committed event should be inserted");
+        events.push(EventEnvelope {
+            seq,
+            stream_id: stream_id.clone(),
+            event,
+        });
+    }
+    events
+}
+
+fn pending_approval(thread_id: &str, approval_id: &str) -> Approval {
+    Approval {
+        approval_id: approval_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        turn_id: format!("turn-{approval_id}"),
+        kind: ApprovalKind::ToolApproval,
+        status: ApprovalStatus::Pending,
+        request: ApprovalRequest::default(),
+        decision: None,
+        resolved_by_client: None,
+        created_at: 1,
+        resolved_at: None,
+    }
+}
+
+async fn seed_orphan_approval(storage: &Storage, thread_id: &str) -> String {
+    let turn_id = format!("orphan-turn-{thread_id}");
+    let approval_id = format!("orphan-approval-{thread_id}");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at) \
+             VALUES ('{turn_id}', '{thread_id}', 1, 'waiting_approval', 'codex', 'gpt-5', \
+             '{{}}', 1)"
+        ))
+        .await
+        .expect("unfinished turn should be inserted");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals \
+             (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+             VALUES ('{approval_id}', '{thread_id}', '{turn_id}', 'tool_approval', 'pending', \
+             '{{}}', 1)"
+        ))
+        .await
+        .expect("pending approval should be inserted");
+    approval_id
 }
 
 #[tokio::test]
@@ -677,4 +777,197 @@ async fn snapshot_keeps_the_constructor_base_sequence() {
 
     assert_eq!(buf.base_seq(), 42);
     assert_eq!(buf.snapshot().base_seq, 42);
+}
+
+#[tokio::test]
+async fn subscription_never_delivers_another_threads_stream() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "thread-A").await;
+    seed_committed_burst(&storage, "thread-A", 2).await;
+    let bus = EventBus::new();
+
+    let subscription = bus
+        .open_subscription(&storage, "thread-A", 0)
+        .await
+        .expect("subscription should open");
+    assert_eq!(
+        subscription.thread_id, "thread-A",
+        "subscription must expose its own thread"
+    );
+    let watermark = subscription.committed_seq;
+    assert_eq!(watermark, 2, "committed watermark should come from storage");
+
+    let foreign = EventEnvelope {
+        seq: watermark + 1,
+        stream_id: thread_stream_id("thread-B"),
+        event: ServerEvent::ThreadResyncRequired {
+            thread_id: "thread-B".into(),
+        },
+    };
+    assert!(
+        !subscription.should_deliver(&foreign),
+        "a thread B frame must never be delivered to a thread A subscriber"
+    );
+
+    let own = EventEnvelope {
+        seq: watermark + 1,
+        stream_id: thread_stream_id("thread-A"),
+        event: ServerEvent::ThreadResyncRequired {
+            thread_id: "thread-A".into(),
+        },
+    };
+    assert!(
+        subscription.should_deliver(&own),
+        "a thread A frame above the watermark must be delivered"
+    );
+}
+
+#[tokio::test]
+async fn subscription_approvals_come_from_the_in_memory_mirror() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let bus = EventBus::new();
+    let approval = pending_approval("approval-A", "approval-A-1");
+    let other = pending_approval("approval-B", "approval-B-1");
+    bus.insert_pending_approval(&approval);
+    bus.insert_pending_approval(&other);
+
+    let opened = bus
+        .open_subscription(&storage, "approval-A", 0)
+        .await
+        .expect("subscription should open");
+    assert_eq!(
+        opened.approvals, vec![approval.clone()],
+        "the mirrored pending approval must be in the snapshot"
+    );
+    assert!(
+        !opened.approvals.iter().any(|a| a.thread_id == "approval-B"),
+        "another thread's mirror entry must not leak into this snapshot"
+    );
+
+    bus.remove_pending_approvals("approval-A", &["approval-A-1".to_owned()]);
+    let reopened = bus
+        .open_subscription(&storage, "approval-A", 0)
+        .await
+        .expect("subscription should reopen");
+    assert!(
+        reopened.approvals.is_empty(),
+        "a removed approval must disappear from a new snapshot"
+    );
+    assert_eq!(
+        bus.pending_approvals("approval-B"),
+        vec![other.clone()],
+        "removal on one thread must not touch another thread's mirror"
+    );
+    let other_opened = bus
+        .open_subscription(&storage, "approval-B", 0)
+        .await
+        .expect("other subscription should open");
+    assert_eq!(
+        other_opened.approvals, vec![other],
+        "a thread sees only its own mirrored approvals"
+    );
+}
+
+#[tokio::test]
+async fn subscription_hot_snapshot_carries_the_buffer_base_sequence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base_seq = 137;
+    let mut buf = buffer_with(dir.path(), "hot-base", "turn-base", base_seq, small_limits());
+    buf.push_text("hello").await.expect("push should succeed");
+    let bus = EventBus::new();
+    bus.register_buffer(std::sync::Arc::new(tokio::sync::Mutex::new(buf)));
+
+    let subscription = bus
+        .open_subscription(&storage, "hot-base", 0)
+        .await
+        .expect("subscription should open");
+    let hot = subscription.hot.expect("registered buffer must be snapshotted");
+    assert_eq!(
+        hot.base_seq, base_seq,
+        "the hot snapshot must carry the buffer's base sequence"
+    );
+}
+
+#[tokio::test]
+async fn reconciliation_before_warm_up_leaves_no_orphan_approvals() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "orphan-A").await;
+    seed_extra_thread(&storage, "orphan-B").await;
+    let orphan_a = seed_orphan_approval(&storage, "orphan-A").await;
+    let orphan_b = seed_orphan_approval(&storage, "orphan-B").await;
+    let bus = EventBus::new();
+
+    let report = ActiveRunSupervisor::reconcile_startup(&storage, &bus)
+        .await
+        .expect("startup reconciliation should succeed");
+    assert_eq!(report.turns_interrupted, 2);
+    assert_eq!(report.approvals_cancelled, 2);
+
+    let subscription = bus
+        .open_subscription(&storage, "orphan-A", 0)
+        .await
+        .expect("subscription should open");
+    assert!(
+        !subscription.approvals.iter().any(|a| a.approval_id == orphan_a),
+        "an orphan cancelled during reconciliation must not appear in a snapshot"
+    );
+    assert!(
+        bus.pending_approvals("orphan-A").is_empty(),
+        "the cancelled approval must not be mirrored"
+    );
+    assert!(
+        storage
+            .list_pending_approvals("orphan-A")
+            .await
+            .expect("pending approvals should list")
+            .is_empty(),
+        "reconciliation must cancel the persisted approval"
+    );
+    assert!(
+        bus.pending_approvals("orphan-B").iter().all(|a| a.approval_id != orphan_b),
+        "an unrelated thread's cancelled approval must not be mirrored"
+    );
+    assert!(
+        storage
+            .list_pending_approvals("orphan-B")
+            .await
+            .expect("pending approvals should list")
+            .is_empty(),
+        "the unrelated thread's persisted approval must also be cancelled"
+    );
+}
+
+#[tokio::test]
+async fn lagged_raw_receiver_recovers_by_replaying_all_committed_events() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "thread-resync").await;
+    let published = seed_committed_burst(&storage, "thread-resync", 5).await;
+    let bus = EventBus::with_capacity(2);
+    let mut slow = bus.subscribe_raw();
+
+    for envelope in &published {
+        bus.set_committed_seq("thread-resync", envelope.seq);
+        bus.broadcast(envelope.clone());
+    }
+    assert!(
+        matches!(slow.recv().await, Err(RecvError::Lagged(_))),
+        "a burst beyond broadcast capacity must surface Lagged"
+    );
+
+    let recovered = bus
+        .open_subscription(&storage, "thread-resync", 0)
+        .await
+        .expect("fresh subscription should open");
+    assert_eq!(recovered.committed_seq, 5);
+    assert_eq!(
+        recovered.replay, published,
+        "replay must restore every committed event exactly once and in order"
+    );
+    let seqs: Vec<i64> = recovered.replay.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5], "no gaps, duplicates or reordering");
 }
