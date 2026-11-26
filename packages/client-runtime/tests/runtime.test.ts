@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import type {
+  Activity,
   Approval,
   EventEnvelope,
   HostDescriptor,
@@ -8,6 +9,7 @@ import type {
   ServerEvent,
   Thread,
   ThreadSubscribeResult,
+  ToolCallProgress,
   Turn,
   TurnHotSnapshot,
   TurnStatus,
@@ -15,8 +17,12 @@ import type {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpClient } from "../src/http-client";
 import { projectKeys, threadKeys, turnKeys } from "../src/queries";
-import { RpcClient, type RpcSocket } from "../src/rpc-client";
-import { createBraidStore } from "../src/store";
+import {
+  RpcClient,
+  type RpcClientOptions,
+  type RpcSocket,
+} from "../src/rpc-client";
+import { createBraidStore, type BraidStoreApi } from "../src/store";
 
 // --- minimal protocol-shaped fixtures -------------------------------------
 
@@ -72,6 +78,7 @@ function turn(
     created_at: 1,
     started_at: null,
     finished_at: null,
+    tool_calls: [],
   };
 }
 
@@ -125,6 +132,7 @@ function hotSnapshot(
   return {
     turn_id: turnId,
     delta_seq: deltaSeq,
+    base_seq: 0,
     text,
     reasoning: "",
     active_tools: [],
@@ -211,6 +219,77 @@ function helloFactory(
     queueMicrotask(() => socket.onopen?.());
     return socket;
   };
+}
+
+/** Native-WebSocket-shaped fake; `deliver` can emit a raw frame or MessageEvent. */
+class FakeWebSocket implements RpcSocket {
+  readonly sent: SentFrame[] = [];
+  readyState = 1;
+  onopen?: () => void;
+  onmessage?: (data: string) => void;
+  onclose?: () => void;
+  onerror?: () => void;
+  reply?: (frame: SentFrame) => void;
+
+  constructor(
+    readonly url: string,
+    readonly protocols: string[],
+  ) {}
+
+  send(data: string): void {
+    const frame = JSON.parse(data) as SentFrame;
+    this.sent.push(frame);
+    if (frame.method === "session.hello") {
+      queueMicrotask(() => this.reply?.(frame));
+    }
+  }
+
+  close(): void {
+    this.readyState = 3;
+  }
+
+  open(): void {
+    this.onopen?.();
+  }
+
+  deliver(frame: unknown, asMessageEvent = false): void {
+    const data = JSON.stringify(frame);
+    const payload = (asMessageEvent ? { data } : data) as unknown as string;
+    this.onmessage?.(payload);
+  }
+}
+
+function replyHello(
+  socket: FakeWebSocket,
+  result: unknown,
+  asMessageEvent = false,
+): void {
+  const hello = socket.sent.find((frame) => frame.method === "session.hello");
+  if (!hello) {
+    throw new Error("session.hello was not sent");
+  }
+  socket.deliver({ jsonrpc: "2.0", id: hello.id, result }, asMessageEvent);
+}
+
+type StoreWithThreads = BraidStoreApi & {
+  setThreads?: (hostId: string, projectId: string, threads: Thread[]) => void;
+};
+
+function setThreads(
+  store: BraidStoreApi,
+  hostId: string,
+  projectId: string,
+  threads: Thread[],
+): void {
+  const extended = store as StoreWithThreads;
+  if (typeof extended.setThreads !== "function") {
+    throw new Error("store.setThreads is not implemented");
+  }
+  extended.setThreads(hostId, projectId, threads);
+}
+
+function hostState(store: BraidStoreApi, hostId = "hostA") {
+  return store.getState().hosts[hostId];
 }
 
 function headerValue(
@@ -644,5 +723,504 @@ describe("client runtime", () => {
     expect(otherHostKey[0]).toBe("hostB");
     expect(firstHostKey[0]).toBe("hostA");
     expect(otherHostKey).not.toEqual(firstHostKey);
+  });
+
+  it("rpc_client_parses_native_message_event_frames", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+      const socket = new FakeWebSocket(url, protocols);
+      sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    };
+    const client = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket,
+    });
+    let resolved: HostDescriptor | undefined;
+    let rejected: unknown;
+    void client.connect().then(
+      (descriptor) => {
+        resolved = descriptor;
+      },
+      (error: unknown) => {
+        rejected = error;
+      },
+    );
+    await flush();
+    replyHello(
+      sockets[0],
+      { host: hostDescriptor("hostA"), session_id: "session-1" },
+      true,
+    );
+    await flush();
+    expect(rejected).toBeUndefined();
+    expect(resolved?.host_id).toBe("hostA");
+  });
+
+  it("rpc_client_ignores_malformed_frames_and_keeps_later_replies", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+      const socket = new FakeWebSocket(url, protocols);
+      sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    };
+    const client = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket,
+    });
+    let resolved: HostDescriptor | undefined;
+    let rejected: unknown;
+    void client.connect().then(
+      (descriptor) => {
+        resolved = descriptor;
+      },
+      (error: unknown) => {
+        rejected = error;
+      },
+    );
+    await flush();
+    sockets[0].deliver("{not-json");
+    replyHello(sockets[0], {
+      host: hostDescriptor("hostA"),
+      session_id: "after-malformed",
+    });
+    await flush();
+    expect(rejected).toBeUndefined();
+    expect(resolved?.host_id).toBe("hostA");
+  });
+
+  it("rpc_client_offers_only_the_base_subprotocol_without_a_token", async () => {
+    const capture: SocketCapture = { frames: [] };
+    const client = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket: helloFactory(
+        { host: hostDescriptor("hostA"), session_id: "session-1" },
+        capture,
+      ),
+    });
+    await expect(client.connect()).resolves.toMatchObject({
+      host_id: "hostA",
+    });
+    expect(capture.protocols).toEqual(["braid.v1"]);
+  });
+
+  it("rpc_client_rejects_bidirectional_protocol_version_skew", async () => {
+    const incompatible: Array<{ label: string; host: HostDescriptor }> = [
+      {
+        label: "host requires a newer client",
+        host: hostDescriptor("host-new", 2),
+      },
+      {
+        label: "host speaks an older protocol",
+        host: { ...hostDescriptor("host-old"), protocol_version: 0 },
+      },
+    ];
+    for (const { label, host } of incompatible) {
+      const capture: SocketCapture = { frames: [] };
+      const client = new RpcClient({
+        hostId: host.host_id,
+        url: "ws://localhost/ws/rpc",
+        makeSocket: helloFactory(
+          { host, session_id: "session-1" },
+          capture,
+        ),
+      });
+      let resolved = false;
+      let failure: unknown;
+      void client.connect().then(
+        () => {
+          resolved = true;
+        },
+        (error: unknown) => {
+          failure = error;
+        },
+      );
+      await flush();
+      expect(resolved, label).toBe(false);
+      expect(String(failure), label).toMatch(/protocol/i);
+      expect(client.descriptor, label).toBeUndefined();
+    }
+
+    const capture: SocketCapture = { frames: [] };
+    const compatible = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket: helloFactory(
+        { host: hostDescriptor("hostA"), session_id: "session-1" },
+        capture,
+      ),
+    });
+    await expect(compatible.connect()).resolves.toMatchObject({
+      host_id: "hostA",
+    });
+  });
+
+  it("rpc_client_fires_on_reconnect_only_after_reconnect_hello", async () => {
+    vi.useFakeTimers();
+    try {
+      const hook = vi.fn();
+      const sockets: FakeWebSocket[] = [];
+      const results = [
+        { host: hostDescriptor("hostA"), session_id: "initial" },
+        { host: hostDescriptor("hostA"), session_id: "reconnected" },
+      ];
+      const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+        const socket = new FakeWebSocket(url, protocols);
+        const index = sockets.length;
+        socket.reply = (frame) =>
+          socket.deliver({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: results[Math.min(index, results.length - 1)],
+          });
+        sockets.push(socket);
+        queueMicrotask(() => socket.open());
+        return socket;
+      };
+      const options = {
+        hostId: "hostA",
+        url: "ws://localhost/ws/rpc",
+        makeSocket,
+        baseReconnectDelayMs: 10,
+        maxReconnectDelayMs: 10,
+        onReconnect: hook,
+      } as RpcClientOptions & { onReconnect?: () => void };
+      const client = new RpcClient(options);
+      const register = (
+        client as RpcClient & { onReconnect?: (listener: () => void) => void }
+      ).onReconnect;
+      if (typeof register === "function") {
+        register.call(client, hook);
+      }
+      const initial = client.connect();
+      await flush();
+      await expect(initial).resolves.toMatchObject({ host_id: "hostA" });
+      expect(hook).not.toHaveBeenCalled();
+
+      sockets[0].onclose?.();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sockets).toHaveLength(2);
+      expect(hook).toHaveBeenCalledTimes(1);
+      expect(client.sessionId).toBe("reconnected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("store_normalizes_sequence_keys_when_deduping_prefixed_streams", () => {
+    const store = createBraidStore();
+    store.applySnapshot("hostA", "t1", {
+      thread: thread("t1"),
+      turns: [],
+      queued_turns: [],
+      approvals: [],
+      committed_seq: 5,
+      hot: null,
+    });
+    const host = () => hostState(store);
+    expect(host()?.lastSeqByThread.t1).toBe(5);
+
+    store.applyEvent(
+      "hostA",
+      envelope(5, "thread:t1", {
+        type: "turn_updated",
+        turn: turn("duplicate", "t1", 1, "running"),
+      }),
+    );
+    expect(host()?.turnsByThread.t1 ?? []).toEqual([]);
+
+    store.applyEvent(
+      "hostA",
+      envelope(6, "thread:t1", {
+        type: "turn_updated",
+        turn: turn("fresh", "t1", 2, "running"),
+      }),
+    );
+    expect((host()?.turnsByThread.t1 ?? []).map((t) => t.turn_id)).toEqual([
+      "fresh",
+    ]);
+    expect(host()?.lastSeqByThread.t1).toBe(6);
+    expect(host()?.lastSeqByThread["thread:t1"]).toBeUndefined();
+  });
+
+  it("store_set_threads_keeps_newer_shared_rows_by_seq_and_updated_at", () => {
+    const bySeq = createBraidStore();
+    bySeq.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "thread_updated",
+        thread: {
+          ...thread("t1"),
+          last_event_seq: 7,
+          updated_at: 4,
+          title: "live-newer-seq",
+        },
+      }),
+    );
+    setThreads(bySeq, "hostA", "p1", [
+      {
+        ...thread("t1"),
+        last_event_seq: 3,
+        updated_at: 99,
+        title: "http-stale",
+      },
+    ]);
+    expect(
+      hostState(bySeq)?.threads.find((t) => t.thread_id === "t1")?.title,
+    ).toBe("live-newer-seq");
+
+    const byTime = createBraidStore();
+    byTime.applyEvent(
+      "hostA",
+      envelope(1, "t2", {
+        type: "thread_updated",
+        thread: {
+          ...thread("t2"),
+          last_event_seq: 5,
+          updated_at: 8,
+          title: "live-newer-time",
+        },
+      }),
+    );
+    setThreads(byTime, "hostA", "p1", [
+      {
+        ...thread("t2"),
+        last_event_seq: 5,
+        updated_at: 2,
+        title: "http-stale",
+      },
+    ]);
+    expect(
+      hostState(byTime)?.threads.find((t) => t.thread_id === "t2")?.title,
+    ).toBe("live-newer-time");
+  });
+
+  it("store_set_threads_preserves_live_created_and_watermarked_rows", () => {
+    const live = createBraidStore();
+    live.applyEvent(
+      "hostA",
+      envelope(2, "t-live", {
+        type: "thread_created",
+        thread: thread("t-live"),
+      }),
+    );
+    setThreads(live, "hostA", "p1", [thread("t-http")]);
+    expect(
+      hostState(live)?.threads.map((t) => t.thread_id) ?? [],
+    ).toContain("t-live");
+
+    const watermark = createBraidStore();
+    watermark.applySnapshot("hostA", "t-watermark", {
+      thread: thread("t-watermark"),
+      turns: [],
+      queued_turns: [],
+      approvals: [],
+      committed_seq: 4,
+      hot: null,
+    });
+    setThreads(watermark, "hostA", "p1", [thread("t-http")]);
+    expect(hostState(watermark)?.lastSeqByThread["t-watermark"]).toBe(4);
+    expect(
+      hostState(watermark)?.threads.map((t) => t.thread_id) ?? [],
+    ).toContain("t-watermark");
+  });
+
+  it("store_set_threads_prunes_unmarked_store_only_rows", () => {
+    const store = createBraidStore();
+    setThreads(store, "hostA", "p1", [thread("t-stale")]);
+    expect(hostState(store)?.threads.map((t) => t.thread_id)).toEqual([
+      "t-stale",
+    ]);
+    setThreads(store, "hostA", "p1", [thread("t-fresh")]);
+    expect(hostState(store)?.threads.map((t) => t.thread_id)).toEqual([
+      "t-fresh",
+    ]);
+  });
+
+  it("store_reduces_tool_progress_activity_and_checkpoint", () => {
+    const store = createBraidStore();
+    const running: ToolCallProgress = {
+      tool_call_id: "call-1",
+      name: "bash",
+      status: "running",
+      output_preview: null,
+      blob_sha256: null,
+    };
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "tool_progress",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        progress: running,
+      }),
+    );
+    expect(hostState(store)?.hotByThread.t1?.turn_id).toBe("turn-1");
+    expect(hostState(store)?.hotByThread.t1?.active_tools).toEqual([running]);
+
+    const completed: ToolCallProgress = { ...running, status: "completed" };
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", {
+        type: "tool_progress",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        progress: completed,
+      }),
+    );
+    expect(hostState(store)?.hotByThread.t1?.active_tools).toEqual([completed]);
+
+    const activity: Activity = {
+      activity_id: "act-1",
+      thread_id: "t1",
+      turn_id: "turn-1",
+      kind: "tool_call",
+      summary: "ran bash",
+      payload: null,
+      created_at: 1,
+    };
+    store.applyEvent(
+      "hostA",
+      envelope(3, "t1", { type: "activity", activity }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(4, "t1", {
+        type: "checkpoint",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        checkpoint_id: "cp-1",
+        progress_summary: "2 deltas",
+      }),
+    );
+    const serialized = JSON.stringify(hostState(store));
+    expect(serialized).toContain("ran bash");
+    expect(serialized).toContain("cp-1");
+    expect(serialized).toContain("2 deltas");
+  });
+
+  it("store_terminal_events_clear_hot_state_and_persist_status", () => {
+    const cases: Array<{
+      label: string;
+      event: ServerEvent;
+      status: TurnStatus;
+    }> = [
+      {
+        label: "completed",
+        event: {
+          type: "turn_completed",
+          turn: turn("turn-1", "t1", 1, "completed"),
+        },
+        status: "completed",
+      },
+      {
+        label: "updated",
+        event: {
+          type: "turn_updated",
+          turn: turn("turn-1", "t1", 1, "failed"),
+        },
+        status: "failed",
+      },
+      {
+        label: "interrupted",
+        event: { type: "turn_interrupted", thread_id: "t1", turn_id: "turn-1" },
+        status: "interrupted",
+      },
+    ];
+    for (const { label, event, status } of cases) {
+      const store = createBraidStore();
+      store.applySnapshot("hostA", "t1", {
+        thread: thread("t1"),
+        turns: [turn("turn-1", "t1", 1, "running")],
+        queued_turns: [],
+        approvals: [],
+        committed_seq: 1,
+        hot: hotSnapshot("turn-1", 3, "abc"),
+      });
+      expect(hostState(store)?.hotByThread.t1, label).toBeDefined();
+      store.applyEvent("hostA", envelope(2, "t1", event));
+      expect(hostState(store)?.hotByThread.t1, label).toBeUndefined();
+      expect(
+        hostState(store)?.turnsByThread.t1?.find((t) => t.turn_id === "turn-1")
+          ?.status,
+        label,
+      ).toBe(status);
+    }
+  });
+
+  it("store_turn_updated_keeps_persisted_assistant_output_and_tools", () => {
+    const store = createBraidStore();
+    const toolCall: ToolCallProgress = {
+      tool_call_id: "call-9",
+      name: "read_file",
+      status: "completed",
+      output_preview: "done",
+      blob_sha256: null,
+    };
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "turn_updated",
+        turn: {
+          ...turn("turn-1", "t1", 1, "completed"),
+          assistant_message: "final answer",
+          reasoning_summary: "considered options",
+          tool_calls: [toolCall],
+        },
+      }),
+    );
+    const saved = hostState(store)?.turnsByThread.t1?.[0];
+    expect(saved?.assistant_message).toBe("final answer");
+    expect(saved?.reasoning_summary).toBe("considered options");
+    expect(saved?.tool_calls).toEqual([toolCall]);
+  });
+
+  it("store_writes_only_preferences_and_no_auth_tokens", async () => {
+    const store = createBraidStore();
+    expect(readBehavior(store)).toBe("steer");
+    const token = "super-secret-device-token-1234567890abcdef";
+    const withToken = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      token,
+      makeSocket: helloFactory(
+        { host: hostDescriptor("hostA"), session_id: "session-token" },
+        { frames: [] },
+      ),
+    });
+    await expect(withToken.connect()).resolves.toMatchObject({
+      host_id: "hostA",
+    });
+    const paired = new RpcClient({
+      hostId: "hostB",
+      url: "ws://localhost/ws/rpc",
+      makeSocket: helloFactory(
+        { host: hostDescriptor("hostB"), session_id: "session-cookie" },
+        { frames: [] },
+      ),
+    });
+    await expect(paired.connect()).resolves.toMatchObject({
+      host_id: "hostB",
+    });
+    store.setFollowUpBehavior("queue");
+    expect(readBehavior(store)).toBe("queue");
+
+    const raw = window.localStorage.getItem("braid.preferences");
+    expect(raw).not.toBeNull();
+    expect(JSON.parse(raw ?? "null")).toEqual({ followUpBehavior: "queue" });
+    expect(window.localStorage.length).toBe(1);
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i) ?? "";
+      const value = window.localStorage.getItem(key) ?? "";
+      expect(key.toLowerCase()).not.toContain("token");
+      expect(key.toLowerCase()).not.toContain("auth");
+      expect(value).not.toContain(token);
+      expect(value.toLowerCase()).not.toContain("auth");
+    }
   });
 });
