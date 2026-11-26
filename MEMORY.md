@@ -77,3 +77,4 @@ The live suite requires authenticated `codex` and `claude` binaries; a missing o
 - TypeScript is strict ESM managed by pnpm with a workspace catalog; formatting and linting go through Biome.
 - Runtime state stays outside Git under `~/.braid`; only `.ai-workflow/plans/` is ignored workflow state.
 - Documentation standards live in `.ai-workflow/AGENTS.md`; decision rationale lives in `.ai-workflow/notes/` and must stay consistent with this file.
+- Every commit message is written in Chinese, including merge commits. The Conventional Commits `type(scope):` prefix stays English while the summary and any body are Chinese, and a merge commit uses a Chinese subject instead of Git's default `Merge branch ...` message. Code identifiers and proper nouns keep their original form.
