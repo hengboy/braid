@@ -354,8 +354,29 @@ cargo tauri build                                # 打包（需要 Tauri CLI）
 | 真实 CLI 验收 | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-adapters --test live_cli_smoke -- --ignored --nocapture` |
 
 `--strict-final` 还会要求每个层入口文件与已构建的 `dist/`，因此请先执行 `pnpm build`。实时套件
-需要已登录的 `codex` 与 `claude`；缺失或未登录的 CLI 视为失败，绝不跳过。CI 会运行前端测试、
-前端构建、Biome、`cargo test --locked`、桌面外壳测试、协议检查与严格分层检查。
+需要已登录的 `codex` 与 `claude`；缺失或未登录的 CLI 视为失败，绝不跳过。CI 只运行单一的
+`pnpm verify` 门禁，浏览器 E2E 检查仍是本地真实 Chrome 检查。
+
+### 校验
+
+`pnpm verify` 是唯一的校验入口。它按顺序运行 `checks/registry.json` 中声明的每个检查，为每个
+检查打印一条结果，并在首次失败处停止；CI 运行同一条命令，因此本地通过与 CI 通过含义相同。
+
+```bash
+pnpm verify          # 运行全部已注册检查
+pnpm verify:fast     # 快速档：格式化、Lint、类型检查与检查库自身的测试
+pnpm verify:diff     # 以 HEAD 的变更文件集为范围运行完整门禁
+pnpm hooks:install   # 可选安装的 pre-commit 钩子，运行 pnpm verify:fast
+```
+
+每个注册表条目都声明类型、档位、覆盖与不覆盖的失败类别、负责人、不变量，以及由元数据门禁强制
+的 `review_by` 日期；`frozen_until` 只在该日期之前跳过已知损坏的检查，过期冻结会让门禁失败。
+`scripts/check-registry.js` 还会拒绝重复 id、重新进入门禁的命令、缺少对应注册检查的夹具目录，以及
+在单一 `pnpm verify` 步骤之外运行门禁命令的 CI 文件。`scripts/check-suite.js` 用 `checks/fixtures/`
+下的声明式夹具与 `checks/incidents/` 下记录的逃逸缺陷来验证检查本身。差异感知检查通过
+`BRAID_VERIFY_CHANGED_FILES` 获得来自 `HEAD`（或 `--diff-base <ref>`）的变更集，其中包含未跟踪
+文件，而全仓库运行完全不传集合。`rust-toolchain.toml` 固定 Rust 1.94 并带 `clippy` 与 `rustfmt`，
+使本地与 CI 的结论一致。钩子需要显式安装，CI 仍是权威。
 
 ## 维持分层的硬性规则
 

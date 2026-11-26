@@ -387,8 +387,33 @@ memory and provider credentials in the OS keyring.
 
 `--strict-final` additionally requires every layer entry file and a built `dist/`, so run
 `pnpm build` first. The live suite requires authenticated `codex` and `claude` binaries; a missing
-or unauthenticated CLI is a failure, never a skip. CI runs the frontend tests, the bundle, Biome,
-`cargo test --locked`, the desktop shell tests, the protocol check and the strict layering check.
+or unauthenticated CLI is a failure, never a skip. CI runs the single `pnpm verify` gate, and the
+browser E2E check stays a local real-Chrome check.
+
+### Verification
+
+`pnpm verify` is the single verification entry. It runs every check declared in
+`checks/registry.json` in order, prints one result per check and stops at the first failure; CI runs
+the same command, so a local pass and a CI pass mean the same thing.
+
+```bash
+pnpm verify          # every registered check
+pnpm verify:fast     # fast tier: formatting, lint, types and the check library's own tests
+pnpm verify:diff     # whole gate scoped to the changed-file set from HEAD
+pnpm hooks:install   # opt-in pre-commit hook that runs pnpm verify:fast
+```
+
+Each registry entry declares its kind, tier, covered and uncovered failure classes, owner, invariant
+and a `review_by` date that the metadata gate enforces; `frozen_until` skips a known-broken check
+only until that date, and an expired freeze fails the gate. `scripts/check-registry.js` also rejects
+duplicate ids, commands that re-enter the gate, fixture directories without a registered check and
+any CI file that runs a gate command beside the single `pnpm verify` step. `scripts/check-suite.js`
+proves the checks themselves against the declarative fixtures under `checks/fixtures/` and the
+escaped defects under `checks/incidents/`. Diff-aware checks receive the changed set from `HEAD` (or
+`--diff-base <ref>`) through `BRAID_VERIFY_CHANGED_FILES`, untracked files included, while a
+whole-repository run passes no set at all. `rust-toolchain.toml` pins Rust 1.94 with `clippy` and
+`rustfmt` so local and CI verdicts match. Installation of the hook is explicit, and CI remains
+authoritative.
 
 ## Rules that keep the layers sound
 

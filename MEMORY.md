@@ -81,11 +81,25 @@ Braid is a local multi-agent workbench. One Rust host drives installed coding ag
 | Frontend tests | `pnpm test` and `pnpm --filter @braid/client-runtime test` |
 | Frontend bundle | `pnpm build` |
 | Types and lint | `pnpm typecheck` and `pnpm lint` |
+| Verification gate | `pnpm verify` |
+| Fast verification gate | `pnpm verify:fast` |
+| Diff-scoped verification | `pnpm verify:diff` |
+| Pre-commit hook install | `pnpm hooks:install` |
 | Browser E2E | `pnpm build && cargo build -p braid-cli --locked && pnpm test:e2e -- --screenshot-dir <dir>` |
 | Live CLI acceptance (adapters) | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-adapters --test live_cli_smoke -- --ignored --nocapture` |
 | Live CLI acceptance (headless) | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-cli --test e2e_live_cli_smoke -- --ignored --nocapture` |
 
-`pnpm test:e2e` drives `playwright-core` against a local Google Chrome (`BRAID_CHROME_PATH` or an OS-standard path) and a live `braid serve --bind 127.0.0.1:0 --web-dist dist --pair`, so the built bundle and CLI must exist first; screenshots go to `--screenshot-dir` or `BRAID_E2E_SCREENSHOT_DIR`. It wires a deterministic fake `codex` wrapper onto the child host `PATH` by default, and `BRAID_E2E_LIVE=1` switches to the real CLIs. The live suites require authenticated `codex` and `claude` binaries; a missing or unauthenticated CLI is a failure, never a skip. CI runs `pnpm test`, `pnpm build`, `biome check`, `cargo test --locked`, the desktop shell tests, the protocol check and the strict layering check; the browser E2E gate stays a local real-Chrome check.
+`pnpm test:e2e` drives `playwright-core` against a local Google Chrome (`BRAID_CHROME_PATH` or an OS-standard path) and a live `braid serve --bind 127.0.0.1:0 --web-dist dist --pair`, so the built bundle and CLI must exist first; screenshots go to `--screenshot-dir` or `BRAID_E2E_SCREENSHOT_DIR`. It wires a deterministic fake `codex` wrapper onto the child host `PATH` by default, and `BRAID_E2E_LIVE=1` switches to the real CLIs. The live suites require authenticated `codex` and `claude` binaries; a missing or unauthenticated CLI is a failure, never a skip. CI runs the single `pnpm verify` gate on push, pull request and merge queue; the browser E2E gate stays a local real-Chrome check.
+
+## Verification
+
+- `pnpm verify` is the single verification entry: `scripts/verify.js` executes the checks declared in `checks/registry.json` in order, stops at the first failure unless `--keep-going` is passed, and prints one result per executed check plus a summary. `pnpm verify:fast` runs only the fast tier (formatting, lint, type checks and the check library's own tests); the full tier adds the Rust and frontend suites, Clippy, the production build, protocol drift and the strict layering check.
+- Every registry entry declares `id`, `kind`, `tier`, `covers`, `blind`, `owner`, `invariant` and `review_by`, plus optional `diff` and `frozen_until`. `scripts/check-registry.js` rejects a missing field, a duplicate id, a malformed or already past review or freeze date, a command that re-enters the entry, a fixture directory without a registered check, and a CI file without exactly one `run: pnpm verify` step or with another direct gate command. `scripts/check-suite.js` materializes `checks/fixtures/<check-id>/cases.json` in temporary directories, requires a failing and a clean direction for every active rule, and replays the escaped defects recorded under `checks/incidents/`.
+- `review_by` dates require periodic renewal and fail the metadata gate once passed. `frozen_until` reports a check as frozen through that UTC date and never spawns it; an expired freeze also fails the gate, so freezing is a temporary valve for a known-broken check, not a pass.
+- `pnpm verify:diff` scopes diff-aware checks to the changed set from `HEAD`; `--diff-base <ref>` overrides the base, the set includes staged, unstaged and untracked files, and it arrives as `BRAID_VERIFY_CHANGED_FILES`. A whole-repository run passes no set, so an empty diff and no scope stay distinct.
+- A failure prints the check id, the exact reproduced command and a bounded output tail; exit `0` means every executed check passed, `1` a failed check, `2` an invalid invocation, registry or diff input.
+- `pnpm hooks:install` sets `core.hooksPath` to `.githooks`, whose `pre-commit` runs `pnpm verify:fast`; the hook is opt-in and CI stays authoritative.
+- `rust-toolchain.toml` pins Rust `1.94` with the `clippy` and `rustfmt` components, matching the CI toolchain so formatting and lint verdicts are stable across machines. `.github/workflows/ci.yml` triggers on push, pull request and `merge_group` and runs the single `pnpm verify` step.
 
 ## Conventions
 
