@@ -107,8 +107,10 @@ else
 fi
 check_crate braid-core braid-protocol
 check_crate braid-adapters braid-protocol braid-core
-check_crate braid-server braid-protocol braid-core braid-adapters
-check_crate braid-cli braid-protocol braid-core braid-adapters braid-server
+check_crate braid-git braid-protocol braid-core
+check_crate braid-pty braid-protocol braid-core
+check_crate braid-server braid-protocol braid-core braid-adapters braid-git braid-pty
+check_crate braid-cli braid-protocol braid-core braid-adapters braid-git braid-pty braid-server
 
 echo "== No tauri dependencies in crates/*"
 tauri_deps=$(grep -rnE '^[[:space:]]*(tauri|tauri-build|tauri-plugin[a-z0-9_-]*)[[:space:]]*=' crates/*/Cargo.toml 2>/dev/null || true)

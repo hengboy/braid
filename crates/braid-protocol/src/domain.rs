@@ -1,5 +1,7 @@
 //! Domain projections, lifecycle enums, approvals and server-pushed events.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -93,6 +95,78 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// How a new thread selects its workspace checkout.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    WorkspaceMode {
+        Auto => "auto",
+        Main => "main",
+        Worktree => "worktree",
+    }
+}
+
+wire_enum! {
+    /// Baseline a checkpoint snapshot was captured against.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    CheckpointKind {
+        Turn => "turn",
+        PreRollback => "pre_rollback",
+    }
+}
+
+wire_enum! {
+    /// Scope of a conversation rollback.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    RestoreMode {
+        FilesAndConversation => "files_and_conversation",
+        ConversationOnly => "conversation_only",
+    }
+}
+
+wire_enum! {
+    /// Dispatch decision taken when a queued turn is promoted to steer.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    PromoteDispatchOutcome {
+        SteerActive => "steer_active",
+        StageForReady => "stage_for_ready",
+        RestartActive => "restart_active",
+        StartImmediately => "start_immediately",
+        QueueAfterActive => "queue_after_active",
+    }
+}
+
+wire_enum! {
+    /// Whether a repository Quick Action matches the persisted trust store.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    QuickActionTrustStatus {
+        Trusted => "trusted",
+        Untrusted => "untrusted",
+        HashChanged => "hash_changed",
+    }
+}
+
+wire_enum! {
+    /// Resolution state of a persisted Quick Action approval request.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    ActionApprovalStatus {
+        Pending => "pending",
+        AllowedOnce => "allowed_once",
+        TrustedAlways => "trusted_always",
+        Denied => "denied",
+        Cancelled => "cancelled",
+    }
+}
+
+wire_enum! {
+    /// Decision a client returns for a persisted Quick Action approval request.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    ActionApprovalOutcome {
+        AllowOnce => "allow_once",
+        TrustAlways => "trust_always",
+        Denied => "denied",
+    }
+}
+
+wire_enum! {
     /// Kind of human interaction an approval row represents.
     #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
     ApprovalKind {
@@ -134,6 +208,7 @@ wire_enum! {
         UserQuestion => "user_question",
         AuthRequired => "auth_required",
         Checkpoint => "checkpoint",
+        CheckpointSkippedFilesWarning => "checkpoint_skipped_files_warning",
         System => "system",
         Error => "error",
     }
@@ -161,6 +236,9 @@ pub struct Project {
     pub default_branch: String,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub auto_worktree: Option<bool>,
 }
 
 /// A checkout of a project, either the main tree or an isolated worktree.
@@ -176,6 +254,9 @@ pub struct Workspace {
     pub worktree_path: String,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub base_branch: Option<String>,
 }
 
 /// A durable conversation that outlives any single agent subprocess.
@@ -233,6 +314,12 @@ pub struct Turn {
     pub checkpoint_id: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallProgress>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub rolled_back_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub rolled_back_by_checkpoint_id: Option<String>,
 }
 
 /// The prompt and attachments that started a turn.
@@ -304,6 +391,226 @@ pub struct ToolCallProgress {
     pub status: ToolCallStatus,
     pub output_preview: Option<String>,
     pub blob_sha256: Option<String>,
+}
+
+/// A snapshot a turn or a rollback captured for later restoration.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct CheckpointRecord {
+    pub checkpoint_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub kind: CheckpointKind,
+    pub created_at: i64,
+    pub skipped_files: Vec<String>,
+}
+
+/// Outcome of a checkpoint restore request.
+///
+/// An unconfirmed request reports the skipped files that block the restore and performs no
+/// mutation, so `pre_rollback_checkpoint_id` and `rolled_back_turn_ids` stay empty.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct CheckpointRestoreResult {
+    pub confirmation_required: bool,
+    pub affected_skipped_files: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pre_rollback_checkpoint_id: Option<String>,
+    pub rolled_back_turn_ids: Vec<String>,
+}
+
+/// Outcome of undoing the latest rollback of a thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct CheckpointUndoResult {
+    pub thread_id: String,
+    pub restored_pre_rollback_checkpoint_id: String,
+    pub restored_turn_ids: Vec<String>,
+}
+
+/// The reordered ordinary queue of a thread, in dense position order.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct QueueReorderResult {
+    pub thread_id: String,
+    pub queued_turns: Vec<Turn>,
+}
+
+/// Outcome of promoting a queued turn to steer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct PromoteToSteerResult {
+    pub turn: Turn,
+    pub dispatch: PromoteDispatchOutcome,
+    pub queue_held: bool,
+}
+
+/// One normalized command of a repository Quick Action.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct QuickActionCommand {
+    pub action_id: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+}
+
+/// A repository Quick Action as declared by an untrusted workspace config file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct QuickActionSummary {
+    pub action_id: String,
+    pub title: String,
+    pub description: String,
+    pub commands: Vec<QuickActionCommand>,
+    pub trust: QuickActionTrustStatus,
+}
+
+/// A fail-safe remark raised while reading an untrusted workspace config file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct TrustWarning {
+    pub action_id: String,
+    pub message: String,
+}
+
+/// A persisted Quick Action approval request and its immutable command snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ActionApproval {
+    pub approval_id: String,
+    pub workspace_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    pub action_id: String,
+    pub command_sha256: String,
+    pub canonical_commands: Vec<String>,
+    pub status: ActionApprovalStatus,
+}
+
+/// Outcome of a Quick Action run, tagged by `outcome`.
+///
+/// An unrecognized `outcome` degrades to the `Unknown` fallback, while a known outcome with a
+/// malformed payload is still rejected.
+#[derive(Serialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub enum QuickActionRunResult {
+    Started {
+        workspace_id: String,
+        action_id: String,
+        pty_session_id: String,
+    },
+    ApprovalRequired {
+        workspace_id: String,
+        approval: ActionApproval,
+    },
+    /// Forward-compatibility fallback for outcomes introduced by a newer host.
+    #[default]
+    Unknown,
+}
+
+/// Wire outcome tags this build understands, matching [`QuickActionRunResult`]'s renaming.
+const KNOWN_QUICK_ACTION_OUTCOMES: &[&str] = &["started", "approval_required"];
+
+/// Decodable mirror of the known [`QuickActionRunResult`] variants.
+#[derive(Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum KnownQuickActionRunResult {
+    Started {
+        workspace_id: String,
+        action_id: String,
+        pty_session_id: String,
+    },
+    ApprovalRequired {
+        workspace_id: String,
+        approval: ActionApproval,
+    },
+}
+
+impl From<KnownQuickActionRunResult> for QuickActionRunResult {
+    fn from(result: KnownQuickActionRunResult) -> Self {
+        match result {
+            KnownQuickActionRunResult::Started {
+                workspace_id,
+                action_id,
+                pty_session_id,
+            } => Self::Started {
+                workspace_id,
+                action_id,
+                pty_session_id,
+            },
+            KnownQuickActionRunResult::ApprovalRequired {
+                workspace_id,
+                approval,
+            } => Self::ApprovalRequired {
+                workspace_id,
+                approval,
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for QuickActionRunResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if value
+            .get("outcome")
+            .and_then(Value::as_str)
+            .is_some_and(|outcome| !KNOWN_QUICK_ACTION_OUTCOMES.contains(&outcome))
+        {
+            return Ok(Self::Unknown);
+        }
+        serde_json::from_value::<KnownQuickActionRunResult>(value)
+            .map(Into::into)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Reply to a persisted Quick Action approval decision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ActionApprovalRespondResult {
+    pub approval: ActionApproval,
+    pub workspace_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pty_session_id: Option<String>,
+}
+
+/// The commit a workspace merge produced on the target branch.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorkspaceMergeResult {
+    pub workspace: Workspace,
+    pub target_branch: String,
+    pub merged_commit_sha: String,
+}
+
+/// The workspace left behind by a clean request and the approvals it cancelled.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorkspaceCleanResult {
+    pub workspace: Workspace,
+    pub cancelled_approval_ids: Vec<String>,
 }
 
 /// A structured timeline entry derived from provider or orchestrator state.
@@ -402,6 +709,40 @@ pub enum ServerEvent {
         #[ts(optional = nullable)]
         progress_summary: Option<String>,
     },
+    WorkspaceUpdated {
+        workspace: Workspace,
+    },
+    WorkspaceFilesChanged {
+        workspace_id: String,
+    },
+    CheckpointCreated {
+        checkpoint: CheckpointRecord,
+    },
+    CheckpointRestored {
+        thread_id: String,
+        restore_mode: RestoreMode,
+        #[serde(default)]
+        rolled_back_turn_ids: Vec<String>,
+        #[serde(default)]
+        restored_turn_ids: Vec<String>,
+    },
+    ActionApprovalRequested {
+        approval: ActionApproval,
+        workspace_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        pty_session_id: Option<String>,
+    },
+    ActionApprovalResolved {
+        approval: ActionApproval,
+        workspace_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        pty_session_id: Option<String>,
+    },
+    QuickActionsUpdated {
+        workspace_id: String,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -427,6 +768,13 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "auth_required",
     "thread_resync_required",
     "checkpoint",
+    "workspace_updated",
+    "workspace_files_changed",
+    "checkpoint_created",
+    "checkpoint_restored",
+    "action_approval_requested",
+    "action_approval_resolved",
+    "quick_actions_updated",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -504,6 +852,38 @@ enum KnownServerEvent {
         checkpoint_id: String,
         #[serde(default)]
         progress_summary: Option<String>,
+    },
+    WorkspaceUpdated {
+        workspace: Workspace,
+    },
+    WorkspaceFilesChanged {
+        workspace_id: String,
+    },
+    CheckpointCreated {
+        checkpoint: CheckpointRecord,
+    },
+    CheckpointRestored {
+        thread_id: String,
+        restore_mode: RestoreMode,
+        #[serde(default)]
+        rolled_back_turn_ids: Vec<String>,
+        #[serde(default)]
+        restored_turn_ids: Vec<String>,
+    },
+    ActionApprovalRequested {
+        approval: ActionApproval,
+        workspace_id: String,
+        #[serde(default)]
+        pty_session_id: Option<String>,
+    },
+    ActionApprovalResolved {
+        approval: ActionApproval,
+        workspace_id: String,
+        #[serde(default)]
+        pty_session_id: Option<String>,
+    },
+    QuickActionsUpdated {
+        workspace_id: String,
     },
 }
 
@@ -594,6 +974,45 @@ impl From<KnownServerEvent> for ServerEvent {
                 checkpoint_id,
                 progress_summary,
             },
+            KnownServerEvent::WorkspaceUpdated { workspace } => Self::WorkspaceUpdated { workspace },
+            KnownServerEvent::WorkspaceFilesChanged { workspace_id } => {
+                Self::WorkspaceFilesChanged { workspace_id }
+            }
+            KnownServerEvent::CheckpointCreated { checkpoint } => {
+                Self::CheckpointCreated { checkpoint }
+            }
+            KnownServerEvent::CheckpointRestored {
+                thread_id,
+                restore_mode,
+                rolled_back_turn_ids,
+                restored_turn_ids,
+            } => Self::CheckpointRestored {
+                thread_id,
+                restore_mode,
+                rolled_back_turn_ids,
+                restored_turn_ids,
+            },
+            KnownServerEvent::ActionApprovalRequested {
+                approval,
+                workspace_id,
+                pty_session_id,
+            } => Self::ActionApprovalRequested {
+                approval,
+                workspace_id,
+                pty_session_id,
+            },
+            KnownServerEvent::ActionApprovalResolved {
+                approval,
+                workspace_id,
+                pty_session_id,
+            } => Self::ActionApprovalResolved {
+                approval,
+                workspace_id,
+                pty_session_id,
+            },
+            KnownServerEvent::QuickActionsUpdated { workspace_id } => {
+                Self::QuickActionsUpdated { workspace_id }
+            }
         }
     }
 }

@@ -5,11 +5,12 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::domain::{
-    Approval, ApprovalDecision, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
-    ServerEvent, Thread, ToolCallProgress, Turn, UserMessage,
+    ActionApproval, ActionApprovalOutcome, Approval, ApprovalDecision, DeliveryIntent,
+    DispatchMode, InteractionMode, PermissionMode, RestoreMode, ServerEvent, Thread,
+    ToolCallProgress, Turn, UserMessage, WorkspaceMode,
 };
 use crate::host::HostDescriptor;
-use crate::http::ErrorBody;
+use crate::http::{AttachmentInfo, ErrorBody};
 
 fn default_jsonrpc() -> String {
     "2.0".to_owned()
@@ -108,6 +109,9 @@ pub struct ThreadCreateParams {
     pub reasoning_effort: Option<String>,
     pub permission_mode: PermissionMode,
     pub interaction_mode: InteractionMode,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub workspace_mode: Option<WorkspaceMode>,
 }
 
 /// Parameters for subscribing to a thread from a committed sequence number.
@@ -174,6 +178,55 @@ pub enum Command {
         #[ts(optional = nullable)]
         client_id: Option<String>,
     },
+    QueuedTurnEdit {
+        thread_id: String,
+        turn_id: String,
+        message: UserMessage,
+    },
+    QueuedTurnReorder {
+        thread_id: String,
+        ordered_turn_ids: Vec<String>,
+    },
+    QueuedTurnPromoteToSteer {
+        thread_id: String,
+        turn_id: String,
+    },
+    WorkspaceMerge {
+        project_id: String,
+        workspace_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        merge_target_branch: Option<String>,
+    },
+    WorkspaceClean {
+        project_id: String,
+        workspace_id: String,
+        force: bool,
+    },
+    CheckpointRestore {
+        thread_id: String,
+        target_turn_id: String,
+        restore_mode: RestoreMode,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        checkpoint_id: Option<String>,
+        confirm_skipped_files: bool,
+    },
+    CheckpointUndoRestore {
+        thread_id: String,
+    },
+    QuickActionRun {
+        project_id: String,
+        workspace_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        thread_id: Option<String>,
+        action_id: String,
+    },
+    ActionApprovalRespond {
+        approval_id: String,
+        outcome: ActionApprovalOutcome,
+    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -189,6 +242,15 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "queued_turn_cancel",
     "queue_resume",
     "approval_respond",
+    "queued_turn_edit",
+    "queued_turn_reorder",
+    "queued_turn_promote_to_steer",
+    "workspace_merge",
+    "workspace_clean",
+    "checkpoint_restore",
+    "checkpoint_undo_restore",
+    "quick_action_run",
+    "action_approval_respond",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -217,6 +279,52 @@ enum KnownCommand {
         decision: ApprovalDecision,
         #[serde(default)]
         client_id: Option<String>,
+    },
+    QueuedTurnEdit {
+        thread_id: String,
+        turn_id: String,
+        message: UserMessage,
+    },
+    QueuedTurnReorder {
+        thread_id: String,
+        ordered_turn_ids: Vec<String>,
+    },
+    QueuedTurnPromoteToSteer {
+        thread_id: String,
+        turn_id: String,
+    },
+    WorkspaceMerge {
+        project_id: String,
+        workspace_id: String,
+        #[serde(default)]
+        merge_target_branch: Option<String>,
+    },
+    WorkspaceClean {
+        project_id: String,
+        workspace_id: String,
+        force: bool,
+    },
+    CheckpointRestore {
+        thread_id: String,
+        target_turn_id: String,
+        restore_mode: RestoreMode,
+        #[serde(default)]
+        checkpoint_id: Option<String>,
+        confirm_skipped_files: bool,
+    },
+    CheckpointUndoRestore {
+        thread_id: String,
+    },
+    QuickActionRun {
+        project_id: String,
+        workspace_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+        action_id: String,
+    },
+    ActionApprovalRespond {
+        approval_id: String,
+        outcome: ActionApprovalOutcome,
     },
 }
 
@@ -250,6 +358,77 @@ impl From<KnownCommand> for Command {
                 approval_id,
                 decision,
                 client_id,
+            },
+            KnownCommand::QueuedTurnEdit {
+                thread_id,
+                turn_id,
+                message,
+            } => Self::QueuedTurnEdit {
+                thread_id,
+                turn_id,
+                message,
+            },
+            KnownCommand::QueuedTurnReorder {
+                thread_id,
+                ordered_turn_ids,
+            } => Self::QueuedTurnReorder {
+                thread_id,
+                ordered_turn_ids,
+            },
+            KnownCommand::QueuedTurnPromoteToSteer { thread_id, turn_id } => {
+                Self::QueuedTurnPromoteToSteer { thread_id, turn_id }
+            }
+            KnownCommand::WorkspaceMerge {
+                project_id,
+                workspace_id,
+                merge_target_branch,
+            } => Self::WorkspaceMerge {
+                project_id,
+                workspace_id,
+                merge_target_branch,
+            },
+            KnownCommand::WorkspaceClean {
+                project_id,
+                workspace_id,
+                force,
+            } => Self::WorkspaceClean {
+                project_id,
+                workspace_id,
+                force,
+            },
+            KnownCommand::CheckpointRestore {
+                thread_id,
+                target_turn_id,
+                restore_mode,
+                checkpoint_id,
+                confirm_skipped_files,
+            } => Self::CheckpointRestore {
+                thread_id,
+                target_turn_id,
+                restore_mode,
+                checkpoint_id,
+                confirm_skipped_files,
+            },
+            KnownCommand::CheckpointUndoRestore { thread_id } => {
+                Self::CheckpointUndoRestore { thread_id }
+            }
+            KnownCommand::QuickActionRun {
+                project_id,
+                workspace_id,
+                thread_id,
+                action_id,
+            } => Self::QuickActionRun {
+                project_id,
+                workspace_id,
+                thread_id,
+                action_id,
+            },
+            KnownCommand::ActionApprovalRespond {
+                approval_id,
+                outcome,
+            } => Self::ActionApprovalRespond {
+                approval_id,
+                outcome,
             },
         }
     }
@@ -371,4 +550,8 @@ pub struct ThreadSubscribeResult {
     pub approvals: Vec<Approval>,
     pub committed_seq: i64,
     pub hot: Option<TurnHotSnapshot>,
+    #[serde(default)]
+    pub action_approvals: Vec<ActionApproval>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInfo>,
 }

@@ -2,6 +2,26 @@
 import type { TurnHotSnapshot } from "./rpc";
 
 /**
+ * A persisted Quick Action approval request and its immutable command snapshot.
+ */
+export type ActionApproval = { approval_id: string, workspace_id: string, thread_id?: string | null, action_id: string, command_sha256: string, canonical_commands: Array<string>, status: ActionApprovalStatus, };
+
+/**
+ * Decision a client returns for a persisted Quick Action approval request.
+ */
+export type ActionApprovalOutcome = "allow_once" | "trust_always" | "denied" | "unknown";
+
+/**
+ * Reply to a persisted Quick Action approval decision.
+ */
+export type ActionApprovalRespondResult = { approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, };
+
+/**
+ * Resolution state of a persisted Quick Action approval request.
+ */
+export type ActionApprovalStatus = "pending" | "allowed_once" | "trusted_always" | "denied" | "cancelled" | "unknown";
+
+/**
  * A structured timeline entry derived from provider or orchestrator state.
  */
 export type Activity = { activity_id: string, thread_id: string, turn_id: string | null, kind: ActivityKind, summary: string, payload: unknown, created_at: number, };
@@ -9,7 +29,7 @@ export type Activity = { activity_id: string, thread_id: string, turn_id: string
 /**
  * Structured activity categories surfaced in the conversation timeline.
  */
-export type ActivityKind = "tool_call" | "file_change" | "approval" | "user_question" | "auth_required" | "checkpoint" | "system" | "error" | "unknown";
+export type ActivityKind = "tool_call" | "file_change" | "approval" | "user_question" | "auth_required" | "checkpoint" | "checkpoint_skipped_files_warning" | "system" | "error" | "unknown";
 
 /**
  * A pending or resolved human-in-the-loop request.
@@ -42,6 +62,29 @@ export type ApprovalRequest = { tool_name: string | null, command: string | null
 export type ApprovalStatus = "pending" | "approved" | "denied" | "answered" | "cancelled" | "unknown";
 
 /**
+ * Baseline a checkpoint snapshot was captured against.
+ */
+export type CheckpointKind = "turn" | "pre_rollback" | "unknown";
+
+/**
+ * A snapshot a turn or a rollback captured for later restoration.
+ */
+export type CheckpointRecord = { checkpoint_id: string, thread_id: string, turn_id: string, kind: CheckpointKind, created_at: number, skipped_files: Array<string>, };
+
+/**
+ * Outcome of a checkpoint restore request.
+ *
+ * An unconfirmed request reports the skipped files that block the restore and performs no
+ * mutation, so `pre_rollback_checkpoint_id` and `rolled_back_turn_ids` stay empty.
+ */
+export type CheckpointRestoreResult = { confirmation_required: boolean, affected_skipped_files: Array<string>, pre_rollback_checkpoint_id?: string | null, rolled_back_turn_ids: Array<string>, };
+
+/**
+ * Outcome of undoing the latest rollback of a thread.
+ */
+export type CheckpointUndoResult = { thread_id: string, restored_pre_rollback_checkpoint_id: string, restored_turn_ids: Array<string>, };
+
+/**
  * Whether the orchestrator may reinterpret a dispatch mode or must honor it strictly.
  */
 export type DeliveryIntent = "auto" | "explicit" | "unknown";
@@ -64,7 +107,50 @@ export type PermissionMode = "supervised" | "full_access" | "unknown";
 /**
  * A local repository registered on a host.
  */
-export type Project = { project_id: string, name: string, root_path: string, default_branch: string, created_at: number, updated_at: number, };
+export type Project = { project_id: string, name: string, root_path: string, default_branch: string, created_at: number, updated_at: number, auto_worktree?: boolean | null, };
+
+/**
+ * Dispatch decision taken when a queued turn is promoted to steer.
+ */
+export type PromoteDispatchOutcome = "steer_active" | "stage_for_ready" | "restart_active" | "start_immediately" | "queue_after_active" | "unknown";
+
+/**
+ * Outcome of promoting a queued turn to steer.
+ */
+export type PromoteToSteerResult = { turn: Turn, dispatch: PromoteDispatchOutcome, queue_held: boolean, };
+
+/**
+ * One normalized command of a repository Quick Action.
+ */
+export type QuickActionCommand = { action_id: string, command: string, args: Array<string>, cwd: string, env: { [key in string]: string }, };
+
+/**
+ * Outcome of a Quick Action run, tagged by `outcome`.
+ *
+ * An unrecognized `outcome` degrades to the `Unknown` fallback, while a known outcome with a
+ * malformed payload is still rejected.
+ */
+export type QuickActionRunResult = { "outcome": "started", workspace_id: string, action_id: string, pty_session_id: string, } | { "outcome": "approval_required", workspace_id: string, approval: ActionApproval, } | { "outcome": "unknown" };
+
+/**
+ * A repository Quick Action as declared by an untrusted workspace config file.
+ */
+export type QuickActionSummary = { action_id: string, title: string, description: string, commands: Array<QuickActionCommand>, trust: QuickActionTrustStatus, };
+
+/**
+ * Whether a repository Quick Action matches the persisted trust store.
+ */
+export type QuickActionTrustStatus = "trusted" | "untrusted" | "hash_changed" | "unknown";
+
+/**
+ * The reordered ordinary queue of a thread, in dense position order.
+ */
+export type QueueReorderResult = { thread_id: string, queued_turns: Array<Turn>, };
+
+/**
+ * Scope of a conversation rollback.
+ */
+export type RestoreMode = "files_and_conversation" | "conversation_only" | "unknown";
 
 /**
  * Everything a host pushes to subscribed clients over `/ws/rpc`.
@@ -72,7 +158,7 @@ export type Project = { project_id: string, name: string, root_path: string, def
  * An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
  * payload is still rejected.
  */
-export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "unknown" };
+export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "unknown" };
 
 /**
  * A durable conversation that outlives any single agent subprocess.
@@ -95,9 +181,14 @@ export type ToolCallProgress = { tool_call_id: string, name: string, status: Too
 export type ToolCallStatus = "running" | "completed" | "failed" | "cancelled" | "unknown";
 
 /**
+ * A fail-safe remark raised while reading an untrusted workspace config file.
+ */
+export type TrustWarning = { action_id: string, message: string, };
+
+/**
  * One user-agent exchange, including first-class queued turns.
  */
-export type Turn = { turn_id: string, thread_id: string, ordinal: number, status: TurnStatus, queue_position: number | null, steer_when_ready_turn_id: string | null, provider: string, model: string, reasoning_effort: string | null, user_message: UserMessage, usage: TurnUsage | null, error_code: string | null, created_at: number, started_at: number | null, finished_at: number | null, assistant_message?: string | null, reasoning_summary?: string | null, assistant_blob_sha256?: string | null, checkpoint_id?: string | null, tool_calls: Array<ToolCallProgress>, };
+export type Turn = { turn_id: string, thread_id: string, ordinal: number, status: TurnStatus, queue_position: number | null, steer_when_ready_turn_id: string | null, provider: string, model: string, reasoning_effort: string | null, user_message: UserMessage, usage: TurnUsage | null, error_code: string | null, created_at: number, started_at: number | null, finished_at: number | null, assistant_message?: string | null, reasoning_summary?: string | null, assistant_blob_sha256?: string | null, checkpoint_id?: string | null, tool_calls: Array<ToolCallProgress>, rolled_back_at?: number | null, rolled_back_by_checkpoint_id?: string | null, };
 
 /**
  * Persisted turn lifecycle state, including the first-class queued state.
@@ -117,12 +208,27 @@ export type UserMessage = { text: string, attachments: Array<string>, };
 /**
  * A checkout of a project, either the main tree or an isolated worktree.
  */
-export type Workspace = { workspace_id: string, project_id: string, kind: WorkspaceKind, status: WorkspaceStatus, branch_name: string, worktree_path: string, created_at: number, updated_at: number, };
+export type Workspace = { workspace_id: string, project_id: string, kind: WorkspaceKind, status: WorkspaceStatus, branch_name: string, worktree_path: string, created_at: number, updated_at: number, base_branch?: string | null, };
+
+/**
+ * The workspace left behind by a clean request and the approvals it cancelled.
+ */
+export type WorkspaceCleanResult = { workspace: Workspace, cancelled_approval_ids: Array<string>, };
 
 /**
  * Whether a workspace is the main checkout or an isolated worktree.
  */
 export type WorkspaceKind = "main" | "worktree" | "unknown";
+
+/**
+ * The commit a workspace merge produced on the target branch.
+ */
+export type WorkspaceMergeResult = { workspace: Workspace, target_branch: string, merged_commit_sha: string, };
+
+/**
+ * How a new thread selects its workspace checkout.
+ */
+export type WorkspaceMode = "auto" | "main" | "worktree" | "unknown";
 
 /**
  * Lifecycle of a workspace checkout.
