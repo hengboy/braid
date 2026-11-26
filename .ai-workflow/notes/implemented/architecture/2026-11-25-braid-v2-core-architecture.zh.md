@@ -18,7 +18,7 @@ Braid 在一个工作台之后托管若干本机安装的编码智能体，该�
 - `crates/braid-core`（L2）拥有 SQLite 持久化、宿主身份、设备凭据、内容寻址 blob 存储、从 `<data dir>/config.toml` 读取的可选宿主配置，以及 turn 运行时；它只依赖 L1，且从不提及适配器、传输或外壳。缺失配置文件或键时回落到文档化默认值，而 TOML 语法错误、类型错误或零间隔会拒绝启动，因为零时长的后台定时器会空转。
 - `crates/braid-adapters`（L3）通过各智能体 CLI 的原生 stdio 协议驱动它们，并归一化为 `NormalizedAgentEvent`；它依赖 L1 与 L2。
 - `crates/braid-server`（L4）是架在 L1-L3 之上的 `axum` 传输层：`/ws/rpc` 上的 JSON-RPC、`/api` 下经过认证的 HTTP 数据面，以及可选的已构建 Web 客户端静态托管。
-- `crates/braid-cli`（L5）是 headless 宿主二进制，提供 `serve`、`pair` 与 `auth` 子命令；它组装同一套 core 与 server 但不拥有窗口，上报 `HostKind::RemoteHeadless`，写入脱敏的轮转日志，并在宿主已持有存储密钥或未撤销设备令牌时允许非回环绑定。
+- `crates/braid-cli`（L5）是 headless 宿主二进制，提供 `serve`、`pair` 与 `auth` 子命令；它组装同一套 core 与 server 但不拥有窗口，上报 `HostKind::RemoteHeadless`，写入脱敏的轮转日志，并在运维方传入 `--pair`、提供本次运行的 `BRAID_AUTH_TOKEN`，或宿主已持有存储密钥或未撤销设备令牌时允许非回环绑定。
 - `src-tauri`（L5b）是轻量 Tauri 2 外壳：它在自行选择的回环端口上启动同一套内嵌 server，在进程内存中持有全新的 256 位令牌，在绑定前对账崩溃的 turn，通过 `keyring-core` 存储凭据，加载同一份可选宿主配置，初始化脱敏轮转日志，暴露四组原生 IPC（端点、目录与编辑器访问、窗口控制、托盘角标），把构建好的 `dist/` 载入窗口，并在有活动 turn 时拦截未确认退出，在允许退出时先关闭运行时。
 - 前端依次堆叠生成的 `packages/protocol-ts`（F1）、`packages/client-runtime`（F2：按宿主隔离的状态、RPC 与 HTTP 客户端）、`src/platform`（F3：环境边界）与 `src/`（F4：工作台 UI）。`client-runtime` 既不引入 React 也不引入 Tauri，所有 `@tauri-apps/*` 引入都留在 `src/platform/tauri-adapter.ts` 内。
 - 任何非法的 Braid crate 依赖边、L5 以下的 Tauri 依赖、跨 feature 的深层 UI 引入以及 Vercel AI SDK 依赖都会让 `scripts/verify-arch-boundaries.sh` 失败；生成绑定与 Rust 源码不一致会让 `scripts/verify-protocol-ts.sh` 失败。
