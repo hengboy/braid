@@ -22,6 +22,7 @@ export function createTauriAdapter(): Platform {
         "get_local_host_endpoint",
       );
       return {
+        host_id: endpoint.host_id,
         base_url: endpoint.http_url,
         ws_url: endpoint.ws_url,
         token: endpoint.session_token,

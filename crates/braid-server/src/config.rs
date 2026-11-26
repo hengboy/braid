@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use braid_core::error::CoreError;
+use braid_protocol::host::HostKind;
 
 /// Environment variable carrying an ephemeral host credential.
 pub const MEMORY_TOKEN_ENV: &str = "BRAID_AUTH_TOKEN";
@@ -21,6 +22,8 @@ pub struct ServerConfig {
     pub allow_non_loopback: bool,
     /// Whether a pairing flow is active, which makes a remote bind usable.
     pub pairing_required: bool,
+    /// Host form this listener advertises to clients.
+    pub host_kind: HostKind,
 }
 
 impl ServerConfig {
@@ -32,6 +35,7 @@ impl ServerConfig {
             allowed_origins: Vec::new(),
             allow_non_loopback: false,
             pairing_required: false,
+            host_kind: HostKind::LocalEmbedded,
         }
     }
 

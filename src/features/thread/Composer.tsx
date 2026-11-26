@@ -9,6 +9,7 @@ import type {
 } from "@braid/protocol-ts";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Select } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 
@@ -28,6 +29,7 @@ export type ComposerProps = {
   descriptor?: HostDescriptor;
   running: boolean;
   followUpBehavior: FollowUpBehavior;
+  onFollowUpChange: (behavior: FollowUpBehavior) => void;
   onSubmit: (draft: ComposerDraft) => void;
 };
 
@@ -79,12 +81,29 @@ function reasoningOptions(
   return thread.reasoning_effort ? [thread.reasoning_effort] : [];
 }
 
-/** Composer for a thread: provider, model, effort and orthogonal modes. */
+/** Whether the selected provider can accept a message into a running turn. */
+function canSteer(
+  descriptor: HostDescriptor | undefined,
+  providerId: string,
+): boolean {
+  const provider = descriptor?.available_providers.find(
+    (candidate) => candidate.provider_id === providerId,
+  );
+  // An unprobed provider is assumed capable; the host still enforces its own
+  // dispatch policy when the message arrives.
+  return provider?.capabilities.supports_active_steering ?? true;
+}
+
+/**
+ * Composer for a thread: provider, model, effort, orthogonal modes and the
+ * follow-up behavior used while a turn is running.
+ */
 export function Composer({
   thread,
   descriptor,
   running,
   followUpBehavior,
+  onFollowUpChange,
   onSubmit,
 }: ComposerProps) {
   const providers = providerOptions(thread, descriptor);
@@ -118,11 +137,15 @@ export function Composer({
     if (!message) {
       return;
     }
-    const queueDispatch = running
-      ? shortcut
-        ? followUpBehavior === "steer"
-        : followUpBehavior === "queue"
-      : false;
+    // The shortcut inverts the configured behavior for this one submission,
+    // so a steering default can still queue a single message.
+    const behavior: FollowUpBehavior = shortcut
+      ? followUpBehavior === "steer"
+        ? "queue"
+        : "steer"
+      : followUpBehavior;
+    const queueDispatch =
+      running && (behavior === "queue" || !canSteer(descriptor, providerId));
     const dispatchMode: DispatchMode = running
       ? queueDispatch
         ? "queue_after_active"
@@ -143,7 +166,7 @@ export function Composer({
     setText("");
   };
 
-  const label = running
+  const submitLabel = running
     ? followUpBehavior === "queue"
       ? "Queue"
       : "Steer"
@@ -151,7 +174,7 @@ export function Composer({
 
   return (
     <form
-      className="flex flex-col gap-2 border-t border-zinc-200 bg-white p-3"
+      className="flex flex-col gap-2 border-t border-border bg-surface p-3"
       onSubmit={(event) => {
         event.preventDefault();
         send(false);
@@ -207,37 +230,49 @@ export function Composer({
           ))}
         </Select>
 
-        <label className="flex items-center gap-1 text-xs text-zinc-900">
-          <input
-            type="checkbox"
+        <div className="flex items-center gap-1 text-xs text-foreground">
+          <Checkbox
+            aria-label="Plan mode"
             checked={plan}
-            onChange={(event) =>
-              setInteractionMode(event.target.checked ? "plan" : "normal")
+            onCheckedChange={(checked) =>
+              setInteractionMode(checked ? "plan" : "normal")
             }
-            className="accent-blue-600"
           />
-          Plan mode
-        </label>
-        <label className="flex items-center gap-1 text-xs text-zinc-900">
-          <input
-            type="checkbox"
+          <span>Plan mode</span>
+        </div>
+        <div className="flex items-center gap-1 text-xs text-foreground">
+          <Checkbox
+            aria-label="Full access"
             checked={fullAccess}
-            onChange={(event) =>
-              setPermissionMode(
-                event.target.checked ? "full_access" : "supervised",
-              )
+            onCheckedChange={(checked) =>
+              setPermissionMode(checked ? "full_access" : "supervised")
             }
-            className="accent-blue-600"
           />
-          Full access
-        </label>
+          <span>Full access</span>
+        </div>
+
+        <div className="ml-auto flex items-center gap-1 text-xs text-muted-foreground">
+          <span>Follow-up</span>
+          <Button
+            variant="outline"
+            size="sm"
+            aria-pressed={followUpBehavior === "queue"}
+            title="Toggle between steering a running turn and queuing the message. Ctrl/Cmd+Enter inverts for one submission."
+            onClick={() =>
+              onFollowUpChange(followUpBehavior === "steer" ? "queue" : "steer")
+            }
+          >
+            {followUpBehavior === "steer" ? "Queue" : "Steer"}
+          </Button>
+        </div>
       </div>
 
       <div className="flex items-end gap-2">
         <textarea
           className={cn(
-            "min-h-16 flex-1 resize-y rounded-md border border-zinc-200 bg-white px-2 py-1 text-sm",
-            "placeholder:text-zinc-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600",
+            "min-h-16 flex-1 resize-y rounded-md border border-border bg-surface px-2 py-1 text-sm text-foreground",
+            "placeholder:text-muted-foreground",
+            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
           )}
           placeholder="Message the agent"
           value={text}
@@ -258,7 +293,7 @@ export function Composer({
             }
           }}
         />
-        <Button type="submit">{label}</Button>
+        <Button type="submit">{submitLabel}</Button>
       </div>
     </form>
   );

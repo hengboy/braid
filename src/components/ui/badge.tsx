@@ -4,11 +4,11 @@ import { cn } from "../../lib/utils";
 export type BadgeTone = "neutral" | "info" | "success" | "warning" | "danger";
 
 const TONES: Record<BadgeTone, string> = {
-  neutral: "bg-zinc-100 text-zinc-900",
-  info: "bg-blue-50 text-blue-600",
-  success: "bg-emerald-50 text-emerald-600",
-  warning: "bg-amber-50 text-amber-600",
-  danger: "bg-red-50 text-red-600",
+  neutral: "bg-surface-muted text-foreground",
+  info: "bg-accent/10 text-accent",
+  success: "bg-success-surface text-success",
+  warning: "bg-warning-surface text-warning",
+  danger: "bg-danger-surface text-danger",
 };
 
 export type BadgeProps = HTMLAttributes<HTMLSpanElement> & {

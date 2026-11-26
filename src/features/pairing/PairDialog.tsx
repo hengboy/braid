@@ -1,6 +1,6 @@
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 
 export type PairDialogProps = {
@@ -16,10 +16,6 @@ export function PairDialog({ open, onPair }: PairDialogProps) {
   const [pairingCode, setPairingCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  if (!open) {
-    return null;
-  }
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -38,39 +34,34 @@ export function PairDialog({ open, onPair }: PairDialogProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-900/20 p-4">
-      <div role="dialog" aria-modal="true" aria-labelledby="pair-dialog-title">
-        <Card className="w-80">
-          <CardHeader>
-            <CardTitle id="pair-dialog-title">Pair this browser</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <form
-              className="flex flex-col gap-2"
-              onSubmit={(event) => void submit(event)}
-            >
-              <label className="text-xs text-zinc-500" htmlFor="pairing-code">
-                Pairing code
-              </label>
-              <Input
-                id="pairing-code"
-                value={pairingCode}
-                onChange={(event) => setPairingCode(event.target.value)}
-                autoComplete="off"
-                placeholder="ABCD-EFGH"
-              />
-              <Button type="submit" disabled={busy}>
-                Pair
-              </Button>
-              {error ? (
-                <p className="text-xs text-red-600" role="alert">
-                  {error}
-                </p>
-              ) : null}
-            </form>
-          </CardContent>
-        </Card>
-      </div>
-    </div>
+    <Dialog
+      open={open}
+      title="Pair this browser"
+      description="Enter the one-time code printed by the host. The session cookie stays HttpOnly."
+    >
+      <form
+        className="flex flex-col gap-2"
+        onSubmit={(event) => void submit(event)}
+      >
+        <label className="text-xs text-muted-foreground" htmlFor="pairing-code">
+          Pairing code
+        </label>
+        <Input
+          id="pairing-code"
+          value={pairingCode}
+          onChange={(event) => setPairingCode(event.target.value)}
+          autoComplete="off"
+          placeholder="ABCD-EFGH"
+        />
+        <Button type="submit" disabled={busy}>
+          Pair
+        </Button>
+        {error ? (
+          <p className="text-xs text-danger" role="alert">
+            {error}
+          </p>
+        ) : null}
+      </form>
+    </Dialog>
   );
 }

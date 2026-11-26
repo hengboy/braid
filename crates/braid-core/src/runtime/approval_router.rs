@@ -50,6 +50,15 @@ impl ApprovalRouter {
         true
     }
 
+    /// Abandon the waiter of an approval that will never receive a decision.
+    ///
+    /// Dropping the sender closes the receiver, so a turn that is already being torn down wakes
+    /// with a closed channel instead of a decision that arrived after cancellation. Returns whether
+    /// an entry was removed, which tells a caller whether a waiter still existed.
+    pub fn cancel(&self, approval_id: &str) -> bool {
+        self.pending().remove(approval_id).is_some()
+    }
+
     /// Whether a decision is still awaited for this approval.
     pub fn is_pending(&self, approval_id: &str) -> bool {
         self.pending().contains_key(approval_id)

@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
-    Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    ServerEvent, Thread, ThreadStatus, ToolCallProgress, ToolCallStatus, Turn, TurnStatus,
-    UserMessage,
+    Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome,
+    ApprovalRequest, ApprovalStatus, ServerEvent, Thread, ThreadStatus, ToolCallProgress,
+    ToolCallStatus, Turn, TurnStatus, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::ErrorBody;
@@ -70,7 +70,7 @@ impl Runtime {
         let supervisor = ActiveRunSupervisor::new(
             storage.clone(),
             providers.clone(),
-            blobs,
+            blobs.clone(),
             bus.clone(),
             router.clone(),
             sink,
@@ -81,28 +81,129 @@ impl Runtime {
         outbox.register(
             "gen_title",
             Arc::new(GenTitleHandler {
-                storage: storage.clone(),
                 handle: tokio::runtime::Handle::current(),
+                requests: tx.clone(),
             }),
         );
+
+        // Adapter-owned background loops release completed provider subprocesses once their idle
+        // budget elapses, so a finished session does not keep a child alive for the host lifetime.
+        providers.start_maintenance();
 
         let actor = Actor {
             storage: storage.clone(),
             providers,
             bus: bus.clone(),
-            router,
+            router: router.clone(),
             supervisor: supervisor.clone(),
             outbox: outbox.clone(),
+            blobs,
         };
         tokio::spawn(async move { actor.run(rx).await });
+
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let background = Arc::new(BackgroundTasks {
+            stop,
+            handles: std::sync::Mutex::new(Vec::new()),
+        });
+        background.push(tokio::spawn(run_outbox_loop(
+            outbox.clone(),
+            config.outbox_poll_interval,
+            stop_rx.clone(),
+        )));
+        background.push(tokio::spawn(run_maintenance_loop(
+            storage.clone(),
+            config.maintenance_interval,
+            stop_rx,
+        )));
 
         Ok(RuntimeHandle {
             tx,
             bus,
             storage,
+            router,
             supervisor,
             outbox,
+            background,
         })
+    }
+}
+
+/// Periodic runtime work that shutdown must stop before it returns.
+struct BackgroundTasks {
+    stop: tokio::sync::watch::Sender<bool>,
+    handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl BackgroundTasks {
+    fn push(&self, handle: tokio::task::JoinHandle<()>) {
+        self.handles
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(handle);
+    }
+
+    /// Signal both loops and wait for each to finish.
+    ///
+    /// Shutdown calls this only after the actor has replied, so a loop that is finishing an effect
+    /// can still reach the actor instead of racing its stop.
+    async fn stop(&self) {
+        let _ = self.stop.send(true);
+        let handles = std::mem::take(
+            &mut *self
+                .handles
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Poll the outbox on a fixed cadence until the runtime stops.
+///
+/// An empty poll is the steady state, so only a failed pass is reported.
+async fn run_outbox_loop(
+    outbox: OutboxWorker,
+    interval: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = stop.changed() => break,
+        }
+        if *stop.borrow() {
+            break;
+        }
+        if let Err(error) = outbox.run_once(crate::now_ms()).await {
+            tracing::warn!(%error, "background outbox pass failed");
+        }
+    }
+}
+
+/// Run the storage maintenance pass on a fixed cadence until the runtime stops.
+async fn run_maintenance_loop(
+    storage: Storage,
+    interval: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = stop.changed() => break,
+        }
+        if *stop.borrow() {
+            break;
+        }
+        if let Err(error) = storage.maintenance().await {
+            tracing::warn!(%error, "background storage maintenance failed");
+        }
     }
 }
 
@@ -112,8 +213,10 @@ pub struct RuntimeHandle {
     tx: mpsc::Sender<RuntimeRequest>,
     bus: Arc<EventBus>,
     storage: Storage,
+    router: Arc<ApprovalRouter>,
     supervisor: Arc<ActiveRunSupervisor>,
     outbox: OutboxWorker,
+    background: Arc<BackgroundTasks>,
 }
 
 impl RuntimeHandle {
@@ -169,7 +272,10 @@ impl RuntimeHandle {
         self.storage.outbox_effect_type(&effect_id).await
     }
 
-    /// Stop the actor and cancel every supervised provider turn.
+    /// Stop the actor, cancel every supervised provider turn and join the background loops.
+    ///
+    /// The actor replies before the loops are signalled, so an in-flight effect can still finish
+    /// its actor request; the call returns only after every loop has stopped.
     pub async fn shutdown(&self) {
         let (reply, stopped) = oneshot::channel();
         if self
@@ -181,11 +287,17 @@ impl RuntimeHandle {
             let _ = stopped.await;
         }
         self.supervisor.shutdown().await;
+        self.background.stop().await;
     }
 
     /// Shared event bus of this runtime.
     pub fn bus(&self) -> Arc<EventBus> {
         self.bus.clone()
+    }
+
+    /// Shared approval router that holds the waiters of live turns.
+    pub fn approval_router(&self) -> Arc<ApprovalRouter> {
+        self.router.clone()
     }
 }
 
@@ -200,6 +312,12 @@ enum RuntimeRequest {
     Agent {
         turn_id: String,
         event: NormalizedAgentEvent,
+    },
+    /// Rewrite a thread's title and publish the committed update.
+    RenameThread {
+        thread_id: String,
+        title: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
     },
     /// Stop the actor after the current request.
     Shutdown { reply: oneshot::Sender<()> },
@@ -233,11 +351,13 @@ enum Action {
     },
     ResolveApproval {
         request_id: String,
+        kind: ApprovalKind,
         decision: ApprovalDecision,
     },
-    EnqueueGenTitle {
-        thread_id: String,
-        text: String,
+    /// Terminate a provider session that the committed command replaced.
+    CloseProviderSession {
+        provider: String,
+        session_id: String,
     },
 }
 
@@ -249,6 +369,18 @@ struct Outcome {
     actions: Vec<Action>,
     status: CommandStatus,
     error: Option<ErrorBody>,
+    /// In-memory state to release only after the command transaction commits.
+    terminal_cleanup: Option<TerminalCleanup>,
+}
+
+/// Live state a committed terminal turn no longer owns.
+///
+/// A terminal transition cancels the approvals it was waiting on and releases its hot buffer, but
+/// those in-memory changes must follow the durable commit: a rollback would otherwise leave a turn
+/// that is still persisted as active without a waiter and without buffered output.
+struct TerminalCleanup {
+    thread_id: String,
+    cancelled_approvals: Vec<Approval>,
 }
 
 impl Outcome {
@@ -260,6 +392,7 @@ impl Outcome {
             actions: Vec::new(),
             status: CommandStatus::Accepted,
             error: None,
+            terminal_cleanup: None,
         }
     }
 
@@ -276,6 +409,7 @@ impl Outcome {
                 message: message.into(),
                 detail: None,
             }),
+            terminal_cleanup: None,
         }
     }
 }
@@ -288,6 +422,7 @@ struct Actor {
     router: Arc<ApprovalRouter>,
     supervisor: Arc<ActiveRunSupervisor>,
     outbox: OutboxWorker,
+    blobs: BlobStore,
 }
 
 impl Actor {
@@ -302,6 +437,14 @@ impl Actor {
                     if let Err(error) = self.handle_agent(turn_id, event).await {
                         tracing::warn!(%error, "agent event was not applied");
                     }
+                }
+                RuntimeRequest::RenameThread {
+                    thread_id,
+                    title,
+                    reply,
+                } => {
+                    let result = self.rename_thread(thread_id, title).await;
+                    let _ = reply.send(result);
                 }
                 RuntimeRequest::Shutdown { reply } => {
                     let _ = reply.send(());
@@ -327,6 +470,7 @@ impl Actor {
 
         let now = crate::now_ms();
         let mut transaction = self.storage.write_pool().begin().await?;
+        let mut responded_approval: Option<String> = None;
         let mut outcome = match envelope.command {
             Command::ThreadCreate(params) => {
                 self.plan_thread_create(&mut transaction, params, now)
@@ -356,15 +500,22 @@ impl Actor {
                 thread_id,
                 approval_id,
                 decision,
+                client_id,
             } => {
-                self.plan_approval_respond(
-                    &mut transaction,
-                    &thread_id,
-                    &approval_id,
-                    decision,
-                    now,
-                )
-                .await?
+                let resolved = self
+                    .plan_approval_respond(
+                        &mut transaction,
+                        &thread_id,
+                        &approval_id,
+                        decision,
+                        client_id,
+                        now,
+                    )
+                    .await?;
+                if resolved.status == CommandStatus::Accepted {
+                    responded_approval = Some(approval_id);
+                }
+                resolved
             }
             // These commands are served by the transport that owns the connection.
             Command::SessionHello(_) | Command::ThreadSubscribe(_) | Command::Unknown => Outcome {
@@ -378,6 +529,7 @@ impl Actor {
                     message: "command is not handled by the serial runtime".to_owned(),
                     detail: None,
                 }),
+                terminal_cleanup: None,
             },
         };
 
@@ -390,6 +542,13 @@ impl Actor {
             now,
         )
         .await?;
+        if let Some(cleanup) = outcome.terminal_cleanup.take() {
+            self.release_terminal_state(cleanup);
+        }
+        if let Some(approval_id) = responded_approval {
+            self.bus
+                .remove_pending_approvals(&outcome.thread_id, &[approval_id]);
+        }
         let actions = std::mem::take(&mut outcome.actions);
         self.execute(actions).await;
 
@@ -449,6 +608,37 @@ impl Actor {
         Ok(())
     }
 
+    /// Persist a derived title as the thread projection, commit one update event and publish it.
+    ///
+    /// The reply is sent by the caller only after this returns, so a title change reaches the event
+    /// stream before the effect that produced it is marked done.
+    async fn rename_thread(&self, thread_id: String, title: String) -> Result<(), CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let mut thread = load_thread(&mut transaction, &thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        sqlx::query("UPDATE proj_threads SET title = ?, updated_at = ? WHERE thread_id = ?")
+            .bind(&title)
+            .bind(now)
+            .bind(&thread_id)
+            .execute(&mut *transaction)
+            .await?;
+        thread.title = title;
+        thread.updated_at = now;
+        self.finalize(
+            transaction,
+            &thread_id,
+            &[(
+                "thread_updated",
+                ServerEvent::ThreadUpdated { thread },
+            )],
+            None,
+            now,
+        )
+        .await
+    }
+
     async fn execute(&self, actions: Vec<Action>) {
         for action in actions {
             match action {
@@ -469,18 +659,41 @@ impl Actor {
                 }
                 Action::ResolveApproval {
                     request_id,
+                    kind,
                     decision,
                 } => {
-                    self.router.resolve(&request_id, decision);
+                    // The turn's forwarder answers the provider through the call that matches the
+                    // approval kind once this durable resolution wakes it.
+                    if !self.router.resolve(&request_id, decision) {
+                        tracing::debug!(
+                            %request_id,
+                            kind = kind.as_str(),
+                            "resolved approval no longer had a waiting turn"
+                        );
+                    }
                 }
-                Action::EnqueueGenTitle { thread_id, text } => {
-                    let payload = json!({ "thread_id": thread_id, "text": text });
-                    if let Err(error) = self
-                        .outbox
-                        .enqueue("gen_title", Some(&thread_id), payload, TITLE_RETRIES)
-                        .await
-                    {
-                        tracing::warn!(%error, "enqueueing the title derivation failed");
+                Action::CloseProviderSession {
+                    provider,
+                    session_id,
+                } => {
+                    // Closing a replaced session is best-effort: the command that replaced it has
+                    // already committed, so a failure must not turn into a command failure.
+                    match self.providers.get(&provider) {
+                        Some(adapter) => {
+                            if let Err(error) = adapter.close_session(&session_id).await {
+                                tracing::warn!(
+                                    %provider,
+                                    %session_id,
+                                    %error,
+                                    "closing the replaced provider session failed"
+                                );
+                            }
+                        }
+                        None => tracing::warn!(
+                            %provider,
+                            %session_id,
+                            "no adapter registered to close the replaced provider session"
+                        ),
                     }
                 }
             }
@@ -562,26 +775,93 @@ impl Actor {
                     message: "message text must not be empty".to_owned(),
                     detail: None,
                 }),
+                terminal_cleanup: None,
             });
         }
         let thread = load_thread(transaction, &params.thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        let mut thread_after = thread.clone();
+        // Each override touches only its own column, so a client that changes one axis never
+        // silently rewrites the other one from a stale view.
+        if let Some(permission_mode) = params.permission_mode {
+            sqlx::query(
+                "UPDATE proj_threads SET permission_mode = ?, updated_at = ? WHERE thread_id = ?",
+            )
+            .bind(permission_mode.as_str())
+            .bind(now)
+            .bind(&thread.thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            thread_after.permission_mode = permission_mode;
+        }
+        if let Some(interaction_mode) = params.interaction_mode {
+            sqlx::query(
+                "UPDATE proj_threads SET interaction_mode = ?, updated_at = ? WHERE thread_id = ?",
+            )
+            .bind(interaction_mode.as_str())
+            .bind(now)
+            .bind(&thread.thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            thread_after.interaction_mode = interaction_mode;
+        }
+        let modes_changed = thread_after.permission_mode != thread.permission_mode
+            || thread_after.interaction_mode != thread.interaction_mode;
+        thread_after.updated_at = now;
+
+        let provider = params
+            .provider
+            .clone()
+            .unwrap_or_else(|| thread.provider.clone());
+        let mut replaced_session = None;
+        if provider != thread.provider {
+            if let Some(session_id) = thread.provider_session_id.clone() {
+                sqlx::query(
+                    "UPDATE proj_threads SET provider_session_id = NULL, updated_at = ? \
+                     WHERE thread_id = ?",
+                )
+                .bind(now)
+                .bind(&thread.thread_id)
+                .execute(&mut **transaction)
+                .await?;
+                thread_after.provider_session_id = None;
+                replaced_session = Some((thread.provider.clone(), session_id));
+            }
+        }
+
         let turns = list_turns(transaction, &thread.thread_id).await?;
-        let active = turns
+        // A turn whose persisted status is already terminal but whose provider run is still
+        // supervised is in stop teardown: the supervisor drops it only once the provider reports
+        // back or its process ends, so a concurrent submission must not start beside it.
+        let active_turn = turns
             .iter()
             .filter(|turn| is_active(turn.status))
             .min_by_key(|turn| turn.ordinal)
-            .cloned();
-        let active_turn = active.as_ref().map(|turn| ActiveTurn {
-            turn_id: turn.turn_id.clone(),
-            status: turn.status,
-            provider: turn.provider.clone(),
-            stopping: false,
-        });
+            .map(|turn| ActiveTurn {
+                turn_id: turn.turn_id.clone(),
+                status: turn.status,
+                provider: turn.provider.clone(),
+                stopping: false,
+            })
+            .or_else(|| {
+                turns
+                    .iter()
+                    .filter(|turn| {
+                        is_terminal(turn.status) && self.supervisor.is_active(&turn.turn_id)
+                    })
+                    .min_by_key(|turn| turn.ordinal)
+                    .map(|turn| ActiveTurn {
+                        turn_id: turn.turn_id.clone(),
+                        status: turn.status,
+                        provider: turn.provider.clone(),
+                        stopping: true,
+                    })
+            });
+        // Capabilities belong to the provider the submitted turn will actually run on.
         let caps = self
             .providers
-            .get(&thread.provider)
+            .get(&provider)
             .map(|adapter| adapter.capabilities())
             .unwrap_or_default();
         let request = DispatchRequest {
@@ -595,16 +875,19 @@ impl Actor {
 
         let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
         let first_turn = turns.is_empty();
-        let provider = params
-            .provider
-            .clone()
-            .unwrap_or_else(|| thread.provider.clone());
         let model = params.model.clone().unwrap_or_else(|| thread.model.clone());
         let effort = params
             .reasoning_effort
             .clone()
             .or_else(|| thread.reasoning_effort.clone());
         let mut outcome = Outcome::accepted(thread.thread_id.clone());
+        if let Some((provider, session_id)) = replaced_session {
+            // Runs before any dispatch of the new provider's turn.
+            outcome.actions.push(Action::CloseProviderSession {
+                provider,
+                session_id,
+            });
+        }
 
         match decision {
             dispatch_policy::DispatchDecision::StartImmediately => {
@@ -633,7 +916,6 @@ impl Actor {
                 .execute(&mut **transaction)
                 .await?;
 
-                let mut thread_after = thread.clone();
                 thread_after.status = ThreadStatus::Preparing;
                 thread_after.queue_held = false;
                 thread_after.provider = provider;
@@ -647,15 +929,25 @@ impl Actor {
                     ServerEvent::TurnStarted { turn: turn.clone() },
                 ));
                 outcome.actions.push(Action::Dispatch {
-                    thread: thread_after,
+                    thread: thread_after.clone(),
                     turn: turn.clone(),
                     cwd,
                 });
                 if first_turn {
-                    outcome.actions.push(Action::EnqueueGenTitle {
-                        thread_id: thread.thread_id.clone(),
-                        text: params.message.text.clone(),
-                    });
+                    // The follow-up work commits with the turn that schedules it, so a crash cannot
+                    // persist one without the other.
+                    self.outbox
+                        .enqueue_in_tx(
+                            transaction,
+                            "gen_title",
+                            Some(&thread.thread_id),
+                            json!({
+                                "thread_id": thread.thread_id.clone(),
+                                "text": params.message.text.clone(),
+                            }),
+                            TITLE_RETRIES,
+                        )
+                        .await?;
                 }
                 outcome.data = json!({
                     "dispatch": "start_immediately",
@@ -731,6 +1023,8 @@ impl Actor {
                 .bind(&thread.thread_id)
                 .execute(&mut **transaction)
                 .await?;
+                thread_after.queue_held = false;
+                thread_after.updated_at = now;
 
                 let queued_turn_ids = queued_ids(transaction, &thread.thread_id).await?;
                 outcome.events.push((
@@ -797,7 +1091,6 @@ impl Actor {
                 .execute(&mut **transaction)
                 .await?;
 
-                let mut thread_after = thread.clone();
                 thread_after.status = ThreadStatus::Preparing;
                 thread_after.queue_held = false;
                 thread_after.provider = provider;
@@ -820,7 +1113,7 @@ impl Actor {
                     turn_id: cancelled.turn_id,
                 });
                 outcome.actions.push(Action::Dispatch {
-                    thread: thread_after,
+                    thread: thread_after.clone(),
                     turn: turn.clone(),
                     cwd,
                 });
@@ -829,6 +1122,14 @@ impl Actor {
                     "turn_id": turn.turn_id,
                 });
             }
+        }
+        if modes_changed {
+            outcome.events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after,
+                },
+            ));
         }
         Ok(outcome)
     }
@@ -856,19 +1157,20 @@ impl Actor {
         let mut outcome = Outcome::accepted(thread_id);
 
         if is_active(turn.status) {
-            sqlx::query(
-                "UPDATE proj_turns SET status = 'cancelled', finished_at = ? WHERE turn_id = ?",
+            let outputs = self.snapshot_outputs(thread_id, turn_id).await;
+            let cancelled = Storage::update_turn_outputs_in_tx(
+                transaction,
+                turn_id,
+                TurnStatus::Cancelled,
+                outputs.assistant_message.as_deref(),
+                outputs.reasoning_summary.as_deref(),
+                outputs.assistant_blob_sha256.as_deref(),
+                &outputs.tool_calls,
+                None,
+                turn.error_code.as_deref(),
+                now,
             )
-            .bind(now)
-            .bind(turn_id)
-            .execute(&mut **transaction)
             .await?;
-            let mut cancelled = turn;
-            cancelled.status = TurnStatus::Cancelled;
-            cancelled.finished_at = Some(now);
-            outcome
-                .events
-                .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
 
             let held = hold_queue || thread.queue_held;
             sqlx::query(
@@ -884,34 +1186,90 @@ impl Actor {
                 turn_id: turn_id.to_owned(),
             });
 
+            let approvals =
+                cancel_pending_approvals(transaction, thread_id, turn_id, now).await?;
+
+            outcome
+                .events
+                .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
+
+            let mut dequeued = None;
             if !hold_queue {
-                if let Some((next, thread_after)) =
-                    auto_dequeue(transaction, thread_id, now).await?
-                {
-                    let cwd = thread_cwd(transaction, &thread_after).await?;
-                    outcome.events.push((
-                        "turn_started",
-                        ServerEvent::TurnStarted { turn: next.clone() },
-                    ));
-                    outcome.actions.push(Action::Dispatch {
-                        thread: thread_after,
-                        turn: next,
-                        cwd,
-                    });
-                }
+                dequeued = auto_dequeue(transaction, thread_id, now).await?;
             }
+            for approval in &approvals {
+                outcome.events.push((
+                    "approval_resolved",
+                    ServerEvent::ApprovalResolved {
+                        approval: approval.clone(),
+                    },
+                ));
+            }
+
+            let thread_after = match &dequeued {
+                Some((_, thread_after)) => thread_after.clone(),
+                None => load_thread(transaction, thread_id)
+                    .await?
+                    .ok_or(CoreError::NotFound)?,
+            };
+            outcome.events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after.clone(),
+                },
+            ));
+            // A cancel that keeps the queue sends its one queue event here; demotion to a plain
+            // queue belongs to the failure paths, which can never hold a queue that way.
+            if hold_queue {
+                let queued_turn_ids = queued_ids(transaction, thread_id).await?;
+                outcome.events.push((
+                    "queue_changed",
+                    ServerEvent::QueueChanged {
+                        thread_id: thread_id.to_owned(),
+                        queue_held: held,
+                        queued_turn_ids,
+                    },
+                ));
+            }
+            if let Some((next, thread_after)) = dequeued {
+                let cwd = thread_cwd(transaction, &thread_after).await?;
+                outcome.events.push((
+                    "turn_started",
+                    ServerEvent::TurnStarted { turn: next.clone() },
+                ));
+                outcome.actions.push(Action::Dispatch {
+                    thread: thread_after,
+                    turn: next,
+                    cwd,
+                });
+            }
+
+            outcome.terminal_cleanup = Some(TerminalCleanup {
+                thread_id: thread_id.to_owned(),
+                cancelled_approvals: approvals,
+            });
             outcome.data = json!({ "turn_id": turn_id, "status": "cancelled" });
         } else if turn.status == TurnStatus::Queued {
             sqlx::query(
-                "UPDATE proj_turns SET status = 'cancelled', queue_position = NULL \
+                "UPDATE proj_turns SET queue_position = NULL, steer_when_ready_turn_id = NULL \
                  WHERE turn_id = ?",
             )
             .bind(turn_id)
             .execute(&mut **transaction)
             .await?;
-            let mut cancelled = turn;
-            cancelled.status = TurnStatus::Cancelled;
-            cancelled.queue_position = None;
+            let cancelled = Storage::update_turn_outputs_in_tx(
+                transaction,
+                turn_id,
+                TurnStatus::Cancelled,
+                None,
+                None,
+                None,
+                &[],
+                None,
+                turn.error_code.as_deref(),
+                now,
+            )
+            .await?;
             outcome.events.push((
                 "turn_updated",
                 ServerEvent::TurnUpdated {
@@ -939,7 +1297,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         thread_id: &str,
         turn_id: &str,
-        _now: i64,
+        now: i64,
     ) -> Result<Outcome, CoreError> {
         let thread = load_thread(transaction, thread_id)
             .await?
@@ -960,14 +1318,25 @@ impl Actor {
         }
 
         sqlx::query(
-            "UPDATE proj_turns SET status = 'cancelled', queue_position = NULL WHERE turn_id = ?",
+            "UPDATE proj_turns SET queue_position = NULL, steer_when_ready_turn_id = NULL \
+             WHERE turn_id = ?",
         )
         .bind(turn_id)
         .execute(&mut **transaction)
         .await?;
-        let mut cancelled = turn;
-        cancelled.status = TurnStatus::Cancelled;
-        cancelled.queue_position = None;
+        let cancelled = Storage::update_turn_outputs_in_tx(
+            transaction,
+            turn_id,
+            TurnStatus::Cancelled,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            turn.error_code.as_deref(),
+            now,
+        )
+        .await?;
         outcome.events.push((
             "turn_updated",
             ServerEvent::TurnUpdated {
@@ -1042,6 +1411,7 @@ impl Actor {
         thread_id: &str,
         approval_id: &str,
         decision: ApprovalDecision,
+        client_id: Option<String>,
         now: i64,
     ) -> Result<Outcome, CoreError> {
         let mut approval = load_approval(transaction, approval_id)
@@ -1063,19 +1433,22 @@ impl Actor {
             return Ok(outcome);
         }
 
-        let status = resolved_status(decision.outcome, approval.kind);
+        let kind = approval.kind;
+        let status = resolved_status(decision.outcome);
         sqlx::query(
-            "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_at = ? \
-             WHERE approval_id = ?",
+            "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_by_client = ?, \
+             resolved_at = ? WHERE approval_id = ?",
         )
         .bind(status.as_str())
         .bind(serde_json::to_string(&decision)?)
+        .bind(client_id.as_deref())
         .bind(now)
         .bind(approval_id)
         .execute(&mut **transaction)
         .await?;
         approval.status = status;
         approval.decision = Some(decision.clone());
+        approval.resolved_by_client = client_id;
         approval.resolved_at = Some(now);
 
         sqlx::query(
@@ -1097,10 +1470,10 @@ impl Actor {
             .split_once(':')
             .map(|(_, request)| request.to_owned())
             .unwrap_or_else(|| approval_id.to_owned());
-        let reply_status = if status == ApprovalStatus::Denied {
-            "denied"
-        } else {
-            "approved"
+        let reply_status = match status {
+            ApprovalStatus::Denied => "denied",
+            ApprovalStatus::Answered => "answered",
+            _ => "approved",
         };
         let mut outcome = Outcome::accepted(approval.thread_id.clone());
         outcome.events.push((
@@ -1109,6 +1482,7 @@ impl Actor {
         ));
         outcome.actions.push(Action::ResolveApproval {
             request_id,
+            kind,
             decision,
         });
         outcome.data = json!({
@@ -1236,29 +1610,37 @@ impl Actor {
         let staged = list_staged(&mut transaction, &thread_id, &turn_id).await?;
         let mut events = vec![("turn_started", ServerEvent::TurnStarted { turn: updated })];
         let mut actions = Vec::new();
-        for mut staged_turn in staged {
+        let mut staged_turns = staged.into_iter();
+        // Only the first staged message joins the turn that just became ready; the remaining ones
+        // can no longer be steered, so they rejoin the ordinary queue without a stage marker.
+        if let Some(mut promoted) = staged_turns.next() {
             sqlx::query(
                 "UPDATE proj_turns SET status = 'completed', steer_when_ready_turn_id = NULL, \
                  finished_at = ? WHERE turn_id = ?",
             )
             .bind(now)
-            .bind(&staged_turn.turn_id)
+            .bind(&promoted.turn_id)
             .execute(&mut *transaction)
             .await?;
-            staged_turn.status = TurnStatus::Completed;
-            staged_turn.steer_when_ready_turn_id = None;
-            staged_turn.finished_at = Some(now);
+            promoted.status = TurnStatus::Completed;
+            promoted.steer_when_ready_turn_id = None;
+            promoted.finished_at = Some(now);
             actions.push(Action::Steer {
                 turn_id: turn_id.clone(),
                 input: SteerInput {
-                    text: staged_turn.user_message.text.clone(),
-                    attachments: staged_turn.user_message.attachments.clone(),
+                    text: promoted.user_message.text.clone(),
+                    attachments: promoted.user_message.attachments.clone(),
                 },
             });
             events.push((
                 "turn_updated",
-                ServerEvent::TurnUpdated { turn: staged_turn },
+                ServerEvent::TurnUpdated { turn: promoted },
             ));
+        }
+        let demoted =
+            demote_staged(&mut transaction, &thread_id, staged_turns.collect()).await?;
+        for turn in demoted {
+            events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
         }
         if !actions.is_empty() {
             let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
@@ -1484,12 +1866,16 @@ impl Actor {
             thread_id,
             &[(
                 "approval_requested",
-                ServerEvent::ApprovalRequested { approval },
+                ServerEvent::ApprovalRequested {
+                    approval: approval.clone(),
+                },
             )],
             None,
             now,
         )
-        .await
+        .await?;
+        self.bus.insert_pending_approval(&approval);
+        Ok(())
     }
 
     async fn agent_turn_completed(
@@ -1500,24 +1886,41 @@ impl Actor {
     ) -> Result<(), CoreError> {
         let thread_id = turn.thread_id.clone();
         let turn_id = turn.turn_id.clone();
-        let mut completed = turn;
-        completed.status = TurnStatus::Completed;
-        completed.finished_at = Some(now);
-        completed.usage = usage.clone();
-        let usage_json = match &usage {
-            Some(usage) => Some(serde_json::to_string(usage)?),
-            None => None,
-        };
+        // The hot buffer holds the only copy of the streamed text, reasoning, overflow digest and
+        // tool calls, so snapshot it before the transaction opens and persist that same snapshot in
+        // the row the completion event carries.
+        let mut outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
+        outputs.assistant_blob_sha256 = self.complete_text_digest(&outputs).await?;
 
         let mut transaction = self.storage.write_pool().begin().await?;
-        sqlx::query(
-            "UPDATE proj_turns SET status = 'completed', finished_at = ?, usage_json = ? \
-             WHERE turn_id = ?",
+        // A cancel, failure or credential abort can make the turn terminal after this completion
+        // frame was queued. Claiming the completion with a guarded update detects that: a stale
+        // frame then keeps the first terminal outcome, its outputs and its event stream instead of
+        // flipping the row again and promoting or dispatching a successor for a turn that already
+        // finished.
+        let claimed = sqlx::query(
+            "UPDATE proj_turns SET status = 'completed', finished_at = ? \
+             WHERE turn_id = ? AND status NOT IN ('cancelled', 'interrupted', 'failed', 'completed')",
         )
         .bind(now)
-        .bind(usage_json)
         .bind(&turn_id)
         .execute(&mut *transaction)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(());
+        }
+        let completed = Storage::update_turn_outputs_in_tx(
+            &mut transaction,
+            &turn_id,
+            TurnStatus::Completed,
+            outputs.assistant_message.as_deref(),
+            outputs.reasoning_summary.as_deref(),
+            outputs.assistant_blob_sha256.as_deref(),
+            &outputs.tool_calls,
+            usage.as_ref(),
+            None,
+            now,
+        )
         .await?;
 
         let current_thread = load_thread(&mut transaction, &thread_id)
@@ -1529,8 +1932,9 @@ impl Actor {
             ServerEvent::TurnCompleted { turn: completed },
         )];
         let mut actions = Vec::new();
+        let mut staged_turns = staged.into_iter();
 
-        if let Some(mut promoted) = staged.into_iter().next() {
+        if let Some(mut promoted) = staged_turns.next() {
             sqlx::query(
                 "UPDATE proj_turns SET status = 'preparing', steer_when_ready_turn_id = NULL, \
                  queue_position = NULL WHERE turn_id = ?",
@@ -1548,6 +1952,10 @@ impl Actor {
             promoted.status = TurnStatus::Preparing;
             promoted.steer_when_ready_turn_id = None;
             promoted.queue_position = None;
+            // Whatever could not be handed to the promoted turn becomes an ordinary queued turn,
+            // because a finished target can no longer receive a staged message.
+            let demoted =
+                demote_staged(&mut transaction, &thread_id, staged_turns.collect()).await?;
 
             let thread_after = load_thread(&mut transaction, &thread_id)
                 .await?
@@ -1560,6 +1968,9 @@ impl Actor {
                     turn: promoted.clone(),
                 },
             ));
+            for turn in demoted {
+                events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+            }
             events.push((
                 "queue_changed",
                 ServerEvent::QueueChanged {
@@ -1622,21 +2033,28 @@ impl Actor {
         error_code: String,
         now: i64,
     ) -> Result<(), CoreError> {
+        // One terminal transition per turn: a failure that follows an auth abort or a completion
+        // must not rewrite the outputs the first transition persisted.
+        if is_terminal(turn.status) {
+            return Ok(());
+        }
         let thread_id = turn.thread_id.clone();
-        let mut failed = turn;
-        failed.status = TurnStatus::Failed;
-        failed.finished_at = Some(now);
-        failed.error_code = Some(error_code.clone());
+        let turn_id = turn.turn_id.clone();
+        let outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
 
         let mut transaction = self.storage.write_pool().begin().await?;
-        sqlx::query(
-            "UPDATE proj_turns SET status = 'failed', finished_at = ?, error_code = ? \
-             WHERE turn_id = ?",
+        let failed = Storage::update_turn_outputs_in_tx(
+            &mut transaction,
+            &turn_id,
+            TurnStatus::Failed,
+            outputs.assistant_message.as_deref(),
+            outputs.reasoning_summary.as_deref(),
+            outputs.assistant_blob_sha256.as_deref(),
+            &outputs.tool_calls,
+            None,
+            Some(&error_code),
+            now,
         )
-        .bind(now)
-        .bind(&error_code)
-        .bind(&failed.turn_id)
-        .execute(&mut *transaction)
         .await?;
         sqlx::query(
             "UPDATE proj_threads SET status = 'error', queue_held = 1, updated_at = ? \
@@ -1646,14 +2064,55 @@ impl Actor {
         .bind(&thread_id)
         .execute(&mut *transaction)
         .await?;
-        self.finalize(
-            transaction,
-            &thread_id,
-            &[("turn_updated", ServerEvent::TurnUpdated { turn: failed })],
-            None,
-            now,
-        )
-        .await
+        let approvals =
+            cancel_pending_approvals(&mut transaction, &thread_id, &turn_id, now).await?;
+        // A staged message can never reach a failed turn, so it becomes an ordinary queued turn
+        // instead of keeping a marker that points at a finished turn.
+        let staged = list_staged(&mut transaction, &thread_id, &turn_id).await?;
+        let demoted = demote_staged(&mut transaction, &thread_id, staged).await?;
+        let thread_after = load_thread(&mut transaction, &thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
+
+        let mut events = vec![(
+            "turn_updated",
+            ServerEvent::TurnUpdated { turn: failed },
+        )];
+        for turn in demoted {
+            events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+        }
+        for approval in &approvals {
+            events.push((
+                "approval_resolved",
+                ServerEvent::ApprovalResolved {
+                    approval: approval.clone(),
+                },
+            ));
+        }
+        events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread_after,
+            },
+        ));
+        // The queue stays held for this terminal transition, emitted once whether or not a staged
+        // message had to be demoted into it.
+        events.push((
+            "queue_changed",
+            ServerEvent::QueueChanged {
+                thread_id: thread_id.clone(),
+                queue_held: true,
+                queued_turn_ids,
+            },
+        ));
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await?;
+        self.release_terminal_state(TerminalCleanup {
+            thread_id,
+            cancelled_approvals: approvals,
+        });
+        Ok(())
     }
 
     async fn agent_auth_required(
@@ -1662,32 +2121,245 @@ impl Actor {
         message: String,
         now: i64,
     ) -> Result<(), CoreError> {
+        // One terminal transition per turn: an auth abort after another terminal outcome must not
+        // rewrite that outcome's persisted outputs.
+        if is_terminal(turn.status) {
+            return Ok(());
+        }
         let thread_id = turn.thread_id.clone();
+        let turn_id = turn.turn_id.clone();
         let provider = turn.provider.clone();
+        let outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
+
         let mut transaction = self.storage.write_pool().begin().await?;
+        let failed = Storage::update_turn_outputs_in_tx(
+            &mut transaction,
+            &turn_id,
+            TurnStatus::Failed,
+            outputs.assistant_message.as_deref(),
+            outputs.reasoning_summary.as_deref(),
+            outputs.assistant_blob_sha256.as_deref(),
+            &outputs.tool_calls,
+            None,
+            Some("auth_required"),
+            now,
+        )
+        .await?;
         sqlx::query(
-            "UPDATE proj_threads SET status = 'auth_required', updated_at = ? WHERE thread_id = ?",
+            "UPDATE proj_threads SET status = 'auth_required', queue_held = 1, updated_at = ? \
+             WHERE thread_id = ?",
         )
         .bind(now)
         .bind(&thread_id)
         .execute(&mut *transaction)
         .await?;
-        self.finalize(
-            transaction,
-            &thread_id,
-            &[(
-                "auth_required",
-                ServerEvent::AuthRequired {
-                    thread_id: thread_id.clone(),
-                    provider,
-                    message,
+        let approvals =
+            cancel_pending_approvals(&mut transaction, &thread_id, &turn_id, now).await?;
+        // No staged message can reach a turn that lost its credentials, so it rejoins the queue
+        // without a marker that would point at a finished turn.
+        let staged = list_staged(&mut transaction, &thread_id, &turn_id).await?;
+        let demoted = demote_staged(&mut transaction, &thread_id, staged).await?;
+        let thread_after = load_thread(&mut transaction, &thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
+
+        let mut events = vec![(
+            "turn_updated",
+            ServerEvent::TurnUpdated { turn: failed },
+        )];
+        for turn in demoted {
+            events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+        }
+        for approval in &approvals {
+            events.push((
+                "approval_resolved",
+                ServerEvent::ApprovalResolved {
+                    approval: approval.clone(),
                 },
-            )],
-            None,
-            now,
-        )
-        .await
+            ));
+        }
+        events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread_after,
+            },
+        ));
+        events.push((
+            "queue_changed",
+            ServerEvent::QueueChanged {
+                thread_id: thread_id.clone(),
+                queue_held: true,
+                queued_turn_ids,
+            },
+        ));
+        events.push((
+            "auth_required",
+            ServerEvent::AuthRequired {
+                thread_id: thread_id.clone(),
+                provider: provider.clone(),
+                message: message.clone(),
+            },
+        ));
+        events.push((
+            "activity",
+            ServerEvent::Activity {
+                activity: Activity {
+                    activity_id: uuid::Uuid::now_v7().to_string(),
+                    thread_id: thread_id.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    kind: ActivityKind::AuthRequired,
+                    summary: format!("{provider} requires authentication before it can continue"),
+                    payload: json!({ "provider": provider, "message": message }),
+                    created_at: now,
+                },
+            },
+        ));
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await?;
+        self.release_terminal_state(TerminalCleanup {
+            thread_id,
+            cancelled_approvals: approvals,
+        });
+        Ok(())
     }
+
+    /// Capture the durable outputs of a thread's hot buffer before a terminal transaction opens.
+    ///
+    /// The snapshot is taken while the turn is still live so the transaction writes the same text,
+    /// reasoning, overflow digest and tool calls that the final event will carry. A buffer that
+    /// belongs to a later turn of the same thread is ignored: only the terminating turn's own
+    /// output may become its durable record.
+    async fn snapshot_outputs(&self, thread_id: &str, turn_id: &str) -> BufferedOutputs {
+        let Some(buffer) = self.bus.buffer_for(thread_id) else {
+            return BufferedOutputs::default();
+        };
+        let guard = buffer.lock().await;
+        if guard.turn_id() != turn_id {
+            return BufferedOutputs::default();
+        }
+        BufferedOutputs {
+            assistant_message: non_empty(guard.assistant_text()),
+            reasoning_summary: non_empty(guard.reasoning_text()),
+            assistant_blob_sha256: guard.overflow_blob_sha256().map(str::to_owned),
+            tool_calls: guard.tool_calls(),
+        }
+    }
+
+    /// Digest addressing a completed turn's whole assistant answer.
+    ///
+    /// A stream that overflowed the hot buffer keeps only its newest trailing window in memory while
+    /// `assistant_blob_sha256` names the prefix that already left it. Recomposing both and storing
+    /// the result makes the persisted digest resolve to the complete answer instead of just the
+    /// older part. A stream that never overflowed has no blob and keeps none.
+    async fn complete_text_digest(
+        &self,
+        outputs: &BufferedOutputs,
+    ) -> Result<Option<String>, CoreError> {
+        let Some(prefix) = outputs.assistant_blob_sha256.as_deref() else {
+            return Ok(None);
+        };
+        let mut full = match self.blobs.get(prefix).await {
+            Ok(bytes) => bytes,
+            // A missing predecessor only loses history that is no longer reachable; the answer
+            // written now still stays addressable.
+            Err(CoreError::NotFound) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if let Some(trailing) = outputs.assistant_message.as_deref() {
+            full.extend_from_slice(trailing.as_bytes());
+        }
+        Ok(Some(self.blobs.put(&full).await?))
+    }
+
+    /// Release the in-memory state of a turn whose terminal cleanup already committed.
+    fn release_terminal_state(&self, cleanup: TerminalCleanup) {
+        self.release_approval_waiters(&cleanup.thread_id, &cleanup.cancelled_approvals);
+        self.bus.remove_buffer(&cleanup.thread_id);
+    }
+
+    /// Drop the waiters and mirror entries of approvals that can no longer be resolved.
+    fn release_approval_waiters(&self, thread_id: &str, cancelled: &[Approval]) {
+        for approval in cancelled {
+            // A waiter is registered under the provider's request id, while the persisted approval
+            // id prefixes it with the turn; both forms must stop being pending.
+            let request_id = approval
+                .approval_id
+                .split_once(':')
+                .map(|(_, request)| request)
+                .unwrap_or(&approval.approval_id);
+            if !self.router.cancel(request_id) {
+                tracing::debug!(
+                    approval_id = %approval.approval_id,
+                    "cancelled approval no longer had a waiting turn"
+                );
+            }
+        }
+        let ids: Vec<String> = cancelled
+            .iter()
+            .map(|approval| approval.approval_id.clone())
+            .collect();
+        self.bus.remove_pending_approvals(thread_id, &ids);
+    }
+}
+
+/// Durable outputs read from a turn's hot buffer at its terminal transition.
+#[derive(Default)]
+struct BufferedOutputs {
+    assistant_message: Option<String>,
+    reasoning_summary: Option<String>,
+    assistant_blob_sha256: Option<String>,
+    tool_calls: Vec<ToolCallProgress>,
+}
+
+fn non_empty(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Cancel every pending approval of a turn inside the caller's terminal transaction.
+///
+/// Each row records a `cancelled` decision with its resolution time so a later response is
+/// rejected as already resolved, and the decoded approval carries that state for the event stream.
+async fn cancel_pending_approvals(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    turn_id: &str,
+    now: i64,
+) -> Result<Vec<Approval>, CoreError> {
+    let sql = format!(
+        "SELECT {APPROVAL_COLUMNS} FROM proj_approvals \
+         WHERE thread_id = ? AND turn_id = ? AND status = 'pending' \
+         ORDER BY created_at, approval_id"
+    );
+    let rows = sqlx::query(AssertSqlSafe(sql))
+        .bind(thread_id)
+        .bind(turn_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+    let decision = ApprovalDecision {
+        outcome: ApprovalOutcome::Cancelled,
+        modified_input: None,
+        answer: None,
+    };
+    let decision_json = serde_json::to_string(&decision)?;
+    let mut cancelled = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut approval = approval_from_row(row)?;
+        sqlx::query(
+            "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, resolved_at = ? \
+             WHERE approval_id = ?",
+        )
+        .bind(&decision_json)
+        .bind(now)
+        .bind(&approval.approval_id)
+        .execute(&mut **transaction)
+        .await?;
+        approval.status = ApprovalStatus::Cancelled;
+        approval.decision = Some(decision.clone());
+        approval.resolved_at = Some(now);
+        cancelled.push(approval);
+    }
+    Ok(cancelled)
 }
 
 fn is_active(status: TurnStatus) -> bool {
@@ -1697,17 +2369,25 @@ fn is_active(status: TurnStatus) -> bool {
     )
 }
 
-fn resolved_status(outcome: ApprovalOutcome, kind: ApprovalKind) -> ApprovalStatus {
+fn is_terminal(status: TurnStatus) -> bool {
+    matches!(
+        status,
+        TurnStatus::Completed
+            | TurnStatus::Failed
+            | TurnStatus::Cancelled
+            | TurnStatus::Interrupted
+    )
+}
+
+/// Map a client decision to the status a resolved approval row records.
+///
+/// Answering is never approving: a structured question, and any other request answered with text,
+/// records `answered` so a client can tell a reply from a yes/no decision.
+fn resolved_status(outcome: ApprovalOutcome) -> ApprovalStatus {
     match outcome {
         ApprovalOutcome::Approved => ApprovalStatus::Approved,
         ApprovalOutcome::Denied => ApprovalStatus::Denied,
-        ApprovalOutcome::Answered => {
-            if kind == ApprovalKind::UserInputQuestion {
-                ApprovalStatus::Approved
-            } else {
-                ApprovalStatus::Answered
-            }
-        }
+        ApprovalOutcome::Answered => ApprovalStatus::Answered,
         ApprovalOutcome::Cancelled => ApprovalStatus::Cancelled,
         ApprovalOutcome::Unknown => ApprovalStatus::Denied,
     }
@@ -1742,6 +2422,11 @@ fn build_turn(
         created_at: now,
         started_at: None,
         finished_at: None,
+        assistant_message: None,
+        reasoning_summary: None,
+        assistant_blob_sha256: None,
+        checkpoint_id: None,
+        tool_calls: Vec::new(),
     }
 }
 
@@ -1880,7 +2565,7 @@ async fn list_staged(
     let sql = format!(
         "SELECT {TURN_COLUMNS} FROM proj_turns \
          WHERE thread_id = ? AND status = 'queued' AND steer_when_ready_turn_id = ? \
-         ORDER BY created_at, ordinal"
+         ORDER BY ordinal"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(thread_id)
@@ -1888,6 +2573,54 @@ async fn list_staged(
         .fetch_all(&mut **transaction)
         .await?;
     rows.iter().map(turn_from_row).collect()
+}
+
+/// Turn staged messages that can no longer be steered into ordinary queued turns.
+///
+/// Each row loses its stage marker and takes the next dense queue position after the thread's
+/// existing queued turns, so a message staged against a ready or finished turn can never stay
+/// orphaned. The returned turns carry their demoted state for the events the caller emits.
+async fn demote_staged(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    staged: Vec<Turn>,
+) -> Result<Vec<Turn>, CoreError> {
+    if staged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut position = next_queue_position(transaction, thread_id).await?;
+    let mut demoted = Vec::with_capacity(staged.len());
+    for mut turn in staged {
+        sqlx::query(
+            "UPDATE proj_turns SET status = 'queued', steer_when_ready_turn_id = NULL, \
+             queue_position = ? WHERE turn_id = ?",
+        )
+        .bind(position)
+        .bind(&turn.turn_id)
+        .execute(&mut **transaction)
+        .await?;
+        turn.status = TurnStatus::Queued;
+        turn.steer_when_ready_turn_id = None;
+        turn.queue_position = Some(position);
+        position += 1;
+        demoted.push(turn);
+    }
+    Ok(demoted)
+}
+
+/// Next free queue position for an ordinary queued turn of the thread.
+async fn next_queue_position(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<u32, CoreError> {
+    let highest: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(queue_position), 0) FROM proj_turns \
+         WHERE thread_id = ? AND status = 'queued' AND steer_when_ready_turn_id IS NULL",
+    )
+    .bind(thread_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    Ok(highest as u32 + 1)
 }
 
 async fn queued_ids(
@@ -1982,8 +2715,8 @@ fn derive_title(text: &str) -> String {
 
 /// Outbox effect that turns a thread's first message into its title.
 struct GenTitleHandler {
-    storage: Storage,
     handle: tokio::runtime::Handle,
+    requests: mpsc::Sender<RuntimeRequest>,
 }
 
 impl EffectHandler for GenTitleHandler {
@@ -1998,16 +2731,22 @@ impl EffectHandler for GenTitleHandler {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let title = derive_title(text);
-        let storage = self.storage.clone();
-        let now = crate::now_ms();
+        let requests = self.requests.clone();
+        // The actor owns the projection write, the committed event and its broadcast, so the
+        // handler only asks for the rename and waits for that transaction to finish.
         self.handle.block_on(async move {
-            sqlx::query("UPDATE proj_threads SET title = ?, updated_at = ? WHERE thread_id = ?")
-                .bind(title)
-                .bind(now)
-                .bind(thread_id)
-                .execute(storage.write_pool())
+            let (reply, response) = oneshot::channel();
+            requests
+                .send(RuntimeRequest::RenameThread {
+                    thread_id,
+                    title,
+                    reply,
+                })
                 .await
-                .map(|_| ())
+                .map_err(|_| "runtime is not accepting thread updates".to_owned())?;
+            response
+                .await
+                .map_err(|_| "runtime stopped before renaming the thread".to_owned())?
                 .map_err(|error| error.to_string())
         })
     }

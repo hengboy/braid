@@ -7,8 +7,10 @@ import type {
   ServerEvent,
 } from "@braid/protocol-ts";
 
-/** Protocol version this client speaks and requires. */
+/** Protocol version this client speaks. */
 const PROTOCOL_VERSION = 1;
+/** Oldest host protocol this client can still interoperate with. */
+const MIN_COMPATIBLE_PROTOCOL = 1;
 const CLIENT_NAME = "braid-client-runtime";
 const SUBPROTOCOL = "braid.v1";
 const SOCKET_OPEN = 1;
@@ -21,7 +23,11 @@ export type RpcSocket = {
   send(data: string): void;
   close(code?: number, reason?: string): void;
   onopen?: () => void;
-  onmessage?: (data: string) => void;
+  /**
+   * Receives a raw text frame or a native `MessageEvent` whose `data` holds it;
+   * binary and other non-text payloads are ignored.
+   */
+  onmessage?(frame: unknown): void;
   onclose?: () => void;
   onerror?: () => void;
 };
@@ -36,6 +42,11 @@ export type RpcClientOptions = {
   makeSocket?: MakeSocket;
   baseReconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
+  /**
+   * Invoked after an automatic reconnect completes `session.hello`, so callers
+   * can re-subscribe threads. Never invoked for the initial `connect()`.
+   */
+  onReconnect?: () => void;
 };
 
 /** A committed server event frame; the envelope fields are flat on the frame. */
@@ -79,6 +90,17 @@ export class RpcCommandError extends Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Extracts the text payload of a socket message. Browsers deliver a
+ * `MessageEvent` here, while Node and test fakes deliver the frame directly.
+ */
+function framePayload(frame: unknown): unknown {
+  if (typeof frame === "object" && frame !== null && "data" in frame) {
+    return (frame as { data: unknown }).data;
+  }
+  return frame;
 }
 
 function defaultMakeSocket(url: string, protocols: string[]): RpcSocket {
@@ -135,6 +157,7 @@ export class RpcClient {
   private readonly makeSocket: MakeSocket;
   private readonly baseReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
+  private readonly onReconnectCallback?: () => void;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly eventListeners = new Set<(frame: BraidEventFrame) => void>();
   private readonly resyncListeners = new Set<(threadId: string) => void>();
@@ -147,6 +170,7 @@ export class RpcClient {
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
   private suppressReconnect = false;
+  private reconnecting = false;
 
   constructor(options: RpcClientOptions) {
     this.hostId = options.hostId;
@@ -157,6 +181,7 @@ export class RpcClient {
       options.baseReconnectDelayMs ?? BASE_RECONNECT_DELAY_MS;
     this.maxReconnectDelayMs =
       options.maxReconnectDelayMs ?? MAX_RECONNECT_DELAY_MS;
+    this.onReconnectCallback = options.onReconnect;
   }
 
   /** Connects and resolves with the host descriptor from `session.hello`. */
@@ -170,6 +195,7 @@ export class RpcClient {
     }
     this.closed = false;
     this.suppressReconnect = false;
+    this.reconnecting = false;
     this.reconnectAttempt = 0;
     return this.open();
   }
@@ -263,8 +289,8 @@ export class RpcClient {
       socket.onopen = () => {
         this.sendHello(socket);
       };
-      socket.onmessage = (data) => {
-        this.handleMessage(socket, data);
+      socket.onmessage = (frame) => {
+        this.handleMessage(socket, frame);
       };
       socket.onclose = () => {
         this.handleClose(socket);
@@ -295,8 +321,13 @@ export class RpcClient {
     }
   }
 
-  private handleMessage(socket: RpcSocket, data: string): void {
+  private handleMessage(socket: RpcSocket, frame: unknown): void {
     if (socket !== this.socket) {
+      return;
+    }
+    const data = framePayload(frame);
+    if (typeof data !== "string") {
+      // Binary frames carry no JSON-RPC payload and must not break the loop.
       return;
     }
     let parsed: unknown;
@@ -395,21 +426,33 @@ export class RpcClient {
       );
       return;
     }
-    if (hello.host.min_compatible_protocol > PROTOCOL_VERSION) {
+    if (
+      hello.host.min_compatible_protocol > PROTOCOL_VERSION ||
+      hello.host.protocol_version < MIN_COMPATIBLE_PROTOCOL
+    ) {
       // Version skew is fatal for this host: block the connection, do not retry.
       this.suppressReconnect = true;
       this.failHandshake(
         new Error(
-          `host ${hello.host.host_id} requires protocol >= ${hello.host.min_compatible_protocol}; client speaks ${PROTOCOL_VERSION}`,
+          `host ${hello.host.host_id} speaks protocol ${hello.host.protocol_version} (minimum ${hello.host.min_compatible_protocol}); client speaks protocol ${PROTOCOL_VERSION} (minimum ${MIN_COMPATIBLE_PROTOCOL})`,
         ),
       );
       return;
     }
+    const reconnected = this.reconnecting;
+    this.reconnecting = false;
     this.handshake = undefined;
     this.helloId = undefined;
     this.descriptor = hello.host;
     this.sessionId = hello.session_id;
     handshake.resolve(hello.host);
+    if (reconnected) {
+      try {
+        this.onReconnectCallback?.();
+      } catch {
+        // A failing listener must not break the socket loop.
+      }
+    }
   }
 
   private failHandshake(error: Error): void {
@@ -455,6 +498,7 @@ export class RpcClient {
       if (this.closed) {
         return;
       }
+      this.reconnecting = true;
       this.open().catch(() => {
         if (!this.closed && !this.suppressReconnect) {
           this.scheduleReconnect();

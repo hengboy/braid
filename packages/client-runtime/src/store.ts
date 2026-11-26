@@ -1,4 +1,5 @@
 import type {
+  Activity,
   Approval,
   EventEnvelope,
   HostDescriptor,
@@ -16,6 +17,13 @@ export type HostId = string;
 /** How a message submitted during an active turn is dispatched by default. */
 export type FollowUpBehavior = "steer" | "queue";
 
+/** Most recent checkpoint the host reported for a thread's active turn. */
+export type ThreadCheckpoint = {
+  turn_id: string;
+  checkpoint_id: string;
+  progress_summary: string | null;
+};
+
 /**
  * All persisted and streamed state of one host. Slices are keyed by their
  * domain identifier so a host with many threads never mixes with another host.
@@ -28,7 +36,11 @@ export type HostState = {
   queuedTurns: Record<string, Turn[]>;
   activeTurns: Record<string, Turn[]>;
   approvalsByThread: Record<string, Approval[]>;
+  /** Timeline activities, appended in committed sequence order per thread. */
+  activitiesByThread: Record<string, Activity[]>;
+  checkpointByThread: Record<string, ThreadCheckpoint>;
   hotByThread: Record<string, TurnHotSnapshot>;
+  /** Highest committed `seq` observed per bare thread id. */
   lastSeqByThread: Record<string, number>;
 };
 
@@ -44,6 +56,13 @@ export type ResyncHandler = (hostId: HostId, threadId: string) => void;
 export type BraidStoreApi = StoreApi<BraidState> & {
   setHostDescriptor(hostId: HostId, descriptor: HostDescriptor): void;
   setProjects(hostId: HostId, projects: Project[]): void;
+  /**
+   * Merges an HTTP thread list without regressing newer live state: shared ids
+   * keep the row with the higher `last_event_seq` (then `updated_at`), and
+   * store-only rows survive only when a live `thread_created` event created them
+   * in this session or they already carry a committed sequence watermark.
+   */
+  setThreads(hostId: HostId, projectId: string, threads: Thread[]): void;
   applyEvent(hostId: HostId, envelope: EventEnvelope): void;
   applySnapshot(
     hostId: HostId,
@@ -65,6 +84,23 @@ const ACTIVE_TURN_STATUSES: ReadonlySet<Turn["status"]> = new Set([
   "running",
   "waiting_approval",
 ]);
+
+/** Turn statuses that end a turn and therefore invalidate its hot buffer. */
+const TERMINAL_TURN_STATUSES: ReadonlySet<Turn["status"]> = new Set([
+  "completed",
+  "interrupted",
+  "failed",
+  "cancelled",
+]);
+
+/** Host streams name threads as `thread:<id>`; state keys use the bare id. */
+const THREAD_STREAM_PREFIX = "thread:";
+
+function normalizeThreadKey(threadId: string): string {
+  return threadId.startsWith(THREAD_STREAM_PREFIX)
+    ? threadId.slice(THREAD_STREAM_PREFIX.length)
+    : threadId;
+}
 
 type StoredPreferences = { followUpBehavior?: FollowUpBehavior };
 
@@ -126,9 +162,34 @@ function emptyHostState(): HostState {
     queuedTurns: {},
     activeTurns: {},
     approvalsByThread: {},
+    activitiesByThread: {},
+    checkpointByThread: {},
     hotByThread: {},
     lastSeqByThread: {},
   };
+}
+
+function emptyHotSnapshot(turnId: string): TurnHotSnapshot {
+  return {
+    turn_id: turnId,
+    delta_seq: 0,
+    base_seq: 0,
+    text: "",
+    reasoning: "",
+    active_tools: [],
+    approx_bytes: 0,
+    overflow_blob_sha256: null,
+    overflow_truncated: false,
+  };
+}
+
+function withoutHotSnapshot(host: HostState, threadId: string): HostState {
+  if (!(threadId in host.hotByThread)) {
+    return host;
+  }
+  const hotByThread = { ...host.hotByThread };
+  delete hotByThread[threadId];
+  return { ...host, hotByThread };
 }
 
 function upsertById<T>(items: T[], item: T, id: (candidate: T) => string): T[] {
@@ -146,6 +207,52 @@ function withThread(host: HostState, thread: Thread): HostState {
     ...host,
     threads: upsertById(host.threads, thread, (item) => item.thread_id),
   };
+}
+
+/** Picks the surviving row for a thread id present in the store and a snapshot. */
+function preferNewerThread(current: Thread, incoming: Thread): Thread {
+  if (incoming.last_event_seq !== current.last_event_seq) {
+    return incoming.last_event_seq > current.last_event_seq
+      ? incoming
+      : current;
+  }
+  return incoming.updated_at >= current.updated_at ? incoming : current;
+}
+
+/**
+ * Applies an HTTP thread list for one project on top of live state. Rows of
+ * other projects are untouched, shared ids never regress, and a store-only row
+ * survives while a live `thread_created` event created it in this session or it
+ * already holds a committed sequence watermark; other absent rows are stale.
+ */
+function mergeThreadSnapshot(
+  host: HostState,
+  projectId: string,
+  incoming: Thread[],
+  createdLive: (threadId: string) => boolean,
+): HostState {
+  const pending = new Map(
+    incoming.map((thread) => [thread.thread_id, thread] as const),
+  );
+  const threads: Thread[] = [];
+  for (const existing of host.threads) {
+    const next = pending.get(existing.thread_id);
+    if (next) {
+      pending.delete(existing.thread_id);
+      threads.push(preferNewerThread(existing, next));
+      continue;
+    }
+    if (existing.project_id !== projectId) {
+      threads.push(existing);
+      continue;
+    }
+    const hasWatermark = (host.lastSeqByThread[existing.thread_id] ?? 0) > 0;
+    if (hasWatermark || createdLive(existing.thread_id)) {
+      threads.push(existing);
+    }
+  }
+  threads.push(...pending.values());
+  return { ...host, threads };
 }
 
 function withApproval(host: HostState, approval: Approval): HostState {
@@ -249,16 +356,7 @@ function applyHotDelta(
   const base: TurnHotSnapshot =
     existing && existing.turn_id === turnId
       ? existing
-      : {
-          turn_id: turnId,
-          delta_seq: 0,
-          text: "",
-          reasoning: "",
-          active_tools: [],
-          approx_bytes: 0,
-          overflow_blob_sha256: null,
-          overflow_truncated: false,
-        };
+      : emptyHotSnapshot(turnId);
   if (deltaSeq <= base.delta_seq) {
     return null;
   }
@@ -306,7 +404,8 @@ function reduceEvent(
     );
   }
 
-  const lastSeq = host.lastSeqByThread[streamId] ?? 0;
+  const streamThreadId = normalizeThreadKey(streamId);
+  const lastSeq = host.lastSeqByThread[streamThreadId] ?? 0;
   if (seq > 0 && seq <= lastSeq) {
     return null;
   }
@@ -314,7 +413,7 @@ function reduceEvent(
     seq > 0
       ? {
           ...host,
-          lastSeqByThread: { ...host.lastSeqByThread, [streamId]: seq },
+          lastSeqByThread: { ...host.lastSeqByThread, [streamThreadId]: seq },
         }
       : host;
 
@@ -324,26 +423,84 @@ function reduceEvent(
       return withThread(applied, event.thread);
     case "turn_queued":
     case "turn_started":
-    case "turn_updated":
-    case "turn_completed":
       return syncTurnCollections(applied, event.turn.thread_id, event.turn);
+    case "turn_updated":
+    case "turn_completed": {
+      const threadId = normalizeThreadKey(event.turn.thread_id);
+      const next = syncTurnCollections(applied, threadId, event.turn);
+      return TERMINAL_TURN_STATUSES.has(event.turn.status)
+        ? withoutHotSnapshot(next, threadId)
+        : next;
+    }
     case "turn_interrupted": {
-      const turn = findTurn(applied, event.thread_id, event.turn_id);
-      return turn
-        ? syncTurnCollections(applied, event.thread_id, {
+      const threadId = normalizeThreadKey(event.thread_id);
+      const turn = findTurn(applied, threadId, event.turn_id);
+      const next = turn
+        ? syncTurnCollections(applied, threadId, {
             ...turn,
             status: "interrupted",
           })
         : applied;
+      return withoutHotSnapshot(next, threadId);
     }
     case "turn_hot_snapshot":
       return {
         ...applied,
         hotByThread: {
           ...applied.hotByThread,
-          [event.thread_id]: event.snapshot,
+          [normalizeThreadKey(event.thread_id)]: event.snapshot,
         },
       };
+    case "tool_progress": {
+      const threadId = normalizeThreadKey(event.thread_id);
+      const existing = applied.hotByThread[threadId];
+      const base =
+        existing && existing.turn_id === event.turn_id
+          ? existing
+          : emptyHotSnapshot(event.turn_id);
+      return {
+        ...applied,
+        hotByThread: {
+          ...applied.hotByThread,
+          [threadId]: {
+            ...base,
+            active_tools: upsertById(
+              base.active_tools,
+              event.progress,
+              (item) => item.tool_call_id,
+            ),
+          },
+        },
+      };
+    }
+    case "activity": {
+      const threadId = normalizeThreadKey(event.activity.thread_id);
+      return {
+        ...applied,
+        activitiesByThread: {
+          ...applied.activitiesByThread,
+          [threadId]: upsertById(
+            applied.activitiesByThread[threadId] ?? [],
+            event.activity,
+            (item) => item.activity_id,
+          ),
+        },
+      };
+    }
+    case "checkpoint": {
+      const threadId = normalizeThreadKey(event.thread_id);
+      return {
+        ...applied,
+        checkpointByThread: {
+          ...applied.checkpointByThread,
+          [threadId]: {
+            turn_id: event.turn_id,
+            checkpoint_id: event.checkpoint_id,
+            progress_summary: event.progress_summary ?? null,
+          },
+        },
+      };
+    }
     case "approval_requested":
     case "approval_resolved":
       return withApproval(applied, event.approval);
@@ -369,9 +526,10 @@ function reduceEvent(
 
 function reduceSnapshot(
   host: HostState,
-  threadId: string,
+  rawThreadId: string,
   snapshot: ThreadSubscribeResult,
 ): HostState {
+  const threadId = normalizeThreadKey(rawThreadId);
   const next = withThread(host, snapshot.thread);
   const previousHot = host.hotByThread[threadId];
   const snapshotHot = snapshot.hot;
@@ -420,6 +578,16 @@ function reduceSnapshot(
  */
 export function createBraidStore(): BraidStoreApi {
   const resyncHandlers = new Set<ResyncHandler>();
+  /** Threads announced by a live `thread_created` frame, keyed by host. */
+  const liveCreatedThreads = new Map<HostId, Set<string>>();
+  const createdLive = (hostId: HostId): Set<string> => {
+    let threads = liveCreatedThreads.get(hostId);
+    if (!threads) {
+      threads = new Set();
+      liveCreatedThreads.set(hostId, threads);
+    }
+    return threads;
+  };
   const store = createStore<BraidState>()(() => ({
     hosts: {},
     followUpBehavior: readPreferences().followUpBehavior ?? "steer",
@@ -449,12 +617,27 @@ export function createBraidStore(): BraidStoreApi {
     setProjects(hostId, projects) {
       updateHost(hostId, (host) => ({ ...host, projects }));
     },
+    setThreads(hostId, projectId, threads) {
+      const created = liveCreatedThreads.get(hostId);
+      updateHost(hostId, (host) =>
+        mergeThreadSnapshot(
+          host,
+          projectId,
+          threads,
+          (threadId) => created?.has(threadId) ?? false,
+        ),
+      );
+    },
     applyEvent(hostId, envelope) {
       const changed = updateHost(hostId, (host) => reduceEvent(host, envelope));
-      if (!changed || envelope.event.type !== "thread_resync_required") {
+      const { event } = envelope;
+      if (changed && event.type === "thread_created") {
+        createdLive(hostId).add(normalizeThreadKey(event.thread.thread_id));
+      }
+      if (!changed || event.type !== "thread_resync_required") {
         return;
       }
-      const { thread_id: threadId } = envelope.event;
+      const { thread_id: threadId } = event;
       for (const handler of resyncHandlers) {
         handler(hostId, threadId);
       }

@@ -37,6 +37,8 @@ pub struct MockTurnScript {
     pub hold_until_cancel: bool,
     /// Fail the turn with this error code and message instead of completing.
     pub fail: Option<(String, String)>,
+    /// Hold the scripted cancellation teardown until [`MockProvider::release_cancel`].
+    pub gate_cancel: bool,
 }
 
 #[derive(Default)]
@@ -47,6 +49,9 @@ struct MockState {
     decisions: Vec<ApprovalDecision>,
     approvals_per_turn: HashMap<String, usize>,
     cancelled: HashSet<String>,
+    closed_sessions: Vec<String>,
+    forked_sessions: Vec<String>,
+    rewinds: Vec<(String, String)>,
     starts: usize,
     cancels: usize,
 }
@@ -56,7 +61,9 @@ struct MockShared {
     start_gate: Notify,
     cancel_notify: Notify,
     approval_notify: Notify,
+    cancel_gate: Notify,
     gate_open: AtomicBool,
+    cancel_gate_open: AtomicBool,
 }
 
 /// A provider adapter that records calls and plays queued scripts.
@@ -77,7 +84,9 @@ impl MockProvider {
                 start_gate: Notify::new(),
                 cancel_notify: Notify::new(),
                 approval_notify: Notify::new(),
+                cancel_gate: Notify::new(),
                 gate_open: AtomicBool::new(false),
+                cancel_gate_open: AtomicBool::new(false),
             }),
         }
     }
@@ -94,6 +103,15 @@ impl MockProvider {
         self.shared.gate_open.store(true, Ordering::SeqCst);
         self.shared.start_gate.notify_waiters();
         self.shared.start_gate.notify_one();
+    }
+
+    /// Release every cancellation currently waiting at its cancel gate.
+    ///
+    /// Like the start gate, the flag stays open so later cancellations do not block.
+    pub fn release_cancel(&self) {
+        self.shared.cancel_gate_open.store(true, Ordering::SeqCst);
+        self.shared.cancel_gate.notify_waiters();
+        self.shared.cancel_gate.notify_one();
     }
 
     /// Number of turns this provider was asked to start.
@@ -119,6 +137,21 @@ impl MockProvider {
     /// Turn contexts received so far, in start order.
     pub fn contexts(&self) -> Vec<TurnContext> {
         lock(&self.shared.state).contexts.clone()
+    }
+
+    /// Provider sessions explicitly closed, in arrival order.
+    pub fn close_session_calls(&self) -> Vec<String> {
+        lock(&self.shared.state).closed_sessions.clone()
+    }
+
+    /// Provider sessions forked, in arrival order.
+    pub fn fork_calls(&self) -> Vec<String> {
+        lock(&self.shared.state).forked_sessions.clone()
+    }
+
+    /// Rewind requests received as `(session_id, checkpoint_id)`, in arrival order.
+    pub fn rewind_calls(&self) -> Vec<(String, String)> {
+        lock(&self.shared.state).rewinds.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, MockState> {
@@ -218,13 +251,33 @@ impl ProviderAdapter for MockProvider {
     ) -> Result<(), AdapterError> {
         Ok(())
     }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        let mut state = self.state();
+        state.forked_sessions.push(session_id.to_owned());
+        Ok(format!("{session_id}-fork"))
+    }
+
+    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
+        let mut state = self.state();
+        state
+            .rewinds
+            .push((session_id.to_owned(), checkpoint_id.to_owned()));
+        Ok(())
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        let mut state = self.state();
+        state.closed_sessions.push(session_id.to_owned());
+        Ok(())
+    }
 }
 
 /// Plays one queued script against the event channel.
 ///
 /// The turn reports `TurnStarted` only after the start gate opens so the runtime can observe the
 /// preparing window; cancellation is checked at every wait point and ends the script without a
-/// completion event.
+/// completion event. A gated cancellation holds that teardown open until the gate is released.
 async fn play_script(
     shared: Arc<MockShared>,
     handle: TurnHandle,
@@ -233,7 +286,7 @@ async fn play_script(
 ) {
     if script.gate_start {
         while !shared.gate_open.load(Ordering::SeqCst) {
-            if is_cancelled(&shared, &handle.turn_id) {
+            if cancelled(&shared, &handle, &script).await {
                 return;
             }
             tokio::select! {
@@ -242,7 +295,7 @@ async fn play_script(
             }
         }
     }
-    if is_cancelled(&shared, &handle.turn_id) {
+    if cancelled(&shared, &handle, &script).await {
         return;
     }
 
@@ -258,16 +311,16 @@ async fn play_script(
         .iter()
         .filter(|event| matches!(event, NormalizedAgentEvent::ApprovalRequested { .. }))
         .count();
-    for event in script.events {
-        if is_cancelled(&shared, &handle.turn_id) {
+    for event in &script.events {
+        if cancelled(&shared, &handle, &script).await {
             return;
         }
-        if tx.send(event).await.is_err() {
+        if tx.send(event.clone()).await.is_err() {
             return;
         }
     }
 
-    if let Some((error_code, message)) = script.fail {
+    if let Some((error_code, message)) = script.fail.clone() {
         let _ = tx
             .send(NormalizedAgentEvent::TurnFailed {
                 error_code,
@@ -279,7 +332,7 @@ async fn play_script(
 
     if script.await_approval {
         loop {
-            if is_cancelled(&shared, &handle.turn_id) {
+            if cancelled(&shared, &handle, &script).await {
                 return;
             }
             let resolved = lock(&shared.state)
@@ -299,7 +352,7 @@ async fn play_script(
 
     if script.hold_until_cancel {
         loop {
-            if is_cancelled(&shared, &handle.turn_id) {
+            if cancelled(&shared, &handle, &script).await {
                 return;
             }
             shared.cancel_notify.notified().await;
@@ -309,6 +362,23 @@ async fn play_script(
     let _ = tx
         .send(NormalizedAgentEvent::TurnCompleted { usage: None })
         .await;
+}
+
+/// Whether the script was cancelled, holding a gated teardown open until it is released.
+async fn cancelled(shared: &MockShared, handle: &TurnHandle, script: &MockTurnScript) -> bool {
+    if !is_cancelled(shared, &handle.turn_id) {
+        return false;
+    }
+    if script.gate_cancel {
+        loop {
+            let notified = shared.cancel_gate.notified();
+            if shared.cancel_gate_open.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    }
+    true
 }
 
 fn is_cancelled(shared: &MockShared, turn_id: &str) -> bool {

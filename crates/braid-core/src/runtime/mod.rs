@@ -22,6 +22,8 @@ pub use orchestrator::{Runtime, RuntimeHandle};
 pub use supervisor::{ActiveRunSupervisor, ReconcileReport};
 pub use worker::{EffectHandler, Heartbeat, OutboxWorker};
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 
 use crate::ports::NormalizedAgentEvent;
@@ -45,6 +47,10 @@ pub struct RuntimeConfig {
     pub hot_buffer_limits: HotBufferLimits,
     /// Depth of the inbound command channel.
     pub command_capacity: usize,
+    /// Spacing of the background outbox poll.
+    pub outbox_poll_interval: Duration,
+    /// Spacing of the background storage maintenance pass.
+    pub maintenance_interval: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -53,6 +59,8 @@ impl Default for RuntimeConfig {
             event_bus_capacity: 4096,
             hot_buffer_limits: HotBufferLimits::default(),
             command_capacity: 256,
+            outbox_poll_interval: Duration::from_secs(1),
+            maintenance_interval: Duration::from_secs(300),
         }
     }
 }

@@ -84,6 +84,12 @@ pub struct TurnContext {
     pub interaction_mode: InteractionMode,
     /// Working directory the provider process runs in.
     pub cwd: PathBuf,
+    /// Extra environment variables for this session's child process only.
+    ///
+    /// An adapter applies these to the subprocess it spawns, which lets a caller isolate
+    /// provider-specific state such as `CLAUDE_CONFIG_DIR` without mutating the host process
+    /// environment and leaking it into other sessions.
+    pub env: Vec<(String, String)>,
 }
 
 /// A live turn as identified by its adapter.
@@ -207,10 +213,43 @@ pub trait ProviderAdapter: Send + Sync {
         answers: UserInputAnswers,
     ) -> Result<(), AdapterError>;
 
-    /// Drop any resources held for a provider session.
+    /// Fork the named provider session into a new session, returning its identifier.
+    ///
+    /// An adapter must report unavailability instead of silently reusing the source session, so a
+    /// caller can decide whether a branch is safe before it starts a divergent turn.
+    async fn fork_session(&self, _session_id: &str) -> Result<String, AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support session forking",
+            self.provider_id()
+        )))
+    }
+
+    /// Rewind the named provider session to a previously recorded checkpoint.
+    ///
+    /// The checkpoint identifiers are provider-defined; adapters without rewind support report
+    /// unavailability rather than leaving a partially applied rollback.
+    async fn rewind(&self, _session_id: &str, _checkpoint_id: &str) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support session rewind",
+            self.provider_id()
+        )))
+    }
+
+    /// Terminate any subprocess this adapter still tracks for the named session.
+    ///
+    /// The runtime calls this when a provider switch replaces a session and when the host shuts
+    /// down, so an adapter that owns a session-scoped child process must release it here. The
+    /// default does nothing for adapters whose sessions hold no process state.
     async fn close_session(&self, _session_id: &str) -> Result<(), AdapterError> {
         Ok(())
     }
+
+    /// Terminate completed children that stayed idle past this adapter's configured reap budget.
+    ///
+    /// Adapters that keep a finished child alive for a resumable session override this so the host
+    /// can release it without waiting for an explicit close. Active turns must never be touched.
+    /// The default does nothing for adapters that hold no process state of their own.
+    async fn reap_idle_processes(&self) {}
 }
 
 /// The set of adapters a host can dispatch to.
@@ -220,6 +259,14 @@ pub trait ProviderRegistry: Send + Sync {
 
     /// Describe every registered provider for the host handshake.
     fn summaries(&self) -> Vec<ProviderSummary>;
+
+    /// Start the registry's background maintenance, which lets each adapter reap its own completed
+    /// idle subprocesses on the budget it was configured with.
+    ///
+    /// A host calls this once while starting; an implementation starts its loops at most once and
+    /// leaves turns that are still active alone. Registries without process state keep the default
+    /// no-op.
+    fn start_maintenance(&self) {}
 }
 
 /// Failure returned by a secret backend.

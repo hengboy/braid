@@ -6,7 +6,7 @@
 //! approval responses and cancellation can reach the same process.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,16 +24,21 @@ use braid_protocol::host::{
 };
 use serde_json::{Value, json};
 use tokio::io::BufReader;
-use tokio::process::ChildStdin;
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::executable;
-use crate::process::{self, ActivityMonitor, ManagedProcess};
+use crate::process::{
+    self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WatchdogTimeouts,
+};
 
 use super::protocol;
 
-/// Default silence budget before the streaming watchdog fails a turn.
-const DEFAULT_STREAMING_TIMEOUT: Duration = Duration::from_secs(120);
+/// Request id of the `initialize` handshake on a freshly spawned child.
+const INIT_REQUEST_ID: u64 = 1;
+
+/// Request id used for the one-shot request that follows an `initialize` handshake.
+const ONESHOT_REQUEST_ID: u64 = 2;
 
 /// Per-turn state shared by the reader, watchdog and public adapter calls.
 struct TurnRuntime {
@@ -105,6 +110,36 @@ impl TurnTable {
             .filter_map(|turn_id| turns.remove(&turn_id))
             .collect()
     }
+
+    /// Removes the turns that finished at least `idle` ago so the idle reaper can release them.
+    ///
+    /// Active turns stay tracked because their monitor has not reached a terminal state.
+    fn take_idle(&self, idle: Duration) -> Vec<Arc<TurnRuntime>> {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let ids: Vec<String> = turns
+            .iter()
+            .filter(|(_, runtime)| runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|turn_id| turns.remove(&turn_id))
+            .collect()
+    }
+
+    /// Shortest remaining idle budget among the finished turns.
+    ///
+    /// `None` means no tracked turn has finished, so there is nothing to wait for.
+    fn next_idle_wait(&self, idle: Duration) -> Option<Duration> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .filter_map(|runtime| runtime.monitor.idle_wait(idle))
+            .min()
+    }
 }
 
 /// Drives a locally installed `codex` binary through its `app-server` protocol.
@@ -112,7 +147,8 @@ pub struct CodexAdapter {
     program: Option<PathBuf>,
     extra_args: Vec<String>,
     env: Vec<(String, String)>,
-    streaming_timeout: Duration,
+    watchdog: WatchdogTimeouts,
+    idle_reap: Duration,
     turns: Arc<TurnTable>,
 }
 
@@ -129,7 +165,8 @@ impl CodexAdapter {
             program: executable::find_executable("codex"),
             extra_args: Vec::new(),
             env: Vec::new(),
-            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            watchdog: WatchdogTimeouts::default(),
+            idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
         }
     }
@@ -143,7 +180,8 @@ impl CodexAdapter {
             program: Some(PathBuf::from(program.into())),
             extra_args,
             env: Vec::new(),
-            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            watchdog: WatchdogTimeouts::default(),
+            idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
         }
     }
@@ -154,10 +192,53 @@ impl CodexAdapter {
         self
     }
 
-    /// Overrides the silence budget used by the streaming watchdog.
+    /// Overrides the silence budget of the default streaming stage only.
     pub fn with_streaming_timeout(mut self, timeout: Duration) -> Self {
-        self.streaming_timeout = timeout;
+        self.watchdog.streaming = timeout;
         self
+    }
+
+    /// Overrides the stage-aware silence budgets as `(streaming, reasoning, tool_running)`.
+    pub fn with_watchdog_timeouts(
+        mut self,
+        streaming: Duration,
+        reasoning: Duration,
+        tool_running: Duration,
+    ) -> Self {
+        self.watchdog = WatchdogTimeouts {
+            streaming,
+            reasoning,
+            tool_running,
+        };
+        self
+    }
+
+    /// Overrides how long a completed child may stay idle before the reaper terminates it.
+    pub fn with_idle_reap_secs(mut self, timeout: Duration) -> Self {
+        self.idle_reap = timeout;
+        self
+    }
+
+    /// Terminates completed children that have been idle for longer than the configured budget.
+    ///
+    /// The pass waits out the remaining budget of children that already finished, then terminates
+    /// them together. Active turns are never touched, and an explicit
+    /// [`ProviderAdapter::close_session`] keeps terminating its session immediately instead of
+    /// waiting for this budget.
+    pub async fn reap_idle_once(&self) {
+        loop {
+            let Some(wait) = self.turns.next_idle_wait(self.idle_reap) else {
+                return;
+            };
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            for runtime in self.turns.take_idle(self.idle_reap) {
+                runtime.process.terminate().await;
+            }
+            return;
+        }
     }
 
     fn program(&self) -> Result<String, AdapterError> {
@@ -172,6 +253,55 @@ impl CodexAdapter {
         args.extend(tail.iter().map(|arg| (*arg).to_owned()));
         args
     }
+
+    /// Spawns `codex app-server` in `cwd` and completes the `initialize` handshake.
+    ///
+    /// Returns the managed child together with its protocol streams and stderr, so one-shot
+    /// requests such as `thread/fork` and `thread/rollback` share the same startup path as a turn
+    /// while each caller decides how to drain stderr.
+    async fn open_app_server(&self, cwd: &Path) -> Result<AppServer, AdapterError> {
+        let program = self.program()?;
+        let mut args = self.extra_args.clone();
+        args.push("app-server".to_owned());
+        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &self.env)?;
+
+        let mut stdin = io.stdin;
+        let mut stdout = io.stdout;
+        let initialize = json!({
+            "clientInfo": { "name": "braid", "version": env!("CARGO_PKG_VERSION") },
+        });
+        process::write_frame(
+            &mut stdin,
+            &protocol::request(INIT_REQUEST_ID, "initialize", initialize),
+        )
+        .await?;
+        protocol::await_response(&mut stdout, INIT_REQUEST_ID).await?;
+        Ok(AppServer {
+            process,
+            stdin,
+            stdout,
+            stderr: io.stderr,
+        })
+    }
+}
+
+/// Protocol streams of an initialised `app-server` child.
+struct AppServer {
+    process: Arc<ManagedProcess>,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr: ChildStderr,
+}
+
+/// Writes one request to an initialised child and returns its response result.
+async fn exchange_request(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<tokio::process::ChildStdout>,
+    method: &str,
+    params: Value,
+) -> Result<Value, AdapterError> {
+    process::write_frame(stdin, &protocol::request(ONESHOT_REQUEST_ID, method, params)).await?;
+    protocol::await_response(stdout, ONESHOT_REQUEST_ID).await
 }
 
 fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
@@ -276,25 +406,22 @@ impl ProviderAdapter for CodexAdapter {
             stale.process.terminate().await;
         }
 
-        let program = self.program()?;
-        let mut args = self.extra_args.clone();
-        args.push("app-server".to_owned());
-        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &self.env)?;
-        process::spawn_stderr_drain(io.stderr, "codex");
-
-        let mut stdin = io.stdin;
-        let mut stdout: BufReader<tokio::process::ChildStdout> = io.stdout;
-
-        let init_id = 1;
-        let initialize = json!({
-            "clientInfo": { "name": "braid", "version": env!("CARGO_PKG_VERSION") },
-        });
-        process::write_frame(
-            &mut stdin,
-            &protocol::request(init_id, "initialize", initialize),
-        )
-        .await?;
-        protocol::await_response(&mut stdout, init_id).await?;
+        let monitor = Arc::new(ActivityMonitor::new());
+        let AppServer {
+            process,
+            mut stdin,
+            mut stdout,
+            stderr,
+        } = self.open_app_server(&ctx.cwd).await?;
+        process::spawn_stderr_drain(
+            stderr,
+            "codex",
+            Some(StderrAuthProbe {
+                tx: tx.clone(),
+                process: process.clone(),
+                monitor: monitor.clone(),
+            }),
+        );
 
         let session = ctx.provider_session_id.clone();
         let thread_id = 2;
@@ -326,7 +453,7 @@ impl ProviderAdapter for CodexAdapter {
             process: process.clone(),
             stdin: AsyncMutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
-            monitor: Arc::new(ActivityMonitor::new()),
+            monitor: monitor.clone(),
             next_id: AtomicU64::new(3),
         });
 
@@ -345,7 +472,6 @@ impl ProviderAdapter for CodexAdapter {
 
         let reader_runtime = runtime.clone();
         let reader_tx = tx.clone();
-        let monitor = runtime.monitor.clone();
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
         tokio::spawn(async move {
             loop {
@@ -367,11 +493,13 @@ impl ProviderAdapter for CodexAdapter {
                     break;
                 }
             }
+            process::fail_on_closed_stream(&monitor, &reader_runtime.process, &reader_tx, "codex")
+                .await;
         });
         process::spawn_streaming_watchdog(
             runtime.monitor.clone(),
             runtime.process.clone(),
-            self.streaming_timeout,
+            self.watchdog,
             tx,
             "codex",
         );
@@ -419,6 +547,76 @@ impl ProviderAdapter for CodexAdapter {
             .await;
         runtime.process.terminate().await;
         Ok(())
+    }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        let cwd = std::env::current_dir().map_err(|error| AdapterError::Io(error.to_string()))?;
+        let AppServer {
+            process,
+            mut stdin,
+            mut stdout,
+            stderr,
+        } = self.open_app_server(&cwd).await?;
+        process::spawn_stderr_drain(stderr, "codex", None);
+        let outcome = exchange_request(
+            &mut stdin,
+            &mut stdout,
+            "thread/fork",
+            json!({ "threadId": session_id }),
+        )
+        .await;
+        // The reply carries the whole result, so the child is released right away; later turns
+        // spawn their own process against the forked thread.
+        process.terminate().await;
+        let response = outcome?;
+        response
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .or_else(|| response.get("threadId").and_then(Value::as_str))
+            .or_else(|| response.get("thread_id").and_then(Value::as_str))
+            .or_else(|| response.get("id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                AdapterError::Protocol("thread/fork response carried no thread id".to_owned())
+            })
+    }
+
+    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
+        let num_turns: u64 = checkpoint_id.trim().parse().map_err(|_| {
+            AdapterError::Protocol(format!("checkpoint `{checkpoint_id}` is not a turn count"))
+        })?;
+        let cwd = std::env::current_dir().map_err(|error| AdapterError::Io(error.to_string()))?;
+        let AppServer {
+            process,
+            mut stdin,
+            mut stdout,
+            stderr,
+        } = self.open_app_server(&cwd).await?;
+        process::spawn_stderr_drain(stderr, "codex", None);
+        let outcome = exchange_request(
+            &mut stdin,
+            &mut stdout,
+            "thread/rollback",
+            json!({ "threadId": session_id, "numTurns": num_turns }),
+        )
+        .await;
+        process.terminate().await;
+        outcome.map(|_| ())
+    }
+
+    /// Terminates every tracked child bound to `session_id`, active or idle, without waiting for
+    /// the idle reaper.
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        for runtime in self.turns.take_session(Some(session_id)) {
+            runtime.monitor.cancel();
+            runtime.process.terminate().await;
+        }
+        Ok(())
+    }
+
+    /// Reap completed idle children on the adapter's configured `idle_process_reap_secs` budget.
+    async fn reap_idle_processes(&self) {
+        self.reap_idle_once().await;
     }
 
     async fn respond_approval(
@@ -503,12 +701,14 @@ async fn handle_frame(
     match method {
         "item/agentMessage/delta" => {
             if let Some(text) = protocol::delta_text(&params) {
+                runtime.monitor.set_stage(ActivityStage::Streaming);
                 send(tx, NormalizedAgentEvent::TextDelta { text }).await;
             }
             false
         }
         "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
             if let Some(text) = protocol::delta_text(&params) {
+                runtime.monitor.set_stage(ActivityStage::Reasoning);
                 send(tx, NormalizedAgentEvent::ReasoningDelta { text }).await;
             }
             false
@@ -516,6 +716,7 @@ async fn handle_frame(
         "item/started" => {
             if let Some(item) = params.get("item") {
                 if protocol::is_tool_item(item) {
+                    runtime.monitor.set_stage(ActivityStage::ToolRunning);
                     send(
                         tx,
                         NormalizedAgentEvent::ToolStarted {
@@ -531,6 +732,7 @@ async fn handle_frame(
         }
         "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
             if let Some(chunk) = protocol::delta_text(&params) {
+                runtime.monitor.set_stage(ActivityStage::ToolRunning);
                 send(
                     tx,
                     NormalizedAgentEvent::ToolOutput {
@@ -554,6 +756,7 @@ async fn handle_frame(
                         },
                     )
                     .await;
+                    runtime.monitor.set_stage(ActivityStage::Streaming);
                 }
             }
             false

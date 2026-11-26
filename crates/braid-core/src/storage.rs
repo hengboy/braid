@@ -6,8 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, InteractionMode,
-    PermissionMode, Project, ServerEvent, Thread, ThreadStatus, Turn, TurnStatus, TurnUsage,
-    UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    PermissionMode, Project, ServerEvent, Thread, ThreadStatus, ToolCallProgress, Turn, TurnStatus,
+    TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::query::Query;
@@ -15,11 +15,15 @@ use sqlx::sqlite::{
     SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
     SqliteRow, SqliteSynchronous,
 };
-use sqlx::{AssertSqlSafe, Row, Sqlite};
+use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::runtime::event_bus::{StreamSnapshotReader, thread_stream_id};
+
+/// Selected columns of a persisted project, in the order [`project_from_row`] reads them.
+pub(crate) const PROJECT_COLUMNS: &str =
+    "project_id, name, root_path, default_branch, created_at, updated_at";
 
 /// Selected columns of a persisted thread, in the order [`thread_from_row`] reads them.
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
@@ -29,7 +33,9 @@ pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, ti
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
      steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, usage_json, \
-     error_code, created_at, started_at, finished_at";
+     error_code, created_at, started_at, finished_at, checkpoint_id, assistant_message, \
+     reasoning_summary, assistant_blob_sha256, tool_calls_json";
+
 
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
 pub(crate) const APPROVAL_COLUMNS: &str = "approval_id, thread_id, turn_id, kind, status, \
@@ -353,7 +359,31 @@ impl Storage {
         })
     }
 
+    /// List every registered project ordered by creation, then by identifier.
+    pub async fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
+        let sql = format!(
+            "SELECT {PROJECT_COLUMNS} FROM proj_projects ORDER BY created_at, project_id"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)))
+            .await?;
+        rows.iter().map(project_from_row).collect()
+    }
+
+    /// List the threads of a project, most recently updated first.
+    pub async fn list_threads(&self, project_id: &str) -> Result<Vec<Thread>, CoreError> {
+        let sql = format!(
+            "SELECT {THREAD_COLUMNS} FROM proj_threads WHERE project_id = ? \
+             ORDER BY updated_at DESC, thread_id"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
+            .await?;
+        rows.iter().map(thread_from_row).collect()
+    }
+
     /// Look up one thread by identifier.
+
     pub async fn get_thread(&self, thread_id: &str) -> Result<Option<Thread>, CoreError> {
         let sql = format!("SELECT {THREAD_COLUMNS} FROM proj_threads WHERE thread_id = ?");
         let rows = self
@@ -390,6 +420,55 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(thread_id))
             .await?;
         rows.iter().map(turn_from_row).collect()
+    }
+
+    /// Overwrite a turn's durable outputs and terminal state inside `transaction`.
+    ///
+    /// The hot buffer owns the live deltas; this writes only the terminal snapshot, so it is called
+    /// from the same transaction that commits the terminal event and releases the buffer. The
+    /// refreshed row is read back inside the transaction and returned so the caller can publish
+    /// exactly the persisted turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_turn_outputs_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        turn_id: &str,
+        status: TurnStatus,
+        assistant_message: Option<&str>,
+        reasoning_summary: Option<&str>,
+        assistant_blob_sha256: Option<&str>,
+        tool_calls: &[ToolCallProgress],
+        usage: Option<&TurnUsage>,
+        error_code: Option<&str>,
+        finished_at: i64,
+    ) -> Result<Turn, CoreError> {
+        let tool_calls_json = serde_json::to_string(tool_calls)?;
+        let usage_json = match usage {
+            Some(usage) => Some(serde_json::to_string(usage)?),
+            None => None,
+        };
+        sqlx::query(
+            "UPDATE proj_turns SET status = ?, assistant_message = ?, reasoning_summary = ?, \
+             assistant_blob_sha256 = ?, tool_calls_json = ?, usage_json = ?, error_code = ?, \
+             finished_at = ? WHERE turn_id = ?",
+        )
+        .bind(status.as_str())
+        .bind(assistant_message)
+        .bind(reasoning_summary)
+        .bind(assistant_blob_sha256)
+        .bind(&tool_calls_json)
+        .bind(usage_json)
+        .bind(error_code)
+        .bind(finished_at)
+        .bind(turn_id)
+        .execute(&mut **transaction)
+        .await?;
+
+        let sql = format!("SELECT {TURN_COLUMNS} FROM proj_turns WHERE turn_id = ?");
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(turn_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+        turn_from_row(&row)
     }
 
     /// Turns still waiting in a thread's queue, in dequeue order.
@@ -580,11 +659,32 @@ pub(crate) fn thread_from_row(row: &SqliteRow) -> Result<Thread, CoreError> {
     })
 }
 
+/// Decode a project projection row selected with [`PROJECT_COLUMNS`].
+pub(crate) fn project_from_row(row: &SqliteRow) -> Result<Project, CoreError> {
+    Ok(Project {
+        project_id: row.try_get("project_id")?,
+        name: row.try_get("name")?,
+        root_path: row.try_get("root_path")?,
+        default_branch: row.try_get("default_branch")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
 /// Decode a turn projection row selected with [`TURN_COLUMNS`].
+///
+/// A row written before the output columns existed has no tool-call trace stored, which decodes to
+/// an empty list; any other stored value must be valid JSON, so a corrupt array surfaces as a
+/// storage error instead of silently dropping the trace.
 pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
     let usage = match row.try_get::<Option<String>, _>("usage_json")? {
         Some(raw) => Some(serde_json::from_str::<TurnUsage>(&raw)?),
         None => None,
+    };
+    let tool_calls_json: Option<String> = row.try_get("tool_calls_json")?;
+    let tool_calls = match tool_calls_json.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Vec<ToolCallProgress>>(raw)?,
+        _ => Vec::new(),
     };
     Ok(Turn {
         turn_id: row.try_get("turn_id")?,
@@ -606,8 +706,14 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         created_at: row.try_get("created_at")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
+        assistant_message: row.try_get("assistant_message")?,
+        reasoning_summary: row.try_get("reasoning_summary")?,
+        assistant_blob_sha256: row.try_get("assistant_blob_sha256")?,
+        checkpoint_id: row.try_get("checkpoint_id")?,
+        tool_calls,
     })
 }
+
 
 /// Decode an approval projection row selected with [`APPROVAL_COLUMNS`].
 pub(crate) fn approval_from_row(row: &SqliteRow) -> Result<Approval, CoreError> {

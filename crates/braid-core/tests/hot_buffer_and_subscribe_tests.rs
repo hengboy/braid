@@ -6,8 +6,12 @@ use std::time::Duration;
 use braid_core::blob_store::BlobStore;
 use braid_core::runtime::event_bus::{thread_stream_id, EventBus};
 use braid_core::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
+use braid_core::runtime::supervisor::ActiveRunSupervisor;
 use braid_core::storage::{Storage, StorageConfig};
-use braid_protocol::domain::{ServerEvent, ToolCallStatus, WorkspaceKind};
+use braid_protocol::domain::{
+    Approval, ApprovalKind, ApprovalRequest, ApprovalStatus, ServerEvent, ToolCallStatus,
+    WorkspaceKind,
+};
 use braid_protocol::rpc::EventEnvelope;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -30,6 +34,31 @@ fn buffer(dir: &Path, thread_id: &str, turn_id: &str) -> ActiveTurnBuffer {
         0,
         BlobStore::new(dir.join("blobs")),
         limits(),
+    )
+}
+
+fn small_limits() -> HotBufferLimits {
+    HotBufferLimits {
+        max_bytes: 8 * KIB,
+        tool_blob_threshold: 4 * KIB,
+        trailing_window_bytes: 2 * KIB,
+        checkpoint_interval_ms: 60_000,
+    }
+}
+
+fn buffer_with(
+    dir: &Path,
+    thread_id: &str,
+    turn_id: &str,
+    base_seq: i64,
+    limits: HotBufferLimits,
+) -> ActiveTurnBuffer {
+    ActiveTurnBuffer::new(
+        thread_id,
+        turn_id,
+        base_seq,
+        BlobStore::new(dir.join("blobs")),
+        limits,
     )
 }
 
@@ -82,6 +111,102 @@ async fn seed_committed_events(storage: &Storage) {
             .await
             .expect("committed event should be inserted");
     }
+}
+
+async fn seed_extra_thread(storage: &Storage, thread_id: &str) {
+    let project_id = storage
+        .read_string_column("SELECT project_id FROM proj_projects LIMIT 1")
+        .await
+        .expect("project should exist")
+        .into_iter()
+        .next()
+        .expect("a seeded project must exist");
+    let workspace_id = storage
+        .read_string_column("SELECT workspace_id FROM proj_workspaces WHERE kind = 'main' LIMIT 1")
+        .await
+        .expect("workspace should exist")
+        .into_iter()
+        .next()
+        .expect("a main workspace must exist");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_threads \
+             (thread_id, project_id, workspace_id, title, status, provider, model, \
+              permission_mode, interaction_mode, updated_at) \
+             VALUES ('{thread_id}', '{project_id}', '{workspace_id}', 'seed', 'active', 'codex', \
+             'gpt-5', 'supervised', 'normal', 1)"
+        ))
+        .await
+        .expect("extra thread row should be inserted");
+}
+
+async fn seed_committed_burst(
+    storage: &Storage,
+    thread_id: &str,
+    count: i64,
+) -> Vec<EventEnvelope> {
+    let stream_id = thread_stream_id(thread_id);
+    let mut events = Vec::with_capacity(count as usize);
+    for seq in 1..=count {
+        let event = ServerEvent::ThreadResyncRequired {
+            thread_id: thread_id.to_owned(),
+        };
+        let payload = serde_json::to_string(&event).expect("event should serialize");
+        storage
+            .execute_write(&format!(
+                "INSERT INTO events \
+                 (seq, event_id, stream_id, event_type, payload_json, created_at) \
+                 VALUES ({seq}, 'burst-{thread_id}-{seq}', '{stream_id}', \
+                 'thread_resync_required', '{payload}', {seq})"
+            ))
+            .await
+            .expect("committed event should be inserted");
+        events.push(EventEnvelope {
+            seq,
+            stream_id: stream_id.clone(),
+            event,
+        });
+    }
+    events
+}
+
+fn pending_approval(thread_id: &str, approval_id: &str) -> Approval {
+    Approval {
+        approval_id: approval_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        turn_id: format!("turn-{approval_id}"),
+        kind: ApprovalKind::ToolApproval,
+        status: ApprovalStatus::Pending,
+        request: ApprovalRequest::default(),
+        decision: None,
+        resolved_by_client: None,
+        created_at: 1,
+        resolved_at: None,
+    }
+}
+
+async fn seed_orphan_approval(storage: &Storage, thread_id: &str) -> String {
+    let turn_id = format!("orphan-turn-{thread_id}");
+    let approval_id = format!("orphan-approval-{thread_id}");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at) \
+             VALUES ('{turn_id}', '{thread_id}', 1, 'waiting_approval', 'codex', 'gpt-5', \
+             '{{}}', 1)"
+        ))
+        .await
+        .expect("unfinished turn should be inserted");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals \
+             (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+             VALUES ('{approval_id}', '{thread_id}', '{turn_id}', 'tool_approval', 'pending', \
+             '{{}}', 1)"
+        ))
+        .await
+        .expect("pending approval should be inserted");
+    approval_id
 }
 
 #[tokio::test]
@@ -217,32 +342,48 @@ async fn reasoning_overflow_is_bounded_too() {
 #[tokio::test]
 async fn checkpoints_are_due_after_five_seconds_and_after_tool_completion() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let interval = limits().checkpoint_interval_ms;
+    let margin: i64 = 100;
+    let created = braid_core::now_ms();
     let mut buf = buffer(dir.path(), "t-1", "turn-1");
 
     assert!(
-        buf.checkpoint_if_due(1_000).await.expect("checkpoint").is_none(),
+        buf.checkpoint_if_due(created + interval - margin)
+            .await
+            .expect("checkpoint")
+            .is_none(),
         "no checkpoint before the interval"
     );
-    match buf.checkpoint_if_due(5_000).await.expect("checkpoint") {
+    let due = created + interval + margin;
+    match buf.checkpoint_if_due(due).await.expect("checkpoint") {
         Some(ServerEvent::Checkpoint { thread_id, turn_id, .. }) => {
             assert_eq!(thread_id, "t-1");
             assert_eq!(turn_id, "turn-1");
         }
-        other => panic!("expected Checkpoint at 5000 ms, got {other:?}"),
+        other => panic!("expected Checkpoint after the interval, got {other:?}"),
     }
     assert!(
-        buf.checkpoint_if_due(5_100).await.expect("checkpoint").is_none(),
+        buf.checkpoint_if_due(due + margin)
+            .await
+            .expect("checkpoint")
+            .is_none(),
         "checkpoints respect the minimum spacing"
     );
 
     buf.tool_started("c", "Bash");
     buf.tool_completed("c", ToolCallStatus::Completed);
     assert!(
-        buf.checkpoint_if_due(5_200).await.expect("checkpoint").is_some(),
+        buf.checkpoint_if_due(due + 2 * margin)
+            .await
+            .expect("checkpoint")
+            .is_some(),
         "checkpoint must be due after a completed tool call"
     );
     assert!(
-        buf.checkpoint_if_due(5_300).await.expect("checkpoint").is_none(),
+        buf.checkpoint_if_due(due + 3 * margin)
+            .await
+            .expect("checkpoint")
+            .is_none(),
         "the tool checkpoint still respects minimum spacing"
     );
 }
@@ -393,4 +534,440 @@ async fn blob_spill_is_content_addressed_and_retrievable() {
         store.get(digest).await.expect("blob should be retrievable"),
         content.as_bytes()
     );
+}
+
+#[tokio::test]
+async fn first_text_delta_does_not_force_a_checkpoint_before_interval() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let limits = HotBufferLimits {
+        checkpoint_interval_ms: 1_000,
+        ..small_limits()
+    };
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, limits);
+    let created_at = braid_core::now_ms();
+
+    buf.push_text("first").await.expect("push should succeed");
+    assert!(
+        buf.checkpoint_if_due(created_at)
+            .await
+            .expect("checkpoint should be observable")
+            .is_none(),
+        "the first delta inside the interval must not force a checkpoint"
+    );
+
+    match buf
+        .checkpoint_if_due(created_at + limits.checkpoint_interval_ms)
+        .await
+        .expect("checkpoint should be observable")
+    {
+        Some(ServerEvent::Checkpoint { .. }) => {}
+        other => panic!("expected a Checkpoint once the interval elapsed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn completed_tool_forces_a_checkpoint_inside_the_interval() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, small_limits());
+    let created_at = braid_core::now_ms();
+
+    buf.tool_started("c", "Bash");
+    buf.push_tool_output("c", "short output")
+        .await
+        .expect("output should be accepted")
+        .expect("tool is registered");
+    buf.tool_completed("c", ToolCallStatus::Completed);
+
+    match buf
+        .checkpoint_if_due(created_at)
+        .await
+        .expect("checkpoint should be observable")
+    {
+        Some(ServerEvent::Checkpoint { .. }) => {}
+        other => panic!("expected a Checkpoint after tool completion, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_progress_summary_reports_sequence_bytes_and_tools() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, small_limits());
+    let created_at = braid_core::now_ms();
+
+    for i in 0..3 {
+        buf.push_text(&format!("delta-{i}"))
+            .await
+            .expect("push should succeed");
+        buf.push_reasoning(&format!("reason-{i}"))
+            .await
+            .expect("push should succeed");
+    }
+    let delta_seq = buf.delta_seq();
+    buf.tool_started("c", "Bash");
+    buf.tool_completed("c", ToolCallStatus::Completed);
+
+    let event = buf
+        .checkpoint_if_due(created_at)
+        .await
+        .expect("checkpoint should be observable")
+        .expect("a completed tool forces a checkpoint");
+    match event {
+        ServerEvent::Checkpoint { progress_summary, .. } => {
+            let summary = progress_summary.expect("progress summary must be present");
+            assert!(!summary.trim().is_empty(), "progress summary must be non-empty");
+            assert!(
+                summary.contains(&delta_seq.to_string()),
+                "progress summary must mention delta sequence {delta_seq}: {summary}"
+            );
+        }
+        other => panic!("expected Checkpoint, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tool_output_above_a_small_threshold_spills_with_head_tail_preview() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let limits = HotBufferLimits {
+        max_bytes: 128 * KIB,
+        tool_blob_threshold: 4 * KIB,
+        trailing_window_bytes: 2 * KIB,
+        checkpoint_interval_ms: 60_000,
+    };
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, limits);
+    let content = format!("{}b", "a".repeat(64 * KIB));
+    buf.tool_started("c", "Bash");
+
+    let event = buf
+        .push_tool_output("c", &content)
+        .await
+        .expect("output should be accepted")
+        .expect("tool is registered");
+    match event {
+        ServerEvent::ToolProgress { progress, .. } => {
+            let digest = progress.blob_sha256.expect("large output must spill");
+            let preview = progress.output_preview.expect("spilled output keeps a preview");
+            assert!(
+                preview.len() < content.len() / 4,
+                "preview must be much smaller than the original output"
+            );
+            assert!(preview.starts_with('a'), "preview must keep the head");
+            assert!(preview.ends_with('b'), "preview must keep the tail");
+            assert_eq!(
+                store.get(&digest).await.expect("blob should be readable"),
+                content.as_bytes(),
+                "blob must hold the complete original output"
+            );
+        }
+        other => panic!("expected ToolProgress, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cumulative_text_spill_reconstructs_full_text_from_blob_and_window() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let limits = small_limits();
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, limits);
+    let chunk = "c".repeat(2 * KIB);
+    let mut pushed = String::new();
+
+    for _ in 0..8 {
+        buf.push_text(&chunk).await.expect("push should succeed");
+        pushed.push_str(&chunk);
+        assert!(
+            buf.approx_bytes() <= limits.max_bytes,
+            "approx_bytes must stay within the configured cap"
+        );
+    }
+
+    let snapshot = buf.snapshot();
+    assert!(
+        snapshot.text.len() <= limits.trailing_window_bytes,
+        "retained window must be at most the configured trailing window"
+    );
+    let digest = snapshot
+        .overflow_blob_sha256
+        .clone()
+        .expect("overflow must spill to a blob");
+    let spilled = store.get(&digest).await.expect("overflow blob should be readable");
+    let mut reconstructed = String::new();
+    reconstructed.push_str(std::str::from_utf8(&spilled).expect("spilled bytes are UTF-8"));
+    reconstructed.push_str(&snapshot.text);
+    assert_eq!(
+        reconstructed, pushed,
+        "spilled prefix plus retained window must equal the pushed text exactly once"
+    );
+}
+
+#[tokio::test]
+async fn terminal_getters_expose_buffered_outputs_and_tool_status() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let limits = HotBufferLimits {
+        max_bytes: 16 * KIB,
+        tool_blob_threshold: 4 * KIB,
+        trailing_window_bytes: 2 * KIB,
+        checkpoint_interval_ms: 60_000,
+    };
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, limits);
+
+    let chunk = "c".repeat(2 * KIB);
+    let mut pushed = String::new();
+    for _ in 0..9 {
+        buf.push_text(&chunk).await.expect("push should succeed");
+        pushed.push_str(&chunk);
+    }
+    buf.push_reasoning("thought").await.expect("push should succeed");
+
+    let big = "t".repeat(16 * KIB);
+    buf.tool_started("c", "Bash");
+    let tool_event = buf
+        .push_tool_output("c", &big)
+        .await
+        .expect("output should be accepted")
+        .expect("tool is registered");
+    let tool_blob = match tool_event {
+        ServerEvent::ToolProgress { progress, .. } => {
+            progress.blob_sha256.expect("tool output must spill")
+        }
+        other => panic!("expected ToolProgress, got {other:?}"),
+    };
+    buf.tool_completed("c", ToolCallStatus::Completed);
+
+    let snapshot = buf.snapshot();
+    assert_eq!(
+        buf.assistant_text(),
+        snapshot.text,
+        "assistant_text() must expose the retained window exactly"
+    );
+    assert!(snapshot.text.len() <= limits.trailing_window_bytes);
+    assert_eq!(buf.reasoning_text(), "thought");
+    assert_eq!(
+        buf.overflow_blob_sha256(),
+        snapshot.overflow_blob_sha256.as_deref()
+    );
+    let overflow = buf
+        .overflow_blob_sha256()
+        .expect("text overflow must be addressable")
+        .to_owned();
+    let spilled = store.get(&overflow).await.expect("overflow blob readable");
+    assert_eq!(
+        format!("{}{}", String::from_utf8(spilled).expect("utf8"), buf.assistant_text()),
+        pushed,
+        "persistable outputs must reconstruct the full answer"
+    );
+
+    let calls = buf.tool_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_call_id, "c");
+    assert_eq!(calls[0].status, ToolCallStatus::Completed);
+    assert_eq!(calls[0].blob_sha256.as_deref(), Some(tool_blob.as_str()));
+    assert_eq!(
+        store.get(&tool_blob).await.expect("tool blob readable"),
+        big.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn snapshot_keeps_the_constructor_base_sequence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 42, small_limits());
+    buf.push_text("hello").await.expect("push should succeed");
+
+    assert_eq!(buf.base_seq(), 42);
+    assert_eq!(buf.snapshot().base_seq, 42);
+}
+
+#[tokio::test]
+async fn subscription_never_delivers_another_threads_stream() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "thread-A").await;
+    seed_committed_burst(&storage, "thread-A", 2).await;
+    let bus = EventBus::new();
+
+    let subscription = bus
+        .open_subscription(&storage, "thread-A", 0)
+        .await
+        .expect("subscription should open");
+    assert_eq!(
+        subscription.thread_id, "thread-A",
+        "subscription must expose its own thread"
+    );
+    let watermark = subscription.committed_seq;
+    assert_eq!(watermark, 2, "committed watermark should come from storage");
+
+    let foreign = EventEnvelope {
+        seq: watermark + 1,
+        stream_id: thread_stream_id("thread-B"),
+        event: ServerEvent::ThreadResyncRequired {
+            thread_id: "thread-B".into(),
+        },
+    };
+    assert!(
+        !subscription.should_deliver(&foreign),
+        "a thread B frame must never be delivered to a thread A subscriber"
+    );
+
+    let own = EventEnvelope {
+        seq: watermark + 1,
+        stream_id: thread_stream_id("thread-A"),
+        event: ServerEvent::ThreadResyncRequired {
+            thread_id: "thread-A".into(),
+        },
+    };
+    assert!(
+        subscription.should_deliver(&own),
+        "a thread A frame above the watermark must be delivered"
+    );
+}
+
+#[tokio::test]
+async fn subscription_approvals_come_from_the_in_memory_mirror() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let bus = EventBus::new();
+    let approval = pending_approval("approval-A", "approval-A-1");
+    let other = pending_approval("approval-B", "approval-B-1");
+    bus.insert_pending_approval(&approval);
+    bus.insert_pending_approval(&other);
+
+    let opened = bus
+        .open_subscription(&storage, "approval-A", 0)
+        .await
+        .expect("subscription should open");
+    assert_eq!(
+        opened.approvals, vec![approval.clone()],
+        "the mirrored pending approval must be in the snapshot"
+    );
+    assert!(
+        !opened.approvals.iter().any(|a| a.thread_id == "approval-B"),
+        "another thread's mirror entry must not leak into this snapshot"
+    );
+
+    bus.remove_pending_approvals("approval-A", &["approval-A-1".to_owned()]);
+    let reopened = bus
+        .open_subscription(&storage, "approval-A", 0)
+        .await
+        .expect("subscription should reopen");
+    assert!(
+        reopened.approvals.is_empty(),
+        "a removed approval must disappear from a new snapshot"
+    );
+    assert_eq!(
+        bus.pending_approvals("approval-B"),
+        vec![other.clone()],
+        "removal on one thread must not touch another thread's mirror"
+    );
+    let other_opened = bus
+        .open_subscription(&storage, "approval-B", 0)
+        .await
+        .expect("other subscription should open");
+    assert_eq!(
+        other_opened.approvals, vec![other],
+        "a thread sees only its own mirrored approvals"
+    );
+}
+
+#[tokio::test]
+async fn subscription_hot_snapshot_carries_the_buffer_base_sequence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base_seq = 137;
+    let mut buf = buffer_with(dir.path(), "hot-base", "turn-base", base_seq, small_limits());
+    buf.push_text("hello").await.expect("push should succeed");
+    let bus = EventBus::new();
+    bus.register_buffer(std::sync::Arc::new(tokio::sync::Mutex::new(buf)));
+
+    let subscription = bus
+        .open_subscription(&storage, "hot-base", 0)
+        .await
+        .expect("subscription should open");
+    let hot = subscription.hot.expect("registered buffer must be snapshotted");
+    assert_eq!(
+        hot.base_seq, base_seq,
+        "the hot snapshot must carry the buffer's base sequence"
+    );
+}
+
+#[tokio::test]
+async fn reconciliation_before_warm_up_leaves_no_orphan_approvals() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "orphan-A").await;
+    seed_extra_thread(&storage, "orphan-B").await;
+    let orphan_a = seed_orphan_approval(&storage, "orphan-A").await;
+    let orphan_b = seed_orphan_approval(&storage, "orphan-B").await;
+    let bus = EventBus::new();
+
+    let report = ActiveRunSupervisor::reconcile_startup(&storage, &bus)
+        .await
+        .expect("startup reconciliation should succeed");
+    assert_eq!(report.turns_interrupted, 2);
+    assert_eq!(report.approvals_cancelled, 2);
+
+    let subscription = bus
+        .open_subscription(&storage, "orphan-A", 0)
+        .await
+        .expect("subscription should open");
+    assert!(
+        !subscription.approvals.iter().any(|a| a.approval_id == orphan_a),
+        "an orphan cancelled during reconciliation must not appear in a snapshot"
+    );
+    assert!(
+        bus.pending_approvals("orphan-A").is_empty(),
+        "the cancelled approval must not be mirrored"
+    );
+    assert!(
+        storage
+            .list_pending_approvals("orphan-A")
+            .await
+            .expect("pending approvals should list")
+            .is_empty(),
+        "reconciliation must cancel the persisted approval"
+    );
+    assert!(
+        bus.pending_approvals("orphan-B").iter().all(|a| a.approval_id != orphan_b),
+        "an unrelated thread's cancelled approval must not be mirrored"
+    );
+    assert!(
+        storage
+            .list_pending_approvals("orphan-B")
+            .await
+            .expect("pending approvals should list")
+            .is_empty(),
+        "the unrelated thread's persisted approval must also be cancelled"
+    );
+}
+
+#[tokio::test]
+async fn lagged_raw_receiver_recovers_by_replaying_all_committed_events() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "thread-resync").await;
+    let published = seed_committed_burst(&storage, "thread-resync", 5).await;
+    let bus = EventBus::with_capacity(2);
+    let mut slow = bus.subscribe_raw();
+
+    for envelope in &published {
+        bus.set_committed_seq("thread-resync", envelope.seq);
+        bus.broadcast(envelope.clone());
+    }
+    assert!(
+        matches!(slow.recv().await, Err(RecvError::Lagged(_))),
+        "a burst beyond broadcast capacity must surface Lagged"
+    );
+
+    let recovered = bus
+        .open_subscription(&storage, "thread-resync", 0)
+        .await
+        .expect("fresh subscription should open");
+    assert_eq!(recovered.committed_seq, 5);
+    assert_eq!(
+        recovered.replay, published,
+        "replay must restore every committed event exactly once and in order"
+    );
+    let seqs: Vec<i64> = recovered.replay.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5], "no gaps, duplicates or reordering");
 }

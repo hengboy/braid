@@ -75,16 +75,20 @@ function handleTurnStart(id) {
 
   if (env.FAKE_CODEX_APPROVAL === "1") {
     pendingApproval = env.FAKE_CODEX_APPROVAL_METHOD || "ExecCommandApproval";
-    const params =
-      pendingApproval === "ExecCommandApproval" || pendingApproval === "ApplyPatchApproval"
-        ? { threadId: THREAD_ID, callId: "call-1", command: ["ls"], cwd: "/tmp" }
-        : {
-            threadId: THREAD_ID,
-            itemId: ITEM_ID,
-            callId: "call-1",
-            command: ["ls"],
-            cwd: "/tmp",
-          };
+    const directMethod =
+      pendingApproval === "ExecCommandApproval" ||
+      pendingApproval === "ApplyPatchApproval" ||
+      pendingApproval === "execCommandApproval" ||
+      pendingApproval === "applyPatchApproval";
+    const params = directMethod
+      ? { threadId: THREAD_ID, callId: "call-1", command: ["ls"], cwd: "/tmp" }
+      : {
+          threadId: THREAD_ID,
+          itemId: ITEM_ID,
+          callId: "call-1",
+          command: ["ls"],
+          cwd: "/tmp",
+        };
     send({ jsonrpc: "2.0", id: 900, method: pendingApproval, params });
     return;
   }
@@ -174,6 +178,14 @@ lines.on("line", (line) => {
       reply(frame.id, {
         thread: { id: THREAD_ID, sessionId: SESSION_ID },
       });
+      break;
+    case "thread/fork":
+      reply(frame.id, {
+        thread: { id: "thread-forked-2", sessionId: "session-forked-2" },
+      });
+      break;
+    case "thread/rollback":
+      reply(frame.id, { rolledBack: true });
       break;
     case "turn/start":
       handleTurnStart(frame.id);

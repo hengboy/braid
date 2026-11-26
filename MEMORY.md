@@ -7,11 +7,11 @@ Braid is a local multi-agent workbench. One Rust host drives installed coding ag
 | Layer | Path | Owns |
 | --- | --- | --- |
 | L1 wire schema | `crates/braid-protocol` | `braid.v1` domain, RPC, HTTP, host and error types; TypeScript export source |
-| L2 host core | `crates/braid-core` | SQLite schema and pools, host identity, credentials, blob store, turn runtime |
-| L3 adapters | `crates/braid-adapters` | Codex `app-server` and Claude Code `stream-json` drivers, provider registry |
-| L4 server | `crates/braid-server` | `axum` router, `/ws/rpc`, `/api`, static hosting, CSWSH and pairing enforcement |
-| L5 entry | `crates/braid-cli` | headless `serve`, `pair` and `auth` commands |
-| L5b desktop shell | `src-tauri` | Tauri 2 window, embedded host process, native IPC, OS keyring credentials |
+| L2 host core | `crates/braid-core` | SQLite schema and pools, host identity, credentials, blob store, host configuration, turn runtime |
+| L3 adapters | `crates/braid-adapters` | Codex `app-server` and Claude Code `stream-json` drivers, staged watchdog and subprocess lifecycle, provider registry |
+| L4 server | `crates/braid-server` | `axum` router, `/ws/rpc`, `/api`, static hosting, dual WebSocket authentication, CSWSH and pairing enforcement |
+| L5 entry | `crates/braid-cli` | headless `serve`, `pair` and `auth` commands, rotating redacted logs |
+| L5b desktop shell | `src-tauri` | Tauri 2 window, embedded host process, native IPC, OS keyring credentials, exit guard and rotating logs |
 | F1 bindings | `packages/protocol-ts` | generated TypeScript declarations |
 | F2 client runtime | `packages/client-runtime` | per-host state store, JSON-RPC client, HTTP client, query keys |
 | F3 platform | `src/platform` | environment boundary: same-origin web adapter, Tauri adapter, endpoint and window contracts |
@@ -33,25 +33,39 @@ Braid is a local multi-agent workbench. One Rust host drives installed coding ag
 - `bash scripts/verify-protocol-ts.sh` regenerates in check mode and fails on any drift, then typechecks the generated package.
 - Wire changes stay additive. Network structs tolerate missing and unknown fields, and enum strings outside the known set deserialize to `Unknown` rather than failing.
 - `PROTOCOL_VERSION` and `MIN_COMPATIBLE_PROTOCOL` are both `1`; `WS_SUBPROTOCOL` is `braid.v1`. Renaming or removing a field requires a protocol version step.
-- `/ws/rpc` echoes only `braid.v1` and carries a device token in `Sec-WebSocket-Protocol` (or a same-origin session cookie); query-string credentials are rejected.
+- `/ws/rpc` authenticates two ways while echoing only `braid.v1`: a device token sent as the RFC 6455 subprotocol `auth.<token>` beside `braid.v1`, or a same-origin `HttpOnly; SameSite=Strict` `braid_session` cookie for paired browsers. Every upgrade needs a matching `Origin` from the allowlist or the request authority; a cross-origin cookie upgrade is refused with `403` and any query string with `401`.
+- `/api` accepts the same credentials as an `Authorization: Bearer` token or the session cookie; an empty `allowed_origins` list never produces `Access-Control-Allow-Origin: *`.
 
 ## Runtime invariants
 
-- A single serial actor owns every persisted state change: one bounded command channel, one SQLite transaction per command covering receipt, events and projections, and publication only after commit.
-- `ActiveRunSupervisor` is at-most-once. Startup reconciliation converts unfinished turns to `interrupted`, cancels pending approvals, holds the thread queue and preserves queued turns before the listener binds; a turn is never replayed automatically.
-- Only short idempotent side effects belong in `outbox_effects`, where `OutboxWorker` claims them under a renewable lease with bounded retries.
-- `ActiveTurnBuffer` caps a turn at 4 MiB, spills tool output above 256 KiB and overflowing text to the blob store, and keeps a 64 KiB trailing window. Subscribers attach their receiver before reading the watermark, hot snapshot and pending approvals.
-- SQLite uses WAL, one writer connection and four readers over the twelve tables of `crates/braid-core/migrations/0001_initial_schema.sql`. Persisted times come from `braid_core::now_ms` in epoch milliseconds; identifiers are UUIDv7.
-- Device tokens are stored only as SHA-256 digests; the ephemeral local token (`BRAID_AUTH_TOKEN`) is compared in constant time and never written. Pairing codes are one-time, valid for five minutes and burned under an advisory file lock plus atomic rename.
-- The default data directory is `~/.braid`; a non-loopback bind requires `--pair` or an explicit credential.
+- A single serial actor owns every persisted state change: one bounded command channel, one SQLite transaction per command covering receipt, events and projections, and publication only after commit. `outbox_effects` rows are enqueued inside that same transaction.
+- `ActiveRunSupervisor` is at-most-once. Startup reconciliation converts unfinished turns to `interrupted`, cancels pending approvals, holds the thread queue and preserves queued turns before the listener binds; a turn is never replayed automatically. The `EventBus` pending-approval mirror is warmed from SQLite only after that reconciliation, so a cancelled approval never reappears in a fresh subscription.
+- Terminal turns persist their outputs: `assistant_message`, `reasoning_summary`, `assistant_blob_sha256` and `tool_calls` are written to `proj_turns` and carried by the committed `turn_completed` (completed) or `turn_updated` (failed, cancelled) event in one transaction. Streaming deltas are never persisted per token.
+- Only short idempotent side effects belong in `outbox_effects`, where `OutboxWorker` claims them under a renewable lease with bounded retries. `Runtime::spawn` starts the outbox worker and a periodic `Storage::maintenance()` loop (`wal_checkpoint(PASSIVE)` plus expired receipt purge); `RuntimeHandle::shutdown` closes tracked provider sessions and stops both loops.
+- `ActiveTurnBuffer` caps a turn at 4 MiB, spills tool output above 256 KiB and assistant text past the cap to the blob store, and keeps a 64 KiB trailing window; a completed turn that overflowed stores an `assistant_blob_sha256` addressing the recomposed complete answer, while a failed, cancelled or auth_required turn keeps the overflow-prefix digest and only the trailing window in `assistant_message`. Subscribers attach their receiver before reading the watermark, hot snapshot and pending approvals.
+- Provider subprocesses run under a four-stage watchdog: `WaitingApproval` never times out, `ToolRunning` gets the longest budget plus a process-liveness check, `Reasoning` gets an extended silence window and `Streaming` the shortest heartbeat. A `stderr` authentication message emits `AuthRequired` and terminates the child, an unexpected stdout close before completion emits `TurnFailed`, `close_session` terminates tracked active or idle sessions, and the idle reaper removes only completed idle subprocesses.
+- `EventBus` subscriptions are thread-scoped: a `Subscription` drops envelopes for another `stream_id`, and registration, `committed_seq`, the hot snapshot and the pending-approval mirror share one in-memory lock with no async work while held. A receiver that falls behind gets `ThreadResyncRequired`.
+- SQLite uses WAL, one writer connection and four readers over the twelve tables of `crates/braid-core/migrations/0001_initial_schema.sql` plus the additive `0002_turn_outputs.sql` columns; `crates/braid-core/build.rs` reruns the build when migrations change. Persisted times come from `braid_core::now_ms` in epoch milliseconds; identifiers are UUIDv7.
+- Device tokens are stored only as SHA-256 digests and resolved on the read pool, so an invalid token never reaches the writer; a valid lookup refreshes `last_used_at` at most once per 60 s, while revocation applies to the next verification. The ephemeral local token (`BRAID_AUTH_TOKEN`) is compared in constant time and never written. Pairing codes are one-time, valid for five minutes and burned under an advisory file lock plus atomic rename.
+- `~/.braid/config.toml` optionally overrides `display_name`, `allowed_origins`, `outbox_poll_interval_ms`, `maintenance_interval_secs`, the three watchdog timeouts and `idle_process_reap_secs`. A missing file or key uses the documented default; malformed TOML, a wrong value type or a zero interval fails startup closed.
+- Runtime state stays under `~/.braid` (`config.toml`, `logs/`, `blobs/` and the database). A non-loopback bind needs `--pair`, a per-run `BRAID_AUTH_TOKEN`, a stored auth secret or an unrevoked device token, so a paired host restarts without re-pairing while a host with no credential and no unrevoked device token refuses to bind.
 
 ## Host entry points
 
 - `crates/braid-cli` (`braid serve|pair|auth`) and `src-tauri` both assemble the same `braid-core` runtime and `braid-server` router; neither reimplements persistence, scheduling or the wire protocol.
-- The desktop shell is `braid-desktop`: `start_local_host` opens the data directory, reconciles crashed turns, binds an ephemeral loopback listener, generates a per-process 256-bit lowercase-hex token and returns a `LocalHostEndpoint` (`host_id`, `ws_url`, `http_url`, `session_token`). The token never touches disk.
+- The desktop shell is `braid-desktop`: `start_local_host` opens the data directory, reconciles crashed turns, binds an ephemeral loopback listener, generates a per-process 256-bit lowercase-hex token and returns a `LocalHostEndpoint` (`host_id`, `ws_url`, `http_url`, `session_token`). The token never touches disk. It loads `~/.braid/config.toml`, injects `KeyringSecretStore` and reports `HostKind::LocalEmbedded`; the headless binary propagates the same configuration and reports `HostKind::RemoteHeadless`.
+- Both entries write every complete log line through one redaction pass into rotating files under `~/.braid/logs/`; the headless host rotates daily and keeps seven files. Raw 64-hex tokens, Base64URL tokens of at least 32 characters, `Authorization`, `Cookie` and `auth.` subprotocol values are masked, while standard hyphenated `8-4-4-4-12` UUIDs and `braid.v1` stay readable.
+- An active turn blocks an unconfirmed desktop exit; an idle host or a confirmed exit calls `RuntimeHandle::shutdown()` before exiting, so background loops stop and tracked subprocess trees terminate. Debug builds also accept the Vite dev origins `http://localhost:5173` and `http://127.0.0.1:5173`.
 - Desktop IPC is limited to four groups: `get_local_host_endpoint`, `pick_directory`/`open_in_external_editor`, `window_control` and `update_tray_badge`; business logic stays behind the HTTP and WebSocket surfaces.
 - Desktop credentials use `keyring-core` with the OS-native store (Apple Keychain, Windows Credential Manager, Linux keyutils); automated tests use the in-memory mock store to avoid keychain prompts.
-- `src-tauri/tauri.conf.json` loads `../dist`; `braid serve --web-dist <dir>` hosts the same bundle. The desktop host allows only the `tauri://localhost` and `http://tauri.localhost` origins.
+- `src-tauri/tauri.conf.json` loads `../dist`; `braid serve --web-dist <dir>` hosts the same bundle. The desktop host allows the `tauri://localhost` and `http://tauri.localhost` origins plus configured and debug-build origins.
+
+## Workbench
+
+- `src/components/ui/*` are `shadcn` Base UI primitives over `@base-ui/react` and `lucide-react`; the theme is Tailwind 4 `@theme` OKLCH tokens in `src/index.css` (`--color-success`, `--color-warning`, `--color-danger`, `--radius-card`). No `ai`, `@ai-sdk/*` or `@vercel/ai` dependency is allowed.
+- `src/app/App.tsx` loads projects and the selected project's threads through TanStack Query (`projectKeys.list`, `threadKeys.list`), merges them with `setProjects`/`setThreads`, and invalidates only after a mutation, never on streaming deltas.
+- The composer persists `followUpBehavior` (`steer` by default, `queue` as the alternative) under the `braid.preferences` `localStorage` key and never stores a token there. `Ctrl/Cmd+Enter` inverts the choice, and a running turn falls back to `queue_after_active` when the provider cannot steer.
+- Thread history renders persisted assistant text, a collapsible reasoning summary, tool calls with blob expansion above 256 KiB, and expansions for both `hot.overflow_blob_sha256` and `turn.assistant_blob_sha256`.
 
 ## Commands
 
@@ -67,14 +81,16 @@ Braid is a local multi-agent workbench. One Rust host drives installed coding ag
 | Frontend tests | `pnpm test` and `pnpm --filter @braid/client-runtime test` |
 | Frontend bundle | `pnpm build` |
 | Types and lint | `pnpm typecheck` and `pnpm lint` |
-| Live CLI acceptance | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-adapters --test live_cli_smoke -- --ignored --nocapture` |
+| Browser E2E | `pnpm build && cargo build -p braid-cli --locked && pnpm test:e2e -- --screenshot-dir <dir>` |
+| Live CLI acceptance (adapters) | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-adapters --test live_cli_smoke -- --ignored --nocapture` |
+| Live CLI acceptance (headless) | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-cli --test e2e_live_cli_smoke -- --ignored --nocapture` |
 
-The live suite requires authenticated `codex` and `claude` binaries; a missing or unauthenticated CLI is a failure, never a skip. CI runs `pnpm test`, `pnpm build`, `biome check`, `cargo test --locked`, the protocol check and the strict layering check.
+`pnpm test:e2e` drives `playwright-core` against a local Google Chrome (`BRAID_CHROME_PATH` or an OS-standard path) and a live `braid serve --bind 127.0.0.1:0 --web-dist dist --pair`, so the built bundle and CLI must exist first; screenshots go to `--screenshot-dir` or `BRAID_E2E_SCREENSHOT_DIR`. It wires a deterministic fake `codex` wrapper onto the child host `PATH` by default, and `BRAID_E2E_LIVE=1` switches to the real CLIs. The live suites require authenticated `codex` and `claude` binaries; a missing or unauthenticated CLI is a failure, never a skip. CI runs `pnpm test`, `pnpm build`, `biome check`, `cargo test --locked`, the desktop shell tests, the protocol check and the strict layering check; the browser E2E gate stays a local real-Chrome check.
 
 ## Conventions
 
 - Rust 2024 edition, MSRV 1.91, workspace dependencies declared once in the root `Cargo.toml`; a new third-party crate is added there and enabled with `workspace = true`.
-- TypeScript is strict ESM managed by pnpm with a workspace catalog; formatting and linting go through Biome.
-- Runtime state stays outside Git under `~/.braid`; only `.ai-workflow/plans/` is ignored workflow state.
+- TypeScript is strict ESM managed by pnpm with `packageManager: pnpm@12.23.0` and one workspace catalog in `pnpm-workspace.yaml`; every frontend dependency references `catalog:`, and formatting and linting go through Biome.
+- Runtime state stays outside Git under `~/.braid` (database, `blobs/`, optional `config.toml`, redacted `logs/`); only `.ai-workflow/plans/` is ignored workflow state.
 - Documentation standards live in `.ai-workflow/AGENTS.md`; decision rationale lives in `.ai-workflow/notes/` and must stay consistent with this file.
 - Every commit message is written in Chinese, including merge commits. The Conventional Commits `type(scope):` prefix stays English while the summary and any body are Chinese, and a merge commit uses a Chinese subject instead of Git's default `Merge branch ...` message. Code identifiers and proper nouns keep their original form.

@@ -5,11 +5,11 @@ use braid_protocol::domain::{
     Turn, TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
-use braid_protocol::host::{HostCapabilities, HostDescriptor};
+use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind, ProviderHealthStatus};
 use braid_protocol::http::ErrorBody;
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, CommandResponse, CommandStatus, RpcErrorResponse, RpcRequest,
-    RpcSuccess,
+    Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams, RpcErrorResponse,
+    RpcRequest, RpcSuccess, TurnHotSnapshot,
 };
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
 
@@ -300,4 +300,221 @@ fn protocol_constants_match_v1_contract() {
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(MIN_COMPATIBLE_PROTOCOL, 1);
     assert_eq!(WS_SUBPROTOCOL, "braid.v1");
+}
+
+// REQ-001 / AC-001: additive braid.v1 fields must stay wire-compatible in both directions.
+#[test]
+fn message_submit_legacy_payload_leaves_mode_selectors_unset() {
+    let params: MessageSubmitParams = serde_json::from_value(json!({
+        "thread_id": "t-14",
+        "message": { "text": "ship it" },
+        "dispatch_mode": "start_immediately",
+        "delivery_intent": "auto"
+    }))
+    .unwrap();
+
+    assert_eq!(params.thread_id, "t-14");
+    assert!(params.permission_mode.is_none());
+    assert!(params.interaction_mode.is_none());
+}
+
+#[test]
+fn legacy_turn_payload_defaults_persisted_outputs() {
+    let turn: Turn = serde_json::from_value(json!({
+        "turn_id": "u-14",
+        "thread_id": "t-14",
+        "status": "completed"
+    }))
+    .unwrap();
+
+    assert!(turn.assistant_message.is_none());
+    assert!(turn.reasoning_summary.is_none());
+    assert!(turn.assistant_blob_sha256.is_none());
+    assert!(turn.checkpoint_id.is_none());
+    assert!(turn.tool_calls.is_empty());
+}
+
+#[test]
+fn hot_snapshot_without_base_seq_starts_at_zero() {
+    let snapshot: TurnHotSnapshot = serde_json::from_value(json!({
+        "turn_id": "u-15",
+        "delta_seq": 12,
+        "text": "partial"
+    }))
+    .unwrap();
+
+    assert_eq!(snapshot.base_seq, 0);
+}
+
+#[test]
+fn checkpoint_without_progress_summary_keeps_event_identity() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "checkpoint",
+        "thread_id": "t-16",
+        "turn_id": "u-16",
+        "checkpoint_id": "cp-16"
+    }))
+    .unwrap();
+
+    match event {
+        ServerEvent::Checkpoint {
+            thread_id,
+            turn_id,
+            checkpoint_id,
+            progress_summary,
+        } => {
+            assert_eq!(thread_id, "t-16");
+            assert_eq!(turn_id, "u-16");
+            assert_eq!(checkpoint_id, "cp-16");
+            assert!(progress_summary.is_none());
+        }
+        other => panic!("expected a checkpoint event, got {:?}", other),
+    }
+}
+
+#[test]
+fn default_message_submit_params_write_null_mode_selectors() {
+    let value = serde_json::to_value(MessageSubmitParams::default()).unwrap();
+
+    assert!(value.get("permission_mode").is_some());
+    assert_eq!(value["permission_mode"], json!(null));
+    assert!(value.get("interaction_mode").is_some());
+    assert_eq!(value["interaction_mode"], json!(null));
+}
+
+#[test]
+fn default_turn_writes_null_persisted_outputs() {
+    let value = serde_json::to_value(Turn::default()).unwrap();
+
+    for field in [
+        "assistant_message",
+        "reasoning_summary",
+        "assistant_blob_sha256",
+        "checkpoint_id",
+    ] {
+        assert!(value.get(field).is_some(), "{field} must appear on the wire");
+        assert_eq!(value[field], json!(null), "{field} must serialize as null");
+    }
+}
+
+#[test]
+fn turn_round_trips_one_tool_call_progress_entry() {
+    let turn: Turn = serde_json::from_value(json!({
+        "turn_id": "u-17",
+        "tool_calls": [{
+            "tool_call_id": "tc-17",
+            "name": "shell",
+            "status": "completed",
+            "output_preview": "ok"
+        }]
+    }))
+    .unwrap();
+
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].tool_call_id, "tc-17");
+    assert_eq!(turn.tool_calls[0].name, "shell");
+
+    let back = serde_json::to_value(&turn).unwrap();
+    assert_eq!(back["tool_calls"][0]["tool_call_id"], json!("tc-17"));
+    assert_eq!(back["tool_calls"][0]["status"], json!("completed"));
+}
+
+#[test]
+fn hot_snapshot_round_trips_nonzero_base_seq() {
+    let snapshot: TurnHotSnapshot = serde_json::from_value(json!({
+        "turn_id": "u-18",
+        "base_seq": 731
+    }))
+    .unwrap();
+
+    assert_eq!(snapshot.base_seq, 731);
+    let back = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(back["base_seq"], json!(731));
+}
+
+#[test]
+fn checkpoint_round_trips_nonempty_progress_summary() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "checkpoint",
+        "thread_id": "t-19",
+        "turn_id": "u-19",
+        "checkpoint_id": "cp-19",
+        "progress_summary": "seq=44; bytes=8192"
+    }))
+    .unwrap();
+
+    let back = serde_json::to_value(&event).unwrap();
+    assert_eq!(back["progress_summary"], json!("seq=44; bytes=8192"));
+}
+
+#[test]
+fn future_event_type_decodes_to_unknown_wire_value() {
+    let event: ServerEvent =
+        serde_json::from_value(json!({ "type": "future_event", "x": 1 })).unwrap();
+    assert_eq!(
+        serde_json::to_value(&event).unwrap(),
+        json!({ "type": "unknown" })
+    );
+}
+
+#[test]
+fn future_command_method_decodes_to_unknown_wire_value() {
+    let command: Command =
+        serde_json::from_value(json!({ "method": "future_cmd", "y": 2 })).unwrap();
+    assert_eq!(
+        serde_json::to_value(&command).unwrap(),
+        json!({ "method": "unknown" })
+    );
+}
+
+#[test]
+fn command_envelope_keeps_command_id_for_unknown_method() {
+    let envelope: CommandEnvelope = serde_json::from_value(json!({
+        "command_id": "cmd-20",
+        "method": "future_cmd",
+        "y": 2
+    }))
+    .unwrap();
+
+    assert_eq!(envelope.command_id, "cmd-20");
+    let back = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(back["command_id"], json!("cmd-20"));
+    assert_eq!(back["method"], json!("unknown"));
+    assert!(back.get("y").is_none());
+}
+
+#[test]
+fn unknown_host_kind_decodes_to_unknown() {
+    let kind: HostKind = serde_json::from_value(json!("orbital")).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn unknown_provider_health_status_decodes_to_unknown() {
+    let status: ProviderHealthStatus = serde_json::from_value(json!("degraded")).unwrap();
+    assert_eq!(serde_json::to_value(&status).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn turn_with_new_fields_and_unknown_extras_still_decodes() {
+    let turn: Turn = serde_json::from_value(json!({
+        "turn_id": "u-21",
+        "assistant_message": "done",
+        "reasoning_summary": "considered alternatives",
+        "assistant_blob_sha256": "sha-21",
+        "checkpoint_id": "cp-21",
+        "tool_calls": [],
+        "future_field": true
+    }))
+    .unwrap();
+
+    assert_eq!(turn.assistant_message.as_deref(), Some("done"));
+    assert_eq!(
+        turn.reasoning_summary.as_deref(),
+        Some("considered alternatives")
+    );
+    assert_eq!(turn.assistant_blob_sha256.as_deref(), Some("sha-21"));
+    assert_eq!(turn.checkpoint_id.as_deref(), Some("cp-21"));
+    let back = serde_json::to_value(&turn).unwrap();
+    assert!(back.get("future_field").is_none());
 }

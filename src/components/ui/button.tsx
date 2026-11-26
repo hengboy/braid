@@ -1,4 +1,5 @@
-import type { ButtonHTMLAttributes } from "react";
+import { Button as BaseButton } from "@base-ui/react/button";
+import type { ComponentProps } from "react";
 import { cn } from "../../lib/utils";
 
 export type ButtonVariant =
@@ -10,25 +11,32 @@ export type ButtonVariant =
 export type ButtonSize = "sm" | "md";
 
 const VARIANTS: Record<ButtonVariant, string> = {
-  default: "bg-blue-600 text-white hover:opacity-90",
-  secondary: "bg-white text-zinc-900 border border-zinc-200 hover:bg-zinc-100",
+  default:
+    "bg-accent text-accent-foreground hover:bg-accent/90 active:bg-accent/80",
+  secondary:
+    "border border-border bg-surface text-foreground hover:bg-surface-muted",
   outline:
-    "border border-zinc-200 bg-transparent text-zinc-900 hover:bg-zinc-100",
-  ghost: "bg-transparent text-zinc-900 hover:bg-zinc-100",
-  danger: "bg-red-600 text-white hover:opacity-90",
+    "border border-border bg-transparent text-foreground hover:bg-surface-muted",
+  ghost: "bg-transparent text-foreground hover:bg-surface-muted",
+  danger:
+    "bg-danger text-accent-foreground hover:bg-danger/90 active:bg-danger/80",
 };
 
 const SIZES: Record<ButtonSize, string> = {
-  sm: "h-7 px-2 text-xs",
-  md: "h-9 px-3 text-sm",
+  sm: "h-7 gap-1 px-2 text-xs",
+  md: "h-9 gap-1.5 px-3 text-sm",
 };
 
-export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
+export type ButtonProps = ComponentProps<typeof BaseButton> & {
   variant?: ButtonVariant;
   size?: ButtonSize;
 };
 
-/** Accessible button primitive with token-driven variants. */
+/**
+ * Accessible button primitive built on the Base UI button. Base UI keeps the
+ * native `<button>` element, focus behavior and disabled semantics, so this
+ * module only owns the token-driven styling.
+ */
 export function Button({
   variant = "default",
   size = "md",
@@ -37,11 +45,11 @@ export function Button({
   ...props
 }: ButtonProps) {
   return (
-    <button
+    <BaseButton
       type={type}
       className={cn(
-        "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors",
-        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600",
+        "inline-flex items-center justify-center rounded-md font-medium transition-colors",
+        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
         "disabled:pointer-events-none disabled:opacity-50",
         VARIANTS[variant],
         SIZES[size],

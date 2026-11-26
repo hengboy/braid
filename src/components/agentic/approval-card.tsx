@@ -11,17 +11,17 @@ export type ApprovalCardProps = {
 export function ApprovalCard({ approval, onRespond }: ApprovalCardProps) {
   const { tool_name: toolName, command } = approval.request;
   return (
-    <Card className="border-amber-300">
+    <Card className="border-warning/60 bg-warning-surface">
       <CardHeader>
         <CardTitle>Approval required</CardTitle>
-        <span className="text-xs text-zinc-500">{approval.kind}</span>
+        <span className="text-xs text-muted-foreground">{approval.kind}</span>
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
         {toolName ? (
-          <p className="text-xs text-zinc-500">Tool: {toolName}</p>
+          <p className="text-xs text-muted-foreground">Tool: {toolName}</p>
         ) : null}
         {command ? (
-          <pre className="overflow-auto rounded-md bg-zinc-100 px-2 py-1 font-mono text-xs text-zinc-900">
+          <pre className="overflow-auto rounded-md bg-surface px-2 py-1 font-mono text-xs text-foreground">
             {command}
           </pre>
         ) : null}

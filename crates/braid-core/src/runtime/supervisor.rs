@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use braid_protocol::domain::{
-    Approval, ApprovalDecision, ApprovalOutcome, ApprovalRequest, ApprovalStatus, ServerEvent,
-    Thread, Turn,
+    Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
+    ServerEvent, Thread, Turn,
 };
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::{Row, Sqlite};
@@ -23,6 +23,7 @@ use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
     NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput, TurnContext,
+    UserInputAnswers,
 };
 use crate::runtime::RuntimeSink;
 use crate::runtime::approval_router::ApprovalRouter;
@@ -130,6 +131,7 @@ impl ActiveRunSupervisor {
             permission_mode: thread.permission_mode,
             interaction_mode: thread.interaction_mode,
             cwd,
+            env: Vec::new(),
         };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
         let handle = match adapter.start_turn(context, events).await {
@@ -163,14 +165,15 @@ impl ActiveRunSupervisor {
         let forward_adapter = adapter;
         let buffer_for_task = buffer;
         let forwarder = tokio::spawn(async move {
+            let mut terminated = false;
             while let Some(event) = received.recv().await {
                 let approval_request = match &event {
-                    NormalizedAgentEvent::ApprovalRequested { request_id, .. } => {
-                        Some(request_id.clone())
-                    }
+                    NormalizedAgentEvent::ApprovalRequested {
+                        request_id, kind, ..
+                    } => Some((request_id.clone(), *kind)),
                     _ => None,
                 };
-                if let Some(request_id) = approval_request {
+                if let Some((request_id, kind)) = approval_request {
                     // Register before forwarding so a decision that arrives while the sink is still
                     // persisting the request is queued instead of lost.
                     let decision = router.register(&request_id);
@@ -178,10 +181,33 @@ impl ActiveRunSupervisor {
                     let adapter = forward_adapter.clone();
                     let handle = forward_handle.clone();
                     tokio::spawn(async move {
-                        if let Ok(decision) = decision.await {
-                            let _ = adapter
-                                .respond_approval(&handle, &request_id, decision)
-                                .await;
+                        let Ok(decision) = decision.await else {
+                            return;
+                        };
+                        // A structured question resumes with the answer the client supplied; every
+                        // other kind resumes with the approve/deny decision itself.
+                        let result = match kind {
+                            ApprovalKind::UserInputQuestion => {
+                                let answer = decision.answer.clone().unwrap_or_default();
+                                adapter
+                                    .respond_user_input(
+                                        &handle,
+                                        &request_id,
+                                        UserInputAnswers {
+                                            answers: vec![answer],
+                                        },
+                                    )
+                                    .await
+                            }
+                            _ => adapter.respond_approval(&handle, &request_id, decision).await,
+                        };
+                        if let Err(error) = result {
+                            tracing::warn!(
+                                %request_id,
+                                kind = kind.as_str(),
+                                %error,
+                                "delivering a resolved approval to the provider failed"
+                            );
                         }
                     });
                     continue;
@@ -194,12 +220,18 @@ impl ActiveRunSupervisor {
                 );
                 sink.agent_event(forward_turn.clone(), event).await;
                 if terminal {
+                    terminated = true;
                     break;
                 }
             }
-            if let Some(current) = bus.buffer_for(&forward_thread) {
-                if Arc::ptr_eq(&current, &buffer_for_task) {
-                    bus.remove_buffer(&forward_thread);
+            // A terminal event is persisted together with the buffer contents it describes, so the
+            // runtime releases that buffer after its own transaction commits. Only a stream that
+            // ends without a terminal event has nobody else to release it.
+            if !terminated {
+                if let Some(current) = bus.buffer_for(&forward_thread) {
+                    if Arc::ptr_eq(&current, &buffer_for_task) {
+                        bus.remove_buffer(&forward_thread);
+                    }
                 }
             }
             lock(&runs).remove(&forward_turn);
@@ -238,7 +270,10 @@ impl ActiveRunSupervisor {
         lock(&self.runs).contains_key(turn_id)
     }
 
-    /// Cancel every supervised turn and stop forwarding their events.
+    /// Cancel every supervised turn, close its provider session and stop forwarding events.
+    ///
+    /// Cancellation runs first so the adapter reaps the child process while its session bookkeeping
+    /// still exists; closing afterwards releases sessions that would otherwise outlive the runtime.
     pub async fn shutdown(&self) {
         let runs: Vec<ActiveRun> = {
             let mut map = lock(&self.runs);
@@ -246,6 +281,9 @@ impl ActiveRunSupervisor {
         };
         for run in runs {
             let _ = run.adapter.cancel(&run.handle).await;
+            if let Some(session_id) = run.handle.provider_session_id.as_deref() {
+                let _ = run.adapter.close_session(session_id).await;
+            }
             if let Some(forwarder) = run.forwarder {
                 forwarder.abort();
             }
@@ -386,6 +424,9 @@ impl ActiveRunSupervisor {
             bus.set_committed_seq(&thread_id, envelope.seq);
             bus.broadcast(envelope);
         }
+        // The mirror is warmed only after the cancellations above are durable and published, so an
+        // approval reconciled away here can never be mirrored back into a fresh subscription.
+        bus.warm_pending_approvals(storage).await?;
 
         Ok(ReconcileReport {
             turns_interrupted,

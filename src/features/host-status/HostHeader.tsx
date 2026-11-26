@@ -29,10 +29,10 @@ export function HostHeader({ descriptor }: HostHeaderProps) {
     providers.every((provider) => provider.health.status === "ready");
 
   return (
-    <header className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 bg-white px-4 py-2">
+    <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface px-4 py-2">
       <div className="flex items-center gap-2">
         <span className="text-base font-semibold tracking-tight">Braid</span>
-        <span className="text-xs text-zinc-500">
+        <span className="text-xs text-muted-foreground">
           {descriptor ? descriptor.display_name : "Connecting…"}
         </span>
         {descriptor ? (
@@ -64,11 +64,11 @@ export function HostHeader({ descriptor }: HostHeaderProps) {
                     : "bg-warning",
                 )}
               />
-              <span className="font-medium text-zinc-900">
+              <span className="font-medium text-foreground">
                 {provider.display_name}
               </span>
               {provider.health.status !== "ready" ? (
-                <span className="text-zinc-500">
+                <span className="text-muted-foreground">
                   {healthLabel(provider.health.status)}
                 </span>
               ) : null}

@@ -1,11 +1,14 @@
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use braid_core::blob_store::BlobStore;
 use braid_core::now_ms;
-use braid_core::ports::{NormalizedAgentEvent, ProviderRegistry, SteerInput, TurnContext};
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
+    TurnContext, TurnHandle, UserInputAnswers,
+};
 use braid_core::runtime::dispatch_policy::{decide, ActiveTurn, DispatchDecision, DispatchRequest};
 use braid_core::runtime::event_bus::EventBus;
 use braid_core::runtime::supervisor::{ActiveRunSupervisor, ReconcileReport};
@@ -16,13 +19,16 @@ use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
     DispatchMode, DeliveryIntent, InteractionMode, PermissionMode, ServerEvent, ThreadStatus,
-    TurnStatus, UserMessage,
+    ToolCallStatus, TurnStatus, UserMessage,
 };
-use braid_protocol::host::ProviderCapabilities;
+use braid_protocol::host::{
+    ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
+};
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams, ThreadCreateParams,
 };
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 fn config(dir: &Path) -> StorageConfig {
     StorageConfig {
@@ -59,14 +65,30 @@ fn envelope(command_id: &str, command: Command) -> CommandEnvelope {
     }
 }
 
-async fn runtime(dir: &Path, providers: Vec<Arc<MockProvider>>) -> (Storage, RuntimeHandle) {
+fn fast_runtime_config() -> RuntimeConfig {
+    RuntimeConfig {
+        outbox_poll_interval: Duration::from_millis(20),
+        maintenance_interval: Duration::from_millis(50),
+        ..RuntimeConfig::default()
+    }
+}
+
+async fn runtime_with_config(
+    dir: &Path,
+    providers: Vec<Arc<MockProvider>>,
+    config: RuntimeConfig,
+) -> (Storage, RuntimeHandle) {
     let storage = open_storage(dir).await;
     let blobs = BlobStore::new(dir.join("blobs"));
     let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(providers));
-    let handle = Runtime::spawn(storage.clone(), registry, blobs, RuntimeConfig::default())
+    let handle = Runtime::spawn(storage.clone(), registry, blobs, config)
         .await
         .expect("runtime should spawn");
     (storage, handle)
+}
+
+async fn runtime(dir: &Path, providers: Vec<Arc<MockProvider>>) -> (Storage, RuntimeHandle) {
+    runtime_with_config(dir, providers, RuntimeConfig::default()).await
 }
 
 async fn wait_until<F, Fut>(mut predicate: F) -> bool
@@ -127,6 +149,8 @@ fn message(
     dispatch_mode: DispatchMode,
     delivery_intent: DeliveryIntent,
     provider: Option<&str>,
+    permission_override: Option<PermissionMode>,
+    interaction_override: Option<InteractionMode>,
 ) -> Command {
     Command::MessageSubmit(MessageSubmitParams {
         thread_id: thread_id.to_owned(),
@@ -139,6 +163,8 @@ fn message(
         provider: provider.map(str::to_owned),
         model: None,
         reasoning_effort: None,
+        permission_mode: permission_override,
+        interaction_mode: interaction_override,
     })
 }
 
@@ -181,12 +207,28 @@ struct Rig {
 
 impl Rig {
     async fn new(capabilities: ProviderCapabilities, script: Option<MockTurnScript>) -> Self {
+        Self::new_with_config(capabilities, script, RuntimeConfig::default()).await
+    }
+
+    async fn new_background(
+        capabilities: ProviderCapabilities,
+        script: Option<MockTurnScript>,
+    ) -> Self {
+        Self::new_with_config(capabilities, script, fast_runtime_config()).await
+    }
+
+    async fn new_with_config(
+        capabilities: ProviderCapabilities,
+        script: Option<MockTurnScript>,
+        config: RuntimeConfig,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let provider = Arc::new(MockProvider::new("codex", capabilities));
         if let Some(script) = script {
             provider.queue_turn(script);
         }
-        let (storage, handle) = runtime(dir.path(), vec![provider.clone()]).await;
+        let (storage, handle) =
+            runtime_with_config(dir.path(), vec![provider.clone()], config).await;
         let pid = project(&storage).await;
         let tid = create_thread(
             &handle,
@@ -219,7 +261,7 @@ impl Rig {
         intent: DeliveryIntent,
         provider: Option<&str>,
     ) -> CommandResponse {
-        self.submit(id, message(&self.tid, text, mode, intent, provider))
+        self.submit(id, message(&self.tid, text, mode, intent, provider, None, None))
             .await
     }
 
@@ -375,9 +417,22 @@ async fn idle_message_starts_immediately() {
 
 #[tokio::test]
 async fn race_a_auto_prefers_steering_when_active() {
-    let rig = Rig::new(caps(true, true, true), Some(gated())).await;
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    })).await;
     let first = rig.send("m-1", "first").await;
     assert!(rig.active(first.data["turn_id"].as_str().expect("turn id")).await);
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    rig.provider.release_start();
+    let wait_storage = rig.storage.clone();
+    assert!(wait_until(move || {
+        let storage = wait_storage.clone();
+        let id = first_id.clone();
+        async move { turn_status(&storage, &id).await == Some(TurnStatus::Running) }
+    })
+    .await);
     let second = rig.send("m-2", "steer me").await;
     assert_eq!(second.data["dispatch"], "steer_active");
     assert_eq!(rig.storage.list_turns(&rig.tid).await.expect("turns").len(), 1);
@@ -461,7 +516,7 @@ async fn slash_commands_and_provider_switches_force_queue() {
     let pid = project(&storage).await;
     let tid = create_thread(&handle, "thread-create-slash", &pid, "codex", PermissionMode::Supervised, InteractionMode::Normal).await;
     let submit = |id: &str, text: &str, provider: Option<&str>| {
-        handle.submit(envelope(id, message(&tid, text, DispatchMode::StartImmediately, DeliveryIntent::Auto, provider)))
+        handle.submit(envelope(id, message(&tid, text, DispatchMode::StartImmediately, DeliveryIntent::Auto, provider, None, None)))
     };
     let first = submit("m-1", "first", None).await.expect("first submit");
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
@@ -736,7 +791,7 @@ async fn modes_propagate_orthogonally() {
         let stored = storage.get_thread(&tid).await.expect("thread").expect("exists");
         assert_eq!(&stored.permission_mode, permission);
         assert_eq!(&stored.interaction_mode, interaction);
-        handle.submit(envelope(&format!("m-{index}"), message(&tid, "go", DispatchMode::StartImmediately, DeliveryIntent::Auto, None))).await.expect("submit");
+        handle.submit(envelope(&format!("m-{index}"), message(&tid, "go", DispatchMode::StartImmediately, DeliveryIntent::Auto, None, None, None))).await.expect("submit");
         assert!(wait_until(|| {
             let provider = provider.clone();
             async move { provider.contexts().len() > index }
@@ -797,6 +852,7 @@ async fn supervised_tool_request_pends_until_approval() {
         thread_id: rig.tid.clone(),
         approval_id: approval.approval_id.clone(),
         decision: decision(ApprovalOutcome::Approved),
+        client_id: None,
     }).await;
     assert_eq!(responded.data["status"], "approved");
     assert_eq!(responded.data["already_resolved"], false);
@@ -836,11 +892,13 @@ async fn concurrent_approval_responses_apply_once() {
             thread_id: rig.tid.clone(),
             approval_id: approval_id.clone(),
             decision: decision(ApprovalOutcome::Approved),
+            client_id: None,
         }),
         rig.submit("deny-1", Command::ApprovalRespond {
             thread_id: rig.tid.clone(),
             approval_id: approval_id.clone(),
             decision: decision(ApprovalOutcome::Denied),
+            client_id: None,
         })
     );
     let statuses = [approve.status, deny.status];
@@ -889,5 +947,1948 @@ async fn empty_prompt_is_rejected_with_validation_error() {
     );
     assert!(rig.storage.list_turns(&rig.tid).await.expect("turns").is_empty());
     assert_eq!(rig.provider.start_calls(), 0);
+    rig.handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: an interaction-only override persists plan and leaves supervised intact.
+#[tokio::test]
+async fn plan_interaction_override_preserves_supervised_permission_and_reaches_provider() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let response = rig
+        .submit(
+            "mode-plan-only",
+            message(
+                &rig.tid,
+                "draft a plan",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                Some(InteractionMode::Plan),
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let stored = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(stored.permission_mode, PermissionMode::Supervised);
+    assert_eq!(stored.interaction_mode, InteractionMode::Plan);
+
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events.iter().any(|entry| matches!(
+            &entry.event,
+            ServerEvent::ThreadUpdated { thread }
+                if thread.permission_mode == PermissionMode::Supervised
+                    && thread.interaction_mode == InteractionMode::Plan
+        )),
+        "a thread update carrying plan and supervised must be emitted"
+    );
+
+    assert!(wait_until(|| {
+        let provider = rig.provider.clone();
+        async move { provider.contexts().len() >= 1 }
+    })
+    .await);
+    let contexts: Vec<TurnContext> = rig.provider.contexts();
+    let context = contexts.last().expect("turn context");
+    assert_eq!(context.permission_mode, PermissionMode::Supervised);
+    assert_eq!(context.interaction_mode, InteractionMode::Plan);
+    rig.handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: a permission-only override persists full access and leaves normal intact.
+#[tokio::test]
+async fn full_access_override_preserves_normal_interaction_and_reaches_provider() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let response = rig
+        .submit(
+            "mode-permission-only",
+            message(
+                &rig.tid,
+                "run it directly",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                Some(PermissionMode::FullAccess),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let stored = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(stored.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(stored.interaction_mode, InteractionMode::Normal);
+
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events.iter().any(|entry| matches!(
+            &entry.event,
+            ServerEvent::ThreadUpdated { thread }
+                if thread.permission_mode == PermissionMode::FullAccess
+                    && thread.interaction_mode == InteractionMode::Normal
+        )),
+        "a thread update carrying full access and normal must be emitted"
+    );
+
+    assert!(wait_until(|| {
+        let provider = rig.provider.clone();
+        async move { provider.contexts().len() >= 1 }
+    })
+    .await);
+    let contexts: Vec<TurnContext> = rig.provider.contexts();
+    let context = contexts.last().expect("turn context");
+    assert_eq!(context.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(context.interaction_mode, InteractionMode::Normal);
+    rig.handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: switching provider drops the stale session and closes it on the old adapter.
+#[tokio::test]
+async fn provider_switch_clears_stale_session_id_and_closes_prior_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let alpha = Arc::new(MockProvider::new("alpha", caps(true, true, true)));
+    let beta = Arc::new(MockProvider::new("beta", caps(true, true, true)));
+    alpha.queue_turn(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    beta.queue_turn(gated());
+    let (storage, handle) = runtime(dir.path(), vec![alpha.clone(), beta.clone()]).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "switch-thread-create",
+        &pid,
+        "alpha",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+
+    let first = handle
+        .submit(envelope(
+            "switch-first",
+            message(
+                &tid,
+                "first turn",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    alpha.release_start();
+    let storage_for_session = storage.clone();
+    let tid_for_session = tid.clone();
+    assert!(wait_until(move || {
+        let storage = storage_for_session.clone();
+        let tid = tid_for_session.clone();
+        async move {
+            storage
+                .get_thread(&tid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|thread| thread.provider_session_id)
+                .is_some()
+        }
+    })
+    .await);
+    let prior_session = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists")
+        .provider_session_id
+        .expect("first turn established a provider session");
+
+    let switched = handle
+        .submit(envelope(
+            "switch-second",
+            message(
+                &tid,
+                "resume on beta",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                Some("beta"),
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("switch submit");
+    assert_eq!(switched.data["dispatch"], "queue_after_active");
+    let cancelled = handle
+        .submit(envelope(
+            "switch-release",
+            Command::TurnCancel {
+                thread_id: tid.clone(),
+                turn_id: first_id,
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("cancel first turn");
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+
+    assert!(wait_until(|| {
+        let beta = beta.clone();
+        async move { beta.start_calls() >= 1 }
+    })
+    .await);
+    let after_switch = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        after_switch.provider_session_id, None,
+        "a switched thread must not carry the replaced provider's session"
+    );
+    assert_eq!(
+        alpha.close_session_calls(),
+        vec![prior_session],
+        "the replaced provider must close exactly its prior session"
+    );
+    handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: shutdown closes an active session and closes nothing when idle.
+#[tokio::test]
+async fn shutdown_closes_active_session_and_idle_shutdown_closes_nothing() {
+    let active = Rig::new(caps(true, true, true), Some(gated())).await;
+    let submitted = active.send("shutdown-first", "hold this turn").await;
+    let turn_id = submitted.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(active.active(&turn_id).await);
+    let session_id = format!("mock-session-{turn_id}");
+    active.handle.shutdown().await;
+    assert_eq!(active.provider.close_session_calls(), vec![session_id]);
+
+    let idle = Rig::new(caps(true, true, true), None).await;
+    idle.handle.shutdown().await;
+    assert!(idle.provider.close_session_calls().is_empty());
+}
+
+// A fresh turn exposes per-session environment through the provider context.
+#[tokio::test]
+async fn fresh_turn_context_has_empty_session_environment() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let submitted = rig.send("env-fresh", "hello").await;
+    let turn_id = submitted.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Completed).await);
+    let contexts: Vec<TurnContext> = rig.provider.contexts();
+    let context = contexts.last().expect("turn context");
+    assert!(
+        context.env.is_empty(),
+        "a fresh turn must start with no session-specific environment"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-005(c): a submission made while a real cancellation is in flight must be forced into the
+// queue, not steered into or started alongside the stopping turn.
+#[tokio::test]
+async fn stopping_teardown_forces_queued_submission_end_to_end() {
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        gate_cancel: true,
+        ..Default::default()
+    })).await;
+    let first = rig.send("stop-first", "hold this turn").await;
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.active(&first_id).await);
+    rig.provider.release_start();
+    assert!(rig.status(&first_id, TurnStatus::Running).await);
+
+    let handle = rig.handle.clone();
+    let cancel_thread = rig.tid.clone();
+    let cancel_turn = first_id.clone();
+    let cancel_task = tokio::spawn(async move {
+        handle
+            .submit(envelope(
+                "stop-cancel",
+                Command::TurnCancel {
+                    thread_id: cancel_thread,
+                    turn_id: cancel_turn,
+                    hold_queue: false,
+                },
+            ))
+            .await
+            .expect("cancel submit")
+    });
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            async move { provider.cancel_calls() >= 1 }
+        })
+        .await,
+        "the provider cancel must be in flight"
+    );
+
+    let cancel_response = cancel_task.await.expect("cancel task join");
+    assert_eq!(cancel_response.status, CommandStatus::Accepted);
+
+    let handle = rig.handle.clone();
+    let submit_thread = rig.tid.clone();
+    let submit_task = tokio::spawn(async move {
+        handle
+            .submit(envelope(
+                "stop-during-teardown",
+                message(
+                    &submit_thread,
+                    "during teardown",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .await
+            .expect("message submit")
+    });
+    let response = submit_task.await.expect("submit task join");
+    assert_eq!(
+        response.data["dispatch"], "queue_after_active",
+        "a submission during stopping teardown must be forced into the queue"
+    );
+    let queued_id = response.data["queued_turn_id"]
+        .as_str()
+        .expect("queued turn id")
+        .to_owned();
+    let queued = rig
+        .storage
+        .get_turn(&queued_id)
+        .await
+        .expect("queued lookup")
+        .expect("queued turn exists");
+    assert_eq!(queued.status, TurnStatus::Queued);
+    assert_eq!(queued.user_message.text, "during teardown");
+    assert!(queued.steer_when_ready_turn_id.is_none());
+    assert_eq!(rig.provider.start_calls(), 1, "no turn may start during teardown");
+
+    rig.provider.release_cancel();
+    assert!(rig.status(&first_id, TurnStatus::Cancelled).await);
+    rig.handle.shutdown().await;
+}
+
+// AC-005(d): auto delivery against a preparing, steering-capable turn stages until ready.
+#[tokio::test]
+async fn auto_delivery_against_preparing_turn_stages_in_policy() {
+    let preparing = ActiveTurn {
+        turn_id: "turn-preparing".to_owned(),
+        status: TurnStatus::Preparing,
+        provider: "codex".to_owned(),
+        stopping: false,
+    };
+    let request = DispatchRequest {
+        requested: DispatchMode::StartImmediately,
+        intent: DeliveryIntent::Auto,
+        provider: None,
+        text: "auto message".to_owned(),
+    };
+    assert_eq!(
+        decide(Some(&preparing), &caps(true, true, true), &request, "codex"),
+        DispatchDecision::StageForReady {
+            target_turn_id: "turn-preparing".to_owned(),
+        },
+        "start_immediately + auto against a preparing turn must stage, not steer early"
+    );
+}
+
+#[tokio::test]
+async fn auto_delivery_against_preparing_turn_stages_and_steers_when_ready() {
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    })).await;
+    let first = rig.send("auto-first", "target turn").await;
+    let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&target_id, TurnStatus::Preparing).await);
+
+    let staged = rig.send("auto-staged", "stage auto").await;
+    assert_eq!(
+        staged.data["dispatch"], "stage_for_ready",
+        "auto delivery against a preparing turn must stage rather than steer early"
+    );
+    let staged_id = staged.data["queued_turn_id"]
+        .as_str()
+        .expect("staged turn id")
+        .to_owned();
+    let staged_row = rig
+        .storage
+        .get_turn(&staged_id)
+        .await
+        .expect("staged lookup")
+        .expect("staged turn exists");
+    assert_eq!(staged_row.status, TurnStatus::Queued);
+    assert_eq!(
+        staged_row.steer_when_ready_turn_id.as_deref(),
+        Some(target_id.as_str())
+    );
+
+    rig.provider.release_start();
+    assert!(rig.status(&target_id, TurnStatus::Running).await);
+    assert!(rig.steered("stage auto").await);
+    let after = rig
+        .storage
+        .get_turn(&staged_id)
+        .await
+        .expect("staged lookup after ready")
+        .expect("staged turn exists");
+    assert!(after.steer_when_ready_turn_id.is_none());
+    assert_ne!(after.status, TurnStatus::Queued);
+    rig.handle.shutdown().await;
+}
+
+// AC-005(e): only the first of several staged messages joins the ready turn; the rest become
+// ordinary ordered queued turns with no dangling stage marker.
+#[tokio::test]
+async fn multiple_staged_steers_converge_to_one_steer_and_one_ordered_queued_turn() {
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    })).await;
+    let first = rig.send("multi-first", "target turn").await;
+    let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&target_id, TurnStatus::Preparing).await);
+
+    let a = rig.steer("multi-stage-a", "first staged").await;
+    let b = rig.steer("multi-stage-b", "second staged").await;
+    assert_eq!(a.data["dispatch"], "stage_for_ready");
+    assert_eq!(b.data["dispatch"], "stage_for_ready");
+    let a_id = a.data["queued_turn_id"].as_str().expect("id").to_owned();
+    let b_id = b.data["queued_turn_id"].as_str().expect("id").to_owned();
+
+    rig.provider.release_start();
+    assert!(rig.status(&target_id, TurnStatus::Running).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let inputs = rig.provider.steer_inputs();
+    assert_eq!(
+        inputs.len(),
+        1,
+        "exactly one staged message may be steered into the ready turn"
+    );
+    assert_eq!(inputs[0].text, "first staged");
+
+    let turns = rig.storage.list_turns(&rig.tid).await.expect("turns after ready");
+    let a_after = turns.iter().find(|turn| turn.turn_id == a_id).expect("first staged after");
+    let b_after = turns.iter().find(|turn| turn.turn_id == b_id).expect("second staged after");
+    assert!(a_after.steer_when_ready_turn_id.is_none());
+    assert_ne!(a_after.status, TurnStatus::Queued);
+    assert_eq!(
+        b_after.status, TurnStatus::Queued,
+        "the second staged message must become an ordinary queued turn"
+    );
+    assert!(b_after.steer_when_ready_turn_id.is_none());
+    let position = b_after.queue_position.expect("monotonic queue position");
+    let max_other = turns
+        .iter()
+        .filter(|turn| turn.turn_id != b_id && turn.status == TurnStatus::Queued)
+        .filter_map(|turn| turn.queue_position)
+        .max()
+        .unwrap_or(0);
+    assert!(position > max_other, "the demoted turn must sort after existing queued turns");
+    let orphaned = turns
+        .iter()
+        .filter(|turn| turn.steer_when_ready_turn_id.as_deref() == Some(target_id.as_str()))
+        .count();
+    assert_eq!(orphaned, 0, "no staged row may be left orphaned");
+    rig.handle.shutdown().await;
+}
+
+// AC-005(e): when the staged target completes, the demoted second message must dequeue on its own
+// instead of remaining queued forever with a dangling stage marker. The mock always reports
+// TurnStarted before TurnCompleted, so the drivable ending is ready-then-complete.
+#[tokio::test]
+async fn demoted_second_staged_message_starts_after_target_completes() {
+    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
+        gate_start: true,
+        ..Default::default()
+    })).await;
+    let first = rig.send("complete-first", "target turn").await;
+    let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&target_id, TurnStatus::Preparing).await);
+
+    let a = rig.steer("complete-stage-a", "first staged").await;
+    let b = rig.steer("complete-stage-b", "second staged").await;
+    assert_eq!(a.data["dispatch"], "stage_for_ready");
+    assert_eq!(b.data["dispatch"], "stage_for_ready");
+    let b_id = b.data["queued_turn_id"].as_str().expect("id").to_owned();
+
+    rig.provider.release_start();
+    assert!(rig.status(&target_id, TurnStatus::Completed).await);
+    assert!(
+        rig.start_calls(2).await,
+        "the demoted second staged message must start as its own turn"
+    );
+    let second = rig
+        .storage
+        .get_turn(&b_id)
+        .await
+        .expect("second lookup")
+        .expect("second turn exists");
+    assert!(matches!(
+        second.status,
+        TurnStatus::Preparing | TurnStatus::Running | TurnStatus::Completed
+    ));
+    assert!(second.steer_when_ready_turn_id.is_none());
+    assert_eq!(second.user_message.text, "second staged");
+    let orphaned = rig
+        .storage
+        .list_turns(&rig.tid)
+        .await
+        .expect("turns")
+        .iter()
+        .any(|turn| turn.steer_when_ready_turn_id.as_deref() == Some(target_id.as_str()));
+    assert!(!orphaned, "no staged row may retain a dangling marker");
+    rig.handle.shutdown().await;
+}
+
+// Test-local adapter double: question answers and tool decisions are recorded separately, so a
+// tool-approval response can never be mistaken for an answer to a structured question.
+#[derive(Default)]
+struct RecordedResponses {
+    user_inputs: Vec<(String, UserInputAnswers)>,
+    tool_decisions: Vec<(String, ApprovalDecision)>,
+}
+
+struct RecordingProvider {
+    inner: Arc<MockProvider>,
+    recorded: Mutex<RecordedResponses>,
+}
+
+impl RecordingProvider {
+    fn new(capabilities: ProviderCapabilities) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(MockProvider::new("codex", capabilities)),
+            recorded: Mutex::new(RecordedResponses::default()),
+        })
+    }
+
+    fn inner(&self) -> &Arc<MockProvider> {
+        &self.inner
+    }
+
+    fn user_input_answers(&self) -> Vec<(String, UserInputAnswers)> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .user_inputs
+            .clone()
+    }
+
+    fn tool_decisions(&self) -> Vec<(String, ApprovalDecision)> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .tool_decisions
+            .clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderAdapter for RecordingProvider {
+    fn provider_id(&self) -> &'static str {
+        self.inner.provider_id()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        self.inner.probe_health().await
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        self.inner.list_models().await
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        self.inner.start_turn(ctx, tx).await
+    }
+
+    async fn steer_turn(
+        &self,
+        handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        self.inner.steer_turn(handle, input).await
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        self.inner.cancel(handle).await
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .tool_decisions
+            .push((request_id.to_owned(), decision.clone()));
+        self.inner.respond_approval(handle, request_id, decision).await
+    }
+
+    async fn respond_user_input(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .user_inputs
+            .push((request_id.to_owned(), answers.clone()));
+        // The scripted turn waits on the mock's generic approval wake-up. Release it without
+        // recording a tool decision, so the two provider response paths stay distinguishable.
+        self.inner
+            .respond_approval(handle, request_id, decision(ApprovalOutcome::Approved))
+            .await?;
+        self.inner.respond_user_input(handle, request_id, answers).await
+    }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        self.inner.fork_session(session_id).await
+    }
+
+    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
+        self.inner.rewind(session_id, checkpoint_id).await
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        self.inner.close_session(session_id).await
+    }
+}
+
+struct RecordingRegistry {
+    provider: Arc<RecordingProvider>,
+}
+
+impl ProviderRegistry for RecordingRegistry {
+    fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        (provider_id == self.provider.provider_id())
+            .then(|| self.provider.clone() as Arc<dyn ProviderAdapter>)
+    }
+
+    fn summaries(&self) -> Vec<ProviderSummary> {
+        Vec::new()
+    }
+}
+
+struct QuestionRig {
+    _dir: tempfile::TempDir,
+    storage: Storage,
+    handle: RuntimeHandle,
+    provider: Arc<RecordingProvider>,
+    tid: String,
+}
+
+impl QuestionRig {
+    async fn new(script: MockTurnScript) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let provider = RecordingProvider::new(supervised_caps());
+        provider.inner().queue_turn(script);
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(RecordingRegistry {
+            provider: provider.clone(),
+        });
+        let storage = open_storage(dir.path()).await;
+        let blobs = BlobStore::new(dir.path().join("blobs"));
+        let handle = Runtime::spawn(storage.clone(), registry, blobs, RuntimeConfig::default())
+            .await
+            .expect("runtime should spawn");
+        let pid = project(&storage).await;
+        let tid = create_thread(
+            &handle,
+            "question-thread-create",
+            &pid,
+            "codex",
+            PermissionMode::Supervised,
+            InteractionMode::Normal,
+        )
+        .await;
+        Self {
+            _dir: dir,
+            storage,
+            handle,
+            provider,
+            tid,
+        }
+    }
+
+    async fn submit(&self, id: &str, command: Command) -> CommandResponse {
+        self.handle
+            .submit(envelope(id, command))
+            .await
+            .expect("submit")
+    }
+
+    async fn send(&self, id: &str) -> CommandResponse {
+        self.submit(
+            id,
+            message(
+                &self.tid,
+                "choose an option",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+    }
+
+    async fn wait_for_pending(&self) -> Approval {
+        let storage = self.storage.clone();
+        let tid = self.tid.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                async move { pending_approvals(&storage, &tid).await.len() == 1 }
+            })
+            .await,
+            "one approval should pend"
+        );
+        pending_approvals(&self.storage, &self.tid).await.remove(0)
+    }
+
+    async fn wait_for_completion(&self, turn_id: &str) {
+        let storage = self.storage.clone();
+        let turn_id = turn_id.to_owned();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed) }
+            })
+            .await,
+            "turn should complete after resolution"
+        );
+    }
+}
+
+fn question_script() -> MockTurnScript {
+    MockTurnScript {
+        events: vec![NormalizedAgentEvent::ApprovalRequested {
+            request_id: "question-1".to_owned(),
+            kind: ApprovalKind::UserInputQuestion,
+            request: ApprovalRequest {
+                tool_name: None,
+                command: None,
+                payload: json!({"questions": [{"id": "choose", "options": ["option-a", "option-b"]}]}),
+            },
+        }],
+        await_approval: true,
+        ..Default::default()
+    }
+}
+
+fn request_part(approval_id: &str) -> String {
+    approval_id
+        .split_once(':')
+        .map(|(_, request)| request.to_owned())
+        .expect("approval id should carry a request part")
+}
+
+// AC-006: an answered question is stored as answered, attributed to the client, and delivered to
+// the provider as a structured answer rather than a tool-approval decision.
+#[tokio::test]
+async fn answered_question_persists_answer_and_calls_respond_user_input() {
+    let rig = QuestionRig::new(question_script()).await;
+    let submitted = rig.send("question-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    assert_eq!(approval.kind, ApprovalKind::UserInputQuestion);
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "question-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                },
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one respond_user_input call"
+    );
+
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Answered);
+    assert_ne!(stored.status, ApprovalStatus::Approved);
+    assert_eq!(stored.resolved_by_client.as_deref(), Some("web-ui"));
+    assert_eq!(
+        stored.decision.as_ref().and_then(|d| d.answer.as_deref()),
+        Some("option-b")
+    );
+
+    let answers = rig.provider.user_input_answers();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].0, request_id);
+    assert_eq!(
+        answers[0].1.answers.first().map(|answer| answer.as_str()),
+        Some("option-b")
+    );
+    assert!(
+        rig.provider
+            .tool_decisions()
+            .iter()
+            .all(|(id, _)| id != &request_id),
+        "no tool-approval decision may be sent for the answered question"
+    );
+
+    rig.wait_for_completion(&turn_id).await;
+    assert!(pending_approvals(&rig.storage, &rig.tid).await.is_empty());
+    assert!(
+        rig.handle
+            .subscribe_thread(&rig.tid, 0)
+            .await
+            .expect("subscribe")
+            .approvals
+            .is_empty()
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-006 regression guard: the existing tool-approval path still persists Approved and still
+// reaches the provider through respond_approval.
+#[tokio::test]
+async fn approved_tool_approval_still_calls_respond_approval() {
+    let rig = QuestionRig::new(approval_script(false)).await;
+    let submitted = rig.send("tool-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    assert_eq!(approval.kind, ApprovalKind::ToolApproval);
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "tool-approve",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: Some("cli-1".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.tool_decisions().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one respond_approval call"
+    );
+
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Approved);
+    assert_eq!(stored.resolved_by_client.as_deref(), Some("cli-1"));
+    let decisions = rig.provider.tool_decisions();
+    assert_eq!(decisions[0].0, request_id);
+    assert_eq!(decisions[0].1.outcome, ApprovalOutcome::Approved);
+    assert!(rig.provider.user_input_answers().is_empty());
+
+    rig.wait_for_completion(&turn_id).await;
+    assert!(pending_approvals(&rig.storage, &rig.tid).await.is_empty());
+    rig.handle.shutdown().await;
+}
+
+// AC-006: a second response for the same approval id is already accepted and sends no extra
+// provider response on either the question or the tool-approval path.
+#[tokio::test]
+async fn duplicate_resolution_sends_no_second_provider_response() {
+    let question = QuestionRig::new(question_script()).await;
+    question.send("dup-question-submit").await;
+    let question_approval = question.wait_for_pending().await;
+    let first = question
+        .submit(
+            "dup-question-first",
+            Command::ApprovalRespond {
+                thread_id: question.tid.clone(),
+                approval_id: question_approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                },
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let provider = question.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await
+    );
+    let second = question
+        .submit(
+            "dup-question-second",
+            Command::ApprovalRespond {
+                thread_id: question.tid.clone(),
+                approval_id: question_approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                },
+                client_id: Some("other-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(second.status, CommandStatus::AlreadyAccepted);
+    assert_eq!(second.data["already_resolved"], true);
+    assert_eq!(question.provider.user_input_answers().len(), 1);
+    assert!(question.provider.tool_decisions().is_empty());
+    question.handle.shutdown().await;
+
+    let tool = QuestionRig::new(approval_script(false)).await;
+    tool.send("dup-tool-submit").await;
+    let tool_approval = tool.wait_for_pending().await;
+    let first = tool
+        .submit(
+            "dup-tool-first",
+            Command::ApprovalRespond {
+                thread_id: tool.tid.clone(),
+                approval_id: tool_approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: None,
+            },
+        )
+        .await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let provider = tool.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.tool_decisions().len() == 1 }
+        })
+        .await
+    );
+    let second = tool
+        .submit(
+            "dup-tool-second",
+            Command::ApprovalRespond {
+                thread_id: tool.tid.clone(),
+                approval_id: tool_approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: Some("other-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(second.status, CommandStatus::AlreadyAccepted);
+    assert_eq!(second.data["already_resolved"], true);
+    assert_eq!(tool.provider.tool_decisions().len(), 1);
+    assert!(tool.provider.user_input_answers().is_empty());
+    tool.handle.shutdown().await;
+}
+
+// AC-006 / AC-002 terminal cleanup: a turn that buffered partial output and pended an approval
+// must, on cancel, provider failure and auth abort, persist that output, cancel the approval, clear
+// the in-memory waiter and hot buffer, and emit the full cleanup event set in one committed batch.
+const PARTIAL_TEXT: &str = "partial answer preserved across terminal cleanup";
+const TOOL_CALL_ID: &str = "call-cleanup";
+const REQUEST_ID: &str = "req-cleanup";
+
+fn buffered_cleanup_events() -> Vec<NormalizedAgentEvent> {
+    vec![
+        NormalizedAgentEvent::ToolStarted {
+            tool_call_id: TOOL_CALL_ID.to_owned(),
+            name: "Bash".to_owned(),
+            input: json!({}),
+        },
+        NormalizedAgentEvent::ToolOutput {
+            tool_call_id: TOOL_CALL_ID.to_owned(),
+            chunk: "ls output".to_owned(),
+        },
+        NormalizedAgentEvent::TextDelta {
+            text: PARTIAL_TEXT.to_owned(),
+        },
+        NormalizedAgentEvent::ApprovalRequested {
+            request_id: REQUEST_ID.to_owned(),
+            kind: ApprovalKind::ToolApproval,
+            request: ApprovalRequest {
+                tool_name: Some("Bash".to_owned()),
+                command: Some("ls".to_owned()),
+                payload: json!({}),
+            },
+        },
+    ]
+}
+
+fn buffered_cleanup_script() -> MockTurnScript {
+    MockTurnScript {
+        events: buffered_cleanup_events(),
+        await_approval: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    }
+}
+
+async fn committed_event_types(storage: &Storage, thread_id: &str) -> Vec<String> {
+    storage
+        .read_string_column(&format!(
+            "SELECT event_type FROM events WHERE stream_id = 'thread:{thread_id}' ORDER BY seq"
+        ))
+        .await
+        .expect("committed event types")
+}
+
+async fn committed_payloads(storage: &Storage, thread_id: &str, event_type: &str) -> Vec<Value> {
+    storage
+        .read_string_column(&format!(
+            "SELECT payload_json FROM events WHERE stream_id = 'thread:{thread_id}' \
+             AND event_type = '{event_type}' ORDER BY seq"
+        ))
+        .await
+        .expect("committed event payloads")
+        .iter()
+        .map(|raw| serde_json::from_str::<Value>(raw).expect("committed event json"))
+        .collect()
+}
+
+async fn wait_for_pending(storage: &Storage, thread_id: &str) -> Approval {
+    let wait_storage = storage.clone();
+    let wait_tid = thread_id.to_owned();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let tid = wait_tid.clone();
+            async move { pending_approvals(&storage, &tid).await.len() == 1 }
+        })
+        .await,
+        "one approval must pend before the terminal transition"
+    );
+    pending_approvals(storage, thread_id).await.remove(0)
+}
+
+// Test-local adapter double: keep the provider event sender so the test can inject a terminal
+// event only after it has observed the approval row as pending. The queued script still streams the
+// buffered tool and text events and pauses on the approval, exactly like the real provider path.
+struct DrivingProvider {
+    inner: Arc<MockProvider>,
+    sender: Mutex<Option<mpsc::Sender<NormalizedAgentEvent>>>,
+}
+
+impl DrivingProvider {
+    fn new(capabilities: ProviderCapabilities) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(MockProvider::new("codex", capabilities)),
+            sender: Mutex::new(None),
+        })
+    }
+
+    fn queue_turn(&self, script: MockTurnScript) {
+        self.inner.queue_turn(script);
+    }
+
+    fn approval_decisions(&self) -> Vec<ApprovalDecision> {
+        self.inner.approval_decisions()
+    }
+
+    async fn emit(&self, event: NormalizedAgentEvent) {
+        let sender = self
+            .sender
+            .lock()
+            .expect("sender lock")
+            .clone()
+            .expect("turn event sender captured by start_turn");
+        sender.send(event).await.expect("provider event accepted");
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderAdapter for DrivingProvider {
+    fn provider_id(&self) -> &'static str {
+        self.inner.provider_id()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        self.inner.probe_health().await
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        self.inner.list_models().await
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        *self.sender.lock().expect("sender lock") = Some(tx.clone());
+        self.inner.start_turn(ctx, tx).await
+    }
+
+    async fn steer_turn(
+        &self,
+        handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        self.inner.steer_turn(handle, input).await
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        self.inner.cancel(handle).await
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        self.inner.respond_approval(handle, request_id, decision).await
+    }
+
+    async fn respond_user_input(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        self.inner.respond_user_input(handle, request_id, answers).await
+    }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        self.inner.fork_session(session_id).await
+    }
+
+    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
+        self.inner.rewind(session_id, checkpoint_id).await
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        self.inner.close_session(session_id).await
+    }
+}
+
+struct DrivingRegistry {
+    provider: Arc<DrivingProvider>,
+}
+
+impl ProviderRegistry for DrivingRegistry {
+    fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        (provider_id == self.provider.provider_id())
+            .then(|| self.provider.clone() as Arc<dyn ProviderAdapter>)
+    }
+
+    fn summaries(&self) -> Vec<ProviderSummary> {
+        Vec::new()
+    }
+}
+
+struct CleanupRig {
+    _dir: tempfile::TempDir,
+    storage: Storage,
+    handle: RuntimeHandle,
+    provider: Arc<DrivingProvider>,
+    tid: String,
+}
+
+impl CleanupRig {
+    async fn new(script: MockTurnScript) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let provider = DrivingProvider::new(supervised_caps());
+        provider.queue_turn(script);
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(DrivingRegistry {
+            provider: provider.clone(),
+        });
+        let storage = open_storage(dir.path()).await;
+        let blobs = BlobStore::new(dir.path().join("blobs"));
+        let handle = Runtime::spawn(storage.clone(), registry, blobs, RuntimeConfig::default())
+            .await
+            .expect("runtime should spawn");
+        let pid = project(&storage).await;
+        let tid = create_thread(
+            &handle,
+            "cleanup-thread-create",
+            &pid,
+            "codex",
+            PermissionMode::Supervised,
+            InteractionMode::Normal,
+        )
+        .await;
+        Self {
+            _dir: dir,
+            storage,
+            handle,
+            provider,
+            tid,
+        }
+    }
+
+    async fn submit(&self, id: &str, command: Command) -> CommandResponse {
+        self.handle.submit(envelope(id, command)).await.expect("submit")
+    }
+
+    async fn send(&self, id: &str) -> String {
+        let response = self.submit(
+            id,
+            message(
+                &self.tid,
+                "run a command",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        response.data["turn_id"].as_str().expect("turn id").to_owned()
+    }
+
+    async fn approval(&self) -> Approval {
+        wait_for_pending(&self.storage, &self.tid).await
+    }
+
+    async fn wait_turn(&self, turn_id: &str, expected: TurnStatus) {
+        let storage = self.storage.clone();
+        let turn_id = turn_id.to_owned();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { turn_status(&storage, &turn_id).await == Some(expected) }
+            })
+            .await,
+            "turn must reach the terminal state"
+        );
+    }
+}
+
+async fn assert_terminal_cleanup(
+    storage: &Storage,
+    handle: &RuntimeHandle,
+    thread_id: &str,
+    turn_id: &str,
+    approval_id: &str,
+    expected: TurnStatus,
+) {
+    let turn = storage
+        .get_turn(turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(turn.status, expected, "turn reached the wrong terminal status");
+    let persisted = turn
+        .assistant_message
+        .as_deref()
+        .expect("buffered partial text must be persisted");
+    assert!(!persisted.is_empty() && persisted.contains(PARTIAL_TEXT));
+    assert!(
+        turn.tool_calls
+            .iter()
+            .any(|call| call.tool_call_id == TOOL_CALL_ID && call.name == "Bash"),
+        "the emitted tool must be persisted in the terminal turn"
+    );
+    assert!(turn.finished_at.is_some(), "terminal turn must record finished_at");
+
+    let types = committed_event_types(storage, thread_id).await;
+    for required in ["turn_updated", "approval_resolved", "thread_updated", "queue_changed"] {
+        assert!(
+            types.iter().any(|event_type| event_type == required),
+            "committed stream must contain {required}"
+        );
+    }
+    assert!(
+        committed_payloads(storage, thread_id, "turn_updated")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["turn"]["turn_id"].as_str() == Some(turn_id)
+                    && payload["turn"]["assistant_message"].as_str() == Some(persisted)
+                    && payload["turn"]["status"].as_str() == Some(expected.as_str())
+            }),
+        "turn_updated must carry the persisted buffered output"
+    );
+    assert!(
+        committed_payloads(storage, thread_id, "approval_resolved")
+            .await
+            .iter()
+            .any(|payload| {
+                payload["approval"]["approval_id"].as_str() == Some(approval_id)
+                    && payload["approval"]["status"].as_str() == Some("cancelled")
+            }),
+        "approval_resolved must carry the cancelled approval"
+    );
+    assert!(
+        committed_payloads(storage, thread_id, "queue_changed")
+            .await
+            .iter()
+            .any(|payload| payload["queue_held"].as_bool() == Some(true)),
+        "queue_changed must report the held queue"
+    );
+
+    assert_eq!(
+        storage
+            .get_approval(approval_id)
+            .await
+            .expect("approval lookup")
+            .expect("approval exists")
+            .status,
+        ApprovalStatus::Cancelled
+    );
+    assert!(pending_approvals(storage, thread_id).await.is_empty());
+    let request_id = approval_id
+        .split_once(':')
+        .map(|(_, request)| request)
+        .unwrap_or(approval_id);
+    assert!(
+        !handle.approval_router().is_pending(approval_id)
+            && !handle.approval_router().is_pending(request_id),
+        "no approval waiter may survive the terminal transition"
+    );
+    assert!(
+        handle.bus().buffer_for(thread_id).is_none(),
+        "the hot buffer must be released"
+    );
+    assert!(
+        storage
+            .get_thread(thread_id)
+            .await
+            .expect("thread lookup")
+            .expect("thread exists")
+            .queue_held,
+        "the thread queue must be held"
+    );
+}
+
+#[tokio::test]
+async fn cancel_of_waiting_approval_turn_persists_output_and_releases_waiters() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("cleanup-cancel-submit").await;
+    let approval = rig.approval().await;
+    assert_eq!(
+        turn_status(&rig.storage, &turn_id).await,
+        Some(TurnStatus::WaitingApproval),
+        "the turn must be awaiting the approval before cancellation"
+    );
+
+    let cancelled = rig
+        .submit(
+            "cleanup-cancel",
+            Command::TurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: true,
+            },
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+
+    assert_terminal_cleanup(
+        &rig.storage,
+        &rig.handle,
+        &rig.tid,
+        &turn_id,
+        &approval.approval_id,
+        TurnStatus::Cancelled,
+    )
+    .await;
+
+    let late = rig
+        .submit(
+            "cleanup-cancel-late-respond",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: None,
+            },
+        )
+        .await;
+    assert_eq!(late.status, CommandStatus::AlreadyAccepted);
+    assert!(
+        rig.provider.approval_decisions().is_empty(),
+        "a late response must not reach the provider"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_waiting_approval_turn_persists_output_and_releases_waiters() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("cleanup-fail-submit").await;
+    let approval = rig.approval().await;
+
+    rig.provider
+        .emit(NormalizedAgentEvent::TurnFailed {
+            error_code: "provider_error".to_owned(),
+            message: "boom".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+
+    assert_terminal_cleanup(
+        &rig.storage,
+        &rig.handle,
+        &rig.tid,
+        &turn_id,
+        &approval.approval_id,
+        TurnStatus::Failed,
+    )
+    .await;
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_aborted_waiting_approval_turn_persists_output_and_releases_waiters() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("cleanup-auth-submit").await;
+    let approval = rig.approval().await;
+
+    rig.provider
+        .emit(NormalizedAgentEvent::AuthRequired {
+            message: "login expired".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+    let storage = rig.storage.clone();
+    let tid = rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::AuthRequired)
+            }
+        })
+        .await,
+        "auth abort must move the thread to auth_required"
+    );
+
+    assert_terminal_cleanup(
+        &rig.storage,
+        &rig.handle,
+        &rig.tid,
+        &turn_id,
+        &approval.approval_id,
+        TurnStatus::Failed,
+    )
+    .await;
+    assert_eq!(
+        rig.storage
+            .get_turn(&turn_id)
+            .await
+            .expect("turn lookup")
+            .expect("turn exists")
+            .error_code
+            .as_deref(),
+        Some("auth_required")
+    );
+    let types = committed_event_types(&rig.storage, &rig.tid).await;
+    assert!(types.iter().any(|event_type| event_type == "auth_required"));
+    assert!(types.iter().any(|event_type| event_type == "activity"));
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "activity")
+            .await
+            .iter()
+            .any(|payload| payload["activity"]["kind"].as_str() == Some("auth_required"))
+    );
+    rig.handle.shutdown().await;
+}
+
+async fn gen_title_payloads(storage: &Storage) -> Vec<Value> {
+    storage
+        .read_string_column(
+            "SELECT payload_json FROM outbox_effects WHERE effect_type='gen_title'",
+        )
+        .await
+        .expect("gen_title payloads")
+        .iter()
+        .map(|raw| serde_json::from_str::<Value>(raw).expect("gen_title json"))
+        .collect()
+}
+
+// AC-003: the first accepted message puts its gen_title effect in the committed state before the
+// command returns; a rejected message and later messages on the same thread add nothing.
+#[tokio::test]
+async fn first_message_commits_exactly_one_gen_title_effect() {
+    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
+    let rejected = rig.send("outbox-empty", "   ").await;
+    assert_eq!(rejected.status, CommandStatus::Rejected);
+    assert!(gen_title_payloads(&rig.storage).await.is_empty());
+
+    let text = "Derive this title\nsecond line is not part of it";
+    let accepted = rig.send("outbox-first", text).await;
+    assert_eq!(accepted.status, CommandStatus::Accepted);
+    let payloads = gen_title_payloads(&rig.storage).await;
+    assert_eq!(
+        payloads.len(),
+        1,
+        "the first message must leave exactly one gen_title effect without any manual outbox pass"
+    );
+    assert_eq!(payloads[0]["thread_id"].as_str(), Some(rig.tid.as_str()));
+    assert_eq!(payloads[0]["text"].as_str(), Some(text));
+
+    let second = rig.queue("outbox-second", "a later message").await;
+    assert_eq!(second.status, CommandStatus::Accepted);
+    assert_eq!(
+        gen_title_payloads(&rig.storage).await.len(),
+        1,
+        "a second message on the same thread must not enqueue another gen_title"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-003: the runtime polls outbox effects itself and publishes the derived title on the thread
+// stream; no test code calls run_outbox_once.
+#[tokio::test]
+async fn background_outbox_derives_and_broadcasts_thread_title() {
+    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
+    let first_line = "Automatic title from first message";
+    let accepted = rig
+        .send("bg-title-first", &format!("{first_line}\nsecond line"))
+        .await;
+    assert_eq!(accepted.status, CommandStatus::Accepted);
+
+    let storage = rig.storage.clone();
+    let tid = rig.tid.clone();
+    let expected = first_line.to_owned();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            let expected = expected.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.title == expected)
+            }
+        })
+        .await,
+        "the background outbox must update the persisted title without a manual outbox pass"
+    );
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|entry| matches!(
+                &entry.event,
+                ServerEvent::ThreadUpdated { thread } if thread.title.as_str() == first_line
+            ))
+            .count(),
+        1,
+        "the committed thread stream must carry one thread_updated with the derived title"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-003: maintenance runs on a background timer and prunes only receipts older than seven days.
+#[tokio::test]
+async fn background_maintenance_purges_only_expired_receipts() {
+    let rig = Rig::new_background(caps(true, true, true), None).await;
+    let now = now_ms();
+    let expired = "maintenance-expired";
+    let recent = "maintenance-recent";
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO command_receipts (command_id, accepted_at, result_json) \
+             VALUES ('{expired}', {}, '{{}}')",
+            now - 8 * 24 * 60 * 60 * 1000
+        ))
+        .await
+        .expect("insert expired receipt");
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO command_receipts (command_id, accepted_at, result_json) \
+             VALUES ('{recent}', {now}, '{{}}')"
+        ))
+        .await
+        .expect("insert recent receipt");
+
+    let storage = rig.storage.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            async move {
+                storage
+                    .read_scalar_i64(&format!(
+                        "SELECT COUNT(*) FROM command_receipts WHERE command_id='{expired}'"
+                    ))
+                    .await
+                    .is_ok_and(|count| count == 0)
+            }
+        })
+        .await,
+        "background maintenance must purge a receipt older than seven days"
+    );
+    assert_eq!(
+        rig.storage
+            .read_scalar_i64(&format!(
+                "SELECT COUNT(*) FROM command_receipts WHERE command_id='{recent}'"
+            ))
+            .await
+            .expect("recent receipt count"),
+        1,
+        "a recent receipt must survive background maintenance"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-003: shutdown completes promptly, stops the loops and drops the command channel.
+#[tokio::test]
+async fn shutdown_stops_background_loops_and_rejects_later_commands() {
+    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
+    let submitted = rig.send("bg-shutdown-first", "hold this turn").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+
+    tokio::time::timeout(Duration::from_secs(2), rig.handle.shutdown())
+        .await
+        .expect("shutdown must finish within the bounded timeout");
+    let late = rig
+        .handle
+        .submit(envelope(
+            "after-shutdown",
+            message(
+                &rig.tid,
+                "late message",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await;
+    assert!(
+        late.is_err(),
+        "a shut-down runtime must reject commands because its actor is gone"
+    );
+}
+
+// AC-002: crash reconciliation keeps every persisted output of an interrupted turn intact.
+#[tokio::test]
+async fn startup_reconciliation_preserves_persisted_turn_outputs() {
+    const TURN_ID: &str = "turn-crashed-with-outputs";
+    const ANSWER: &str = "answer that survived the crash";
+    const REASONING: &str = "reasoning that survived the crash";
+    const BLOB_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CHECKPOINT: &str = "checkpoint-7";
+
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let now = now_ms();
+    let msg = "{\"text\":\"start\",\"attachments\":[]}";
+    let tool_calls_json = serde_json::to_string(&json!([{
+        "tool_call_id": "call-preserved",
+        "name": "Bash",
+        "status": "completed",
+        "output_preview": "ok",
+        "blob_sha256": null
+    }]))
+    .expect("tool calls json");
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, \
+              assistant_message, reasoning_summary, assistant_blob_sha256, checkpoint_id, \
+              tool_calls_json, created_at) \
+             VALUES ('{TURN_ID}', '{}', 1, 'running', 'codex', 'model-a', '{msg}', \
+              '{ANSWER}', '{REASONING}', '{BLOB_SHA}', '{CHECKPOINT}', '{tool_calls_json}', {now})",
+            rig.tid
+        ))
+        .await
+        .expect("insert running turn with persisted outputs");
+
+    let bus = EventBus::new();
+    let report = ActiveRunSupervisor::reconcile_startup(&rig.storage, &bus)
+        .await
+        .expect("reconciliation");
+    assert_eq!(report.turns_interrupted, 1);
+    let turn = rig
+        .storage
+        .get_turn(TURN_ID)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(turn.status, TurnStatus::Interrupted);
+    assert_eq!(turn.assistant_message.as_deref(), Some(ANSWER));
+    assert_eq!(turn.reasoning_summary.as_deref(), Some(REASONING));
+    assert_eq!(turn.assistant_blob_sha256.as_deref(), Some(BLOB_SHA));
+    assert_eq!(turn.checkpoint_id.as_deref(), Some(CHECKPOINT));
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].tool_call_id, "call-preserved");
+    assert_eq!(turn.tool_calls[0].name, "Bash");
+
+    let types = committed_event_types(&rig.storage, &rig.tid).await;
+    assert_eq!(
+        types
+            .iter()
+            .filter(|event_type| event_type.as_str() == "turn_interrupted")
+            .count(),
+        1,
+        "reconciliation must append exactly one turn_interrupted event for the crashed turn"
+    );
+    rig.handle.shutdown().await;
+}
+
+// REQ-002 / AC-002: a normally completed turn persists its hot-buffer outputs and the committed
+// turn_completed event carries the same values.
+#[tokio::test]
+async fn completed_turn_persists_buffered_outputs_and_event_carries_them() {
+    const REASONING: &str = "reasoning before answering";
+    const ANSWER: &str = "assembled answer";
+    const TOOL_ID: &str = "call-complete";
+
+    let script = MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::ReasoningDelta {
+                text: REASONING.to_owned(),
+            },
+            NormalizedAgentEvent::TextDelta {
+                text: "assembled ".to_owned(),
+            },
+            NormalizedAgentEvent::TextDelta {
+                text: "answer".to_owned(),
+            },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: TOOL_ID.to_owned(),
+                name: "Bash".to_owned(),
+                input: json!({}),
+            },
+            NormalizedAgentEvent::ToolOutput {
+                tool_call_id: TOOL_ID.to_owned(),
+                chunk: "ls output".to_owned(),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: TOOL_ID.to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(script)).await;
+    let submitted = rig.send("complete-outputs", "hello").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        rig.status(&turn_id, TurnStatus::Completed).await,
+        "the ungated script must complete deterministically"
+    );
+
+    let persisted = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(persisted.status, TurnStatus::Completed);
+    assert!(
+        persisted.finished_at.is_some(),
+        "a completed turn must record finished_at"
+    );
+    let answer = persisted
+        .assistant_message
+        .as_deref()
+        .expect("completed turn must persist the buffered assistant text");
+    assert_eq!(answer, ANSWER, "assistant text deltas must be concatenated");
+    let reasoning = persisted
+        .reasoning_summary
+        .as_deref()
+        .expect("completed turn must persist the buffered reasoning summary");
+    assert_eq!(reasoning, REASONING, "reasoning deltas must be concatenated");
+    let call = persisted
+        .tool_calls
+        .iter()
+        .find(|call| call.tool_call_id == TOOL_ID)
+        .expect("completed turn must persist the emitted tool call");
+    assert_eq!(call.name, "Bash");
+    assert_eq!(call.status, ToolCallStatus::Completed);
+    assert_eq!(call.output_preview.as_deref(), Some("ls output"));
+
+    let payloads = committed_payloads(&rig.storage, &rig.tid, "turn_completed").await;
+    assert_eq!(
+        payloads.len(),
+        1,
+        "the committed stream must contain exactly one turn_completed"
+    );
+    let event = serde_json::from_value::<ServerEvent>(payloads[0].clone())
+        .expect("turn_completed payload must decode through the protocol type");
+    let ServerEvent::TurnCompleted { turn } = event else {
+        panic!("expected a TurnCompleted event");
+    };
+    assert_eq!(turn.turn_id, turn_id);
+    assert_eq!(turn.assistant_message.as_deref(), Some(answer));
+    assert_eq!(turn.reasoning_summary.as_deref(), Some(reasoning));
+    assert_eq!(
+        turn.tool_calls, persisted.tool_calls,
+        "the event must carry the same tool calls as the persisted row"
+    );
+
+    let handle = rig.handle.clone();
+    let tid = rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let handle = handle.clone();
+            let tid = tid.clone();
+            async move { handle.bus().buffer_for(&tid).is_none() }
+        })
+        .await,
+        "the hot buffer must be released after completion"
+    );
+    rig.handle.shutdown().await;
+}
+
+// REQ-002 / AC-002: an oversized completed answer keeps only the trailing window in the durable
+// row while its assistant_blob_sha256 still addresses the complete original text.
+#[tokio::test]
+async fn completed_overflow_turn_persists_trailing_window_and_full_blob() {
+    const KIB: usize = 1024;
+    const TRAILER: &str = "FINAL-TAIL-MARKER";
+    let original = format!("{}{TRAILER}", "x".repeat(4 * KIB * KIB + 8 * KIB));
+    let script = MockTurnScript {
+        events: vec![NormalizedAgentEvent::TextDelta {
+            text: original.clone(),
+        }],
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(script)).await;
+    let submitted = rig.send("complete-overflow", "hello").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        rig.status(&turn_id, TurnStatus::Completed).await,
+        "the overflow turn must complete deterministically"
+    );
+
+    let persisted = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(persisted.status, TurnStatus::Completed);
+    let trailing = persisted
+        .assistant_message
+        .as_deref()
+        .expect("overflow turn must persist a trailing text window");
+    assert!(!trailing.is_empty());
+    assert!(
+        trailing.len() <= 64 * KIB,
+        "the persisted trailing window must be at most 64 KiB"
+    );
+    assert!(
+        original.ends_with(trailing),
+        "the persisted window must be the newest bytes of the answer"
+    );
+    let digest = persisted
+        .assistant_blob_sha256
+        .as_deref()
+        .expect("overflow turn must persist a non-null assistant blob digest");
+    let store = BlobStore::new(rig._dir.path().join("blobs"));
+    let bytes = store
+        .get(digest)
+        .await
+        .expect("persisted digest must be readable through BlobStore");
+    assert_eq!(
+        String::from_utf8(bytes).expect("spilled text must be UTF-8"),
+        original,
+        "the persisted digest must address the complete original answer"
+    );
     rig.handle.shutdown().await;
 }

@@ -1,11 +1,17 @@
 //! Native adapter for the Claude Code `stream-json` CLI protocol.
 //!
 //! The adapter starts `claude -p --output-format stream-json --input-format stream-json --verbose
-//! --permission-prompt-tool stdio`, writes user frames as NDJSON and answers `control_request`
-//! permission prompts with `control_response` frames. Supervised turns add `--permission-mode
-//! manual --permission-prompts host` so every tool is routed to that stdio prompt rather than being
-//! pre-approved by host settings. All per-session environment values, notably `CLAUDE_CONFIG_DIR`,
-//! are applied to the child only.
+//! --permission-prompt-tool stdio`, forwards the selected model and optional reasoning effort,
+//! requests partial messages on every turn, writes user frames as NDJSON and answers
+//! `control_request` permission prompts with `control_response` frames. Permission and interaction
+//! modes are orthogonal: supervised turns prompt through `--permission-mode manual
+//! --permission-prompts host` (or keep plan mode with the same host prompts), full-access plan
+//! turns add `--allow-dangerously-skip-permissions` and full-access normal turns use
+//! `--dangerously-skip-permissions`. Partial `thinking_delta`/`text_delta` frames and final
+//! `thinking`/`text` blocks stream as reasoning and text; final content already delivered through
+//! partial deltas is not repeated, because each final part is consumed from the unstreamed
+//! remainder of its own stream in order. All per-session environment values, notably
+//! `CLAUDE_CONFIG_DIR`, are applied to the child only.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,12 +35,11 @@ use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::executable;
-use crate::process::{self, ActivityMonitor, ManagedProcess};
+use crate::process::{
+    self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WatchdogTimeouts,
+};
 
 use super::protocol;
-
-/// Default silence budget before the streaming watchdog fails a turn.
-const DEFAULT_STREAMING_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Protocol flags every interactive `stream-json` turn needs.
 const BASE_ARGS: [&str; 8] = [
@@ -48,6 +53,16 @@ const BASE_ARGS: [&str; 8] = [
     "stdio",
 ];
 
+/// Which stream a partial delta belongs to.
+///
+/// Assistant text and thinking are tracked separately because a final `assistant` message carries
+/// both block kinds in its own block order, while each stream keeps its own chunk order.
+#[derive(Clone, Copy)]
+enum DeltaStream {
+    Text,
+    Reasoning,
+}
+
 /// Per-turn state shared by the reader, watchdog and public adapter calls.
 struct TurnRuntime {
     process: Arc<ManagedProcess>,
@@ -55,12 +70,51 @@ struct TurnRuntime {
     session: Mutex<Option<String>>,
     pending: Mutex<HashMap<String, Value>>,
     monitor: Arc<ActivityMonitor>,
+    /// Assistant text already delivered through partial frames, used to suppress the repeated
+    /// final `assistant` text.
+    streamed_text: Mutex<String>,
+    /// Thinking already delivered through partial frames, used to suppress the repeated final
+    /// `assistant` thinking block.
+    streamed_reasoning: Mutex<String>,
 }
 
 impl TurnRuntime {
     async fn write(&self, frame: &Value) -> Result<(), AdapterError> {
         let mut stdin = self.stdin.lock().await;
         process::write_frame(&mut stdin, frame).await
+    }
+
+    fn streamed(&self, stream: DeltaStream) -> &Mutex<String> {
+        match stream {
+            DeltaStream::Text => &self.streamed_text,
+            DeltaStream::Reasoning => &self.streamed_reasoning,
+        }
+    }
+
+    /// Records `text` as a live partial delta of `stream`.
+    fn record_streamed(&self, stream: DeltaStream, text: &str) {
+        self.streamed(stream)
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push_str(text);
+    }
+
+    /// Consumes `text` from the unstreamed remainder of `stream` when it was already delivered as
+    /// partial deltas.
+    ///
+    /// Final parts arrive in streaming order, so each part is matched against the front of the
+    /// remainder. A part the stream never produced is not consumed and is published as new
+    /// content, which keeps a genuinely repeated later message from being suppressed.
+    fn take_streamed(&self, stream: DeltaStream, text: &str) -> bool {
+        let mut streamed = self
+            .streamed(stream)
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !streamed.starts_with(text) {
+            return false;
+        }
+        streamed.drain(..text.len());
+        true
     }
 }
 
@@ -120,6 +174,36 @@ impl TurnTable {
             .filter_map(|turn_id| turns.remove(&turn_id))
             .collect()
     }
+
+    /// Removes the turns that finished at least `idle` ago so the idle reaper can release them.
+    ///
+    /// Active turns stay tracked because their monitor has not reached a terminal state.
+    fn take_idle(&self, idle: Duration) -> Vec<Arc<TurnRuntime>> {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let ids: Vec<String> = turns
+            .iter()
+            .filter(|(_, runtime)| runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|turn_id| turns.remove(&turn_id))
+            .collect()
+    }
+
+    /// Shortest remaining idle budget among the finished turns.
+    ///
+    /// `None` means no tracked turn has finished, so there is nothing to wait for.
+    fn next_idle_wait(&self, idle: Duration) -> Option<Duration> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .filter_map(|runtime| runtime.monitor.idle_wait(idle))
+            .min()
+    }
 }
 
 /// Drives a locally installed `claude` CLI through its bidirectional `stream-json` protocol.
@@ -127,7 +211,8 @@ pub struct ClaudeCliAdapter {
     program: Option<PathBuf>,
     extra_args: Vec<String>,
     env: Vec<(String, String)>,
-    streaming_timeout: Duration,
+    watchdog: WatchdogTimeouts,
+    idle_reap: Duration,
     turns: Arc<TurnTable>,
 }
 
@@ -144,7 +229,8 @@ impl ClaudeCliAdapter {
             program: executable::find_executable("claude"),
             extra_args: Vec::new(),
             env: Vec::new(),
-            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            watchdog: WatchdogTimeouts::default(),
+            idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
         }
     }
@@ -155,7 +241,8 @@ impl ClaudeCliAdapter {
             program: Some(PathBuf::from(program.into())),
             extra_args,
             env: Vec::new(),
-            streaming_timeout: DEFAULT_STREAMING_TIMEOUT,
+            watchdog: WatchdogTimeouts::default(),
+            idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
         }
     }
@@ -166,10 +253,53 @@ impl ClaudeCliAdapter {
         self
     }
 
-    /// Overrides the silence budget used by the streaming watchdog.
+    /// Overrides the silence budget of the default streaming stage only.
     pub fn with_streaming_timeout(mut self, timeout: Duration) -> Self {
-        self.streaming_timeout = timeout;
+        self.watchdog.streaming = timeout;
         self
+    }
+
+    /// Overrides the stage-aware silence budgets as `(streaming, reasoning, tool_running)`.
+    pub fn with_watchdog_timeouts(
+        mut self,
+        streaming: Duration,
+        reasoning: Duration,
+        tool_running: Duration,
+    ) -> Self {
+        self.watchdog = WatchdogTimeouts {
+            streaming,
+            reasoning,
+            tool_running,
+        };
+        self
+    }
+
+    /// Overrides how long a completed child may stay idle before the reaper terminates it.
+    pub fn with_idle_reap_secs(mut self, timeout: Duration) -> Self {
+        self.idle_reap = timeout;
+        self
+    }
+
+    /// Terminates completed children that have been idle for longer than the configured budget.
+    ///
+    /// The pass waits out the remaining budget of children that already finished, then terminates
+    /// them together. Active turns are never touched, and an explicit
+    /// [`ProviderAdapter::close_session`] keeps terminating its session immediately instead of
+    /// waiting for this budget.
+    pub async fn reap_idle_once(&self) {
+        loop {
+            let Some(wait) = self.turns.next_idle_wait(self.idle_reap) else {
+                return;
+            };
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            for runtime in self.turns.take_idle(self.idle_reap) {
+                runtime.process.terminate().await;
+            }
+            return;
+        }
     }
 
     fn program(&self) -> Result<String, AdapterError> {
@@ -192,22 +322,56 @@ impl ClaudeCliAdapter {
             args.push("--resume".to_owned());
             args.push(session.to_owned());
         }
-        if ctx.interaction_mode == InteractionMode::Plan {
-            args.push("--permission-mode".to_owned());
-            args.push("plan".to_owned());
-        } else if ctx.permission_mode == PermissionMode::Supervised {
-            // `manual` turns every tool into a permission prompt, and `host` routes that prompt to
-            // the `stdio` permission-prompt tool so each one arrives as a `control_request`
-            // instead of being pre-approved by host settings or auto-allowed by `default`.
-            args.push("--permission-mode".to_owned());
-            args.push("manual".to_owned());
+        // The selected model is always forwarded verbatim, including the CLI's own default, so the
+        // child never silently falls back to a different model than the one the user picked.
+        args.push("--model".to_owned());
+        args.push(ctx.model.clone());
+        if let Some(effort) = ctx
+            .reasoning_effort
+            .as_deref()
+            .filter(|effort| !effort.is_empty())
+        {
+            args.push("--effort".to_owned());
+            args.push(effort.to_owned());
+        }
+        // Partial frames are the only source of live text and thinking, so they are requested on
+        // every turn; the final `assistant` message is then deduplicated against them.
+        args.push("--include-partial-messages".to_owned());
+        push_permission_args(&mut args, ctx.permission_mode, ctx.interaction_mode);
+        args
+    }
+}
+
+/// Appends the permission flags for one interaction/permission pair.
+///
+/// Supervised turns use `manual`, which turns every tool into a permission prompt, plus `host`
+/// prompts so each request arrives as a `control_request` on the `stdio` permission-prompt tool
+/// instead of being pre-approved by host settings. Plan mode keeps the plan-only gate and grants a
+/// bypass only through `--allow-dangerously-skip-permissions`, which still prompts before taking
+/// effect. An unrecognized permission value counts as supervised so a newer peer never silently
+/// bypasses approvals.
+fn push_permission_args(
+    args: &mut Vec<String>,
+    permission: PermissionMode,
+    interaction: InteractionMode,
+) {
+    let supervised = permission != PermissionMode::FullAccess;
+    if interaction == InteractionMode::Plan {
+        args.push("--permission-mode".to_owned());
+        args.push("plan".to_owned());
+        if supervised {
             args.push("--permission-prompts".to_owned());
             args.push("host".to_owned());
+        } else {
+            args.push("--allow-dangerously-skip-permissions".to_owned());
         }
-        if ctx.permission_mode == PermissionMode::FullAccess {
-            args.push("--dangerously-skip-permissions".to_owned());
-        }
-        args
+    } else if supervised {
+        args.push("--permission-mode".to_owned());
+        args.push("manual".to_owned());
+        args.push("--permission-prompts".to_owned());
+        args.push("host".to_owned());
+    } else {
+        args.push("--dangerously-skip-permissions".to_owned());
     }
 }
 
@@ -291,8 +455,21 @@ impl ProviderAdapter for ClaudeCliAdapter {
 
         let program = self.program()?;
         let args = self.turn_args(&ctx);
-        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &self.env)?;
-        process::spawn_stderr_drain(io.stderr, "claude");
+        // Session-scoped variables are merged over the adapter defaults and applied to the child
+        // only, so two sessions can hold distinct provider state without touching the host env.
+        let mut env = self.env.clone();
+        env.extend(ctx.env.iter().cloned());
+        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &env)?;
+        let monitor = Arc::new(ActivityMonitor::new());
+        process::spawn_stderr_drain(
+            io.stderr,
+            "claude",
+            Some(StderrAuthProbe {
+                tx: tx.clone(),
+                process: process.clone(),
+                monitor: monitor.clone(),
+            }),
+        );
 
         let mut stdin = io.stdin;
         let mut stdout = io.stdout;
@@ -308,12 +485,13 @@ impl ProviderAdapter for ClaudeCliAdapter {
             stdin: AsyncMutex::new(stdin),
             session: Mutex::new(session.clone()),
             pending: Mutex::new(HashMap::new()),
-            monitor: Arc::new(ActivityMonitor::new()),
+            monitor: monitor.clone(),
+            streamed_text: Mutex::new(String::new()),
+            streamed_reasoning: Mutex::new(String::new()),
         });
 
         let reader_runtime = runtime.clone();
         let reader_tx = tx.clone();
-        let monitor = runtime.monitor.clone();
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
         tokio::spawn(async move {
             loop {
@@ -335,11 +513,18 @@ impl ProviderAdapter for ClaudeCliAdapter {
                     break;
                 }
             }
+            process::fail_on_closed_stream(
+                &monitor,
+                &reader_runtime.process,
+                &reader_tx,
+                "claude",
+            )
+            .await;
         });
         process::spawn_streaming_watchdog(
             runtime.monitor.clone(),
             runtime.process.clone(),
-            self.streaming_timeout,
+            self.watchdog,
             tx,
             "claude",
         );
@@ -379,6 +564,21 @@ impl ProviderAdapter for ClaudeCliAdapter {
         runtime.monitor.cancel();
         runtime.process.terminate().await;
         Ok(())
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        // A finished turn leaves its child running so the provider session keeps its writer lock
+        // until the next resume; an explicit close must therefore terminate idle turns too.
+        for runtime in self.turns.take_session(Some(session_id)) {
+            runtime.monitor.cancel();
+            runtime.process.terminate().await;
+        }
+        Ok(())
+    }
+
+    /// Reap completed idle children on the adapter's configured `idle_process_reap_secs` budget.
+    async fn reap_idle_processes(&self) {
+        self.reap_idle_once().await;
     }
 
     async fn respond_approval(
@@ -458,6 +658,52 @@ async fn handle_frame(
             }
             false
         }
+        "stream_event" => {
+            // Partial frames carry the live text and thinking of the current content block; only
+            // the inner `content_block_delta` events are meaningful here.
+            let delta = frame.pointer("/event/delta");
+            match delta
+                .and_then(|delta| delta.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("text_delta") => {
+                    if let Some(text) = delta
+                        .and_then(|delta| delta.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        runtime.monitor.set_stage(ActivityStage::Streaming);
+                        runtime.record_streamed(DeltaStream::Text, text);
+                        send(
+                            tx,
+                            NormalizedAgentEvent::TextDelta {
+                                text: text.to_owned(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(text) = delta
+                        .and_then(|delta| delta.get("thinking"))
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        runtime.monitor.set_stage(ActivityStage::Reasoning);
+                        runtime.record_streamed(DeltaStream::Reasoning, text);
+                        send(
+                            tx,
+                            NormalizedAgentEvent::ReasoningDelta {
+                                text: text.to_owned(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                _ => {}
+            }
+            false
+        }
         "assistant" => {
             if let Some(content) = frame.pointer("/message/content").and_then(Value::as_array) {
                 for part in content {
@@ -468,6 +714,10 @@ async fn handle_frame(
                                 .and_then(Value::as_str)
                                 .filter(|t| !t.is_empty())
                             {
+                                runtime.monitor.set_stage(ActivityStage::Streaming);
+                                if runtime.take_streamed(DeltaStream::Text, text) {
+                                    continue;
+                                }
                                 send(
                                     tx,
                                     NormalizedAgentEvent::TextDelta {
@@ -477,7 +727,27 @@ async fn handle_frame(
                                 .await;
                             }
                         }
+                        Some("thinking") => {
+                            if let Some(text) = part
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .filter(|t| !t.is_empty())
+                            {
+                                runtime.monitor.set_stage(ActivityStage::Reasoning);
+                                if runtime.take_streamed(DeltaStream::Reasoning, text) {
+                                    continue;
+                                }
+                                send(
+                                    tx,
+                                    NormalizedAgentEvent::ReasoningDelta {
+                                        text: text.to_owned(),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
                         Some("tool_use") => {
+                            runtime.monitor.set_stage(ActivityStage::ToolRunning);
                             send(
                                 tx,
                                 NormalizedAgentEvent::ToolStarted {
@@ -529,6 +799,7 @@ async fn handle_frame(
                         },
                     )
                     .await;
+                    runtime.monitor.set_stage(ActivityStage::Streaming);
                 }
             }
             false

@@ -8,9 +8,10 @@ import type {
   Turn,
   TurnHotSnapshot,
 } from "@braid/protocol-ts";
+import { useState } from "react";
 import { ApprovalCard } from "@/components/agentic/approval-card";
 import { MessageBubble } from "@/components/agentic/message-bubble";
-import { ToolTrace } from "@/components/agentic/tool-trace";
+import { BlobOutput, ToolTrace } from "@/components/agentic/tool-trace";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -31,6 +32,7 @@ export type ThreadWorkspaceProps = {
   hot?: TurnHotSnapshot;
   activeTurn?: Turn;
   followUpBehavior: FollowUpBehavior;
+  onFollowUpChange: (behavior: FollowUpBehavior) => void;
   onComposerSubmit: (draft: ComposerDraft) => void;
   onCommand: (command: Record<string, unknown>) => void;
   onGetBlob: (sha256: string) => Promise<Blob>;
@@ -55,9 +57,21 @@ function StatusBadge({ status }: { status: ThreadStatus }) {
   return <Badge tone={descriptor.tone}>{descriptor.label}</Badge>;
 }
 
+/** Whether a persisted turn carries anything beyond the user prompt. */
+function hasAssistantOutput(turn: Turn): boolean {
+  return Boolean(
+    turn.assistant_message ||
+      turn.reasoning_summary ||
+      turn.tool_calls.length > 0 ||
+      turn.assistant_blob_sha256,
+  );
+}
+
 /**
  * Thread control column plus the interactive timeline, queue bar, approval
- * cards and Composer for the selected thread.
+ * cards and Composer for the selected thread. Persisted turns render their
+ * assistant text, reasoning summary and tool trace, while the hot snapshot
+ * covers the turn that is still streaming.
  */
 export function ThreadWorkspace(props: ThreadWorkspaceProps) {
   const {
@@ -74,10 +88,18 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
     hot,
     activeTurn,
     followUpBehavior,
+    onFollowUpChange,
     onComposerSubmit,
     onCommand,
     onGetBlob,
   } = props;
+
+  const visibleThreads = selectedProjectId
+    ? threads.filter((candidate) => candidate.project_id === selectedProjectId)
+    : threads;
+
+  /** Turn whose stop was already requested from the primary cancel action. */
+  const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
 
   const running = Boolean(
     activeTurn ||
@@ -87,7 +109,7 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
           thread.status === "waiting_approval")),
   );
 
-  const cancelTurn = () => {
+  const cancelCommand = (holdQueue: boolean) => {
     if (!thread || !activeTurn) {
       return;
     }
@@ -95,7 +117,7 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
       method: "turn_cancel",
       thread_id: thread.thread_id,
       turn_id: activeTurn.turn_id,
-      hold_queue: false,
+      hold_queue: holdQueue,
     });
   };
 
@@ -130,10 +152,10 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
     <section className="flex min-h-0 flex-1">
       <aside
         aria-label="Threads"
-        className="flex w-60 shrink-0 flex-col gap-2 border-r border-zinc-200 p-3"
+        className="flex w-60 shrink-0 flex-col gap-2 border-r border-border p-3"
       >
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+          <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
             Threads
           </h2>
           {selectedProjectId ? (
@@ -142,11 +164,11 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
             </Button>
           ) : null}
         </div>
-        {threads.length === 0 ? (
-          <p className="text-xs text-zinc-500">No threads yet.</p>
+        {visibleThreads.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No threads yet.</p>
         ) : (
           <ul className="flex flex-col gap-1">
-            {threads.map((candidate) => (
+            {visibleThreads.map((candidate) => (
               <li key={candidate.thread_id} className="flex flex-col gap-1">
                 <button
                   type="button"
@@ -158,10 +180,10 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
                   }
                   className={cn(
                     "w-full truncate rounded-md px-2 py-1 text-left text-sm",
-                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
                     candidate.thread_id === selectedThreadId
-                      ? "bg-blue-50 font-medium text-zinc-900"
-                      : "text-zinc-900 hover:bg-zinc-100",
+                      ? "bg-accent/10 font-medium text-foreground"
+                      : "text-foreground hover:bg-surface-muted",
                   )}
                 >
                   {candidate.title}
@@ -181,25 +203,43 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {thread ? (
           <>
-            <div className="flex items-center justify-between gap-2 border-b border-zinc-200 px-4 py-2">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2">
               <div className="flex items-center gap-2">
                 <h1 className="text-sm font-semibold">{thread.title}</h1>
                 <StatusBadge status={thread.status} />
               </div>
-              <div className="flex items-center gap-2 text-xs text-zinc-500">
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <span>{thread.provider}</span>
                 <span>{thread.model}</span>
+                {/* Holding the queue is offered once a stop is in flight. */}
                 {activeTurn ? (
-                  <Button size="sm" variant="danger" onClick={cancelTurn}>
-                    Cancel
-                  </Button>
+                  stoppingTurnId === activeTurn.turn_id ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => cancelCommand(true)}
+                    >
+                      Stop &amp; hold queue
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      onClick={() => {
+                        setStoppingTurnId(activeTurn.turn_id);
+                        cancelCommand(false);
+                      }}
+                    >
+                      Cancel
+                    </Button>
+                  )
                 ) : null}
               </div>
             </div>
 
             <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
               {thread.status === "interrupted" ? (
-                <Card className="border-amber-300">
+                <Card className="border-warning/60 bg-warning-surface">
                   <CardHeader>
                     <CardTitle>Turn interrupted</CardTitle>
                   </CardHeader>
@@ -210,7 +250,7 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
                 </Card>
               ) : null}
               {thread.status === "auth_required" ? (
-                <Card className="border-red-300">
+                <Card className="border-danger/60 bg-danger-surface">
                   <CardHeader>
                     <CardTitle>Provider sign-in required</CardTitle>
                   </CardHeader>
@@ -222,39 +262,45 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
               ) : null}
 
               {turns.length === 0 && !hot ? (
-                <p className="text-sm text-zinc-500">
+                <p className="text-sm text-muted-foreground">
                   No messages yet. Start the conversation below.
                 </p>
               ) : null}
 
               {turns.map((turn) => (
-                <MessageBubble
-                  key={turn.turn_id}
-                  author="user"
-                  text={turn.user_message.text}
-                />
+                <div key={turn.turn_id} className="flex flex-col gap-2">
+                  <MessageBubble author="user" text={turn.user_message.text} />
+                  {hasAssistantOutput(turn) ? (
+                    <MessageBubble
+                      author="assistant"
+                      text={turn.assistant_message ?? ""}
+                      reasoning={turn.reasoning_summary}
+                      tools={turn.tool_calls}
+                      blobSha256={turn.assistant_blob_sha256}
+                      getBlob={onGetBlob}
+                    />
+                  ) : null}
+                </div>
               ))}
 
               {hot ? (
                 <div className="flex flex-col gap-2">
-                  {hot.text ? (
-                    <MessageBubble author="assistant" text={hot.text} />
+                  {hot.text || hot.reasoning ? (
+                    <MessageBubble
+                      author="assistant"
+                      text={hot.text}
+                      reasoning={hot.reasoning}
+                    />
                   ) : null}
-                  {hot.reasoning ? (
-                    <details className="rounded-md border border-zinc-200 bg-white px-3 py-2">
-                      <summary className="cursor-pointer text-xs text-zinc-500">
-                        Reasoning
-                      </summary>
-                      <p className="mt-1 whitespace-pre-wrap text-xs text-zinc-500">
-                        {hot.reasoning}
-                      </p>
-                    </details>
+                  {hot.active_tools.length > 0 ? (
+                    <ToolTrace tools={hot.active_tools} getBlob={onGetBlob} />
                   ) : null}
-                  <ToolTrace tools={hot.active_tools} getBlob={onGetBlob} />
                   {hot.overflow_blob_sha256 ? (
-                    <p className="text-xs text-zinc-500">
-                      Earlier output was spilled to a blob and truncated here.
-                    </p>
+                    <BlobOutput
+                      sha256={hot.overflow_blob_sha256}
+                      label="Show overflow output"
+                      getBlob={onGetBlob}
+                    />
                   ) : null}
                 </div>
               ) : null}
@@ -268,11 +314,11 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
               ))}
             </div>
 
-            <div className="border-t border-zinc-200">
+            <div className="border-t border-border">
               {queuedTurns.length > 0 ? (
                 <section aria-label="Queued turns" className="px-3 py-2">
                   <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold text-zinc-900">
+                    <span className="text-xs font-semibold text-foreground">
                       Queued
                     </span>
                     <Badge tone="info">{queuedTurns.length}</Badge>
@@ -286,9 +332,9 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
                     {queuedTurns.map((queued) => (
                       <li
                         key={queued.turn_id}
-                        className="flex items-center justify-between gap-2 rounded-md bg-zinc-100 px-2 py-1"
+                        className="flex items-center justify-between gap-2 rounded-md bg-surface-muted px-2 py-1"
                       >
-                        <span className="truncate text-xs text-zinc-900">
+                        <span className="truncate text-xs text-foreground">
                           {queued.user_message.text}
                         </span>
                         <Button
@@ -310,13 +356,14 @@ export function ThreadWorkspace(props: ThreadWorkspaceProps) {
                 descriptor={descriptor}
                 running={running}
                 followUpBehavior={followUpBehavior}
+                onFollowUpChange={onFollowUpChange}
                 onSubmit={onComposerSubmit}
               />
             </div>
           </>
         ) : (
           <div className="flex flex-1 items-center justify-center p-6">
-            <p className="text-sm text-zinc-500">
+            <p className="text-sm text-muted-foreground">
               Select or create a thread to begin.
             </p>
           </div>

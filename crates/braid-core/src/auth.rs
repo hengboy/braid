@@ -39,6 +39,12 @@ const RATE_LIMIT_BASE_MS: i64 = 30_000;
 const RATE_LIMIT_MAX_MS: i64 = 900_000;
 /// Device name reported for the ephemeral local token.
 const LOCAL_DEVICE_NAME: &str = "local";
+/// Minimum interval in milliseconds between `last_used_at` writes for one token.
+///
+/// The write is a best-effort usage timestamp, not part of the authorization decision, so skipping
+/// a refresh inside this window cannot weaken revocation: a revoked row is filtered out by the
+/// lookup itself.
+const LAST_USED_THROTTLE_MS: i64 = 60_000;
 
 /// Identity resolved from a verified token.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,8 +142,9 @@ impl TokenService {
     /// Resolve the identity behind `token`, or `None` when it is unknown or revoked.
     ///
     /// An ephemeral token is compared with a constant-time equality check. Any other value is
-    /// hashed and matched against a non-revoked `auth_tokens` row, whose `last_used_at` is then
-    /// refreshed.
+    /// hashed and matched against a non-revoked `auth_tokens` row on the shared read pool, so an
+    /// invalid token never touches the single writer. A successful match refreshes `last_used_at`
+    /// only when the stored value is missing or older than [`LAST_USED_THROTTLE_MS`].
     pub async fn verify(&self, token: &str) -> Result<Option<AuthContext>, CoreError> {
         if token.is_empty() {
             return Ok(None);
@@ -154,11 +161,11 @@ impl TokenService {
 
         let token_hash = sha256_hex(token);
         let row = sqlx::query(
-            "SELECT token_id, device_name FROM auth_tokens \
+            "SELECT token_id, device_name, last_used_at FROM auth_tokens \
              WHERE token_hash = ? AND revoked_at IS NULL",
         )
         .bind(&token_hash)
-        .fetch_optional(self.storage.write_pool())
+        .fetch_optional(self.storage.read_pool())
         .await?;
 
         let Some(row) = row else {
@@ -166,12 +173,20 @@ impl TokenService {
         };
         let token_id: String = row.try_get("token_id")?;
         let device_name: String = row.try_get("device_name")?;
+        let last_used_at: Option<i64> = row.try_get("last_used_at")?;
+        let now = crate::now_ms();
 
-        sqlx::query("UPDATE auth_tokens SET last_used_at = ? WHERE token_id = ?")
-            .bind(crate::now_ms())
-            .bind(&token_id)
-            .execute(self.storage.write_pool())
-            .await?;
+        let refresh_due = match last_used_at {
+            Some(last) => now.saturating_sub(last) >= LAST_USED_THROTTLE_MS,
+            None => true,
+        };
+        if refresh_due {
+            sqlx::query("UPDATE auth_tokens SET last_used_at = ? WHERE token_id = ?")
+                .bind(now)
+                .bind(&token_id)
+                .execute(self.storage.write_pool())
+                .await?;
+        }
 
         Ok(Some(AuthContext {
             token_id: Some(token_id),

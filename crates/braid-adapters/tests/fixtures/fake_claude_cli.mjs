@@ -1,12 +1,16 @@
 // Deterministic fake `claude` CLI: version/auth probes plus bidirectional NDJSON streaming.
 
 import { spawn } from "node:child_process";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const SESSION = "session-fake-claude";
 const args = process.argv.slice(2);
 const logPath = process.env.FAKE_CLAUDE_LOG;
+const echoKeys = (process.env.FAKE_CLAUDE_ECHO_ENV ?? "")
+  .split(",")
+  .map((key) => key.trim())
+  .filter(Boolean);
 
 function log(entry) {
   if (!logPath) return;
@@ -61,12 +65,26 @@ if (args.includes("auth") && args.includes("status")) {
 
 log({ pid: process.pid });
 log({ argv: args, config_dir: process.env.CLAUDE_CONFIG_DIR ?? null });
+if (echoKeys.length > 0) {
+  const envEcho = {};
+  for (const key of echoKeys) envEcho[key] = process.env[key] ?? null;
+  log({ env_echo: envEcho });
+}
 
 let spawnedChild = null;
 if (process.env.FAKE_CLAUDE_CHILD === "1") {
   spawnedChild = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
   const pidFile = process.env.FAKE_CLAUDE_CHILD_PID_FILE;
   if (pidFile) writeFileSync(pidFile, `${spawnedChild.pid}\n`);
+}
+
+// A grandchild the fixture never kills itself: only the adapter's process-group signal can
+// reap it, which proves tree cleanup instead of relying on fixture cooperation.
+let orphanChild = null;
+if (process.env.FAKE_CLAUDE_TREE_CHILD === "1") {
+  orphanChild = spawn("sleep", ["300"], { stdio: "ignore" });
+  const treePidFile = process.env.FAKE_CLAUDE_CHILD_PID_FILE;
+  if (treePidFile) writeFileSync(treePidFile, `${orphanChild.pid}\n`);
 }
 
 function shutdown() {
@@ -87,6 +105,105 @@ let resolveControl = null;
 
 async function runFirstTurn() {
   emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
+
+  if (process.env.FAKE_CLAUDE_DELTAS === "1") {
+    // Two partial thinking chunks are followed by a final assistant block with the exact same
+    // thinking text. A correct adapter must stream each distinct chunk once, not repeat the
+    // concatenation when the final message arrives.
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: "partial " },
+      },
+      session_id: SESSION,
+    });
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: "thought " },
+      },
+      session_id: SESSION,
+    });
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 1,
+        delta: { type: "text_delta", text: "dedup " },
+      },
+      session_id: SESSION,
+    });
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 1,
+        delta: { type: "text_delta", text: "answer" },
+      },
+      session_id: SESSION,
+    });
+    const content = [
+      { type: "thinking", thinking: "partial thought " },
+      { type: "text", text: "dedup answer" },
+    ];
+    if (process.env.FAKE_CLAUDE_SECOND_TEXT_PART) {
+      content.push({ type: "text", text: process.env.FAKE_CLAUDE_SECOND_TEXT_PART });
+    }
+    emit({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content,
+      },
+      session_id: SESSION,
+    });
+    emit(successResult());
+    return;
+  }
+
+  if (process.env.FAKE_CLAUDE_STAGE === "tool") {
+    emit({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "stage-tool", name: "Bash", input: { command: "sleep 30" } },
+        ],
+      },
+      session_id: SESSION,
+    });
+    await new Promise(() => {});
+  }
+
+  if (process.env.FAKE_CLAUDE_STAGE === "reasoning") {
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: "thinking without output" },
+      },
+      session_id: SESSION,
+    });
+    await new Promise(() => {});
+  }
+
+  if (process.env.FAKE_CLAUDE_STDERR_AUTH === "1") {
+    process.stderr.write("Not logged in. Run /login to authenticate.\n");
+    await new Promise(() => {});
+  }
+
+  if (process.env.FAKE_CLAUDE_STDOUT_EOF === "1") {
+    // Closing the descriptor itself is what an early provider exit looks like to the adapter; a
+    // stream-level `end()` leaves the pipe open for the parent.
+    closeSync(1);
+    await new Promise(() => {});
+  }
+
   emit({
     type: "assistant",
     message: {

@@ -10,8 +10,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # No `version` here: pnpm/action-setup reads `packageManager` from package.json, and
-      # declaring both makes it fail with "Multiple versions of pnpm specified".
+      # No `version` here: pnpm 12 comes from `packageManager` in package.json, and
+      # declaring both makes the action fail with "Multiple versions of pnpm specified".
       - name: Install pnpm
         uses: pnpm/action-setup@v4
 

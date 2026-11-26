@@ -87,6 +87,34 @@ impl OutboxWorker {
         payload: serde_json::Value,
         max_retries: u32,
     ) -> Result<String, CoreError> {
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let effect_id = self
+            .enqueue_in_tx(
+                &mut transaction,
+                effect_type,
+                dedupe_key,
+                payload,
+                max_retries,
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(effect_id)
+    }
+
+    /// Persist a new effect inside a caller-owned transaction.
+    ///
+    /// The dedupe rule is the same as [`Self::enqueue`], but the check and the insert share the
+    /// caller's transaction. A command that commits a state change together with its follow-up
+    /// work therefore leaves both or neither, so a crash can never keep a turn without its effect
+    /// or schedule an effect for a turn that rolled back.
+    pub async fn enqueue_in_tx(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        effect_type: &str,
+        dedupe_key: Option<&str>,
+        payload: serde_json::Value,
+        max_retries: u32,
+    ) -> Result<String, CoreError> {
         if let Some(key) = dedupe_key {
             let existing = sqlx::query(
                 "SELECT effect_id FROM outbox_effects \
@@ -95,7 +123,7 @@ impl OutboxWorker {
             )
             .bind(effect_type)
             .bind(key)
-            .fetch_optional(self.storage.write_pool())
+            .fetch_optional(&mut **transaction)
             .await?;
             if let Some(row) = existing {
                 return Ok(row.try_get("effect_id")?);
@@ -118,7 +146,7 @@ impl OutboxWorker {
         .bind(i64::from(max_retries))
         .bind(now)
         .bind(now)
-        .execute(self.storage.write_pool())
+        .execute(&mut **transaction)
         .await?;
         Ok(effect_id)
     }

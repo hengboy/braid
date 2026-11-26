@@ -11,6 +11,8 @@ export type WindowControlAction = "minimize" | "maximize" | "close";
  * browser storage.
  */
 export type LocalHostEndpoint = {
+  /** Host identity when the environment can report it. */
+  host_id?: string;
   base_url: string;
   ws_url: string;
   token?: string;
