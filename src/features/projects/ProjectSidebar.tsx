@@ -61,13 +61,13 @@ export function ProjectSidebar({
   };
 
   return (
-    <aside className="flex w-64 shrink-0 flex-col gap-4 border-r border-zinc-200 bg-white/60 p-3">
+    <aside className="flex w-64 shrink-0 flex-col gap-4 border-r border-border bg-surface/60 p-3">
       <section className="flex flex-col gap-2">
-        <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
           Projects
         </h2>
         {projects.length === 0 ? (
-          <p className="text-xs text-zinc-500">No projects yet.</p>
+          <p className="text-xs text-muted-foreground">No projects yet.</p>
         ) : (
           <ul className="flex flex-col gap-1">
             {projects.map((project) => (
@@ -82,15 +82,15 @@ export function ProjectSidebar({
                   }
                   className={cn(
                     "w-full rounded-md px-2 py-1 text-left text-sm",
-                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
                     project.project_id === selectedProjectId
-                      ? "bg-blue-50 font-medium text-zinc-900"
-                      : "text-zinc-900 hover:bg-zinc-100",
+                      ? "bg-accent/10 font-medium text-foreground"
+                      : "text-foreground hover:bg-surface-muted",
                   )}
                 >
                   {project.name}
                 </button>
-                <p className="truncate px-2 text-xs text-zinc-500">
+                <p className="truncate px-2 text-xs text-muted-foreground">
                   {project.root_path}
                 </p>
               </li>
@@ -103,10 +103,10 @@ export function ProjectSidebar({
         className="flex flex-col gap-2"
         onSubmit={(event) => void submit(event)}
       >
-        <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
           Add project
         </h2>
-        <label className="text-xs text-zinc-500" htmlFor="project-name">
+        <label className="text-xs text-muted-foreground" htmlFor="project-name">
           Project name
         </label>
         <Input
@@ -115,7 +115,7 @@ export function ProjectSidebar({
           onChange={(event) => setName(event.target.value)}
           autoComplete="off"
         />
-        <label className="text-xs text-zinc-500" htmlFor="root-path">
+        <label className="text-xs text-muted-foreground" htmlFor="root-path">
           Root path
         </label>
         <div className="flex gap-1">
@@ -136,7 +136,7 @@ export function ProjectSidebar({
           Create Project
         </Button>
         {error ? (
-          <p className="text-xs text-red-600" role="alert">
+          <p className="text-xs text-danger" role="alert">
             {error}
           </p>
         ) : null}

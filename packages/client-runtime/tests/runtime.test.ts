@@ -22,7 +22,7 @@ import {
   type RpcClientOptions,
   type RpcSocket,
 } from "../src/rpc-client";
-import { createBraidStore, type BraidStoreApi } from "../src/store";
+import { type BraidStoreApi, createBraidStore } from "../src/store";
 
 // --- minimal protocol-shaped fixtures -------------------------------------
 
@@ -825,10 +825,7 @@ describe("client runtime", () => {
       const client = new RpcClient({
         hostId: host.host_id,
         url: "ws://localhost/ws/rpc",
-        makeSocket: helloFactory(
-          { host, session_id: "session-1" },
-          capture,
-        ),
+        makeSocket: helloFactory({ host, session_id: "session-1" }, capture),
       });
       let resolved = false;
       let failure: unknown;
@@ -1010,9 +1007,9 @@ describe("client runtime", () => {
       }),
     );
     setThreads(live, "hostA", "p1", [thread("t-http")]);
-    expect(
-      hostState(live)?.threads.map((t) => t.thread_id) ?? [],
-    ).toContain("t-live");
+    expect(hostState(live)?.threads.map((t) => t.thread_id) ?? []).toContain(
+      "t-live",
+    );
 
     const watermark = createBraidStore();
     watermark.applySnapshot("hostA", "t-watermark", {
