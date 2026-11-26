@@ -1742,6 +1742,11 @@ fn build_turn(
         created_at: now,
         started_at: None,
         finished_at: None,
+        assistant_message: None,
+        reasoning_summary: None,
+        assistant_blob_sha256: None,
+        checkpoint_id: None,
+        tool_calls: Vec::new(),
     }
 }
 

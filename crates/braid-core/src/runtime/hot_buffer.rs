@@ -114,9 +114,32 @@ impl ActiveTurnBuffer {
         self.delta_seq
     }
 
-    /// Current estimated memory footprint in bytes.
+    /// Approximate bytes currently buffered.
     pub fn approx_bytes(&self) -> usize {
         self.approx_bytes
+    }
+
+    /// Assistant text still held in memory.
+    ///
+    /// Once a turn overflows this is only the trailing window; the older prefix is addressable
+    /// through [`Self::overflow_blob_sha256`].
+    pub fn assistant_text(&self) -> &str {
+        &self.text
+    }
+
+    /// Reasoning text still held in memory.
+    pub fn reasoning_text(&self) -> &str {
+        &self.reasoning
+    }
+
+    /// Digest addressing the spilled assistant prefix, present only after an overflow.
+    pub fn overflow_blob_sha256(&self) -> Option<&str> {
+        self.overflow_blob_sha256.as_deref()
+    }
+
+    /// Tool calls known to this turn, ordered by tool-call identifier.
+    pub fn tool_calls(&self) -> Vec<ToolCallProgress> {
+        self.active_tools.values().cloned().collect()
     }
 
     /// Append an assistant text delta and return the event describing it.
@@ -278,6 +301,7 @@ impl ActiveTurnBuffer {
         TurnHotSnapshot {
             turn_id: self.turn_id.clone(),
             delta_seq: self.delta_seq,
+            base_seq: self.base_seq,
             text: self.text.clone(),
             reasoning: self.reasoning.clone(),
             active_tools: self.active_tools.values().cloned().collect(),
@@ -307,6 +331,12 @@ impl ActiveTurnBuffer {
             thread_id: self.thread_id.clone(),
             turn_id: self.turn_id.clone(),
             checkpoint_id: format!("{}-{}", self.turn_id, self.delta_seq),
+            progress_summary: Some(format!(
+                "seq={} bytes={} tools={}",
+                self.delta_seq,
+                self.approx_bytes,
+                self.active_tools.len()
+            )),
         }))
     }
 

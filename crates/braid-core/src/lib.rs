@@ -9,12 +9,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod auth;
 pub mod blob_store;
+pub mod config;
 pub mod error;
 pub mod host_identity;
 pub mod ports;
 pub mod runtime;
 pub mod storage;
 pub mod testing;
+
+pub use config::HostConfig;
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
 ///
