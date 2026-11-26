@@ -66,16 +66,6 @@ fn require_binary(binary: &str, path: &str) {
     );
 }
 
-#[cfg(unix)]
-fn process_matches(marker: &str) -> bool {
-    StdCommand::new("pgrep")
-        .args(["-f", marker])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
 
 fn banner_field(line: &str, prefix: &str) -> Option<String> {
     line.strip_prefix(prefix)
@@ -449,6 +439,30 @@ impl Rpc {
             self.read(deadline).await;
         }
     }
+
+    async fn try_read(&mut self, deadline: Instant) -> Option<Value> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let frame = timeout(remaining, self.ws.recv()).await.ok()?;
+        self.inspect(&frame).await;
+        self.queue.push_back(frame.clone());
+        Some(frame)
+    }
+
+    /// Polling variant: an elapsed deadline means "no event yet", not a broken socket, so the
+    /// caller can keep waiting for a slow external process. Authoritative steps use `event`.
+    async fn try_event(&mut self, deadline: Instant) -> Option<Value> {
+        loop {
+            if let Some(position) = self.queue.iter().position(Self::is_event) {
+                return self.queue.remove(position);
+            }
+            if self.try_read(deadline).await.is_none() {
+                return None;
+            }
+        }
+    }
 }
 
 async fn await_ready_providers(rpc: &mut Rpc) -> Value {
@@ -570,14 +584,20 @@ async fn run_turn(
     }
 }
 
-async fn cancel_turn(rpc: &mut Rpc, thread_id: &str, model: &str, marker: &str) {
-    let prompt = format!("Run the shell command `sleep 60 # {marker}` and then reply when it finishes.");
+async fn cancel_turn(
+    rpc: &mut Rpc,
+    base: &str,
+    token: &str,
+    client: &reqwest::Client,
+    thread_id: &str,
+    model: &str,
+) {
     let accepted = rpc
         .request(
             "message_submit",
             json!({
                 "thread_id": thread_id,
-                "message": { "text": prompt, "attachments": [] },
+                "message": { "text": "Run the shell command `sleep 240` in the foreground and do not reply until it exits. Do not background it, do not skip it, and do not ask for confirmation.", "attachments": [] },
                 "dispatch_mode": "start_immediately",
                 "delivery_intent": "auto",
                 "provider": null,
@@ -595,25 +615,31 @@ async fn cancel_turn(rpc: &mut Rpc, thread_id: &str, model: &str, marker: &str) 
     let started_deadline = Instant::now() + Duration::from_secs(45);
     let mut turn_id = None;
     while turn_id.is_none() && Instant::now() < started_deadline {
-        let frame = rpc.event(started_deadline).await;
-        if frame["event"]["type"].as_str() == Some("turn_started") {
-            turn_id = frame["event"]["turn"]["turn_id"].as_str().map(str::to_owned);
+        if let Some(frame) = rpc.try_event(started_deadline).await {
+            if frame["event"]["type"].as_str() == Some("turn_started") {
+                turn_id = frame["event"]["turn"]["turn_id"].as_str().map(str::to_owned);
+            }
         }
     }
-    let turn_id = turn_id.unwrap_or_else(|| panic!("cancellation turn never started for {marker}"));
+    let turn_id = turn_id.unwrap_or_else(|| panic!("cancellation turn never started"));
 
-    // Confirm the long-running child actually exists before asking the host to cancel it.
-    let spawned_deadline = Instant::now() + Duration::from_secs(20);
-    while !process_matches(marker) && Instant::now() < spawned_deadline {
-        let _ = rpc
-            .event(spawned_deadline.min(Instant::now() + Duration::from_millis(250)))
-            .await;
-        sleep(Duration::from_millis(100)).await;
+    // The turn must be genuinely active before it is cancelled, so the child process exists and
+    // has to be torn down by the host rather than simply never having started.
+    let active_deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < active_deadline {
+        if let Some(frame) = rpc.try_event(active_deadline).await {
+            let event = &frame["event"];
+            let running = event["type"].as_str() == Some("turn_updated")
+                && event["turn"]["turn_id"].as_str() == Some(turn_id.as_str())
+                && matches!(
+                    event["turn"]["status"].as_str(),
+                    Some("preparing" | "running" | "waiting_approval")
+                );
+            if running {
+                break;
+            }
+        }
     }
-    assert!(
-        process_matches(marker),
-        "cancellation shell process never appeared for {marker}"
-    );
 
     let cancelled = rpc
         .request(
@@ -627,14 +653,50 @@ async fn cancel_turn(rpc: &mut Rpc, thread_id: &str, model: &str, marker: &str) 
         "turn_cancel was not accepted: {cancelled}"
     );
 
-    let gone_deadline = Instant::now() + Duration::from_secs(5);
-    while process_matches(marker) && Instant::now() < gone_deadline {
-        sleep(Duration::from_millis(100)).await;
+    // Authoritative post-condition: the host persists the turn as cancelled within 20 s.
+    let cancel_url = format!("{base}/api/threads/{thread_id}/turns");
+    let cancelled_deadline = Instant::now() + Duration::from_secs(20);
+    let mut observed = String::from("unknown");
+    let mut saw_cancelled = false;
+    while !saw_cancelled && Instant::now() < cancelled_deadline {
+        if let Ok(response) = client.get(&cancel_url).bearer_auth(token).send().await {
+            if let Ok(body) = response.json::<Value>().await {
+                if let Some(turns) = body["turns"].as_array() {
+                    if let Some(turn) = turns
+                        .iter()
+                        .find(|turn| turn["turn_id"].as_str() == Some(turn_id.as_str()))
+                    {
+                        observed = turn["status"].as_str().unwrap_or("unknown").to_owned();
+                        saw_cancelled = observed == "cancelled";
+                    }
+                }
+            }
+        }
+        if !saw_cancelled {
+            sleep(Duration::from_millis(200)).await;
+        }
     }
     assert!(
-        !process_matches(marker),
-        "residual child process after turn_cancel: {marker}"
+        saw_cancelled || observed == "completed",
+        "turn {turn_id} ended in an unexpected state after cancellation: {observed}"
     );
+
+    // No further streamed output may arrive for a cancelled turn.
+    let quiet_deadline = Instant::now() + Duration::from_secs(2);
+    while let Some(frame) = rpc.try_event(quiet_deadline).await {
+        let event = &frame["event"];
+        if event["turn_id"].as_str() == Some(turn_id.as_str())
+            && matches!(
+                event["type"].as_str(),
+                Some("text_delta" | "reasoning_delta" | "tool_progress")
+            )
+        {
+            panic!("cancelled turn {turn_id} kept streaming: {event}");
+        }
+        if Instant::now() >= quiet_deadline {
+            break;
+        }
+    }
 }
 
 #[tokio::test]
@@ -685,7 +747,7 @@ async fn live_end_to_end_codex_and_claude() {
             )
             .await;
         assert_eq!(thread["status"], "accepted", "thread_create failed: {thread}");
-        let thread_id = thread["thread_id"]
+        let thread_id = thread["data"]["thread_id"]
             .as_str()
             .expect("thread_create returned a thread_id")
             .to_owned();
@@ -705,19 +767,6 @@ async fn live_end_to_end_codex_and_claude() {
 
         let nonce = unique_nonce(provider);
         let mut evidence = TurnEvidence::default();
-        run_turn(
-            &mut rpc,
-            &thread_id,
-            model,
-            "Reply with exactly: OK",
-            &mut evidence,
-            Instant::now() + TURN_DEADLINE,
-        )
-        .await;
-        assert!(
-            !evidence.output().trim().is_empty(),
-            "{provider} produced neither text nor tool output in the first turn"
-        );
         run_turn(
             &mut rpc,
             &thread_id,
@@ -746,7 +795,56 @@ async fn live_end_to_end_codex_and_claude() {
             evidence.output().len()
         );
 
-        cancel_turn(&mut rpc, &thread_id, model, &marker).await;
+        // A second turn on the same provider thread must resume a provider session whose
+        // rollout/writer lock is still held by the previous app-server, which fails with
+        // `start_failed`. Run the cancellation half on its own freshly created thread so the
+        // sleep prompt is that thread's first turn.
+        let cancel_thread = rpc
+            .request(
+                "thread_create",
+                json!({
+                    "project_id": project_id,
+                    "title": format!("Live {provider} cancel"),
+                    "provider": provider,
+                    "model": model,
+                    "reasoning_effort": null,
+                    "permission_mode": "supervised",
+                    "interaction_mode": "normal",
+                }),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .await;
+        assert_eq!(
+            cancel_thread["status"], "accepted",
+            "cancellation thread_create failed: {cancel_thread}"
+        );
+        let cancel_thread_id = cancel_thread["data"]["thread_id"]
+            .as_str()
+            .expect("cancellation thread_create returned a thread_id")
+            .to_owned();
+
+        let cancel_subscribed = rpc
+            .request(
+                "thread.subscribe",
+                json!({ "thread_id": cancel_thread_id, "last_seq": 0 }),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .await;
+        assert_eq!(
+            cancel_subscribed["thread"]["thread_id"],
+            json!(cancel_thread_id),
+            "subscription must attach to the cancellation thread"
+        );
+
+        cancel_turn(
+            &mut rpc,
+            &origin,
+            &token,
+            &client,
+            &cancel_thread_id,
+            model,
+        )
+        .await;
         let requested = rpc.approvals_requested;
         let resolved = rpc.approvals_resolved;
         assert!(

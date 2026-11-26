@@ -146,6 +146,74 @@ async fn probe_health_reports_installed_authenticated_fake() {
     assert!(detail.contains("fake"), "probe should expose the fake CLI version, got {detail}");
 }
 
+#[cfg(unix)]
+fn executable_script(tag: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = temp_dir(tag).join("codex.sh");
+    std::fs::write(&path, body).expect("script should be written");
+    let mut permissions = std::fs::metadata(&path)
+        .expect("script metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).expect("script should be executable");
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_health_accepts_api_key_login() {
+    let api_key = executable_script(
+        "api-key-login",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 'codex-cli 0.172.0'
+elif [ "$1" = "login" ]; then
+  echo 'API key configured - sk-test-abcd'
+  exit 0
+fi
+"#,
+    );
+    let health = CodexAdapter::with_command(api_key, vec![])
+        .probe_health()
+        .await;
+    assert_eq!(
+        health.status,
+        ProviderHealthStatus::Ready,
+        "API-key login must count as authenticated: {:?}",
+        health.detail
+    );
+    assert!(
+        health
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("0.172.0"),
+        "probe detail should carry the CLI version: {:?}",
+        health.detail
+    );
+
+    let logged_out = executable_script(
+        "logged-out",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 'codex-cli 0.172.0'
+elif [ "$1" = "login" ]; then
+  echo 'Not logged in'
+  exit 1
+fi
+"#,
+    );
+    let health = CodexAdapter::with_command(logged_out, vec![])
+        .probe_health()
+        .await;
+    assert_eq!(
+        health.status,
+        ProviderHealthStatus::Unauthenticated,
+        "missing login must not be reported as ready: {:?}",
+        health.detail
+    );
+}
+
 #[tokio::test]
 async fn start_turn_streams_text_and_propagates_effort() {
     let dir = temp_dir("stream");

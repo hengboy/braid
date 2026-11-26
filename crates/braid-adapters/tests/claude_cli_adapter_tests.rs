@@ -226,6 +226,56 @@ async fn modes_map_orthogonally_in_argv() {
 }
 
 #[tokio::test]
+async fn supervised_turn_requests_host_permission_prompts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("supervised.log");
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter(&log)
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start supervised turn");
+    let _ = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let argv = argv_of(&log_lines(&log));
+    for flag in [
+        "--permission-mode",
+        "manual",
+        "--permission-prompts",
+        "host",
+        "--permission-prompt-tool",
+        "stdio",
+    ] {
+        assert!(
+            has_arg(&argv, flag),
+            "supervised argv missing {flag}: {argv:?}"
+        );
+    }
+    assert!(
+        !has_arg(&argv, "--dangerously-skip-permissions"),
+        "supervised turn bypassed permissions: {argv:?}"
+    );
+
+    let full_dir = tempfile::tempdir().expect("tempdir");
+    let full_log = full_dir.path().join("full.log");
+    let mut full_ctx = ctx(full_dir.path(), None);
+    full_ctx.permission_mode = PermissionMode::FullAccess;
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter(&full_log)
+        .start_turn(full_ctx, tx)
+        .await
+        .expect("start full-access turn");
+    let _ = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let full_argv = argv_of(&log_lines(&full_log));
+    assert!(
+        has_arg(&full_argv, "--dangerously-skip-permissions"),
+        "full access not mapped: {full_argv:?}"
+    );
+    assert!(
+        !has_arg(&full_argv, "manual") && !has_arg(&full_argv, "--permission-prompts"),
+        "full access must not request manual host prompts: {full_argv:?}"
+    );
+}
+
+#[tokio::test]
 async fn session_id_resume_uses_resume_flag() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("resume.log");

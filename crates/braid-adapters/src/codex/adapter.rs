@@ -154,9 +154,11 @@ impl CodexAdapter {
 }
 
 fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
+    // Supervised turns must use `untrusted`: `on-request` lets the model run commands without
+    // ever raising an approval request, which silently bypasses human approval.
     let approval_policy = match ctx.permission_mode {
         PermissionMode::FullAccess => "never",
-        _ => "on-request",
+        _ => "untrusted",
     };
     let sandbox = match ctx.interaction_mode {
         InteractionMode::Plan => "read-only",
@@ -287,11 +289,13 @@ impl ProviderAdapter for CodexAdapter {
                     .map(str::to_owned)
             })
             .or_else(|| session.clone());
+        // `thread/resume` accepts the wire thread id, which the response reports as
+        // `thread.id`; `sessionId` is not a resume key, so the previous session is the fallback.
         let wire_thread_id = response
             .pointer("/thread/id")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .or_else(|| provider_session_id.clone())
+            .or_else(|| session.clone())
             .unwrap_or_else(|| ctx.thread_id.clone());
 
         tx.send(NormalizedAgentEvent::TurnStarted {
@@ -301,7 +305,7 @@ impl ProviderAdapter for CodexAdapter {
         .map_err(|_| AdapterError::Cancelled)?;
 
         let runtime = Arc::new(TurnRuntime {
-            thread_id: wire_thread_id,
+            thread_id: wire_thread_id.clone(),
             process: process.clone(),
             stdin: AsyncMutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
@@ -325,6 +329,7 @@ impl ProviderAdapter for CodexAdapter {
         let reader_runtime = runtime.clone();
         let reader_tx = tx.clone();
         let monitor = runtime.monitor.clone();
+        self.turns.insert(ctx.turn_id.clone(), runtime.clone());
         tokio::spawn(async move {
             loop {
                 if monitor.is_cancelled() {
@@ -353,12 +358,11 @@ impl ProviderAdapter for CodexAdapter {
             tx,
             "codex",
         );
-        self.turns.insert(ctx.turn_id.clone(), runtime);
 
         Ok(TurnHandle {
             thread_id: ctx.thread_id,
             turn_id: ctx.turn_id,
-            provider_session_id,
+            provider_session_id: Some(wire_thread_id),
         })
     }
 
@@ -546,6 +550,8 @@ async fn handle_frame(
                 },
             )
             .await;
+            // The child stays alive so the just-completed turn can still be steered or
+            // cancelled; a later resume of the same session releases it first.
             false
         }
         "error" => {
@@ -578,7 +584,6 @@ async fn handle_frame(
                 )
                 .await;
             }
-            runtime.process.terminate().await;
             true
         }
         _ => false,

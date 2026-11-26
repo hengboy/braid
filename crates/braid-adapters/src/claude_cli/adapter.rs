@@ -2,8 +2,10 @@
 //!
 //! The adapter starts `claude -p --output-format stream-json --input-format stream-json --verbose
 //! --permission-prompt-tool stdio`, writes user frames as NDJSON and answers `control_request`
-//! permission prompts with `control_response` frames. All per-session environment values, notably
-//! `CLAUDE_CONFIG_DIR`, are applied to the child only.
+//! permission prompts with `control_response` frames. Supervised turns add `--permission-mode
+//! manual --permission-prompts host` so every tool is routed to that stdio prompt rather than being
+//! pre-approved by host settings. All per-session environment values, notably `CLAUDE_CONFIG_DIR`,
+//! are applied to the child only.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -165,6 +167,14 @@ impl ClaudeCliAdapter {
         if ctx.interaction_mode == InteractionMode::Plan {
             args.push("--permission-mode".to_owned());
             args.push("plan".to_owned());
+        } else if ctx.permission_mode == PermissionMode::Supervised {
+            // `manual` turns every tool into a permission prompt, and `host` routes that prompt to
+            // the `stdio` permission-prompt tool so each one arrives as a `control_request`
+            // instead of being pre-approved by host settings or auto-allowed by `default`.
+            args.push("--permission-mode".to_owned());
+            args.push("manual".to_owned());
+            args.push("--permission-prompts".to_owned());
+            args.push("host".to_owned());
         }
         if ctx.permission_mode == PermissionMode::FullAccess {
             args.push("--dangerously-skip-permissions".to_owned());
@@ -270,6 +280,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
         let reader_runtime = runtime.clone();
         let reader_tx = tx.clone();
         let monitor = runtime.monitor.clone();
+        self.turns.insert(ctx.turn_id.clone(), runtime.clone());
         tokio::spawn(async move {
             loop {
                 if monitor.is_cancelled() {
@@ -298,7 +309,6 @@ impl ProviderAdapter for ClaudeCliAdapter {
             tx,
             "claude",
         );
-        self.turns.insert(ctx.turn_id.clone(), runtime);
 
         Ok(TurnHandle {
             thread_id: ctx.thread_id,
@@ -535,6 +545,8 @@ async fn handle_frame(
                     },
                 )
                 .await;
+                // The child stays alive so the just-completed turn can still be steered or
+                // cancelled; a later resume of the same session releases it first.
                 return false;
             }
             let message = frame
@@ -555,7 +567,6 @@ async fn handle_frame(
                 )
                 .await;
             }
-            runtime.process.terminate().await;
             true
         }
         _ => false,

@@ -81,6 +81,30 @@ pub async fn probe_version(program: &str, args: &[String]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Case-insensitive fragments that mean the CLI is definitively not authenticated.
+///
+/// They are matched before the positive fragments because several negatives embed a positive one,
+/// for example `not logged in` and `unauthenticated`.
+const LOGIN_NEGATIVE_SIGNALS: [&str; 5] = [
+    "\"loggedin\":false",
+    "\"logged_in\":false",
+    "not logged in",
+    "not authenticated",
+    "unauthenticated",
+];
+
+/// Case-insensitive fragments that mean a successful probe reported an authenticated CLI.
+///
+/// Besides the textual login wording, providers print credential-shaped confirmations such as
+/// `API key configured - sk-…` instead of a session login.
+const LOGIN_POSITIVE_SIGNALS: [&str; 5] = [
+    "logged in",
+    "\"loggedin\":true",
+    "api key configured",
+    "api key",
+    "authenticated",
+];
+
 /// Runs a provider login-status probe and reports whether the CLI is authenticated.
 pub async fn probe_login(program: &str, args: &[String]) -> Option<bool> {
     let output = tokio::process::Command::new(program)
@@ -98,9 +122,19 @@ pub async fn probe_login(program: &str, args: &[String]) -> Option<bool> {
             return Some(flag);
         }
     }
-    let lowered = stdout.to_lowercase();
+    let mut lowered = stdout.to_lowercase();
+    lowered.push('\n');
+    lowered.push_str(&String::from_utf8_lossy(&output.stderr).to_lowercase());
+    if LOGIN_NEGATIVE_SIGNALS
+        .iter()
+        .any(|signal| lowered.contains(signal))
+    {
+        return Some(false);
+    }
     Some(
         output.status.success()
-            && (lowered.contains("logged in") || lowered.contains("\"loggedin\":true")),
+            && LOGIN_POSITIVE_SIGNALS
+                .iter()
+                .any(|signal| lowered.contains(signal)),
     )
 }

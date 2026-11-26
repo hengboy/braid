@@ -284,7 +284,7 @@ async fn run_suite<A: ProviderAdapter>(adapter: A, provider: &str, model: &str) 
         provider_session_id: None,
         user_message: UserMessage {
             text: format!(
-                "Run the shell command `echo braid-live-{nonce}` and then reply with its output."
+                "Create a file named braid-live-{nonce}.txt in the working directory containing the text braid-live-{nonce}, then reply with the file path and its contents."
             ),
             attachments: Vec::new(),
         },
