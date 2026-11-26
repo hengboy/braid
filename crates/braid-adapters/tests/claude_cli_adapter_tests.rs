@@ -764,14 +764,14 @@ async fn thinking_blocks_and_partial_deltas_stream_without_duplicate_final_text(
         .await
         .expect("start delta turn");
     let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
-    let reasoning = events
+    let reasoning_chunks = events
         .iter()
         .filter_map(|event| match event {
             NormalizedAgentEvent::ReasoningDelta { text } => Some(text.as_str()),
             _ => None,
         })
-        .collect::<Vec<_>>()
-        .join("");
+        .collect::<Vec<_>>();
+    let reasoning = reasoning_chunks.concat();
     let chunks = events
         .iter()
         .filter_map(|event| match event {
@@ -781,20 +781,24 @@ async fn thinking_blocks_and_partial_deltas_stream_without_duplicate_final_text(
         .collect::<Vec<_>>();
     let text = chunks.concat();
     let mut problems = Vec::new();
-    if !chunks.contains(&"dedup ") || !chunks.contains(&"answer") {
-        problems.push(format!("partial text_delta chunks missing: {chunks:?}"));
+    if reasoning_chunks != vec!["partial ", "thought "] {
+        problems.push(format!(
+            "one ReasoningDelta per distinct thinking chunk expected: {reasoning_chunks:?}"
+        ));
+    }
+    if reasoning != "partial thought " || reasoning.matches("partial thought ").count() != 1 {
+        problems.push(format!(
+            "final thinking block duplicated the streamed deltas: {reasoning:?}"
+        ));
+    }
+    if chunks != vec!["dedup ", "answer"] {
+        problems.push(format!("partial text_delta chunks expected: {chunks:?}"));
     }
     if text != "dedup answer" {
         problems.push(format!("text deltas joined to {text:?}"));
     }
     if text.matches("dedup answer").count() != 1 {
         problems.push(format!("final assistant text was duplicated: {text:?}"));
-    }
-    if !reasoning.contains("partial thought") {
-        problems.push(format!("partial thinking_delta missing: {reasoning:?}"));
-    }
-    if !reasoning.contains("final thought") {
-        problems.push(format!("final thinking block missing: {reasoning:?}"));
     }
     if !events
         .iter()
@@ -805,6 +809,49 @@ async fn thinking_blocks_and_partial_deltas_stream_without_duplicate_final_text(
     assert!(
         problems.is_empty(),
         "thinking/delta mismatches:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn assistant_message_with_two_text_parts_keeps_both_without_duplicating_the_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("two-text-parts.log");
+    let cli = adapter(&log)
+        .with_env("FAKE_CLAUDE_DELTAS", "1")
+        .with_env("FAKE_CLAUDE_SECOND_TEXT_PART", " extra answer");
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start two-text-part turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let chunks = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let text = chunks.concat();
+    let mut problems = Vec::new();
+    if chunks != vec!["dedup ", "answer", " extra answer"] {
+        problems.push(format!("two final text parts expected: {chunks:?}"));
+    }
+    if text != "dedup answer extra answer" {
+        problems.push(format!("text deltas joined to {text:?}"));
+    }
+    if text.matches("dedup answer").count() != 1 {
+        problems.push(format!("the first final text part was duplicated: {text:?}"));
+    }
+    if !events
+        .iter()
+        .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+    {
+        problems.push(format!("turn did not complete: {events:?}"));
+    }
+    assert!(
+        problems.is_empty(),
+        "two-text-part mismatches:\n{}",
         problems.join("\n")
     );
 }

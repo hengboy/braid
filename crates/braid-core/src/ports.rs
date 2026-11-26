@@ -243,6 +243,13 @@ pub trait ProviderAdapter: Send + Sync {
     async fn close_session(&self, _session_id: &str) -> Result<(), AdapterError> {
         Ok(())
     }
+
+    /// Terminate completed children that stayed idle past this adapter's configured reap budget.
+    ///
+    /// Adapters that keep a finished child alive for a resumable session override this so the host
+    /// can release it without waiting for an explicit close. Active turns must never be touched.
+    /// The default does nothing for adapters that hold no process state of their own.
+    async fn reap_idle_processes(&self) {}
 }
 
 /// The set of adapters a host can dispatch to.
@@ -252,6 +259,14 @@ pub trait ProviderRegistry: Send + Sync {
 
     /// Describe every registered provider for the host handshake.
     fn summaries(&self) -> Vec<ProviderSummary>;
+
+    /// Start the registry's background maintenance, which lets each adapter reap its own completed
+    /// idle subprocesses on the budget it was configured with.
+    ///
+    /// A host calls this once while starting; an implementation starts its loops at most once and
+    /// leaves turns that are still active alone. Registries without process state keep the default
+    /// no-op.
+    fn start_maintenance(&self) {}
 }
 
 /// Failure returned by a secret backend.

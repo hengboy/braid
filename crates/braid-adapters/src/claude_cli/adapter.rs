@@ -8,8 +8,9 @@
 //! --permission-prompts host` (or keep plan mode with the same host prompts), full-access plan
 //! turns add `--allow-dangerously-skip-permissions` and full-access normal turns use
 //! `--dangerously-skip-permissions`. Partial `thinking_delta`/`text_delta` frames and final
-//! `thinking` blocks stream as reasoning and text, and final `assistant` text already delivered
-//! through partial deltas is not repeated. All per-session environment values, notably
+//! `thinking`/`text` blocks stream as reasoning and text; final content already delivered through
+//! partial deltas is not repeated, because each final part is consumed from the unstreamed
+//! remainder of its own stream in order. All per-session environment values, notably
 //! `CLAUDE_CONFIG_DIR`, are applied to the child only.
 
 use std::collections::HashMap;
@@ -52,6 +53,16 @@ const BASE_ARGS: [&str; 8] = [
     "stdio",
 ];
 
+/// Which stream a partial delta belongs to.
+///
+/// Assistant text and thinking are tracked separately because a final `assistant` message carries
+/// both block kinds in its own block order, while each stream keeps its own chunk order.
+#[derive(Clone, Copy)]
+enum DeltaStream {
+    Text,
+    Reasoning,
+}
+
 /// Per-turn state shared by the reader, watchdog and public adapter calls.
 struct TurnRuntime {
     process: Arc<ManagedProcess>,
@@ -59,9 +70,12 @@ struct TurnRuntime {
     session: Mutex<Option<String>>,
     pending: Mutex<HashMap<String, Value>>,
     monitor: Arc<ActivityMonitor>,
-    /// Text already delivered through partial frames, used to suppress the repeated final
-    /// `assistant` text. Each match is consumed so later messages still stream normally.
+    /// Assistant text already delivered through partial frames, used to suppress the repeated
+    /// final `assistant` text.
     streamed_text: Mutex<String>,
+    /// Thinking already delivered through partial frames, used to suppress the repeated final
+    /// `assistant` thinking block.
+    streamed_reasoning: Mutex<String>,
 }
 
 impl TurnRuntime {
@@ -70,26 +84,36 @@ impl TurnRuntime {
         process::write_frame(&mut stdin, frame).await
     }
 
-    /// Records `text` as a live partial delta.
-    fn record_streamed(&self, text: &str) {
-        self.streamed_text
+    fn streamed(&self, stream: DeltaStream) -> &Mutex<String> {
+        match stream {
+            DeltaStream::Text => &self.streamed_text,
+            DeltaStream::Reasoning => &self.streamed_reasoning,
+        }
+    }
+
+    /// Records `text` as a live partial delta of `stream`.
+    fn record_streamed(&self, stream: DeltaStream, text: &str) {
+        self.streamed(stream)
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .push_str(text);
     }
 
-    /// Returns `true` when `text` was already delivered as partial deltas, consuming it from the
-    /// tracked stream so a genuinely repeated later message is not suppressed.
-    fn take_streamed(&self, text: &str) -> bool {
+    /// Consumes `text` from the unstreamed remainder of `stream` when it was already delivered as
+    /// partial deltas.
+    ///
+    /// Final parts arrive in streaming order, so each part is matched against the front of the
+    /// remainder. A part the stream never produced is not consumed and is published as new
+    /// content, which keeps a genuinely repeated later message from being suppressed.
+    fn take_streamed(&self, stream: DeltaStream, text: &str) -> bool {
         let mut streamed = self
-            .streamed_text
+            .streamed(stream)
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if !streamed.ends_with(text) {
+        if !streamed.starts_with(text) {
             return false;
         }
-        let remaining = streamed.len() - text.len();
-        streamed.truncate(remaining);
+        streamed.drain(..text.len());
         true
     }
 }
@@ -463,6 +487,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             pending: Mutex::new(HashMap::new()),
             monitor: monitor.clone(),
             streamed_text: Mutex::new(String::new()),
+            streamed_reasoning: Mutex::new(String::new()),
         });
 
         let reader_runtime = runtime.clone();
@@ -549,6 +574,11 @@ impl ProviderAdapter for ClaudeCliAdapter {
             runtime.process.terminate().await;
         }
         Ok(())
+    }
+
+    /// Reap completed idle children on the adapter's configured `idle_process_reap_secs` budget.
+    async fn reap_idle_processes(&self) {
+        self.reap_idle_once().await;
     }
 
     async fn respond_approval(
@@ -643,7 +673,7 @@ async fn handle_frame(
                         .filter(|text| !text.is_empty())
                     {
                         runtime.monitor.set_stage(ActivityStage::Streaming);
-                        runtime.record_streamed(text);
+                        runtime.record_streamed(DeltaStream::Text, text);
                         send(
                             tx,
                             NormalizedAgentEvent::TextDelta {
@@ -660,6 +690,7 @@ async fn handle_frame(
                         .filter(|text| !text.is_empty())
                     {
                         runtime.monitor.set_stage(ActivityStage::Reasoning);
+                        runtime.record_streamed(DeltaStream::Reasoning, text);
                         send(
                             tx,
                             NormalizedAgentEvent::ReasoningDelta {
@@ -684,7 +715,7 @@ async fn handle_frame(
                                 .filter(|t| !t.is_empty())
                             {
                                 runtime.monitor.set_stage(ActivityStage::Streaming);
-                                if runtime.take_streamed(text) {
+                                if runtime.take_streamed(DeltaStream::Text, text) {
                                     continue;
                                 }
                                 send(
@@ -703,6 +734,9 @@ async fn handle_frame(
                                 .filter(|t| !t.is_empty())
                             {
                                 runtime.monitor.set_stage(ActivityStage::Reasoning);
+                                if runtime.take_streamed(DeltaStream::Reasoning, text) {
+                                    continue;
+                                }
                                 send(
                                     tx,
                                     NormalizedAgentEvent::ReasoningDelta {

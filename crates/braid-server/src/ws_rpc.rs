@@ -406,13 +406,15 @@ fn command_from(method: &str, params: Value) -> Option<Command> {
                 thread_id: String,
                 approval_id: String,
                 decision: ApprovalDecision,
+                #[serde(default)]
+                client_id: Option<String>,
             }
             let params: Params = serde_json::from_value(params).ok()?;
             Command::ApprovalRespond {
                 thread_id: params.thread_id,
                 approval_id: params.approval_id,
                 decision: params.decision,
-                client_id: None,
+                client_id: params.client_id,
             }
         }
         _ => return None,

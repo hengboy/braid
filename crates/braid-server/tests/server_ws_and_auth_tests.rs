@@ -1,5 +1,5 @@
 //! Behavior coverage for the server's HTTP auth boundary, pairing, blob validation and
-//! WebSocket control channel. Traceability: REQ-007 / AC-012 / AC-013.
+//! WebSocket control channel. Traceability: REQ-002 / AC-002, REQ-003 / AC-006, REQ-005 / AC-010.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -20,8 +20,8 @@ use braid_core::runtime::event_bus::thread_stream_id;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, DeliveryIntent, DispatchMode,
-    InteractionMode, PermissionMode, TurnStatus, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
+    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, TurnStatus, UserMessage,
 };
 use braid_protocol::host::HostKind;
 use braid_protocol::rpc::{
@@ -1374,4 +1374,90 @@ async fn spilled_turn_output_is_retrievable_over_http() {
     )
     .await;
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND, "an unknown digest must 404");
+}
+
+// AC-006: an approval decision sent over /ws/rpc carries its client id into proj_approvals; an
+// omitted client id stays NULL. Both cases drive a real supervised approval through the runtime.
+#[tokio::test]
+async fn ws_approval_respond_persists_resolved_by_client() {
+    for (label, client_id, expected) in [
+        ("with client id", Some("web-ui"), Some("web-ui")),
+        ("without client id", None, None),
+    ] {
+        let r = rig_with(
+            RuntimeConfig::default().event_bus_capacity,
+            MockTurnScript {
+                events: vec![NormalizedAgentEvent::ApprovalRequested {
+                    request_id: "req-client".to_owned(),
+                    kind: ApprovalKind::ToolApproval,
+                    request: ApprovalRequest {
+                        tool_name: Some("Bash".to_owned()),
+                        command: Some("echo hi".to_owned()),
+                        payload: json!({}),
+                    },
+                }],
+                await_approval: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        submit_message(&r.runtime, &r.thread_id, "please run").await;
+        assert!(
+            wait_until(|| async {
+                !r.storage
+                    .list_pending_approvals(&r.thread_id)
+                    .await
+                    .unwrap_or_default()
+                    .is_empty()
+            })
+            .await,
+            "{label}: an approval should become pending"
+        );
+        let approval_id = r
+            .storage
+            .list_pending_approvals(&r.thread_id)
+            .await
+            .expect("pending approvals")[0]
+            .approval_id
+            .clone();
+
+        let handle = serve(r.state.clone()).await.expect("serve");
+        let auth = auth_protocol(MEMORY_TOKEN);
+        let mut ws = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+        let mut params = json!({
+            "thread_id": r.thread_id,
+            "approval_id": approval_id,
+            "decision": decision(ApprovalOutcome::Approved),
+        });
+        if let Some(id) = client_id {
+            params["client_id"] = json!(id);
+        }
+        let reply = rpc(&mut ws, 60, "approval.respond", params).await;
+        assert_eq!(reply["status"], json!("accepted"), "{label}: {reply}");
+
+        assert!(
+            wait_until(|| async {
+                r.storage
+                    .get_approval(&approval_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|approval| approval.status != ApprovalStatus::Pending)
+            })
+            .await,
+            "{label}: the approval must be resolved"
+        );
+        let approval = r
+            .storage
+            .get_approval(&approval_id)
+            .await
+            .expect("read approval")
+            .expect("approval row");
+        assert_eq!(
+            approval.resolved_by_client.as_deref(),
+            expected,
+            "{label}: persisted client attribution"
+        );
+        handle.shutdown().await;
+    }
 }

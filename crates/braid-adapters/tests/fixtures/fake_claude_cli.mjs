@@ -107,12 +107,24 @@ async function runFirstTurn() {
   emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
 
   if (process.env.FAKE_CLAUDE_DELTAS === "1") {
+    // Two partial thinking chunks are followed by a final assistant block with the exact same
+    // thinking text. A correct adapter must stream each distinct chunk once, not repeat the
+    // concatenation when the final message arrives.
     emit({
       type: "stream_event",
       event: {
         type: "content_block_delta",
         index: 0,
-        delta: { type: "thinking_delta", thinking: "partial thought " },
+        delta: { type: "thinking_delta", thinking: "partial " },
+      },
+      session_id: SESSION,
+    });
+    emit({
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: "thought " },
       },
       session_id: SESSION,
     });
@@ -134,14 +146,18 @@ async function runFirstTurn() {
       },
       session_id: SESSION,
     });
+    const content = [
+      { type: "thinking", thinking: "partial thought " },
+      { type: "text", text: "dedup answer" },
+    ];
+    if (process.env.FAKE_CLAUDE_SECOND_TEXT_PART) {
+      content.push({ type: "text", text: process.env.FAKE_CLAUDE_SECOND_TEXT_PART });
+    }
     emit({
       type: "assistant",
       message: {
         role: "assistant",
-        content: [
-          { type: "thinking", thinking: "final thought" },
-          { type: "text", text: "dedup answer" },
-        ],
+        content,
       },
       session_id: SESSION,
     });

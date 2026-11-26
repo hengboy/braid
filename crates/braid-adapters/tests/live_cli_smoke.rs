@@ -345,3 +345,59 @@ async fn claude_live_streaming_and_supervised_approval() {
     require_live_opt_in();
     run_suite(ClaudeCliAdapter::new(), "claude", "claude-haiku-5-5").await;
 }
+
+/// AC-016: the real `claude` CLI must accept Plan + Supervised as orthogonal flags and still
+/// finish a turn; this is the combination that used to lose `--permission-prompts host`.
+#[tokio::test]
+#[ignore = "requires BRAID_LIVE_CLI_SMOKE=1 and authenticated local claude CLI"]
+async fn claude_live_plan_and_supervised_flags_are_accepted() {
+    require_live_opt_in();
+    let adapter = ClaudeCliAdapter::new();
+    let health = adapter.probe_health().await;
+    assert_eq!(
+        health.status,
+        ProviderHealthStatus::Ready,
+        "claude live CLI not ready: status={:?} detail={:?}",
+        health.status,
+        health.detail
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ctx = TurnContext {
+        thread_id: "live-claude-plan-thread".to_owned(),
+        turn_id: "live-claude-plan-turn".to_owned(),
+        provider_session_id: None,
+        user_message: UserMessage {
+            text: "Reply with exactly the word PLAN. Do not use any tools.".to_owned(),
+            attachments: Vec::new(),
+        },
+        model: "claude-haiku-5-5".to_owned(),
+        reasoning_effort: None,
+        permission_mode: PermissionMode::Supervised,
+        interaction_mode: InteractionMode::Plan,
+        cwd: dir.path().to_path_buf(),
+        env: Vec::new(),
+    };
+    assert_eq!(ctx.permission_mode, PermissionMode::Supervised);
+    assert_eq!(ctx.interaction_mode, InteractionMode::Plan);
+
+    let (tx, mut rx) = mpsc::channel::<NormalizedAgentEvent>(64);
+    let handle = adapter
+        .start_turn(ctx, tx)
+        .await
+        .unwrap_or_else(|e| panic!("claude plan+supervised start_turn failed: {e}"));
+    let mut evidence = Evidence::default();
+    collect_turn(&adapter, &handle, &mut rx, "claude", &mut evidence).await;
+    assert!(
+        evidence.completed,
+        "claude Plan+Supervised turn did not reach TurnCompleted"
+    );
+    assert!(
+        evidence.has_output(),
+        "claude Plan+Supervised turn produced neither text nor tool output"
+    );
+    eprintln!(
+        "[live:claude] plan+supervised accepted: approved={} text_len={} completed={}",
+        evidence.approvals, evidence.text_len, evidence.completed
+    );
+}

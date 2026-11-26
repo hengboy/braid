@@ -86,6 +86,10 @@ impl Runtime {
             }),
         );
 
+        // Adapter-owned background loops release completed provider subprocesses once their idle
+        // budget elapses, so a finished session does not keep a child alive for the host lifetime.
+        providers.start_maintenance();
+
         let actor = Actor {
             storage: storage.clone(),
             providers,
@@ -1889,6 +1893,22 @@ impl Actor {
         outputs.assistant_blob_sha256 = self.complete_text_digest(&outputs).await?;
 
         let mut transaction = self.storage.write_pool().begin().await?;
+        // A cancel, failure or credential abort can make the turn terminal after this completion
+        // frame was queued. Claiming the completion with a guarded update detects that: a stale
+        // frame then keeps the first terminal outcome, its outputs and its event stream instead of
+        // flipping the row again and promoting or dispatching a successor for a turn that already
+        // finished.
+        let claimed = sqlx::query(
+            "UPDATE proj_turns SET status = 'completed', finished_at = ? \
+             WHERE turn_id = ? AND status NOT IN ('cancelled', 'interrupted', 'failed', 'completed')",
+        )
+        .bind(now)
+        .bind(&turn_id)
+        .execute(&mut *transaction)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(());
+        }
         let completed = Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,

@@ -614,6 +614,11 @@ impl ProviderAdapter for CodexAdapter {
         Ok(())
     }
 
+    /// Reap completed idle children on the adapter's configured `idle_process_reap_secs` budget.
+    async fn reap_idle_processes(&self) {
+        self.reap_idle_once().await;
+    }
+
     async fn respond_approval(
         &self,
         handle: &TurnHandle,

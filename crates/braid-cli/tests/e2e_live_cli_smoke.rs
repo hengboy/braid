@@ -1,5 +1,5 @@
 //! Live end-to-end smoke over the real `braid` binary and both installed agent CLIs.
-//! Traceability: REQ-012 / AC-019. Run only with `BRAID_LIVE_CLI_SMOKE=1`.
+//! Traceability: REQ-008 / AC-016. Run only with `BRAID_LIVE_CLI_SMOKE=1`.
 //!
 //! The WebSocket client is deliberately self-contained: `tokio-tungstenite` is a direct test
 //! dependency but its Sink/Stream extension traits are not, so framing is done over the raw
@@ -613,6 +613,57 @@ async fn run_turn(
     }
 }
 
+/// AC-016: after a turn completes, a fresh read through the turns API must return the durable
+/// assistant reply and its tool trace; streaming events alone are not sufficient evidence.
+async fn assert_persisted_turn_output(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    thread_id: &str,
+    turn_id: &str,
+    provider: &str,
+    expect_tools: bool,
+) {
+    let url = format!("{base}/api/threads/{thread_id}/turns");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut persisted = None;
+    while Instant::now() < deadline {
+        if let Ok(response) = client.get(&url).bearer_auth(token).send().await {
+            if let Ok(body) = response.json::<Value>().await {
+                if let Some(turns) = body["turns"].as_array() {
+                    if let Some(turn) = turns
+                        .iter()
+                        .find(|turn| turn["turn_id"].as_str() == Some(turn_id))
+                    {
+                        if turn["assistant_message"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                        {
+                            persisted = Some(turn.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    let turn = persisted.unwrap_or_else(|| {
+        panic!(
+            "{provider} turn {turn_id} had no persisted assistant_message in a fresh read: {url}"
+        )
+    });
+    let tool_calls = turn["tool_calls"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{provider} turn {turn_id} has no tool_calls array: {turn}"));
+    if expect_tools {
+        assert!(
+            !tool_calls.is_empty(),
+            "{provider} turn {turn_id} lost its persisted tool trace: {turn}"
+        );
+    }
+}
+
 async fn cancel_turn(
     rpc: &mut Rpc,
     base: &str,
@@ -829,6 +880,20 @@ async fn live_end_to_end_codex_and_claude() {
             !evidence.output().trim().is_empty(),
             "{provider} follow-up turn produced no output"
         );
+        let warmup_turn_id = evidence
+            .turn_id
+            .clone()
+            .unwrap_or_else(|| panic!("{provider} warmup turn had no turn_started event"));
+        assert_persisted_turn_output(
+            &client,
+            &origin,
+            &token,
+            &thread_id,
+            &warmup_turn_id,
+            provider,
+            false,
+        )
+        .await;
         run_turn(
             &mut rpc,
             &thread_id,
@@ -861,6 +926,20 @@ async fn live_end_to_end_codex_and_claude() {
             rpc.approvals_resolved,
             evidence.output().len()
         );
+        let completed_turn_id = evidence
+            .turn_id
+            .clone()
+            .unwrap_or_else(|| panic!("{provider} completed turn had no turn_started event"));
+        assert_persisted_turn_output(
+            &client,
+            &origin,
+            &token,
+            &thread_id,
+            &completed_turn_id,
+            provider,
+            rpc.approvals_requested > 0,
+        )
+        .await;
 
         // A second turn on the same provider thread must resume a provider session whose
         // rollout/writer lock is still held by the previous app-server, which fails with

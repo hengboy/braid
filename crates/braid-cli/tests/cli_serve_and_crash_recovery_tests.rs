@@ -1158,3 +1158,60 @@ async fn rotating_logs_redact_credentials_and_keep_uuid() {
         "redaction must leave a visible marker: {combined}"
     );
 }
+
+/// AC-011: an environment credential alone authorizes a non-loopback bind without pairing or a
+/// secret file; removing it from an otherwise empty host must still fail closed.
+#[tokio::test]
+async fn env_token_authorizes_non_loopback_bind_without_pair_or_file_secret() {
+    let token = "0123456789abcdef".repeat(4);
+    let home = tempfile::tempdir().expect("temp HOME");
+    let (mut child, address, _) = spawn_serve_env(
+        home.path(),
+        &["--bind", "0.0.0.0:0"],
+        &[("BRAID_AUTH_TOKEN", token.as_str())],
+    )
+    .await;
+    let status = reqwest::Client::new()
+        .get(format!(
+            "http://{}/api/health",
+            dial_address(&address)
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("env-token health request")
+        .status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "BRAID_AUTH_TOKEN must authorize a non-loopback bind without --pair"
+    );
+    child.kill().await.ok();
+
+    let empty_home = tempfile::tempdir().expect("credential-free temp HOME");
+    let result = timeout(
+        Duration::from_secs(10),
+        braid()
+            .env("HOME", empty_home.path())
+            .env_remove("BRAID_AUTH_TOKEN")
+            .args(["serve", "--bind", "0.0.0.0:0"])
+            .output(),
+    )
+    .await
+    .expect("credential-free start must fail promptly")
+    .expect("spawn braid serve");
+    assert!(
+        !result.status.success(),
+        "a non-loopback bind with no credential must exit non-zero"
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        !stdout.contains("braid listening on http://"),
+        "no listener may be printed without credentials: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr).to_ascii_lowercase();
+    assert!(
+        stderr.contains("auth") || stderr.contains("pair") || stderr.contains("token"),
+        "the failure must explain the missing credential: {stderr}"
+    );
+}

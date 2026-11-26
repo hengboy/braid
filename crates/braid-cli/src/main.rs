@@ -224,8 +224,8 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
 /// Refuse a non-loopback bind that no credential could authenticate.
 ///
 /// A loopback listener is always allowed because the operating system keeps it local. A remote
-/// listener is accepted when the host already holds an unrevoked device token, a stored auth
-/// secret (the file prefers a per-run `BRAID_AUTH_TOKEN`) or the operator asked for `--pair`.
+/// listener is accepted when the host already holds an unrevoked device token, a per-run
+/// `BRAID_AUTH_TOKEN`, a stored auth secret or the operator asked for `--pair`.
 async fn ensure_bindable(
     bind: SocketAddr,
     pair: bool,
@@ -233,6 +233,11 @@ async fn ensure_bindable(
     secrets: &FileSecretStore,
 ) -> Result<()> {
     if bind.ip().is_loopback() || pair {
+        return Ok(());
+    }
+    // The environment credential authorizes this run only, so it is checked beside the stored file
+    // secret instead of being written into the data directory.
+    if secret_file::environment_token().is_some() {
         return Ok(());
     }
     if secrets
