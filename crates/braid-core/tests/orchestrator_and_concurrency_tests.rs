@@ -19,7 +19,7 @@ use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
     DispatchMode, DeliveryIntent, InteractionMode, PermissionMode, ServerEvent, ThreadStatus,
-    TurnStatus, UserMessage,
+    ToolCallStatus, TurnStatus, UserMessage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
@@ -2716,6 +2716,179 @@ async fn startup_reconciliation_preserves_persisted_turn_outputs() {
             .count(),
         1,
         "reconciliation must append exactly one turn_interrupted event for the crashed turn"
+    );
+    rig.handle.shutdown().await;
+}
+
+// REQ-002 / AC-002: a normally completed turn persists its hot-buffer outputs and the committed
+// turn_completed event carries the same values.
+#[tokio::test]
+async fn completed_turn_persists_buffered_outputs_and_event_carries_them() {
+    const REASONING: &str = "reasoning before answering";
+    const ANSWER: &str = "assembled answer";
+    const TOOL_ID: &str = "call-complete";
+
+    let script = MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::ReasoningDelta {
+                text: REASONING.to_owned(),
+            },
+            NormalizedAgentEvent::TextDelta {
+                text: "assembled ".to_owned(),
+            },
+            NormalizedAgentEvent::TextDelta {
+                text: "answer".to_owned(),
+            },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: TOOL_ID.to_owned(),
+                name: "Bash".to_owned(),
+                input: json!({}),
+            },
+            NormalizedAgentEvent::ToolOutput {
+                tool_call_id: TOOL_ID.to_owned(),
+                chunk: "ls output".to_owned(),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: TOOL_ID.to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(script)).await;
+    let submitted = rig.send("complete-outputs", "hello").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        rig.status(&turn_id, TurnStatus::Completed).await,
+        "the ungated script must complete deterministically"
+    );
+
+    let persisted = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(persisted.status, TurnStatus::Completed);
+    assert!(
+        persisted.finished_at.is_some(),
+        "a completed turn must record finished_at"
+    );
+    let answer = persisted
+        .assistant_message
+        .as_deref()
+        .expect("completed turn must persist the buffered assistant text");
+    assert_eq!(answer, ANSWER, "assistant text deltas must be concatenated");
+    let reasoning = persisted
+        .reasoning_summary
+        .as_deref()
+        .expect("completed turn must persist the buffered reasoning summary");
+    assert_eq!(reasoning, REASONING, "reasoning deltas must be concatenated");
+    let call = persisted
+        .tool_calls
+        .iter()
+        .find(|call| call.tool_call_id == TOOL_ID)
+        .expect("completed turn must persist the emitted tool call");
+    assert_eq!(call.name, "Bash");
+    assert_eq!(call.status, ToolCallStatus::Completed);
+    assert_eq!(call.output_preview.as_deref(), Some("ls output"));
+
+    let payloads = committed_payloads(&rig.storage, &rig.tid, "turn_completed").await;
+    assert_eq!(
+        payloads.len(),
+        1,
+        "the committed stream must contain exactly one turn_completed"
+    );
+    let event = serde_json::from_value::<ServerEvent>(payloads[0].clone())
+        .expect("turn_completed payload must decode through the protocol type");
+    let ServerEvent::TurnCompleted { turn } = event else {
+        panic!("expected a TurnCompleted event");
+    };
+    assert_eq!(turn.turn_id, turn_id);
+    assert_eq!(turn.assistant_message.as_deref(), Some(answer));
+    assert_eq!(turn.reasoning_summary.as_deref(), Some(reasoning));
+    assert_eq!(
+        turn.tool_calls, persisted.tool_calls,
+        "the event must carry the same tool calls as the persisted row"
+    );
+
+    let handle = rig.handle.clone();
+    let tid = rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let handle = handle.clone();
+            let tid = tid.clone();
+            async move { handle.bus().buffer_for(&tid).is_none() }
+        })
+        .await,
+        "the hot buffer must be released after completion"
+    );
+    rig.handle.shutdown().await;
+}
+
+// REQ-002 / AC-002: an oversized completed answer keeps only the trailing window in the durable
+// row while its assistant_blob_sha256 still addresses the complete original text.
+#[tokio::test]
+async fn completed_overflow_turn_persists_trailing_window_and_full_blob() {
+    const KIB: usize = 1024;
+    const TRAILER: &str = "FINAL-TAIL-MARKER";
+    let original = format!("{}{TRAILER}", "x".repeat(4 * KIB * KIB + 8 * KIB));
+    let script = MockTurnScript {
+        events: vec![NormalizedAgentEvent::TextDelta {
+            text: original.clone(),
+        }],
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(script)).await;
+    let submitted = rig.send("complete-overflow", "hello").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(
+        rig.status(&turn_id, TurnStatus::Completed).await,
+        "the overflow turn must complete deterministically"
+    );
+
+    let persisted = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn exists");
+    assert_eq!(persisted.status, TurnStatus::Completed);
+    let trailing = persisted
+        .assistant_message
+        .as_deref()
+        .expect("overflow turn must persist a trailing text window");
+    assert!(!trailing.is_empty());
+    assert!(
+        trailing.len() <= 64 * KIB,
+        "the persisted trailing window must be at most 64 KiB"
+    );
+    assert!(
+        original.ends_with(trailing),
+        "the persisted window must be the newest bytes of the answer"
+    );
+    let digest = persisted
+        .assistant_blob_sha256
+        .as_deref()
+        .expect("overflow turn must persist a non-null assistant blob digest");
+    let store = BlobStore::new(rig._dir.path().join("blobs"));
+    let bytes = store
+        .get(digest)
+        .await
+        .expect("persisted digest must be readable through BlobStore");
+    assert_eq!(
+        String::from_utf8(bytes).expect("spilled text must be UTF-8"),
+        original,
+        "the persisted digest must address the complete original answer"
     );
     rig.handle.shutdown().await;
 }

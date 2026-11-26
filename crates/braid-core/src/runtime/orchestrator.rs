@@ -70,7 +70,7 @@ impl Runtime {
         let supervisor = ActiveRunSupervisor::new(
             storage.clone(),
             providers.clone(),
-            blobs,
+            blobs.clone(),
             bus.clone(),
             router.clone(),
             sink,
@@ -93,6 +93,7 @@ impl Runtime {
             router: router.clone(),
             supervisor: supervisor.clone(),
             outbox: outbox.clone(),
+            blobs,
         };
         tokio::spawn(async move { actor.run(rx).await });
 
@@ -417,6 +418,7 @@ struct Actor {
     router: Arc<ApprovalRouter>,
     supervisor: Arc<ActiveRunSupervisor>,
     outbox: OutboxWorker,
+    blobs: BlobStore,
 }
 
 impl Actor {
@@ -1880,24 +1882,25 @@ impl Actor {
     ) -> Result<(), CoreError> {
         let thread_id = turn.thread_id.clone();
         let turn_id = turn.turn_id.clone();
-        let mut completed = turn;
-        completed.status = TurnStatus::Completed;
-        completed.finished_at = Some(now);
-        completed.usage = usage.clone();
-        let usage_json = match &usage {
-            Some(usage) => Some(serde_json::to_string(usage)?),
-            None => None,
-        };
+        // The hot buffer holds the only copy of the streamed text, reasoning, overflow digest and
+        // tool calls, so snapshot it before the transaction opens and persist that same snapshot in
+        // the row the completion event carries.
+        let mut outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
+        outputs.assistant_blob_sha256 = self.complete_text_digest(&outputs).await?;
 
         let mut transaction = self.storage.write_pool().begin().await?;
-        sqlx::query(
-            "UPDATE proj_turns SET status = 'completed', finished_at = ?, usage_json = ? \
-             WHERE turn_id = ?",
+        let completed = Storage::update_turn_outputs_in_tx(
+            &mut transaction,
+            &turn_id,
+            TurnStatus::Completed,
+            outputs.assistant_message.as_deref(),
+            outputs.reasoning_summary.as_deref(),
+            outputs.assistant_blob_sha256.as_deref(),
+            &outputs.tool_calls,
+            usage.as_ref(),
+            None,
+            now,
         )
-        .bind(now)
-        .bind(usage_json)
-        .bind(&turn_id)
-        .execute(&mut *transaction)
         .await?;
 
         let current_thread = load_thread(&mut transaction, &thread_id)
@@ -2221,6 +2224,32 @@ impl Actor {
             assistant_blob_sha256: guard.overflow_blob_sha256().map(str::to_owned),
             tool_calls: guard.tool_calls(),
         }
+    }
+
+    /// Digest addressing a completed turn's whole assistant answer.
+    ///
+    /// A stream that overflowed the hot buffer keeps only its newest trailing window in memory while
+    /// `assistant_blob_sha256` names the prefix that already left it. Recomposing both and storing
+    /// the result makes the persisted digest resolve to the complete answer instead of just the
+    /// older part. A stream that never overflowed has no blob and keeps none.
+    async fn complete_text_digest(
+        &self,
+        outputs: &BufferedOutputs,
+    ) -> Result<Option<String>, CoreError> {
+        let Some(prefix) = outputs.assistant_blob_sha256.as_deref() else {
+            return Ok(None);
+        };
+        let mut full = match self.blobs.get(prefix).await {
+            Ok(bytes) => bytes,
+            // A missing predecessor only loses history that is no longer reachable; the answer
+            // written now still stays addressable.
+            Err(CoreError::NotFound) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if let Some(trailing) = outputs.assistant_message.as_deref() {
+            full.extend_from_slice(trailing.as_bytes());
+        }
+        Ok(Some(self.blobs.put(&full).await?))
     }
 
     /// Release the in-memory state of a turn whose terminal cleanup already committed.
