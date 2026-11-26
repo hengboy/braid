@@ -54,6 +54,245 @@ frontend stacks the same way.
 `packages/client-runtime` must not declare `react`, `react-dom` or `@tauri-apps/*`, and
 `@tauri-apps/*` imports are allowed only in `src/platform/tauri-adapter.ts`.
 
+## Overall architecture design
+
+Braid is one host per machine. A single Rust process owns the database, the agent subprocesses and
+the schedule; a browser or a webview only ever reaches it through the HTTP and WebSocket surfaces.
+That shape follows from five constraints:
+
+| Constraint | Where it lands |
+| --- | --- |
+| One writer owns persisted state | `braid-core` applies every command in one SQLite transaction |
+| Agent work is not retryable | `ActiveRunSupervisor` runs a turn at most once; a crash ends it as `interrupted` |
+| The wire schema has one authority | `braid-protocol` defines it; `packages/protocol-ts` is generated |
+| The transport owns no state | `braid-server` translates and enforces, never persists |
+| Memory stays bounded | `ActiveTurnBuffer` caps a turn at 4 MiB and spills overflow to blobs |
+
+### Process topology
+
+Both entry points assemble the same crates in the same order: open the data directory, build the
+runtime, reconcile the turns that survived a crash, then bind the listener. Only the process around
+the listener differs.
+
+```text
+  braid serve | pair | auth           src-tauri (Tauri 2)
+  \                                   /
+      `--------- same assembly path ---------'
+                       |
+                      braid-server
+             /ws/rpc   /api   static dist/
+                       |
+                     braid-core runtime
+   serial actor / ActiveRunSupervisor / EventBus / OutboxWorker
+                       |
+        +-----------------------------------+
+        |                                   |
+        ~/.braid/                           braid-adapters
+        braid.db (SQLite, WAL)              codex app-server
+        blobs/  host.json                   claude stream-json
+        pairing_codes.json  secret
+```
+
+The headless binary takes its credential from `BRAID_AUTH_TOKEN` or the `secret` document. The
+desktop shell instead generates a per-process 256-bit token, keeps it in process memory and hands
+it to the webview through one native IPC command, so it never reaches disk.
+
+### Runtime components
+
+| Component | Module | Responsibility | Invariant |
+| --- | --- | --- | --- |
+| Serial actor | `braid-core/src/runtime/orchestrator.rs` | applies commands and provider events on one ordered path | one transaction per command covering receipt, events and projections |
+| Run supervisor | `braid-core/src/runtime/supervisor.rs` | starts, steers, cancels and answers live provider turns | at most once, never replayed after a crash |
+| Turn buffer | `braid-core/src/runtime/hot_buffer.rs` | holds in-flight text, reasoning and tool progress | 4 MiB cap, 256 KiB tool spill, 64 KiB trailing window |
+| Event bus | `braid-core/src/runtime/event_bus.rs` | sequences committed and transient events for subscribers | subscribe-before-snapshot, no missed or duplicated frame |
+| Approval router | `braid-core/src/runtime/approval_router.rs` | wakes a turn blocked on a human decision | first decision wins, duplicates are inert |
+| Outbox worker | `braid-core/src/runtime/worker.rs` | runs short idempotent side effects | leased claim, bounded retries, never an agent turn |
+| Storage | `braid-core/src/storage.rs` | migrations, projections, receipts and blob access | one write connection, four read-only connections |
+
+### Persistence model
+
+One database holds all of it. Groups below follow the migration that creates them.
+
+| Group | Tables | Role |
+| --- | --- | --- |
+| Command and event log | `command_receipts`, `events`, `outbox_effects` | idempotency, ordered history, leased side effects |
+| Domain projections | `proj_projects`, `proj_workspaces`, `proj_threads`, `proj_turns`, `proj_approvals` | the read model every endpoint serves |
+| Access | `auth_tokens` | SHA-256 digests of paired device tokens |
+| Reserved | `proj_pull_requests`, `checkpoints`, `attachments` | shaped ahead of the features that will use them |
+
+WAL mode, epoch-millisecond timestamps from `braid_core::now_ms` and UUIDv7 identifiers keep
+appends sequential and comparable across tables. A read goes to the read-only pool, which fails at
+the SQLite level if a read path ever tries to write.
+
+### Ownership boundaries
+
+- `braid-core` depends on the wire crate only: no adapter, no transport, no desktop shell.
+- `braid-adapters` may call `braid-core` ports but never opens the database.
+- `braid-server` may read core APIs but holds no durable state of its own.
+- `src-tauri` keeps four IPC groups (endpoint, directory and editor, window control, tray badge);
+  business logic stays behind the HTTP and WebSocket surfaces.
+- `packages/client-runtime` knows one host at a time and imports no React and no Tauri package.
+
+## Communication architecture design
+
+Braid splits its surfaces by payload shape, not by convenience. Control traffic is small, ordered
+and bidirectional; reads are idempotent and cacheable; bulk bytes are addressable by digest. Keeping
+them apart is what stops a 4 MiB tool output from delaying an approval decision.
+
+| Channel | Protocol | Direction | Owns |
+| --- | --- | --- | --- |
+| `/ws/rpc` | JSON-RPC 2.0 over WebSocket | bidirectional | commands, subscriptions, committed and transient events |
+| `/api/*` | HTTP/JSON | request/response | identity, pairing, device administration, read projections, blob bytes |
+| static | HTTP | request/response | the built workbench (`dist/`) |
+| Tauri IPC | `invoke` | webview → shell | endpoint, directory and editor, window control, tray badge |
+
+Only `/api/health` and `/api/auth/pair` are unauthenticated; every other `/api` route and `/ws/rpc`
+requires a valid credential — the in-memory host token, a paired device token or a same-origin
+session cookie. Compressed responses and a 16 MiB request-body limit apply to every route.
+
+### Handshake and authentication
+
+The socket is authenticated before a single frame is read. Failure is a plain HTTP status, never a
+JSON-RPC error, so an unauthenticated peer learns nothing about the protocol.
+
+```text
+  GET /ws/rpc
+    Sec-WebSocket-Protocol: braid.v1, auth.<token>
+    Origin: <page origin>
+  |
+  +--> origin present but neither same-origin nor allow-listed ... 403
+  +--> query string present ...................................... 401
+  +--> braid.v1 missing from the subprotocols ................... 401
+  +--> no valid auth.<token> and no session cookie .............. 401
+  |
+  +--> 101 Switching Protocols: echo braid.v1 only
+       braid.ready { host, session_id } follows immediately
+```
+
+- A token is accepted only as the `auth.<token>` subprotocol or as a same-origin `braid_session`
+  cookie. Any query-string credential is rejected.
+- The host echoes exactly `braid.v1`; no other subprotocol is ever selected.
+- An absent `Origin` is allowed for non-browser clients; a present one must equal `Host` or an
+  explicitly allowed origin.
+- A non-loopback bind needs a paired device, an active pairing flow or an in-memory credential
+  before the listener opens.
+- Pairing exchanges a one-time code for a persisted device token and sets the `HttpOnly`,
+  `SameSite=Strict` cookie. Only the SHA-256 digest of a token is stored.
+
+### Frame contract
+
+Every frame is a JSON object; nothing is positional and nothing is length-prefixed.
+
+| Frame | Shape | Meaning |
+| --- | --- | --- |
+| request | `{jsonrpc,id,method,params}` | one client call |
+| success | `{jsonrpc,id,result}` | the call completed |
+| failure | `{jsonrpc,id,error:{code,message,data}}` | the call was refused |
+| ready | `{jsonrpc,method:"braid.ready",params:{host,session_id}}` | sent unsolicited once the socket is live |
+| event | `{jsonrpc,method:"braid.event",seq,stream_id,event}` | one committed or transient server event |
+
+`seq` is the committed position of the event in its stream, and `stream_id` is
+`thread:<id>`. A transient frame such as a hot snapshot carries `seq: 0` because it is not in the
+log.
+
+Methods are accepted in both dotted and underscored spelling (`thread.subscribe` and
+`thread_subscribe`), which keeps a hand-written client and the generated bindings compatible.
+
+### Command path
+
+```text
+    client                 server                     serial actor
+    |                      |                          |
+    |  1 command           |                          |
+    +--------------------->|                          |
+    |                      |  2 map to a Command      |
+    |                      |    stamp command_id      |
+    |                      +------------------------->|
+    |                      |                          |  3 one transaction
+    |                      |                          |    receipt, events, projections
+    |                      |                          |  4 commit
+    |                      |  5 publish  <-------------------------+
+    |  6 response  <---------------------+
+    |                      |                          |
+```
+
+1. The client sends a method with its parameters.
+2. `braid-server` validates the shape, maps the method onto a `Command` variant and stamps a
+   `command_id` for that frame.
+3. The command enters the runtime's bounded channel. Nothing else may mutate persisted state.
+4. The actor writes the receipt, the events and the projection updates in one transaction.
+5. Only after the commit does it publish, start or steer a provider turn and schedule outbox work.
+6. The response reaches the client before the events that command produced, because the command
+   path and the event forwarder share one gate per connection.
+
+The receipt is keyed by `command_id`, so a `command_id` the runtime has already recorded answers
+`already_accepted` instead of applying twice. `rejected` carries a structured `ErrorBody` and leaves
+state untouched.
+
+### Subscription and replay
+
+A subscriber must never miss a frame and never see one twice. The ordering below is the whole
+mechanism:
+
+1. Attach a live receiver to the broadcast channel.
+2. Read the thread's committed watermark.
+3. Take the hot snapshot of the active turn, if one exists.
+4. Read pending approvals.
+5. Load committed events with `last_seq < seq <= committed_seq`.
+
+Anything published during steps 2–5 stays queued on the receiver. Delivery then filters by two
+rules: a committed frame at or below the captured watermark is already covered by the replay, and a
+text or reasoning delta at or below the snapshot's `delta_seq` is already reflected in the
+snapshot. The reply to `thread.subscribe` carries the thread, its turns, its queued turns, the
+pending approvals, `committed_seq` and the `hot` snapshot, so a reconnecting client can rebuild the
+whole view from one ordered handshake.
+
+When a subscriber falls further behind than the broadcast capacity, the host emits
+`thread_resync_required` and the client re-subscribes from its own last sequence rather than
+guessing what it missed.
+
+### Provider data plane
+
+Agent traffic never enters the control channel directly. An adapter owns its subprocess and
+translates the provider's own protocol into `NormalizedAgentEvent` values, which the actor applies
+on the same ordered path as commands.
+
+| Provider | Invocation | Transport | Framing |
+| --- | --- | --- | --- |
+| Codex | `codex app-server` | stdio | JSON-RPC 2.0 with `initialize`, `thread/start`, `turn/start` |
+| Claude Code | `claude -p --output-format stream-json --input-format stream-json --verbose` | stdio | NDJSON, with `control_request`/`control_response` for approvals |
+
+Each turn owns one long-lived child process. On Unix the child leads its own process group, so
+cancellation signals the whole tree; on every platform termination is staged as a graceful stop, a
+bounded grace period and then a force kill, so no orphan survives. Events flow adapter →
+`mpsc` (1024) → actor → database and bus; the adapter never writes state itself.
+
+### Approvals, cancellation and steering
+
+An approval is persisted before it is announced, so a client that connects later still sees it. The
+decision travels back through the same command path, is committed, and only then wakes the blocked
+turn through the in-memory router; the first decision wins and later duplicates are inert.
+
+Cancellation and steering reuse that path. A stopping turn, a slash command and a provider switch
+can never merge into the running turn, so the dispatch policy queues them instead. Because the
+decision function is pure, two clients acting on different views of one thread converge on the same
+outcome.
+
+### Versioning and failure behaviour
+
+Both sides declare `protocol_version` and `min_compatible_protocol`; currently both are `1`, and
+`WS_SUBPROTOCOL` is `braid.v1`. A client refuses a host whose minimum is higher than the version it
+speaks and stops retrying that host, while additive fields and unknown enum strings degrade to
+`Unknown` instead of failing a decode.
+
+| Failure | Observable behaviour |
+| --- | --- |
+| stream gap | `thread_resync_required`, then a fresh subscribe from `lastSeq` |
+| socket drop | exponential backoff from 1 s to 30 s, then `session.hello` again |
+| provider exit without a terminal frame | the streaming watchdog fails the turn; it is never replayed automatically |
+| host restart | unfinished turns become `interrupted` before the listener binds |
+| side effect failure | leased retry with a bounded budget, then `dead_letter` |
+
 ## Requirements
 
 | Tool | Version | Why |
@@ -112,19 +351,6 @@ cargo run --manifest-path src-tauri/Cargo.toml   # dev run
 cargo tauri build                                # bundle (needs the Tauri CLI)
 ```
 
-## How a request flows
-
-1. The workbench submits a JSON-RPC command over `/ws/rpc`; the frame carries a `command_id` so a
-   retry is idempotent.
-2. The server forwards it into one bounded channel owned by a single serial actor.
-3. The actor applies the command in one SQLite transaction covering the receipt, the events and the
-   projections, then publishes the committed events.
-4. Subscribers resume from `last_seq` and receive the committed backlog, a hot snapshot and pending
-   approvals in one ordered handshake.
-
-Reads travel separately: projects, threads, turns, blobs, health and pairing live under `/api`.
-Only `/api/health` and `/api/auth/pair` are unauthenticated.
-
 ## Data directory
 
 Everything a host persists lives under `~/.braid` (created with owner-only permissions):
@@ -166,6 +392,8 @@ or unauthenticated CLI is a failure, never a skip. CI runs the frontend tests, t
 
 ## Rules that keep the layers sound
 
+The design sections above explain why these hold; this list is the operational checklist.
+
 **The protocol has one authority.** `crates/braid-protocol` defines every wire type. Never edit
 `packages/protocol-ts` by hand; regenerate it:
 
@@ -174,24 +402,18 @@ cargo run -p braid-protocol --bin export-ts    # write
 bash scripts/verify-protocol-ts.sh             # check for drift, then typecheck
 ```
 
-Wire changes stay additive. Network structs tolerate missing and unknown fields, and an enum string
-outside the known set deserializes to `Unknown` instead of failing. Renaming or removing a field is
-a breaking change and needs a protocol version step; `PROTOCOL_VERSION` and
-`MIN_COMPATIBLE_PROTOCOL` gate peers, and `WS_SUBPROTOCOL` is `braid.v1`.
+Wire changes stay additive: a rename or a removal is a breaking change and needs a protocol version
+step, while `PROTOCOL_VERSION`, `MIN_COMPATIBLE_PROTOCOL` and `WS_SUBPROTOCOL` gate the peers.
 
-**One writer owns persisted state.** A single serial actor applies every state change in one
-transaction. Long-lived turns are supervised at most once: startup reconciliation converts
-unfinished turns to `interrupted` before the listener binds, cancels pending approvals, holds the
-thread queue and never replays a turn automatically. Only short idempotent side effects belong in
-`outbox_effects`, claimed under a renewable lease with bounded retries.
+**One writer, one transaction.** A state change that is not applied by the serial actor is a bug,
+and a long-lived turn never belongs in `outbox_effects`.
 
-**Memory stays bounded.** `ActiveTurnBuffer` caps a turn at 4 MiB, spills tool output above 256 KiB
-and overflowing text to the blob store, and keeps a 64 KiB trailing window.
+**Two numbers bound a turn's memory:** the 4 MiB buffer cap and the 256 KiB tool spill threshold.
+Both are configuration (`HotBufferLimits`), so changing one is a decision about the host's worst-case
+turn, not a local tweak.
 
-**The transport does not own state.** `braid-server` translates core APIs into the wire contract and
-enforces Origin, subprotocol token, pairing and fail-closed binding. Business logic stays behind the
-HTTP and WebSocket surfaces; the desktop IPC surface is limited to the endpoint, directory and
-editor access, window control and the tray badge.
+**The transport does not own state.** `braid-server` may translate and enforce; it may not persist.
+The same boundary keeps business logic out of the four desktop IPC commands.
 
 ## Extension recipes
 
