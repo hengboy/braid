@@ -9,12 +9,12 @@ import type { ErrorBody } from "./http";
  * A `method` introduced by a newer client degrades to the `Unknown` fallback, while a known
  * method with a malformed payload is still rejected.
  */
-export type Command = { "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, } | { "method": "unknown" };
+export type Command = { "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "unknown" };
 
 /**
  * A command tagged with its idempotency key.
  */
-export type CommandEnvelope = { command_id: string, } & ({ "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, } | { "method": "unknown" });
+export type CommandEnvelope = { command_id: string, } & ({ "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "unknown" });
 
 /**
  * The reply to a command envelope.

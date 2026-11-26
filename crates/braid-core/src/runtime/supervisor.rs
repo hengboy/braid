@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use braid_protocol::domain::{
-    Approval, ApprovalDecision, ApprovalOutcome, ApprovalRequest, ApprovalStatus, ServerEvent,
-    Thread, Turn,
+    Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
+    ServerEvent, Thread, Turn,
 };
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::{Row, Sqlite};
@@ -23,6 +23,7 @@ use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
     NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput, TurnContext,
+    UserInputAnswers,
 };
 use crate::runtime::RuntimeSink;
 use crate::runtime::approval_router::ApprovalRouter;
@@ -166,12 +167,12 @@ impl ActiveRunSupervisor {
         let forwarder = tokio::spawn(async move {
             while let Some(event) = received.recv().await {
                 let approval_request = match &event {
-                    NormalizedAgentEvent::ApprovalRequested { request_id, .. } => {
-                        Some(request_id.clone())
-                    }
+                    NormalizedAgentEvent::ApprovalRequested {
+                        request_id, kind, ..
+                    } => Some((request_id.clone(), *kind)),
                     _ => None,
                 };
-                if let Some(request_id) = approval_request {
+                if let Some((request_id, kind)) = approval_request {
                     // Register before forwarding so a decision that arrives while the sink is still
                     // persisting the request is queued instead of lost.
                     let decision = router.register(&request_id);
@@ -179,10 +180,33 @@ impl ActiveRunSupervisor {
                     let adapter = forward_adapter.clone();
                     let handle = forward_handle.clone();
                     tokio::spawn(async move {
-                        if let Ok(decision) = decision.await {
-                            let _ = adapter
-                                .respond_approval(&handle, &request_id, decision)
-                                .await;
+                        let Ok(decision) = decision.await else {
+                            return;
+                        };
+                        // A structured question resumes with the answer the client supplied; every
+                        // other kind resumes with the approve/deny decision itself.
+                        let result = match kind {
+                            ApprovalKind::UserInputQuestion => {
+                                let answer = decision.answer.clone().unwrap_or_default();
+                                adapter
+                                    .respond_user_input(
+                                        &handle,
+                                        &request_id,
+                                        UserInputAnswers {
+                                            answers: vec![answer],
+                                        },
+                                    )
+                                    .await
+                            }
+                            _ => adapter.respond_approval(&handle, &request_id, decision).await,
+                        };
+                        if let Err(error) = result {
+                            tracing::warn!(
+                                %request_id,
+                                kind = kind.as_str(),
+                                %error,
+                                "delivering a resolved approval to the provider failed"
+                            );
                         }
                     });
                     continue;

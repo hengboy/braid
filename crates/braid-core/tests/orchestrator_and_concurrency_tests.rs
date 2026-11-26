@@ -1,11 +1,14 @@
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use braid_core::blob_store::BlobStore;
 use braid_core::now_ms;
-use braid_core::ports::{NormalizedAgentEvent, ProviderRegistry, SteerInput, TurnContext};
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
+    TurnContext, TurnHandle, UserInputAnswers,
+};
 use braid_core::runtime::dispatch_policy::{decide, ActiveTurn, DispatchDecision, DispatchRequest};
 use braid_core::runtime::event_bus::EventBus;
 use braid_core::runtime::supervisor::{ActiveRunSupervisor, ReconcileReport};
@@ -18,11 +21,14 @@ use braid_protocol::domain::{
     DispatchMode, DeliveryIntent, InteractionMode, PermissionMode, ServerEvent, ThreadStatus,
     TurnStatus, UserMessage,
 };
-use braid_protocol::host::ProviderCapabilities;
+use braid_protocol::host::{
+    ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
+};
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams, ThreadCreateParams,
 };
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 fn config(dir: &Path) -> StorageConfig {
     StorageConfig {
@@ -814,6 +820,7 @@ async fn supervised_tool_request_pends_until_approval() {
         thread_id: rig.tid.clone(),
         approval_id: approval.approval_id.clone(),
         decision: decision(ApprovalOutcome::Approved),
+        client_id: None,
     }).await;
     assert_eq!(responded.data["status"], "approved");
     assert_eq!(responded.data["already_resolved"], false);
@@ -853,11 +860,13 @@ async fn concurrent_approval_responses_apply_once() {
             thread_id: rig.tid.clone(),
             approval_id: approval_id.clone(),
             decision: decision(ApprovalOutcome::Approved),
+            client_id: None,
         }),
         rig.submit("deny-1", Command::ApprovalRespond {
             thread_id: rig.tid.clone(),
             approval_id: approval_id.clone(),
             decision: decision(ApprovalOutcome::Denied),
+            client_id: None,
         })
     );
     let statuses = [approve.status, deny.status];
@@ -1431,4 +1440,492 @@ async fn demoted_second_staged_message_starts_after_target_completes() {
         .any(|turn| turn.steer_when_ready_turn_id.as_deref() == Some(target_id.as_str()));
     assert!(!orphaned, "no staged row may retain a dangling marker");
     rig.handle.shutdown().await;
+}
+
+// Test-local adapter double: question answers and tool decisions are recorded separately, so a
+// tool-approval response can never be mistaken for an answer to a structured question.
+#[derive(Default)]
+struct RecordedResponses {
+    user_inputs: Vec<(String, UserInputAnswers)>,
+    tool_decisions: Vec<(String, ApprovalDecision)>,
+}
+
+struct RecordingProvider {
+    inner: Arc<MockProvider>,
+    recorded: Mutex<RecordedResponses>,
+}
+
+impl RecordingProvider {
+    fn new(capabilities: ProviderCapabilities) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(MockProvider::new("codex", capabilities)),
+            recorded: Mutex::new(RecordedResponses::default()),
+        })
+    }
+
+    fn inner(&self) -> &Arc<MockProvider> {
+        &self.inner
+    }
+
+    fn user_input_answers(&self) -> Vec<(String, UserInputAnswers)> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .user_inputs
+            .clone()
+    }
+
+    fn tool_decisions(&self) -> Vec<(String, ApprovalDecision)> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .tool_decisions
+            .clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderAdapter for RecordingProvider {
+    fn provider_id(&self) -> &'static str {
+        self.inner.provider_id()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        self.inner.probe_health().await
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        self.inner.list_models().await
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        self.inner.start_turn(ctx, tx).await
+    }
+
+    async fn steer_turn(
+        &self,
+        handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        self.inner.steer_turn(handle, input).await
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        self.inner.cancel(handle).await
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .tool_decisions
+            .push((request_id.to_owned(), decision.clone()));
+        self.inner.respond_approval(handle, request_id, decision).await
+    }
+
+    async fn respond_user_input(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .user_inputs
+            .push((request_id.to_owned(), answers.clone()));
+        // The scripted turn waits on the mock's generic approval wake-up. Release it without
+        // recording a tool decision, so the two provider response paths stay distinguishable.
+        self.inner
+            .respond_approval(handle, request_id, decision(ApprovalOutcome::Approved))
+            .await?;
+        self.inner.respond_user_input(handle, request_id, answers).await
+    }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        self.inner.fork_session(session_id).await
+    }
+
+    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
+        self.inner.rewind(session_id, checkpoint_id).await
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        self.inner.close_session(session_id).await
+    }
+}
+
+struct RecordingRegistry {
+    provider: Arc<RecordingProvider>,
+}
+
+impl ProviderRegistry for RecordingRegistry {
+    fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        (provider_id == self.provider.provider_id())
+            .then(|| self.provider.clone() as Arc<dyn ProviderAdapter>)
+    }
+
+    fn summaries(&self) -> Vec<ProviderSummary> {
+        Vec::new()
+    }
+}
+
+struct QuestionRig {
+    _dir: tempfile::TempDir,
+    storage: Storage,
+    handle: RuntimeHandle,
+    provider: Arc<RecordingProvider>,
+    tid: String,
+}
+
+impl QuestionRig {
+    async fn new(script: MockTurnScript) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let provider = RecordingProvider::new(supervised_caps());
+        provider.inner().queue_turn(script);
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(RecordingRegistry {
+            provider: provider.clone(),
+        });
+        let storage = open_storage(dir.path()).await;
+        let blobs = BlobStore::new(dir.path().join("blobs"));
+        let handle = Runtime::spawn(storage.clone(), registry, blobs, RuntimeConfig::default())
+            .await
+            .expect("runtime should spawn");
+        let pid = project(&storage).await;
+        let tid = create_thread(
+            &handle,
+            "question-thread-create",
+            &pid,
+            "codex",
+            PermissionMode::Supervised,
+            InteractionMode::Normal,
+        )
+        .await;
+        Self {
+            _dir: dir,
+            storage,
+            handle,
+            provider,
+            tid,
+        }
+    }
+
+    async fn submit(&self, id: &str, command: Command) -> CommandResponse {
+        self.handle
+            .submit(envelope(id, command))
+            .await
+            .expect("submit")
+    }
+
+    async fn send(&self, id: &str) -> CommandResponse {
+        self.submit(
+            id,
+            message(
+                &self.tid,
+                "choose an option",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+    }
+
+    async fn wait_for_pending(&self) -> Approval {
+        let storage = self.storage.clone();
+        let tid = self.tid.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                async move { pending_approvals(&storage, &tid).await.len() == 1 }
+            })
+            .await,
+            "one approval should pend"
+        );
+        pending_approvals(&self.storage, &self.tid).await.remove(0)
+    }
+
+    async fn wait_for_completion(&self, turn_id: &str) {
+        let storage = self.storage.clone();
+        let turn_id = turn_id.to_owned();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed) }
+            })
+            .await,
+            "turn should complete after resolution"
+        );
+    }
+}
+
+fn question_script() -> MockTurnScript {
+    MockTurnScript {
+        events: vec![NormalizedAgentEvent::ApprovalRequested {
+            request_id: "question-1".to_owned(),
+            kind: ApprovalKind::UserInputQuestion,
+            request: ApprovalRequest {
+                tool_name: None,
+                command: None,
+                payload: json!({"questions": [{"id": "choose", "options": ["option-a", "option-b"]}]}),
+            },
+        }],
+        await_approval: true,
+        ..Default::default()
+    }
+}
+
+fn request_part(approval_id: &str) -> String {
+    approval_id
+        .split_once(':')
+        .map(|(_, request)| request.to_owned())
+        .expect("approval id should carry a request part")
+}
+
+// AC-006: an answered question is stored as answered, attributed to the client, and delivered to
+// the provider as a structured answer rather than a tool-approval decision.
+#[tokio::test]
+async fn answered_question_persists_answer_and_calls_respond_user_input() {
+    let rig = QuestionRig::new(question_script()).await;
+    let submitted = rig.send("question-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    assert_eq!(approval.kind, ApprovalKind::UserInputQuestion);
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "question-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                },
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one respond_user_input call"
+    );
+
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Answered);
+    assert_ne!(stored.status, ApprovalStatus::Approved);
+    assert_eq!(stored.resolved_by_client.as_deref(), Some("web-ui"));
+    assert_eq!(
+        stored.decision.as_ref().and_then(|d| d.answer.as_deref()),
+        Some("option-b")
+    );
+
+    let answers = rig.provider.user_input_answers();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].0, request_id);
+    assert_eq!(
+        answers[0].1.answers.first().map(|answer| answer.as_str()),
+        Some("option-b")
+    );
+    assert!(
+        rig.provider
+            .tool_decisions()
+            .iter()
+            .all(|(id, _)| id != &request_id),
+        "no tool-approval decision may be sent for the answered question"
+    );
+
+    rig.wait_for_completion(&turn_id).await;
+    assert!(pending_approvals(&rig.storage, &rig.tid).await.is_empty());
+    assert!(
+        rig.handle
+            .subscribe_thread(&rig.tid, 0)
+            .await
+            .expect("subscribe")
+            .approvals
+            .is_empty()
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-006 regression guard: the existing tool-approval path still persists Approved and still
+// reaches the provider through respond_approval.
+#[tokio::test]
+async fn approved_tool_approval_still_calls_respond_approval() {
+    let rig = QuestionRig::new(approval_script(false)).await;
+    let submitted = rig.send("tool-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    assert_eq!(approval.kind, ApprovalKind::ToolApproval);
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "tool-approve",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: Some("cli-1".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.tool_decisions().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one respond_approval call"
+    );
+
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Approved);
+    assert_eq!(stored.resolved_by_client.as_deref(), Some("cli-1"));
+    let decisions = rig.provider.tool_decisions();
+    assert_eq!(decisions[0].0, request_id);
+    assert_eq!(decisions[0].1.outcome, ApprovalOutcome::Approved);
+    assert!(rig.provider.user_input_answers().is_empty());
+
+    rig.wait_for_completion(&turn_id).await;
+    assert!(pending_approvals(&rig.storage, &rig.tid).await.is_empty());
+    rig.handle.shutdown().await;
+}
+
+// AC-006: a second response for the same approval id is already accepted and sends no extra
+// provider response on either the question or the tool-approval path.
+#[tokio::test]
+async fn duplicate_resolution_sends_no_second_provider_response() {
+    let question = QuestionRig::new(question_script()).await;
+    question.send("dup-question-submit").await;
+    let question_approval = question.wait_for_pending().await;
+    let first = question
+        .submit(
+            "dup-question-first",
+            Command::ApprovalRespond {
+                thread_id: question.tid.clone(),
+                approval_id: question_approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                },
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let provider = question.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await
+    );
+    let second = question
+        .submit(
+            "dup-question-second",
+            Command::ApprovalRespond {
+                thread_id: question.tid.clone(),
+                approval_id: question_approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                },
+                client_id: Some("other-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(second.status, CommandStatus::AlreadyAccepted);
+    assert_eq!(second.data["already_resolved"], true);
+    assert_eq!(question.provider.user_input_answers().len(), 1);
+    assert!(question.provider.tool_decisions().is_empty());
+    question.handle.shutdown().await;
+
+    let tool = QuestionRig::new(approval_script(false)).await;
+    tool.send("dup-tool-submit").await;
+    let tool_approval = tool.wait_for_pending().await;
+    let first = tool
+        .submit(
+            "dup-tool-first",
+            Command::ApprovalRespond {
+                thread_id: tool.tid.clone(),
+                approval_id: tool_approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: None,
+            },
+        )
+        .await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let provider = tool.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.tool_decisions().len() == 1 }
+        })
+        .await
+    );
+    let second = tool
+        .submit(
+            "dup-tool-second",
+            Command::ApprovalRespond {
+                thread_id: tool.tid.clone(),
+                approval_id: tool_approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: Some("other-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(second.status, CommandStatus::AlreadyAccepted);
+    assert_eq!(second.data["already_resolved"], true);
+    assert_eq!(tool.provider.tool_decisions().len(), 1);
+    assert!(tool.provider.user_input_answers().is_empty());
+    tool.handle.shutdown().await;
 }

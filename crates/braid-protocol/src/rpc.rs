@@ -170,6 +170,9 @@ pub enum Command {
         thread_id: String,
         approval_id: String,
         decision: ApprovalDecision,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        client_id: Option<String>,
     },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     Unknown,
@@ -211,6 +214,8 @@ enum KnownCommand {
         thread_id: String,
         approval_id: String,
         decision: ApprovalDecision,
+        #[serde(default)]
+        client_id: Option<String>,
     },
 }
 
@@ -242,10 +247,12 @@ impl From<KnownCommand> for Command {
                 thread_id,
                 approval_id,
                 decision,
+                client_id,
             } => Self::ApprovalRespond {
                 thread_id,
                 approval_id,
                 decision,
+                client_id,
             },
         }
     }

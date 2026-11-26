@@ -233,6 +233,7 @@ enum Action {
     },
     ResolveApproval {
         request_id: String,
+        kind: ApprovalKind,
         decision: ApprovalDecision,
     },
     EnqueueGenTitle {
@@ -361,12 +362,14 @@ impl Actor {
                 thread_id,
                 approval_id,
                 decision,
+                client_id,
             } => {
                 self.plan_approval_respond(
                     &mut transaction,
                     &thread_id,
                     &approval_id,
                     decision,
+                    client_id,
                     now,
                 )
                 .await?
@@ -474,9 +477,18 @@ impl Actor {
                 }
                 Action::ResolveApproval {
                     request_id,
+                    kind,
                     decision,
                 } => {
-                    self.router.resolve(&request_id, decision);
+                    // The turn's forwarder answers the provider through the call that matches the
+                    // approval kind once this durable resolution wakes it.
+                    if !self.router.resolve(&request_id, decision) {
+                        tracing::debug!(
+                            %request_id,
+                            kind = kind.as_str(),
+                            "resolved approval no longer had a waiting turn"
+                        );
+                    }
                 }
                 Action::EnqueueGenTitle { thread_id, text } => {
                     let payload = json!({ "thread_id": thread_id, "text": text });
@@ -1148,6 +1160,7 @@ impl Actor {
         thread_id: &str,
         approval_id: &str,
         decision: ApprovalDecision,
+        client_id: Option<String>,
         now: i64,
     ) -> Result<Outcome, CoreError> {
         let mut approval = load_approval(transaction, approval_id)
@@ -1169,19 +1182,22 @@ impl Actor {
             return Ok(outcome);
         }
 
-        let status = resolved_status(decision.outcome, approval.kind);
+        let kind = approval.kind;
+        let status = resolved_status(decision.outcome);
         sqlx::query(
-            "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_at = ? \
-             WHERE approval_id = ?",
+            "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_by_client = ?, \
+             resolved_at = ? WHERE approval_id = ?",
         )
         .bind(status.as_str())
         .bind(serde_json::to_string(&decision)?)
+        .bind(client_id.as_deref())
         .bind(now)
         .bind(approval_id)
         .execute(&mut **transaction)
         .await?;
         approval.status = status;
         approval.decision = Some(decision.clone());
+        approval.resolved_by_client = client_id;
         approval.resolved_at = Some(now);
 
         sqlx::query(
@@ -1203,10 +1219,10 @@ impl Actor {
             .split_once(':')
             .map(|(_, request)| request.to_owned())
             .unwrap_or_else(|| approval_id.to_owned());
-        let reply_status = if status == ApprovalStatus::Denied {
-            "denied"
-        } else {
-            "approved"
+        let reply_status = match status {
+            ApprovalStatus::Denied => "denied",
+            ApprovalStatus::Answered => "answered",
+            _ => "approved",
         };
         let mut outcome = Outcome::accepted(approval.thread_id.clone());
         outcome.events.push((
@@ -1215,6 +1231,7 @@ impl Actor {
         ));
         outcome.actions.push(Action::ResolveApproval {
             request_id,
+            kind,
             decision,
         });
         outcome.data = json!({
@@ -1861,17 +1878,15 @@ fn is_terminal(status: TurnStatus) -> bool {
     )
 }
 
-fn resolved_status(outcome: ApprovalOutcome, kind: ApprovalKind) -> ApprovalStatus {
+/// Map a client decision to the status a resolved approval row records.
+///
+/// Answering is never approving: a structured question, and any other request answered with text,
+/// records `answered` so a client can tell a reply from a yes/no decision.
+fn resolved_status(outcome: ApprovalOutcome) -> ApprovalStatus {
     match outcome {
         ApprovalOutcome::Approved => ApprovalStatus::Approved,
         ApprovalOutcome::Denied => ApprovalStatus::Denied,
-        ApprovalOutcome::Answered => {
-            if kind == ApprovalKind::UserInputQuestion {
-                ApprovalStatus::Approved
-            } else {
-                ApprovalStatus::Answered
-            }
-        }
+        ApprovalOutcome::Answered => ApprovalStatus::Answered,
         ApprovalOutcome::Cancelled => ApprovalStatus::Cancelled,
         ApprovalOutcome::Unknown => ApprovalStatus::Denied,
     }
