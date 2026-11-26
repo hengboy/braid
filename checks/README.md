@@ -221,6 +221,35 @@ The suite exits `0` when every executed case, rule direction and incident
 matches and `1` on any mismatch, malformed input or unknown check; it always
 prints a final summary.
 
+## Native IPC command registry rule
+
+`tauri-command-registry` is a diff-scoped rule over the desktop shell's native
+IPC surface. It collects `#[tauri::command]` functions from
+`src-tauri/src/**/*.rs`, `tauri::generate_handler![...]` entries from
+`src-tauri/src/lib.rs` and literal `invoke("name")` or `invoke<T>("name")` call
+sites from `src/**/*.ts` and `src/**/*.tsx`, then reports:
+
+| Code | Meaning |
+| --- | --- |
+| `missing-command` | A literal `invoke` name has no `#[tauri::command]` function. One finding per call site. |
+| `unregistered-command` | A command function is absent from `tauri::generate_handler!`. |
+| `orphan-registration` | A handler entry has no command function. |
+
+A dynamic first argument, an `invoke` call whose argument cannot be proven to
+be a string literal, commands produced by macros and macro-generated
+registrations are blind spots, never findings. Findings are ordered by path,
+line and code.
+
+With `changedFiles: null` the rule scans the whole repository. An array,
+including an empty one, restricts findings to those repo-relative paths after
+every finding is computed, so an empty array yields zero findings. The rule
+throws when a discovered file cannot be read, and a throw is a failed check,
+never a pass.
+
+Its fixture is `checks/fixtures/tauri-command-registry/cases.json` and the
+recorded escaped defect is
+`checks/incidents/2026-11-26-native-ipc-registration/case.json`.
+
 ## Architecture check root
 
 `bash scripts/verify-arch-boundaries.sh [--strict-final] [--root <dir>]`

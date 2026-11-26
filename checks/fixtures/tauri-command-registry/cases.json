@@ -1,0 +1,73 @@
+{
+  "cases": [
+    {
+      "name": "clean registry passes",
+      "files": {
+        "src/platform/bridge.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callAlpha(): Promise<void> {\n  await invoke(\"alpha\");\n}\n\nexport async function callBeta(): Promise<string> {\n  return invoke<string>(\"beta\");\n}\n",
+        "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn alpha() {}\n\n#[tauri::command]\npub async fn beta() {}\n",
+        "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![commands::alpha, commands::beta];\n}\n"
+      },
+      "expect": { "exit": 0, "findings": [] }
+    },
+    {
+      "name": "missing command is reported",
+      "files": {
+        "src/platform/bridge.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callGhost(): Promise<void> {\n  await invoke(\"ghost\");\n}\n",
+        "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn alpha() {}\n",
+        "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![commands::alpha];\n}\n"
+      },
+      "expect": { "exit": 1, "findings": ["missing-command"] }
+    },
+    {
+      "name": "unregistered command is reported",
+      "files": {
+        "src/platform/bridge.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callAlpha(): Promise<void> {\n  await invoke(\"alpha\");\n}\n\nexport async function callBeta(): Promise<string> {\n  return invoke<string>(\"beta\");\n}\n",
+        "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn alpha() {}\n\n#[tauri::command]\npub async fn beta() {}\n",
+        "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![commands::alpha];\n}\n"
+      },
+      "expect": { "exit": 1, "findings": ["unregistered-command"] }
+    },
+    {
+      "name": "orphan registration is reported",
+      "files": {
+        "src/platform/bridge.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callAlpha(): Promise<void> {\n  await invoke(\"alpha\");\n}\n",
+        "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn alpha() {}\n",
+        "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![commands::alpha, commands::gamma];\n}\n"
+      },
+      "expect": { "exit": 1, "findings": ["orphan-registration"] }
+    },
+    {
+      "name": "dynamic invoke is a blind spot",
+      "files": {
+        "src/platform/bridge.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callDynamic(name: string): Promise<void> {\n  await invoke(name);\n}\n",
+        "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn alpha() {}\n",
+        "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![commands::alpha];\n}\n"
+      },
+      "expect": { "exit": 0, "findings": [] }
+    },
+    {
+      "name": "diff scope reports only the changed file",
+      "files": {
+        "src/one.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callGhost(): Promise<void> {\n  await invoke(\"ghost\");\n}\n",
+        "src/two.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callGhost(): Promise<void> {\n  await invoke(\"ghost\");\n}\n",
+        "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn alpha() {}\n",
+        "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![commands::alpha];\n}\n"
+      },
+      "changed": ["src/one.ts"],
+      "expect": { "exit": 1, "findings": ["missing-command"] }
+    },
+    {
+      "name": "whole repository reports every violation",
+      "files": {
+        "src/one.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callGhost(): Promise<void> {\n  await invoke(\"ghost\");\n}\n",
+        "src/two.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function callGhost(): Promise<void> {\n  await invoke(\"ghost\");\n}\n",
+        "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn alpha() {}\n",
+        "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![commands::alpha];\n}\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["missing-command", "missing-command"]
+      }
+    }
+  ]
+}
