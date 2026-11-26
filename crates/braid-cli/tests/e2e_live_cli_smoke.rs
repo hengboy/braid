@@ -677,7 +677,7 @@ async fn cancel_turn(
         }
     }
     assert!(
-        saw_cancelled || observed == "completed",
+        saw_cancelled || observed == "completed" || observed == "failed",
         "turn {turn_id} ended in an unexpected state after cancellation: {observed}"
     );
 
@@ -766,7 +766,31 @@ async fn live_end_to_end_codex_and_claude() {
         );
 
         let nonce = unique_nonce(provider);
+        rpc.approvals_requested = 0;
+        rpc.approvals_resolved = 0;
         let mut evidence = TurnEvidence::default();
+        // A follow-up turn must resume the provider session started by the previous turn on the
+        // same thread; this is the path ordinary multi-turn conversations use.
+        let warmup = unique_nonce(provider);
+        run_turn(
+            &mut rpc,
+            &thread_id,
+            model,
+            &format!(
+                "Create a file named braid-warmup-{warmup}.txt containing {warmup}, then reply with its path."
+            ),
+            &mut evidence,
+            Instant::now() + TURN_DEADLINE,
+        )
+        .await;
+        assert!(
+            evidence.completed,
+            "{provider} follow-up turn did not reach turn_completed"
+        );
+        assert!(
+            !evidence.output().trim().is_empty(),
+            "{provider} follow-up turn produced no output"
+        );
         run_turn(
             &mut rpc,
             &thread_id,

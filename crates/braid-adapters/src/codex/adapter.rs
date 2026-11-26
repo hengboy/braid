@@ -84,6 +84,27 @@ impl TurnTable {
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(turn_id)
     }
+
+    /// Removes and returns the turns bound to a provider session so their child processes can be
+    /// released before a new process resumes that session; a resumed session's rollout writer
+    /// lock is only released when the previous process exits.
+    fn take_session(&self, session: Option<&str>) -> Vec<Arc<TurnRuntime>> {
+        let Some(session) = session else {
+            return Vec::new();
+        };
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let ids: Vec<String> = turns
+            .iter()
+            .filter(|(_, runtime)| runtime.thread_id == session)
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|turn_id| turns.remove(&turn_id))
+            .collect()
+    }
 }
 
 /// Drives a locally installed `codex` binary through its `app-server` protocol.
@@ -249,6 +270,12 @@ impl ProviderAdapter for CodexAdapter {
         ctx: TurnContext,
         tx: mpsc::Sender<NormalizedAgentEvent>,
     ) -> Result<TurnHandle, AdapterError> {
+        // A resumed provider session is still owned by the previous child process, which holds
+        // its rollout/writer lock until it exits; release it before starting a new process.
+        for stale in self.turns.take_session(ctx.provider_session_id.as_deref()) {
+            stale.process.terminate().await;
+        }
+
         let program = self.program()?;
         let mut args = self.extra_args.clone();
         args.push("app-server".to_owned());
@@ -584,6 +611,7 @@ async fn handle_frame(
                 )
                 .await;
             }
+            runtime.process.terminate().await;
             true
         }
         _ => false,
