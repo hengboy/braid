@@ -58,6 +58,7 @@ pub struct ActiveTurnBuffer {
     reasoning_blob_sha256: Option<String>,
     overflow_truncated: bool,
     checkpoint_pending: bool,
+    /// Creation time the minimum checkpoint spacing is measured from.
     last_checkpoint_ms: i64,
     blob_store: BlobStore,
     limits: HotBufferLimits,
@@ -67,7 +68,8 @@ impl ActiveTurnBuffer {
     /// Create a buffer for one turn.
     ///
     /// `base_seq` is the committed sequence the turn starts from, so a snapshot taken later can be
-    /// matched against the event log without replaying older frames.
+    /// matched against the event log without replaying older frames. The checkpoint interval is
+    /// measured from creation, so a turn that starts streaming is not checkpointed immediately.
     pub fn new(
         thread_id: impl Into<String>,
         turn_id: impl Into<String>,
@@ -88,7 +90,7 @@ impl ActiveTurnBuffer {
             reasoning_blob_sha256: None,
             overflow_truncated: false,
             checkpoint_pending: false,
-            last_checkpoint_ms: 0,
+            last_checkpoint_ms: crate::now_ms(),
             blob_store,
             limits,
         }

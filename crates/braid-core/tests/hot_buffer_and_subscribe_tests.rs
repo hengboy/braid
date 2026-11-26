@@ -33,6 +33,31 @@ fn buffer(dir: &Path, thread_id: &str, turn_id: &str) -> ActiveTurnBuffer {
     )
 }
 
+fn small_limits() -> HotBufferLimits {
+    HotBufferLimits {
+        max_bytes: 8 * KIB,
+        tool_blob_threshold: 4 * KIB,
+        trailing_window_bytes: 2 * KIB,
+        checkpoint_interval_ms: 60_000,
+    }
+}
+
+fn buffer_with(
+    dir: &Path,
+    thread_id: &str,
+    turn_id: &str,
+    base_seq: i64,
+    limits: HotBufferLimits,
+) -> ActiveTurnBuffer {
+    ActiveTurnBuffer::new(
+        thread_id,
+        turn_id,
+        base_seq,
+        BlobStore::new(dir.join("blobs")),
+        limits,
+    )
+}
+
 async fn open_storage(dir: &Path) -> Storage {
     Storage::open(StorageConfig {
         data_dir: dir.to_path_buf(),
@@ -217,32 +242,48 @@ async fn reasoning_overflow_is_bounded_too() {
 #[tokio::test]
 async fn checkpoints_are_due_after_five_seconds_and_after_tool_completion() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let interval = limits().checkpoint_interval_ms;
+    let margin: i64 = 100;
+    let created = braid_core::now_ms();
     let mut buf = buffer(dir.path(), "t-1", "turn-1");
 
     assert!(
-        buf.checkpoint_if_due(1_000).await.expect("checkpoint").is_none(),
+        buf.checkpoint_if_due(created + interval - margin)
+            .await
+            .expect("checkpoint")
+            .is_none(),
         "no checkpoint before the interval"
     );
-    match buf.checkpoint_if_due(5_000).await.expect("checkpoint") {
+    let due = created + interval + margin;
+    match buf.checkpoint_if_due(due).await.expect("checkpoint") {
         Some(ServerEvent::Checkpoint { thread_id, turn_id, .. }) => {
             assert_eq!(thread_id, "t-1");
             assert_eq!(turn_id, "turn-1");
         }
-        other => panic!("expected Checkpoint at 5000 ms, got {other:?}"),
+        other => panic!("expected Checkpoint after the interval, got {other:?}"),
     }
     assert!(
-        buf.checkpoint_if_due(5_100).await.expect("checkpoint").is_none(),
+        buf.checkpoint_if_due(due + margin)
+            .await
+            .expect("checkpoint")
+            .is_none(),
         "checkpoints respect the minimum spacing"
     );
 
     buf.tool_started("c", "Bash");
     buf.tool_completed("c", ToolCallStatus::Completed);
     assert!(
-        buf.checkpoint_if_due(5_200).await.expect("checkpoint").is_some(),
+        buf.checkpoint_if_due(due + 2 * margin)
+            .await
+            .expect("checkpoint")
+            .is_some(),
         "checkpoint must be due after a completed tool call"
     );
     assert!(
-        buf.checkpoint_if_due(5_300).await.expect("checkpoint").is_none(),
+        buf.checkpoint_if_due(due + 3 * margin)
+            .await
+            .expect("checkpoint")
+            .is_none(),
         "the tool checkpoint still respects minimum spacing"
     );
 }
@@ -393,4 +434,247 @@ async fn blob_spill_is_content_addressed_and_retrievable() {
         store.get(digest).await.expect("blob should be retrievable"),
         content.as_bytes()
     );
+}
+
+#[tokio::test]
+async fn first_text_delta_does_not_force_a_checkpoint_before_interval() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let limits = HotBufferLimits {
+        checkpoint_interval_ms: 1_000,
+        ..small_limits()
+    };
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, limits);
+    let created_at = braid_core::now_ms();
+
+    buf.push_text("first").await.expect("push should succeed");
+    assert!(
+        buf.checkpoint_if_due(created_at)
+            .await
+            .expect("checkpoint should be observable")
+            .is_none(),
+        "the first delta inside the interval must not force a checkpoint"
+    );
+
+    match buf
+        .checkpoint_if_due(created_at + limits.checkpoint_interval_ms)
+        .await
+        .expect("checkpoint should be observable")
+    {
+        Some(ServerEvent::Checkpoint { .. }) => {}
+        other => panic!("expected a Checkpoint once the interval elapsed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn completed_tool_forces_a_checkpoint_inside_the_interval() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, small_limits());
+    let created_at = braid_core::now_ms();
+
+    buf.tool_started("c", "Bash");
+    buf.push_tool_output("c", "short output")
+        .await
+        .expect("output should be accepted")
+        .expect("tool is registered");
+    buf.tool_completed("c", ToolCallStatus::Completed);
+
+    match buf
+        .checkpoint_if_due(created_at)
+        .await
+        .expect("checkpoint should be observable")
+    {
+        Some(ServerEvent::Checkpoint { .. }) => {}
+        other => panic!("expected a Checkpoint after tool completion, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_progress_summary_reports_sequence_bytes_and_tools() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, small_limits());
+    let created_at = braid_core::now_ms();
+
+    for i in 0..3 {
+        buf.push_text(&format!("delta-{i}"))
+            .await
+            .expect("push should succeed");
+        buf.push_reasoning(&format!("reason-{i}"))
+            .await
+            .expect("push should succeed");
+    }
+    let delta_seq = buf.delta_seq();
+    buf.tool_started("c", "Bash");
+    buf.tool_completed("c", ToolCallStatus::Completed);
+
+    let event = buf
+        .checkpoint_if_due(created_at)
+        .await
+        .expect("checkpoint should be observable")
+        .expect("a completed tool forces a checkpoint");
+    match event {
+        ServerEvent::Checkpoint { progress_summary, .. } => {
+            let summary = progress_summary.expect("progress summary must be present");
+            assert!(!summary.trim().is_empty(), "progress summary must be non-empty");
+            assert!(
+                summary.contains(&delta_seq.to_string()),
+                "progress summary must mention delta sequence {delta_seq}: {summary}"
+            );
+        }
+        other => panic!("expected Checkpoint, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tool_output_above_a_small_threshold_spills_with_head_tail_preview() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let limits = HotBufferLimits {
+        max_bytes: 128 * KIB,
+        tool_blob_threshold: 4 * KIB,
+        trailing_window_bytes: 2 * KIB,
+        checkpoint_interval_ms: 60_000,
+    };
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, limits);
+    let content = format!("{}b", "a".repeat(64 * KIB));
+    buf.tool_started("c", "Bash");
+
+    let event = buf
+        .push_tool_output("c", &content)
+        .await
+        .expect("output should be accepted")
+        .expect("tool is registered");
+    match event {
+        ServerEvent::ToolProgress { progress, .. } => {
+            let digest = progress.blob_sha256.expect("large output must spill");
+            let preview = progress.output_preview.expect("spilled output keeps a preview");
+            assert!(
+                preview.len() < content.len() / 4,
+                "preview must be much smaller than the original output"
+            );
+            assert!(preview.starts_with('a'), "preview must keep the head");
+            assert!(preview.ends_with('b'), "preview must keep the tail");
+            assert_eq!(
+                store.get(&digest).await.expect("blob should be readable"),
+                content.as_bytes(),
+                "blob must hold the complete original output"
+            );
+        }
+        other => panic!("expected ToolProgress, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cumulative_text_spill_reconstructs_full_text_from_blob_and_window() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let limits = small_limits();
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, limits);
+    let chunk = "c".repeat(2 * KIB);
+    let mut pushed = String::new();
+
+    for _ in 0..8 {
+        buf.push_text(&chunk).await.expect("push should succeed");
+        pushed.push_str(&chunk);
+        assert!(
+            buf.approx_bytes() <= limits.max_bytes,
+            "approx_bytes must stay within the configured cap"
+        );
+    }
+
+    let snapshot = buf.snapshot();
+    assert!(
+        snapshot.text.len() <= limits.trailing_window_bytes,
+        "retained window must be at most the configured trailing window"
+    );
+    let digest = snapshot
+        .overflow_blob_sha256
+        .clone()
+        .expect("overflow must spill to a blob");
+    let spilled = store.get(&digest).await.expect("overflow blob should be readable");
+    let mut reconstructed = String::new();
+    reconstructed.push_str(std::str::from_utf8(&spilled).expect("spilled bytes are UTF-8"));
+    reconstructed.push_str(&snapshot.text);
+    assert_eq!(
+        reconstructed, pushed,
+        "spilled prefix plus retained window must equal the pushed text exactly once"
+    );
+}
+
+#[tokio::test]
+async fn terminal_getters_expose_buffered_outputs_and_tool_status() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlobStore::new(dir.path().join("blobs"));
+    let limits = HotBufferLimits {
+        max_bytes: 16 * KIB,
+        tool_blob_threshold: 4 * KIB,
+        trailing_window_bytes: 2 * KIB,
+        checkpoint_interval_ms: 60_000,
+    };
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 0, limits);
+
+    let chunk = "c".repeat(2 * KIB);
+    let mut pushed = String::new();
+    for _ in 0..9 {
+        buf.push_text(&chunk).await.expect("push should succeed");
+        pushed.push_str(&chunk);
+    }
+    buf.push_reasoning("thought").await.expect("push should succeed");
+
+    let big = "t".repeat(16 * KIB);
+    buf.tool_started("c", "Bash");
+    let tool_event = buf
+        .push_tool_output("c", &big)
+        .await
+        .expect("output should be accepted")
+        .expect("tool is registered");
+    let tool_blob = match tool_event {
+        ServerEvent::ToolProgress { progress, .. } => {
+            progress.blob_sha256.expect("tool output must spill")
+        }
+        other => panic!("expected ToolProgress, got {other:?}"),
+    };
+    buf.tool_completed("c", ToolCallStatus::Completed);
+
+    let snapshot = buf.snapshot();
+    assert_eq!(
+        buf.assistant_text(),
+        snapshot.text,
+        "assistant_text() must expose the retained window exactly"
+    );
+    assert!(snapshot.text.len() <= limits.trailing_window_bytes);
+    assert_eq!(buf.reasoning_text(), "thought");
+    assert_eq!(
+        buf.overflow_blob_sha256(),
+        snapshot.overflow_blob_sha256.as_deref()
+    );
+    let overflow = buf
+        .overflow_blob_sha256()
+        .expect("text overflow must be addressable")
+        .to_owned();
+    let spilled = store.get(&overflow).await.expect("overflow blob readable");
+    assert_eq!(
+        format!("{}{}", String::from_utf8(spilled).expect("utf8"), buf.assistant_text()),
+        pushed,
+        "persistable outputs must reconstruct the full answer"
+    );
+
+    let calls = buf.tool_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_call_id, "c");
+    assert_eq!(calls[0].status, ToolCallStatus::Completed);
+    assert_eq!(calls[0].blob_sha256.as_deref(), Some(tool_blob.as_str()));
+    assert_eq!(
+        store.get(&tool_blob).await.expect("tool blob readable"),
+        big.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn snapshot_keeps_the_constructor_base_sequence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer_with(dir.path(), "t-1", "turn-1", 42, small_limits());
+    buf.push_text("hello").await.expect("push should succeed");
+
+    assert_eq!(buf.base_seq(), 42);
+    assert_eq!(buf.snapshot().base_seq, 42);
 }
