@@ -68,7 +68,9 @@ pub(crate) fn is_approval_method(method: &str) -> bool {
     matches!(
         method,
         "ExecCommandApproval"
+            | "execCommandApproval"
             | "ApplyPatchApproval"
+            | "applyPatchApproval"
             | "Item/commandExecution/requestApproval"
             | "Item/fileChange/requestApproval"
     ) || method.ends_with("requestApproval")
@@ -83,10 +85,13 @@ pub(crate) fn id_to_string(id: &Value) -> String {
 }
 
 /// Normalises a server approval request into the provider-neutral shape.
+///
+/// The legacy server-request names exist in both PascalCase and camelCase spellings; each pair
+/// describes the same tool and therefore normalises to the same tool name.
 pub(crate) fn approval_request(method: &str, params: &Value) -> ApprovalRequest {
     let tool_name = match method {
-        "ExecCommandApproval" => Some("exec_command".to_owned()),
-        "ApplyPatchApproval" => Some("apply_patch".to_owned()),
+        "ExecCommandApproval" | "execCommandApproval" => Some("exec_command".to_owned()),
+        "ApplyPatchApproval" | "applyPatchApproval" => Some("apply_patch".to_owned()),
         "Item/commandExecution/requestApproval" => Some("command_execution".to_owned()),
         "Item/fileChange/requestApproval" => Some("file_change".to_owned()),
         other => Some(other.to_owned()),

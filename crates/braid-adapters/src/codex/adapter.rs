@@ -6,7 +6,7 @@
 //! approval responses and cancellation can reach the same process.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,6 +31,12 @@ use crate::executable;
 use crate::process::{self, ActivityMonitor, ManagedProcess};
 
 use super::protocol;
+
+/// Request id of the `initialize` handshake on a freshly spawned child.
+const INIT_REQUEST_ID: u64 = 1;
+
+/// Request id used for the one-shot request that follows an `initialize` handshake.
+const ONESHOT_REQUEST_ID: u64 = 2;
 
 /// Default silence budget before the streaming watchdog fails a turn.
 const DEFAULT_STREAMING_TIMEOUT: Duration = Duration::from_secs(120);
@@ -172,6 +178,52 @@ impl CodexAdapter {
         args.extend(tail.iter().map(|arg| (*arg).to_owned()));
         args
     }
+
+    /// Spawns `codex app-server` in `cwd` and completes the `initialize` handshake.
+    ///
+    /// Returns the managed child together with its protocol streams, so one-shot requests such as
+    /// `thread/fork` and `thread/rollback` share the same startup path as a turn.
+    async fn open_app_server(
+        &self,
+        cwd: &Path,
+    ) -> Result<
+        (
+            Arc<ManagedProcess>,
+            ChildStdin,
+            BufReader<tokio::process::ChildStdout>,
+        ),
+        AdapterError,
+    > {
+        let program = self.program()?;
+        let mut args = self.extra_args.clone();
+        args.push("app-server".to_owned());
+        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &self.env)?;
+        process::spawn_stderr_drain(io.stderr, "codex");
+
+        let mut stdin = io.stdin;
+        let mut stdout = io.stdout;
+        let initialize = json!({
+            "clientInfo": { "name": "braid", "version": env!("CARGO_PKG_VERSION") },
+        });
+        process::write_frame(
+            &mut stdin,
+            &protocol::request(INIT_REQUEST_ID, "initialize", initialize),
+        )
+        .await?;
+        protocol::await_response(&mut stdout, INIT_REQUEST_ID).await?;
+        Ok((process, stdin, stdout))
+    }
+}
+
+/// Writes one request to an initialised child and returns its response result.
+async fn exchange_request(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<tokio::process::ChildStdout>,
+    method: &str,
+    params: Value,
+) -> Result<Value, AdapterError> {
+    process::write_frame(stdin, &protocol::request(ONESHOT_REQUEST_ID, method, params)).await?;
+    protocol::await_response(stdout, ONESHOT_REQUEST_ID).await
 }
 
 fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
@@ -276,25 +328,7 @@ impl ProviderAdapter for CodexAdapter {
             stale.process.terminate().await;
         }
 
-        let program = self.program()?;
-        let mut args = self.extra_args.clone();
-        args.push("app-server".to_owned());
-        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &self.env)?;
-        process::spawn_stderr_drain(io.stderr, "codex");
-
-        let mut stdin = io.stdin;
-        let mut stdout: BufReader<tokio::process::ChildStdout> = io.stdout;
-
-        let init_id = 1;
-        let initialize = json!({
-            "clientInfo": { "name": "braid", "version": env!("CARGO_PKG_VERSION") },
-        });
-        process::write_frame(
-            &mut stdin,
-            &protocol::request(init_id, "initialize", initialize),
-        )
-        .await?;
-        protocol::await_response(&mut stdout, init_id).await?;
+        let (process, mut stdin, mut stdout) = self.open_app_server(&ctx.cwd).await?;
 
         let session = ctx.provider_session_id.clone();
         let thread_id = 2;
@@ -418,6 +452,58 @@ impl ProviderAdapter for CodexAdapter {
             ))
             .await;
         runtime.process.terminate().await;
+        Ok(())
+    }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        let cwd = std::env::current_dir().map_err(|error| AdapterError::Io(error.to_string()))?;
+        let (process, mut stdin, mut stdout) = self.open_app_server(&cwd).await?;
+        let outcome = exchange_request(
+            &mut stdin,
+            &mut stdout,
+            "thread/fork",
+            json!({ "threadId": session_id }),
+        )
+        .await;
+        // The reply carries the whole result, so the child is released right away; later turns
+        // spawn their own process against the forked thread.
+        process.terminate().await;
+        let response = outcome?;
+        response
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .or_else(|| response.get("threadId").and_then(Value::as_str))
+            .or_else(|| response.get("thread_id").and_then(Value::as_str))
+            .or_else(|| response.get("id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                AdapterError::Protocol("thread/fork response carried no thread id".to_owned())
+            })
+    }
+
+    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
+        let num_turns: u64 = checkpoint_id.trim().parse().map_err(|_| {
+            AdapterError::Protocol(format!("checkpoint `{checkpoint_id}` is not a turn count"))
+        })?;
+        let cwd = std::env::current_dir().map_err(|error| AdapterError::Io(error.to_string()))?;
+        let (process, mut stdin, mut stdout) = self.open_app_server(&cwd).await?;
+        let outcome = exchange_request(
+            &mut stdin,
+            &mut stdout,
+            "thread/rollback",
+            json!({ "threadId": session_id, "numTurns": num_turns }),
+        )
+        .await;
+        process.terminate().await;
+        outcome.map(|_| ())
+    }
+
+    /// Terminates every tracked child bound to `session_id`, active or idle, without waiting for
+    /// the idle reaper.
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        for runtime in self.turns.take_session(Some(session_id)) {
+            runtime.process.terminate().await;
+        }
         Ok(())
     }
 

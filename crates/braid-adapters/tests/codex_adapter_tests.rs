@@ -17,7 +17,7 @@ use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::Receiver;
 use tokio::time::{Instant, timeout};
 
@@ -55,6 +55,14 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         permission_mode: PermissionMode::Supervised,
         interaction_mode: InteractionMode::Normal,
         cwd: dir.to_path_buf(),
+        env: vec![],
+    }
+}
+
+fn ctx_with_model(dir: &Path, model: &str) -> TurnContext {
+    TurnContext {
+        model: model.to_owned(),
+        ..ctx(dir, None)
     }
 }
 
@@ -478,6 +486,112 @@ async fn supervised_approval_round_trip_and_watchdog_pause() {
     approval_round_trip("ApplyPatchApproval").await;
 }
 
+/// Drives one approval spelling end to end and audits the normalised event and response wire.
+async fn approval_spelling_round_trip(method: &str, approve: bool) {
+    let dir = temp_dir("approval-spelling");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log)
+        .with_env("FAKE_CODEX_APPROVAL", "1")
+        .with_env("FAKE_CODEX_APPROVAL_METHOD", method);
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let first = next_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(event, NormalizedAgentEvent::ApprovalRequested { .. })
+    })
+    .await
+    .unwrap_or_else(|| panic!("{method} must surface an ApprovalRequested event"));
+    let mut seen = vec![first];
+    collect_for(&mut rx, Duration::from_millis(80), &mut seen).await;
+
+    let approvals: Vec<&NormalizedAgentEvent> = seen
+        .iter()
+        .filter(|event| matches!(event, NormalizedAgentEvent::ApprovalRequested { .. }))
+        .collect();
+    assert_eq!(
+        approvals.len(),
+        1,
+        "{method} must surface exactly one ApprovalRequested, got {approvals:?}"
+    );
+    let NormalizedAgentEvent::ApprovalRequested {
+        request_id,
+        kind,
+        request,
+    } = approvals[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(request_id.as_str(), "900", "provider request id must be preserved");
+    assert_eq!(*kind, ApprovalKind::ToolApproval, "{method} is a tool approval");
+    assert!(
+        request.tool_name.is_some() || request.command.is_some(),
+        "approval must describe the tool or command: {request:?}"
+    );
+
+    let outcome = if approve {
+        ApprovalOutcome::Approved
+    } else {
+        ApprovalOutcome::Denied
+    };
+    adapter
+        .respond_approval(
+            &handle,
+            "900",
+            ApprovalDecision {
+                outcome,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{method} approval response should succeed: {error}"));
+    assert!(
+        next_until(&mut rx, Duration::from_secs(5), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "{method} turn should complete after the approval answer"
+    );
+
+    let frames = log_frames(&log);
+    let responses: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| {
+            frame.get("method").is_none()
+                && frame
+                    .get("id")
+                    .map(|id| id.to_string().trim_matches('"') == "900")
+                    .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(
+        responses.len(),
+        1,
+        "{method} must produce exactly one response frame: {responses:?}"
+    );
+    let expected = if approve { "allow" } else { "deny" };
+    assert_eq!(
+        responses[0].pointer("/result/decision").and_then(Value::as_str),
+        Some(expected),
+        "{method} response must reflect the client decision: {}",
+        responses[0]
+    );
+}
+
+#[tokio::test]
+async fn every_approval_method_spelling_raises_one_answerable_request() {
+    for method in [
+        "execCommandApproval",
+        "applyPatchApproval",
+        "ExecCommandApproval",
+        "ApplyPatchApproval",
+        "Item/commandExecution/requestApproval",
+        "Item/fileChange/requestApproval",
+    ] {
+        approval_spelling_round_trip(method, true).await;
+        approval_spelling_round_trip(method, false).await;
+    }
+}
+
 #[tokio::test]
 async fn steer_turn_forwards_text_to_the_provider() {
     let dir = temp_dir("steer");
@@ -619,5 +733,183 @@ async fn cancel_terminates_the_process_tree() {
             .iter()
             .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
         "no TurnCompleted may arrive after cancellation: {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn fork_session_issues_thread_fork_and_returns_provider_thread_id() {
+    let dir = temp_dir("fork");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log);
+
+    let forked = adapter
+        .fork_session("session-source")
+        .await
+        .expect("fork_session should succeed");
+    assert_eq!(
+        forked, "thread-forked-2",
+        "fork must return the new thread id reported by the provider"
+    );
+
+    let frames = log_frames(&log);
+    let fork = frame_for(&frames, "thread/fork").expect("thread/fork frame should be logged");
+    assert_eq!(
+        fork.pointer("/params/threadId").and_then(Value::as_str),
+        Some("session-source"),
+        "thread/fork must carry the source session: {fork}"
+    );
+}
+
+#[tokio::test]
+async fn rewind_issues_thread_rollback_with_session_and_turn_count() {
+    let dir = temp_dir("rewind");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log);
+
+    adapter
+        .rewind("session-source", "2")
+        .await
+        .expect("rewind should succeed on provider acknowledgement");
+
+    let frames = log_frames(&log);
+    let rollback =
+        frame_for(&frames, "thread/rollback").expect("thread/rollback frame should be logged");
+    assert_eq!(
+        rollback.pointer("/params/threadId").and_then(Value::as_str),
+        Some("session-source"),
+        "thread/rollback must carry the session: {rollback}"
+    );
+    let turns = rollback
+        .pointer("/params/numTurns")
+        .cloned()
+        .expect("thread/rollback must carry the turn count");
+    assert!(
+        turns == json!("2") || turns.as_u64() == Some(2),
+        "thread/rollback must carry the requested turn count: {rollback}"
+    );
+}
+
+#[tokio::test]
+async fn non_default_model_is_forwarded_verbatim() {
+    let dir = temp_dir("model");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let _handle = adapter
+        .start_turn(ctx_with_model(&dir, "gpt-5-codex-custom"), tx)
+        .await
+        .expect("start_turn should succeed");
+
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "turn should complete"
+    );
+
+    let frames = log_frames(&log);
+    let start = frame_for(&frames, "thread/start").expect("thread/start frame should be logged");
+    assert_eq!(
+        start.pointer("/params/model").and_then(Value::as_str),
+        Some("gpt-5-codex-custom"),
+        "ctx.model must reach the provider verbatim: {start}"
+    );
+}
+
+#[tokio::test]
+async fn list_models_returns_non_empty_valid_descriptors() {
+    let dir = temp_dir("models");
+    let adapter = adapter(&dir.join("models.log"));
+
+    let models = adapter
+        .list_models()
+        .await
+        .expect("list_models should succeed");
+    assert!(!models.is_empty(), "list_models must not be empty");
+    for model in &models {
+        assert!(!model.model_id.is_empty(), "model_id must be non-empty");
+        assert!(
+            !model.display_name.is_empty(),
+            "display_name must be non-empty for {}",
+            model.model_id
+        );
+        assert!(
+            !model.reasoning_efforts.is_empty()
+                && model.reasoning_efforts.iter().all(|effort| !effort.is_empty()),
+            "reasoning_efforts must be non-empty with non-empty entries for {}",
+            model.model_id
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn close_session_terminates_tracked_session_processes() {
+    let dir = temp_dir("close-session");
+    let child_pid_file = dir.join("child.pid");
+    let server_pid_file = dir.join("server.pid");
+    let adapter = adapter(&dir.join("frames.log"))
+        .with_env("FAKE_CODEX_CHILD", "1")
+        .with_env(
+            "FAKE_CODEX_CHILD_PID_FILE",
+            child_pid_file.to_string_lossy().into_owned(),
+        )
+        .with_env(
+            "FAKE_CODEX_APP_SERVER_PID_FILE",
+            server_pid_file.to_string_lossy().into_owned(),
+        )
+        .with_env("FAKE_CODEX_APPROVAL", "1");
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    assert!(
+        next_until(&mut rx, Duration::from_secs(5), |event| {
+            matches!(event, NormalizedAgentEvent::ApprovalRequested { .. })
+        })
+        .await
+        .is_some(),
+        "turn must be live before the session is closed"
+    );
+
+    let mut child_pid = None;
+    for _ in 0..50 {
+        if let Ok(raw) = std::fs::read_to_string(&child_pid_file) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                child_pid = Some(pid);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let child_pid = child_pid.expect("fixture should publish its child pid");
+    let server_pid = std::fs::read_to_string(&server_pid_file)
+        .expect("fixture should publish its own pid")
+        .trim()
+        .parse::<u32>()
+        .expect("fixture pid should be numeric");
+
+    let session = handle
+        .provider_session_id
+        .clone()
+        .expect("started turn must expose its provider session");
+    adapter
+        .close_session(&session)
+        .await
+        .expect("explicit close_session should succeed");
+
+    for _ in 0..50 {
+        if process_gone(child_pid) && process_gone(server_pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        process_gone(child_pid),
+        "child process must be gone after close_session"
+    );
+    assert!(
+        process_gone(server_pid),
+        "adapter subprocess must be gone after close_session without waiting for an idle timeout"
     );
 }
