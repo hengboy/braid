@@ -104,7 +104,10 @@ async fn collect_turn<A: ProviderAdapter>(
                 NormalizedAgentEvent::AuthRequired { message } => {
                     panic!("{provider} live CLI requires authentication: {message}")
                 }
-                NormalizedAgentEvent::TurnFailed { error_code, message } => {
+                NormalizedAgentEvent::TurnFailed {
+                    error_code,
+                    message,
+                } => {
                     panic!("{provider} turn failed: code={error_code} message={message}")
                 }
                 NormalizedAgentEvent::TextDelta { text } => evidence.text_len += text.len(),
@@ -183,7 +186,10 @@ async fn cancel_half<A: ProviderAdapter>(adapter: &A, provider: &str, model: &st
             Ok(Some(NormalizedAgentEvent::AuthRequired { message })) => {
                 panic!("{provider} live CLI requires authentication: {message}")
             }
-            Ok(Some(NormalizedAgentEvent::TurnFailed { error_code, message })) => {
+            Ok(Some(NormalizedAgentEvent::TurnFailed {
+                error_code,
+                message,
+            })) => {
                 panic!("{provider} cancel-half turn failed: code={error_code} message={message}")
             }
             Ok(Some(_)) => {}
@@ -327,7 +333,10 @@ async fn run_suite<A: ProviderAdapter>(adapter: A, provider: &str, model: &str) 
         evidence.has_output(),
         "{provider} produced neither text nor tool output"
     );
-    assert!(evidence.completed, "{provider} turn did not reach TurnCompleted");
+    assert!(
+        evidence.completed,
+        "{provider} turn did not reach TurnCompleted"
+    );
 
     cancel_half(&adapter, provider, model).await;
 }

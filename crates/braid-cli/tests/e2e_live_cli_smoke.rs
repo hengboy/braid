@@ -487,9 +487,7 @@ impl Rpc {
             if let Some(position) = self.queue.iter().position(Self::is_event) {
                 return self.queue.remove(position);
             }
-            if self.try_read(deadline).await.is_none() {
-                return None;
-            }
+            self.try_read(deadline).await?;
         }
     }
 }
@@ -628,23 +626,18 @@ async fn assert_persisted_turn_output(
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut persisted = None;
     while Instant::now() < deadline {
-        if let Ok(response) = client.get(&url).bearer_auth(token).send().await {
-            if let Ok(body) = response.json::<Value>().await {
-                if let Some(turns) = body["turns"].as_array() {
-                    if let Some(turn) = turns
-                        .iter()
-                        .find(|turn| turn["turn_id"].as_str() == Some(turn_id))
-                    {
-                        if turn["assistant_message"]
-                            .as_str()
-                            .is_some_and(|text| !text.trim().is_empty())
-                        {
-                            persisted = Some(turn.clone());
-                            break;
-                        }
-                    }
-                }
-            }
+        if let Ok(response) = client.get(&url).bearer_auth(token).send().await
+            && let Ok(body) = response.json::<Value>().await
+            && let Some(turns) = body["turns"].as_array()
+            && let Some(turn) = turns
+                .iter()
+                .find(|turn| turn["turn_id"].as_str() == Some(turn_id))
+            && turn["assistant_message"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+        {
+            persisted = Some(turn.clone());
+            break;
         }
         sleep(Duration::from_millis(200)).await;
     }
@@ -695,12 +688,12 @@ async fn cancel_turn(
     let started_deadline = Instant::now() + Duration::from_secs(45);
     let mut turn_id = None;
     while turn_id.is_none() && Instant::now() < started_deadline {
-        if let Some(frame) = rpc.try_event(started_deadline).await {
-            if frame["event"]["type"].as_str() == Some("turn_started") {
-                turn_id = frame["event"]["turn"]["turn_id"]
-                    .as_str()
-                    .map(str::to_owned);
-            }
+        if let Some(frame) = rpc.try_event(started_deadline).await
+            && frame["event"]["type"].as_str() == Some("turn_started")
+        {
+            turn_id = frame["event"]["turn"]["turn_id"]
+                .as_str()
+                .map(str::to_owned);
         }
     }
     let turn_id = turn_id.unwrap_or_else(|| panic!("cancellation turn never started"));
@@ -742,18 +735,15 @@ async fn cancel_turn(
     let mut observed = String::from("unknown");
     let mut saw_cancelled = false;
     while !saw_cancelled && Instant::now() < cancelled_deadline {
-        if let Ok(response) = client.get(&cancel_url).bearer_auth(token).send().await {
-            if let Ok(body) = response.json::<Value>().await {
-                if let Some(turns) = body["turns"].as_array() {
-                    if let Some(turn) = turns
-                        .iter()
-                        .find(|turn| turn["turn_id"].as_str() == Some(turn_id.as_str()))
-                    {
-                        observed = turn["status"].as_str().unwrap_or("unknown").to_owned();
-                        saw_cancelled = observed == "cancelled";
-                    }
-                }
-            }
+        if let Ok(response) = client.get(&cancel_url).bearer_auth(token).send().await
+            && let Ok(body) = response.json::<Value>().await
+            && let Some(turns) = body["turns"].as_array()
+            && let Some(turn) = turns
+                .iter()
+                .find(|turn| turn["turn_id"].as_str() == Some(turn_id.as_str()))
+        {
+            observed = turn["status"].as_str().unwrap_or("unknown").to_owned();
+            saw_cancelled = observed == "cancelled";
         }
         if !saw_cancelled {
             sleep(Duration::from_millis(200)).await;

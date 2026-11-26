@@ -333,9 +333,7 @@ pub fn start_local_host_with_secret_store(
 }
 
 /// Assemble and bind the embedded host on the calling runtime.
-async fn start_host(
-    data_dir: PathBuf,
-) -> Result<(StartedHost, ServerHandle, RuntimeHandle)> {
+async fn start_host(data_dir: PathBuf) -> Result<(StartedHost, ServerHandle, RuntimeHandle)> {
     let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
         .context("load the host configuration")?;
     let limits = RuntimeLimits::from_config(&config);
@@ -414,7 +412,9 @@ async fn start_host(
         identity,
         config,
     );
-    let server = serve(state).await.context("bind the embedded host listener")?;
+    let server = serve(state)
+        .await
+        .context("bind the embedded host listener")?;
     let addr = server.addr();
     let endpoint = LocalHostEndpoint {
         host_id,
@@ -465,8 +465,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(move |app| {
-            let handle =
-                start_local_host(data_dir.clone()).map_err(std::io::Error::other)?;
+            let handle = start_local_host(data_dir.clone()).map_err(std::io::Error::other)?;
             let store = handle.secret_store();
             app.manage(handle);
             app.manage(store);

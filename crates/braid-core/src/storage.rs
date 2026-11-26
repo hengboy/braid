@@ -36,7 +36,6 @@ pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queu
      error_code, created_at, started_at, finished_at, checkpoint_id, assistant_message, \
      reasoning_summary, assistant_blob_sha256, tool_calls_json";
 
-
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
 pub(crate) const APPROVAL_COLUMNS: &str = "approval_id, thread_id, turn_id, kind, status, \
      request_json, decision_json, resolved_by_client, created_at, resolved_at";
@@ -361,12 +360,9 @@ impl Storage {
 
     /// List every registered project ordered by creation, then by identifier.
     pub async fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
-        let sql = format!(
-            "SELECT {PROJECT_COLUMNS} FROM proj_projects ORDER BY created_at, project_id"
-        );
-        let rows = self
-            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)))
-            .await?;
+        let sql =
+            format!("SELECT {PROJECT_COLUMNS} FROM proj_projects ORDER BY created_at, project_id");
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
         rows.iter().map(project_from_row).collect()
     }
 
@@ -383,7 +379,6 @@ impl Storage {
     }
 
     /// Look up one thread by identifier.
-
     pub async fn get_thread(&self, thread_id: &str) -> Result<Option<Thread>, CoreError> {
         let sql = format!("SELECT {THREAD_COLUMNS} FROM proj_threads WHERE thread_id = ?");
         let rows = self
@@ -713,7 +708,6 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         tool_calls,
     })
 }
-
 
 /// Decode an approval projection row selected with [`APPROVAL_COLUMNS`].
 pub(crate) fn approval_from_row(row: &SqliteRow) -> Result<Approval, CoreError> {

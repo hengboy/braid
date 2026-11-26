@@ -199,7 +199,11 @@ impl ActiveRunSupervisor {
                                     )
                                     .await
                             }
-                            _ => adapter.respond_approval(&handle, &request_id, decision).await,
+                            _ => {
+                                adapter
+                                    .respond_approval(&handle, &request_id, decision)
+                                    .await
+                            }
                         };
                         if let Err(error) = result {
                             tracing::warn!(
@@ -227,12 +231,11 @@ impl ActiveRunSupervisor {
             // A terminal event is persisted together with the buffer contents it describes, so the
             // runtime releases that buffer after its own transaction commits. Only a stream that
             // ends without a terminal event has nobody else to release it.
-            if !terminated {
-                if let Some(current) = bus.buffer_for(&forward_thread) {
-                    if Arc::ptr_eq(&current, &buffer_for_task) {
-                        bus.remove_buffer(&forward_thread);
-                    }
-                }
+            if !terminated
+                && let Some(current) = bus.buffer_for(&forward_thread)
+                && Arc::ptr_eq(&current, &buffer_for_task)
+            {
+                bus.remove_buffer(&forward_thread);
             }
             lock(&runs).remove(&forward_turn);
         });

@@ -196,7 +196,9 @@ pub fn resolve_shim_target(shim: &Path) -> Option<PathBuf> {
         .map(str::to_ascii_lowercase)?;
     let contents = std::fs::read(shim).ok()?;
     let text = String::from_utf8_lossy(&contents);
-    let base = shim.parent().filter(|parent| !parent.as_os_str().is_empty())?;
+    let base = shim
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())?;
     match extension.as_str() {
         "ps1" => powershell_target(&text, base),
         "cmd" | "bat" => batch_target(&text, base),
@@ -394,4 +396,3 @@ fn is_absolute_windows(value: &str) -> bool {
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
-

@@ -39,10 +39,10 @@ impl SecretStore for FileSecretStore {
     /// therefore treated as the operator's current intent for this run; the stored value remains
     /// in place for the next start.
     async fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
-        if key == AUTH_TOKEN_KEY {
-            if let Some(token) = environment_token() {
-                return Ok(Some(token));
-            }
+        if key == AUTH_TOKEN_KEY
+            && let Some(token) = environment_token()
+        {
+            return Ok(Some(token));
         }
         let path = self.path.clone();
         let key = key.to_owned();
@@ -152,10 +152,10 @@ fn write_values(path: &Path, values: &BTreeMap<String, String>) -> Result<(), Se
             "secret document could not be written: {error}"
         )));
     }
-    if let Some(parent) = path.parent() {
-        if let Ok(directory) = std::fs::File::open(parent) {
-            let _ = directory.sync_all();
-        }
+    if let Some(parent) = path.parent()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
     }
     Ok(())
 }

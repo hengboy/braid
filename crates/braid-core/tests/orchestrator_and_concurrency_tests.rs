@@ -9,7 +9,7 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
     TurnContext, TurnHandle, UserInputAnswers,
 };
-use braid_core::runtime::dispatch_policy::{decide, ActiveTurn, DispatchDecision, DispatchRequest};
+use braid_core::runtime::dispatch_policy::{ActiveTurn, DispatchDecision, DispatchRequest, decide};
 use braid_core::runtime::event_bus::EventBus;
 use braid_core::runtime::supervisor::{ActiveRunSupervisor, ReconcileReport};
 use braid_core::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
@@ -18,16 +18,17 @@ use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    DispatchMode, DeliveryIntent, InteractionMode, PermissionMode, ServerEvent, ThreadStatus,
+    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, ThreadStatus,
     ToolCallStatus, TurnStatus, UserMessage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
 };
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams, ThreadCreateParams,
+    Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams,
+    ThreadCreateParams,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 fn config(dir: &Path) -> StorageConfig {
@@ -39,7 +40,9 @@ fn config(dir: &Path) -> StorageConfig {
 }
 
 async fn open_storage(dir: &Path) -> Storage {
-    Storage::open(config(dir)).await.expect("storage should open")
+    Storage::open(config(dir))
+        .await
+        .expect("storage should open")
 }
 
 fn caps(steer: bool, queue: bool, restart: bool) -> ProviderCapabilities {
@@ -250,7 +253,10 @@ impl Rig {
     }
 
     async fn submit(&self, id: &str, command: Command) -> CommandResponse {
-        self.handle.submit(envelope(id, command)).await.expect("submit")
+        self.handle
+            .submit(envelope(id, command))
+            .await
+            .expect("submit")
     }
 
     async fn message(
@@ -261,28 +267,55 @@ impl Rig {
         intent: DeliveryIntent,
         provider: Option<&str>,
     ) -> CommandResponse {
-        self.submit(id, message(&self.tid, text, mode, intent, provider, None, None))
-            .await
+        self.submit(
+            id,
+            message(&self.tid, text, mode, intent, provider, None, None),
+        )
+        .await
     }
 
     async fn send(&self, id: &str, text: &str) -> CommandResponse {
-        self.message(id, text, DispatchMode::StartImmediately, DeliveryIntent::Auto, None)
-            .await
+        self.message(
+            id,
+            text,
+            DispatchMode::StartImmediately,
+            DeliveryIntent::Auto,
+            None,
+        )
+        .await
     }
 
     async fn send_explicit(&self, id: &str, text: &str) -> CommandResponse {
-        self.message(id, text, DispatchMode::StartImmediately, DeliveryIntent::Explicit, None)
-            .await
+        self.message(
+            id,
+            text,
+            DispatchMode::StartImmediately,
+            DeliveryIntent::Explicit,
+            None,
+        )
+        .await
     }
 
     async fn steer(&self, id: &str, text: &str) -> CommandResponse {
-        self.message(id, text, DispatchMode::SteerActive, DeliveryIntent::Explicit, None)
-            .await
+        self.message(
+            id,
+            text,
+            DispatchMode::SteerActive,
+            DeliveryIntent::Explicit,
+            None,
+        )
+        .await
     }
 
     async fn queue(&self, id: &str, text: &str) -> CommandResponse {
-        self.message(id, text, DispatchMode::QueueAfterActive, DeliveryIntent::Explicit, None)
-            .await
+        self.message(
+            id,
+            text,
+            DispatchMode::QueueAfterActive,
+            DeliveryIntent::Explicit,
+            None,
+        )
+        .await
     }
 
     async fn status(&self, turn_id: &str, expected: TurnStatus) -> bool {
@@ -405,7 +438,10 @@ async fn idle_message_starts_immediately() {
     let response = rig.send("m-1", "hello").await;
     assert_eq!(response.status, CommandStatus::Accepted);
     assert_eq!(response.data["dispatch"], "start_immediately");
-    let turn_id = response.data["turn_id"].as_str().expect("turn id").to_owned();
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
     assert!(rig.status(&turn_id, TurnStatus::Completed).await);
     assert_eq!(rig.provider.start_calls(), 1);
     let contexts: Vec<TurnContext> = rig.provider.contexts();
@@ -417,25 +453,37 @@ async fn idle_message_starts_immediately() {
 
 #[tokio::test]
 async fn race_a_auto_prefers_steering_when_active() {
-    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
-        gate_start: true,
-        hold_until_cancel: true,
-        ..Default::default()
-    })).await;
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
     let first = rig.send("m-1", "first").await;
-    assert!(rig.active(first.data["turn_id"].as_str().expect("turn id")).await);
+    assert!(
+        rig.active(first.data["turn_id"].as_str().expect("turn id"))
+            .await
+    );
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     rig.provider.release_start();
     let wait_storage = rig.storage.clone();
-    assert!(wait_until(move || {
-        let storage = wait_storage.clone();
-        let id = first_id.clone();
-        async move { turn_status(&storage, &id).await == Some(TurnStatus::Running) }
-    })
-    .await);
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let id = first_id.clone();
+            async move { turn_status(&storage, &id).await == Some(TurnStatus::Running) }
+        })
+        .await
+    );
     let second = rig.send("m-2", "steer me").await;
     assert_eq!(second.data["dispatch"], "steer_active");
-    assert_eq!(rig.storage.list_turns(&rig.tid).await.expect("turns").len(), 1);
+    assert_eq!(
+        rig.storage.list_turns(&rig.tid).await.expect("turns").len(),
+        1
+    );
     assert!(rig.steered("steer me").await);
     rig.handle.shutdown().await;
 }
@@ -444,10 +492,20 @@ async fn race_a_auto_prefers_steering_when_active() {
 async fn race_a_explicit_queues_when_active() {
     let rig = Rig::new(caps(true, true, true), Some(gated())).await;
     let first = rig.send("m-1", "first").await;
-    assert!(rig.active(first.data["turn_id"].as_str().expect("turn id")).await);
+    assert!(
+        rig.active(first.data["turn_id"].as_str().expect("turn id"))
+            .await
+    );
     let second = rig.send_explicit("m-2", "queue me").await;
     assert_eq!(second.data["dispatch"], "queue_after_active");
-    assert_eq!(rig.storage.list_queued_turns(&rig.tid).await.expect("queued").len(), 1);
+    assert_eq!(
+        rig.storage
+            .list_queued_turns(&rig.tid)
+            .await
+            .expect("queued")
+            .len(),
+        1
+    );
     assert!(rig.provider.steer_inputs().is_empty());
     rig.handle.shutdown().await;
 }
@@ -456,10 +514,19 @@ async fn race_a_explicit_queues_when_active() {
 async fn race_b_late_steer_starts_immediately() {
     let rig = Rig::new(caps(true, true, true), None).await;
     let first = rig.send("m-1", "first").await;
-    assert!(rig.status(first.data["turn_id"].as_str().expect("turn id"), TurnStatus::Completed).await);
+    assert!(
+        rig.status(
+            first.data["turn_id"].as_str().expect("turn id"),
+            TurnStatus::Completed
+        )
+        .await
+    );
     let late = rig.steer("m-2", "after completion").await;
     assert_eq!(late.data["dispatch"], "start_immediately");
-    let new_id = late.data["turn_id"].as_str().expect("new turn id").to_owned();
+    let new_id = late.data["turn_id"]
+        .as_str()
+        .expect("new turn id")
+        .to_owned();
     assert!(rig.started(&new_id).await);
     assert_eq!(rig.provider.start_calls(), 2);
     rig.handle.shutdown().await;
@@ -467,18 +534,26 @@ async fn race_b_late_steer_starts_immediately() {
 
 #[tokio::test]
 async fn race_c_steer_during_preparing_stages_until_ready() {
-    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
-        gate_start: true,
-        hold_until_cancel: true,
-        ..Default::default()
-    })).await;
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
     let first = rig.send("m-1", "first").await;
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(rig.status(&first_id, TurnStatus::Preparing).await);
     let staged = rig.steer("m-2", "stage this").await;
     assert_eq!(staged.data["dispatch"], "stage_for_ready");
     let turns = rig.storage.list_turns(&rig.tid).await.expect("turns");
-    assert!(turns.iter().any(|t| t.steer_when_ready_turn_id.as_deref() == Some(first_id.as_str())));
+    assert!(
+        turns
+            .iter()
+            .any(|t| t.steer_when_ready_turn_id.as_deref() == Some(first_id.as_str()))
+    );
     rig.provider.release_start();
     assert!(rig.steered("stage this").await);
     rig.handle.shutdown().await;
@@ -488,7 +563,10 @@ async fn race_c_steer_during_preparing_stages_until_ready() {
 async fn unsupported_steer_downgrades_to_restart() {
     let rig = Rig::new(caps(false, true, true), Some(gated())).await;
     let first = rig.send("m-1", "first").await;
-    assert!(rig.active(first.data["turn_id"].as_str().expect("turn id")).await);
+    assert!(
+        rig.active(first.data["turn_id"].as_str().expect("turn id"))
+            .await
+    );
     let second = rig.steer("m-2", "restart me").await;
     assert_eq!(second.data["dispatch"], "restart_active");
     rig.handle.shutdown().await;
@@ -498,10 +576,20 @@ async fn unsupported_steer_downgrades_to_restart() {
 async fn unsupported_steer_without_restart_queues() {
     let rig = Rig::new(caps(false, false, false), Some(gated())).await;
     let first = rig.send("m-1", "first").await;
-    assert!(rig.active(first.data["turn_id"].as_str().expect("turn id")).await);
+    assert!(
+        rig.active(first.data["turn_id"].as_str().expect("turn id"))
+            .await
+    );
     let second = rig.steer("m-2", "queue instead").await;
     assert_eq!(second.data["dispatch"], "queue_after_active");
-    assert_eq!(rig.storage.list_queued_turns(&rig.tid).await.expect("queued").len(), 1);
+    assert_eq!(
+        rig.storage
+            .list_queued_turns(&rig.tid)
+            .await
+            .expect("queued")
+            .len(),
+        1
+    );
     assert!(rig.provider.steer_inputs().is_empty());
     rig.handle.shutdown().await;
 }
@@ -514,25 +602,56 @@ async fn slash_commands_and_provider_switches_force_queue() {
     codex.queue_turn(gated());
     let (storage, handle) = runtime(dir.path(), vec![codex.clone(), claude]).await;
     let pid = project(&storage).await;
-    let tid = create_thread(&handle, "thread-create-slash", &pid, "codex", PermissionMode::Supervised, InteractionMode::Normal).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create-slash",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
     let submit = |id: &str, text: &str, provider: Option<&str>| {
-        handle.submit(envelope(id, message(&tid, text, DispatchMode::StartImmediately, DeliveryIntent::Auto, provider, None, None)))
+        handle.submit(envelope(
+            id,
+            message(
+                &tid,
+                text,
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                provider,
+                None,
+                None,
+            ),
+        ))
     };
     let first = submit("m-1", "first", None).await.expect("first submit");
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     let wait_storage = storage.clone();
-    assert!(wait_until(move || {
-        let storage = wait_storage.clone();
-        let id = first_id.clone();
-        async move { matches!(turn_status(&storage, &id).await, Some(TurnStatus::Preparing) | Some(TurnStatus::Running)) }
-    })
-    .await);
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let id = first_id.clone();
+            async move {
+                matches!(
+                    turn_status(&storage, &id).await,
+                    Some(TurnStatus::Preparing) | Some(TurnStatus::Running)
+                )
+            }
+        })
+        .await
+    );
     let slash = submit("m-2", "/compact", None).await.expect("slash submit");
     assert_eq!(slash.data["dispatch"], "queue_after_active");
-    let switched = submit("m-3", "switch provider", Some("claude")).await.expect("switch submit");
+    let switched = submit("m-3", "switch provider", Some("claude"))
+        .await
+        .expect("switch submit");
     assert_eq!(switched.data["dispatch"], "queue_after_active");
     let queued = storage.list_queued_turns(&tid).await.expect("queued");
-    let changed = queued.iter().find(|turn| turn.user_message.text == "switch provider").expect("queued switch");
+    let changed = queued
+        .iter()
+        .find(|turn| turn.user_message.text == "switch provider")
+        .expect("queued switch");
     assert_eq!(changed.provider, "claude");
     handle.shutdown().await;
 }
@@ -551,30 +670,66 @@ async fn stopping_transition_policy_forces_queue() {
         provider: None,
         text: "new message".to_owned(),
     };
-    assert!(matches!(decide(Some(&stopping), &caps(true, true, true), &request, "codex"), DispatchDecision::QueueAfterActive));
-    let normal = ActiveTurn { stopping: false, ..stopping };
-    let slash = DispatchRequest { requested: DispatchMode::QueueAfterActive, text: "/compact".to_owned(), ..request };
-    assert!(matches!(decide(Some(&normal), &caps(true, true, true), &slash, "codex"), DispatchDecision::QueueAfterActive));
+    assert!(matches!(
+        decide(Some(&stopping), &caps(true, true, true), &request, "codex"),
+        DispatchDecision::QueueAfterActive
+    ));
+    let normal = ActiveTurn {
+        stopping: false,
+        ..stopping
+    };
+    let slash = DispatchRequest {
+        requested: DispatchMode::QueueAfterActive,
+        text: "/compact".to_owned(),
+        ..request
+    };
+    assert!(matches!(
+        decide(Some(&normal), &caps(true, true, true), &slash, "codex"),
+        DispatchDecision::QueueAfterActive
+    ));
 }
 
 #[tokio::test]
 async fn queued_turn_cancel_then_completion_dequeues_in_order() {
     let rig = Rig::new(caps(true, true, true), Some(gated())).await;
     let first = rig.send("m-1", "first").await;
-    assert!(rig.active(first.data["turn_id"].as_str().expect("turn id")).await);
+    assert!(
+        rig.active(first.data["turn_id"].as_str().expect("turn id"))
+            .await
+    );
     let first_queued = rig.queue("m-2", "queued one").await;
-    let cancelled_id = first_queued.data["queued_turn_id"].as_str().expect("id").to_owned();
+    let cancelled_id = first_queued.data["queued_turn_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
     let second_queued = rig.queue("m-3", "queued two").await;
-    let survivor_id = second_queued.data["queued_turn_id"].as_str().expect("id").to_owned();
-    let cancelled = rig.submit("cancel-queued", Command::QueuedTurnCancel {
-        thread_id: rig.tid.clone(), turn_id: cancelled_id.clone(),
-    }).await;
+    let survivor_id = second_queued.data["queued_turn_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let cancelled = rig
+        .submit(
+            "cancel-queued",
+            Command::QueuedTurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id: cancelled_id.clone(),
+            },
+        )
+        .await;
     assert_eq!(cancelled.status, CommandStatus::Accepted);
     assert!(rig.status(&cancelled_id, TurnStatus::Cancelled).await);
     rig.provider.release_start();
     assert!(rig.start_calls(2).await);
-    let survivor = rig.storage.get_turn(&survivor_id).await.expect("survivor lookup").expect("survivor exists");
-    assert!(matches!(survivor.status, TurnStatus::Preparing | TurnStatus::Running | TurnStatus::Completed));
+    let survivor = rig
+        .storage
+        .get_turn(&survivor_id)
+        .await
+        .expect("survivor lookup")
+        .expect("survivor exists");
+    assert!(matches!(
+        survivor.status,
+        TurnStatus::Preparing | TurnStatus::Running | TurnStatus::Completed
+    ));
     assert_eq!(survivor.user_message.text, "queued two");
     rig.handle.shutdown().await;
 }
@@ -586,14 +741,34 @@ async fn stop_with_hold_queue_pauses_and_resume_dequeues() {
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(rig.active(&first_id).await);
     let queued = rig.queue("m-2", "held message").await;
-    let queued_id = queued.data["queued_turn_id"].as_str().expect("id").to_owned();
-    let stop = rig.submit("stop", Command::TurnCancel {
-        thread_id: rig.tid.clone(), turn_id: first_id, hold_queue: true,
-    }).await;
+    let queued_id = queued.data["queued_turn_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let stop = rig
+        .submit(
+            "stop",
+            Command::TurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id: first_id,
+                hold_queue: true,
+            },
+        )
+        .await;
     assert_eq!(stop.status, CommandStatus::Accepted);
     assert!(rig.queued_held().await);
-    assert_eq!(turn_status(&rig.storage, &queued_id).await, Some(TurnStatus::Queued));
-    let resumed = rig.submit("resume", Command::QueueResume { thread_id: rig.tid.clone() }).await;
+    assert_eq!(
+        turn_status(&rig.storage, &queued_id).await,
+        Some(TurnStatus::Queued)
+    );
+    let resumed = rig
+        .submit(
+            "resume",
+            Command::QueueResume {
+                thread_id: rig.tid.clone(),
+            },
+        )
+        .await;
     assert_eq!(resumed.status, CommandStatus::Accepted);
     assert!(rig.start_calls(2).await);
     rig.handle.shutdown().await;
@@ -601,44 +776,89 @@ async fn stop_with_hold_queue_pauses_and_resume_dequeues() {
 
 #[tokio::test]
 async fn failed_turn_holds_queue() {
-    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
-        gate_start: true,
-        fail: Some(("provider_error".to_owned(), "boom".to_owned())),
-        ..Default::default()
-    })).await;
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            fail: Some(("provider_error".to_owned(), "boom".to_owned())),
+            ..Default::default()
+        }),
+    )
+    .await;
     let first = rig.send("m-1", "first").await;
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(rig.active(&first_id).await);
     let queued = rig.queue("m-2", "after failure").await;
-    let queued_id = queued.data["queued_turn_id"].as_str().expect("id").to_owned();
+    let queued_id = queued.data["queued_turn_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
     rig.provider.release_start();
     assert!(rig.queued_held().await);
-    assert_eq!(turn_status(&rig.storage, &first_id).await, Some(TurnStatus::Failed));
-    assert_eq!(turn_status(&rig.storage, &queued_id).await, Some(TurnStatus::Queued));
+    assert_eq!(
+        turn_status(&rig.storage, &first_id).await,
+        Some(TurnStatus::Failed)
+    );
+    assert_eq!(
+        turn_status(&rig.storage, &queued_id).await,
+        Some(TurnStatus::Queued)
+    );
     rig.handle.shutdown().await;
 }
 
 #[tokio::test]
 async fn duplicate_command_id_emits_once() {
     let rig = Rig::new(caps(true, true, true), None).await;
-    let command = envelope("same-command", Command::ThreadCreate(ThreadCreateParams {
-        project_id: rig.pid.clone(),
-        title: "Another Draft".to_owned(),
-        provider: "codex".to_owned(),
-        model: "model-a".to_owned(),
-        reasoning_effort: None,
-        permission_mode: PermissionMode::Supervised,
-        interaction_mode: InteractionMode::Normal,
-    }));
-    let first = rig.handle.submit(command.clone()).await.expect("first submit");
+    let command = envelope(
+        "same-command",
+        Command::ThreadCreate(ThreadCreateParams {
+            project_id: rig.pid.clone(),
+            title: "Another Draft".to_owned(),
+            provider: "codex".to_owned(),
+            model: "model-a".to_owned(),
+            reasoning_effort: None,
+            permission_mode: PermissionMode::Supervised,
+            interaction_mode: InteractionMode::Normal,
+        }),
+    );
+    let first = rig
+        .handle
+        .submit(command.clone())
+        .await
+        .expect("first submit");
     let duplicate = rig.handle.submit(command).await.expect("duplicate submit");
     assert_eq!(first.status, CommandStatus::Accepted);
     assert_eq!(duplicate.status, CommandStatus::AlreadyAccepted);
-    let tid = first.data["thread_id"].as_str().expect("thread id").to_owned();
-    assert_eq!(rig.storage.read_scalar_i64("SELECT COUNT(*) FROM proj_projects").await.expect("project count"), 1);
-    assert_eq!(rig.storage.read_scalar_i64("SELECT COUNT(*) FROM proj_threads").await.expect("thread count"), 2);
-    let events = rig.storage.events_after(&format!("thread:{tid}"), 0, i64::MAX).await.expect("events");
-    assert_eq!(events.iter().filter(|e| matches!(e.event, ServerEvent::ThreadCreated { .. })).count(), 1);
+    let tid = first.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    assert_eq!(
+        rig.storage
+            .read_scalar_i64("SELECT COUNT(*) FROM proj_projects")
+            .await
+            .expect("project count"),
+        1
+    );
+    assert_eq!(
+        rig.storage
+            .read_scalar_i64("SELECT COUNT(*) FROM proj_threads")
+            .await
+            .expect("thread count"),
+        2
+    );
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{tid}"), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.event, ServerEvent::ThreadCreated { .. }))
+            .count(),
+        1
+    );
     rig.handle.shutdown().await;
 }
 
@@ -646,19 +866,36 @@ async fn duplicate_command_id_emits_once() {
 async fn start_turn_never_enters_outbox() {
     let rig = Rig::new(caps(true, true, true), None).await;
     let response = rig.send("m-1", "hello").await;
-    let turn_id = response.data["turn_id"].as_str().expect("turn id").to_owned();
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
     assert!(rig.status(&turn_id, TurnStatus::Completed).await);
-    assert_eq!(rig.storage.read_scalar_i64("SELECT COUNT(*) FROM outbox_effects WHERE effect_type='start_turn'").await.expect("outbox count"), 0);
+    assert_eq!(
+        rig.storage
+            .read_scalar_i64("SELECT COUNT(*) FROM outbox_effects WHERE effect_type='start_turn'")
+            .await
+            .expect("outbox count"),
+        0
+    );
     rig.handle.shutdown().await;
 }
 
 #[tokio::test]
 async fn gen_title_updates_thread() {
     let rig = Rig::new(caps(true, true, true), None).await;
-    rig.send("m-1", "Fix the flaky checkpoint tests please").await;
+    rig.send("m-1", "Fix the flaky checkpoint tests please")
+        .await;
     let mut title_effect = false;
     for _ in 0..3 {
-        if rig.handle.run_outbox_once().await.expect("outbox pass").as_deref() == Some("gen_title") {
+        if rig
+            .handle
+            .run_outbox_once()
+            .await
+            .expect("outbox pass")
+            .as_deref()
+            == Some("gen_title")
+        {
             title_effect = true;
             break;
         }
@@ -667,16 +904,25 @@ async fn gen_title_updates_thread() {
     assert!(title_effect, "gen_title effect should be processed");
     let storage = rig.storage.clone();
     let tid = rig.tid.clone();
-    assert!(wait_until(move || {
-        let storage = storage.clone();
-        let tid = tid.clone();
-        async move {
-            storage.get_thread(&tid).await.ok().flatten().is_some_and(|thread| {
-                !thread.title.is_empty() && thread.title != "Draft" && thread.title.contains("Fix the flaky")
-            })
-        }
-    })
-    .await);
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| {
+                        !thread.title.is_empty()
+                            && thread.title != "Draft"
+                            && thread.title.contains("Fix the flaky")
+                    })
+            }
+        })
+        .await
+    );
     rig.handle.shutdown().await;
 }
 
@@ -687,17 +933,37 @@ async fn outbox_lease_renewal_and_expired_takeover() {
     let worker = OutboxWorker::new(storage.clone(), Duration::from_millis(120));
     worker.register("slow", Arc::new(SleepyHandler));
     worker.register("fast", Arc::new(FastHandler));
-    let effect_id = worker.enqueue("slow", None, json!({}), 2).await.expect("enqueue");
+    let effect_id = worker
+        .enqueue("slow", None, json!({}), 2)
+        .await
+        .expect("enqueue");
     let start = now_ms();
     let running = worker.clone();
     let task = tokio::spawn(async move { running.run_once(start).await.expect("slow run") });
     tokio::time::sleep(Duration::from_millis(220)).await;
-    let locked_until = storage.read_scalar_i64(&format!("SELECT locked_until FROM outbox_effects WHERE effect_id='{effect_id}'")).await.expect("lease");
-    assert!(locked_until > start + 200, "lease must be renewed during work");
+    let locked_until = storage
+        .read_scalar_i64(&format!(
+            "SELECT locked_until FROM outbox_effects WHERE effect_id='{effect_id}'"
+        ))
+        .await
+        .expect("lease");
+    assert!(
+        locked_until > start + 200,
+        "lease must be renewed during work"
+    );
     assert_eq!(outbox_status(&storage, &effect_id).await, "processing");
     let other = OutboxWorker::new(storage.clone(), Duration::from_millis(120));
-    assert!(other.run_once(start).await.expect("second worker").is_none());
-    assert_eq!(task.await.expect("join").as_deref(), Some(effect_id.as_str()));
+    assert!(
+        other
+            .run_once(start)
+            .await
+            .expect("second worker")
+            .is_none()
+    );
+    assert_eq!(
+        task.await.expect("join").as_deref(),
+        Some(effect_id.as_str())
+    );
     assert_eq!(outbox_status(&storage, &effect_id).await, "done");
     storage.execute_write(&format!(
         "INSERT INTO outbox_effects \
@@ -705,7 +971,10 @@ async fn outbox_lease_renewal_and_expired_takeover() {
          VALUES ('expired', 'fast', '{{}}', 'processing', {}, 0, 2, {}, {})",
         start - 1_000, start, start
     )).await.expect("insert expired lease");
-    assert_eq!(worker.run_once(start).await.expect("takeover").as_deref(), Some("expired"));
+    assert_eq!(
+        worker.run_once(start).await.expect("takeover").as_deref(),
+        Some("expired")
+    );
     assert_eq!(outbox_status(&storage, "expired").await, "done");
 }
 
@@ -715,13 +984,24 @@ async fn outbox_dead_letters_after_retries() {
     let storage = open_storage(dir.path()).await;
     let worker = OutboxWorker::new(storage.clone(), Duration::from_millis(120));
     worker.register("flaky", Arc::new(FailingHandler));
-    let effect_id = worker.enqueue("flaky", None, json!({}), 2).await.expect("enqueue");
+    let effect_id = worker
+        .enqueue("flaky", None, json!({}), 2)
+        .await
+        .expect("enqueue");
     let start = now_ms();
     for attempt in 0..3 {
         worker.run_once(start + attempt).await.expect("retry pass");
     }
     assert_eq!(outbox_status(&storage, &effect_id).await, "dead_letter");
-    assert_eq!(storage.read_scalar_i64(&format!("SELECT retry_count FROM outbox_effects WHERE effect_id='{effect_id}'")).await.expect("retry count"), 3);
+    assert_eq!(
+        storage
+            .read_scalar_i64(&format!(
+                "SELECT retry_count FROM outbox_effects WHERE effect_id='{effect_id}'"
+            ))
+            .await
+            .expect("retry count"),
+        3
+    );
 }
 
 #[tokio::test]
@@ -736,40 +1016,73 @@ async fn startup_reconciliation_interrupts_unfinished_work_and_preserves_queue()
         ("turn-running", "running"),
         ("turn-approval", "waiting_approval"),
     ] {
-        storage.execute_write(&format!(
-            "INSERT INTO proj_turns \
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_turns \
              (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at) \
              VALUES ('{turn_id}', '{tid}', 1, '{status}', 'codex', 'model-a', '{msg}', {now})"
-        )).await.expect("insert unfinished turn");
+            ))
+            .await
+            .expect("insert unfinished turn");
     }
     storage.execute_write(&format!(
         "INSERT INTO proj_turns \
          (turn_id, thread_id, ordinal, status, queue_position, provider, model, user_message_json, created_at) \
          VALUES ('turn-queued', '{tid}', 4, 'queued', 1, 'codex', 'model-a', '{msg}', {now})"
     )).await.expect("insert queued turn");
-    storage.execute_write(&format!(
-        "INSERT INTO proj_approvals \
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals \
          (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
          VALUES ('approval-pending', '{tid}', 'turn-approval', 'tool_approval', 'pending', \
          '{{\"tool_name\":\"Bash\",\"command\":\"ls\",\"payload\":{{}}}}', {now})"
-    )).await.expect("insert pending approval");
+        ))
+        .await
+        .expect("insert pending approval");
     let bus = EventBus::new();
-    let report: ReconcileReport = ActiveRunSupervisor::reconcile_startup(storage, &bus).await.expect("reconciliation");
+    let report: ReconcileReport = ActiveRunSupervisor::reconcile_startup(storage, &bus)
+        .await
+        .expect("reconciliation");
     assert_eq!(report.turns_interrupted, 3);
     assert_eq!(report.approvals_cancelled, 1);
     assert_eq!(report.queued_preserved, 1);
     for turn_id in ["turn-preparing", "turn-running", "turn-approval"] {
-        assert_eq!(turn_status(storage, turn_id).await, Some(TurnStatus::Interrupted));
+        assert_eq!(
+            turn_status(storage, turn_id).await,
+            Some(TurnStatus::Interrupted)
+        );
     }
-    assert_eq!(turn_status(storage, "turn-queued").await, Some(TurnStatus::Queued));
-    let approval = storage.get_approval("approval-pending").await.expect("approval lookup").expect("approval exists");
+    assert_eq!(
+        turn_status(storage, "turn-queued").await,
+        Some(TurnStatus::Queued)
+    );
+    let approval = storage
+        .get_approval("approval-pending")
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
     assert_eq!(approval.status, ApprovalStatus::Cancelled);
-    let thread = storage.get_thread(tid).await.expect("thread lookup").expect("thread exists");
+    let thread = storage
+        .get_thread(tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
     assert_eq!(thread.status, ThreadStatus::Interrupted);
     assert!(thread.queue_held);
-    let events = storage.events_after(&format!("thread:{tid}"), 0, i64::MAX).await.expect("events");
-    assert!(events.iter().any(|e| matches!(e.event, ServerEvent::TurnInterrupted { .. })));
-    assert!(events.iter().any(|e| matches!(e.event, ServerEvent::ApprovalResolved { .. })));
+    let events = storage
+        .events_after(&format!("thread:{tid}"), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::TurnInterrupted { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::ApprovalResolved { .. }))
+    );
     rig.handle.shutdown().await;
 }
 
@@ -787,16 +1100,44 @@ async fn modes_propagate_orthogonally() {
     ];
     for (index, (permission, interaction)) in combinations.iter().enumerate() {
         let command_id = format!("thread-create-{index}");
-        let tid = create_thread(&handle, &command_id, &pid, "codex", *permission, *interaction).await;
-        let stored = storage.get_thread(&tid).await.expect("thread").expect("exists");
+        let tid = create_thread(
+            &handle,
+            &command_id,
+            &pid,
+            "codex",
+            *permission,
+            *interaction,
+        )
+        .await;
+        let stored = storage
+            .get_thread(&tid)
+            .await
+            .expect("thread")
+            .expect("exists");
         assert_eq!(&stored.permission_mode, permission);
         assert_eq!(&stored.interaction_mode, interaction);
-        handle.submit(envelope(&format!("m-{index}"), message(&tid, "go", DispatchMode::StartImmediately, DeliveryIntent::Auto, None, None, None))).await.expect("submit");
-        assert!(wait_until(|| {
-            let provider = provider.clone();
-            async move { provider.contexts().len() > index }
-        })
-        .await);
+        handle
+            .submit(envelope(
+                &format!("m-{index}"),
+                message(
+                    &tid,
+                    "go",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .await
+            .expect("submit");
+        assert!(
+            wait_until(|| {
+                let provider = provider.clone();
+                async move { provider.contexts().len() > index }
+            })
+            .await
+        );
         let contexts: Vec<TurnContext> = provider.contexts();
         assert_eq!(&contexts[index].permission_mode, permission);
         assert_eq!(&contexts[index].interaction_mode, interaction);
@@ -822,51 +1163,86 @@ fn approval_script(tool_event: bool) -> MockTurnScript {
             payload: json!({}),
         },
     });
-    MockTurnScript { events, await_approval: true, ..Default::default() }
+    MockTurnScript {
+        events,
+        await_approval: true,
+        ..Default::default()
+    }
 }
 
 fn supervised_caps() -> ProviderCapabilities {
-    ProviderCapabilities { supports_active_approval: true, ..caps(true, true, true) }
+    ProviderCapabilities {
+        supports_active_approval: true,
+        ..caps(true, true, true)
+    }
 }
 
 fn decision(outcome: ApprovalOutcome) -> ApprovalDecision {
-    ApprovalDecision { outcome, modified_input: None, answer: None }
+    ApprovalDecision {
+        outcome,
+        modified_input: None,
+        answer: None,
+    }
 }
 
 #[tokio::test]
 async fn supervised_tool_request_pends_until_approval() {
     let rig = Rig::new(supervised_caps(), Some(approval_script(true))).await;
     let submitted = rig.send("m-1", "run a command").await;
-    let turn_id = submitted.data["turn_id"].as_str().expect("turn id").to_owned();
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
     let storage = rig.storage.clone();
     let tid = rig.tid.clone();
-    assert!(wait_until(move || {
-        let storage = storage.clone();
-        let tid = tid.clone();
-        async move { pending_approvals(&storage, &tid).await.len() == 1 }
-    })
-    .await);
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            async move { pending_approvals(&storage, &tid).await.len() == 1 }
+        })
+        .await
+    );
     let approval = pending_approvals(&rig.storage, &rig.tid).await[0].clone();
-    assert_eq!(rig.storage.get_thread(&rig.tid).await.expect("thread").expect("exists").status, ThreadStatus::WaitingApproval);
-    let responded = rig.submit("approve", Command::ApprovalRespond {
-        thread_id: rig.tid.clone(),
-        approval_id: approval.approval_id.clone(),
-        decision: decision(ApprovalOutcome::Approved),
-        client_id: None,
-    }).await;
+    assert_eq!(
+        rig.storage
+            .get_thread(&rig.tid)
+            .await
+            .expect("thread")
+            .expect("exists")
+            .status,
+        ThreadStatus::WaitingApproval
+    );
+    let responded = rig
+        .submit(
+            "approve",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: None,
+            },
+        )
+        .await;
     assert_eq!(responded.data["status"], "approved");
     assert_eq!(responded.data["already_resolved"], false);
     let storage = rig.storage.clone();
     let approval_id = approval.approval_id.clone();
-    assert!(wait_until(move || {
-        let storage = storage.clone();
-        let approval_id = approval_id.clone();
-        async move {
-            storage.get_approval(&approval_id).await.ok().flatten()
-                .is_some_and(|row| row.status == ApprovalStatus::Approved)
-        }
-    })
-    .await);
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let approval_id = approval_id.clone();
+            async move {
+                storage
+                    .get_approval(&approval_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.status == ApprovalStatus::Approved)
+            }
+        })
+        .await
+    );
     assert!(rig.status(&turn_id, TurnStatus::Completed).await);
     let decisions = rig.provider.approval_decisions();
     assert_eq!(decisions.len(), 1);
@@ -880,31 +1256,61 @@ async fn concurrent_approval_responses_apply_once() {
     rig.send("m-1", "run a command").await;
     let storage = rig.storage.clone();
     let tid = rig.tid.clone();
-    assert!(wait_until(move || {
-        let storage = storage.clone();
-        let tid = tid.clone();
-        async move { pending_approvals(&storage, &tid).await.len() == 1 }
-    })
-    .await);
-    let approval_id = pending_approvals(&rig.storage, &rig.tid).await[0].approval_id.clone();
-    let (approve, deny) = tokio::join!(
-        rig.submit("approve-1", Command::ApprovalRespond {
-            thread_id: rig.tid.clone(),
-            approval_id: approval_id.clone(),
-            decision: decision(ApprovalOutcome::Approved),
-            client_id: None,
-        }),
-        rig.submit("deny-1", Command::ApprovalRespond {
-            thread_id: rig.tid.clone(),
-            approval_id: approval_id.clone(),
-            decision: decision(ApprovalOutcome::Denied),
-            client_id: None,
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            async move { pending_approvals(&storage, &tid).await.len() == 1 }
         })
+        .await
+    );
+    let approval_id = pending_approvals(&rig.storage, &rig.tid).await[0]
+        .approval_id
+        .clone();
+    let (approve, deny) = tokio::join!(
+        rig.submit(
+            "approve-1",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: None,
+            }
+        ),
+        rig.submit(
+            "deny-1",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval_id.clone(),
+                decision: decision(ApprovalOutcome::Denied),
+                client_id: None,
+            }
+        )
     );
     let statuses = [approve.status, deny.status];
-    assert_eq!(statuses.iter().filter(|s| **s == CommandStatus::Accepted).count(), 1);
-    assert_eq!(statuses.iter().filter(|s| **s == CommandStatus::AlreadyAccepted).count(), 1);
-    let outcome = rig.storage.get_approval(&approval_id).await.expect("approval").expect("exists").decision.expect("decision").outcome;
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == CommandStatus::Accepted)
+            .count(),
+        1
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == CommandStatus::AlreadyAccepted)
+            .count(),
+        1
+    );
+    let outcome = rig
+        .storage
+        .get_approval(&approval_id)
+        .await
+        .expect("approval")
+        .expect("exists")
+        .decision
+        .expect("decision")
+        .outcome;
     assert!(outcome == ApprovalOutcome::Approved || outcome == ApprovalOutcome::Denied);
     assert_eq!(rig.provider.approval_decisions().len(), 1);
     rig.handle.shutdown().await;
@@ -912,24 +1318,44 @@ async fn concurrent_approval_responses_apply_once() {
 
 #[tokio::test]
 async fn auth_required_marks_thread_and_emits_event() {
-    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
-        events: vec![NormalizedAgentEvent::AuthRequired { message: "login expired".to_owned() }],
-        ..Default::default()
-    })).await;
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            events: vec![NormalizedAgentEvent::AuthRequired {
+                message: "login expired".to_owned(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await;
     rig.send("m-1", "hello").await;
     let storage = rig.storage.clone();
     let tid = rig.tid.clone();
-    assert!(wait_until(move || {
-        let storage = storage.clone();
-        let tid = tid.clone();
-        async move {
-            storage.get_thread(&tid).await.ok().flatten()
-                .is_some_and(|thread| thread.status == ThreadStatus::AuthRequired)
-        }
-    })
-    .await);
-    let events = rig.storage.events_after(&format!("thread:{}", rig.tid), 0, i64::MAX).await.expect("events");
-    assert!(events.iter().any(|e| matches!(e.event, ServerEvent::AuthRequired { .. })));
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::AuthRequired)
+            }
+        })
+        .await
+    );
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::AuthRequired { .. }))
+    );
     rig.handle.shutdown().await;
 }
 
@@ -945,7 +1371,13 @@ async fn empty_prompt_is_rejected_with_validation_error() {
             .code,
         braid_protocol::error::ErrorCode::ValidationFailed
     );
-    assert!(rig.storage.list_turns(&rig.tid).await.expect("turns").is_empty());
+    assert!(
+        rig.storage
+            .list_turns(&rig.tid)
+            .await
+            .expect("turns")
+            .is_empty()
+    );
     assert_eq!(rig.provider.start_calls(), 0);
     rig.handle.shutdown().await;
 }
@@ -994,11 +1426,13 @@ async fn plan_interaction_override_preserves_supervised_permission_and_reaches_p
         "a thread update carrying plan and supervised must be emitted"
     );
 
-    assert!(wait_until(|| {
-        let provider = rig.provider.clone();
-        async move { provider.contexts().len() >= 1 }
-    })
-    .await);
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            async move { !provider.contexts().is_empty() }
+        })
+        .await
+    );
     let contexts: Vec<TurnContext> = rig.provider.contexts();
     let context = contexts.last().expect("turn context");
     assert_eq!(context.permission_mode, PermissionMode::Supervised);
@@ -1050,11 +1484,13 @@ async fn full_access_override_preserves_normal_interaction_and_reaches_provider(
         "a thread update carrying full access and normal must be emitted"
     );
 
-    assert!(wait_until(|| {
-        let provider = rig.provider.clone();
-        async move { provider.contexts().len() >= 1 }
-    })
-    .await);
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            async move { !provider.contexts().is_empty() }
+        })
+        .await
+    );
     let contexts: Vec<TurnContext> = rig.provider.contexts();
     let context = contexts.last().expect("turn context");
     assert_eq!(context.permission_mode, PermissionMode::FullAccess);
@@ -1105,20 +1541,22 @@ async fn provider_switch_clears_stale_session_id_and_closes_prior_session() {
     alpha.release_start();
     let storage_for_session = storage.clone();
     let tid_for_session = tid.clone();
-    assert!(wait_until(move || {
-        let storage = storage_for_session.clone();
-        let tid = tid_for_session.clone();
-        async move {
-            storage
-                .get_thread(&tid)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|thread| thread.provider_session_id)
-                .is_some()
-        }
-    })
-    .await);
+    assert!(
+        wait_until(move || {
+            let storage = storage_for_session.clone();
+            let tid = tid_for_session.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|thread| thread.provider_session_id)
+                    .is_some()
+            }
+        })
+        .await
+    );
     let prior_session = storage
         .get_thread(&tid)
         .await
@@ -1156,11 +1594,13 @@ async fn provider_switch_clears_stale_session_id_and_closes_prior_session() {
         .expect("cancel first turn");
     assert_eq!(cancelled.status, CommandStatus::Accepted);
 
-    assert!(wait_until(|| {
-        let beta = beta.clone();
-        async move { beta.start_calls() >= 1 }
-    })
-    .await);
+    assert!(
+        wait_until(|| {
+            let beta = beta.clone();
+            async move { beta.start_calls() >= 1 }
+        })
+        .await
+    );
     let after_switch = storage
         .get_thread(&tid)
         .await
@@ -1183,7 +1623,10 @@ async fn provider_switch_clears_stale_session_id_and_closes_prior_session() {
 async fn shutdown_closes_active_session_and_idle_shutdown_closes_nothing() {
     let active = Rig::new(caps(true, true, true), Some(gated())).await;
     let submitted = active.send("shutdown-first", "hold this turn").await;
-    let turn_id = submitted.data["turn_id"].as_str().expect("turn id").to_owned();
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
     assert!(active.active(&turn_id).await);
     let session_id = format!("mock-session-{turn_id}");
     active.handle.shutdown().await;
@@ -1199,7 +1642,10 @@ async fn shutdown_closes_active_session_and_idle_shutdown_closes_nothing() {
 async fn fresh_turn_context_has_empty_session_environment() {
     let rig = Rig::new(caps(true, true, true), None).await;
     let submitted = rig.send("env-fresh", "hello").await;
-    let turn_id = submitted.data["turn_id"].as_str().expect("turn id").to_owned();
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
     assert!(rig.status(&turn_id, TurnStatus::Completed).await);
     let contexts: Vec<TurnContext> = rig.provider.contexts();
     let context = contexts.last().expect("turn context");
@@ -1214,12 +1660,16 @@ async fn fresh_turn_context_has_empty_session_environment() {
 // queue, not steered into or started alongside the stopping turn.
 #[tokio::test]
 async fn stopping_teardown_forces_queued_submission_end_to_end() {
-    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
-        gate_start: true,
-        hold_until_cancel: true,
-        gate_cancel: true,
-        ..Default::default()
-    })).await;
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            gate_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
     let first = rig.send("stop-first", "hold this turn").await;
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(rig.active(&first_id).await);
@@ -1291,7 +1741,11 @@ async fn stopping_teardown_forces_queued_submission_end_to_end() {
     assert_eq!(queued.status, TurnStatus::Queued);
     assert_eq!(queued.user_message.text, "during teardown");
     assert!(queued.steer_when_ready_turn_id.is_none());
-    assert_eq!(rig.provider.start_calls(), 1, "no turn may start during teardown");
+    assert_eq!(
+        rig.provider.start_calls(),
+        1,
+        "no turn may start during teardown"
+    );
 
     rig.provider.release_cancel();
     assert!(rig.status(&first_id, TurnStatus::Cancelled).await);
@@ -1324,11 +1778,15 @@ async fn auto_delivery_against_preparing_turn_stages_in_policy() {
 
 #[tokio::test]
 async fn auto_delivery_against_preparing_turn_stages_and_steers_when_ready() {
-    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
-        gate_start: true,
-        hold_until_cancel: true,
-        ..Default::default()
-    })).await;
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
     let first = rig.send("auto-first", "target turn").await;
     let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(rig.status(&target_id, TurnStatus::Preparing).await);
@@ -1372,11 +1830,15 @@ async fn auto_delivery_against_preparing_turn_stages_and_steers_when_ready() {
 // ordinary ordered queued turns with no dangling stage marker.
 #[tokio::test]
 async fn multiple_staged_steers_converge_to_one_steer_and_one_ordered_queued_turn() {
-    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
-        gate_start: true,
-        hold_until_cancel: true,
-        ..Default::default()
-    })).await;
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
     let first = rig.send("multi-first", "target turn").await;
     let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(rig.status(&target_id, TurnStatus::Preparing).await);
@@ -1400,13 +1862,24 @@ async fn multiple_staged_steers_converge_to_one_steer_and_one_ordered_queued_tur
     );
     assert_eq!(inputs[0].text, "first staged");
 
-    let turns = rig.storage.list_turns(&rig.tid).await.expect("turns after ready");
-    let a_after = turns.iter().find(|turn| turn.turn_id == a_id).expect("first staged after");
-    let b_after = turns.iter().find(|turn| turn.turn_id == b_id).expect("second staged after");
+    let turns = rig
+        .storage
+        .list_turns(&rig.tid)
+        .await
+        .expect("turns after ready");
+    let a_after = turns
+        .iter()
+        .find(|turn| turn.turn_id == a_id)
+        .expect("first staged after");
+    let b_after = turns
+        .iter()
+        .find(|turn| turn.turn_id == b_id)
+        .expect("second staged after");
     assert!(a_after.steer_when_ready_turn_id.is_none());
     assert_ne!(a_after.status, TurnStatus::Queued);
     assert_eq!(
-        b_after.status, TurnStatus::Queued,
+        b_after.status,
+        TurnStatus::Queued,
         "the second staged message must become an ordinary queued turn"
     );
     assert!(b_after.steer_when_ready_turn_id.is_none());
@@ -1417,7 +1890,10 @@ async fn multiple_staged_steers_converge_to_one_steer_and_one_ordered_queued_tur
         .filter_map(|turn| turn.queue_position)
         .max()
         .unwrap_or(0);
-    assert!(position > max_other, "the demoted turn must sort after existing queued turns");
+    assert!(
+        position > max_other,
+        "the demoted turn must sort after existing queued turns"
+    );
     let orphaned = turns
         .iter()
         .filter(|turn| turn.steer_when_ready_turn_id.as_deref() == Some(target_id.as_str()))
@@ -1431,10 +1907,14 @@ async fn multiple_staged_steers_converge_to_one_steer_and_one_ordered_queued_tur
 // TurnStarted before TurnCompleted, so the drivable ending is ready-then-complete.
 #[tokio::test]
 async fn demoted_second_staged_message_starts_after_target_completes() {
-    let rig = Rig::new(caps(true, true, true), Some(MockTurnScript {
-        gate_start: true,
-        ..Default::default()
-    })).await;
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            ..Default::default()
+        }),
+    )
+    .await;
     let first = rig.send("complete-first", "target turn").await;
     let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(rig.status(&target_id, TurnStatus::Preparing).await);
@@ -1565,7 +2045,9 @@ impl ProviderAdapter for RecordingProvider {
             .expect("recording lock")
             .tool_decisions
             .push((request_id.to_owned(), decision.clone()));
-        self.inner.respond_approval(handle, request_id, decision).await
+        self.inner
+            .respond_approval(handle, request_id, decision)
+            .await
     }
 
     async fn respond_user_input(
@@ -1584,7 +2066,9 @@ impl ProviderAdapter for RecordingProvider {
         self.inner
             .respond_approval(handle, request_id, decision(ApprovalOutcome::Approved))
             .await?;
-        self.inner.respond_user_input(handle, request_id, answers).await
+        self.inner
+            .respond_user_input(handle, request_id, answers)
+            .await
     }
 
     async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
@@ -2121,7 +2605,9 @@ impl ProviderAdapter for DrivingProvider {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), AdapterError> {
-        self.inner.respond_approval(handle, request_id, decision).await
+        self.inner
+            .respond_approval(handle, request_id, decision)
+            .await
     }
 
     async fn respond_user_input(
@@ -2130,7 +2616,9 @@ impl ProviderAdapter for DrivingProvider {
         request_id: &str,
         answers: UserInputAnswers,
     ) -> Result<(), AdapterError> {
-        self.inner.respond_user_input(handle, request_id, answers).await
+        self.inner
+            .respond_user_input(handle, request_id, answers)
+            .await
     }
 
     async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
@@ -2202,25 +2690,32 @@ impl CleanupRig {
     }
 
     async fn submit(&self, id: &str, command: Command) -> CommandResponse {
-        self.handle.submit(envelope(id, command)).await.expect("submit")
+        self.handle
+            .submit(envelope(id, command))
+            .await
+            .expect("submit")
     }
 
     async fn send(&self, id: &str) -> String {
-        let response = self.submit(
-            id,
-            message(
-                &self.tid,
-                "run a command",
-                DispatchMode::StartImmediately,
-                DeliveryIntent::Auto,
-                None,
-                None,
-                None,
-            ),
-        )
-        .await;
+        let response = self
+            .submit(
+                id,
+                message(
+                    &self.tid,
+                    "run a command",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted);
-        response.data["turn_id"].as_str().expect("turn id").to_owned()
+        response.data["turn_id"]
+            .as_str()
+            .expect("turn id")
+            .to_owned()
     }
 
     async fn approval(&self) -> Approval {
@@ -2255,7 +2750,10 @@ async fn assert_terminal_cleanup(
         .await
         .expect("turn lookup")
         .expect("turn exists");
-    assert_eq!(turn.status, expected, "turn reached the wrong terminal status");
+    assert_eq!(
+        turn.status, expected,
+        "turn reached the wrong terminal status"
+    );
     let persisted = turn
         .assistant_message
         .as_deref()
@@ -2267,10 +2765,18 @@ async fn assert_terminal_cleanup(
             .any(|call| call.tool_call_id == TOOL_CALL_ID && call.name == "Bash"),
         "the emitted tool must be persisted in the terminal turn"
     );
-    assert!(turn.finished_at.is_some(), "terminal turn must record finished_at");
+    assert!(
+        turn.finished_at.is_some(),
+        "terminal turn must record finished_at"
+    );
 
     let types = committed_event_types(storage, thread_id).await;
-    for required in ["turn_updated", "approval_resolved", "thread_updated", "queue_changed"] {
+    for required in [
+        "turn_updated",
+        "approval_resolved",
+        "thread_updated",
+        "queue_changed",
+    ] {
         assert!(
             types.iter().any(|event_type| event_type == required),
             "committed stream must contain {required}"
@@ -2481,9 +2987,7 @@ async fn auth_aborted_waiting_approval_turn_persists_output_and_releases_waiters
 
 async fn gen_title_payloads(storage: &Storage) -> Vec<Value> {
     storage
-        .read_string_column(
-            "SELECT payload_json FROM outbox_effects WHERE effect_type='gen_title'",
-        )
+        .read_string_column("SELECT payload_json FROM outbox_effects WHERE effect_type='gen_title'")
         .await
         .expect("gen_title payloads")
         .iter()
@@ -2788,7 +3292,10 @@ async fn completed_turn_persists_buffered_outputs_and_event_carries_them() {
         .reasoning_summary
         .as_deref()
         .expect("completed turn must persist the buffered reasoning summary");
-    assert_eq!(reasoning, REASONING, "reasoning deltas must be concatenated");
+    assert_eq!(
+        reasoning, REASONING,
+        "reasoning deltas must be concatenated"
+    );
     let call = persisted
         .tool_calls
         .iter()

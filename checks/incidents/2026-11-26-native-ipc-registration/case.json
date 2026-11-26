@@ -1,0 +1,10 @@
+{
+  "name": "tray badge command defined but absent from the native handler",
+  "check": "tauri-command-registry",
+  "files": {
+    "src/platform/tauri-adapter.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function updateTrayBadge(): Promise<void> {\n  await invoke(\"update_tray_badge\");\n}\n",
+    "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn update_tray_badge() {}\n",
+    "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![];\n}\n"
+  },
+  "expect": { "findings": ["unregistered-command"] }
+}

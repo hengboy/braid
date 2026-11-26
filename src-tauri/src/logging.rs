@@ -196,7 +196,10 @@ fn newest_log_file(dir: &Path) -> io::Result<PathBuf> {
             .metadata()
             .and_then(|metadata| metadata.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        if newest.as_ref().is_none_or(|(current, _)| modified >= *current) {
+        if newest
+            .as_ref()
+            .is_none_or(|(current, _)| modified >= *current)
+        {
             newest = Some((modified, path));
         }
     }
@@ -205,7 +208,10 @@ fn newest_log_file(dir: &Path) -> io::Result<PathBuf> {
     }
 
     let path = dir.join("braid.log");
-    fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
     Ok(path)
 }
 

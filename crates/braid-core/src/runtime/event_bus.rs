@@ -163,7 +163,7 @@ impl EventBus {
         let entries = state
             .pending_approvals
             .entry(approval.thread_id.clone())
-            .or_insert_with(Vec::new);
+            .or_default();
         match entries
             .iter_mut()
             .find(|existing| existing.approval_id == approval.approval_id)
@@ -222,7 +222,7 @@ impl EventBus {
             let approval = approval_from_row(row)?;
             mirror
                 .entry(approval.thread_id.clone())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(approval);
         }
         self.state().pending_approvals = mirror;

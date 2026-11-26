@@ -71,14 +71,15 @@ pub fn native_store() -> Result<KeyringSecretStore, SecretError> {
 
 /// Build a process-local, non-interactive store for automated tests.
 pub fn mock_store() -> Result<KeyringSecretStore, SecretError> {
-    let store: Arc<CredentialStore> = keyring_core::mock::Store::new().map_err(map_keyring_error)?;
+    let store: Arc<CredentialStore> =
+        keyring_core::mock::Store::new().map_err(map_keyring_error)?;
     Ok(KeyringSecretStore::new(store))
 }
 
 #[cfg(target_os = "macos")]
 fn platform_store() -> Result<Arc<CredentialStore>, SecretError> {
-    let store: Arc<CredentialStore> = apple_native_keyring_store::keychain::Store::new()
-        .map_err(map_keyring_error)?;
+    let store: Arc<CredentialStore> =
+        apple_native_keyring_store::keychain::Store::new().map_err(map_keyring_error)?;
     Ok(store)
 }
 

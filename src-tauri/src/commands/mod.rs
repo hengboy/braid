@@ -66,14 +66,8 @@ pub fn window_control(window: Window, action: String) -> Result<(), String> {
 #[tauri::command]
 pub fn update_tray_badge(app: AppHandle, count: Option<u32>) -> Result<(), String> {
     let (badge, tooltip) = tray_badge(count);
-    app.emit(
-        "braid://tray-badge",
-        TrayBadgePayload {
-            badge,
-            tooltip,
-        },
-    )
-    .map_err(|error| error.to_string())
+    app.emit("braid://tray-badge", TrayBadgePayload { badge, tooltip })
+        .map_err(|error| error.to_string())
 }
 
 /// Snapshot the endpoint without requiring any desktop state.

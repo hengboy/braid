@@ -6,17 +6,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderValue, Request, Response, StatusCode};
-use axum::Router;
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
 use braid_core::now_ms;
 use braid_core::ports::{NormalizedAgentEvent, ProviderRegistry};
-use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::runtime::event_bus::thread_stream_id;
+use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
@@ -35,15 +35,14 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::http::{
     HeaderMap as WsHeaderMap, Request as WsRequest, StatusCode as WsStatusCode,
 };
 use tower::ServiceExt;
 
-const MEMORY_TOKEN: &str =
-    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const MEMORY_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const PROTOCOL_V1: &str = "braid.v1";
 const ORIGIN: &str = "http://localhost:5173";
 const BAD_ORIGIN: &str = "https://evil.example";
@@ -364,9 +363,12 @@ fn with_cookie(mut req: Request<Body>, token: &str) -> Request<Body> {
 /// Oneshot HTTP with a fixed peer so per-IP pairing cooldown is observable without a listener.
 async fn http(router: Router, request: Request<Body>) -> Response<Body> {
     let mut request = request;
-    request.extensions_mut().insert(ConnectInfo::<SocketAddr>(
-        SocketAddr::from(([127, 0, 0, 1], 51_515)),
-    ));
+    request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
     router
         .oneshot(request)
         .await
@@ -567,12 +569,9 @@ async fn bearer_and_cookie_auth_are_constant_time_and_reject_revoked_tokens() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        http(
-            router,
-            with_cookie(request("GET", "/api/projects"), &token)
-        )
-        .await
-        .status(),
+        http(router, with_cookie(request("GET", "/api/projects"), &token))
+            .await
+            .status(),
         StatusCode::UNAUTHORIZED
     );
 }
@@ -594,10 +593,17 @@ async fn pairing_endpoint_sets_httponly_samesite_cookie_and_burns_code() {
         .expect("ascii");
     assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
     assert!(set_cookie.contains("SameSite=Strict"), "{set_cookie}");
-    let body: Value =
-        serde_json::from_slice(&to_bytes(paired.into_body(), usize::MAX).await.expect("body"))
-            .expect("json");
-    assert!(body["token"].as_str().is_some_and(|token| !token.is_empty()));
+    let body: Value = serde_json::from_slice(
+        &to_bytes(paired.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    assert!(
+        body["token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
+    );
 
     assert_eq!(
         post_pair(&router, &code).await.status(),
@@ -702,7 +708,10 @@ async fn blob_endpoint_rejects_invalid_hashes_before_disk_access() {
     let digest = blobs.put(&bytes).await.expect("blob should be stored");
     let fetched = http(
         router,
-        with_bearer(request("GET", &format!("/api/blobs/{digest}")), MEMORY_TOKEN),
+        with_bearer(
+            request("GET", &format!("/api/blobs/{digest}")),
+            MEMORY_TOKEN,
+        ),
     )
     .await;
     assert_eq!(fetched.status(), StatusCode::OK);
@@ -738,7 +747,9 @@ async fn ws_rejects_bad_origin_missing_subprotocol_query_token_and_invalid_token
         .await
         .expect("valid upgrade");
     assert_eq!(
-        response.get("sec-websocket-protocol").expect("echoed protocol"),
+        response
+            .get("sec-websocket-protocol")
+            .expect("echoed protocol"),
         PROTOCOL_V1
     );
     let _ = ws.next_json(Duration::from_secs(5)).await;
@@ -801,7 +812,13 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
 
     let handle = serve(r.state.clone()).await.expect("serve");
     let auth = auth_protocol(MEMORY_TOKEN);
-    let mut ws = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
     let snapshot = rpc(
         &mut ws,
         2,
@@ -810,7 +827,10 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
     )
     .await;
     assert_eq!(snapshot["thread"]["thread_id"], json!(r.thread_id));
-    assert!(!snapshot["hot"].is_null(), "active turn must expose a hot snapshot");
+    assert!(
+        !snapshot["hot"].is_null(),
+        "active turn must expose a hot snapshot"
+    );
 
     let mut replay_seqs = Vec::new();
     let mut saw_event = false;
@@ -842,7 +862,10 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
             live_seqs.push(seq);
         }
     }
-    assert!(!live_seqs.is_empty(), "a new message must produce live events");
+    assert!(
+        !live_seqs.is_empty(),
+        "a new message must produce live events"
+    );
     replay_seqs.extend(live_seqs);
     replay_seqs.sort_unstable();
     assert!(
@@ -854,8 +877,13 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
     let lagged = rig_with(2, MockTurnScript::default()).await;
     submit_message(&lagged.runtime, &lagged.thread_id, "flood").await;
     let lagged_handle = serve(lagged.state.clone()).await.expect("serve");
-    let mut lagged_ws =
-        ws_connect(lagged_handle.addr(), &lagged.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+    let mut lagged_ws = ws_connect(
+        lagged_handle.addr(),
+        &lagged.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
     let subscribed = rpc(
         &mut lagged_ws,
         3,
@@ -877,7 +905,10 @@ async fn ws_subscribe_replays_committed_events_and_hot_snapshot() {
             break;
         }
     }
-    assert!(resync, "a lagged subscriber must receive thread.resync_required");
+    assert!(
+        resync,
+        "a lagged subscriber must receive thread.resync_required"
+    );
     lagged_handle.shutdown().await;
 }
 
@@ -897,7 +928,10 @@ async fn non_loopback_bind_without_credentials_fails_closed() {
         "non-loopback without credentials must fail closed"
     );
     config.pairing_required = true;
-    assert!(config.validate().is_ok(), "an active pairing flow is a credential");
+    assert!(
+        config.validate().is_ok(),
+        "an active pairing flow is a credential"
+    );
     config.pairing_required = false;
     config.allow_non_loopback = true;
     assert!(config.validate().is_ok(), "explicit opt-in is permitted");
@@ -940,7 +974,8 @@ async fn dual_clients_receive_the_same_approval_and_only_one_decision_wins() {
         .await,
         "an approval should become pending"
     );
-    let approval_id = r.storage
+    let approval_id = r
+        .storage
         .list_pending_approvals(&r.thread_id)
         .await
         .expect("pending approvals")[0]
@@ -949,8 +984,20 @@ async fn dual_clients_receive_the_same_approval_and_only_one_decision_wins() {
 
     let handle = serve(r.state.clone()).await.expect("serve");
     let auth = auth_protocol(MEMORY_TOKEN);
-    let mut first = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
-    let mut second = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+    let mut first = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let mut second = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
     let subscribe = json!({ "thread_id": r.thread_id, "last_seq": 0 });
     let first_snapshot = rpc(&mut first, 10, "thread.subscribe", subscribe.clone()).await;
     let second_snapshot = rpc(&mut second, 10, "thread.subscribe", subscribe).await;
@@ -1001,7 +1048,8 @@ async fn dual_clients_receive_the_same_approval_and_only_one_decision_wins() {
         assert!(
             client
                 .wait_for_event(Duration::from_secs(5), |frame| {
-                    frame.get("event")
+                    frame
+                        .get("event")
                         .and_then(|event| event.get("type"))
                         .and_then(Value::as_str)
                         == Some("approval_resolved")
@@ -1105,7 +1153,13 @@ async fn ws_message_submit_forwards_client_command_id_and_is_idempotent() {
     let r = rig().await;
     let handle = serve(r.state.clone()).await.expect("serve");
     let auth = auth_protocol(MEMORY_TOKEN);
-    let mut ws = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
 
     let command_id = "client-command-1".to_owned();
     let params = json!({
@@ -1117,7 +1171,8 @@ async fn ws_message_submit_forwards_client_command_id_and_is_idempotent() {
     });
     let first = rpc(&mut ws, 20, "message_submit", params.clone()).await;
     assert_eq!(
-        first["command_id"], json!(command_id),
+        first["command_id"],
+        json!(command_id),
         "the client command_id must be returned unchanged: {first}"
     );
     assert_eq!(first["status"], json!("accepted"));
@@ -1151,7 +1206,8 @@ async fn ws_message_submit_forwards_client_command_id_and_is_idempotent() {
     let second = rpc(&mut ws, 21, "message_submit", params).await;
     assert_eq!(second["command_id"], json!(command_id));
     assert_eq!(
-        second["status"], json!("already_accepted"),
+        second["status"],
+        json!("already_accepted"),
         "an identical command_id must be acknowledged once: {second}"
     );
     assert_eq!(
@@ -1222,7 +1278,13 @@ async fn ws_session_hello_reports_configured_host_kind() {
         .await;
         let handle = serve(r.state.clone()).await.expect("serve");
         let auth = auth_protocol(MEMORY_TOKEN);
-        let mut ws = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+        let mut ws = ws_connect(
+            handle.addr(),
+            &r.origin,
+            &[PROTOCOL_V1, auth.as_str()],
+            None,
+        )
+        .await;
         let result = rpc(
             &mut ws,
             40,
@@ -1235,7 +1297,8 @@ async fn ws_session_hello_reports_configured_host_kind() {
         )
         .await;
         assert_eq!(
-            result["host"]["kind"], json!(expected),
+            result["host"]["kind"],
+            json!(expected),
             "session.hello must report the configured host kind"
         );
         handle.shutdown().await;
@@ -1261,9 +1324,12 @@ async fn projects_threads_endpoint_handles_quoted_id_and_rejects_unknown_project
         StatusCode::OK,
         "a quoted project id must not turn into a SQL error"
     );
-    let body: Value =
-        serde_json::from_slice(&to_bytes(quoted.into_body(), usize::MAX).await.expect("body"))
-            .expect("json");
+    let body: Value = serde_json::from_slice(
+        &to_bytes(quoted.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
     assert!(body["threads"].is_array());
 
     let missing = http(
@@ -1333,16 +1399,19 @@ async fn spilled_turn_output_is_retrievable_over_http() {
             .expect("list turns")
             .into_iter()
             .find(|turn| turn.status == TurnStatus::Completed)
+            && let Some(found) = turn.assistant_blob_sha256
         {
-            if let Some(found) = turn.assistant_blob_sha256 {
-                digest = Some(found);
-                break;
-            }
+            digest = Some(found);
+            break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let digest = digest.expect("a completed overflowing turn must expose assistant_blob_sha256");
-    assert_eq!(digest.len(), 64, "the digest must be a lowercase SHA-256 hex value");
+    assert_eq!(
+        digest.len(),
+        64,
+        "the digest must be a lowercase SHA-256 hex value"
+    );
 
     let router = build_router(r.state.clone());
     let fetched = http(
@@ -1353,12 +1422,18 @@ async fn spilled_turn_output_is_retrievable_over_http() {
         ),
     )
     .await;
-    assert_eq!(fetched.status(), StatusCode::OK, "the spilled blob must be served");
+    assert_eq!(
+        fetched.status(),
+        StatusCode::OK,
+        "the spilled blob must be served"
+    );
     let body = to_bytes(fetched.into_body(), usize::MAX)
         .await
         .expect("blob body")
         .to_vec();
-    let expected = (0..5).map(|index| format!("{chunk}{index}")).collect::<String>();
+    let expected = (0..5)
+        .map(|index| format!("{chunk}{index}"))
+        .collect::<String>();
     assert_eq!(
         String::from_utf8(body).expect("blob must be UTF-8"),
         expected,
@@ -1373,7 +1448,11 @@ async fn spilled_turn_output_is_retrievable_over_http() {
         ),
     )
     .await;
-    assert_eq!(unknown.status(), StatusCode::NOT_FOUND, "an unknown digest must 404");
+    assert_eq!(
+        unknown.status(),
+        StatusCode::NOT_FOUND,
+        "an unknown digest must 404"
+    );
 }
 
 // AC-006: an approval decision sent over /ws/rpc carries its client id into proj_approvals; an
@@ -1423,7 +1502,13 @@ async fn ws_approval_respond_persists_resolved_by_client() {
 
         let handle = serve(r.state.clone()).await.expect("serve");
         let auth = auth_protocol(MEMORY_TOKEN);
-        let mut ws = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+        let mut ws = ws_connect(
+            handle.addr(),
+            &r.origin,
+            &[PROTOCOL_V1, auth.as_str()],
+            None,
+        )
+        .await;
         let mut params = json!({
             "thread_id": r.thread_id,
             "approval_id": approval_id,

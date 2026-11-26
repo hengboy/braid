@@ -96,9 +96,9 @@ impl HostConfig {
         }
 
         if let Some(value) = table.get("allowed_origins") {
-            let origins = value
-                .as_array()
-                .ok_or_else(|| invalid(path, "key `allowed_origins` must be an array of strings"))?;
+            let origins = value.as_array().ok_or_else(|| {
+                invalid(path, "key `allowed_origins` must be an array of strings")
+            })?;
             let mut parsed = Vec::with_capacity(origins.len());
             for origin in origins {
                 parsed.push(
@@ -155,12 +155,7 @@ impl HostConfig {
 }
 
 /// Read an optional interval key, rejecting a non-integer, a negative value and zero.
-fn positive_integer(
-    path: &Path,
-    table: &Table,
-    key: &str,
-    default: u64,
-) -> Result<u64, CoreError> {
+fn positive_integer(path: &Path, table: &Table, key: &str, default: u64) -> Result<u64, CoreError> {
     let Some(value) = table.get(key) else {
         return Ok(default);
     };

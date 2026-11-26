@@ -236,7 +236,10 @@ async fn handle_request(
             };
             let command_id = client_command_id.unwrap_or_else(next_command_id);
             let span = tracing::info_span!("rpc_command", correlation_id = %command_id);
-            let envelope = CommandEnvelope { command_id, command };
+            let envelope = CommandEnvelope {
+                command_id,
+                command,
+            };
             let _guard = gate.lock().await;
             let frame = match state.runtime.submit(envelope).instrument(span).await {
                 Ok(response) => success(id, json!(response)),
@@ -425,7 +428,7 @@ fn host_descriptor(state: &ServerState) -> HostDescriptor {
     HostDescriptor {
         host_id: state.identity.host_id.clone(),
         display_name: state.identity.display_name.clone(),
-        kind: state.config.host_kind.clone(),
+        kind: state.config.host_kind,
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         server_version: env!("CARGO_PKG_VERSION").to_owned(),

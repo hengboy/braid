@@ -64,6 +64,14 @@
       "responsibility": "React workbench, feature views and the platform boundary between browser and desktop environments.",
       "language": "typescript",
       "entry_kinds": ["file"]
+    },
+    {
+      "id": "verification",
+      "path": "checks",
+      "owner_role": "backend",
+      "responsibility": "Check registry, fixture self-tests, incident corpus and rule modules consumed by the verification runner.",
+      "language": "javascript",
+      "entry_kinds": ["file"]
     }
   ],
   "features": [
@@ -592,6 +600,58 @@
         "src/platform/tauri-adapter.ts",
         "src/platform/types.ts",
         "src/platform/web-adapter.ts"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "verification",
+      "name": "Deterministic verification gate",
+      "aliases": ["verification", "verify", "checks", "gate", "pre-commit"],
+      "module_root": "verification",
+      "entries": ["scripts/verify.js"],
+      "symbols": [],
+      "related_files": [
+        "checks/README.md",
+        "checks/registry.json",
+        "checks/rules/tauri-command-registry.js",
+        "checks/fixtures/arch-boundaries/cases.json",
+        "checks/fixtures/tauri-command-registry/cases.json",
+        "checks/incidents/README.md",
+        "checks/incidents/2026-11-26-native-ipc-registration/case.json",
+        "scripts/lib/changed.js",
+        "scripts/lib/output.js",
+        "scripts/check-registry.js",
+        "scripts/check-suite.js",
+        ".githooks/pre-commit",
+        ".github/workflows/ci.yml"
+      ],
+      "tests": [
+        "checks/tests/verify.test.js",
+        "checks/tests/changed.test.js",
+        "checks/tests/registry.test.js"
+      ],
+      "depends_on": [],
+      "relations": [],
+      "owner_role": "backend",
+      "responsibility": "Runs every declared check through one registry-driven entry with fast and full tiers, metadata validation, diff scope, fixture self-tests and bounded actionable output.",
+      "read_scope": [
+        ".github/workflows/ci.yml",
+        ".githooks/pre-commit",
+        "checks/README.md",
+        "checks/fixtures/arch-boundaries/cases.json",
+        "checks/fixtures/tauri-command-registry/cases.json",
+        "checks/incidents/2026-11-26-native-ipc-registration/case.json",
+        "checks/incidents/README.md",
+        "checks/registry.json",
+        "checks/rules/tauri-command-registry.js",
+        "checks/tests/changed.test.js",
+        "checks/tests/registry.test.js",
+        "checks/tests/verify.test.js",
+        "scripts/check-registry.js",
+        "scripts/check-suite.js",
+        "scripts/lib/changed.js",
+        "scripts/lib/output.js",
+        "scripts/verify.js"
       ],
       "shared_entry": false
     }

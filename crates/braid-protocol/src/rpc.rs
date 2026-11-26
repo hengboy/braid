@@ -5,7 +5,7 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::domain::{
-    Approval, ApprovalDecision, DispatchMode, DeliveryIntent, InteractionMode, PermissionMode,
+    Approval, ApprovalDecision, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
     ServerEvent, Thread, ToolCallProgress, Turn, UserMessage,
 };
 use crate::host::HostDescriptor;
@@ -146,7 +146,7 @@ pub struct MessageSubmitParams {
 ///
 /// A `method` introduced by a newer client degrades to the `Unknown` fallback, while a known
 /// method with a malformed payload is still rejected.
-#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[derive(Serialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(tag = "method", rename_all = "snake_case")]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub enum Command {
@@ -175,6 +175,7 @@ pub enum Command {
         client_id: Option<String>,
     },
     /// Forward-compatibility fallback for methods introduced by a newer client.
+    #[default]
     Unknown,
 }
 
@@ -235,13 +236,9 @@ impl From<KnownCommand> for Command {
                 turn_id,
                 hold_queue,
             },
-            KnownCommand::QueuedTurnCancel {
-                thread_id,
-                turn_id,
-            } => Self::QueuedTurnCancel {
-                thread_id,
-                turn_id,
-            },
+            KnownCommand::QueuedTurnCancel { thread_id, turn_id } => {
+                Self::QueuedTurnCancel { thread_id, turn_id }
+            }
             KnownCommand::QueueResume { thread_id } => Self::QueueResume { thread_id },
             KnownCommand::ApprovalRespond {
                 thread_id,
@@ -277,12 +274,6 @@ impl<'de> Deserialize<'de> for Command {
     }
 }
 
-impl Default for Command {
-    fn default() -> Self {
-        Self::Unknown
-    }
-}
-
 /// A command tagged with its idempotency key.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -296,7 +287,7 @@ pub struct CommandEnvelope {
 /// Whether a command was accepted, rejected or already applied.
 ///
 /// A status introduced by a newer host degrades to the `Unknown` fallback.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash, TS)]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub enum CommandStatus {
@@ -304,6 +295,7 @@ pub enum CommandStatus {
     Rejected,
     AlreadyAccepted,
     /// Forward-compatibility fallback for statuses introduced by a newer host.
+    #[default]
     Unknown,
 }
 
@@ -326,12 +318,6 @@ impl<'de> Deserialize<'de> for CommandStatus {
             .iter()
             .find_map(|(text, status)| (*text == raw).then_some(*status))
             .unwrap_or(Self::Unknown))
-    }
-}
-
-impl Default for CommandStatus {
-    fn default() -> Self {
-        Self::Unknown
     }
 }
 

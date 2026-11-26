@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fast-tier verification for every commit. Install with `pnpm hooks:install`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+pnpm verify:fast
