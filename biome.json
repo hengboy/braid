@@ -16,7 +16,8 @@
       "!.ai-workflow",
       "!.localdocs",
       "!.worktrees",
-      "!.idea"
+      "!.idea",
+      "!src-tauri/gen"
     ]
   },
   "formatter": {
