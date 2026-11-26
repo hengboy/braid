@@ -14,7 +14,7 @@ use braid_protocol::http::ErrorBody;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -216,7 +216,26 @@ async fn ensure_bindable(state: &ServerState) -> Result<(), CoreError> {
     ))
 }
 
+/// The authority component of an absolute origin, when it has one.
+pub(crate) fn origin_authority(origin: &str) -> Option<&str> {
+    let rest = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    let authority = rest.split('/').next()?;
+    (!authority.is_empty()).then_some(authority)
+}
+
+/// Whether `origin` addresses the listener identified by `host`.
+pub(crate) fn origin_is_same_authority(origin: &str, host: Option<&str>) -> bool {
+    host.is_some_and(|host| origin_authority(origin) == Some(host))
+}
+
 /// Browser CORS policy: the same exact origins allowed for the WebSocket, with credentials.
+///
+/// A listener with no configured origins grants nothing to a foreign page; it only mirrors the
+/// request's own origin when that origin addresses this listener, so an empty configuration can
+/// never widen the surface into a wildcard.
 fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
     let origins: Vec<HeaderValue> = allowed_origins
         .iter()
@@ -236,7 +255,16 @@ fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
             header::COOKIE,
         ]);
     if origins.is_empty() {
-        layer.allow_origin(Any)
+        layer.allow_origin(AllowOrigin::predicate(|origin, parts| {
+            let host = parts
+                .headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok());
+            origin
+                .to_str()
+                .ok()
+                .is_some_and(|origin| origin_is_same_authority(origin, host))
+        }))
     } else {
         layer
             .allow_origin(AllowOrigin::list(origins))

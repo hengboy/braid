@@ -16,12 +16,14 @@ use braid_core::host_identity::HostIdentity;
 use braid_core::now_ms;
 use braid_core::ports::{NormalizedAgentEvent, ProviderRegistry};
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
+use braid_core::runtime::event_bus::thread_stream_id;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, DeliveryIntent, DispatchMode,
-    InteractionMode, PermissionMode, UserMessage,
+    InteractionMode, PermissionMode, TurnStatus, UserMessage,
 };
+use braid_protocol::host::HostKind;
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandStatus, MessageSubmitParams, ThreadCreateParams,
 };
@@ -210,6 +212,8 @@ async fn submit_message(runtime: &RuntimeHandle, thread_id: &str, text: &str) {
                 provider: None,
                 model: None,
                 reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
             }),
         ))
         .await
@@ -218,6 +222,21 @@ async fn submit_message(runtime: &RuntimeHandle, thread_id: &str, text: &str) {
 }
 
 async fn rig_with(event_bus_capacity: usize, script: MockTurnScript) -> Rig {
+    rig_with_config(
+        event_bus_capacity,
+        script,
+        vec![ORIGIN.to_owned()],
+        HostKind::LocalEmbedded,
+    )
+    .await
+}
+
+async fn rig_with_config(
+    event_bus_capacity: usize,
+    script: MockTurnScript,
+    allowed_origins: Vec<String>,
+    host_kind: HostKind,
+) -> Rig {
     let dir = TempDir::new().expect("temp dir");
     let storage = Storage::open(StorageConfig {
         data_dir: dir.path().to_path_buf(),
@@ -265,9 +284,10 @@ async fn rig_with(event_bus_capacity: usize, script: MockTurnScript) -> Rig {
         ServerConfig {
             bind: "127.0.0.1:0".parse().expect("loopback bind"),
             web_dist: None,
-            allowed_origins: vec![ORIGIN.to_owned()],
+            allowed_origins,
             allow_non_loopback: false,
             pairing_required: false,
+            host_kind,
         },
     );
 
@@ -429,6 +449,21 @@ async fn rpc(client: &mut Client, id: u64, method: &str, params: Value) -> Value
     let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
     client.send(frame).await;
     client.response(id, method).await
+}
+
+/// Send an RPC frame and return the matching response without treating an error frame as fatal.
+async fn rpc_frame(client: &mut Client, id: u64, method: &str, params: Value) -> Value {
+    let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    client.send(frame).await;
+    loop {
+        let value = client
+            .next_json(Duration::from_secs(10))
+            .await
+            .expect("a JSON frame should arrive");
+        if value.get("id").and_then(Value::as_u64) == Some(id) {
+            return value;
+        }
+    }
 }
 
 fn decision(outcome: ApprovalOutcome) -> Value {
@@ -855,6 +890,7 @@ async fn non_loopback_bind_without_credentials_fails_closed() {
         allowed_origins: Vec::new(),
         allow_non_loopback: false,
         pairing_required: false,
+        host_kind: HostKind::LocalEmbedded,
     };
     assert!(
         config.validate().is_err(),
@@ -975,4 +1011,298 @@ async fn dual_clients_receive_the_same_approval_and_only_one_decision_wins() {
         );
     }
     handle.shutdown().await;
+}
+
+// AC-010: token subprotocol authenticates, negotiates only braid.v1 and rejects RFC 6455-illegal
+// token characters with 401.
+#[tokio::test]
+async fn ws_token_subprotocol_negotiates_only_v1_and_rejects_illegal_token_charset() {
+    let (_dir, handle, _tokens, _pairing, _storage, _runtime, _thread_id, origin) = setup().await;
+    let addr = handle.addr();
+    let auth = auth_protocol(MEMORY_TOKEN);
+
+    let (mut ws, response) = ws_try(addr, &origin, &[PROTOCOL_V1, auth.as_str()], None, None)
+        .await
+        .expect("valid token subprotocol should upgrade");
+    assert_eq!(
+        response
+            .get("sec-websocket-protocol")
+            .and_then(|value| value.to_str().ok()),
+        Some(PROTOCOL_V1),
+        "the negotiated subprotocol must be exactly braid.v1"
+    );
+    let _ = ws.next_json(Duration::from_secs(5)).await;
+
+    let illegal = ws_try(addr, &origin, &[PROTOCOL_V1, "auth.bad/tok="], None, None).await;
+    assert_eq!(
+        illegal.err(),
+        Some(WsStatusCode::UNAUTHORIZED),
+        "an RFC 6455-illegal token must be rejected"
+    );
+    handle.shutdown().await;
+}
+
+// AC-010: cookie mode needs a valid unrevoked session and a same-origin request; cross-origin,
+// missing/revoked cookies and URL query credentials are refused.
+#[tokio::test]
+async fn ws_cookie_mode_requires_same_origin_and_valid_unrevoked_cookie() {
+    let (_dir, handle, tokens, _pairing, _storage, _runtime, _thread_id, _origin) = setup().await;
+    let addr = handle.addr();
+    let same_origin = format!("http://{addr}");
+    let (cookie, info) = tokens
+        .issue_device_token("browser")
+        .await
+        .expect("session token");
+
+    let (mut ws, response) = ws_try(addr, &same_origin, &[PROTOCOL_V1], Some(&cookie), None)
+        .await
+        .expect("same-origin valid cookie should upgrade");
+    assert_eq!(
+        response
+            .get("sec-websocket-protocol")
+            .and_then(|value| value.to_str().ok()),
+        Some(PROTOCOL_V1)
+    );
+    let _ = ws.next_json(Duration::from_secs(5)).await;
+
+    assert_eq!(
+        ws_try(addr, BAD_ORIGIN, &[PROTOCOL_V1], Some(&cookie), None)
+            .await
+            .err(),
+        Some(WsStatusCode::FORBIDDEN),
+        "a valid cookie on a cross-origin upgrade must be forbidden"
+    );
+    assert_eq!(
+        ws_try(addr, &same_origin, &[PROTOCOL_V1], None, None)
+            .await
+            .err(),
+        Some(WsStatusCode::UNAUTHORIZED),
+        "a missing cookie must be unauthorized"
+    );
+    assert_eq!(
+        ws_try(addr, &same_origin, &[PROTOCOL_V1], Some(&cookie), Some("x"))
+            .await
+            .err(),
+        Some(WsStatusCode::UNAUTHORIZED),
+        "any URL query credential must be unauthorized"
+    );
+
+    tokens.revoke(&info.token_id).await.expect("revoke");
+    assert_eq!(
+        ws_try(addr, &same_origin, &[PROTOCOL_V1], Some(&cookie), None)
+            .await
+            .err(),
+        Some(WsStatusCode::UNAUTHORIZED),
+        "a revoked cookie must be unauthorized"
+    );
+    handle.shutdown().await;
+}
+
+// AC-010: the client command_id is forwarded into the envelope and an identical retry is
+// acknowledged without a duplicate turn row or a duplicate committed event.
+#[tokio::test]
+async fn ws_message_submit_forwards_client_command_id_and_is_idempotent() {
+    let r = rig().await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+
+    let command_id = "client-command-1".to_owned();
+    let params = json!({
+        "command_id": command_id,
+        "thread_id": r.thread_id,
+        "message": { "text": "dedupe me", "attachments": [] },
+        "dispatch_mode": "start_immediately",
+        "delivery_intent": "auto",
+    });
+    let first = rpc(&mut ws, 20, "message_submit", params.clone()).await;
+    assert_eq!(
+        first["command_id"], json!(command_id),
+        "the client command_id must be returned unchanged: {first}"
+    );
+    assert_eq!(first["status"], json!("accepted"));
+
+    // Let the turn and its background title effect settle before taking the baseline, so the
+    // comparison measures only what the retry itself commits.
+    assert!(
+        wait_until(|| async {
+            let turns = r.storage.list_turns(&r.thread_id).await.unwrap_or_default();
+            let titled = r
+                .storage
+                .get_thread(&r.thread_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|thread| thread.title == "dedupe me");
+            turns.len() == 1 && turns[0].status == TurnStatus::Completed && titled
+        })
+        .await,
+        "the first submit must persist one completed turn and generate its title"
+    );
+
+    let turns_before = r.storage.list_turns(&r.thread_id).await.expect("turns");
+    let events_before = r
+        .storage
+        .events_after(&thread_stream_id(&r.thread_id), 0, i64::MAX)
+        .await
+        .expect("events")
+        .len();
+
+    let second = rpc(&mut ws, 21, "message_submit", params).await;
+    assert_eq!(second["command_id"], json!(command_id));
+    assert_eq!(
+        second["status"], json!("already_accepted"),
+        "an identical command_id must be acknowledged once: {second}"
+    );
+    assert_eq!(
+        second["data"], first["data"],
+        "the retry must return the same receipt data"
+    );
+
+    let turns_after = r.storage.list_turns(&r.thread_id).await.expect("turns");
+    assert_eq!(
+        turns_after.len(),
+        turns_before.len(),
+        "the retry must not create a duplicate turn"
+    );
+
+    let events_after = r
+        .storage
+        .events_after(&thread_stream_id(&r.thread_id), 0, i64::MAX)
+        .await
+        .expect("events")
+        .len();
+    assert_eq!(
+        events_after, events_before,
+        "the retry must not commit any new frame of any kind"
+    );
+    handle.shutdown().await;
+}
+
+// AC-010: session.hello rejects incompatible client protocol ranges with a JSON-RPC error.
+#[tokio::test]
+async fn ws_session_hello_rejects_incompatible_protocol_versions() {
+    let (_dir, handle, _tokens, _pairing, _storage, _runtime, _thread_id, origin) = setup().await;
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(handle.addr(), &origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+
+    for (id, params) in [
+        (
+            30,
+            json!({ "client_name": "old", "protocol_version": 1, "min_compatible_protocol": 2 }),
+        ),
+        (
+            31,
+            json!({ "client_name": "future", "protocol_version": 99, "min_compatible_protocol": 2 }),
+        ),
+    ] {
+        let reply = rpc_frame(&mut ws, id, "session.hello", params).await;
+        assert!(
+            reply.get("error").is_some(),
+            "incompatible hello must return a JSON-RPC error: {reply}"
+        );
+        assert!(reply.get("result").is_none());
+    }
+    handle.shutdown().await;
+}
+
+// AC-010: session.hello advertises the configured HostKind for headless and embedded hosts.
+#[tokio::test]
+async fn ws_session_hello_reports_configured_host_kind() {
+    for (host_kind, expected) in [
+        (HostKind::RemoteHeadless, "remote_headless"),
+        (HostKind::LocalEmbedded, "local_embedded"),
+    ] {
+        let r = rig_with_config(
+            RuntimeConfig::default().event_bus_capacity,
+            MockTurnScript::default(),
+            vec![ORIGIN.to_owned()],
+            host_kind,
+        )
+        .await;
+        let handle = serve(r.state.clone()).await.expect("serve");
+        let auth = auth_protocol(MEMORY_TOKEN);
+        let mut ws = ws_connect(handle.addr(), &r.origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+        let result = rpc(
+            &mut ws,
+            40,
+            "session.hello",
+            json!({
+                "client_name": "test",
+                "protocol_version": 1,
+                "min_compatible_protocol": 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            result["host"]["kind"], json!(expected),
+            "session.hello must report the configured host kind"
+        );
+        handle.shutdown().await;
+    }
+}
+
+// AC-010: a quote in the project id is data, not SQL; an unknown project is a 404.
+#[tokio::test]
+async fn projects_threads_endpoint_handles_quoted_id_and_rejects_unknown_project() {
+    let r = rig().await;
+    let router = build_router(r.state.clone());
+
+    let quoted = http(
+        router.clone(),
+        with_bearer(
+            request("GET", "/api/projects/o%27brien/threads"),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(
+        quoted.status(),
+        StatusCode::OK,
+        "a quoted project id must not turn into a SQL error"
+    );
+    let body: Value =
+        serde_json::from_slice(&to_bytes(quoted.into_body(), usize::MAX).await.expect("body"))
+            .expect("json");
+    assert!(body["threads"].is_array());
+
+    let missing = http(
+        router,
+        with_bearer(
+            request("GET", "/api/projects/does-not-exist/threads"),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+// AC-010: with no allowed origins configured, a cross-origin preflight must never emit a wildcard.
+#[tokio::test]
+async fn empty_allowed_origins_preflight_never_emits_wildcard_cors() {
+    let r = rig_with_config(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+        Vec::new(),
+        HostKind::LocalEmbedded,
+    )
+    .await;
+    let router = build_router(r.state.clone());
+    let request = Request::builder()
+        .method("OPTIONS")
+        .uri("/api/projects")
+        .header("Origin", BAD_ORIGIN)
+        .header("Access-Control-Request-Method", "GET")
+        .body(Body::empty())
+        .expect("preflight request");
+    let response = http(router, request).await;
+    let allow_origin = response
+        .headers()
+        .get("access-control-allow-origin")
+        .and_then(|value| value.to_str().ok());
+    assert_ne!(
+        allow_origin,
+        Some("*"),
+        "empty allowed_origins must not emit a wildcard CORS origin"
+    );
 }

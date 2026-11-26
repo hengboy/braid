@@ -16,10 +16,10 @@ use braid_core::error::CoreError;
 use braid_core::now_ms;
 use braid_core::runtime::event_bus::{Subscription, thread_stream_id};
 use braid_protocol::domain::{ApprovalDecision, ServerEvent};
-use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind};
+use braid_protocol::host::{HostCapabilities, HostDescriptor};
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, EventEnvelope, HelloResult, RpcErrorObject, RpcErrorResponse, RpcId,
-    RpcRequest, RpcSuccess, ThreadSubscribeParams, ThreadSubscribeResult,
+    Command, CommandEnvelope, EventEnvelope, HelloParams, HelloResult, RpcErrorObject,
+    RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, ThreadSubscribeParams, ThreadSubscribeResult,
 };
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
 use futures_util::{SinkExt, StreamExt};
@@ -27,16 +27,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
+use tracing::Instrument;
 
 use crate::api_auth::session_cookie;
+use crate::router::origin_is_same_authority;
 use crate::state::ServerState;
 
 /// Capacity of the per-connection outbound frame queue.
 const OUTBOUND_CAPACITY: usize = 512;
 /// Coalescing window applied to live events so one burst costs one wakeup and one write.
 const LIVE_COALESCE: std::time::Duration = std::time::Duration::from_millis(10);
-/// Quiet window used to settle a hot snapshot before it is sent to a new subscriber.
-const SNAPSHOT_SETTLE: std::time::Duration = std::time::Duration::from_millis(25);
 
 static COMMAND_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -73,12 +73,18 @@ pub(crate) async fn handler(
 
     let mut authenticated = false;
     for protocol in &protocols {
-        if let Some(token) = protocol.strip_prefix("auth.")
-            && matches!(state.tokens.verify(token).await, Ok(Some(_)))
-        {
+        let Some(token) = protocol.strip_prefix("auth.") else {
+            continue;
+        };
+        // The credential is an RFC 6455 subprotocol token, so anything outside the token charset
+        // is malformed before it can reach the verifier.
+        if valid_token_charset(token) && matches!(state.tokens.verify(token).await, Ok(Some(_))) {
             authenticated = true;
         }
     }
+    // The cookie authenticates a browser this listener already serves. A cross-origin upgrade is
+    // refused as 403 by the Origin check above even when it carries a valid session cookie, so a
+    // foreign page never learns whether that cookie would have been accepted.
     if !authenticated && let Some(token) = session_cookie(&headers) {
         authenticated = matches!(state.tokens.verify(token).await, Ok(Some(_)));
     }
@@ -144,6 +150,30 @@ async fn handle_request(
 
     match method.as_str() {
         "session.hello" | "session_hello" => {
+            let Ok(params) = serde_json::from_value::<HelloParams>(params) else {
+                send(out, error_frame(id, -32602, "invalid hello parameters")).await;
+                return;
+            };
+            if params.protocol_version < MIN_COMPATIBLE_PROTOCOL
+                || params.min_compatible_protocol > PROTOCOL_VERSION
+            {
+                send(
+                    out,
+                    error_frame(
+                        id,
+                        -32600,
+                        format!(
+                            "incompatible protocol range: client {}-{}, host {}-{}",
+                            params.protocol_version,
+                            params.min_compatible_protocol,
+                            MIN_COMPATIBLE_PROTOCOL,
+                            PROTOCOL_VERSION
+                        ),
+                    ),
+                )
+                .await;
+                return;
+            }
             let result = HelloResult {
                 host: host_descriptor(state),
                 session_id: session_id.to_owned(),
@@ -166,26 +196,25 @@ async fn handle_request(
                     if let Some(previous) = subscription.take() {
                         previous.abort();
                     }
-                    let had_hot = live.hot.is_some();
                     send(out, success(id, json!(result))).await;
                     for envelope in &live.replay {
                         send(out, commit_frame(envelope)).await;
                     }
-                    if had_hot {
-                        tokio::time::sleep(SNAPSHOT_SETTLE).await;
-                        if let Some(fresh) = state
-                            .runtime
-                            .bus()
-                            .hot_snapshot(&thread_id)
-                            .or_else(|| live.hot.clone())
-                        {
-                            live.hot = Some(fresh.clone());
-                            let event = ServerEvent::TurnHotSnapshot {
-                                thread_id: thread_id.clone(),
-                                snapshot: fresh,
-                            };
-                            send(out, event_frame(0, &thread_stream_id(&thread_id), &event)).await;
-                        }
+                    // The snapshot is refreshed immediately before live forwarding starts, so every
+                    // delta already buffered is reflected here and then filtered from the live
+                    // queue; the client sees each delta once without any settling delay.
+                    if let Some(snapshot) = state
+                        .runtime
+                        .bus()
+                        .hot_snapshot(&thread_id)
+                        .or_else(|| live.hot.clone())
+                    {
+                        live.hot = Some(snapshot.clone());
+                        let event = ServerEvent::TurnHotSnapshot {
+                            thread_id: thread_id.clone(),
+                            snapshot,
+                        };
+                        send(out, event_frame(0, &thread_stream_id(&thread_id), &event)).await;
                     }
                     *subscription =
                         Some(spawn_forwarder(out.clone(), live, thread_id, gate.clone()));
@@ -193,21 +222,28 @@ async fn handle_request(
                 Err(error) => send(out, error_frame(id, -32000, error.to_string())).await,
             }
         }
-        _ => match command_from(&method, params) {
-            Some(command) => {
-                let envelope = CommandEnvelope {
-                    command_id: next_command_id(),
-                    command,
-                };
-                let _guard = gate.lock().await;
-                let frame = match state.runtime.submit(envelope).await {
-                    Ok(response) => success(id, json!(response)),
-                    Err(error) => error_frame(id, -32000, error.to_string()),
-                };
-                send(out, frame).await;
-            }
-            None => send(out, error_frame(id, -32601, "method not found")).await,
-        },
+        _ => {
+            // A retry must be recognisable as the same command, so a client-supplied id wins over
+            // a transport-generated one and travels with the command into the runtime.
+            let client_command_id = params
+                .get("command_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let Some(command) = command_from(&method, params) else {
+                send(out, error_frame(id, -32601, "method not found")).await;
+                return;
+            };
+            let command_id = client_command_id.unwrap_or_else(next_command_id);
+            let span = tracing::info_span!("rpc_command", correlation_id = %command_id);
+            let envelope = CommandEnvelope { command_id, command };
+            let _guard = gate.lock().await;
+            let frame = match state.runtime.submit(envelope).instrument(span).await {
+                Ok(response) => success(id, json!(response)),
+                Err(error) => error_frame(id, -32000, error.to_string()),
+            };
+            send(out, frame).await;
+        }
     }
 }
 
@@ -376,6 +412,7 @@ fn command_from(method: &str, params: Value) -> Option<Command> {
                 thread_id: params.thread_id,
                 approval_id: params.approval_id,
                 decision: params.decision,
+                client_id: None,
             }
         }
         _ => return None,
@@ -386,7 +423,7 @@ fn host_descriptor(state: &ServerState) -> HostDescriptor {
     HostDescriptor {
         host_id: state.identity.host_id.clone(),
         display_name: state.identity.display_name.clone(),
-        kind: HostKind::LocalEmbedded,
+        kind: state.config.host_kind.clone(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         server_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -420,22 +457,18 @@ fn origin_allowed(state: &ServerState, headers: &HeaderMap) -> bool {
     {
         return true;
     }
-    let Some(host) = headers
+    let host = headers
         .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    origin_authority(origin) == Some(host)
+        .and_then(|value| value.to_str().ok());
+    origin_is_same_authority(origin, host)
 }
 
-fn origin_authority(origin: &str) -> Option<&str> {
-    let rest = origin
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(origin);
-    let authority = rest.split('/').next()?;
-    (!authority.is_empty()).then_some(authority)
+/// Whether `token` is usable as an RFC 6455 subprotocol credential.
+fn valid_token_charset(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 fn next_command_id() -> String {
