@@ -239,6 +239,11 @@ enum Action {
         thread_id: String,
         text: String,
     },
+    /// Terminate a provider session that the committed command replaced.
+    CloseProviderSession {
+        provider: String,
+        session_id: String,
+    },
 }
 
 /// Everything one transaction produced for a command.
@@ -483,6 +488,30 @@ impl Actor {
                         tracing::warn!(%error, "enqueueing the title derivation failed");
                     }
                 }
+                Action::CloseProviderSession {
+                    provider,
+                    session_id,
+                } => {
+                    // Closing a replaced session is best-effort: the command that replaced it has
+                    // already committed, so a failure must not turn into a command failure.
+                    match self.providers.get(&provider) {
+                        Some(adapter) => {
+                            if let Err(error) = adapter.close_session(&session_id).await {
+                                tracing::warn!(
+                                    %provider,
+                                    %session_id,
+                                    %error,
+                                    "closing the replaced provider session failed"
+                                );
+                            }
+                        }
+                        None => tracing::warn!(
+                            %provider,
+                            %session_id,
+                            "no adapter registered to close the replaced provider session"
+                        ),
+                    }
+                }
             }
         }
     }
@@ -567,6 +596,55 @@ impl Actor {
         let thread = load_thread(transaction, &params.thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        let mut thread_after = thread.clone();
+        // Each override touches only its own column, so a client that changes one axis never
+        // silently rewrites the other one from a stale view.
+        if let Some(permission_mode) = params.permission_mode {
+            sqlx::query(
+                "UPDATE proj_threads SET permission_mode = ?, updated_at = ? WHERE thread_id = ?",
+            )
+            .bind(permission_mode.as_str())
+            .bind(now)
+            .bind(&thread.thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            thread_after.permission_mode = permission_mode;
+        }
+        if let Some(interaction_mode) = params.interaction_mode {
+            sqlx::query(
+                "UPDATE proj_threads SET interaction_mode = ?, updated_at = ? WHERE thread_id = ?",
+            )
+            .bind(interaction_mode.as_str())
+            .bind(now)
+            .bind(&thread.thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            thread_after.interaction_mode = interaction_mode;
+        }
+        let modes_changed = thread_after.permission_mode != thread.permission_mode
+            || thread_after.interaction_mode != thread.interaction_mode;
+        thread_after.updated_at = now;
+
+        let provider = params
+            .provider
+            .clone()
+            .unwrap_or_else(|| thread.provider.clone());
+        let mut replaced_session = None;
+        if provider != thread.provider {
+            if let Some(session_id) = thread.provider_session_id.clone() {
+                sqlx::query(
+                    "UPDATE proj_threads SET provider_session_id = NULL, updated_at = ? \
+                     WHERE thread_id = ?",
+                )
+                .bind(now)
+                .bind(&thread.thread_id)
+                .execute(&mut **transaction)
+                .await?;
+                thread_after.provider_session_id = None;
+                replaced_session = Some((thread.provider.clone(), session_id));
+            }
+        }
+
         let turns = list_turns(transaction, &thread.thread_id).await?;
         let active = turns
             .iter()
@@ -579,9 +657,10 @@ impl Actor {
             provider: turn.provider.clone(),
             stopping: false,
         });
+        // Capabilities belong to the provider the submitted turn will actually run on.
         let caps = self
             .providers
-            .get(&thread.provider)
+            .get(&provider)
             .map(|adapter| adapter.capabilities())
             .unwrap_or_default();
         let request = DispatchRequest {
@@ -595,16 +674,19 @@ impl Actor {
 
         let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
         let first_turn = turns.is_empty();
-        let provider = params
-            .provider
-            .clone()
-            .unwrap_or_else(|| thread.provider.clone());
         let model = params.model.clone().unwrap_or_else(|| thread.model.clone());
         let effort = params
             .reasoning_effort
             .clone()
             .or_else(|| thread.reasoning_effort.clone());
         let mut outcome = Outcome::accepted(thread.thread_id.clone());
+        if let Some((provider, session_id)) = replaced_session {
+            // Runs before any dispatch of the new provider's turn.
+            outcome.actions.push(Action::CloseProviderSession {
+                provider,
+                session_id,
+            });
+        }
 
         match decision {
             dispatch_policy::DispatchDecision::StartImmediately => {
@@ -633,7 +715,6 @@ impl Actor {
                 .execute(&mut **transaction)
                 .await?;
 
-                let mut thread_after = thread.clone();
                 thread_after.status = ThreadStatus::Preparing;
                 thread_after.queue_held = false;
                 thread_after.provider = provider;
@@ -647,7 +728,7 @@ impl Actor {
                     ServerEvent::TurnStarted { turn: turn.clone() },
                 ));
                 outcome.actions.push(Action::Dispatch {
-                    thread: thread_after,
+                    thread: thread_after.clone(),
                     turn: turn.clone(),
                     cwd,
                 });
@@ -731,6 +812,8 @@ impl Actor {
                 .bind(&thread.thread_id)
                 .execute(&mut **transaction)
                 .await?;
+                thread_after.queue_held = false;
+                thread_after.updated_at = now;
 
                 let queued_turn_ids = queued_ids(transaction, &thread.thread_id).await?;
                 outcome.events.push((
@@ -797,7 +880,6 @@ impl Actor {
                 .execute(&mut **transaction)
                 .await?;
 
-                let mut thread_after = thread.clone();
                 thread_after.status = ThreadStatus::Preparing;
                 thread_after.queue_held = false;
                 thread_after.provider = provider;
@@ -820,7 +902,7 @@ impl Actor {
                     turn_id: cancelled.turn_id,
                 });
                 outcome.actions.push(Action::Dispatch {
-                    thread: thread_after,
+                    thread: thread_after.clone(),
                     turn: turn.clone(),
                     cwd,
                 });
@@ -829,6 +911,14 @@ impl Actor {
                     "turn_id": turn.turn_id,
                 });
             }
+        }
+        if modes_changed {
+            outcome.events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after,
+                },
+            ));
         }
         Ok(outcome)
     }

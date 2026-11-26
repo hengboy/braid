@@ -84,6 +84,12 @@ pub struct TurnContext {
     pub interaction_mode: InteractionMode,
     /// Working directory the provider process runs in.
     pub cwd: PathBuf,
+    /// Extra environment variables for this session's child process only.
+    ///
+    /// An adapter applies these to the subprocess it spawns, which lets a caller isolate
+    /// provider-specific state such as `CLAUDE_CONFIG_DIR` without mutating the host process
+    /// environment and leaking it into other sessions.
+    pub env: Vec<(String, String)>,
 }
 
 /// A live turn as identified by its adapter.
@@ -207,7 +213,33 @@ pub trait ProviderAdapter: Send + Sync {
         answers: UserInputAnswers,
     ) -> Result<(), AdapterError>;
 
-    /// Drop any resources held for a provider session.
+    /// Fork the named provider session into a new session, returning its identifier.
+    ///
+    /// An adapter must report unavailability instead of silently reusing the source session, so a
+    /// caller can decide whether a branch is safe before it starts a divergent turn.
+    async fn fork_session(&self, _session_id: &str) -> Result<String, AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support session forking",
+            self.provider_id()
+        )))
+    }
+
+    /// Rewind the named provider session to a previously recorded checkpoint.
+    ///
+    /// The checkpoint identifiers are provider-defined; adapters without rewind support report
+    /// unavailability rather than leaving a partially applied rollback.
+    async fn rewind(&self, _session_id: &str, _checkpoint_id: &str) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support session rewind",
+            self.provider_id()
+        )))
+    }
+
+    /// Terminate any subprocess this adapter still tracks for the named session.
+    ///
+    /// The runtime calls this when a provider switch replaces a session and when the host shuts
+    /// down, so an adapter that owns a session-scoped child process must release it here. The
+    /// default does nothing for adapters whose sessions hold no process state.
     async fn close_session(&self, _session_id: &str) -> Result<(), AdapterError> {
         Ok(())
     }

@@ -127,6 +127,8 @@ fn message(
     dispatch_mode: DispatchMode,
     delivery_intent: DeliveryIntent,
     provider: Option<&str>,
+    permission_override: Option<PermissionMode>,
+    interaction_override: Option<InteractionMode>,
 ) -> Command {
     Command::MessageSubmit(MessageSubmitParams {
         thread_id: thread_id.to_owned(),
@@ -139,6 +141,8 @@ fn message(
         provider: provider.map(str::to_owned),
         model: None,
         reasoning_effort: None,
+        permission_mode: permission_override,
+        interaction_mode: interaction_override,
     })
 }
 
@@ -219,7 +223,7 @@ impl Rig {
         intent: DeliveryIntent,
         provider: Option<&str>,
     ) -> CommandResponse {
-        self.submit(id, message(&self.tid, text, mode, intent, provider))
+        self.submit(id, message(&self.tid, text, mode, intent, provider, None, None))
             .await
     }
 
@@ -461,7 +465,7 @@ async fn slash_commands_and_provider_switches_force_queue() {
     let pid = project(&storage).await;
     let tid = create_thread(&handle, "thread-create-slash", &pid, "codex", PermissionMode::Supervised, InteractionMode::Normal).await;
     let submit = |id: &str, text: &str, provider: Option<&str>| {
-        handle.submit(envelope(id, message(&tid, text, DispatchMode::StartImmediately, DeliveryIntent::Auto, provider)))
+        handle.submit(envelope(id, message(&tid, text, DispatchMode::StartImmediately, DeliveryIntent::Auto, provider, None, None)))
     };
     let first = submit("m-1", "first", None).await.expect("first submit");
     let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
@@ -736,7 +740,7 @@ async fn modes_propagate_orthogonally() {
         let stored = storage.get_thread(&tid).await.expect("thread").expect("exists");
         assert_eq!(&stored.permission_mode, permission);
         assert_eq!(&stored.interaction_mode, interaction);
-        handle.submit(envelope(&format!("m-{index}"), message(&tid, "go", DispatchMode::StartImmediately, DeliveryIntent::Auto, None))).await.expect("submit");
+        handle.submit(envelope(&format!("m-{index}"), message(&tid, "go", DispatchMode::StartImmediately, DeliveryIntent::Auto, None, None, None))).await.expect("submit");
         assert!(wait_until(|| {
             let provider = provider.clone();
             async move { provider.contexts().len() > index }
@@ -889,5 +893,265 @@ async fn empty_prompt_is_rejected_with_validation_error() {
     );
     assert!(rig.storage.list_turns(&rig.tid).await.expect("turns").is_empty());
     assert_eq!(rig.provider.start_calls(), 0);
+    rig.handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: an interaction-only override persists plan and leaves supervised intact.
+#[tokio::test]
+async fn plan_interaction_override_preserves_supervised_permission_and_reaches_provider() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let response = rig
+        .submit(
+            "mode-plan-only",
+            message(
+                &rig.tid,
+                "draft a plan",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                Some(InteractionMode::Plan),
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let stored = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(stored.permission_mode, PermissionMode::Supervised);
+    assert_eq!(stored.interaction_mode, InteractionMode::Plan);
+
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events.iter().any(|entry| matches!(
+            &entry.event,
+            ServerEvent::ThreadUpdated { thread }
+                if thread.permission_mode == PermissionMode::Supervised
+                    && thread.interaction_mode == InteractionMode::Plan
+        )),
+        "a thread update carrying plan and supervised must be emitted"
+    );
+
+    assert!(wait_until(|| {
+        let provider = rig.provider.clone();
+        async move { provider.contexts().len() >= 1 }
+    })
+    .await);
+    let contexts: Vec<TurnContext> = rig.provider.contexts();
+    let context = contexts.last().expect("turn context");
+    assert_eq!(context.permission_mode, PermissionMode::Supervised);
+    assert_eq!(context.interaction_mode, InteractionMode::Plan);
+    rig.handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: a permission-only override persists full access and leaves normal intact.
+#[tokio::test]
+async fn full_access_override_preserves_normal_interaction_and_reaches_provider() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let response = rig
+        .submit(
+            "mode-permission-only",
+            message(
+                &rig.tid,
+                "run it directly",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                Some(PermissionMode::FullAccess),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let stored = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(stored.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(stored.interaction_mode, InteractionMode::Normal);
+
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events.iter().any(|entry| matches!(
+            &entry.event,
+            ServerEvent::ThreadUpdated { thread }
+                if thread.permission_mode == PermissionMode::FullAccess
+                    && thread.interaction_mode == InteractionMode::Normal
+        )),
+        "a thread update carrying full access and normal must be emitted"
+    );
+
+    assert!(wait_until(|| {
+        let provider = rig.provider.clone();
+        async move { provider.contexts().len() >= 1 }
+    })
+    .await);
+    let contexts: Vec<TurnContext> = rig.provider.contexts();
+    let context = contexts.last().expect("turn context");
+    assert_eq!(context.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(context.interaction_mode, InteractionMode::Normal);
+    rig.handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: switching provider drops the stale session and closes it on the old adapter.
+#[tokio::test]
+async fn provider_switch_clears_stale_session_id_and_closes_prior_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let alpha = Arc::new(MockProvider::new("alpha", caps(true, true, true)));
+    let beta = Arc::new(MockProvider::new("beta", caps(true, true, true)));
+    alpha.queue_turn(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    beta.queue_turn(gated());
+    let (storage, handle) = runtime(dir.path(), vec![alpha.clone(), beta.clone()]).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "switch-thread-create",
+        &pid,
+        "alpha",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+
+    let first = handle
+        .submit(envelope(
+            "switch-first",
+            message(
+                &tid,
+                "first turn",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    alpha.release_start();
+    let storage_for_session = storage.clone();
+    let tid_for_session = tid.clone();
+    assert!(wait_until(move || {
+        let storage = storage_for_session.clone();
+        let tid = tid_for_session.clone();
+        async move {
+            storage
+                .get_thread(&tid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|thread| thread.provider_session_id)
+                .is_some()
+        }
+    })
+    .await);
+    let prior_session = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists")
+        .provider_session_id
+        .expect("first turn established a provider session");
+
+    let switched = handle
+        .submit(envelope(
+            "switch-second",
+            message(
+                &tid,
+                "resume on beta",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                Some("beta"),
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("switch submit");
+    assert_eq!(switched.data["dispatch"], "queue_after_active");
+    let cancelled = handle
+        .submit(envelope(
+            "switch-release",
+            Command::TurnCancel {
+                thread_id: tid.clone(),
+                turn_id: first_id,
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("cancel first turn");
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+
+    assert!(wait_until(|| {
+        let beta = beta.clone();
+        async move { beta.start_calls() >= 1 }
+    })
+    .await);
+    let after_switch = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        after_switch.provider_session_id, None,
+        "a switched thread must not carry the replaced provider's session"
+    );
+    assert_eq!(
+        alpha.close_session_calls(),
+        vec![prior_session],
+        "the replaced provider must close exactly its prior session"
+    );
+    handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: shutdown closes an active session and closes nothing when idle.
+#[tokio::test]
+async fn shutdown_closes_active_session_and_idle_shutdown_closes_nothing() {
+    let active = Rig::new(caps(true, true, true), Some(gated())).await;
+    let submitted = active.send("shutdown-first", "hold this turn").await;
+    let turn_id = submitted.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(active.active(&turn_id).await);
+    let session_id = format!("mock-session-{turn_id}");
+    active.handle.shutdown().await;
+    assert_eq!(active.provider.close_session_calls(), vec![session_id]);
+
+    let idle = Rig::new(caps(true, true, true), None).await;
+    idle.handle.shutdown().await;
+    assert!(idle.provider.close_session_calls().is_empty());
+}
+
+// A fresh turn exposes per-session environment through the provider context.
+#[tokio::test]
+async fn fresh_turn_context_has_empty_session_environment() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let submitted = rig.send("env-fresh", "hello").await;
+    let turn_id = submitted.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Completed).await);
+    let contexts: Vec<TurnContext> = rig.provider.contexts();
+    let context = contexts.last().expect("turn context");
+    assert!(
+        context.env.is_empty(),
+        "a fresh turn must start with no session-specific environment"
+    );
     rig.handle.shutdown().await;
 }

@@ -47,6 +47,9 @@ struct MockState {
     decisions: Vec<ApprovalDecision>,
     approvals_per_turn: HashMap<String, usize>,
     cancelled: HashSet<String>,
+    closed_sessions: Vec<String>,
+    forked_sessions: Vec<String>,
+    rewinds: Vec<(String, String)>,
     starts: usize,
     cancels: usize,
 }
@@ -119,6 +122,21 @@ impl MockProvider {
     /// Turn contexts received so far, in start order.
     pub fn contexts(&self) -> Vec<TurnContext> {
         lock(&self.shared.state).contexts.clone()
+    }
+
+    /// Provider sessions explicitly closed, in arrival order.
+    pub fn close_session_calls(&self) -> Vec<String> {
+        lock(&self.shared.state).closed_sessions.clone()
+    }
+
+    /// Provider sessions forked, in arrival order.
+    pub fn fork_calls(&self) -> Vec<String> {
+        lock(&self.shared.state).forked_sessions.clone()
+    }
+
+    /// Rewind requests received as `(session_id, checkpoint_id)`, in arrival order.
+    pub fn rewind_calls(&self) -> Vec<(String, String)> {
+        lock(&self.shared.state).rewinds.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, MockState> {
@@ -216,6 +234,26 @@ impl ProviderAdapter for MockProvider {
         _request_id: &str,
         _answers: UserInputAnswers,
     ) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        let mut state = self.state();
+        state.forked_sessions.push(session_id.to_owned());
+        Ok(format!("{session_id}-fork"))
+    }
+
+    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
+        let mut state = self.state();
+        state
+            .rewinds
+            .push((session_id.to_owned(), checkpoint_id.to_owned()));
+        Ok(())
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        let mut state = self.state();
+        state.closed_sessions.push(session_id.to_owned());
         Ok(())
     }
 }

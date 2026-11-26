@@ -130,6 +130,7 @@ impl ActiveRunSupervisor {
             permission_mode: thread.permission_mode,
             interaction_mode: thread.interaction_mode,
             cwd,
+            env: Vec::new(),
         };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
         let handle = match adapter.start_turn(context, events).await {
@@ -238,7 +239,10 @@ impl ActiveRunSupervisor {
         lock(&self.runs).contains_key(turn_id)
     }
 
-    /// Cancel every supervised turn and stop forwarding their events.
+    /// Cancel every supervised turn, close its provider session and stop forwarding events.
+    ///
+    /// Cancellation runs first so the adapter reaps the child process while its session bookkeeping
+    /// still exists; closing afterwards releases sessions that would otherwise outlive the runtime.
     pub async fn shutdown(&self) {
         let runs: Vec<ActiveRun> = {
             let mut map = lock(&self.runs);
@@ -246,6 +250,9 @@ impl ActiveRunSupervisor {
         };
         for run in runs {
             let _ = run.adapter.cancel(&run.handle).await;
+            if let Some(session_id) = run.handle.provider_session_id.as_deref() {
+                let _ = run.adapter.close_session(session_id).await;
+            }
             if let Some(forwarder) = run.forwarder {
                 forwarder.abort();
             }
