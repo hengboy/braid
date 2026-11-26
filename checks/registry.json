@@ -78,6 +78,17 @@
       "review_by": "2027-11-26"
     },
     {
+      "id": "check-docs",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-docs.js"],
+      "covers": "The durable documentation surface naming the verification entry points",
+      "blind": "Checks the required command names and one note link, not the surrounding prose or the other durable documents.",
+      "owner": "documentation",
+      "invariant": "MEMORY, both READMEs and the architecture note keep naming the verification entry points.",
+      "review_by": "2027-11-26"
+    },
+    {
       "id": "tauri-command-registry",
       "kind": "rule",
       "tier": "fast",

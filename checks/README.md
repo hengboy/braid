@@ -250,6 +250,27 @@ Its fixture is `checks/fixtures/tauri-command-registry/cases.json` and the
 recorded escaped defect is
 `checks/incidents/2026-11-26-native-ipc-registration/case.json`.
 
+## Documentation surface check
+
+`node scripts/check-docs.js` reads four durable documents from the project root
+and asserts the required needles:
+
+| Document | Needles |
+| --- | --- |
+| `MEMORY.md` | `pnpm verify`, `pnpm verify:fast` |
+| `README.md` | `pnpm verify`, `pnpm verify:fast` |
+| `README.zh.md` | `pnpm verify`, `pnpm verify:fast` |
+| `.ai-workflow/notes/implemented/architecture/2026-11-25-braid-v2-core-architecture.md` | `pnpm verify`, `2026-11-26-deterministic-verification-layer.md` |
+
+An occurrence of `pnpm verify` immediately followed by `:` does not count, so
+the longer `pnpm verify:fast` and `pnpm verify:diff` spellings never satisfy the
+full entry. Each missing needle prints one
+`check-docs: <document> is missing "<needle>"` line in document then needle
+order and the command exits `1`; an unreadable required document is also a
+failure naming that document. Otherwise it prints a summary and exits `0`. The
+exported `checkDocumentationSurface(documents)` applies the same rules to
+supplied text, so the unit tests never depend on the real files.
+
 ## Architecture check root
 
 `bash scripts/verify-arch-boundaries.sh [--strict-final] [--root <dir>]`
@@ -273,14 +294,16 @@ scripts/
   verify.js                  the runner
   check-registry.js          registry, fixture and CI metadata validator
   check-suite.js             fixture and incident self-test suite
+  check-docs.js              documentation surface check
   lib/changed.js             pure changed-file helpers
   lib/output.js              pure output-bounding helpers
 ```
 
 Fixtures and incidents are consumed by the self-test suite. Every active rule
 needs a case that must find a violation and a case that must stay clean. The
-fast tier registers `check-registry`, `check-suite` and `check-unit-tests`, so
-`pnpm verify:fast` validates the check library itself.
+fast tier registers `check-registry`, `check-suite`, `check-unit-tests` and
+`check-docs`, so `pnpm verify:fast` validates the check library itself and the
+documents that describe it.
 
 ## Adding a check
 
