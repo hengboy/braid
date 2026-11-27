@@ -4,10 +4,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use braid_core::error::CoreError;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::ErrorBody;
@@ -15,20 +16,28 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
+use crate::api_attachments;
 use crate::api_auth;
 use crate::api_blobs;
+use crate::api_git;
 use crate::api_health;
 use crate::api_projects;
 use crate::config::memory_credential_present;
 use crate::state::ServerState;
+use crate::ws_pty;
 use crate::ws_rpc;
 
 /// Largest request body accepted by any endpoint; bulk data belongs in blobs.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Overhead reserved for multipart boundaries, part headers and the `thread_id` field.
+///
+/// The upload route adds this to the advertised attachment ceiling for its raw body limit; the
+/// file field itself is still checked against the exact ceiling while its bytes stream in.
+const MULTIPART_OVERHEAD_BYTES: u64 = 1024 * 1024;
 
 /// An HTTP failure rendered as the canonical [`ErrorBody`].
 pub(crate) struct ApiError {
@@ -116,10 +125,40 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             get(api_projects::list_projects).post(api_projects::create_project),
         )
         .route(
+            "/projects/{project_id}",
+            patch(api_projects::update_project),
+        )
+        .route(
             "/projects/{project_id}/threads",
             get(api_projects::list_threads),
         )
+        .route(
+            "/projects/{project_id}/workspaces",
+            get(api_git::list_workspaces),
+        )
+        .route("/projects/{project_id}/diff", get(api_git::diff))
+        .route(
+            "/projects/{project_id}/quick-actions",
+            get(api_git::quick_actions),
+        )
+        .route(
+            "/threads/{thread_id}/checkpoints",
+            get(api_git::list_checkpoints),
+        )
         .route("/threads/{thread_id}/turns", get(api_projects::list_turns))
+        .route(
+            "/threads/{thread_id}/attachments",
+            get(api_attachments::list),
+        )
+        .route(
+            "/attachments/{attachment_id}",
+            get(api_attachments::download),
+        )
+        .route(
+            "/workspaces/{workspace_id}/pty",
+            get(api_git::list_pty_sessions).post(api_git::create_pty_session),
+        )
+        .route("/pty/{session_id}", delete(api_git::close_pty_session))
         .route("/blobs/{sha256}", get(api_blobs::get_blob))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -130,9 +169,30 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/health", get(api_health::health))
         .route("/auth/pair", post(api_auth::pair));
 
-    let mut router = Router::new()
+    // Uploads are the only body-carrying endpoint with a ceiling above the global limit, so they
+    // are mounted beside the limited API subtree with their own route-level limit and auth gate.
+    let upload_limit = usize::try_from(
+        state
+            .max_attachment_bytes
+            .saturating_add(MULTIPART_OVERHEAD_BYTES),
+    )
+    .unwrap_or(usize::MAX);
+    let uploads = Router::new()
+        .route("/attachments", post(api_attachments::upload))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            api_auth::require_auth,
+        ))
+        .layer(DefaultBodyLimit::max(upload_limit));
+
+    let limited = Router::new()
         .nest("/api", public.merge(protected))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+
+    let mut router = limited
+        .merge(Router::new().nest("/api", uploads))
         .route("/ws/rpc", get(ws_rpc::handler))
+        .route("/ws/pty/{session_id}", get(ws_pty::handler))
         .with_state(state.clone());
 
     if let Some(web_dist) = &state.config.web_dist {
@@ -143,7 +203,6 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 
     router
         .layer(CompressionLayer::new())
-        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .layer(cors_layer(&state.config.allowed_origins))
         .layer(TraceLayer::new_for_http())
 }
@@ -245,6 +304,7 @@ fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
         .allow_methods([
             axum::http::Method::GET,
             axum::http::Method::POST,
+            axum::http::Method::PATCH,
             axum::http::Method::DELETE,
             axum::http::Method::OPTIONS,
         ])

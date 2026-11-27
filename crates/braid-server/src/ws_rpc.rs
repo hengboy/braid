@@ -15,15 +15,15 @@ use axum::response::Response;
 use braid_core::error::CoreError;
 use braid_core::now_ms;
 use braid_core::runtime::event_bus::{Subscription, thread_stream_id};
-use braid_protocol::domain::{ApprovalDecision, ServerEvent};
+use braid_protocol::domain::ServerEvent;
 use braid_protocol::host::{HostCapabilities, HostDescriptor};
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, EventEnvelope, HelloParams, HelloResult, RpcErrorObject,
-    RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, ThreadSubscribeParams, ThreadSubscribeResult,
+    Command, CommandEnvelope, CommandStatus, EventEnvelope, HelloParams, HelloResult,
+    RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, ThreadSubscribeParams,
+    ThreadSubscribeResult,
 };
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -39,6 +39,23 @@ const OUTBOUND_CAPACITY: usize = 512;
 const LIVE_COALESCE: std::time::Duration = std::time::Duration::from_millis(10);
 
 static COMMAND_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Commands whose success payload is the tagged result document itself.
+///
+/// Queue, workspace, checkpoint and Quick Action commands answer with a domain DTO rather than a
+/// receipt envelope, so the transport returns that document directly and reports a rejection as an
+/// error frame that names the wire code.
+const RESULT_DTO_METHODS: &[&str] = &[
+    "queued_turn_edit",
+    "queued_turn_reorder",
+    "queued_turn_promote_to_steer",
+    "workspace_merge",
+    "workspace_clean",
+    "checkpoint_restore",
+    "checkpoint_undo_restore",
+    "quick_action_run",
+    "action_approval_respond",
+];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.
 #[derive(serde::Serialize)]
@@ -57,7 +74,21 @@ pub(crate) async fn handler(
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Response, StatusCode> {
-    if !origin_allowed(&state, &headers) {
+    authenticate_upgrade(&state, &mut ws, &headers, &uri).await?;
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state)))
+}
+
+/// Enforce the shared WebSocket handshake rules and select the `braid.v1` subprotocol.
+///
+/// Every WebSocket endpoint applies the same Origin allowlist, query rejection and dual credential
+/// check, so a browser cannot exploit a weaker upgrade path beside the control channel.
+pub(crate) async fn authenticate_upgrade(
+    state: &Arc<ServerState>,
+    ws: &mut WebSocketUpgrade,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<(), StatusCode> {
+    if !origin_allowed(state, headers) {
         return Err(StatusCode::FORBIDDEN);
     }
     if uri.query().is_some_and(|query| !query.is_empty()) {
@@ -85,7 +116,7 @@ pub(crate) async fn handler(
     // The cookie authenticates a browser this listener already serves. A cross-origin upgrade is
     // refused as 403 by the Origin check above even when it carries a valid session cookie, so a
     // foreign page never learns whether that cookie would have been accepted.
-    if !authenticated && let Some(token) = session_cookie(&headers) {
+    if !authenticated && let Some(token) = session_cookie(headers) {
         authenticated = matches!(state.tokens.verify(token).await, Ok(Some(_)));
     }
 
@@ -94,7 +125,7 @@ pub(crate) async fn handler(
     }
 
     ws.set_selected_protocol(HeaderValue::from_static(WS_SUBPROTOCOL));
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state)))
+    Ok(())
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
@@ -230,10 +261,33 @@ async fn handle_request(
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned);
-            let Some(command) = command_from(&method, params) else {
+            let normalized = method.replace('.', "_");
+            let Some(command) = command_from(&normalized, params) else {
                 send(out, error_frame(id, -32601, "method not found")).await;
                 return;
             };
+            let result_dto = RESULT_DTO_METHODS.contains(&normalized.as_str());
+            if let Command::MessageSubmit(params) = &command
+                && !attachments_belong_to_thread(
+                    state,
+                    &params.thread_id,
+                    &params.message.attachments,
+                )
+                .await
+            {
+                // An attachment is private to the thread it was uploaded for; the transport
+                // refuses a cross-thread reference before it can start or steer a turn.
+                send(
+                    out,
+                    error_frame(
+                        id,
+                        -32000,
+                        "validation_failed: attachment does not belong to this thread",
+                    ),
+                )
+                .await;
+                return;
+            }
             let command_id = client_command_id.unwrap_or_else(next_command_id);
             let span = tracing::info_span!("rpc_command", correlation_id = %command_id);
             let envelope = CommandEnvelope {
@@ -242,6 +296,14 @@ async fn handle_request(
             };
             let _guard = gate.lock().await;
             let frame = match state.runtime.submit(envelope).instrument(span).await {
+                Ok(response) if result_dto => match response.status {
+                    // These commands answer with their own tagged result document, so a client
+                    // reads the DTO directly instead of unwrapping the receipt envelope.
+                    CommandStatus::Accepted | CommandStatus::AlreadyAccepted => {
+                        success(id, response.data)
+                    }
+                    _ => rejected_frame(id, response.error),
+                },
                 Ok(response) => success(id, json!(response)),
                 Err(error) => error_frame(id, -32000, error.to_string()),
             };
@@ -273,6 +335,21 @@ async fn open_subscription(
         .await?;
     let turns = state.storage.list_turns(&params.thread_id).await?;
     let queued_turns = state.storage.list_queued_turns(&params.thread_id).await?;
+    let mut action_approvals = Vec::new();
+    for record in state
+        .storage
+        .list_pending_action_approvals(&thread.workspace_id)
+        .await?
+    {
+        action_approvals.push(braid_core::storage::action_approval_to_wire(&record)?);
+    }
+    let attachments = state
+        .storage
+        .list_attachments(&params.thread_id)
+        .await?
+        .iter()
+        .map(|record| braid_core::storage::attachment_to_wire(record, &params.thread_id))
+        .collect();
     let result = ThreadSubscribeResult {
         thread,
         turns,
@@ -280,7 +357,24 @@ async fn open_subscription(
         approvals: live.approvals.clone(),
         committed_seq: live.committed_seq,
         hot: live.hot.clone(),
+        action_approvals,
+        attachments,
     };
+    if let Some(workspace) = state
+        .storage
+        .get_workspace(&result.thread.workspace_id)
+        .await?
+        && let Err(error) = state
+            .ports
+            .watcher
+            .watch(
+                &workspace.workspace_id,
+                std::path::Path::new(&workspace.worktree_path),
+            )
+            .await
+    {
+        tracing::debug!(%error, workspace_id = %workspace.workspace_id, "attaching a workspace watcher failed");
+    }
     Ok(OpenedSubscription {
         result,
         subscription: live,
@@ -359,69 +453,29 @@ async fn send_gated(
 }
 
 fn command_from(method: &str, params: Value) -> Option<Command> {
-    Some(match method {
-        "message.submit" | "message_submit" => {
-            Command::MessageSubmit(serde_json::from_value(params).ok()?)
+    // JSON-RPC methods use dotted names while the shared `Command` tag is snake_case; a caller may
+    // send either spelling, so normalising here keeps one authoritative command schema.
+    let Value::Object(mut fields) = params else {
+        return None;
+    };
+    fields.insert("method".to_owned(), Value::String(method.replace('.', "_")));
+    let command = serde_json::from_value::<Command>(Value::Object(fields)).ok()?;
+    (!matches!(command, Command::Unknown)).then_some(command)
+}
+
+/// Whether every referenced attachment exists and was uploaded for `thread_id`.
+async fn attachments_belong_to_thread(
+    state: &ServerState,
+    thread_id: &str,
+    attachment_ids: &[String],
+) -> bool {
+    for attachment_id in attachment_ids {
+        match state.storage.get_attachment(attachment_id).await {
+            Ok(Some(record)) if record.thread_id.as_deref() == Some(thread_id) => {}
+            _ => return false,
         }
-        "thread.create" | "thread_create" => {
-            Command::ThreadCreate(serde_json::from_value(params).ok()?)
-        }
-        "turn.cancel" | "turn_cancel" => {
-            #[derive(Deserialize)]
-            struct Params {
-                thread_id: String,
-                turn_id: String,
-                #[serde(default)]
-                hold_queue: bool,
-            }
-            let params: Params = serde_json::from_value(params).ok()?;
-            Command::TurnCancel {
-                thread_id: params.thread_id,
-                turn_id: params.turn_id,
-                hold_queue: params.hold_queue,
-            }
-        }
-        "queued_turn.cancel" | "queued_turn_cancel" => {
-            #[derive(Deserialize)]
-            struct Params {
-                thread_id: String,
-                turn_id: String,
-            }
-            let params: Params = serde_json::from_value(params).ok()?;
-            Command::QueuedTurnCancel {
-                thread_id: params.thread_id,
-                turn_id: params.turn_id,
-            }
-        }
-        "queue.resume" | "queue_resume" => {
-            #[derive(Deserialize)]
-            struct Params {
-                thread_id: String,
-            }
-            let params: Params = serde_json::from_value(params).ok()?;
-            Command::QueueResume {
-                thread_id: params.thread_id,
-            }
-        }
-        "approval.respond" | "approval_respond" => {
-            #[derive(Deserialize)]
-            struct Params {
-                thread_id: String,
-                approval_id: String,
-                decision: ApprovalDecision,
-                #[serde(default)]
-                client_id: Option<String>,
-            }
-            let params: Params = serde_json::from_value(params).ok()?;
-            Command::ApprovalRespond {
-                thread_id: params.thread_id,
-                approval_id: params.approval_id,
-                decision: params.decision,
-                client_id: params.client_id,
-            }
-        }
-        _ => return None,
-    })
+    }
+    true
 }
 
 fn host_descriptor(state: &ServerState) -> HostDescriptor {
@@ -436,12 +490,12 @@ fn host_descriptor(state: &ServerState) -> HostDescriptor {
         min_compatible_protocol: MIN_COMPATIBLE_PROTOCOL,
         available_providers: state.providers.summaries(),
         capabilities: HostCapabilities {
-            supports_pty: false,
+            supports_pty: true,
             supports_steering: true,
             supports_queued_messages: true,
-            supports_paginated_diff: false,
-            supports_attachments: false,
-            max_attachment_bytes: 0,
+            supports_paginated_diff: true,
+            supports_attachments: true,
+            max_attachment_bytes: state.max_attachment_bytes,
             supports_sdk_bridge: false,
         },
     }
@@ -526,6 +580,15 @@ fn error_frame(id: RpcId, code: i64, message: impl Into<String>) -> String {
         },
     })
     .unwrap_or_default()
+}
+
+/// Render a rejected result-document command as an error frame naming its wire code.
+fn rejected_frame(id: RpcId, error: Option<braid_protocol::http::ErrorBody>) -> String {
+    let (code, message) = error.map(|body| (body.code, body.message)).unwrap_or((
+        braid_protocol::error::ErrorCode::InvalidRequest,
+        "the command was rejected".to_owned(),
+    ));
+    error_frame(id, -32000, format!("{code}: {message}"))
 }
 
 async fn send(out: &mpsc::Sender<String>, frame: String) {

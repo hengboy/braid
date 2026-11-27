@@ -185,6 +185,7 @@ async fn create_thread(runtime: &RuntimeHandle, project_id: &str) -> String {
                 reasoning_effort: None,
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
             }),
         ))
         .await
@@ -1544,5 +1545,210 @@ async fn ws_approval_respond_persists_resolved_by_client() {
             "{label}: persisted client attribution"
         );
         handle.shutdown().await;
+    }
+}
+
+// AC-001: PATCH /api/projects/{id} persists auto_worktree, is idempotent on `{}`, and rejects
+// malformed bodies and unknown projects with canonical error bodies.
+#[tokio::test]
+async fn patch_project_updates_auto_worktree_and_rejects_invalid_requests() {
+    let r = rig().await;
+    let router = build_router(r.state.clone());
+    let project_id = r
+        .storage
+        .get_thread(&r.thread_id)
+        .await
+        .expect("read thread")
+        .expect("thread exists")
+        .project_id;
+
+    let listed = http(
+        router.clone(),
+        with_bearer(request("GET", "/api/projects"), MEMORY_TOKEN),
+    )
+    .await;
+    let listed: Value = serde_json::from_slice(
+        &to_bytes(listed.into_body(), usize::MAX)
+            .await
+            .expect("projects body"),
+    )
+    .expect("projects json");
+    assert_eq!(
+        listed["projects"][0]["auto_worktree"],
+        json!(false),
+        "new projects default to main-workspace behavior"
+    );
+
+    let patch = |body: &str, path: String| {
+        let request = Request::builder()
+            .method("PATCH")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .expect("patch request");
+        with_bearer(request, MEMORY_TOKEN)
+    };
+
+    let path = format!("/api/projects/{project_id}");
+    let updated = http(
+        router.clone(),
+        patch("{\"auto_worktree\":true}", path.clone()),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated: Value = serde_json::from_slice(
+        &to_bytes(updated.into_body(), usize::MAX)
+            .await
+            .expect("updated project body"),
+    )
+    .expect("updated project json");
+    assert_eq!(updated["project_id"], json!(project_id));
+    assert_eq!(updated["auto_worktree"], json!(true));
+
+    let noop = http(router.clone(), patch("{}", path.clone())).await;
+    assert_eq!(noop.status(), StatusCode::OK, "an empty patch is idempotent");
+    let noop: Value = serde_json::from_slice(
+        &to_bytes(noop.into_body(), usize::MAX)
+            .await
+            .expect("noop body"),
+    )
+    .expect("noop json");
+    assert_eq!(
+        noop["auto_worktree"],
+        json!(true),
+        "an empty patch must return the current project"
+    );
+
+    for body in ["{", "{\"auto_worktree\":\"yes\"}"] {
+        let bad = http(router.clone(), patch(body, path.clone())).await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "body: {body}");
+        let bad: Value = serde_json::from_slice(
+            &to_bytes(bad.into_body(), usize::MAX)
+                .await
+                .expect("error body"),
+        )
+        .expect("error json");
+        assert_eq!(bad["code"], json!("validation_failed"));
+    }
+
+    let missing = http(router, patch("{}", "/api/projects/not-a-project".to_owned())).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let missing: Value = serde_json::from_slice(
+        &to_bytes(missing.into_body(), usize::MAX)
+            .await
+            .expect("missing body"),
+    )
+    .expect("missing json");
+    assert_eq!(missing["code"], json!("not_found"));
+}
+
+// AC-010/AC-012/AC-013: the control-plane hello advertises all three new channels and the
+// configured attachment ceiling, so clients can gate their UI on one negotiated descriptor.
+#[tokio::test]
+async fn ws_hello_advertises_pty_diff_and_attachment_capabilities() {
+    let (_dir, handle, _tokens, _pairing, _storage, _runtime, _thread_id, origin) = setup().await;
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(handle.addr(), &origin, &[PROTOCOL_V1, auth.as_str()], None).await;
+    let result = rpc(
+        &mut ws,
+        70,
+        "session.hello",
+        json!({
+            "client_name": "capability-test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    let capabilities = &result["host"]["capabilities"];
+    assert_eq!(capabilities["supports_pty"], json!(true), "{capabilities}");
+    assert_eq!(
+        capabilities["supports_paginated_diff"],
+        json!(true),
+        "{capabilities}"
+    );
+    assert_eq!(
+        capabilities["supports_attachments"],
+        json!(true),
+        "{capabilities}"
+    );
+    assert_eq!(
+        capabilities["max_attachment_bytes"],
+        json!(10 * 1024 * 1024),
+        "{capabilities}"
+    );
+    handle.shutdown().await;
+}
+
+// AC-001/AC-002: authenticated read-only workspace and checkpoint listings serve metadata and
+// keep unknown identifiers distinct 404s.
+#[tokio::test]
+async fn workspaces_and_checkpoints_endpoints_serve_metadata_and_reject_unknown_ids() {
+    let r = rig().await;
+    let router = build_router(r.state.clone());
+    let project_id = r
+        .storage
+        .get_thread(&r.thread_id)
+        .await
+        .expect("read thread")
+        .expect("thread exists")
+        .project_id;
+
+    let workspaces = http(
+        router.clone(),
+        with_bearer(
+            request("GET", &format!("/api/projects/{project_id}/workspaces")),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(workspaces.status(), StatusCode::OK);
+    let workspaces: Value = serde_json::from_slice(
+        &to_bytes(workspaces.into_body(), usize::MAX)
+            .await
+            .expect("workspaces body"),
+    )
+    .expect("workspaces json");
+    assert!(
+        workspaces["workspaces"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty()),
+        "a project with a thread must have a main workspace"
+    );
+
+    let checkpoints = http(
+        router.clone(),
+        with_bearer(
+            request("GET", &format!("/api/threads/{}/checkpoints", r.thread_id)),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(checkpoints.status(), StatusCode::OK);
+    let checkpoints: Value = serde_json::from_slice(
+        &to_bytes(checkpoints.into_body(), usize::MAX)
+            .await
+            .expect("checkpoints body"),
+    )
+    .expect("checkpoints json");
+    assert!(checkpoints["checkpoints"].is_array());
+
+    for path in [
+        "/api/projects/unknown-project/workspaces".to_owned(),
+        "/api/threads/unknown-thread/checkpoints".to_owned(),
+    ] {
+        let unknown = http(
+            router.clone(),
+            with_bearer(request("GET", &path), MEMORY_TOKEN),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND, "{path}");
+        let unknown: Value = serde_json::from_slice(
+            &to_bytes(unknown.into_body(), usize::MAX)
+                .await
+                .expect("unknown body"),
+        )
+        .expect("unknown json");
+        assert_eq!(unknown["code"], json!("not_found"));
     }
 }

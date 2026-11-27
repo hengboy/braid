@@ -64,11 +64,10 @@ braid_deps() {
   ' "$1"
 }
 
-check_crate() {
-  local crate=$1
+check_manifest() {
+  local file=$1
   shift
   local allowed="$*"
-  local file="crates/$crate/Cargo.toml"
   if [ ! -f "$file" ]; then
     echo "skip: $file absent (incremental mode)"
     return 0
@@ -90,8 +89,14 @@ check_crate() {
   if [ -n "$bad" ]; then
     fail "$file has disallowed braid dependencies:$bad"
   else
-    pass "$crate braid dependencies within {$allowed}"
+    pass "$file braid dependencies within {$allowed}"
   fi
+}
+
+check_crate() {
+  local crate=$1
+  shift
+  check_manifest "crates/$crate/Cargo.toml" "$@"
 }
 
 echo "== Rust layering (L1-L4 unidirectional edges)"
@@ -111,6 +116,9 @@ check_crate braid-git braid-protocol braid-core
 check_crate braid-pty braid-protocol braid-core
 check_crate braid-server braid-protocol braid-core braid-adapters braid-git braid-pty
 check_crate braid-cli braid-protocol braid-core braid-adapters braid-git braid-pty braid-server
+
+echo "== src-tauri L5 dependencies stay within the shared host stack"
+check_manifest src-tauri/Cargo.toml braid-protocol braid-core braid-adapters braid-git braid-pty braid-server
 
 echo "== No tauri dependencies in crates/*"
 tauri_deps=$(grep -rnE '^[[:space:]]*(tauri|tauri-build|tauri-plugin[a-z0-9_-]*)[[:space:]]*=' crates/*/Cargo.toml 2>/dev/null || true)
@@ -192,7 +200,7 @@ pass "no Vercel AI SDK dependencies declared"
 
 if [ "$strict_final" -eq 1 ]; then
   echo "== Final target completeness (--strict-final)"
-  for crate in braid-protocol braid-core braid-adapters braid-server braid-cli; do
+  for crate in braid-protocol braid-core braid-adapters braid-git braid-pty braid-server braid-cli; do
     if [ ! -f "crates/$crate/Cargo.toml" ]; then
       fail "strict-final: crates/$crate/Cargo.toml missing"
       continue

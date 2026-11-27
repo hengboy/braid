@@ -21,10 +21,14 @@ use braid_core::blob_store::BlobStore;
 use braid_core::config::HostConfig;
 use braid_core::host_identity::HostIdentity;
 use braid_core::ports::{ProviderRegistry, SecretStore};
-use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeConfig};
+use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
+use braid_git::{
+    GitDiffService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher, WorkspaceWatcherConfig,
+};
 use braid_protocol::host::HostKind;
-use braid_server::{ServerConfig, ServerState, serve as serve_host};
+use braid_pty::{PtyManager, PtyManagerConfig};
+use braid_server::{ServerCollaborators, ServerConfig, ServerState, serve as serve_host};
 use clap::{Parser, Subcommand};
 
 use crate::secret_file::FileSecretStore;
@@ -176,15 +180,41 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     }
     let providers: Arc<dyn ProviderRegistry> = registry;
 
-    let runtime = Runtime::spawn(
+    let trust_store_path = data_dir.join("trusted_actions.json");
+    let pty = Arc::new(PtyManager::new(PtyManagerConfig {
+        max_sessions: usize::try_from(config.max_pty_sessions)
+            .unwrap_or(usize::MAX)
+            .max(1),
+        ..PtyManagerConfig::default()
+    }));
+    let ports = RuntimePorts {
+        git: Arc::new(GitWorkspace::new(GitWorkspaceConfig {
+            worktrees_root: config.worktrees_directory.clone(),
+            previous_worktrees_roots: config.previous_worktrees_directories.clone(),
+        })),
+        watcher: Arc::new(WorkspaceWatcher::new(WorkspaceWatcherConfig {
+            max_watchers: usize::try_from(config.max_watchers)
+                .unwrap_or(usize::MAX)
+                .max(1),
+        })),
+        quick_action: pty.clone(),
+    };
+
+    let runtime = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers),
         blobs.clone(),
         RuntimeConfig {
             outbox_poll_interval: Duration::from_millis(config.outbox_poll_interval_ms),
             maintenance_interval: Duration::from_secs(config.maintenance_interval_secs),
+            checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
+            checkpoint_max_untracked: config.checkpoint_max_untracked,
+            checkpoint_max_count: config.checkpoint_max_count,
+            checkpoint_max_age_days: config.checkpoint_max_age_days,
+            trust_store_path: trust_store_path.clone(),
             ..RuntimeConfig::default()
         },
+        ports.clone(),
     )
     .await
     .context("start the turn runtime")?;
@@ -195,7 +225,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         .await
         .context("reconcile turns that survived a crash")?;
 
-    let state = ServerState::new(
+    let state = ServerState::with_collaborators(
         storage,
         tokens,
         pairing.clone(),
@@ -204,6 +234,13 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         providers,
         identity,
         listener,
+        ServerCollaborators {
+            pty,
+            diff: GitDiffService::new(),
+            ports,
+            trust_store_path,
+            max_attachment_bytes: config.max_attachment_bytes,
+        },
     );
     let server = serve_host(state).await.context("bind the host listener")?;
     println!("braid listening on http://{}", server.addr());

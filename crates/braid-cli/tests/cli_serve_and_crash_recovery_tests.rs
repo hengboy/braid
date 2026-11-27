@@ -1297,3 +1297,72 @@ async fn env_token_authorizes_non_loopback_bind_without_pair_or_file_secret() {
         "the failure must explain the missing credential: {stderr}"
     );
 }
+
+/// The headless host must wire the same L4 capabilities and read-only workspace surface as the
+/// embedded host; otherwise clients silently lose terminal, diff and attachment features.
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_host_advertises_l4_capabilities_and_workspace_listing() {
+    let home = tempfile::tempdir().expect("temp HOME");
+    let token = "0123456789abcdef".repeat(4);
+    let (mut child, address, _) = spawn_serve_env(
+        home.path(),
+        &["--bind", "127.0.0.1:0"],
+        &[("BRAID_AUTH_TOKEN", token.as_str())],
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let mut ws = ws_connect(&address, &token).await;
+    let hello = ws_call(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "wiring-test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    let capabilities = &hello["host"]["capabilities"];
+    assert_eq!(capabilities["supports_pty"], json!(true), "{capabilities}");
+    assert_eq!(
+        capabilities["supports_paginated_diff"],
+        json!(true),
+        "{capabilities}"
+    );
+    assert_eq!(capabilities["supports_attachments"], json!(true));
+    assert_eq!(capabilities["max_attachment_bytes"], json!(10 * 1024 * 1024));
+
+    let project: Value = client
+        .post(format!("http://{address}/api/projects"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "headless-wiring",
+            "root_path": home.path().to_string_lossy(),
+            "default_branch": "main",
+        }))
+        .send()
+        .await
+        .expect("create project")
+        .json()
+        .await
+        .expect("project body");
+    let project_id = project["project_id"].as_str().expect("project id");
+    let workspaces = client
+        .get(format!(
+            "http://{address}/api/projects/{project_id}/workspaces"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("workspace listing")
+        .json::<Value>()
+        .await
+        .expect("workspace body");
+    assert!(
+        workspaces["workspaces"].is_array(),
+        "the headless host must expose the workspace listing: {workspaces}"
+    );
+    child.kill().await.ok();
+}

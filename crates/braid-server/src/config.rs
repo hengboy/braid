@@ -9,6 +9,15 @@ use braid_protocol::host::HostKind;
 /// Environment variable carrying an ephemeral host credential.
 pub const MEMORY_TOKEN_ENV: &str = "BRAID_AUTH_TOKEN";
 
+/// Default ceiling on one uploaded attachment's exact file bytes.
+///
+/// The HTTP data plane keeps the same limit on every other endpoint's request body, so a host
+/// that publishes nothing else about attachments still has one negotiated value to advertise.
+pub const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Default number of terminal sessions one server host may keep running at once.
+pub const DEFAULT_MAX_PTY_SESSIONS: usize = 16;
+
 /// Everything the server needs to know before it binds a listener.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -37,6 +46,14 @@ impl ServerConfig {
             pairing_required: false,
             host_kind: HostKind::LocalEmbedded,
         }
+    }
+
+    /// Attachment ceiling this listener advertises when its host injects no override.
+    ///
+    /// The value is a capability, not a listener address, so it stays a method: an existing
+    /// `ServerConfig` literal keeps compiling while every host still negotiates a ceiling.
+    pub fn max_attachment_bytes(&self) -> u64 {
+        DEFAULT_MAX_ATTACHMENT_BYTES
     }
 
     /// Reject a non-loopback bind unless it is explicitly allowed, pairing is required or an

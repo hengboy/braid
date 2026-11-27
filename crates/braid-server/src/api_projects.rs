@@ -6,11 +6,12 @@
 use std::sync::Arc;
 
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use braid_protocol::domain::Project;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{
-    CreateProjectRequest, ProjectsResponse, ThreadsResponse, TurnsResponse,
+    CreateProjectRequest, ProjectsResponse, ThreadsResponse, TurnsResponse, UpdateProjectRequest,
 };
 
 use crate::router::ApiError;
@@ -45,6 +46,40 @@ pub(crate) async fn create_project(
         .create_project(body.name.trim(), body.root_path.trim(), branch)
         .await?;
     Ok(Json(project))
+}
+
+/// Update one project's durable settings.
+///
+/// An absent field leaves the stored value untouched, so an empty body is an idempotent read of
+/// the current projection. A body that is not valid JSON or carries a wrong value type is a
+/// validation failure rather than a parse error leaking the extractor's own text.
+pub(crate) async fn update_project(
+    State(state): State<Arc<ServerState>>,
+    Path(project_id): Path<String>,
+    body: Result<Json<UpdateProjectRequest>, JsonRejection>,
+) -> Result<Json<Project>, ApiError> {
+    let Json(body) = body.map_err(|rejection| {
+        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
+    })?;
+    match body.auto_worktree {
+        Some(auto_worktree) => {
+            let project = state
+                .storage
+                .set_project_auto_worktree(&project_id, auto_worktree)
+                .await?;
+            Ok(Json(project))
+        }
+        None => {
+            let project = state
+                .storage
+                .list_projects()
+                .await?
+                .into_iter()
+                .find(|project| project.project_id == project_id)
+                .ok_or_else(|| ApiError::not_found("project not found"))?;
+            Ok(Json(project))
+        }
+    }
 }
 
 /// List the threads of one project.
