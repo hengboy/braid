@@ -268,9 +268,9 @@ Braid 按载荷形态而不是按方便程度划分通道。控制流量小、�
 
 | 工具 | 版本 | 用途 |
 | --- | --- | --- |
-| Rust | 1.91 或更高 | workspace 的 `rust-version`；edition 2024 |
+| Rust | 1.94 | 由 `rust-toolchain.toml` 锁定；workspace MSRV 1.91，edition 2024 |
 | Node.js | 26 | 与 CI 一致 |
-| pnpm | 10.15.0 | `packageManager` 字段与 workspace catalog |
+| pnpm | 12.23.0 | `packageManager` 字段与 workspace catalog |
 | `codex`、`claude` | 任意已登录版本 | 运行时可选，实时验收套件必需 |
 | Tauri CLI | 2.x | 仅构建或打包桌面外壳时需要 |
 
@@ -369,14 +369,19 @@ pnpm verify:diff     # 以 HEAD 的变更文件集为范围运行完整门禁
 pnpm hooks:install   # 可选安装的 pre-commit 钩子，运行 pnpm verify:fast
 ```
 
-每个注册表条目都声明类型、档位、覆盖与不覆盖的失败类别、负责人、不变量，以及由元数据门禁强制
-的 `review_by` 日期；`frozen_until` 只在该日期之前跳过已知损坏的检查，过期冻结会让门禁失败。
-`scripts/check-registry.js` 还会拒绝重复 id、重新进入门禁的命令、缺少对应注册检查的夹具目录，以及
-在单一 `pnpm verify` 步骤之外运行门禁命令的 CI 文件。`scripts/check-suite.js` 用 `checks/fixtures/`
-下的声明式夹具与 `checks/incidents/` 下记录的逃逸缺陷来验证检查本身。差异感知检查通过
-`BRAID_VERIFY_CHANGED_FILES` 获得来自 `HEAD`（或 `--diff-base <ref>`）的变更集，其中包含未跟踪
-文件，而全仓库运行完全不传集合。`rust-toolchain.toml` 固定 Rust 1.94 并带 `clippy` 与 `rustfmt`，
-使本地与 CI 的结论一致。钩子需要显式安装，CI 仍是权威。
+每个注册表条目都声明类型、档位、覆盖与不覆盖的失败类别、负责人、不变量，以及由元数据门禁强制的
+`review_by` 日期（不超过 365 天）；`frozen_until` 最多允许冻结 30 天且必须写明 `freeze_reason`
+与 `freeze_owner`，过期冻结会让门禁失败。多层抗绕过护栏确保门禁不被静默削弱：`checks/required.json`
+锁定必选检查的身份、档位、精确命令/模块、必选单测与合法负责人；`checks/suppressions.json` 对所有
+Lint 抑制、忽略/跳过测试与 `biome.json` 排除项实行带过期日的预算管理；`checks/test-manifest.json`
+守卫测试总数、夹具与事故数量下限以及 ignored/pending 上限；规则盲区会以告警上浮并在超出
+`max_blind_spots` 时失败。`scripts/check-registry.js` 同步校验这些清单、`package.json` 门禁脚本、
+`.githooks/pre-commit`、单步骤 `.github/workflows/ci.yml` 与绕开 `scripts/verify.js` 直接执行核心
+检查的独立 `.github/workflows/verify-canary.yml`，`.github/CODEOWNERS` 则保护门禁、规则、钩子、
+工作流与工具链文件。`scripts/check-suite.js` 用 `checks/fixtures/` 下的声明式夹具与 `checks/incidents/`
+下记录的逃逸缺陷验证检查本身。差异感知检查通过 `BRAID_VERIFY_CHANGED_FILES` 获得来自 `HEAD`（或
+`--diff-base <ref>`）的变更集，其中包含未跟踪文件，而全仓库运行完全不传集合。`rust-toolchain.toml`
+固定 Rust 1.94 并带 `clippy` 与 `rustfmt`，使本地与 CI 的结论一致。钩子需要显式安装，CI 仍是权威。
 
 ## 维持分层的硬性规则
 

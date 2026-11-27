@@ -30,11 +30,14 @@ either a command check or a rule check.
 | `module` | rule kind | Repo-relative path to an ESM module exporting a runnable function. |
 | `covers` | yes | Failure class the check is responsible for. |
 | `blind` | yes | Failure class the check explicitly does not cover. |
-| `owner` | yes | Team or layer responsible for keeping the check current. |
+| `owner` | yes | Team or layer from `checks/required.json` `allowed_owners`. |
 | `invariant` | yes | Condition that must hold when the check passes. |
-| `review_by` | yes | `YYYY-MM-DD` date after which the check must be renewed or removed. |
+| `review_by` | yes | `YYYY-MM-DD` date, neither in the past nor more than 365 days ahead. |
 | `diff` | no | When `true`, the check receives `BRAID_VERIFY_CHANGED_FILES`. |
-| `frozen_until` | no | `YYYY-MM-DD` date until which the check reports `frozen` and is not run. |
+| `max_blind_spots` | no | Non-negative integer cap on rule `blindSpots`; exceeding it fails the check. |
+| `frozen_until` | no | `YYYY-MM-DD` date, at most 30 days ahead, until which the check reports `frozen` and is not run. |
+| `freeze_reason` | when frozen | Non-empty explanation required whenever `frozen_until` is set. |
+| `freeze_owner` | when frozen | Owner from `allowed_owners` accountable for removing the freeze. |
 
 Fast-tier entries are registered before full-tier entries, so a fast failure
 never starts a slow check. A build check is registered before the strict
@@ -49,16 +52,23 @@ and otherwise the array of repo-relative changed paths from `--diff` or
 changed and yields zero findings; `null` must never be coerced to an empty
 array, because that would hide whole-repository violations. A rule returns
 `true` or `{ ok: true }` to pass, and `{ ok: false, findings: [...] }` to fail.
-A rule that throws is a failure, never a pass. A rule may also return a
-`blindSpots` array; that array is internal metadata for the rule's own fixture
-and unit tests and the runner does not print it.
+A rule that throws is a failure, never a pass.
+
+A rule may also return a `blindSpots` array describing statically unresolvable
+constructs it encountered. The runner surfaces non-zero counts in text mode as
+`WARN   <id>: <n> blind spot(s)` and records `blindSpots` per check in `--json`
+output. When `max_blind_spots` is declared on a rule entry, exceeding that cap
+fails the check and prints the blind-spot diagnostics alongside any findings.
 
 ## Tiers
 
-- `fast` — formatting, lint, types and the verification system's own tests. It
-  must stay cheap enough for a pre-commit hook and the inner loop.
+- `fast` — formatting, lint, types, registry/suite/unit-test self-checks,
+  documentation surface check, native IPC contract rule, suppression budget
+  governance and static test inventory checks. It stays cheap enough for a
+  pre-commit hook and the inner loop.
 - `full` — fast tier plus Rust and frontend tests, Clippy, the production
-  build, protocol drift and architecture boundaries.
+  build, protocol drift, strict architecture boundaries and live test inventory
+  counts.
 
 `--fast` filters by tier and preserves registry order.
 
@@ -72,7 +82,7 @@ and unit tests and the runner does not print it.
 | `--diff-base <ref>` | Use `<ref>` instead of `HEAD` as the diff base; implies `--diff`. |
 | `--json` | Print one JSON object on stdout and keep diagnostics off stdout. |
 | `--keep-going` | Run every selected check even after a failure. |
-| `--tail <lines>` | Maximum lines in each failure block, including the reproduced command line. Default `80`. |
+| `--tail <lines>` | Maximum lines of captured output printed in each failure block. Default `80`. |
 | `--list` | Print every registered id, tier, kind and frozen state, then exit 0. |
 
 ## Exit codes
@@ -80,7 +90,7 @@ and unit tests and the runner does not print it.
 | Code | Meaning |
 | --- | --- |
 | `0` | Every executed check passed. Frozen checks count as not executed. |
-| `1` | At least one check failed, including a missing executable and a rule that threw. |
+| `1` | At least one check failed, including a missing executable, a rule that threw or a blind-spot budget overrun. |
 | `2` | Invalid invocation, invalid registry or an unavailable diff input such as missing `git`. |
 
 A missing tool is a failed check, never a skip and never a pass. A rule that
@@ -88,9 +98,10 @@ throws is exit `1`, never `0`.
 
 ## Output
 
-Normal mode prints `PASS`, `FAIL` or `FROZEN` per check, then a summary. A
-failure prints the check id, the exact command, a bounded tail of that
-command's combined output, and the summary. Output is never unbounded.
+Normal mode prints `PASS`, `FAIL` or `FROZEN` per check, a `WARN` line whenever
+a rule reports blind spots, then a summary. A failure prints the check id, the
+exact command, a bounded tail of that command's combined output, and the
+summary. Output is never unbounded.
 
 `--json` prints exactly one JSON object on stdout:
 
@@ -98,7 +109,13 @@ command's combined output, and the summary. Output is never unbounded.
 {
   "ok": true,
   "checks": [
-    { "id": "rust-fmt", "status": "passed", "durationMs": 412, "exitCode": 0 }
+    {
+      "id": "rust-fmt",
+      "status": "passed",
+      "durationMs": 412,
+      "exitCode": 0,
+      "blindSpots": 0
+    }
   ]
 }
 ```
@@ -106,7 +123,8 @@ command's combined output, and the summary. Output is never unbounded.
 `status` is `passed`, `failed` or `frozen`. `exitCode` is the spawned process
 exit code for a command check and `0` or `1` for a rule check; it is `null` only
 for a frozen check, a missing executable and a rule module that cannot be called.
-Everything that is not the report goes to stderr.
+`blindSpots` is the integer blind-spot count reported by the check (`0` for
+commands and frozen entries). Everything that is not the report goes to stderr.
 
 ## Diff scope and environment
 
@@ -116,9 +134,10 @@ With `--diff`, the changed-file set is the union of:
   `--diff-base`;
 - `git ls-files --others --exclude-standard`, so untracked files are included.
 
-Paths are repo-relative, deduplicated and sorted. A git failure or a missing
-git executable exits 2. An empty set is valid: diff-scoped checks receive an
-empty array and produce zero findings, while a whole-repository run passes
+Paths are repo-relative, deduplicated and sorted, with `core.quotepath=false`
+so non-ASCII filenames are never octal-escaped. A git failure or a missing git
+executable exits 2. An empty set is valid: diff-scoped checks receive an empty
+array and produce zero findings, while a whole-repository run passes
 `changedFiles: null` to rules and never the empty array.
 
 Entries with `"diff": true` receive the set in `BRAID_VERIFY_CHANGED_FILES` as
@@ -130,35 +149,60 @@ the variable. A check must be marked `diff` before it may rely on it.
 `frozen_until` compares against the current UTC date as `YYYY-MM-DD`.
 `frozen_until` equal to today still skips the check; the previous day no longer
 does. A frozen check is reported, contributes status `frozen` in JSON, and its
-command is never spawned and its rule module is never imported. Freezing is an
-escape hatch for a known-broken check, not a pass: the metadata gate rejects an
-expired freeze.
+command is never spawned and its rule module is never imported. Freezing is a
+bounded escape hatch for a known-broken check, not a pass: `frozen_until` may
+be set at most 30 days ahead, must be accompanied by `freeze_reason` and a
+valid `freeze_owner`, and an expired freeze fails the metadata gate.
 
-## Metadata validation
+## Metadata and wiring validation
 
 `node scripts/check-registry.js [--today YYYY-MM-DD]` validates
-`checks/registry.json`, the fixture directories under `checks/fixtures/` and
-`.github/workflows/ci.yml` without running any check. `--today` supplies the
-UTC comparison date and defaults to the current UTC date.
+`checks/registry.json`, `checks/required.json`, the fixture directories under
+`checks/fixtures/`, the unit test files under `checks/tests/`, `package.json`,
+`.githooks/pre-commit`, `.github/workflows/ci.yml` and
+`.github/workflows/verify-canary.yml` without running any check. `--today`
+supplies the UTC comparison date and defaults to the current UTC date.
 
-It rejects:
+`checks/required.json` pins the baseline gate contract:
 
-- a missing `id`, `kind`, `tier`, `covers`, `blind`, `owner`, `invariant` or
-  `review_by` field, and a malformed command or module;
-- a duplicate check identifier;
-- a `review_by` or `frozen_until` value that is not a valid `YYYY-MM-DD` date,
-  or that falls before the supplied UTC today;
+- `allowed_owners` — canonical owner vocabulary (`backend`, `frontend`,
+  `documentation`).
+- `required_unit_tests` — required `*.test.js` files under `checks/tests/`.
+- `required_checks` — required check identities (`id`, `kind`, `tier`, and the
+  exact `command` array or `module` path) that cannot be silently deleted,
+  demoted or swapped for no-ops.
+
+`check-registry.js` rejects:
+
+- a missing required metadata field, an unknown `owner`, a malformed command or
+  module, a duplicate check identifier or an invalid `max_blind_spots`;
+- a `review_by` date that is invalid, already past or more than 365 days ahead;
+- a `frozen_until` date that is invalid, already past or more than 30 days
+  ahead, or a freeze missing `freeze_reason` or an allowed `freeze_owner`;
+- any missing required check or any mismatch in its `kind`, `tier`, `command`
+  or `module` against `checks/required.json`, or any missing file in
+  `required_unit_tests`;
 - a command or rule module that re-enters `scripts/verify.js` or `pnpm verify`;
 - a fixture directory with no registered check, and a rule check with no
   fixture directory;
-- CI text without exactly one `run: pnpm verify` step, or with any other direct
-  gate command such as `cargo test|clippy|fmt`,
-  `pnpm test|build|typecheck|lint`, `biome`, `scripts/verify-*`,
-  `node scripts/verify.js` or `node --test`.
+- `package.json` scripts drifting from the canonical `verify`, `verify:fast`,
+  `verify:diff` and `hooks:install` definitions;
+- `.githooks/pre-commit` missing an active (non-comment) `pnpm verify:fast`
+  invocation or lacking executable permissions;
+- `.github/workflows/ci.yml` missing `push`, `pull_request` or `merge_group`
+  triggers, missing `clippy`/`rustfmt` in `dtolnay/rust-toolchain`, referencing
+  local composite actions or local reusable workflows, containing anything other
+  than one `run: pnpm verify` step, setting `continue-on-error`, `if`, `shell`
+  or `working-directory` on the gate job or step, or running any other direct
+  gate command;
+- `.github/workflows/verify-canary.yml` missing required triggers, depending on
+  `pnpm verify` or `scripts/verify.js`, bypassing via `continue-on-error`/`if`/
+  local actions, or omitting direct execution of `cargo test`, `biome`,
+  `check-registry.js`, `check-suite.js` and `node --test`.
 
-Every problem prints one line naming the check id (or `registry`) and the field.
-Exit `0` is clean, `1` reports at least one metadata problem and `2` marks an
-invalid invocation.
+Every problem prints one line naming the check id (or `registry` / `required`)
+and the field. Exit `0` is clean, `1` reports at least one metadata or wiring
+problem and `2` marks an invalid invocation.
 
 ## Fixture self-tests
 
@@ -199,6 +243,10 @@ the check. A frozen check is reported `FROZEN` and its cases are not run. A
 malformed `cases.json` or an unknown fixture directory also fails with a clear
 line.
 
+`protocol-drift` carries a fixture under `checks/fixtures/protocol-drift/cases.json`
+that invokes `bash scripts/verify-protocol-ts.sh --check-dir <dir>` to verify
+both a matching generated directory and a tampered `domain.d.ts`.
+
 ## Incident corpus
 
 `checks/incidents/<date>-<slug>/case.json` records an escaped defect and the
@@ -214,11 +262,12 @@ check that must catch it:
 }
 ```
 
-The suite materializes the files, runs the target check the same way as a
-fixture case and requires every listed finding code to appear with the expected
-multiplicity. A missing finding fails with a line naming the check and the
-incident. A frozen target check is reported as frozen and does not fail the
-suite. See `checks/incidents/README.md` for when to record one.
+An incident may target either a rule check (`expect.findings`) or a command
+check (`expect.exit`, which must be a non-zero integer), or both. The suite
+materializes the files, runs the target check the same way as a fixture case
+and verifies every declared expectation. A frozen target check is reported as
+frozen and does not fail the suite. See `checks/incidents/README.md` for the
+full format and policy.
 
 The suite exits `0` when every executed case, rule direction and incident
 matches and `1` on any mismatch, malformed input or unknown check; it always
@@ -227,10 +276,12 @@ prints a final summary.
 ## Native IPC command registry rule
 
 `tauri-command-registry` is a diff-scoped rule over the desktop shell's native
-IPC surface. It collects `#[tauri::command]` functions from
-`src-tauri/src/**/*.rs`, `tauri::generate_handler![...]` entries from
-`src-tauri/src/lib.rs` and literal `invoke("name")` or `invoke<T>("name")` call
-sites from `src/**/*.ts` and `src/**/*.tsx`, then reports:
+IPC surface with `max_blind_spots: 0`. It strips Rust comments and string
+literals before collecting `#[tauri::command]` functions from
+`src-tauri/src/**/*.rs` and `tauri::generate_handler![...]` entries from
+`src-tauri/src/lib.rs`, scans `src/**/*.ts`, `src/**/*.tsx`, `src/**/*.js` and
+`src/**/*.jsx` for literal `invoke("name")`, `invoke<T>("name")` and
+`__TAURI_INTERNALS__.invoke("name")` call sites, and reports:
 
 | Code | Meaning |
 | --- | --- |
@@ -238,21 +289,59 @@ sites from `src/**/*.ts` and `src/**/*.tsx`, then reports:
 | `unregistered-command` | A command function is absent from `tauri::generate_handler!`. |
 | `orphan-registration` | A handler entry has no command function. |
 
-A dynamic first argument, an `invoke` call whose argument cannot be proven to
-be a string literal, commands produced by macros, macro-generated registrations
-and item forms the attribute-to-`fn` scan does not recognize, such as a
-block-comment separator or `const fn`, are blind spots, never findings. Findings
-are ordered by path, line and code.
+In diff mode (`changedFiles` is an array), findings are filtered to changed
+files plus cross-file `unregistered-command` findings for commands invoked from
+a changed frontend file, so adding a call to an unregistered Rust command is
+caught even when `src-tauri/` was untouched. An empty `changedFiles` array
+yields zero findings.
 
-With `changedFiles: null` the rule scans the whole repository. An array,
-including an empty one, restricts findings to those repo-relative paths after
-every finding is computed, so an empty array yields zero findings. The rule
-throws when a discovered file cannot be read, and a throw is a failed check,
-never a pass.
+Dynamic first arguments (variables, expressions or non-static templates) and
+indirect `invoke` alias bindings (`const run = invoke`, `import { invoke as fn }`,
+`const run = window.__TAURI_INTERNALS__.invoke`) are reported as `blindSpots`.
+Because `tauri-command-registry` sets `max_blind_spots: 0`, any unresolvable
+call or alias fails the check instead of silently bypassing it. Commands
+generated by macros or `const fn` items remain declared blind spots of the
+lexical scanner.
 
 Its fixture is `checks/fixtures/tauri-command-registry/cases.json` and the
 recorded escaped defect is
 `checks/incidents/2026-11-26-native-ipc-registration/case.json`.
+
+## Suppression governance rule
+
+`suppressions` (`checks/rules/suppressions.js`) audits lint suppressions,
+typechecker ignores, skipped or ignored tests and `biome.json` exclusion globs
+against the budgeted allowlist in `checks/suppressions.json`. It always runs
+across the whole repository (`diff: false`, `max_blind_spots: 0`) so expired
+budgets or newly added suppressions cannot hide behind a narrow diff.
+
+It scans `crates`, `src-tauri/src`, `src-tauri/tests`, `src`, `packages`,
+`scripts` and `checks/rules` (excluding `checks/fixtures`, `checks/incidents`
+and `checks/tests` which store test literals) for:
+
+- `rust-allow` (`#[allow(...)]` / `#![allow(...)]`) and `rust-ignore` (`#[ignore]`);
+- `biome-ignore`, `ts-ignore` and `ts-expect-error` comments;
+- `js-skip` and `js-todo` test modifiers (`test.skip`, `it.skip`, `describe.skip`,
+  `test.todo`, `it.todo`, `describe.todo`);
+- `biome.json` `files.includes` negation globs against `biome_excludes`.
+
+Every entry in `checks/suppressions.json` declares `path`, `kind`, `max_count`,
+`owner`, `reason` and `expires_on`. Unlisted suppressions, count overruns,
+expired entries and unapproved `biome.json` exclusions all fail the check.
+
+## Test inventory baseline guard
+
+`scripts/check-test-inventory.js` enforces the minimums and ceilings declared
+in `checks/test-manifest.json` so tests, fixtures and incidents cannot be
+silently deleted or converted into ignored/pending stubs:
+
+- `test-inventory-fast` (`--fast`, fast tier) verifies that every file in
+  `check_unit_test_files` exists under `checks/tests/`, each fixture directory
+  meets its `min_cases` floor, and `checks/incidents/` meets `min_incidents`.
+- `test-inventory` (full tier) runs the static checks above and additionally
+  queries live `cargo test -- --list` (workspace and `src-tauri`) and Vitest
+  JSON reports (root workbench and `@braid/client-runtime`) against `min_total`,
+  `max_ignored` and `max_pending`.
 
 ## Documentation surface check
 
@@ -275,52 +364,73 @@ failure naming that document. Otherwise it prints a summary and exits `0`. The
 exported `checkDocumentationSurface(documents)` applies the same rules to
 supplied text, so the unit tests never depend on the real files.
 
-## Architecture check root
+## Architecture and protocol check roots
 
-`bash scripts/verify-arch-boundaries.sh [--strict-final] [--root <dir>]`
-validates the repository by default. `--root <dir>` validates the given
-directory instead, which lets a fixture exercise the real script against a
-synthetic tree; it is mutually exclusive with `--strict-final`. An unknown
-argument or a missing `--root` value exits `2`.
+- `bash scripts/verify-arch-boundaries.sh [--strict-final] [--root <dir>]`
+  validates the repository by default. `--root <dir>` validates the given
+  directory instead, which lets a fixture exercise the real script against a
+  synthetic tree; it is mutually exclusive with `--strict-final`. An unknown
+  argument or a missing `--root` value exits `2`.
+- `bash scripts/verify-protocol-ts.sh [--check-dir <dir>]` runs `export-ts --check`
+  and, when `--check-dir` (or `--fixture-dir`) is given, compares the six
+  generated binding files against that directory instead of running the
+  workspace typecheck.
 
 ## Layout
 
 ```text
+.github/
+  CODEOWNERS                 review ownership over gate, rules, hooks and toolchain files
+  workflows/ci.yml           authoritative single-step pnpm verify workflow
+  workflows/verify-canary.yml independent canary bypassing scripts/verify.js
+.githooks/
+  pre-commit                 opt-in hook invoking pnpm verify:fast
 checks/
   registry.json              registered checks and their metadata
+  required.json              locked required check identities, owners and unit tests
+  suppressions.json          budgeted allowlist for lint/test suppressions and Biome excludes
+  test-manifest.json         minimum test, fixture and incident counts plus ignored/pending caps
   README.md                  this document
-  tests/                     Node unit and behavior tests for the runner, diff scope and metadata validator
+  tests/                     Node unit and behavior tests for runner, rules and guards
   fixtures/<check-id>/cases.json   per-check good and bad cases (self-test suite)
   incidents/<date>-<slug>/case.json  escaped defects the checks must catch
   incidents/README.md        incident format and recording policy
-  rules/<name>.js            diff-aware rule modules
+  rules/<name>.js            rule modules (tauri-command-registry, suppressions)
 scripts/
   verify.js                  the runner
-  check-registry.js          registry, fixture and CI metadata validator
+  check-registry.js          registry, required-manifest, hook and workflow validator
   check-suite.js             fixture and incident self-test suite
   check-docs.js              documentation surface check
+  check-test-inventory.js    static and live test inventory baseline guard
+  verify-arch-boundaries.sh  layering and dependency boundary check
+  verify-protocol-ts.sh      protocol regeneration and drift check
   lib/changed.js             pure changed-file helpers
   lib/output.js              pure output-bounding helpers
 ```
 
 Fixtures and incidents are consumed by the self-test suite. Every active rule
 needs a case that must find a violation and a case that must stay clean. The
-fast tier registers `check-registry`, `check-suite`, `check-unit-tests` and
-`check-docs`, so `pnpm verify:fast` validates the check library itself and the
-documents that describe it.
+fast tier registers `check-registry`, `check-suite`, `check-unit-tests`,
+`check-docs`, `tauri-command-registry`, `suppressions` and
+`test-inventory-fast`, so `pnpm verify:fast` validates the check library itself
+and the documents that describe it.
 
 ## Adding a check
 
-1. Add an entry to `checks/registry.json` with every required field. Use an
-   existing command when possible; the runner owns sequencing, not tool logic.
-2. Keep fast-tier work cheap. Put tests, builds, Clippy and protocol
+1. Add an entry to `checks/registry.json` with every required field and an
+   owner listed in `checks/required.json` `allowed_owners`. Use an existing
+   command when possible; the runner owns sequencing, not tool logic.
+2. Pin the new check's `id`, `kind`, `tier` and `command`/`module` in
+   `checks/required.json` so it cannot be silently dropped or weakened.
+3. Keep fast-tier work cheap. Put tests, builds, Clippy and protocol
    regeneration in the full tier.
-3. Declare the blind spot honestly. A broad claim that cannot fail is worse
-   than a narrow check with a named gap.
-4. Add a fixture with a failing and a passing case for a new rule, and for a
-   command check when the command accepts an isolated root.
-5. Set `review_by` no further out than the next annual review.
-6. Run `pnpm verify:fast` and `pnpm verify`.
+4. Declare the blind spot honestly, and set `max_blind_spots` on rule checks
+   whose unresolvable patterns should fail closed.
+5. Add a fixture with a failing and a passing case for a new rule, and for a
+   command check when the command accepts an isolated root; update
+   `checks/test-manifest.json` if fixture counts or test suites grow.
+6. Set `review_by` no further out than 365 days from today.
+7. Run `pnpm verify:fast` and `pnpm verify`.
 
 Never register `scripts/verify.js`, `pnpm verify`, `pnpm verify:fast` or
 `pnpm verify:diff` as a check command; the runner rejects recursive
@@ -337,14 +447,23 @@ pnpm hooks:install    # git config core.hooksPath .githooks
 Installation is explicit and opt-in; the hook is not installed automatically.
 CI remains authoritative.
 
-## CI
+## CI, canary and ownership
 
-`.github/workflows/ci.yml` runs exactly one gate step, `pnpm verify`, after
-checkout, pnpm and Node setup, `pnpm install --frozen-lockfile`, the desktop
-system libraries, the Rust toolchain setup and the Rust cache. It triggers on
-push, pull request and merge queue, uses a concurrency group and a job timeout.
-Do not add a second direct invocation of an underlying gate command; register
-the check instead.
+- `.github/workflows/ci.yml` runs exactly one gate step, `pnpm verify`, after
+  checkout, pnpm and Node setup, `pnpm install --frozen-lockfile`, the desktop
+  system libraries, the Rust toolchain setup and the Rust cache. It triggers on
+  push, pull request and merge queue, uses a concurrency group and a job
+  timeout. Do not add a second direct invocation of an underlying gate command;
+  register the check instead.
+- `.github/workflows/verify-canary.yml` runs independently on the same triggers
+  without invoking `pnpm verify` or `scripts/verify.js`. It executes
+  `cargo fmt --all -- --check`, `pnpm exec biome check .`,
+  `node scripts/check-registry.js`, `node scripts/check-suite.js`,
+  `node --test checks/tests` and `cargo test --locked` directly so a tampered
+  runner cannot hide a broken gate.
+- `.github/CODEOWNERS` assigns repository maintainer review over `checks/`,
+  `scripts/verify*`, `scripts/check-*`, `.github/`, `.githooks/`, `package.json`,
+  `pnpm-workspace.yaml`, `biome.json`, `Cargo.toml` and `rust-toolchain.toml`.
 
 ## Toolchain pin
 

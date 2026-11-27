@@ -297,9 +297,9 @@ speaks and stops retrying that host, while additive fields and unknown enum stri
 
 | Tool | Version | Why |
 | --- | --- | --- |
-| Rust | 1.91 or newer | workspace `rust-version`; edition 2024 |
+| Rust | 1.94 | pinned by `rust-toolchain.toml`; workspace MSRV 1.91, edition 2024 |
 | Node.js | 26 | matches CI |
-| pnpm | 10.15.0 | `packageManager` field; workspace catalog |
+| pnpm | 12.23.0 | `packageManager` field; workspace catalog |
 | `codex`, `claude` | any authenticated build | optional at runtime, required by the live suite |
 | Tauri CLI | 2.x | only for building or bundling the desktop shell |
 
@@ -404,16 +404,22 @@ pnpm hooks:install   # opt-in pre-commit hook that runs pnpm verify:fast
 ```
 
 Each registry entry declares its kind, tier, covered and uncovered failure classes, owner, invariant
-and a `review_by` date that the metadata gate enforces; `frozen_until` skips a known-broken check
-only until that date, and an expired freeze fails the gate. `scripts/check-registry.js` also rejects
-duplicate ids, commands that re-enter the gate, fixture directories without a registered check and
-any CI file that runs a gate command beside the single `pnpm verify` step. `scripts/check-suite.js`
-proves the checks themselves against the declarative fixtures under `checks/fixtures/` and the
-escaped defects under `checks/incidents/`. Diff-aware checks receive the changed set from `HEAD` (or
-`--diff-base <ref>`) through `BRAID_VERIFY_CHANGED_FILES`, untracked files included, while a
-whole-repository run passes no set at all. `rust-toolchain.toml` pins Rust 1.94 with `clippy` and
-`rustfmt` so local and CI verdicts match. Installation of the hook is explicit, and CI remains
-authoritative.
+and a `review_by` date (at most 365 days ahead) enforced by the metadata gate; `frozen_until` skips
+a known-broken check for at most 30 days with an explicit `freeze_reason` and `freeze_owner`, and an
+expired freeze fails the gate. Anti-bypass guardrails keep the gate trustworthy: `checks/required.json`
+locks every required check's identity, tier and exact command/module alongside required unit tests and
+allowed owners; `checks/suppressions.json` budgets every lint suppression, ignored or skipped test and
+`biome.json` exclusion with expiration dates; `checks/test-manifest.json` pins minimum test, fixture
+and incident counts plus ignored/pending ceilings; rule blind spots surface as warnings and fail when
+exceeding `max_blind_spots`. `scripts/check-registry.js` validates these manifests, `package.json`
+gate scripts, `.githooks/pre-commit`, the single-step `.github/workflows/ci.yml` and the independent
+`.github/workflows/verify-canary.yml` (which executes core checks directly without `scripts/verify.js`),
+while `.github/CODEOWNERS` protects gate, rule, hook, workflow and toolchain files. `scripts/check-suite.js`
+proves the checks themselves against declarative fixtures under `checks/fixtures/` and escaped defects
+under `checks/incidents/`. Diff-aware checks receive the changed set from `HEAD` (or `--diff-base <ref>`)
+through `BRAID_VERIFY_CHANGED_FILES`, untracked files included, while a whole-repository run passes no
+set at all. `rust-toolchain.toml` pins Rust 1.94 with `clippy` and `rustfmt` so local and CI verdicts
+match. Installation of the hook is explicit, and CI remains authoritative.
 
 ## Rules that keep the layers sound
 

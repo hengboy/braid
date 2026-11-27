@@ -3,4 +3,4 @@
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-11-25-braid-v2-core-architecture.md
 2026-11-25-braid-v2-core-architecture.md: ca42751c04f484d5c0fd244947dc68b869e472aa
-2026-11-25-braid-v2-core-architecture.zh.md: 2c2769e113db8f399aa4595f85411f2b485525a3
+2026-11-25-braid-v2-core-architecture.zh.md: 7850787c36350cbb8ce80cfe9f15becddc6a61d9
