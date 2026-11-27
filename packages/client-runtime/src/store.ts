@@ -1,13 +1,20 @@
 import type {
+  ActionApproval,
   Activity,
   Approval,
+  AttachmentInfo,
+  CheckpointRecord,
   EventEnvelope,
   HostDescriptor,
   Project,
+  QueueReorderResult,
+  QuickActionsResponse,
+  RestoreMode,
   Thread,
   ThreadSubscribeResult,
   Turn,
   TurnHotSnapshot,
+  Workspace,
 } from "@braid/protocol-ts";
 import { createStore, type StoreApi } from "zustand/vanilla";
 
@@ -22,6 +29,45 @@ export type ThreadCheckpoint = {
   turn_id: string;
   checkpoint_id: string;
   progress_summary: string | null;
+};
+
+/** Restorable checkpoints of one thread plus its latest restore outcome. */
+export type ThreadCheckpointList = {
+  checkpoints: CheckpointRecord[];
+  last_restore?: {
+    mode: RestoreMode;
+    rolled_back_turn_ids: string[];
+    restored_turn_ids: string[];
+    checkpoint_id: string | null;
+  };
+};
+
+/** Persisted pane sizes of the resizable workbench, in percent. */
+export type LayoutPreferences = {
+  sidebarPercent?: number;
+  threadPercent?: number;
+};
+
+/** Persisted state of the collapsible review drawer. */
+export type DrawerPreferences = {
+  open?: boolean;
+  tab?: string;
+};
+
+/** Persisted diff presentation choices of the review drawer. */
+export type DiffPreferences = {
+  view?: "unified" | "split";
+  wrap?: boolean;
+};
+
+/**
+ * Non-sensitive display preferences. They never contain credentials, and the
+ * store drops any field it does not recognize before persisting.
+ */
+export type UiPreferences = {
+  layout?: LayoutPreferences;
+  drawer?: DrawerPreferences;
+  diff?: DiffPreferences;
 };
 
 /**
@@ -42,12 +88,22 @@ export type HostState = {
   hotByThread: Record<string, TurnHotSnapshot>;
   /** Highest committed `seq` observed per bare thread id. */
   lastSeqByThread: Record<string, number>;
+  workspacesByProject: Record<string, Workspace[]>;
+  checkpointsByThread: Record<string, ThreadCheckpointList>;
+  attachmentsByThread: Record<string, AttachmentInfo[]>;
+  quickActionsByWorkspace: Record<string, QuickActionsResponse>;
+  /** Bumped whenever the host reports that a workspace's actions changed. */
+  quickActionsVersionByWorkspace: Record<string, number>;
+  actionApprovalsByWorkspace: Record<string, ActionApproval[]>;
+  /** Bumped whenever the host reports file changes for a workspace. */
+  fileChangesVersionByWorkspace: Record<string, number>;
 };
 
 /** Root client state: per-host namespaces plus device-local preferences. */
 export type BraidState = {
   hosts: Record<HostId, HostState>;
   followUpBehavior: FollowUpBehavior;
+  preferences: UiPreferences;
 };
 
 /** Listener invoked when a host asks the client to re-subscribe a thread. */
@@ -69,6 +125,16 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     threadId: string,
     snapshot: ThreadSubscribeResult,
   ): void;
+  /** Applies a committed reorder result, keeping queue positions dense. */
+  applyQueueReorder(hostId: HostId, result: QueueReorderResult): void;
+  /** Caches one workspace's Quick Actions answer and pending approvals. */
+  setQuickActions(
+    hostId: HostId,
+    workspaceId: string,
+    value: QuickActionsResponse,
+  ): void;
+  /** Merges non-sensitive layout, drawer and diff preferences. */
+  setPreferences(patch: UiPreferences): void;
   setFollowUpBehavior(behavior: FollowUpBehavior): void;
   onResync(handler: ResyncHandler): () => void;
 };
@@ -102,7 +168,9 @@ function normalizeThreadKey(threadId: string): string {
     : threadId;
 }
 
-type StoredPreferences = { followUpBehavior?: FollowUpBehavior };
+type StoredPreferences = UiPreferences & {
+  followUpBehavior?: FollowUpBehavior;
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -110,6 +178,52 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isFollowUpBehavior(value: unknown): value is FollowUpBehavior {
   return value === "steer" || value === "queue";
+}
+
+function isPercent(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function readLayout(value: unknown): LayoutPreferences | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const layout: LayoutPreferences = {};
+  if (isPercent(value.sidebarPercent)) {
+    layout.sidebarPercent = value.sidebarPercent;
+  }
+  if (isPercent(value.threadPercent)) {
+    layout.threadPercent = value.threadPercent;
+  }
+  return Object.keys(layout).length > 0 ? layout : undefined;
+}
+
+function readDrawer(value: unknown): DrawerPreferences | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const drawer: DrawerPreferences = {};
+  if (typeof value.open === "boolean") {
+    drawer.open = value.open;
+  }
+  if (typeof value.tab === "string") {
+    drawer.tab = value.tab;
+  }
+  return Object.keys(drawer).length > 0 ? drawer : undefined;
+}
+
+function readDiff(value: unknown): DiffPreferences | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const diff: DiffPreferences = {};
+  if (value.view === "unified" || value.view === "split") {
+    diff.view = value.view;
+  }
+  if (typeof value.wrap === "boolean") {
+    diff.wrap = value.wrap;
+  }
+  return Object.keys(diff).length > 0 ? diff : undefined;
 }
 
 function getPreferencesStorage(): Storage | null {
@@ -123,6 +237,10 @@ function getPreferencesStorage(): Storage | null {
   }
 }
 
+/**
+ * Reads persisted preferences. Only recognized display fields survive, so a
+ * tampered or stale entry can never reintroduce credentials into the store.
+ */
 function readPreferences(): StoredPreferences {
   const storage = getPreferencesStorage();
   if (!storage) {
@@ -132,26 +250,69 @@ function readPreferences(): StoredPreferences {
   if (!raw) {
     return {};
   }
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (isRecord(parsed) && isFollowUpBehavior(parsed.followUpBehavior)) {
-      return { followUpBehavior: parsed.followUpBehavior };
-    }
+    parsed = JSON.parse(raw);
   } catch {
     return {};
   }
-  return {};
+  if (!isRecord(parsed)) {
+    return {};
+  }
+  const preferences: StoredPreferences = {};
+  if (isFollowUpBehavior(parsed.followUpBehavior)) {
+    preferences.followUpBehavior = parsed.followUpBehavior;
+  }
+  const layout = readLayout(parsed.layout);
+  if (layout) {
+    preferences.layout = layout;
+  }
+  const drawer = readDrawer(parsed.drawer);
+  if (drawer) {
+    preferences.drawer = drawer;
+  }
+  const diff = readDiff(parsed.diff);
+  if (diff) {
+    preferences.diff = diff;
+  }
+  return preferences;
 }
 
-function writePreferences(behavior: FollowUpBehavior): void {
+function writePreferences(preferences: StoredPreferences): void {
   const storage = getPreferencesStorage();
   if (!storage) {
     return;
   }
-  storage.setItem(
-    PREFERENCES_KEY,
-    JSON.stringify({ followUpBehavior: behavior }),
-  );
+  const serialized: StoredPreferences = {};
+  if (preferences.followUpBehavior) {
+    serialized.followUpBehavior = preferences.followUpBehavior;
+  }
+  if (preferences.layout) {
+    serialized.layout = preferences.layout;
+  }
+  if (preferences.drawer) {
+    serialized.drawer = preferences.drawer;
+  }
+  if (preferences.diff) {
+    serialized.diff = preferences.diff;
+  }
+  storage.setItem(PREFERENCES_KEY, JSON.stringify(serialized));
+}
+
+/** Merges a preference patch group by group, keeping untouched groups intact. */
+function mergePreferences(
+  current: UiPreferences,
+  patch: UiPreferences,
+): UiPreferences {
+  return {
+    layout: patch.layout
+      ? { ...current.layout, ...patch.layout }
+      : current.layout,
+    drawer: patch.drawer
+      ? { ...current.drawer, ...patch.drawer }
+      : current.drawer,
+    diff: patch.diff ? { ...current.diff, ...patch.diff } : current.diff,
+  };
 }
 
 function emptyHostState(): HostState {
@@ -166,6 +327,13 @@ function emptyHostState(): HostState {
     checkpointByThread: {},
     hotByThread: {},
     lastSeqByThread: {},
+    workspacesByProject: {},
+    checkpointsByThread: {},
+    attachmentsByThread: {},
+    quickActionsByWorkspace: {},
+    quickActionsVersionByWorkspace: {},
+    actionApprovalsByWorkspace: {},
+    fileChangesVersionByWorkspace: {},
   };
 }
 
@@ -240,6 +408,10 @@ function mergeThreadSnapshot(
     if (next) {
       pending.delete(existing.thread_id);
       threads.push(preferNewerThread(existing, next));
+      continue;
+    }
+    if (existing.project_id === "") {
+      // A queue placeholder carries no project; an authoritative listing wins.
       continue;
     }
     if (existing.project_id !== projectId) {
@@ -330,18 +502,241 @@ function withQueueState(
   for (const turnId of queuedTurnIds) {
     const turn = known.get(turnId);
     if (turn) {
-      queued.push(turn);
+      queued.push({ ...turn, queue_position: queued.length + 1 });
     }
   }
+  const knownThread = host.threads.find((item) => item.thread_id === threadId);
   return {
     ...host,
-    threads: host.threads.map((thread) =>
-      thread.thread_id === threadId
-        ? { ...thread, queue_held: queueHeld }
-        : thread,
-    ),
+    threads: knownThread
+      ? host.threads.map((thread) =>
+          thread.thread_id === threadId
+            ? { ...thread, queue_held: queueHeld }
+            : thread,
+        )
+      : [...host.threads, queuePlaceholder(threadId, queueHeld, queued[0])],
     queuedTurns: { ...host.queuedTurns, [threadId]: queued },
+    turnsByThread: {
+      ...host.turnsByThread,
+      [threadId]: mergeTurns(host, threadId, queued),
+    },
   };
+}
+
+/**
+ * Carries queue state for a thread whose own row has not arrived yet. A project
+ * id is never guessed, so the placeholder is recognizable and every thread
+ * listing replaces or drops it.
+ */
+function queuePlaceholder(
+  threadId: string,
+  queueHeld: boolean,
+  turn: Turn | undefined,
+): Thread {
+  return {
+    thread_id: threadId,
+    project_id: "",
+    workspace_id: "",
+    title: "",
+    status: "idle",
+    provider: turn?.provider ?? "",
+    provider_session_id: null,
+    model: turn?.model ?? "",
+    reasoning_effort: turn?.reasoning_effort ?? null,
+    permission_mode: "supervised",
+    interaction_mode: "normal",
+    queue_held: queueHeld,
+    last_event_seq: 0,
+    updated_at: 0,
+  };
+}
+
+/** Overlays freshly ordered queue rows onto the thread's known turn rows. */
+function mergeTurns(
+  host: HostState,
+  threadId: string,
+  ordered: Turn[],
+): Turn[] {
+  const existing = host.turnsByThread[threadId] ?? [];
+  const byId = new Map(ordered.map((turn) => [turn.turn_id, turn] as const));
+  const merged = existing.map((turn) => byId.get(turn.turn_id) ?? turn);
+  const known = new Set(existing.map((turn) => turn.turn_id));
+  for (const turn of ordered) {
+    if (!known.has(turn.turn_id)) {
+      merged.push(turn);
+    }
+  }
+  return merged;
+}
+
+function withQueueOrder(
+  host: HostState,
+  threadId: string,
+  ordered: Turn[],
+): HostState {
+  const known = new Map<string, Turn>();
+  for (const turn of host.turnsByThread[threadId] ?? []) {
+    known.set(turn.turn_id, turn);
+  }
+  for (const turn of host.queuedTurns[threadId] ?? []) {
+    known.set(turn.turn_id, turn);
+  }
+  // A reorder fixes ordering only, so concurrent content edits survive it.
+  const queued = ordered.map((incoming, index) => ({
+    ...(known.get(incoming.turn_id) ?? incoming),
+    queue_position: index + 1,
+  }));
+  return {
+    ...host,
+    queuedTurns: { ...host.queuedTurns, [threadId]: queued },
+    turnsByThread: {
+      ...host.turnsByThread,
+      [threadId]: mergeTurns(host, threadId, queued),
+    },
+  };
+}
+
+function withWorkspace(host: HostState, workspace: Workspace): HostState {
+  const projectId = workspace.project_id;
+  return {
+    ...host,
+    workspacesByProject: {
+      ...host.workspacesByProject,
+      [projectId]: upsertById(
+        host.workspacesByProject[projectId] ?? [],
+        workspace,
+        (item) => item.workspace_id,
+      ),
+    },
+  };
+}
+
+function latestCheckpointId(host: HostState, threadId: string): string | null {
+  const checkpoints = host.checkpointsByThread[threadId]?.checkpoints ?? [];
+  return checkpoints.length > 0
+    ? (checkpoints[checkpoints.length - 1]?.checkpoint_id ?? null)
+    : null;
+}
+
+function withCheckpoint(
+  host: HostState,
+  checkpoint: CheckpointRecord,
+): HostState {
+  const threadId = normalizeThreadKey(checkpoint.thread_id);
+  const current = host.checkpointsByThread[threadId];
+  return {
+    ...host,
+    checkpointsByThread: {
+      ...host.checkpointsByThread,
+      [threadId]: {
+        checkpoints: upsertById(
+          current?.checkpoints ?? [],
+          checkpoint,
+          (item) => item.checkpoint_id,
+        ),
+        last_restore: current?.last_restore,
+      },
+    },
+  };
+}
+
+/**
+ * Applies a committed restore: rolled-back turns are timestamped with the
+ * checkpoint they fell back to, restored turns lose their rollback marker, and
+ * the thread slice keeps the latest restore outcome for the timeline.
+ */
+function withRestore(
+  host: HostState,
+  threadId: string,
+  mode: RestoreMode,
+  rolledBackTurnIds: string[],
+  restoredTurnIds: string[],
+): HostState {
+  const checkpointId = latestCheckpointId(host, threadId);
+  const now = Date.now();
+  const rolledBack = new Set(rolledBackTurnIds);
+  const restored = new Set(restoredTurnIds);
+  const apply = (turn: Turn): Turn => {
+    if (rolledBack.has(turn.turn_id)) {
+      return {
+        ...turn,
+        rolled_back_at: now,
+        rolled_back_by_checkpoint_id: checkpointId,
+      };
+    }
+    if (restored.has(turn.turn_id)) {
+      return {
+        ...turn,
+        rolled_back_at: null,
+        rolled_back_by_checkpoint_id: null,
+      };
+    }
+    return turn;
+  };
+  const current = host.checkpointsByThread[threadId];
+  return {
+    ...host,
+    turnsByThread: {
+      ...host.turnsByThread,
+      [threadId]: (host.turnsByThread[threadId] ?? []).map(apply),
+    },
+    queuedTurns: {
+      ...host.queuedTurns,
+      [threadId]: (host.queuedTurns[threadId] ?? []).map(apply),
+    },
+    checkpointsByThread: {
+      ...host.checkpointsByThread,
+      [threadId]: {
+        checkpoints: current?.checkpoints ?? [],
+        last_restore: {
+          mode,
+          rolled_back_turn_ids: rolledBackTurnIds,
+          restored_turn_ids: restoredTurnIds,
+          checkpoint_id: checkpointId,
+        },
+      },
+    },
+  };
+}
+
+function withActionApproval(
+  host: HostState,
+  workspaceId: string,
+  approval: ActionApproval,
+): HostState {
+  return {
+    ...host,
+    actionApprovalsByWorkspace: {
+      ...host.actionApprovalsByWorkspace,
+      [workspaceId]: upsertById(
+        host.actionApprovalsByWorkspace[workspaceId] ?? [],
+        approval,
+        (item) => item.approval_id,
+      ),
+    },
+  };
+}
+
+function bumpVersion(
+  versions: Record<string, number>,
+  key: string,
+): Record<string, number> {
+  return { ...versions, [key]: (versions[key] ?? 0) + 1 };
+}
+
+function groupActionApprovals(
+  current: Record<string, ActionApproval[]>,
+  approvals: ActionApproval[],
+): Record<string, ActionApproval[]> {
+  const grouped: Record<string, ActionApproval[]> = { ...current };
+  for (const approval of approvals) {
+    grouped[approval.workspace_id] = upsertById(
+      grouped[approval.workspace_id] ?? [],
+      approval,
+      (item) => item.approval_id,
+    );
+  }
+  return grouped;
 }
 
 function applyHotDelta(
@@ -519,6 +914,38 @@ function reduceEvent(
         ? withThread(applied, { ...thread, status: "auth_required" })
         : applied;
     }
+    case "workspace_updated":
+      return withWorkspace(applied, event.workspace);
+    case "workspace_files_changed":
+      return {
+        ...applied,
+        fileChangesVersionByWorkspace: bumpVersion(
+          applied.fileChangesVersionByWorkspace,
+          event.workspace_id,
+        ),
+      };
+    case "checkpoint_created":
+      return withCheckpoint(applied, event.checkpoint);
+    case "checkpoint_restored":
+      return withRestore(
+        applied,
+        normalizeThreadKey(event.thread_id),
+        event.restore_mode,
+        event.rolled_back_turn_ids,
+        event.restored_turn_ids,
+      );
+    case "action_approval_requested":
+    case "action_approval_resolved":
+      return withActionApproval(applied, event.workspace_id, event.approval);
+    case "quick_actions_updated":
+      // The cached answer stays readable while its version marks it stale.
+      return {
+        ...applied,
+        quickActionsVersionByWorkspace: bumpVersion(
+          applied.quickActionsVersionByWorkspace,
+          event.workspace_id,
+        ),
+      };
     default:
       return applied;
   }
@@ -560,6 +987,14 @@ function reduceSnapshot(
       ...next.approvalsByThread,
       [threadId]: snapshot.approvals,
     },
+    attachmentsByThread: {
+      ...next.attachmentsByThread,
+      [threadId]: snapshot.attachments ?? [],
+    },
+    actionApprovalsByWorkspace: groupActionApprovals(
+      next.actionApprovalsByWorkspace,
+      snapshot.action_approvals ?? [],
+    ),
     hotByThread,
     lastSeqByThread: {
       ...next.lastSeqByThread,
@@ -588,10 +1023,15 @@ export function createBraidStore(): BraidStoreApi {
     }
     return threads;
   };
-  const store = createStore<BraidState>()(() => ({
-    hosts: {},
-    followUpBehavior: readPreferences().followUpBehavior ?? "steer",
-  }));
+  const store = createStore<BraidState>()(() => {
+    const stored = readPreferences();
+    const { followUpBehavior, ...preferences } = stored;
+    return {
+      hosts: {},
+      followUpBehavior: followUpBehavior ?? "steer",
+      preferences,
+    };
+  });
 
   const updateHost = (
     hostId: HostId,
@@ -645,9 +1085,37 @@ export function createBraidStore(): BraidStoreApi {
     applySnapshot(hostId, threadId, snapshot) {
       updateHost(hostId, (host) => reduceSnapshot(host, threadId, snapshot));
     },
+    applyQueueReorder(hostId, result) {
+      const threadId = normalizeThreadKey(result.thread_id);
+      updateHost(hostId, (host) =>
+        withQueueOrder(host, threadId, result.queued_turns),
+      );
+    },
+    setQuickActions(hostId, workspaceId, value) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        quickActionsByWorkspace: {
+          ...host.quickActionsByWorkspace,
+          [workspaceId]: value,
+        },
+        actionApprovalsByWorkspace: {
+          ...host.actionApprovalsByWorkspace,
+          [workspaceId]: value.pending_approvals,
+        },
+      }));
+    },
+    setPreferences(patch) {
+      const preferences = mergePreferences(store.getState().preferences, patch);
+      store.setState({ preferences });
+      const { followUpBehavior } = store.getState();
+      writePreferences({ ...preferences, followUpBehavior });
+    },
     setFollowUpBehavior(behavior) {
       store.setState({ followUpBehavior: behavior });
-      writePreferences(behavior);
+      writePreferences({
+        ...store.getState().preferences,
+        followUpBehavior: behavior,
+      });
     },
     onResync(handler) {
       resyncHandlers.add(handler);

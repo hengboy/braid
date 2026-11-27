@@ -1,6 +1,15 @@
-import type { Project, Thread, Turn } from "@braid/protocol-ts";
+import type {
+  AttachmentInfo,
+  CheckpointRecord,
+  PaginatedDiffResponse,
+  Project,
+  QuickActionsResponse,
+  Thread,
+  Turn,
+  Workspace,
+} from "@braid/protocol-ts";
 import type { QueryKey } from "@tanstack/react-query";
-import type { HttpClient } from "./http-client";
+import type { DiffQueryParams, HttpClient } from "./http-client";
 import type { HostId } from "./store";
 
 /**
@@ -27,6 +36,30 @@ function requireClient(client: HttpClient | undefined): HttpClient {
     throw new Error("host-scoped queries require an HttpClient");
   }
   return client;
+}
+
+/** Appends optional scope segments so a narrower key never collides. */
+function scoped(
+  key: BraidQueryKey,
+  scope: Array<string | undefined>,
+): BraidQueryKey {
+  const segments = scope.filter(
+    (segment): segment is string => segment !== undefined,
+  );
+  return [key[0], key[1], ...key.slice(2), ...segments] as BraidQueryKey;
+}
+
+/** Prefix key of one host's list queries, narrowed by any supplied scope. */
+function listPrefix(
+  hostId: HostId,
+  domain: string,
+  ...scope: Array<string | undefined>
+): BraidQueryKey {
+  const segments = scope.filter(
+    (segment): segment is string => segment !== undefined,
+  );
+  const base: BraidQueryKey = [hostId, domain];
+  return segments.length === 0 ? base : scoped(base, ["list", ...segments]);
 }
 
 /** Project list queries for one host. */
@@ -61,5 +94,97 @@ export const turnKeys = {
   ): QueryDescriptor<Turn[]> =>
     descriptor([hostId, "turn", "list", threadId], async () =>
       requireClient(client).listTurns(threadId),
+    ),
+};
+
+/**
+ * Workspace queries of one host. Keys are scope prefixes so a project or a
+ * single workspace can be invalidated without touching its siblings.
+ */
+export const workspaceKeys = {
+  all: (
+    hostId: HostId,
+    projectId?: string,
+    workspaceId?: string,
+  ): BraidQueryKey => listPrefix(hostId, "workspace", projectId, workspaceId),
+  byProject: (
+    hostId: HostId,
+    projectId: string,
+    client?: HttpClient,
+  ): QueryDescriptor<Workspace[]> =>
+    descriptor([hostId, "workspace", "list", projectId], async () =>
+      requireClient(client).listWorkspaces(projectId),
+    ),
+};
+
+/** Paginated diff queries keyed by `(hostId, projectId, workspaceId)`. */
+export const diffKeys = {
+  all: (
+    hostId: HostId,
+    projectId?: string,
+    workspaceId?: string,
+  ): BraidQueryKey => listPrefix(hostId, "diff", projectId, workspaceId),
+  list: (
+    hostId: HostId,
+    projectId: string,
+    workspaceId?: string,
+    params: DiffQueryParams = {},
+    client?: HttpClient,
+  ): QueryDescriptor<PaginatedDiffResponse> =>
+    descriptor(
+      scoped([hostId, "diff", "list", projectId], [workspaceId]),
+      async () =>
+        requireClient(client).getDiff(projectId, {
+          ...params,
+          workspace_id: workspaceId ?? params.workspace_id,
+        }),
+    ),
+};
+
+/** Checkpoint list queries of one thread. */
+export const checkpointKeys = {
+  all: (hostId: HostId, threadId?: string): BraidQueryKey =>
+    listPrefix(hostId, "checkpoint", threadId),
+  list: (
+    hostId: HostId,
+    threadId: string,
+    client?: HttpClient,
+  ): QueryDescriptor<CheckpointRecord[]> =>
+    descriptor([hostId, "checkpoint", "list", threadId], async () =>
+      requireClient(client).listCheckpoints(threadId),
+    ),
+};
+
+/** Quick Actions of `(hostId, projectId, workspaceId)`. */
+export const quickActionKeys = {
+  all: (
+    hostId: HostId,
+    projectId?: string,
+    workspaceId?: string,
+  ): BraidQueryKey => listPrefix(hostId, "quick", projectId, workspaceId),
+  list: (
+    hostId: HostId,
+    projectId: string,
+    workspaceId?: string,
+    client?: HttpClient,
+  ): QueryDescriptor<QuickActionsResponse> =>
+    descriptor(
+      scoped([hostId, "quick", "list", projectId], [workspaceId]),
+      async () =>
+        requireClient(client).listQuickActions(projectId, workspaceId),
+    ),
+};
+
+/** Attachment list queries of one thread. */
+export const attachmentKeys = {
+  all: (hostId: HostId, threadId?: string): BraidQueryKey =>
+    listPrefix(hostId, "attachment", threadId),
+  list: (
+    hostId: HostId,
+    threadId: string,
+    client?: HttpClient,
+  ): QueryDescriptor<AttachmentInfo[]> =>
+    descriptor([hostId, "attachment", "list", threadId], async () =>
+      requireClient(client).listAttachments(threadId),
     ),
 };

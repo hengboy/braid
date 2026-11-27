@@ -1,18 +1,44 @@
 import type {
+  AttachmentInfo,
+  AttachmentsResponse,
   AuthTokenInfo,
+  CheckpointRecord,
+  CheckpointsResponse,
   CreateProjectRequest,
   ErrorBody,
   ErrorCode,
   HealthResponse,
   LogoutResponse,
+  PaginatedDiffResponse,
   PairRequest,
   PairResponse,
   Project,
+  PtyCreateRequest,
+  PtySessionInfo,
+  PtySessionsResponse,
+  QuickActionsResponse,
   Thread,
   Turn,
+  UpdateProjectRequest,
+  Workspace,
+  WorkspacesResponse,
 } from "@braid/protocol-ts";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+
+/** Query parameters accepted by the paginated diff endpoint. */
+export type DiffQueryParams = {
+  workspace_id?: string;
+  thread_id?: string;
+  base_ref?: string;
+  checkpoint_id?: string;
+  file_path?: string;
+  limit?: number;
+  cursor?: string;
+};
+
+/** Terminal dimensions requested when opening a PTY session. */
+export type PtySize = { cols?: number; rows?: number };
 
 export type HttpClientOptions = {
   baseUrl: string;
@@ -38,6 +64,20 @@ export class HttpError extends Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Serializes only the supplied parameters, keeping absent ones out of the URL. */
+function queryString(
+  params: Record<string, string | number | undefined>,
+): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) {
+      search.set(key, String(value));
+    }
+  }
+  const serialized = search.toString();
+  return serialized ? `?${serialized}` : "";
 }
 
 async function readErrorBody(
@@ -119,6 +159,126 @@ export class HttpClient {
     return this.send<Project>("POST", "/api/projects", request);
   }
 
+  updateProject(
+    projectId: string,
+    request: UpdateProjectRequest,
+  ): Promise<Project> {
+    return this.send<Project>(
+      "PATCH",
+      `/api/projects/${encodeURIComponent(projectId)}`,
+      request,
+    );
+  }
+
+  async listWorkspaces(projectId: string): Promise<Workspace[]> {
+    const response = await this.send<WorkspacesResponse>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/workspaces`,
+    );
+    return response.workspaces;
+  }
+
+  /** Paginated diff of one project, optionally scoped to a workspace or turn. */
+  getDiff(
+    projectId: string,
+    params: DiffQueryParams = {},
+  ): Promise<PaginatedDiffResponse> {
+    return this.send<PaginatedDiffResponse>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/diff${queryString(params)}`,
+    );
+  }
+
+  async listCheckpoints(threadId: string): Promise<CheckpointRecord[]> {
+    const response = await this.send<CheckpointsResponse>(
+      "GET",
+      `/api/threads/${encodeURIComponent(threadId)}/checkpoints`,
+    );
+    return response.checkpoints;
+  }
+
+  /**
+   * Quick Actions of one project. A workspace id scopes the answer to that
+   * workspace's checkout, which is how approvals and trust status are resolved.
+   */
+  listQuickActions(
+    projectId: string,
+    workspaceId?: string,
+  ): Promise<QuickActionsResponse> {
+    return this.send<QuickActionsResponse>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/quick-actions${queryString(
+        workspaceId === undefined ? {} : { workspace_id: workspaceId },
+      )}`,
+    );
+  }
+
+  async listAttachments(threadId: string): Promise<AttachmentInfo[]> {
+    const response = await this.send<AttachmentsResponse>(
+      "GET",
+      `/api/threads/${encodeURIComponent(threadId)}/attachments`,
+    );
+    return response.attachments;
+  }
+
+  async uploadAttachment(
+    threadId: string,
+    file: File,
+  ): Promise<AttachmentInfo> {
+    const form = new FormData();
+    form.append("thread_id", threadId);
+    form.append("file", file);
+    // The browser sets the multipart boundary, so no content type is declared.
+    const response = await this.fetchImpl(`${this.baseUrl}/api/attachments`, {
+      method: "POST",
+      headers: this.authHeaders(),
+      credentials: this.credentials(),
+      body: form,
+    });
+    if (!response.ok) {
+      throw new HttpError(response.status, await readErrorBody(response));
+    }
+    return (await response.json()) as AttachmentInfo;
+  }
+
+  /** Downloads attachment bytes with host credentials, so previews can render. */
+  getAttachment(attachmentId: string): Promise<Blob> {
+    return this.download(
+      `/api/attachments/${encodeURIComponent(attachmentId)}`,
+    );
+  }
+
+  async listPtySessions(workspaceId: string): Promise<PtySessionInfo[]> {
+    const response = await this.send<PtySessionsResponse>(
+      "GET",
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/pty`,
+    );
+    return response.sessions;
+  }
+
+  createPtySession(
+    workspaceId: string,
+    size: PtySize = {},
+  ): Promise<PtySessionInfo> {
+    const request: PtyCreateRequest = {
+      workspace_id: workspaceId,
+      cols: size.cols ?? null,
+      rows: size.rows ?? null,
+    };
+    return this.send<PtySessionInfo>(
+      "POST",
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/pty`,
+      request,
+    );
+  }
+
+  async closePtySession(sessionId: string): Promise<void> {
+    await this.send<void>(
+      "DELETE",
+      `/api/pty/${encodeURIComponent(sessionId)}`,
+    );
+  }
+
   async listThreads(projectId: string): Promise<Thread[]> {
     const response = await this.send<{ threads: Thread[] }>(
       "GET",
@@ -135,11 +295,28 @@ export class HttpClient {
     return response.turns;
   }
 
-  async getBlob(sha256: string): Promise<Blob> {
-    const response = await this.fetchImpl(
-      `${this.baseUrl}/api/blobs/${encodeURIComponent(sha256)}`,
-      this.init("GET"),
-    );
+  getBlob(sha256: string): Promise<Blob> {
+    return this.download(`/api/blobs/${encodeURIComponent(sha256)}`);
+  }
+
+  private authHeaders(): Record<string, string> {
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (this.token) {
+      headers.authorization = `Bearer ${this.token}`;
+    }
+    return headers;
+  }
+
+  private credentials(): RequestCredentials {
+    return this.token ? "omit" : "include";
+  }
+
+  private async download(path: string): Promise<Blob> {
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: "GET",
+      headers: this.authHeaders(),
+      credentials: this.credentials(),
+    });
     if (!response.ok) {
       throw new HttpError(response.status, await readErrorBody(response));
     }
@@ -147,17 +324,14 @@ export class HttpClient {
   }
 
   private init(method: string, body?: unknown): RequestInit {
-    const headers: Record<string, string> = { accept: "application/json" };
-    if (this.token) {
-      headers.authorization = `Bearer ${this.token}`;
-    }
+    const headers = this.authHeaders();
     if (body !== undefined) {
       headers["content-type"] = "application/json";
     }
     const init: RequestInit = {
       method,
       headers,
-      credentials: this.token ? "omit" : "include",
+      credentials: this.credentials(),
     };
     if (body !== undefined) {
       init.body = JSON.stringify(body);
