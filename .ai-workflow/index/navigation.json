@@ -29,7 +29,7 @@
       "id": "git-worktree",
       "path": "crates/braid-git",
       "owner_role": "backend",
-      "responsibility": "Isolated Git worktrees, temporary-index checkpoints, snapshot restore, working-tree diff and workspace file watching.",
+      "responsibility": "Digest-identified isolated Git worktrees, temporary-index checkpoints and index-clean restores, working-tree diff and workspace file watching.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -37,7 +37,7 @@
       "id": "pty-terminal",
       "path": "crates/braid-pty",
       "owner_role": "backend",
-      "responsibility": "Bounded terminal sessions for repository Quick Actions with frame coalescing and post-exit replay.",
+      "responsibility": "Bounded interactive and Quick Action terminal sessions with frame coalescing, post-exit replay and Unix process-group cleanup.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -45,7 +45,7 @@
       "id": "server",
       "path": "crates/braid-server",
       "owner_role": "backend",
-      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane, static hosting and auth enforcement.",
+      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane including workspace PTY listing, static hosting and auth enforcement.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -53,7 +53,7 @@
       "id": "cli",
       "path": "crates/braid-cli",
       "owner_role": "backend",
-      "responsibility": "Headless host binary with serve, pairing and device administration commands.",
+      "responsibility": "Headless host binary with serve, pairing and device administration commands that bridges workspace file changes to bound threads.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -61,7 +61,7 @@
       "id": "desktop-shell",
       "path": "src-tauri",
       "owner_role": "backend",
-      "responsibility": "Thin Tauri 2 window that runs the embedded host and exposes the native IPC surface.",
+      "responsibility": "Thin Tauri 2 window that runs the embedded host, bridges workspace file changes to bound threads and exposes the native IPC surface.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -69,7 +69,7 @@
       "id": "client-runtime",
       "path": "packages/client-runtime",
       "owner_role": "frontend",
-      "responsibility": "UI-free per-host state store, RPC client, HTTP client and query keys.",
+      "responsibility": "UI-free per-host state store with live thread, workspace, attachment and checkpoint projections, bare-DTO RPC client, HTTP client and query keys.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -77,7 +77,7 @@
       "id": "workbench-ui",
       "path": "src",
       "owner_role": "frontend",
-      "responsibility": "React workbench, feature views and the platform boundary between browser and desktop environments.",
+      "responsibility": "React workbench, feature views, on-demand Shiki diff highlighting and the platform boundary between browser and desktop environments.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -234,6 +234,18 @@
           "name": "OutboxWorker",
           "kind": "struct",
           "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/storage.rs",
+          "name": "Storage::get_project",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/storage.rs",
+          "name": "Storage::list_thread_ids_by_workspace",
+          "kind": "method",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -266,7 +278,7 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs, bounded hot state, the workspace trust ceiling and port traits for Git and terminal services.",
+      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs, bounded hot state, the workspace trust ceiling, port traits for Git and terminal services, and the project and workspace-thread lookups hosts use for checkpoint cleanup and file-change routing.",
       "read_scope": [
         "crates/braid-core/build.rs",
         "crates/braid-core/migrations/0001_initial_schema.sql",
@@ -371,7 +383,7 @@
     {
       "id": "git-worktree",
       "name": "Isolated worktrees, checkpoints and workspace Git services",
-      "aliases": ["git-worktree", "braid-git", "worktree-isolation", "checkpoint", "checkpoints", "rollback", "snapshot", "diff-service", "workspace-watcher"],
+      "aliases": ["git-worktree", "braid-git", "worktree-isolation", "worktree-identity", "checkpoint", "checkpoints", "checkpoint-restore", "rollback", "snapshot", "diff-service", "workspace-watcher", "workspace-files-changed"],
       "module_root": "git-worktree",
       "entries": ["crates/braid-git/src/lib.rs"],
       "symbols": [
@@ -417,7 +429,7 @@
       "depends_on": ["protocol", "core-runtime"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Creates and removes managed worktrees, captures and restores temporary-index checkpoints, computes paginated diffs and watches workspace files without writing host state into the repository.",
+      "responsibility": "Creates and removes digest-identified managed worktrees, captures temporary-index checkpoints, restores the working tree through a temporary index without writing `.git/index`, computes paginated diffs and watches workspace files without writing host state into the repository.",
       "read_scope": [
         "crates/braid-core/src/ports.rs",
         "crates/braid-git/src/checkpoint.rs",
@@ -435,7 +447,7 @@
     {
       "id": "pty-terminal",
       "name": "Quick Action terminal sessions",
-      "aliases": ["pty-terminal", "braid-pty", "pty", "terminal", "quick-action-runner", "terminal-session"],
+      "aliases": ["pty-terminal", "braid-pty", "pty", "terminal", "interactive-terminal", "quick-action-runner", "terminal-session", "process-group-cleanup"],
       "module_root": "pty-terminal",
       "entries": ["crates/braid-pty/src/lib.rs"],
       "symbols": [
@@ -469,7 +481,7 @@
       "depends_on": ["protocol", "core-runtime"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Runs repository Quick Actions in bounded terminal sessions, coalesces their output and retains a replay buffer after exit.",
+      "responsibility": "Runs bounded interactive and Quick Action terminal sessions, coalesces their output, retains a replay buffer after exit and reaps Unix child process groups on close or host shutdown.",
       "read_scope": [
         "crates/braid-core/src/ports.rs",
         "crates/braid-pty/src/coalescer.rs",
@@ -483,7 +495,7 @@
     {
       "id": "server",
       "name": "Axum control and data plane",
-      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api"],
+      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing"],
       "module_root": "server",
       "entries": ["crates/braid-server/src/lib.rs"],
       "symbols": [
@@ -532,7 +544,7 @@
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff and attachment channels, and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
+      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff and attachment channels, lists every retained workspace terminal session, and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
       "read_scope": [
         "crates/braid-server/src/api_attachments.rs",
         "crates/braid-server/src/api_auth.rs",
@@ -566,7 +578,7 @@
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal", "server"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Serves the host without a window and mints or revokes device credentials from the same data directory.",
+      "responsibility": "Serves the host without a window, bridges workspace file changes to every bound thread and mints or revokes device credentials from the same data directory.",
       "read_scope": [
         "crates/braid-cli/src/logging.rs",
         "crates/braid-cli/src/main.rs",
@@ -626,7 +638,7 @@
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal", "server"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, guards exit while a turn or terminal is live, loads the built workbench and exposes only native window, dialog and tray commands.",
+      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, bridges workspace file changes to bound threads, guards exit while a turn or terminal is live, loads the built workbench and exposes only native window, dialog and tray commands.",
       "read_scope": [
         "src-tauri/build.rs",
         "src-tauri/capabilities/default.json",
@@ -643,7 +655,7 @@
     {
       "id": "client-runtime",
       "name": "Frontend host state and transports",
-      "aliases": ["client-runtime", "frontend-runtime", "store", "rpc-client", "http-client", "pty-client"],
+      "aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "pty-client"],
       "module_root": "client-runtime",
       "entries": ["packages/client-runtime/src/index.ts"],
       "symbols": [
@@ -676,6 +688,12 @@
           "name": "projectKeys",
           "kind": "variable",
           "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/store.ts",
+          "name": "BraidStoreApi::addAttachment",
+          "kind": "method",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -689,7 +707,7 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Keeps per-host state isolated, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
+      "responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment and checkpoint events, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
       "read_scope": [
         "packages/client-runtime/src/http-client.ts",
         "packages/client-runtime/src/index.ts",
@@ -704,7 +722,7 @@
     {
       "id": "workbench-ui",
       "name": "React workbench and platform boundary",
-      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips"],
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating"],
       "module_root": "workbench-ui",
       "entries": ["src/main.tsx"],
       "symbols": [
@@ -774,7 +792,7 @@
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar and the review drawer, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar and the review drawer, gates file restoration on an exclusive active worktree, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
