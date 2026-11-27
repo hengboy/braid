@@ -2,4 +2,12 @@
 # Fast-tier verification for every commit. Install with `pnpm hooks:install`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# Strip Git hook-injected repo env vars so child checks and temp-dir fixtures never target this repo.
+while IFS= read -r git_var || [ -n "$git_var" ]; do
+  if [ -n "$git_var" ]; then
+    unset "$git_var"
+  fi
+done < <(git rev-parse --local-env-vars)
+
 pnpm verify:fast

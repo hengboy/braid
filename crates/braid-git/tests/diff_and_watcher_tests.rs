@@ -13,11 +13,14 @@ use braid_git::{
 };
 use braid_protocol::domain::CheckpointKind;
 use braid_protocol::error::ErrorCode;
+use tokio::sync::Mutex;
 use tokio::sync::broadcast::Receiver;
 use tokio::time::timeout;
 
-const DEBOUNCE_WAIT: Duration = Duration::from_millis(800);
-const EVENT_WAIT: Duration = Duration::from_secs(3);
+const DEBOUNCE_WAIT: Duration = Duration::from_millis(900);
+const EVENT_WAIT: Duration = Duration::from_secs(10);
+
+static WATCHER_SERIAL: Mutex<()> = Mutex::const_new(());
 
 fn nanos() -> u128 {
     SystemTime::now()
@@ -355,12 +358,15 @@ fn touch_src(repo: &Repo, name: &str) {
 
 #[tokio::test]
 async fn watcher_evicts_lru_protects_touched_and_stops_on_unwatch() {
+    let _guard = WATCHER_SERIAL.lock().await;
     let first = Repo::init("watch-1");
     let second = Repo::init("watch-2");
     let third = Repo::init("watch-3");
+    for repo in [&first, &second, &third] {
+        std::fs::create_dir_all(repo.root.join("src")).expect("create src dir");
+    }
     let watcher = WorkspaceWatcher::new(WorkspaceWatcherConfig { max_watchers: 2 });
     let mut rx = watcher.subscribe();
-    while rx.try_recv().is_ok() {}
 
     watcher.watch("ws-1", &first.root).await.expect("watch 1");
     watcher.watch("ws-2", &second.root).await.expect("watch 2");
@@ -391,19 +397,20 @@ async fn watcher_evicts_lru_protects_touched_and_stops_on_unwatch() {
 
 #[tokio::test]
 async fn watcher_debounces_src_and_ignores_known_directories() {
+    let _guard = WATCHER_SERIAL.lock().await;
     let repo = Repo::init("watch-filter");
+    std::fs::create_dir_all(repo.root.join("src")).expect("create src dir");
     let watcher = WorkspaceWatcher::new(WorkspaceWatcherConfig { max_watchers: 2 });
     let mut rx = watcher.subscribe();
     watcher
         .watch("ws-filter", &repo.root)
         .await
         .expect("watch filtered repo");
-    while rx.try_recv().is_ok() {}
 
     for dir in ["node_modules", "target", "dist", ".venv", ".git/objects"] {
         repo.write_at(&repo.root, &format!("{dir}/artifact.txt"), "noise\n");
-        expect_silence(&mut rx).await;
     }
+    expect_silence(&mut rx).await;
 
     repo.write_at(&repo.root, "src/one.txt", "one\n");
     repo.write_at(&repo.root, "src/two.txt", "two\n");
@@ -413,6 +420,7 @@ async fn watcher_debounces_src_and_ignores_known_directories() {
 
 #[tokio::test]
 async fn watcher_attach_to_an_existing_tree_emits_nothing() {
+    let _guard = WATCHER_SERIAL.lock().await;
     let repo = Repo::init("watch-attach");
     repo.write_at(&repo.root, "src/existing.txt", "existing\n");
     repo.write_at(&repo.root, "docs/readme.md", "readme\n");

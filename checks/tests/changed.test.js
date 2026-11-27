@@ -33,13 +33,28 @@ function commandCheck(id, command, extra = {}) {
   };
 }
 
+function cleanGitEnv(extra = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_")) {
+      delete env[key];
+    }
+  }
+  return { ...env, ...extra };
+}
+
 function combined(result) {
   return `${result.stdout ?? ""}${result.stderr ?? ""}`;
 }
 
 function git(repo, ...args) {
-  const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+  const result = spawnSync("git", args, {
+    cwd: repo,
+    encoding: "utf8",
+    env: cleanGitEnv(),
+  });
   assert.equal(result.status, 0, `git ${args.join(" ")}: ${combined(result)}`);
+  return result.stdout.trim();
 }
 
 function fixture(t) {
@@ -102,7 +117,7 @@ function fixture(t) {
         {
           cwd: repo,
           encoding: "utf8",
-          env: { ...process.env, BRAID_VERIFY_MARKER: marker },
+          env: cleanGitEnv({ BRAID_VERIFY_MARKER: marker }),
         },
       );
       assert.equal(result.status, 0, combined(result));
@@ -210,5 +225,67 @@ test("diff scope preserves non-ASCII paths without quoting or octal escapes", (t
       stagedNonAscii,
       untrackedNonAscii,
     ].sort(),
+  );
+});
+
+test("temporary git fixture does not leak into outer repo under hook GIT_* env", (t) => {
+  const outerRepo = fs.mkdtempSync(path.join(os.tmpdir(), "braid-outer-git-"));
+  t.after(() => fs.rmSync(outerRepo, { recursive: true, force: true }));
+
+  git(outerRepo, "init", "-q");
+  git(outerRepo, "config", "user.email", "outer@example.invalid");
+  git(outerRepo, "config", "user.name", "Outer Repo");
+  fs.writeFileSync(path.join(outerRepo, "README.md"), "outer\n");
+  git(outerRepo, "add", "README.md");
+  git(
+    outerRepo,
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-q",
+    "-m",
+    "外层初始提交",
+  );
+  const headSha = git(outerRepo, "rev-parse", "HEAD");
+
+  // Clear NODE_TEST_CONTEXT so the nested node --test actually executes the child test.
+  const childEnv = cleanGitEnv({
+    GIT_DIR: path.join(outerRepo, ".git"),
+    GIT_INDEX_FILE: path.join(outerRepo, ".git", "index"),
+  });
+  delete childEnv.NODE_TEST_CONTEXT;
+
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--test",
+      "--test-name-pattern",
+      "^default diff scope includes unstaged and untracked files$",
+      "checks/tests/changed.test.js",
+    ],
+    {
+      cwd: sourceRoot,
+      encoding: "utf8",
+      env: childEnv,
+    },
+  );
+
+  const childOutput = combined(child);
+  assert.equal(child.status, 0, childOutput);
+  assert.match(childOutput, /pass 1/, childOutput);
+  assert.equal(
+    git(outerRepo, "config", "--local", "--get", "core.bare"),
+    "false",
+    "outer repo core.bare must stay false",
+  );
+  assert.notEqual(
+    git(outerRepo, "config", "--local", "--get", "user.email"),
+    "verify@example.invalid",
+    "outer repo user.email must not be overwritten by fixture",
+  );
+  assert.equal(
+    git(outerRepo, "rev-parse", "HEAD"),
+    headSha,
+    "outer repo HEAD SHA must stay unchanged",
   );
 });
