@@ -1,0 +1,579 @@
+//! Workspace terminal sessions driven through a platform PTY backend.
+//!
+//! A session owns one child process tree, its stdin, its resize handle and a bounded replay buffer.
+//! Output is coalesced into frames so a chatty child never pushes more than 64 KiB per frame and a
+//! stalled consumer never blocks the reader. Only a `running` session counts against the configured
+//! cap; an `exited` session keeps its replay buffer until it is closed, purged with its workspace,
+//! reaches its retention limit or is evicted by age.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use braid_core::ports::{PortError, QuickActionRunnerPort, QuickActionSpawnRequest};
+use braid_protocol::domain::QuickActionCommand;
+use braid_protocol::http::{PtySessionInfo, PtySessionStatus, PtySessionsResponse};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::coalescer::{OutputSink, coalesce, raw_channel};
+use crate::error::PtyError;
+
+/// Smallest accepted terminal width in cells.
+const MIN_COLS: u16 = 1;
+/// Largest accepted terminal width in cells.
+const MAX_COLS: u16 = 500;
+/// Smallest accepted terminal height in rows.
+const MIN_ROWS: u16 = 1;
+/// Largest accepted terminal height in rows.
+const MAX_ROWS: u16 = 200;
+/// Terminal size a Quick Action run and an omitted create default to.
+const DEFAULT_COLS: u16 = 80;
+const DEFAULT_ROWS: u16 = 24;
+/// Chunk size a session reader pulls from the terminal.
+const READ_CHUNK: usize = 8 * 1024;
+
+/// Retention policy for a [`PtyManager`].
+#[derive(Clone, Debug)]
+pub struct PtyManagerConfig {
+    /// Sessions allowed to be `running` at the same time, across every workspace.
+    pub max_sessions: usize,
+    /// How long an `exited` session keeps its replay buffer.
+    pub exited_ttl: Duration,
+    /// How many `exited` replay buffers survive, oldest evicted first.
+    pub exited_capacity: usize,
+}
+
+impl Default for PtyManagerConfig {
+    fn default() -> Self {
+        Self {
+            max_sessions: 8,
+            exited_ttl: Duration::from_secs(300),
+            exited_capacity: 32,
+        }
+    }
+}
+
+/// A live view of one session: retained backlog, future frames and the exit code once known.
+#[derive(Debug)]
+pub struct PtyAttachment {
+    /// Output produced before the attachment.
+    pub backlog: Vec<u8>,
+    /// Coalesced output produced after the attachment; closes once the child exits.
+    pub output: mpsc::Receiver<Vec<u8>>,
+    /// The child's exit code when the session already exited.
+    pub exit_code: Option<i32>,
+}
+
+/// Observable state of a session.
+#[derive(Clone, Copy, Debug)]
+struct SessionState {
+    status: PtySessionStatus,
+    exit_code: Option<i32>,
+    exited_at: Option<Instant>,
+}
+
+/// One terminal session and the handles that keep its child alive.
+struct PtySession {
+    id: String,
+    workspace_id: String,
+    seq: u64,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    sink: Arc<OutputSink>,
+    state: Mutex<SessionState>,
+}
+
+impl PtySession {
+    fn is_running(&self) -> bool {
+        lock(&self.state).status == PtySessionStatus::Running
+    }
+
+    fn info(&self) -> PtySessionInfo {
+        let state = lock(&self.state);
+        PtySessionInfo {
+            session_id: self.id.clone(),
+            status: state.status,
+            exit_code: state.exit_code,
+        }
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        lock(&self.state).exit_code
+    }
+
+    /// Record the child's exit, releasing the quota slot and closing the live attachment.
+    ///
+    /// The replay buffer stays intact so a late attach still receives the retained output.
+    fn mark_exited(&self, exit_code: Option<i32>) {
+        {
+            let mut state = lock(&self.state);
+            if state.status == PtySessionStatus::Running {
+                state.status = PtySessionStatus::Exited;
+                state.exit_code = exit_code;
+                state.exited_at = Some(Instant::now());
+            }
+        }
+        self.sink.unsubscribe();
+    }
+
+    fn expired(&self, now: Instant, ttl: Duration) -> bool {
+        match lock(&self.state).exited_at {
+            Some(exited_at) => now.saturating_duration_since(exited_at) >= ttl,
+            None => false,
+        }
+    }
+
+    /// Kill the child, close both terminal handles and mark the session exited.
+    fn terminate(&self) {
+        if let Some(killer) = lock(&self.killer).as_mut()
+            && let Err(error) = killer.kill()
+        {
+            tracing::debug!(session_id = %self.id, %error, "terminal child already gone");
+        }
+        lock(&self.killer).take();
+        lock(&self.writer).take();
+        lock(&self.master).take();
+        self.mark_exited(None);
+    }
+}
+
+/// Workspace terminal sessions with explicit `running` and `exited` states.
+pub struct PtyManager {
+    config: PtyManagerConfig,
+    sessions: Mutex<HashMap<String, Arc<PtySession>>>,
+    next_seq: AtomicU64,
+}
+
+impl PtyManager {
+    /// Build a manager with the given retention and concurrency policy.
+    pub fn new(config: PtyManagerConfig) -> Self {
+        Self {
+            config,
+            sessions: Mutex::new(HashMap::new()),
+            next_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Spawn a shell session in the workspace directory.
+    pub async fn create_session(
+        &self,
+        workspace_id: &str,
+        worktree_path: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<PtySessionInfo, PtyError> {
+        validate_size(cols, rows)?;
+        require_directory(worktree_path)?;
+        let mut builder = CommandBuilder::new(shell_program());
+        builder.cwd(worktree_path);
+        builder.env("TERM", "xterm-256color");
+        self.spawn(workspace_id, cols, rows, builder).await
+    }
+
+    /// Sessions the workspace currently owns, running and exited alike.
+    pub async fn list_sessions(&self, workspace_id: &str) -> PtySessionsResponse {
+        let mut sessions = lock(&self.sessions);
+        self.prune(&mut sessions);
+        let mut infos: Vec<(u64, PtySessionInfo)> = sessions
+            .values()
+            .filter(|session| session.workspace_id == workspace_id)
+            .map(|session| (session.seq, session.info()))
+            .collect();
+        infos.sort_by_key(|(seq, _)| *seq);
+        PtySessionsResponse {
+            sessions: infos.into_iter().map(|(_, info)| info).collect(),
+        }
+    }
+
+    /// Attach to a session, replaying its retained backlog first.
+    pub async fn attach(&self, session_id: &str) -> Result<PtyAttachment, PtyError> {
+        let session = self.session(session_id)?;
+        let output = session.sink.subscribe();
+        let mut exit_code = None;
+        if !session.is_running() {
+            session.sink.unsubscribe();
+            exit_code = session.exit_code();
+        }
+        Ok(PtyAttachment {
+            backlog: session.sink.backlog(),
+            output,
+            exit_code,
+        })
+    }
+
+    /// Write operator input to the child's terminal.
+    pub async fn write_input(&self, session_id: &str, input: &[u8]) -> Result<(), PtyError> {
+        let session = self.session(session_id)?;
+        if !session.is_running() {
+            return Err(PtyError::invalid_state(format!(
+                "session {session_id} has exited"
+            )));
+        }
+        let mut writer = lock(&session.writer);
+        let writer = writer
+            .as_mut()
+            .ok_or_else(|| PtyError::invalid_state(format!("session {session_id} is closed")))?;
+        writer
+            .write_all(input)
+            .and_then(|()| writer.flush())
+            .map_err(|error| {
+                PtyError::invalid_state(format!("write to session {session_id}: {error}"))
+            })
+    }
+
+    /// Resize the child's terminal.
+    pub async fn resize_session(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), PtyError> {
+        validate_size(cols, rows)?;
+        let session = self.session(session_id)?;
+        if !session.is_running() {
+            return Err(PtyError::invalid_state(format!(
+                "session {session_id} has exited"
+            )));
+        }
+        let master = lock(&session.master);
+        let master = master
+            .as_ref()
+            .ok_or_else(|| PtyError::invalid_state(format!("session {session_id} is closed")))?;
+        master.resize(size(cols, rows)).map_err(|error| {
+            PtyError::invalid_state(format!("resize session {session_id}: {error}"))
+        })
+    }
+
+    /// Terminate one session's child tree and forget it.
+    pub async fn close_session(&self, session_id: &str) -> Result<(), PtyError> {
+        let session = {
+            let mut sessions = lock(&self.sessions);
+            self.prune(&mut sessions);
+            sessions.remove(session_id)
+        };
+        let session = session.ok_or_else(|| unknown_session(session_id))?;
+        session.terminate();
+        tracing::debug!(session_id, "closed terminal session");
+        Ok(())
+    }
+
+    /// Terminate every child and clear the manager.
+    pub async fn shutdown(&self) {
+        let drained: Vec<Arc<PtySession>> = {
+            let mut sessions = lock(&self.sessions);
+            sessions.drain().map(|(_, session)| session).collect()
+        };
+        for session in drained {
+            session.terminate();
+        }
+    }
+
+    /// Run a workspace Quick Action and return its session identifier.
+    async fn spawn_action_session(
+        &self,
+        request: QuickActionSpawnRequest,
+    ) -> Result<String, PtyError> {
+        require_directory(&request.worktree_path)?;
+        let mut builder = CommandBuilder::new(shell_program());
+        builder.arg("-c");
+        builder.arg(action_script(&request.commands, &request.worktree_path));
+        builder.cwd(&request.worktree_path);
+        builder.env("TERM", "xterm-256color");
+        let info = self
+            .spawn(&request.workspace_id, DEFAULT_COLS, DEFAULT_ROWS, builder)
+            .await?;
+        tracing::debug!(
+            workspace_id = %request.workspace_id,
+            action_id = %request.action_id,
+            session_id = %info.session_id,
+            "started quick action session"
+        );
+        Ok(info.session_id)
+    }
+
+    /// Open a terminal, spawn the prepared command and start its reader, waiter and coalescer.
+    async fn spawn(
+        &self,
+        workspace_id: &str,
+        cols: u16,
+        rows: u16,
+        command: CommandBuilder,
+    ) -> Result<PtySessionInfo, PtyError> {
+        let mut sessions = lock(&self.sessions);
+        self.prune(&mut sessions);
+        let running = sessions
+            .values()
+            .filter(|session| session.is_running())
+            .count();
+        if running >= self.config.max_sessions {
+            return Err(PtyError::quota_exceeded(format!(
+                "{} running terminal sessions already reached the limit of {}",
+                running, self.config.max_sessions
+            )));
+        }
+
+        let pair = native_pty_system()
+            .openpty(size(cols, rows))
+            .map_err(|error| PtyError::internal(format!("open terminal: {error}")))?;
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|error| PtyError::internal(format!("spawn terminal command: {error}")))?;
+        drop(pair.slave);
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|error| PtyError::internal(format!("read terminal: {error}")))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|error| PtyError::internal(format!("write terminal: {error}")))?;
+
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let session = Arc::new(PtySession {
+            id: uuid_like_id(seq),
+            workspace_id: workspace_id.to_owned(),
+            seq,
+            master: Mutex::new(Some(pair.master)),
+            writer: Mutex::new(Some(writer)),
+            killer: Mutex::new(Some(child.clone_killer())),
+            sink: OutputSink::new(),
+            state: Mutex::new(SessionState {
+                status: PtySessionStatus::Running,
+                exit_code: None,
+                exited_at: None,
+            }),
+        });
+        let info = session.info();
+        sessions.insert(session.id.clone(), Arc::clone(&session));
+        drop(sessions);
+
+        let (raw_sender, raw_receiver) = raw_channel();
+        let reader_session = Arc::clone(&session);
+        std::thread::spawn(move || {
+            read_output(reader, raw_sender);
+        });
+
+        let (exit_sender, exit_receiver) = oneshot::channel();
+        std::thread::spawn(move || {
+            let mut child = child;
+            let code = match child.wait() {
+                Ok(status) => Some(status.exit_code() as i32),
+                Err(error) => {
+                    tracing::debug!(%error, "terminal child wait failed");
+                    None
+                }
+            };
+            let _ = exit_sender.send(code);
+        });
+
+        let sink = Arc::clone(&reader_session.sink);
+        tokio::spawn(async move {
+            coalesce(raw_receiver, sink).await;
+            let exit_code = exit_receiver.await.ok().flatten();
+            reader_session.mark_exited(exit_code);
+        });
+
+        Ok(info)
+    }
+
+    /// Look up a session after retiring expired replay buffers.
+    fn session(&self, session_id: &str) -> Result<Arc<PtySession>, PtyError> {
+        let mut sessions = lock(&self.sessions);
+        self.prune(&mut sessions);
+        sessions
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| unknown_session(session_id))
+    }
+
+    /// Retire expired replay buffers and keep the exited set within its capacity.
+    ///
+    /// The newest exited sessions survive; the oldest lose their buffers first.
+    fn prune(&self, sessions: &mut HashMap<String, Arc<PtySession>>) {
+        let now = Instant::now();
+        sessions.retain(|_, session| !session.expired(now, self.config.exited_ttl));
+
+        let mut exited: Vec<(u64, String)> = sessions
+            .values()
+            .filter(|session| !session.is_running())
+            .map(|session| (session.seq, session.id.clone()))
+            .collect();
+        if exited.len() <= self.config.exited_capacity {
+            return;
+        }
+        exited.sort_by_key(|(seq, _)| *seq);
+        let evicted = exited.len() - self.config.exited_capacity;
+        for (_, session_id) in exited.into_iter().take(evicted) {
+            if let Some(session) = sessions.remove(&session_id) {
+                session.terminate();
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl QuickActionRunnerPort for PtyManager {
+    async fn spawn_action(&self, request: QuickActionSpawnRequest) -> Result<String, PortError> {
+        self.spawn_action_session(request)
+            .await
+            .map_err(PortError::from)
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), PortError> {
+        PtyManager::close_session(self, session_id)
+            .await
+            .map_err(PortError::from)
+    }
+
+    async fn has_running_pty(&self, workspace_id: &str) -> Result<bool, PortError> {
+        let mut sessions = lock(&self.sessions);
+        self.prune(&mut sessions);
+        Ok(sessions
+            .values()
+            .any(|session| session.workspace_id == workspace_id && session.is_running()))
+    }
+
+    async fn purge_exited_for_workspace(&self, workspace_id: &str) -> Result<(), PortError> {
+        let mut sessions = lock(&self.sessions);
+        self.prune(&mut sessions);
+        let purged: Vec<Arc<PtySession>> = sessions
+            .values()
+            .filter(|session| session.workspace_id == workspace_id && !session.is_running())
+            .cloned()
+            .collect();
+        for session in purged {
+            sessions.remove(&session.id);
+            session.terminate();
+        }
+        Ok(())
+    }
+}
+
+/// Lock a mutex while treating a poisoned lock as still usable.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Reject a terminal size outside the accepted range.
+fn validate_size(cols: u16, rows: u16) -> Result<(), PtyError> {
+    if !(MIN_COLS..=MAX_COLS).contains(&cols) {
+        return Err(PtyError::validation(format!(
+            "terminal width {cols} is outside {MIN_COLS}..={MAX_COLS}"
+        )));
+    }
+    if !(MIN_ROWS..=MAX_ROWS).contains(&rows) {
+        return Err(PtyError::validation(format!(
+            "terminal height {rows} is outside {MIN_ROWS}..={MAX_ROWS}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_directory(path: &Path) -> Result<(), PtyError> {
+    if path.is_dir() {
+        Ok(())
+    } else {
+        Err(PtyError::validation(format!(
+            "workspace directory {} does not exist",
+            path.display()
+        )))
+    }
+}
+
+fn size(cols: u16, rows: u16) -> PtySize {
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn unknown_session(session_id: &str) -> PtyError {
+    PtyError::not_found(format!("terminal session {session_id} does not exist"))
+}
+
+/// The shell used for interactive sessions and Quick Actions.
+fn shell_program() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_owned())
+}
+
+/// A session identifier that is stable for the manager and unique per process run.
+fn uuid_like_id(seq: u64) -> String {
+    format!("pty-{:x}-{seq:x}", std::process::id())
+}
+
+/// Pump terminal output into the coalescer until the child closes the terminal.
+fn read_output(mut reader: Box<dyn Read + Send>, raw: std::sync::mpsc::SyncSender<Vec<u8>>) {
+    let mut buffer = vec![0u8; READ_CHUNK];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(read) => {
+                if raw.send(buffer[..read].to_vec()).is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+/// Build a shell script that runs every Quick Action command in order.
+fn action_script(commands: &[QuickActionCommand], worktree_path: &Path) -> String {
+    let mut script = String::from("set -e\n");
+    for command in commands {
+        let directory = resolve_directory(worktree_path, &command.cwd);
+        script.push_str(&format!("cd {} || exit 125\n", shell_quote(&directory)));
+        for (key, value) in &command.env {
+            script.push_str(&format!("export {key}={}\n", shell_quote(value)));
+        }
+        script.push_str(&shell_quote(&command.command));
+        for argument in &command.args {
+            script.push(' ');
+            script.push_str(&shell_quote(argument));
+        }
+        script.push('\n');
+    }
+    script.push_str("exit 0\n");
+    script
+}
+
+/// Resolve a command's configured directory against the workspace root.
+fn resolve_directory(worktree_path: &Path, cwd: &str) -> String {
+    let relative = Path::new(cwd.trim());
+    let resolved = if relative.as_os_str().is_empty() || relative == Path::new(".") {
+        worktree_path.to_path_buf()
+    } else if relative.is_absolute() {
+        relative.to_path_buf()
+    } else {
+        worktree_path.join(relative)
+    };
+    resolved.to_string_lossy().into_owned()
+}
+
+/// Quote one shell word so the script executes it literally.
+fn shell_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for character in value.chars() {
+        if character == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(character);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
