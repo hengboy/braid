@@ -1,0 +1,11 @@
+# Verification gate, rules, hooks and toolchain configuration
+checks/ @hengboy
+scripts/verify* @hengboy
+scripts/check-* @hengboy
+.github/ @hengboy
+.githooks/ @hengboy
+package.json @hengboy
+pnpm-workspace.yaml @hengboy
+biome.json @hengboy
+Cargo.toml @hengboy
+rust-toolchain.toml @hengboy

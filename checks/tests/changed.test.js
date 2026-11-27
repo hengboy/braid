@@ -160,3 +160,55 @@ test("a check without diff scope receives no changed-file variable", (t) => {
     "<unset>",
   );
 });
+
+test("diff scope includes staged new and modified files", (t) => {
+  const app = fixture(t);
+  fs.writeFileSync(path.join(app.repo, "a.txt"), "staged modified a\n");
+  fs.writeFileSync(path.join(app.repo, "staged-new.txt"), "staged new\n");
+  git(app.repo, "add", "a.txt", "staged-new.txt");
+
+  assert.deepEqual(
+    app.run("staged-marker", "--diff", "--only", "diff-env").split("\n").sort(),
+    ["a.txt", "b.txt", "c.txt", "staged-new.txt"],
+  );
+});
+
+test("diff scope preserves non-ASCII paths without quoting or octal escapes", (t) => {
+  const app = fixture(t);
+  const trackedNonAscii = "目录/已修改.txt";
+  const stagedNonAscii = "目录/已暂存.txt";
+  const untrackedNonAscii = "目录/未跟踪.txt";
+
+  fs.mkdirSync(path.join(app.repo, "目录"), { recursive: true });
+  fs.writeFileSync(path.join(app.repo, trackedNonAscii), "initial\n");
+  git(app.repo, "add", trackedNonAscii);
+  git(
+    app.repo,
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-q",
+    "-m",
+    "添加中文路径",
+  );
+
+  fs.writeFileSync(path.join(app.repo, trackedNonAscii), "modified\n");
+  fs.writeFileSync(path.join(app.repo, stagedNonAscii), "staged\n");
+  git(app.repo, "add", stagedNonAscii);
+  fs.writeFileSync(path.join(app.repo, untrackedNonAscii), "untracked\n");
+
+  const changed = app
+    .run("non-ascii-marker", "--diff", "--only", "diff-env")
+    .split("\n")
+    .sort();
+  assert.deepEqual(
+    changed,
+    [
+      "b.txt",
+      "c.txt",
+      trackedNonAscii,
+      stagedNonAscii,
+      untrackedNonAscii,
+    ].sort(),
+  );
+});

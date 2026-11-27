@@ -176,6 +176,14 @@ function validateRegistry(registry) {
     if (check.diff !== undefined && typeof check.diff !== "boolean") {
       throw new RegistryError(`check ${check.id}: diff must be a boolean`);
     }
+    if (
+      check.max_blind_spots !== undefined &&
+      (!Number.isInteger(check.max_blind_spots) || check.max_blind_spots < 0)
+    ) {
+      throw new RegistryError(
+        `check ${check.id}: max_blind_spots must be a non-negative integer`,
+      );
+    }
 
     if (check.kind === COMMAND) {
       if (
@@ -253,7 +261,7 @@ function isFrozen(check, today) {
 }
 
 function runGit(args) {
-  const result = spawnSync("git", args, {
+  const result = spawnSync("git", ["-c", "core.quotepath=false", ...args], {
     cwd: root,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
@@ -320,6 +328,10 @@ function executeCommand(check, context) {
   };
 }
 
+function formatDiagnostic(item) {
+  return typeof item === "string" ? item : JSON.stringify(item);
+}
+
 async function executeRule(check, context) {
   const label = [check.module];
   try {
@@ -332,47 +344,79 @@ async function executeRule(check, context) {
         exitCode: null,
         command: label,
         output: `rule module ${check.module} exports no callable function`,
+        blindSpots: [],
       };
     }
 
     const result = await run({
       root,
-      changedFiles: context.changedFiles,
+      changedFiles: check.diff === true ? context.changedFiles : null,
     });
+    const blindSpots =
+      result !== null &&
+      typeof result === "object" &&
+      Array.isArray(result.blindSpots)
+        ? result.blindSpots
+        : [];
     const passed =
       result === true ||
       (result !== null && typeof result === "object" && result.ok === true);
-    if (passed) {
-      return { ok: true, exitCode: 0, command: label, output: "" };
+    const exceededBlindSpots =
+      check.max_blind_spots !== undefined &&
+      blindSpots.length > check.max_blind_spots;
+
+    if (passed && !exceededBlindSpots) {
+      return {
+        ok: true,
+        exitCode: 0,
+        command: label,
+        output: "",
+        blindSpots,
+      };
     }
 
-    const findings =
-      result !== null &&
-      typeof result === "object" &&
-      Array.isArray(result.findings)
-        ? result.findings
-        : [];
-    const message =
-      result !== null &&
-      typeof result === "object" &&
-      typeof result.message === "string"
-        ? result.message
-        : "";
-    const output =
-      findings.length > 0
-        ? findings
-            .map((finding) =>
-              typeof finding === "string" ? finding : JSON.stringify(finding),
-            )
-            .join("\n")
-        : message;
-    return { ok: false, exitCode: 1, command: label, output };
+    const outputParts = [];
+    if (!passed) {
+      const findings =
+        result !== null &&
+        typeof result === "object" &&
+        Array.isArray(result.findings)
+          ? result.findings
+          : [];
+      const message =
+        result !== null &&
+        typeof result === "object" &&
+        typeof result.message === "string"
+          ? result.message
+          : "";
+      const ruleOutput =
+        findings.length > 0
+          ? findings.map(formatDiagnostic).join("\n")
+          : message;
+      if (ruleOutput.length > 0) outputParts.push(ruleOutput);
+    }
+
+    if (exceededBlindSpots) {
+      outputParts.push(
+        `blind spots exceeded limit (${blindSpots.length} > ${check.max_blind_spots})`,
+        ...blindSpots.map(formatDiagnostic),
+      );
+    }
+
+    return {
+      ok: false,
+      exitCode: 1,
+      command: label,
+      output: outputParts.join("\n"),
+      blindSpots,
+    };
   } catch (error) {
     return {
       ok: false,
       exitCode: 1,
       command: label,
       output: `rule threw: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+      blindSpots: [],
     };
   }
 }
@@ -386,9 +430,8 @@ function executeCheck(check, context) {
 function reportFailure(check, outcome, durationMs, tail) {
   const exit = outcome.exitCode === null ? "" : `, exit ${outcome.exitCode}`;
   console.log(`FAIL   ${check.id} (${durationMs}ms${exit})`);
-  // The reproduced command is one diagnostic line, so it shares the tail
-  // budget with the output: the whole failure block stays within `tail` lines.
-  const outputBudget = Math.max(1, tail - 1);
+  // Cap the captured command output to at most `tail` trailing lines.
+  const outputBudget = tail;
   console.log(`  $ ${formatCommand(outcome.command)}`);
   const lines = tailLines(outcome.output, outputBudget);
   if (lines.length === 0) {
@@ -445,6 +488,7 @@ async function main() {
         status: "frozen",
         durationMs: 0,
         exitCode: null,
+        blindSpots: 0,
       });
       if (!options.json)
         console.log(`FROZEN ${check.id} (frozen until ${check.frozen_until})`);
@@ -454,11 +498,15 @@ async function main() {
     const started = Date.now();
     const outcome = await executeCheck(check, { changedFiles, envValue });
     const durationMs = Date.now() - started;
+    const blindSpotCount = Array.isArray(outcome.blindSpots)
+      ? outcome.blindSpots.length
+      : 0;
     results.push({
       id: check.id,
       status: outcome.ok ? "passed" : "failed",
       durationMs,
       exitCode: outcome.exitCode ?? null,
+      blindSpots: blindSpotCount,
     });
 
     if (!options.json) {
@@ -466,6 +514,9 @@ async function main() {
         console.log(`PASS   ${check.id} (${durationMs}ms)`);
       } else {
         reportFailure(check, outcome, durationMs, options.tail);
+      }
+      if (blindSpotCount > 0) {
+        console.log(`WARN   ${check.id}: ${blindSpotCount} blind spot(s)`);
       }
     }
 
