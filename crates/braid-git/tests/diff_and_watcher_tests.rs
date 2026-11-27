@@ -410,3 +410,22 @@ async fn watcher_debounces_src_and_ignores_known_directories() {
     expect_change(&mut rx, "ws-filter").await;
     expect_silence(&mut rx).await;
 }
+
+#[tokio::test]
+async fn watcher_attach_to_an_existing_tree_emits_nothing() {
+    let repo = Repo::init("watch-attach");
+    repo.write_at(&repo.root, "src/existing.txt", "existing\n");
+    repo.write_at(&repo.root, "docs/readme.md", "readme\n");
+
+    let watcher = WorkspaceWatcher::new(WorkspaceWatcherConfig { max_watchers: 2 });
+    let mut rx = watcher.subscribe();
+    watcher
+        .watch("ws-attach", &repo.root)
+        .await
+        .expect("watch existing tree");
+
+    expect_silence(&mut rx).await;
+
+    repo.write_at(&repo.root, "src/new.txt", "new\n");
+    expect_change(&mut rx, "ws-attach").await;
+}

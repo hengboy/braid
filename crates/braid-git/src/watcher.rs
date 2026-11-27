@@ -3,8 +3,9 @@
 //! At most `max_watchers` workspaces stay attached; the least recently used one is evicted when a
 //! new workspace arrives, and selecting an evicted workspace attaches it again.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -79,11 +80,19 @@ impl WorkspaceWatcher {
     ) -> Result<Debouncer<RecommendedWatcher>, GitError> {
         let sender = self.sender.clone();
         let owner = workspace_id.to_owned();
+        // Attaching the recursive watch opens every existing directory, and Linux reports those
+        // opens as filesystem events. The debouncer keeps only paths and drops the raw event kind,
+        // so those opens can be told apart from real changes only by remembering which directories
+        // already existed: their metadata-only events are skipped, while a directory created or
+        // removed after the attach still notifies.
+        let existing = existing_directories(path);
         let mut debouncer = new_debouncer(DEBOUNCE, move |result: DebounceEventResult| {
             let Ok(events) = result else {
                 return;
             };
-            if events.iter().any(|event| !is_filtered_path(&event.path)) {
+            if events.iter().any(|event| {
+                !is_filtered_path(&event.path) && !is_attached_directory(&existing, &event.path)
+            }) {
                 let _ = sender.send(WorkspaceFileChange {
                     workspace_id: owner.clone(),
                 });
@@ -156,6 +165,32 @@ impl WorkspaceWatcherPort for WorkspaceWatcher {
         state.recency.push_front(workspace_id.to_owned());
         Ok(())
     }
+}
+
+/// Whether an event path is a directory that was already present when the watch attached.
+fn is_attached_directory(existing: &HashSet<PathBuf>, path: &Path) -> bool {
+    existing.contains(path) && path.is_dir()
+}
+
+/// Directories already present under `root`, whose opens only echo the recursive attach.
+fn existing_directories(root: &Path) -> HashSet<PathBuf> {
+    let mut directories = HashSet::from([root.to_path_buf()]);
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if !is_directory || is_filtered_path(&path) {
+                continue;
+            }
+            pending.push(path.clone());
+            directories.insert(path);
+        }
+    }
+    directories
 }
 
 /// Whether an event path belongs to a directory the workspace summary ignores.
