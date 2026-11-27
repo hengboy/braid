@@ -37,6 +37,11 @@ pub struct WorkspaceConfig {
     pub setup_action_ids: Vec<String>,
     /// Fail-safe remarks raised while reading the file.
     pub warnings: Vec<TrustWarning>,
+    /// Whether the file could not be read or parsed at all.
+    ///
+    /// A malformed document yields no actions and no usable configuration, which callers must treat
+    /// as a hard refusal rather than as a file that merely declared nothing.
+    pub parse_failed: bool,
 }
 
 impl Default for WorkspaceConfig {
@@ -46,6 +51,7 @@ impl Default for WorkspaceConfig {
             actions: Vec::new(),
             setup_action_ids: Vec::new(),
             warnings: Vec::new(),
+            parse_failed: false,
         }
     }
 }
@@ -70,6 +76,7 @@ pub fn parse_workspace_config(path: &Path) -> WorkspaceConfig {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return config,
         Err(error) => {
+            config.parse_failed = true;
             config.warnings.push(warning(
                 "",
                 format!("workspace config could not be read: {error}"),
@@ -81,6 +88,7 @@ pub fn parse_workspace_config(path: &Path) -> WorkspaceConfig {
     let raw: RawWorkspaceConfig = match toml::from_str(&contents) {
         Ok(raw) => raw,
         Err(error) => {
+            config.parse_failed = true;
             config.warnings.push(warning(
                 "",
                 format!("workspace config is not valid: {error}"),

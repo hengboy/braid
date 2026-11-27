@@ -1047,6 +1047,40 @@ impl Storage {
         Ok(cancelled)
     }
 
+    /// Cancel every pending Quick Action approval left behind by a previous run.
+    ///
+    /// Startup reconciliation calls this before the runtime accepts commands, so an approval the
+    /// operator never answered can never be resumed by a later process.
+    pub async fn cancel_all_pending_action_approvals(&self) -> Result<Vec<String>, CoreError> {
+        let resolved_at = crate::now_ms();
+        let sql = format!(
+            "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals \
+             WHERE status = 'pending' ORDER BY created_at, approval_id"
+        );
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
+        let mut cancelled = Vec::with_capacity(rows.len());
+        for row in &rows {
+            cancelled.push(row.try_get::<String, _>("approval_id")?);
+        }
+        if cancelled.is_empty() {
+            return Ok(cancelled);
+        }
+
+        let mut transaction = self.write_pool.begin().await?;
+        for approval_id in &cancelled {
+            sqlx::query(
+                "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
+                 WHERE approval_id = ? AND status = 'pending'",
+            )
+            .bind(resolved_at)
+            .bind(approval_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(cancelled)
+    }
+
     async fn require_project(&self, project_id: &str) -> Result<Project, CoreError> {
         let sql = format!("SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE project_id = ?");
         let rows = self

@@ -13,12 +13,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
-    Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome,
-    ApprovalRequest, ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
+    ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus, Activity,
+    ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest,
+    ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
     CheckpointUndoResult, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
-    RestoreMode, ServerEvent, Thread, ThreadStatus, ToolCallProgress, ToolCallStatus, Turn,
-    TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
-    WorkspaceStatus,
+    QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus, RestoreMode, ServerEvent,
+    Thread, ThreadStatus, ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnStatus,
+    UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
+    WorkspaceMode, WorkspaceStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::ErrorBody;
@@ -34,7 +36,8 @@ use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
-    CheckpointSnapshot, NormalizedAgentEvent, ProviderRegistry, SteerInput,
+    CheckpointSnapshot, NormalizedAgentEvent, ProviderRegistry, QuickActionSpawnRequest,
+    SteerInput, WorktreeRequest,
 };
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
@@ -43,9 +46,13 @@ use crate::runtime::supervisor::ActiveRunSupervisor;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
 use crate::runtime::{RuntimeConfig, RuntimePorts, RuntimeSink};
 use crate::storage::{
-    ACTION_APPROVAL_COLUMNS, APPROVAL_COLUMNS, CHECKPOINT_COLUMNS, Storage, THREAD_COLUMNS,
-    TURN_COLUMNS, WORKSPACE_COLUMNS, action_approval_from_row, action_approval_to_wire,
-    approval_from_row, checkpoint_from_row, thread_from_row, turn_from_row, workspace_from_row,
+    ACTION_APPROVAL_COLUMNS, APPROVAL_COLUMNS, ActionApprovalRecord, CHECKPOINT_COLUMNS, Storage,
+    THREAD_COLUMNS, TURN_COLUMNS, WORKSPACE_COLUMNS, action_approval_from_row,
+    action_approval_to_wire, approval_from_row, checkpoint_from_row, thread_from_row,
+    turn_from_row, workspace_from_row,
+};
+use crate::trust::{
+    canonical_sha256, parse_workspace_config, validate_action_cwd, workspace_config_path,
 };
 
 /// Lease held by the runtime's own outbox worker.
@@ -84,6 +91,9 @@ impl Runtime {
         config: RuntimeConfig,
         ports: RuntimePorts,
     ) -> Result<RuntimeHandle, CoreError> {
+        // Startup reconciliation: an approval that a previous process persisted can never be
+        // resumed, so it is cancelled before the actor accepts its first command.
+        storage.cancel_all_pending_action_approvals().await?;
         let bus = Arc::new(EventBus::with_capacity(config.event_bus_capacity));
         let router = ApprovalRouter::new();
         let (tx, rx) = mpsc::channel::<RuntimeRequest>(config.command_capacity.max(1));
@@ -142,6 +152,7 @@ impl Runtime {
             outbox: outbox.clone(),
             blobs,
             ports,
+            trust: crate::trust::TrustStore::new(config.trust_store_path.clone()),
             checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
             checkpoint_max_untracked: config.checkpoint_max_untracked,
         };
@@ -540,6 +551,7 @@ struct Actor {
     outbox: OutboxWorker,
     blobs: BlobStore,
     ports: Arc<RuntimePorts>,
+    trust: crate::trust::TrustStore,
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
 }
@@ -590,6 +602,20 @@ impl Actor {
         envelope: CommandEnvelope,
     ) -> Result<CommandResponse, CoreError> {
         let command_id = envelope.command_id.clone();
+        // A subscription is a transport concern rather than a state change, so it is served
+        // directly and never records a receipt: the same client connection re-subscribing twice
+        // must observe each thread's own snapshot.
+        if let Command::ThreadSubscribe(params) = &envelope.command {
+            let result = self
+                .subscribe_thread_result(&params.thread_id, params.last_seq)
+                .await?;
+            return Ok(CommandResponse {
+                command_id,
+                status: CommandStatus::Accepted,
+                data: serde_json::to_value(result)?,
+                error: None,
+            });
+        }
         if let Some(data) = self.storage.command_receipt(&command_id).await? {
             return Ok(CommandResponse {
                 command_id,
@@ -714,17 +740,29 @@ impl Actor {
             Command::QuickActionRun {
                 project_id,
                 workspace_id,
+                thread_id,
                 action_id,
-                ..
             } => {
-                self.plan_quick_action_run(&mut transaction, &project_id, &workspace_id, &action_id)
-                    .await?
+                self.plan_quick_action_run(
+                    &mut transaction,
+                    &project_id,
+                    &workspace_id,
+                    thread_id.as_deref(),
+                    &action_id,
+                )
+                .await?
             }
             Command::CheckpointUndoRestore { thread_id } => {
                 self.plan_checkpoint_undo(&mut transaction, &thread_id, now)
                     .await?
             }
-            Command::ActionApprovalRespond { .. } => not_handled_by_runtime(),
+            Command::ActionApprovalRespond {
+                approval_id,
+                outcome,
+            } => {
+                self.plan_action_approval_respond(&mut transaction, &approval_id, outcome, now)
+                    .await?
+            }
         };
 
         let receipt = serde_json::to_string(&outcome.data)?;
@@ -802,6 +840,54 @@ impl Actor {
             self.bus.broadcast(envelope);
         }
         Ok(())
+    }
+
+    /// Snapshot a thread the way a subscription must observe it.
+    ///
+    /// The receiver attaches before the watermark, hot state and pending approvals are read, and the
+    /// pending Quick Action approvals are narrowed to the thread's own workspace so a subscriber can
+    /// never act on another checkout's request.
+    async fn subscribe_thread_result(
+        &self,
+        thread_id: &str,
+        last_seq: i64,
+    ) -> Result<ThreadSubscribeResult, CoreError> {
+        let thread = self
+            .storage
+            .get_thread(thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let subscription = self
+            .bus
+            .open_subscription(&self.storage, thread_id, last_seq)
+            .await?;
+        let turns = self.storage.list_turns(thread_id).await?;
+        let queued_turns = self.storage.list_queued_turns(thread_id).await?;
+        let mut action_approvals = Vec::new();
+        for record in self
+            .storage
+            .list_pending_action_approvals(&thread.workspace_id)
+            .await?
+        {
+            action_approvals.push(action_approval_to_wire(&record)?);
+        }
+        let attachments = self
+            .storage
+            .list_attachments(thread_id)
+            .await?
+            .iter()
+            .map(|record| crate::storage::attachment_to_wire(record, thread_id))
+            .collect();
+        Ok(ThreadSubscribeResult {
+            thread,
+            turns,
+            queued_turns,
+            approvals: subscription.approvals,
+            committed_seq: subscription.committed_seq,
+            hot: subscription.hot,
+            action_approvals,
+            attachments,
+        })
     }
 
     /// Publish committed workspace-scoped changes to the threads that live in each workspace.
@@ -1030,29 +1116,111 @@ impl Actor {
         params: ThreadCreateParams,
         now: i64,
     ) -> Result<Outcome, CoreError> {
-        let project: Option<String> =
-            sqlx::query_scalar("SELECT project_id FROM proj_projects WHERE project_id = ?")
-                .bind(&params.project_id)
-                .fetch_optional(&mut **transaction)
-                .await?;
-        if project.is_none() {
-            return Err(CoreError::InvalidInput(format!(
-                "project `{}` does not exist",
-                params.project_id
-            )));
-        }
-        let workspace: Option<String> = sqlx::query_scalar(
-            "SELECT workspace_id FROM proj_workspaces \
-             WHERE project_id = ? AND kind = 'main' ORDER BY created_at LIMIT 1",
+        let project = sqlx::query(
+            "SELECT root_path, default_branch, auto_worktree FROM proj_projects \
+             WHERE project_id = ?",
         )
         .bind(&params.project_id)
         .fetch_optional(&mut **transaction)
         .await?;
-        let workspace_id = workspace
+        let Some(project) = project else {
+            return Err(CoreError::InvalidInput(format!(
+                "project `{}` does not exist",
+                params.project_id
+            )));
+        };
+        let project_root: String = project.try_get("root_path")?;
+        let default_branch: String = project.try_get("default_branch")?;
+        let auto_worktree: i64 = project.try_get("auto_worktree")?;
+        let main_workspace = main_workspace_id(transaction, &params.project_id)
+            .await?
             .ok_or_else(|| CoreError::InvalidState("project has no main workspace".to_owned()))?;
 
+        // A project whose root directory is not present cannot host a worktree; an explicit
+        // worktree request then fails closed instead of silently creating the thread on `main`.
+        let root_usable = Path::new(&project_root).is_dir();
+        let requested = params.workspace_mode.unwrap_or(WorkspaceMode::Auto);
+        let use_worktree = match requested {
+            WorkspaceMode::Main => false,
+            WorkspaceMode::Worktree => {
+                if !root_usable {
+                    return Ok(Outcome::rejected_with(
+                        "",
+                        ErrorCode::GitUnavailable,
+                        format!(
+                            "project `{}` is not a repository this host can isolate",
+                            params.project_id
+                        ),
+                    ));
+                }
+                true
+            }
+            WorkspaceMode::Auto | WorkspaceMode::Unknown => root_usable && auto_worktree != 0,
+        };
+
+        let thread_id = uuid::Uuid::now_v7().to_string();
+        let mut created_workspace: Option<Workspace> = None;
+        let workspace_id = if use_worktree {
+            let workspace_id = uuid::Uuid::now_v7().to_string();
+            let short_id: String = thread_id
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(8)
+                .collect::<String>()
+                .to_lowercase();
+            let checkout = match self
+                .ports
+                .git
+                .create_worktree(WorktreeRequest {
+                    project_id: params.project_id.clone(),
+                    repository_root: PathBuf::from(&project_root),
+                    base_branch: default_branch.clone(),
+                    branch_prefix: format!("braid/{}-{short_id}", params.title),
+                    workspace_id: workspace_id.clone(),
+                })
+                .await
+            {
+                Ok(checkout) => checkout,
+                Err(error) => {
+                    return Ok(Outcome::rejected_with("", error.code, error.message));
+                }
+            };
+            let workspace = Workspace {
+                workspace_id,
+                project_id: params.project_id.clone(),
+                kind: WorkspaceKind::Worktree,
+                status: WorkspaceStatus::Active,
+                branch_name: checkout.branch_name,
+                worktree_path: checkout.worktree_path.to_string_lossy().to_string(),
+                created_at: now,
+                updated_at: now,
+                base_branch: Some(default_branch.clone()),
+            };
+            sqlx::query(
+                "INSERT INTO proj_workspaces \
+                 (workspace_id, project_id, kind, status, branch_name, worktree_path, \
+                  created_at, updated_at, base_branch) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&workspace.workspace_id)
+            .bind(&workspace.project_id)
+            .bind(workspace.kind.as_str())
+            .bind(workspace.status.as_str())
+            .bind(&workspace.branch_name)
+            .bind(&workspace.worktree_path)
+            .bind(workspace.created_at)
+            .bind(workspace.updated_at)
+            .bind(&workspace.base_branch)
+            .execute(&mut **transaction)
+            .await?;
+            created_workspace = Some(workspace.clone());
+            workspace.workspace_id
+        } else {
+            main_workspace
+        };
+
         let thread = Thread {
-            thread_id: uuid::Uuid::now_v7().to_string(),
+            thread_id,
             project_id: params.project_id,
             workspace_id,
             title: params.title,
@@ -1078,7 +1246,122 @@ impl Actor {
             },
         ));
         outcome.data = data;
+
+        // Setup actions belong to the isolated checkout that was just created; a thread created on
+        // `main` or attached to an existing worktree never re-triggers them.
+        if let Some(workspace) = &created_workspace {
+            self.apply_setup_actions(
+                transaction,
+                &thread,
+                workspace,
+                &project_root,
+                &mut outcome,
+                now,
+            )
+            .await?;
+        }
         Ok(outcome)
+    }
+
+    /// Evaluate `setup_actions` for a newly created isolated worktree.
+    ///
+    /// A trusted action starts its terminal immediately and announces the update; an untrusted or
+    /// hash-changed action becomes a pending approval. Nothing here fails thread creation: a
+    /// refused or unstartable setup action is recorded as a warning activity instead.
+    async fn apply_setup_actions(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread: &Thread,
+        workspace: &Workspace,
+        project_root: &str,
+        outcome: &mut Outcome,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let root = Path::new(&workspace.worktree_path);
+        let config = parse_workspace_config(&workspace_config_path(root));
+        for warning in &config.warnings {
+            outcome.events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: setup_warning_activity(thread, warning, now),
+                },
+            ));
+        }
+        if config.parse_failed {
+            return Ok(());
+        }
+        for action_id in &config.setup_action_ids {
+            let commands: Vec<QuickActionCommand> = config
+                .actions
+                .iter()
+                .filter(|command| &command.action_id == action_id)
+                .cloned()
+                .collect();
+            if commands.is_empty() {
+                continue;
+            }
+            let command_sha256 = canonical_sha256(action_id, &commands);
+            let trusted = matches!(
+                self.trust
+                    .status(Path::new(project_root), action_id, &command_sha256),
+                Ok(QuickActionTrustStatus::Trusted)
+            );
+            if trusted {
+                let request = QuickActionSpawnRequest {
+                    workspace_id: workspace.workspace_id.clone(),
+                    worktree_path: root.to_path_buf(),
+                    action_id: action_id.clone(),
+                    commands,
+                };
+                match self.ports.quick_action.spawn_action(request).await {
+                    Ok(_) => outcome.events.push((
+                        "quick_actions_updated",
+                        ServerEvent::QuickActionsUpdated {
+                            workspace_id: workspace.workspace_id.clone(),
+                        },
+                    )),
+                    Err(error) => {
+                        let warning = TrustWarning {
+                            action_id: action_id.clone(),
+                            message: format!(
+                                "setup action `{action_id}` could not start: {}",
+                                error.message
+                            ),
+                        };
+                        outcome.events.push((
+                            "activity",
+                            ServerEvent::Activity {
+                                activity: setup_warning_activity(thread, &warning, now),
+                            },
+                        ));
+                    }
+                }
+                continue;
+            }
+            let record = ActionApprovalRecord {
+                approval_id: uuid::Uuid::now_v7().to_string(),
+                project_id: thread.project_id.clone(),
+                workspace_id: workspace.workspace_id.clone(),
+                thread_id: Some(thread.thread_id.clone()),
+                action_id: action_id.clone(),
+                canonical_commands_json: serde_json::to_string(&commands)?,
+                command_sha256,
+                status: ActionApprovalStatus::Pending,
+                outcome: None,
+                created_at: now,
+                resolved_at: None,
+            };
+            insert_action_approval(transaction, &record).await?;
+            outcome.events.push((
+                "action_approval_requested",
+                ServerEvent::ActionApprovalRequested {
+                    approval: action_approval_to_wire(&record)?,
+                    workspace_id: workspace.workspace_id.clone(),
+                    pty_session_id: None,
+                },
+            ));
+        }
+        Ok(())
     }
 
     async fn plan_message_submit(
@@ -3036,13 +3319,18 @@ impl Actor {
         Ok(outcome)
     }
 
-    /// Validate a Quick Action request against its workspace before the terminal slice runs it.
+    /// Validate a Quick Action request against its workspace and either run or request approval.
+    ///
+    /// Every guard runs before the terminal engine or the trust store is consulted, and a file that
+    /// cannot be parsed or an action whose `cwd` left the workspace is refused without ever creating
+    /// a pending approval.
     async fn plan_quick_action_run(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
         project_id: &str,
         workspace_id: &str,
-        _action_id: &str,
+        thread_id: Option<&str>,
+        action_id: &str,
     ) -> Result<Outcome, CoreError> {
         let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
             return Ok(Outcome::rejected_with(
@@ -3065,7 +3353,318 @@ impl Actor {
                 "Quick Actions can only run on an active workspace",
             ));
         }
-        Ok(not_handled_by_runtime())
+        if let Some(thread_id) = thread_id {
+            let Some(thread) = load_thread(transaction, thread_id).await? else {
+                return Ok(Outcome::rejected_with(
+                    workspace_id,
+                    ErrorCode::NotFound,
+                    format!("thread `{thread_id}` does not exist"),
+                ));
+            };
+            if thread.workspace_id != workspace_id || thread.project_id != project_id {
+                return Ok(Outcome::rejected_with(
+                    workspace_id,
+                    ErrorCode::ValidationFailed,
+                    "thread does not belong to the requested workspace",
+                ));
+            }
+        }
+
+        let root = Path::new(&workspace.worktree_path);
+        let config = parse_workspace_config(&workspace_config_path(root));
+        if config.parse_failed {
+            let message = config
+                .warnings
+                .first()
+                .map(|warning| warning.message.clone())
+                .unwrap_or_else(|| "workspace config is not valid".to_owned());
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                message,
+            ));
+        }
+        // An action dropped because of its `cwd` is a refusal, not an unknown identifier.
+        if let Some(warning) = config
+            .warnings
+            .iter()
+            .find(|warning| warning.action_id == action_id)
+        {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                warning.message.clone(),
+            ));
+        }
+        let commands: Vec<QuickActionCommand> = config
+            .actions
+            .iter()
+            .filter(|command| command.action_id == action_id)
+            .cloned()
+            .collect();
+        if commands.is_empty() {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("action `{action_id}` is not declared"),
+            ));
+        }
+
+        let project_root: String =
+            sqlx::query_scalar("SELECT root_path FROM proj_projects WHERE project_id = ?")
+                .bind(project_id)
+                .fetch_optional(&mut **transaction)
+                .await?
+                .unwrap_or_default();
+        let command_sha256 = canonical_sha256(action_id, &commands);
+        let trusted = matches!(
+            self.trust
+                .status(Path::new(&project_root), action_id, &command_sha256),
+            Ok(QuickActionTrustStatus::Trusted)
+        );
+
+        let outcome_thread = thread_id.unwrap_or(workspace_id);
+        let mut outcome = Outcome::accepted(outcome_thread);
+        if trusted {
+            let request = QuickActionSpawnRequest {
+                workspace_id: workspace_id.to_owned(),
+                worktree_path: root.to_path_buf(),
+                action_id: action_id.to_owned(),
+                commands,
+            };
+            match self.ports.quick_action.spawn_action(request).await {
+                Ok(pty_session_id) => {
+                    push_action_event(
+                        &mut outcome,
+                        thread_id,
+                        workspace_id,
+                        "quick_actions_updated",
+                        ServerEvent::QuickActionsUpdated {
+                            workspace_id: workspace_id.to_owned(),
+                        },
+                    );
+                    outcome.data = serde_json::to_value(QuickActionRunResult::Started {
+                        workspace_id: workspace_id.to_owned(),
+                        action_id: action_id.to_owned(),
+                        pty_session_id,
+                    })?;
+                }
+                Err(error) => {
+                    return Ok(Outcome::rejected_with(
+                        outcome_thread,
+                        error.code,
+                        error.message,
+                    ));
+                }
+            }
+            return Ok(outcome);
+        }
+
+        let record = ActionApprovalRecord {
+            approval_id: uuid::Uuid::now_v7().to_string(),
+            project_id: project_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            thread_id: thread_id.map(str::to_owned),
+            action_id: action_id.to_owned(),
+            canonical_commands_json: serde_json::to_string(&commands)?,
+            command_sha256,
+            status: ActionApprovalStatus::Pending,
+            outcome: None,
+            created_at: crate::now_ms(),
+            resolved_at: None,
+        };
+        insert_action_approval(transaction, &record).await?;
+        let approval = action_approval_to_wire(&record)?;
+        outcome.data = serde_json::to_value(QuickActionRunResult::ApprovalRequired {
+            workspace_id: workspace_id.to_owned(),
+            approval: approval.clone(),
+        })?;
+        push_action_event(
+            &mut outcome,
+            thread_id,
+            workspace_id,
+            "action_approval_requested",
+            ServerEvent::ActionApprovalRequested {
+                approval,
+                workspace_id: workspace_id.to_owned(),
+                pty_session_id: None,
+            },
+        );
+        Ok(outcome)
+    }
+
+    /// Resolve one persisted Quick Action approval.
+    ///
+    /// The order is fixed: a missing row, an already resolved row, a denial, the workspace and
+    /// `cwd` guards, the spawn and only then the trust store and the approval row. A failure at any
+    /// point before the spawn therefore leaves the approval `pending` with no terminal and no trust
+    /// record, and `allow_once` never writes the trust store at all.
+    async fn plan_action_approval_respond(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        approval_id: &str,
+        decision: ActionApprovalOutcome,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let sql = format!(
+            "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals WHERE approval_id = ?"
+        );
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(approval_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+        let Some(row) = row else {
+            return Ok(Outcome::rejected_with(
+                "",
+                ErrorCode::NotFound,
+                format!("approval `{approval_id}` does not exist"),
+            ));
+        };
+        let approval = action_approval_from_row(&row)?;
+        let thread_id = approval.thread_id.clone();
+        let outcome_thread = thread_id
+            .clone()
+            .unwrap_or_else(|| approval.workspace_id.clone());
+        if approval.status != ActionApprovalStatus::Pending {
+            return Ok(Outcome::rejected_with(
+                outcome_thread,
+                ErrorCode::ApprovalAlreadyResolved,
+                "the approval is no longer pending",
+            ));
+        }
+
+        match decision {
+            ActionApprovalOutcome::Denied => {
+                let mut resolved = approval.clone();
+                resolved.status = ActionApprovalStatus::Denied;
+                resolved.outcome = Some(ActionApprovalOutcome::Denied);
+                resolved.resolved_at = Some(now);
+                update_action_approval(transaction, &resolved).await?;
+                let wire = action_approval_to_wire(&resolved)?;
+                let mut outcome = Outcome::accepted(outcome_thread);
+                outcome.data = serde_json::to_value(ActionApprovalRespondResult {
+                    approval: wire.clone(),
+                    workspace_id: approval.workspace_id.clone(),
+                    pty_session_id: None,
+                })?;
+                push_action_event(
+                    &mut outcome,
+                    thread_id.as_deref(),
+                    &approval.workspace_id,
+                    "action_approval_resolved",
+                    ServerEvent::ActionApprovalResolved {
+                        approval: wire,
+                        workspace_id: approval.workspace_id.clone(),
+                        pty_session_id: None,
+                    },
+                );
+                Ok(outcome)
+            }
+            ActionApprovalOutcome::AllowOnce | ActionApprovalOutcome::TrustAlways => {
+                let Some(workspace) = load_workspace(transaction, &approval.workspace_id).await?
+                else {
+                    return Ok(Outcome::rejected_with(
+                        outcome_thread,
+                        ErrorCode::NotFound,
+                        format!("workspace `{}` does not exist", approval.workspace_id),
+                    ));
+                };
+                if workspace.status != WorkspaceStatus::Active {
+                    return Ok(Outcome::rejected_with(
+                        outcome_thread,
+                        ErrorCode::InvalidState,
+                        "the approval's workspace is no longer active",
+                    ));
+                }
+                let root = Path::new(&workspace.worktree_path);
+                let commands: Vec<QuickActionCommand> =
+                    serde_json::from_str(&approval.canonical_commands_json)?;
+                // The snapshot is replayed exactly as approved, even when the config file changed;
+                // only the symlink/escape guard is re-evaluated so a swapped directory still fails.
+                for command in &commands {
+                    if let Err(warning) = validate_action_cwd(root, &command.cwd) {
+                        return Ok(Outcome::rejected_with(
+                            outcome_thread,
+                            ErrorCode::ValidationFailed,
+                            warning.message,
+                        ));
+                    }
+                }
+
+                let request = QuickActionSpawnRequest {
+                    workspace_id: workspace.workspace_id.clone(),
+                    worktree_path: root.to_path_buf(),
+                    action_id: approval.action_id.clone(),
+                    commands,
+                };
+                let pty_session_id = match self.ports.quick_action.spawn_action(request).await {
+                    Ok(session_id) => session_id,
+                    Err(error) => {
+                        return Ok(Outcome::rejected_with(
+                            outcome_thread,
+                            error.code,
+                            error.message,
+                        ));
+                    }
+                };
+
+                let mut resolved = approval.clone();
+                if decision == ActionApprovalOutcome::TrustAlways {
+                    let project_root: String = sqlx::query_scalar(
+                        "SELECT root_path FROM proj_projects WHERE project_id = ?",
+                    )
+                    .bind(&approval.project_id)
+                    .fetch_optional(&mut **transaction)
+                    .await?
+                    .unwrap_or_default();
+                    if let Err(error) = self.trust.trust(
+                        Path::new(&project_root),
+                        &approval.action_id,
+                        &approval.command_sha256,
+                    ) {
+                        // The terminal was already started for this approval, so a failed trust
+                        // write tears it down instead of leaving an untracked session running.
+                        let _ = self.ports.quick_action.close_session(&pty_session_id).await;
+                        return Ok(Outcome::rejected_with(
+                            outcome_thread,
+                            ErrorCode::Internal,
+                            format!("the trust store could not be written: {error}"),
+                        ));
+                    }
+                    resolved.status = ActionApprovalStatus::TrustedAlways;
+                } else {
+                    resolved.status = ActionApprovalStatus::AllowedOnce;
+                }
+                resolved.outcome = Some(decision);
+                resolved.resolved_at = Some(now);
+                update_action_approval(transaction, &resolved).await?;
+
+                let wire = action_approval_to_wire(&resolved)?;
+                let mut outcome = Outcome::accepted(outcome_thread);
+                outcome.data = serde_json::to_value(ActionApprovalRespondResult {
+                    approval: wire.clone(),
+                    workspace_id: workspace.workspace_id.clone(),
+                    pty_session_id: Some(pty_session_id.clone()),
+                })?;
+                push_action_event(
+                    &mut outcome,
+                    thread_id.as_deref(),
+                    &workspace.workspace_id,
+                    "action_approval_resolved",
+                    ServerEvent::ActionApprovalResolved {
+                        approval: wire,
+                        workspace_id: workspace.workspace_id.clone(),
+                        pty_session_id: Some(pty_session_id),
+                    },
+                );
+                Ok(outcome)
+            }
+            ActionApprovalOutcome::Unknown => Ok(Outcome::rejected_with(
+                outcome_thread,
+                ErrorCode::ValidationFailed,
+                "unknown approval outcome",
+            )),
+        }
     }
 
     async fn handle_agent(
@@ -4142,6 +4741,86 @@ fn resolved_status(outcome: ApprovalOutcome) -> ApprovalStatus {
         ApprovalOutcome::Answered => ApprovalStatus::Answered,
         ApprovalOutcome::Cancelled => ApprovalStatus::Cancelled,
         ApprovalOutcome::Unknown => ApprovalStatus::Denied,
+    }
+}
+
+/// Persist a Quick Action approval inside the caller's transaction.
+///
+/// The runtime owns the transaction, so the approval row and its event commit together; calling
+/// the storage helper here would need a second writer connection and could never see the unit of
+/// work it belongs to.
+async fn insert_action_approval(
+    transaction: &mut Transaction<'_, Sqlite>,
+    approval: &ActionApprovalRecord,
+) -> Result<(), CoreError> {
+    sqlx::query(
+        "INSERT INTO proj_action_approvals \
+         (approval_id, project_id, workspace_id, thread_id, action_id, canonical_commands_json, \
+          command_sha256, status, outcome, created_at, resolved_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&approval.approval_id)
+    .bind(&approval.project_id)
+    .bind(&approval.workspace_id)
+    .bind(&approval.thread_id)
+    .bind(&approval.action_id)
+    .bind(&approval.canonical_commands_json)
+    .bind(&approval.command_sha256)
+    .bind(approval.status.as_str())
+    .bind(approval.outcome.map(|outcome| outcome.as_str()))
+    .bind(approval.created_at)
+    .bind(approval.resolved_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Persist a resolution of a Quick Action approval inside the caller's transaction.
+async fn update_action_approval(
+    transaction: &mut Transaction<'_, Sqlite>,
+    approval: &ActionApprovalRecord,
+) -> Result<(), CoreError> {
+    sqlx::query(
+        "UPDATE proj_action_approvals SET status = ?, outcome = ?, resolved_at = ? \
+         WHERE approval_id = ?",
+    )
+    .bind(approval.status.as_str())
+    .bind(approval.outcome.map(|outcome| outcome.as_str()))
+    .bind(approval.resolved_at)
+    .bind(&approval.approval_id)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Route an approval event to the requesting thread's stream, or to the whole workspace when the
+/// request carried no thread attribution.
+fn push_action_event(
+    outcome: &mut Outcome,
+    thread_id: Option<&str>,
+    workspace_id: &str,
+    event_type: &'static str,
+    event: ServerEvent,
+) {
+    match thread_id {
+        Some(_) => outcome.events.push((event_type, event)),
+        None => outcome.notices.push(WorkspaceNotice {
+            workspace_id: workspace_id.to_owned(),
+            event,
+        }),
+    }
+}
+
+/// Warning activity raised by a setup action that was refused or could not start.
+fn setup_warning_activity(thread: &Thread, warning: &TrustWarning, now: i64) -> Activity {
+    Activity {
+        activity_id: uuid::Uuid::now_v7().to_string(),
+        thread_id: thread.thread_id.clone(),
+        turn_id: None,
+        kind: ActivityKind::System,
+        summary: warning.message.clone(),
+        payload: json!({ "action_id": warning.action_id }),
+        created_at: now,
     }
 }
 

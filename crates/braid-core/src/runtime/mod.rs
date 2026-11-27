@@ -22,7 +22,7 @@ pub use orchestrator::{Runtime, RuntimeHandle};
 pub use supervisor::{ActiveRunSupervisor, ReconcileReport};
 pub use worker::{EffectHandler, Heartbeat, OutboxWorker};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -190,6 +190,8 @@ pub struct RuntimeConfig {
     pub checkpoint_max_count: u64,
     /// Age in days after which a checkpoint beyond the retention count becomes collectable.
     pub checkpoint_max_age_days: u64,
+    /// File holding the operator's trusted Quick Action digests.
+    pub trust_store_path: PathBuf,
 }
 
 impl Default for RuntimeConfig {
@@ -207,6 +209,9 @@ impl Default for RuntimeConfig {
             // so a burst of turns is never pruned while the operator may still restore it. A host
             // that loads its own configuration supplies the configured retention window instead.
             checkpoint_max_age_days: 7,
+            // Trust records live beside the rest of the host state, so a host that never supplies a
+            // path still keeps them under the data directory.
+            trust_store_path: crate::storage::default_data_dir().join("trusted_actions.json"),
         }
     }
 }
