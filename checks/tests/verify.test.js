@@ -228,7 +228,7 @@ test("--json emits one structured record for a passing check", (t) => {
 test("a noisy failing command reports exactly 80 trailing output lines by default", (t) => {
   const id = "noisy-check";
   const script =
-    "for (let i = 0; i < 500; i += 1) console.log('LINE ' + i); process.exit(1);";
+    "for (let i = 0; i < 500; i += 1) console.log('LINE ' + i); process.exitCode = 1;";
   const app = fixture(t, [commandCheck(id, [process.execPath, "-e", script])]);
   const result = app.run();
   const output = combined(result);
@@ -253,7 +253,7 @@ test("a noisy failing command reports exactly 80 trailing output lines by defaul
 test("--tail caps failure output to the requested line count", (t) => {
   const id = "tail-check";
   const script =
-    "for (let i = 0; i < 20; i += 1) console.log('LINE ' + i); process.exit(1);";
+    "for (let i = 0; i < 20; i += 1) console.log('LINE ' + i); process.exitCode = 1;";
   const app = fixture(t, [commandCheck(id, [process.execPath, "-e", script])]);
   const result = app.run("--tail", "5");
   const output = combined(result);
