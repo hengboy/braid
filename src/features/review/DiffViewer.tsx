@@ -467,8 +467,38 @@ function errorMessageOf(error: unknown): string {
 }
 
 /**
+ * Canonical machine code of a host failure. The host states it either as a
+ * canonical string or as a snake_case prefix on the message (`dirty_worktree:
+ * ...`), so both forms normalize to the same code. A numeric JSON-RPC
+ * transport code is never a domain code and stays `null`.
+ */
+function canonicalCode(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (!/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(trimmed)) {
+    return trimmed;
+  }
+  return trimmed
+    .split("_")
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join("");
+}
+
+/** Canonical code carried by the `<snake_case_code>: <message>` prefix. */
+function prefixCode(message: string | null): string | null {
+  const match = message?.match(/^([a-z][a-z0-9]*(?:_[a-z0-9]+)*):\s/);
+  return match ? canonicalCode(match[1]) : null;
+}
+
+/**
  * Reads the structured failure a command result or rejected diff query carries.
- * A host error keeps its code so a caller can offer a dedicated recovery path.
+ * A host error keeps its canonical code so a caller can offer a dedicated
+ * recovery path.
  */
 function commandFailure(
   value: unknown,
@@ -478,12 +508,16 @@ function commandFailure(
     return null;
   }
   const nested = asRecord(record.error);
-  const code = typeof nested?.code === "string" ? nested.code : null;
-  const message = typeof nested?.message === "string" ? nested.message : null;
+  const source = nested ?? (value instanceof Error ? record : null);
   const rejected = record.ok === false || record.status === "failed";
-  if (!code && !message && !rejected) {
+  if (!source && !rejected) {
     return null;
   }
+  const message =
+    typeof source?.message === "string" && source.message.length > 0
+      ? source.message
+      : null;
+  const code = canonicalCode(source?.code) ?? prefixCode(message);
   return { code, message: message ?? code ?? "The host rejected the command." };
 }
 
@@ -557,7 +591,9 @@ export function DiffViewer({
 
   const hostId = client.hostId ?? "";
   const store = client.store;
-  const getDiff = client.http.getDiff;
+  // HttpClient.getDiff reads its own baseUrl, token and fetch implementation
+  // through `this`, so the optional method must stay bound to its receiver.
+  const getDiff = client.http.getDiff?.bind(client.http);
   const inactive =
     workspace.status === "cleaned" || workspace.status === "archived";
   const gitCheckout =
