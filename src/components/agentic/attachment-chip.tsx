@@ -11,6 +11,8 @@ export type AttachmentChipProps = {
   className?: string;
 };
 
+type PreviewKind = "image" | "text" | "binary";
+
 type PreviewState =
   | { status: "idle" }
   | { status: "loading" }
@@ -18,9 +20,32 @@ type PreviewState =
   | {
       status: "ready";
       objectUrl: string;
-      image: boolean;
+      kind: PreviewKind;
       text: string | null;
     };
+
+/** MIME types the browser renders as plain text inside a `<pre>`. */
+const TEXT_MIME = [
+  "application/json",
+  "application/xml",
+  "application/javascript",
+  "application/x-javascript",
+  "application/x-sh",
+  "application/x-yaml",
+  "application/yaml",
+  "application/toml",
+];
+
+/** How a fetched attachment should preview, from its declared media type. */
+function previewKind(mimeType: string): PreviewKind {
+  if (mimeType.startsWith("image/")) {
+    return "image";
+  }
+  if (mimeType.startsWith("text/") || TEXT_MIME.includes(mimeType)) {
+    return "text";
+  }
+  return "binary";
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) {
@@ -35,8 +60,9 @@ function formatBytes(bytes: number): string {
 /**
  * One attachment reference rendered as a previewable and downloadable chip.
  * Previewing fetches the bytes through the authenticated HTTP client and keeps
- * them in an object URL that is revoked as soon as the chip or the preview is
- * replaced, so repeated previews never leak blob memory.
+ * them in an object URL; downloads reuse the same fetch path, and every URL is
+ * revoked once the browser has had time to start the download or when the chip
+ * unmounts, so a download is never aborted by an eager revoke.
  */
 export function AttachmentChip({
   attachment,
@@ -44,18 +70,19 @@ export function AttachmentChip({
   className,
 }: AttachmentChipProps) {
   const [state, setState] = useState<PreviewState>({ status: "idle" });
-  const objectUrl = useRef<string | null>(null);
+  const urls = useRef<Set<string>>(new Set());
 
-  const release = () => {
-    if (objectUrl.current) {
-      URL.revokeObjectURL(objectUrl.current);
-      objectUrl.current = null;
-    }
+  const track = (url: string): string => {
+    urls.current.add(url);
+    return url;
   };
 
   useEffect(
     () => () => {
-      release();
+      for (const url of urls.current) {
+        URL.revokeObjectURL(url);
+      }
+      urls.current.clear();
     },
     [],
   );
@@ -64,19 +91,40 @@ export function AttachmentChip({
     setState({ status: "loading" });
     try {
       const blob = await getBlob(attachment.attachment_id);
-      const image = attachment.mime_type.startsWith("image/");
-      release();
-      const url = URL.createObjectURL(blob);
-      objectUrl.current = url;
+      const kind = previewKind(attachment.mime_type);
+      const url = track(URL.createObjectURL(blob));
       setState({
         status: "ready",
         objectUrl: url,
-        image,
-        text: image ? null : await blob.text(),
+        kind,
+        text: kind === "text" ? await blob.text() : null,
       });
     } catch {
       setState({ status: "error" });
     }
+  };
+
+  const download = () => {
+    void getBlob(attachment.attachment_id)
+      .then((blob) => {
+        const url = track(URL.createObjectURL(blob));
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = attachment.name;
+        anchor.rel = "noopener";
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        // A browser starts reading the blob asynchronously, so the URL stays
+        // alive briefly after the click and is revoked on the next turn.
+        window.setTimeout(() => {
+          urls.current.delete(url);
+          URL.revokeObjectURL(url);
+        }, 1000);
+      })
+      .catch(() => {
+        setState({ status: "error" });
+      });
   };
 
   return (
@@ -95,16 +143,20 @@ export function AttachmentChip({
           {attachment.name}
         </span>
         <Badge tone="neutral">{formatBytes(attachment.size_bytes)}</Badge>
-        {state.status === "ready" ? (
-          <a
-            className="text-xs text-accent underline"
-            href={state.objectUrl}
-            download={attachment.name}
-            aria-label={`Download ${attachment.name}`}
-          >
-            Download
-          </a>
-        ) : null}
+        <a
+          className="text-xs text-accent underline"
+          href={`/api/attachments/${attachment.attachment_id}`}
+          download={attachment.name}
+          aria-label={`Download ${attachment.name}`}
+          onClick={(event) => {
+            // The visible link names the canonical URL, but the bytes must be
+            // fetched with the host client so token-authenticated hosts work.
+            event.preventDefault();
+            download();
+          }}
+        >
+          Download
+        </a>
       </span>
       {state.status === "loading" ? (
         <span className="text-xs text-muted-foreground">Loading preview…</span>
@@ -113,16 +165,20 @@ export function AttachmentChip({
         <span className="text-xs text-danger">Preview unavailable.</span>
       ) : null}
       {state.status === "ready" ? (
-        state.image ? (
+        state.kind === "image" ? (
           <img
             src={state.objectUrl}
             alt={attachment.name}
             className="max-h-48 max-w-full rounded-md border border-border"
           />
-        ) : (
+        ) : state.kind === "text" ? (
           <pre className="max-h-48 overflow-auto rounded-md bg-surface-muted p-2 font-mono text-xs whitespace-pre-wrap text-foreground">
             {state.text}
           </pre>
+        ) : (
+          <p className="rounded-md bg-surface-muted p-2 text-xs text-muted-foreground">
+            This file is not previewable; download it to open it.
+          </p>
         )
       ) : null}
     </span>

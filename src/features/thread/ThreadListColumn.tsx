@@ -107,7 +107,7 @@ export function ThreadListColumn({
                       : "text-foreground hover:bg-surface-muted",
                   )}
                 >
-                  {thread.title}
+                  {thread.title.trim() || "New thread"}
                 </button>
                 <div className="flex flex-wrap items-center gap-1 px-2">
                   <ThreadStatusBadge status={thread.status} />

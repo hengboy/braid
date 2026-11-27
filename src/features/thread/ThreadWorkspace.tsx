@@ -1,5 +1,6 @@
 import type { FollowUpBehavior } from "@braid/client-runtime";
 import type {
+  Activity,
   Approval,
   AttachmentInfo,
   HostDescriptor,
@@ -32,6 +33,10 @@ export type ThreadWorkspaceProps = {
   onGetBlob: (sha256: string) => Promise<Blob>;
   /** Workspace of the selected thread, when the host reported one. */
   workspace?: Workspace | null;
+  /** Whether this thread solely owns an active isolated worktree. */
+  workspaceExclusive?: boolean;
+  /** Committed warning activities of the selected thread. */
+  activities?: Activity[];
   attachments?: AttachmentInfo[];
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
@@ -80,6 +85,8 @@ export function ThreadWorkspace({
   onCommand,
   onGetBlob,
   workspace,
+  workspaceExclusive,
+  activities,
   attachments,
   onUploadAttachment,
   onGetAttachment,
@@ -94,7 +101,7 @@ export function ThreadWorkspace({
     return (
       <section
         aria-label="Thread workspace"
-        className="flex min-h-0 min-w-0 flex-1 items-center justify-center p-6"
+        className="flex h-full min-h-0 min-w-0 flex-1 items-center justify-center p-6"
       >
         <p className="text-sm text-muted-foreground">
           Select or create a thread to begin.
@@ -126,11 +133,13 @@ export function ThreadWorkspace({
   return (
     <section
       aria-label="Thread workspace"
-      className="flex min-h-0 min-w-0 flex-1 flex-col"
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
     >
       <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2">
         <div className="flex min-w-0 items-center gap-2">
-          <h1 className="truncate text-sm font-semibold">{thread.title}</h1>
+          <h1 className="truncate text-sm font-semibold">
+            {thread.title.trim() || "New thread"}
+          </h1>
           <ThreadStatusBadge status={thread.status} />
         </div>
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -213,17 +222,23 @@ export function ThreadWorkspace({
         attachments={attachments}
         onGetAttachment={onGetAttachment}
         workspace={workspace}
+        workspaceExclusive={workspaceExclusive}
+        activities={activities}
       />
 
       <div className="border-t border-border">
-        <QueueBar
-          thread={thread}
-          queuedTurns={queuedTurns}
-          onCommand={onCommand}
-          onUploadAttachment={onUploadAttachment}
-          onGetAttachment={onGetAttachment}
-          attachments={attachments}
-        />
+        {/* A queue only exists behind a running turn or a held queue; once the
+            thread is idle and unheld the host dispatches queued rows at once. */}
+        {queuedTurns.length > 0 && (thread.queue_held || running) ? (
+          <QueueBar
+            thread={thread}
+            queuedTurns={queuedTurns}
+            onCommand={onCommand}
+            onUploadAttachment={onUploadAttachment}
+            onGetAttachment={onGetAttachment}
+            attachments={attachments}
+          />
+        ) : null}
         <Composer
           key={thread.thread_id}
           thread={thread}

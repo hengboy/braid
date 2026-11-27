@@ -1,15 +1,30 @@
 import { type BraidStoreApi, createBraidStore } from "@braid/client-runtime";
 import type {
+  ActionApprovalRespondResult,
+  Activity,
   Approval,
+  AttachmentInfo,
+  CheckpointRecord,
+  CheckpointRestoreResult,
+  CheckpointUndoResult,
   EventEnvelope,
   HostDescriptor,
+  PaginatedDiffResponse,
   Project,
+  PromoteToSteerResult,
   ProviderSummary,
+  PtySessionInfo,
+  QueueReorderResult,
+  QuickActionRunResult,
+  QuickActionsResponse,
   Thread,
   ThreadSubscribeResult,
   ToolCallProgress,
   Turn,
   TurnHotSnapshot,
+  Workspace,
+  WorkspaceCleanResult,
+  WorkspaceMergeResult,
 } from "@braid/protocol-ts";
 import {
   act,
@@ -17,6 +32,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -28,6 +44,19 @@ type AppClient = Parameters<typeof App>[0]["client"];
 type AnyRecord = Record<string, unknown>;
 
 const HOST_ID = "local-host";
+
+/** The nine host methods whose success payload is a bare domain DTO. */
+const RESULT_DTO_METHODS = [
+  "queued_turn_edit",
+  "queued_turn_reorder",
+  "queued_turn_promote_to_steer",
+  "workspace_merge",
+  "workspace_clean",
+  "checkpoint_restore",
+  "checkpoint_undo_restore",
+  "quick_action_run",
+  "action_approval_respond",
+] as const;
 
 function asRecord(value: unknown): AnyRecord | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -95,6 +124,21 @@ function project(): Project {
   };
 }
 
+function workspaceFixture(overrides: Partial<Workspace> = {}): Workspace {
+  return {
+    workspace_id: "ws-1",
+    project_id: "proj-1",
+    kind: "worktree",
+    status: "active",
+    branch_name: "braid/review",
+    worktree_path: "/worktrees/braid/review",
+    base_branch: "main",
+    created_at: 1,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
 function thread(overrides: Partial<Thread> = {}): Thread {
   return {
     thread_id: "thread-1",
@@ -157,6 +201,100 @@ function approval(overrides: Partial<Approval> = {}): Approval {
   };
 }
 
+/**
+ * Realistic bare DTO responses for the host's result-DTO methods. No receipt
+ * envelope, so a consumer expecting `{ data }` cannot read them.
+ */
+function bareResult(method: string, command: AnyRecord): AnyRecord {
+  const threadId = String(command.thread_id ?? "thread-1");
+  const projectId = String(command.project_id ?? "proj-1");
+  const workspaceId = String(command.workspace_id ?? "ws-1");
+  switch (method) {
+    case "queued_turn_edit":
+    case "queued_turn_reorder": {
+      const result: QueueReorderResult = {
+        thread_id: threadId,
+        queued_turns: [],
+      };
+      return result;
+    }
+    case "queued_turn_promote_to_steer": {
+      const result: PromoteToSteerResult = {
+        turn: turn({ thread_id: threadId, status: "running" }),
+        dispatch: "steer_active",
+        queue_held: false,
+      };
+      return result as unknown as AnyRecord;
+    }
+    case "workspace_merge": {
+      const result: WorkspaceMergeResult = {
+        workspace: workspaceFixture({
+          project_id: projectId,
+          workspace_id: workspaceId,
+        }),
+        target_branch: "main",
+        merged_commit_sha: "f".repeat(40),
+      };
+      return result as unknown as AnyRecord;
+    }
+    case "workspace_clean": {
+      const result: WorkspaceCleanResult = {
+        workspace: workspaceFixture({
+          project_id: projectId,
+          workspace_id: workspaceId,
+          status: "cleaned",
+        }),
+        cancelled_approval_ids: [],
+      };
+      return result as unknown as AnyRecord;
+    }
+    case "checkpoint_restore": {
+      const result: CheckpointRestoreResult = {
+        confirmation_required: false,
+        affected_skipped_files: [],
+        pre_rollback_checkpoint_id: null,
+        rolled_back_turn_ids: [],
+      };
+      return result;
+    }
+    case "checkpoint_undo_restore": {
+      const result: CheckpointUndoResult = {
+        thread_id: threadId,
+        restored_pre_rollback_checkpoint_id: "cp-undo",
+        restored_turn_ids: [],
+      };
+      return result;
+    }
+    case "quick_action_run": {
+      const result: QuickActionRunResult = {
+        outcome: "started",
+        workspace_id: workspaceId,
+        action_id: String(command.action_id ?? "act-1"),
+        pty_session_id: "pty-1",
+      };
+      return result;
+    }
+    case "action_approval_respond": {
+      const result: ActionApprovalRespondResult = {
+        approval: {
+          approval_id: String(command.approval_id ?? "appr-1"),
+          workspace_id: workspaceId,
+          thread_id: threadId,
+          action_id: "act-1",
+          command_sha256: "c".repeat(64),
+          canonical_commands: ["npm run test"],
+          status: "allowed_once",
+        },
+        workspace_id: workspaceId,
+        pty_session_id: "pty-1",
+      };
+      return result as unknown as AnyRecord;
+    }
+    default:
+      return {};
+  }
+}
+
 type FakeClient = {
   hostId: string;
   store: BraidStoreApi;
@@ -165,12 +303,26 @@ type FakeClient = {
   reconnect: ReturnType<typeof vi.fn>;
   emit: (envelope: EventEnvelope) => void;
   onEvent?: (listener: (envelope: EventEnvelope) => void) => () => void;
+  /** Set to reject one RPC method so app-side error banners can be exercised. */
+  failMethod: string | null;
+  failMessage: string;
   http: {
     health: ReturnType<typeof vi.fn>;
     listProjects: ReturnType<typeof vi.fn>;
     createProject: ReturnType<typeof vi.fn>;
+    updateProject: ReturnType<typeof vi.fn>;
     listThreads: ReturnType<typeof vi.fn>;
+    listWorkspaces: ReturnType<typeof vi.fn>;
     listTurns: ReturnType<typeof vi.fn>;
+    listCheckpoints: ReturnType<typeof vi.fn>;
+    listPtySessions: ReturnType<typeof vi.fn>;
+    closePtySession: ReturnType<typeof vi.fn>;
+    getDiff: ReturnType<typeof vi.fn>;
+    listQuickActions: ReturnType<typeof vi.fn>;
+    createPtySession: ReturnType<typeof vi.fn>;
+    listAttachments: ReturnType<typeof vi.fn>;
+    uploadAttachment: ReturnType<typeof vi.fn>;
+    getAttachment: ReturnType<typeof vi.fn>;
     getBlob: ReturnType<typeof vi.fn>;
     pair: ReturnType<typeof vi.fn>;
   };
@@ -180,25 +332,40 @@ type FakeClient = {
 function createFakeClient(): FakeClient {
   const store = createBraidStore();
   const listeners = new Set<(envelope: EventEnvelope) => void>();
+  const config = {
+    failMethod: null as string | null,
+    failMessage: "RPC command failed",
+  };
+  let seq = 10;
 
   const submit = vi.fn(async (command: unknown) => {
     const record = asRecord(command);
-    if (record?.method === "thread_create") {
+    const method = String(record?.method ?? "");
+    if (config.failMethod === method) {
+      throw new Error(config.failMessage);
+    }
+    if (method === "thread_create") {
       const created = thread({
-        project_id: String(record.project_id ?? "proj-1"),
-        title: String(record.title ?? "Auth refactor"),
-        provider: String(record.provider ?? "codex"),
-        model: String(record.model ?? "codex-model-1"),
+        project_id: String(record?.project_id ?? "proj-1"),
+        title: String(record?.title ?? "Auth refactor"),
+        provider: String(record?.provider ?? "codex"),
+        model: String(record?.model ?? "codex-model-1"),
       });
       store.applyEvent(HOST_ID, {
-        seq: 10,
+        seq: seq++,
         stream_id: HOST_ID,
         event: { type: "thread_created", thread: created },
       });
+      return {
+        command_id: String(record?.command_id ?? "cmd-1"),
+        status: "accepted",
+        data: created,
+        error: null,
+      };
     }
-    if (record?.method === "approval_respond") {
+    if (method === "approval_respond") {
       store.applyEvent(HOST_ID, {
-        seq: 11,
+        seq: seq++,
         stream_id: HOST_ID,
         event: {
           type: "approval_resolved",
@@ -212,6 +379,19 @@ function createFakeClient(): FakeClient {
           }),
         },
       });
+    }
+    if (method === "workspace_clean" || method === "workspace_merge") {
+      const result = bareResult(method, record ?? {});
+      const workspace = (result as { workspace: Workspace }).workspace;
+      store.applyEvent(HOST_ID, {
+        seq: seq++,
+        stream_id: HOST_ID,
+        event: { type: "workspace_updated", workspace },
+      });
+      return result;
+    }
+    if ((RESULT_DTO_METHODS as readonly string[]).includes(method)) {
+      return bareResult(method, record ?? {});
     }
     return {
       command_id: record?.command_id ?? "cmd-1",
@@ -227,6 +407,18 @@ function createFakeClient(): FakeClient {
     submit,
     subscribeThread: vi.fn(async () => undefined),
     reconnect: vi.fn(async () => undefined),
+    get failMethod() {
+      return config.failMethod;
+    },
+    set failMethod(value: string | null) {
+      config.failMethod = value;
+    },
+    get failMessage() {
+      return config.failMessage;
+    },
+    set failMessage(value: string) {
+      config.failMessage = value;
+    },
     emit: (envelope) => {
       for (const listener of listeners) {
         listener(envelope);
@@ -247,8 +439,56 @@ function createFakeClient(): FakeClient {
       })),
       listProjects: vi.fn(async () => [] as Project[]),
       createProject: vi.fn(async () => project()),
+      updateProject: vi.fn(async (id: string, patch: AnyRecord) => ({
+        ...project(),
+        project_id: id,
+        ...patch,
+      })),
       listThreads: vi.fn(async () => [] as Thread[]),
+      listWorkspaces: vi.fn(async () => [workspaceFixture()]),
       listTurns: vi.fn(async () => [] as Turn[]),
+      listCheckpoints: vi.fn(async () => [] as CheckpointRecord[]),
+      listPtySessions: vi.fn(async () => [] as PtySessionInfo[]),
+      closePtySession: vi.fn(async () => undefined),
+      getDiff: vi.fn(
+        async () =>
+          ({
+            files: [],
+            patches: [],
+            next_cursor: null,
+            has_more: false,
+          }) as PaginatedDiffResponse,
+      ),
+      listQuickActions: vi.fn(
+        async () =>
+          ({
+            workspace_id: "ws-1",
+            actions: [],
+            warnings: [],
+            pending_approvals: [],
+          }) as QuickActionsResponse,
+      ),
+      createPtySession: vi.fn(
+        async () =>
+          ({
+            session_id: "pty-1",
+            status: "running",
+          }) as PtySessionInfo,
+      ),
+      listAttachments: vi.fn(async () => [] as AttachmentInfo[]),
+      uploadAttachment: vi.fn(
+        async (file: File) =>
+          ({
+            attachment_id: "att-1",
+            thread_id: "thread-1",
+            name: file.name,
+            mime_type: file.type || "application/octet-stream",
+            size_bytes: file.size,
+            sha256: "a".repeat(64),
+            created_at: 1,
+          }) as AttachmentInfo,
+      ),
+      getAttachment: vi.fn(async () => new Blob(["attachment body"])),
       getBlob: vi.fn(async () => new Blob(["spilled blob content here"])),
       pair: vi.fn(async () => ({
         token: "super-secret-token",
@@ -351,8 +591,13 @@ function snapshotFor(
 
 /** Locates the follow-up behavior toggle without depending on its UI primitive. */
 function findFollowUpToggle(name: RegExp): HTMLElement | null {
+  // The submit button can share the active mode label, so exclude submit
+  // controls and keep the mode toggle (an aria-pressed button or checkbox).
+  const buttons = screen
+    .queryAllByRole("button", { name })
+    .filter((element) => (element as HTMLButtonElement).type !== "submit");
   return (
-    screen.queryByRole("button", { name }) ??
+    buttons[0] ??
     screen.queryByRole("checkbox", { name }) ??
     screen.queryByLabelText(name) ??
     null
@@ -469,12 +714,16 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    const steer = await screen.findByRole("button", { name: "Steer" });
+    const steer = (
+      await screen.findAllByRole("button", { name: "Steer" })
+    ).find((candidate) => candidate.getAttribute("type") === "submit");
+    expect(steer).toBeDefined();
+    expect(steer?.textContent).toBe("Steer");
     await user.type(
       screen.getByPlaceholderText("Message the agent"),
       "first follow up",
     );
-    await user.click(steer);
+    await user.click(steer as HTMLElement);
     await waitFor(() =>
       expect(dispatched(client, "message_submit")).toHaveLength(1),
     );
@@ -853,7 +1102,9 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    const toggle = findFollowUpToggle(/queue/i);
+    // The follow-up control names the active mode, so steering is the toggle
+    // label before the preference is changed.
+    const toggle = findFollowUpToggle(/steer/i);
     expect(toggle).not.toBeNull();
     await user.click(toggle as HTMLElement);
     expect(
@@ -951,5 +1202,268 @@ describe("Braid workbench app flow", () => {
     expect(stored.some((value) => value?.includes("super-secret-token"))).toBe(
       false,
     );
+  });
+
+  it("result DTO methods return bare payloads without a receipt envelope", async () => {
+    const client = createFakeClient();
+    for (const method of RESULT_DTO_METHODS) {
+      const result = await (
+        client.submit as (command: AnyRecord) => Promise<AnyRecord>
+      )({ method, command_id: "cmd-contract" });
+      expect(Object.keys(result).length).toBeGreaterThan(0);
+      expect(result).not.toHaveProperty("data");
+      expect(result).not.toHaveProperty("error");
+    }
+  });
+
+  it("workspace badges reflect a clean without a manual reload", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    client.http.listWorkspaces.mockImplementation(async () => {
+      const state = client.store.getState().hosts[client.hostId];
+      return state?.workspacesByProject["proj-1"] ?? [workspaceFixture()];
+    });
+    seedThread(client);
+
+    renderApp(client);
+    await user.click(await screen.findByRole("button", { name: /review/i }));
+    const before = client.http.listWorkspaces.mock.calls.length;
+    await user.click(await screen.findByRole("button", { name: /^clean$/i }));
+
+    expect(dispatched(client, "workspace_clean")).toEqual([
+      expect.objectContaining({ force: false }),
+    ]);
+    await waitFor(() =>
+      expect(screen.getAllByText(/cleaned/i).length).toBeGreaterThan(0),
+    );
+    await waitFor(() =>
+      expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(
+        before,
+      ),
+    );
+  });
+
+  it("uploaded attachments appear immediately without refetching threads", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const capabilities = hostDescriptor();
+    capabilities.capabilities.supports_attachments = true;
+    capabilities.capabilities.max_attachment_bytes = 1_000_000;
+    client.store.setHostDescriptor(client.hostId, capabilities);
+    seedThread(
+      client,
+      { title: "Attachments" },
+      {
+        turns: [
+          turn({
+            status: "completed",
+            user_message: { text: "look at this", attachments: ["att-1"] },
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    expect(await screen.findByText("look at this")).toBeInTheDocument();
+    const before = client.http.listThreads.mock.calls.length;
+
+    await user.upload(
+      screen.getByLabelText("Attach file to message"),
+      new File(["body"], "notes.txt", { type: "text/plain" }),
+    );
+    expect(client.http.uploadAttachment).toHaveBeenCalledWith(
+      "thread-1",
+      expect.any(File),
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    await waitFor(() =>
+      expect(
+        within(timeline).getByRole("button", { name: /preview/i }),
+      ).toBeInTheDocument(),
+    );
+    expect(client.http.listThreads).toHaveBeenCalledTimes(before);
+  });
+
+  it("checkpoint_created enables that turn's timeline checkpoint restore", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Checkpoints" },
+      {
+        turns: [turn({ status: "completed", checkpoint_id: null })],
+      },
+    );
+
+    renderApp(client);
+    expect(await screen.findByText("hello")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Restore checkpoint" }),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "checkpoint_created",
+          checkpoint: {
+            checkpoint_id: "cp-20",
+            thread_id: "thread-1",
+            turn_id: "turn-1",
+            kind: "turn",
+            created_at: 20,
+            skipped_files: [],
+          },
+        },
+      });
+    });
+
+    expect(
+      await screen.findByRole("button", { name: "Restore checkpoint" }),
+    ).toBeInTheDocument();
+  });
+
+  it("timeline shows warning activities and never repeats queued turns", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Timeline" },
+      {
+        turns: [
+          turn({
+            status: "completed",
+            user_message: { text: "kept turn", attachments: [] },
+          }),
+        ],
+        queued: [
+          turn({
+            turn_id: "q-only",
+            status: "queued",
+            user_message: { text: "queued only", attachments: [] },
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    expect(await screen.findByText("kept turn")).toBeInTheDocument();
+    expect(screen.queryByText("queued only")).not.toBeInTheDocument();
+
+    const activities: Activity[] = [
+      {
+        activity_id: "act-skip",
+        thread_id: "thread-1",
+        turn_id: "turn-1",
+        kind: "checkpoint_skipped_files_warning",
+        summary: "Skipped files were not captured",
+        payload: {},
+        created_at: 2,
+      },
+      {
+        activity_id: "act-system",
+        thread_id: "thread-1",
+        turn_id: "turn-1",
+        kind: "system",
+        summary: "Checkpoint restored",
+        payload: {},
+        created_at: 3,
+      },
+    ];
+    for (const [index, activity] of activities.entries()) {
+      act(() => {
+        client.emit({
+          seq: 30 + index,
+          stream_id: "thread:thread-1",
+          event: { type: "activity", activity },
+        });
+      });
+    }
+
+    expect(
+      await screen.findByText("Skipped files were not captured"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Checkpoint restored")).toBeInTheDocument();
+    expect(screen.queryByText("queued only")).not.toBeInTheDocument();
+  });
+
+  it("follow-up control names the active mode and persists across remount", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { status: "working" }, { turns: [turn()] });
+
+    const mounted = renderApp(client);
+    const steer = (
+      await screen.findAllByRole("button", { name: /^steer$/i })
+    ).find((candidate) => candidate.getAttribute("type") !== "submit");
+    expect(steer).toBeDefined();
+    await user.click(steer as HTMLElement);
+    expect(
+      JSON.parse(localStorage.getItem("braid.preferences") ?? "{}"),
+    ).toEqual(expect.objectContaining({ followUpBehavior: "queue" }));
+    expect(
+      screen.getAllByRole("button", { name: /^queue$/i }).length,
+    ).toBeGreaterThan(0);
+
+    mounted.unmount();
+    renderApp(client);
+    expect(
+      (await screen.findAllByRole("button", { name: /^queue$/i })).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("untitled threads show New thread and the workspace fills its height", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { title: "" });
+
+    renderApp(client);
+    expect((await screen.findAllByText("New thread")).length).toBeGreaterThan(
+      1,
+    );
+    expect(
+      screen.getByRole("region", { name: /thread workspace/i }),
+    ).toHaveClass("h-full");
+  });
+
+  it("thread creation failures render a dismissible alert", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.failMethod = "thread_create";
+    client.failMessage = "host refused thread creation";
+
+    renderApp(client);
+    await user.click(await screen.findByRole("button", { name: "New Thread" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/host refused thread creation/i);
+    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("thread command failures render a dismissible alert", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { status: "working" }, { turns: [turn()] });
+    client.failMethod = "message_submit";
+    client.failMessage = "host rejected the follow-up";
+
+    renderApp(client);
+    const composer = await screen.findByPlaceholderText("Message the agent");
+    await user.type(composer, "this will fail");
+    fireEvent.keyDown(composer, { key: "Enter" });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/host rejected the follow-up/i);
+    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 });

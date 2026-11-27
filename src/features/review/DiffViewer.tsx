@@ -1,13 +1,18 @@
-import type { BraidStoreApi, DiffQueryParams } from "@braid/client-runtime";
+import {
+  type BraidStoreApi,
+  type DiffQueryParams,
+  diffKeys,
+} from "@braid/client-runtime";
 import type {
+  CheckpointRecord,
   PaginatedDiffResponse,
   PtySessionInfo,
   QuickActionsResponse,
   Workspace,
 } from "@braid/protocol-ts";
 import { parsePatchFiles } from "@pierre/diffs";
+import { useQuery } from "@tanstack/react-query";
 import {
-  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -429,12 +434,57 @@ function FileSection({
         ) : null}
       </div>
       {view === "split" ? (
-        <SplitFile file={file} tokens={tokens} />
+        <div className="overflow-x-auto">
+          <SplitFile file={file} tokens={tokens} />
+        </div>
       ) : (
-        <UnifiedFile file={file} tokens={tokens} />
+        <div className="overflow-x-auto">
+          <UnifiedFile file={file} tokens={tokens} />
+        </div>
       )}
     </section>
   );
+}
+
+type RpcRecord = Record<string, unknown>;
+type RestoreMode = "files_and_conversation" | "conversation_only";
+
+function asRecord(value: unknown): RpcRecord | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as RpcRecord)
+    : null;
+}
+
+/** Human-readable text of a rejected command or query. */
+function errorMessageOf(error: unknown): string {
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  const message = asRecord(error)?.message;
+  return typeof message === "string" && message.length > 0
+    ? message
+    : String(error);
+}
+
+/**
+ * Reads the structured failure a command result or rejected diff query carries.
+ * A host error keeps its code so a caller can offer a dedicated recovery path.
+ */
+function commandFailure(
+  value: unknown,
+): { code: string | null; message: string } | null {
+  const record = asRecord(value);
+  if (!record) {
+    return null;
+  }
+  const nested = asRecord(record.error);
+  const code = typeof nested?.code === "string" ? nested.code : null;
+  const message = typeof nested?.message === "string" ? nested.message : null;
+  const rejected = record.ok === false || record.status === "failed";
+  if (!code && !message && !rejected) {
+    return null;
+  }
+  return { code, message: message ?? code ?? "The host rejected the command." };
 }
 
 export type DiffViewerProps = {
@@ -446,15 +496,34 @@ export type DiffViewerProps = {
   view: DiffViewSettings;
   onViewChange: (view: DiffViewSettings) => void;
   onCommand?: (command: Record<string, unknown>) => unknown;
+  /** Thread checkpoints, newest last. */
+  checkpoints?: CheckpointRecord[];
+  /** Whether this thread solely owns an active isolated worktree. */
+  workspaceExclusive?: boolean;
+  /** Announces a failed diff request or command to the drawer banner. */
+  onError?: (message: string) => void;
 };
 
-type PendingConfirmation = null | "merge" | "clean";
+type PagingState = {
+  scope: string;
+  cursor: string | null;
+  history: (string | null)[];
+  note: string | null;
+};
+
+type PendingSkippedRestore = {
+  command: RpcRecord;
+  files: string[];
+};
 
 /**
  * Paginated workspace diff. Pierre parses each unified patch and Shiki (in a
  * worker) tokenizes it, while a failed worker degrades to plain monospace
- * lines. The visible page refreshes when the host reports workspace file
- * changes; a cleaned workspace keeps historical checkpoint diffs readable.
+ * lines. Pages live in the shared query cache keyed by workspace, checkpoint
+ * and cursor, so two surfaces showing the same page share one request. An
+ * inactive workspace waits for its checkpoints and then reads a historical
+ * checkpoint diff instead of asking the host for a live one; only an active,
+ * isolated worktree enables file restore, merge and clean.
  */
 export function DiffViewer({
   client,
@@ -465,21 +534,46 @@ export function DiffViewer({
   view,
   onViewChange,
   onCommand,
+  checkpoints = [],
+  workspaceExclusive = true,
+  onError,
 }: DiffViewerProps) {
-  const [page, setPage] = useState<PaginatedDiffResponse | null>(null);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [history, setHistory] = useState<(string | null)[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshNote, setRefreshNote] = useState<string | null>(null);
-  const [confirmation, setConfirmation] = useState<PendingConfirmation>(null);
+  const [selection, setSelection] = useState<{
+    scope: string;
+    id: string | null;
+  }>(() => ({
+    scope: `${workspace.workspace_id}|${checkpointId ?? ""}`,
+    id: null,
+  }));
+  const [pagingState, setPagingState] = useState<PagingState>(() => ({
+    scope: "",
+    cursor: null,
+    history: [],
+    note: null,
+  }));
+  const [forceClean, setForceClean] = useState(false);
+  const [skippedRestore, setSkippedRestore] =
+    useState<PendingSkippedRestore | null>(null);
 
-  const cleaned = workspace.status === "cleaned";
-  const fileRestoreAvailable =
-    workspace.kind === "worktree" && workspace.status === "active";
-
-  const store = client.store;
   const hostId = client.hostId ?? "";
+  const store = client.store;
+  const getDiff = client.http.getDiff;
+  const inactive =
+    workspace.status === "cleaned" || workspace.status === "archived";
+  const gitCheckout =
+    workspace.kind === "worktree" || workspace.kind === "main";
+  const hasGitContext =
+    gitCheckout &&
+    (workspace.kind === "main" || workspace.branch_name.trim().length > 0);
+
+  const descriptor = useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    () => store?.getState().hosts[hostId]?.descriptor,
+    () => undefined,
+  );
+  const supportsDiff =
+    descriptor?.capabilities.supports_paginated_diff !== false;
+
   const fileChangeVersion = useSyncExternalStore(
     store ? store.subscribe : noopSubscribe,
     () =>
@@ -491,50 +585,108 @@ export function DiffViewer({
     () => 0,
   );
 
-  const load = useCallback(
-    async (nextCursor: string | null) => {
-      if (!client.http.getDiff) {
-        setError("This host does not expose diffs.");
-        setLoading(false);
-        return;
-      }
-      setLoading(true);
-      setError(null);
-      try {
-        const params: DiffQueryParams = {
-          workspace_id: workspace.workspace_id,
-        };
-        if (checkpointId) {
-          params.checkpoint_id = checkpointId;
-        }
-        if (nextCursor) {
-          params.cursor = nextCursor;
-        }
-        const data = await client.http.getDiff(projectId, params);
-        setPage(data ?? null);
-      } catch {
-        setError("Could not load the workspace diff.");
-      } finally {
-        setLoading(false);
-      }
-    },
-    [client, projectId, workspace.workspace_id, checkpointId],
+  const selectionScope = `${workspace.workspace_id}|${checkpointId ?? ""}`;
+  const selectedCheckpoint =
+    selection.scope === selectionScope ? selection.id : null;
+  const latestCheckpoint =
+    checkpoints[checkpoints.length - 1]?.checkpoint_id ?? null;
+  const effectiveCheckpointId =
+    checkpointId ?? selectedCheckpoint ?? (inactive ? latestCheckpoint : null);
+
+  const scopeKey = `${workspace.workspace_id}|${effectiveCheckpointId ?? "live"}`;
+  const paging: PagingState =
+    pagingState.scope === scopeKey
+      ? pagingState
+      : { scope: scopeKey, cursor: null, history: [], note: null };
+  const updatePaging = (patch: Partial<Omit<PagingState, "scope">>) => {
+    const base =
+      pagingState.scope === scopeKey
+        ? pagingState
+        : { scope: scopeKey, cursor: null, history: [], note: null };
+    setPagingState({ ...base, ...patch });
+  };
+
+  const live = workspace.status === "active";
+  const queriesEnabled =
+    supportsDiff &&
+    Boolean(getDiff) &&
+    hasGitContext &&
+    (live || Boolean(effectiveCheckpointId));
+
+  const diffParams: DiffQueryParams = {
+    workspace_id: workspace.workspace_id,
+  };
+  if (effectiveCheckpointId) {
+    diffParams.checkpoint_id = effectiveCheckpointId;
+  }
+  if (paging.cursor) {
+    diffParams.cursor = paging.cursor;
+  }
+  const diffDescriptor = diffKeys.list(
+    hostId,
+    projectId,
+    workspace.workspace_id,
+    diffParams,
   );
+  const diffQuery = useQuery({
+    queryKey: diffDescriptor.queryKey,
+    queryFn: () =>
+      getDiff
+        ? getDiff(projectId, diffParams)
+        : Promise.reject(new Error("This host does not expose diffs.")),
+    enabled: queriesEnabled,
+  });
 
-  useEffect(() => {
-    void load(cursor);
-  }, [load, cursor]);
+  const diffFailure = commandFailure(diffQuery.error);
+  const gitUnavailable =
+    diffFailure?.code === "GitUnavailable" ||
+    /git\s*unavailable|not a git/i.test(diffFailure?.message ?? "");
 
-  const lastVersion = useRef(fileChangeVersion);
+  const reportedQueryError = useRef<unknown>(null);
   useEffect(() => {
-    if (fileChangeVersion === lastVersion.current) {
+    const error = diffQuery.error;
+    if (!error || reportedQueryError.current === error) {
       return;
     }
-    lastVersion.current = fileChangeVersion;
-    setRefreshNote("Workspace files changed. The diff was refreshed.");
-    void load(cursor);
-  }, [fileChangeVersion, load, cursor]);
+    reportedQueryError.current = error;
+    const failure = commandFailure(error);
+    if (failure?.code === "GitUnavailable") {
+      return;
+    }
+    onError?.(failure?.message ?? errorMessageOf(error));
+  }, [diffQuery.error, onError]);
 
+  const lastFileChange = useRef({
+    scope: scopeKey,
+    version: fileChangeVersion,
+  });
+  useEffect(() => {
+    const previous = lastFileChange.current;
+    if (previous.scope !== scopeKey) {
+      lastFileChange.current = { scope: scopeKey, version: fileChangeVersion };
+      return;
+    }
+    if (previous.version === fileChangeVersion) {
+      return;
+    }
+    lastFileChange.current = { scope: scopeKey, version: fileChangeVersion };
+    if (!queriesEnabled) {
+      return;
+    }
+    setPagingState((current) => {
+      const base =
+        current.scope === scopeKey
+          ? current
+          : { scope: scopeKey, cursor: null, history: [], note: null };
+      return {
+        ...base,
+        note: "Workspace files changed. The diff was refreshed.",
+      };
+    });
+    void diffQuery.refetch();
+  }, [fileChangeVersion, queriesEnabled, scopeKey, diffQuery.refetch]);
+
+  const page = queriesEnabled ? (diffQuery.data ?? null) : null;
   const files = useMemo(
     () =>
       (page?.patches ?? []).map((patch) => ({
@@ -545,70 +697,143 @@ export function DiffViewer({
   );
 
   const advance = (next: string | null) => {
-    setHistory((current) => [...current, cursor]);
-    setCursor(next);
+    updatePaging({ history: [...paging.history, paging.cursor], cursor: next });
+  };
+  const goBack = () => {
+    const previous = paging.history[paging.history.length - 1] ?? null;
+    updatePaging({ history: paging.history.slice(0, -1), cursor: previous });
   };
 
-  const goBack = () => {
-    const previous = history[history.length - 1] ?? null;
-    setHistory((current) => current.slice(0, -1));
-    setCursor(previous);
+  const reportFailure = (message: string) => {
+    onError?.(message);
+  };
+
+  const runCommand = async (command: RpcRecord): Promise<unknown> => {
+    if (!onCommand) {
+      return null;
+    }
+    try {
+      return await onCommand(command);
+    } catch (error) {
+      reportFailure(errorMessageOf(error));
+      return null;
+    }
+  };
+
+  const handleWorkspaceResult = (result: unknown, offerForce = true) => {
+    const failure = commandFailure(result);
+    if (!failure) {
+      return;
+    }
+    if (offerForce && failure.code === "DirtyWorktree") {
+      setForceClean(true);
+      return;
+    }
+    reportFailure(failure.message);
+  };
+
+  const mergeWorkspace = () => {
+    void runCommand({
+      method: "workspace_merge",
+      project_id: projectId,
+      workspace_id: workspace.workspace_id,
+      merge_target_branch: workspace.base_branch ?? null,
+    }).then((result) => handleWorkspaceResult(result));
+  };
+
+  const cleanWorkspace = (force: boolean) => {
+    void runCommand({
+      method: "workspace_clean",
+      project_id: projectId,
+      workspace_id: workspace.workspace_id,
+      force,
+    }).then((result) => handleWorkspaceResult(result, !force));
+  };
+
+  const forceCleanWorkspace = () => {
+    setForceClean(false);
+    cleanWorkspace(true);
   };
 
   /**
    * Restores the turn that owns the visible checkpoint, falling back to the
-   * thread's latest live turn. A files-and-conversation restore may name only
-   * the target turn's own checkpoint, while a conversation-only restore must
-   * carry no checkpoint id at all.
+   * thread's latest live turn. A files-and-conversation restore names that
+   * turn's own checkpoint (or the selected historical one), while a
+   * conversation-only restore must carry no checkpoint id at all.
    */
-  const restore = (mode: "files_and_conversation" | "conversation_only") => {
-    if (!onCommand) {
-      return;
-    }
+  const restoreCommand = (mode: RestoreMode): RpcRecord => {
     const turns =
       client.store?.getState().hosts[hostId]?.turnsByThread[threadId] ?? [];
     const target =
       turns.find(
-        (turn) => checkpointId !== null && turn.checkpoint_id === checkpointId,
+        (turn) =>
+          effectiveCheckpointId !== null &&
+          turn.checkpoint_id === effectiveCheckpointId,
       ) ??
       [...turns].reverse().find((turn) => turn.rolled_back_at == null) ??
       turns[turns.length - 1];
-    void onCommand({
+    return {
       method: "checkpoint_restore",
       thread_id: threadId,
       target_turn_id: target?.turn_id ?? threadId,
       restore_mode: mode,
       checkpoint_id:
         mode === "files_and_conversation"
-          ? (target?.checkpoint_id ?? null)
+          ? (target?.checkpoint_id ?? effectiveCheckpointId)
           : null,
       confirm_skipped_files: false,
-    });
+    };
   };
 
-  const dispatchConfirmed = () => {
-    const action = confirmation;
-    setConfirmation(null);
-    if (!onCommand) {
+  const requestRestore = (mode: RestoreMode) => {
+    void (async () => {
+      const command = restoreCommand(mode);
+      const result = await runCommand(command);
+      if (result === null) {
+        return;
+      }
+      const failure = commandFailure(result);
+      if (failure) {
+        reportFailure(failure.message);
+        return;
+      }
+      const payload = asRecord(asRecord(result)?.data) ?? asRecord(result);
+      if (payload?.confirmation_required !== true) {
+        return;
+      }
+      const affected = Array.isArray(payload.affected_skipped_files)
+        ? payload.affected_skipped_files.filter(
+            (path): path is string => typeof path === "string",
+          )
+        : [];
+      setSkippedRestore({
+        command: { ...command, confirm_skipped_files: true },
+        files: affected,
+      });
+    })();
+  };
+
+  const confirmSkippedRestore = () => {
+    const pending = skippedRestore;
+    setSkippedRestore(null);
+    if (!pending) {
       return;
     }
-    if (action === "merge") {
-      void onCommand({
-        method: "workspace_merge",
-        project_id: projectId,
-        workspace_id: workspace.workspace_id,
-        merge_target_branch: workspace.base_branch ?? null,
-      });
-    }
-    if (action === "clean") {
-      void onCommand({
-        method: "workspace_clean",
-        project_id: projectId,
-        workspace_id: workspace.workspace_id,
-        force: false,
-      });
-    }
+    void (async () => {
+      const result = await runCommand(pending.command);
+      const failure = result === null ? null : commandFailure(result);
+      if (failure) {
+        reportFailure(failure.message);
+      }
+    })();
   };
+
+  const fileRestoreAvailable =
+    workspaceExclusive &&
+    workspace.kind === "worktree" &&
+    workspace.status === "active";
+  const canManageWorktree =
+    workspace.kind === "worktree" && workspace.status === "active";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
@@ -632,11 +857,37 @@ export function DiffViewer({
         >
           Split
         </Button>
+        {checkpoints.length > 0 ? (
+          <label className="flex items-center gap-1 text-xs text-muted-foreground">
+            Checkpoint
+            <select
+              aria-label="Checkpoint"
+              className="rounded-md border border-border bg-surface px-1 py-0.5 text-xs text-foreground"
+              value={effectiveCheckpointId ?? ""}
+              onChange={(event) =>
+                setSelection({
+                  scope: selectionScope,
+                  id: event.target.value || null,
+                })
+              }
+            >
+              {live ? <option value="">Live workspace</option> : null}
+              {checkpoints.map((checkpoint) => (
+                <option
+                  key={checkpoint.checkpoint_id}
+                  value={checkpoint.checkpoint_id}
+                >
+                  {checkpoint.checkpoint_id}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
         <div className="ml-auto flex items-center gap-1">
           <Button
             size="sm"
             variant="outline"
-            disabled={history.length === 0}
+            disabled={paging.history.length === 0}
             onClick={goBack}
           >
             Previous page
@@ -644,7 +895,7 @@ export function DiffViewer({
           <Button
             size="sm"
             variant="outline"
-            disabled={!page?.has_more}
+            disabled={!queriesEnabled || !page?.has_more}
             onClick={() => advance(page?.next_cursor ?? null)}
           >
             Next page
@@ -652,30 +903,53 @@ export function DiffViewer({
         </div>
       </div>
 
-      {cleaned ? (
+      {inactive ? (
         <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-          This cleaned workspace is read-only. Historical checkpoint diffs stay
+          This workspace is read-only. Historical checkpoint diffs stay
           readable.
         </p>
       ) : null}
-      {refreshNote ? (
-        <p className="text-xs text-muted-foreground">{refreshNote}</p>
+      {inactive && !effectiveCheckpointId ? (
+        <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+          No checkpoints are available for this read-only workspace, so there is
+          no historical diff to show.
+        </p>
+      ) : null}
+      {!gitCheckout ? (
+        <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+          This project is not a Git checkout, so diffs, Merge and Clean are
+          unavailable.
+        </p>
+      ) : null}
+      {!supportsDiff ? (
+        <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+          Paginated diffs are unavailable on this host.
+        </p>
+      ) : null}
+      {gitUnavailable ? (
+        <p className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+          Git is unavailable for this workspace, so diff history cannot be
+          loaded.
+        </p>
+      ) : null}
+      {paging.note ? (
+        <p className="text-xs text-muted-foreground">{paging.note}</p>
       ) : null}
 
       <div className="flex flex-wrap items-center gap-1">
         <Button
           size="sm"
           variant="outline"
-          disabled={cleaned}
-          onClick={() => setConfirmation("merge")}
+          disabled={!canManageWorktree}
+          onClick={mergeWorkspace}
         >
           Merge
         </Button>
         <Button
           size="sm"
           variant="outline"
-          disabled={cleaned}
-          onClick={() => setConfirmation("clean")}
+          disabled={!canManageWorktree}
+          onClick={() => cleanWorkspace(false)}
         >
           Clean
         </Button>
@@ -683,24 +957,22 @@ export function DiffViewer({
           size="sm"
           variant="outline"
           disabled={!fileRestoreAvailable}
-          onClick={() => restore("files_and_conversation")}
+          onClick={() => requestRestore("files_and_conversation")}
         >
           {fileRestoreAvailable ? "Restore" : "Restore files"}
         </Button>
         <Button
           size="sm"
           variant="outline"
-          disabled={cleaned}
-          onClick={() => restore("conversation_only")}
+          onClick={() => requestRestore("conversation_only")}
         >
           Restore conversation only
         </Button>
         <Button
           size="sm"
           variant="outline"
-          disabled={cleaned}
           onClick={() =>
-            void onCommand?.({
+            void runCommand({
               method: "checkpoint_undo_restore",
               thread_id: threadId,
             })
@@ -724,23 +996,23 @@ export function DiffViewer({
               size="sm"
               variant="ghost"
               aria-label={`Go to ${file.path}`}
+              title={file.path}
               onClick={() => {
                 const element = document.getElementById(`diff-file-${index}`);
                 element?.scrollIntoView({ block: "nearest" });
               }}
             >
-              {index + 1}
+              {file.path.split("/").pop() ?? file.path}
             </Button>
           ))}
         </nav>
       ) : null}
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
-        {loading && !page ? (
+        {queriesEnabled && diffQuery.isPending && !page ? (
           <p className="text-xs text-muted-foreground">Loading diff…</p>
         ) : null}
-        {error ? <p className="text-xs text-danger">{error}</p> : null}
-        {page && files.length === 0 ? (
+        {queriesEnabled && page && files.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             No changes in this workspace.
           </p>
@@ -771,20 +1043,43 @@ export function DiffViewer({
       </div>
 
       <Dialog
-        open={confirmation !== null}
+        open={forceClean}
         onOpenChange={(open) => {
           if (!open) {
-            setConfirmation(null);
+            setForceClean(false);
           }
         }}
-        title={confirmation === "clean" ? "Clean workspace" : "Merge workspace"}
-        description="This changes the repository checkout. Confirm to continue."
+        title="Force clean workspace"
+        description="The worktree has changes that a normal clean refuses to discard. Forcing the clean removes those changes permanently."
       >
         <div className="flex justify-end gap-2">
-          <Button variant="outline" onClick={() => setConfirmation(null)}>
+          <Button variant="outline" onClick={() => setForceClean(false)}>
             Cancel
           </Button>
-          <Button onClick={dispatchConfirmed}>Confirm</Button>
+          <Button onClick={forceCleanWorkspace}>Force clean</Button>
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={skippedRestore !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setSkippedRestore(null);
+          }
+        }}
+        title="Confirm skipped files"
+        description="Paths skipped during checkpoint capture stay untouched on disk. If a skipped path overlaps the target tree it is overwritten by the restore and cannot be undone."
+      >
+        <ul className="max-h-40 list-inside list-disc overflow-y-auto font-mono text-xs text-foreground">
+          {(skippedRestore?.files ?? []).map((path) => (
+            <li key={path}>{path}</li>
+          ))}
+        </ul>
+        <div className="mt-2 flex justify-end gap-2">
+          <Button variant="outline" onClick={() => setSkippedRestore(null)}>
+            Cancel
+          </Button>
+          <Button onClick={confirmSkippedRestore}>Confirm restore</Button>
         </div>
       </Dialog>
     </div>

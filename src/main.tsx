@@ -65,6 +65,9 @@ async function bootstrap(): Promise<void> {
     http,
     wsUrl: endpoint.ws_url,
     baseUrl: endpoint.base_url,
+    // `/ws/pty` authenticates with the same device token as `/ws/rpc`, sent as
+    // the `auth.<token>` subprotocol instead of the JSON-RPC handshake.
+    ptyToken: endpoint.token,
     onEvent: (listener) =>
       rpc.onEvent((frame) => {
         const envelope: EventEnvelope = {

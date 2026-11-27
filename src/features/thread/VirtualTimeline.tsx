@@ -1,4 +1,5 @@
 import type {
+  Activity,
   Approval,
   AttachmentInfo,
   CheckpointRestoreResult,
@@ -14,6 +15,7 @@ import { MessageBubble } from "@/components/agentic/message-bubble";
 import { BlobOutput, ToolTrace } from "@/components/agentic/tool-trace";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { cn } from "@/lib/utils";
 
 export type VirtualTimelineProps = {
   turns: Turn[];
@@ -26,6 +28,10 @@ export type VirtualTimelineProps = {
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
   /** Workspace of the thread, which decides whether files can be restored. */
   workspace?: Workspace | null;
+  /** Whether this thread solely owns an active isolated worktree. */
+  workspaceExclusive?: boolean;
+  /** Committed warning activities surfaced beside the turns. */
+  activities?: Activity[];
 };
 
 /** Estimated row height used before a row reports its measured size. */
@@ -36,6 +42,7 @@ const INITIAL_ROWS = 8;
 type RolledBackGroup = { type: "rolled-back"; turns: Turn[] };
 type TimelineRow =
   | { type: "turn"; turn: Turn }
+  | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
   | { type: "hot" }
   | RolledBackGroup;
@@ -44,6 +51,9 @@ function turnKey(row: TimelineRow): string {
   if (row.type === "turn") {
     return `turn-${row.turn.turn_id}`;
   }
+  if (row.type === "activity") {
+    return `activity-${row.activity.activity_id}`;
+  }
   if (row.type === "approval") {
     return `approval-${row.approval.approval_id}`;
   }
@@ -51,6 +61,25 @@ function turnKey(row: TimelineRow): string {
     return "hot";
   }
   return `rolled-${row.turns[0]?.turn_id ?? "empty"}`;
+}
+
+/** Whether a turn has reached a terminal state the user may restore past. */
+function isTerminalTurn(turn: Turn): boolean {
+  return (
+    turn.status === "completed" ||
+    turn.status === "failed" ||
+    turn.status === "cancelled" ||
+    turn.status === "interrupted"
+  );
+}
+
+/** Activity kinds the timeline surfaces as warnings rather than tool traces. */
+function isWarningActivity(activity: Activity): boolean {
+  return (
+    activity.kind === "checkpoint_skipped_files_warning" ||
+    activity.kind === "system" ||
+    activity.kind === "error"
+  );
 }
 
 /** Whether a persisted turn carries anything beyond the user prompt. */
@@ -64,6 +93,26 @@ function hasAssistantOutput(turn: Turn): boolean {
 }
 
 /**
+ * Reads a restore answer. The host returns the domain DTO bare; a receipt
+ * envelope carrying it under `data` is accepted for older clients.
+ */
+function asCheckpointRestoreResult(
+  value: unknown,
+): CheckpointRestoreResult | null {
+  if (typeof value !== "object" || value === null) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  const candidate =
+    typeof record.confirmation_required === "boolean"
+      ? record
+      : (record.data as Record<string, unknown> | null | undefined);
+  return candidate && typeof candidate.confirmation_required === "boolean"
+    ? (candidate as unknown as CheckpointRestoreResult)
+    : null;
+}
+
+/**
  * Builds the rendered row list. Rolled-back turns are folded into one
  * collapsed group per contiguous run, so a rollback never floods the timeline
  * while the rolled-back prompts stay one click away.
@@ -72,6 +121,7 @@ function buildRows(
   turns: Turn[],
   approvals: Approval[],
   hot: TurnHotSnapshot | null | undefined,
+  activities: Activity[],
 ): TimelineRow[] {
   const rows: TimelineRow[] = [];
   let rolled: Turn[] = [];
@@ -82,6 +132,11 @@ function buildRows(
     }
   };
   for (const turn of turns) {
+    // Queue entries render in the queue bar; the timeline only shows committed
+    // conversation turns.
+    if (turn.status === "queued") {
+      continue;
+    }
     if (turn.rolled_back_at != null) {
       rolled.push(turn);
       continue;
@@ -90,6 +145,11 @@ function buildRows(
     rows.push({ type: "turn", turn });
   }
   flush();
+  for (const activity of activities) {
+    if (isWarningActivity(activity)) {
+      rows.push({ type: "activity", activity });
+    }
+  }
   for (const approval of approvals) {
     rows.push({ type: "approval", approval });
   }
@@ -97,6 +157,40 @@ function buildRows(
     rows.push({ type: "hot" });
   }
   return rows;
+}
+
+/** Warning that a checkpoint left files out of its snapshot. */
+function CheckpointSkippedFilesWarning({ summary }: { summary: string }) {
+  return (
+    <div
+      role="status"
+      className="rounded-md border border-warning/60 bg-warning-surface px-2 py-1 text-xs text-warning"
+    >
+      {summary}
+    </div>
+  );
+}
+
+/** Neutral host notice, promoted to a danger tone for reported errors. */
+function SystemNotice({
+  summary,
+  tone,
+}: {
+  summary: string;
+  tone: "neutral" | "danger";
+}) {
+  return (
+    <p
+      className={cn(
+        "rounded-md border px-2 py-1 text-xs",
+        tone === "danger"
+          ? "border-danger/60 bg-danger-surface text-danger"
+          : "border-border bg-surface-muted text-muted-foreground",
+      )}
+    >
+      {summary}
+    </p>
+  );
 }
 
 /**
@@ -114,6 +208,8 @@ export function VirtualTimeline({
   attachments = [],
   onGetAttachment,
   workspace,
+  workspaceExclusive = false,
+  activities = [],
 }: VirtualTimelineProps) {
   "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -129,11 +225,15 @@ export function VirtualTimeline({
   } | null>(null);
 
   const workspaceStatus = workspace?.status ?? "active";
+  // Restoring files rewrites the checkout, so it needs an exclusive active
+  // worktree: a shared, main, inactive or non-Git workspace stays read-only for
+  // file restores while its conversation rollback remains usable.
   const fileRestoreAvailable =
-    workspace?.kind === "worktree" && workspaceStatus === "active";
-  const conversationRestoreAvailable = workspaceStatus !== "cleaned";
+    workspaceExclusive &&
+    workspace?.kind === "worktree" &&
+    workspaceStatus === "active";
 
-  const rows = buildRows(turns, approvals, hot);
+  const rows = buildRows(turns, approvals, hot, activities);
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -185,6 +285,7 @@ export function VirtualTimeline({
    * Restores one turn: a files-and-conversation restore names that turn's own
    * checkpoint, while a conversation-only restore must carry no checkpoint id.
    * A skipped-files confirmation repeats the same target with confirmation on.
+   * The host answers `checkpoint_restore` with a bare result DTO.
    */
   const restore = async (mode: RestoreMode, turn: Turn) => {
     if (!onCommand) {
@@ -200,18 +301,14 @@ export function VirtualTimeline({
       checkpoint_id: checkpointId,
       confirm_skipped_files: false,
     });
-    const data = (
-      typeof result === "object" && result !== null
-        ? (result as { data?: CheckpointRestoreResult | null }).data
-        : null
-    ) as CheckpointRestoreResult | null;
-    if (data?.confirmation_required) {
+    const restored = asCheckpointRestoreResult(result);
+    if (restored?.confirmation_required) {
       setPendingRestore({
         mode,
         threadId: turn.thread_id,
         targetTurnId: turn.turn_id,
         checkpointId,
-        skippedFiles: data.affected_skipped_files,
+        skippedFiles: restored.affected_skipped_files,
       });
     }
   };
@@ -222,8 +319,11 @@ export function VirtualTimeline({
       .filter(
         (attachment): attachment is AttachmentInfo => attachment !== undefined,
       );
+    // Conversation rollback is a host-side history operation, so it stays
+    // available for any terminal turn regardless of the workspace state or
+    // whether the turn itself captured a checkpoint.
     const restoreEntry =
-      turn.checkpoint_id && conversationRestoreAvailable ? (
+      isTerminalTurn(turn) && turn.rolled_back_at == null ? (
         <Button
           size="sm"
           variant="outline"
@@ -259,6 +359,12 @@ export function VirtualTimeline({
           />
         ) : null}
         {restoreEntry}
+        {turn.checkpoint_id && !fileRestoreAvailable ? (
+          <p className="text-xs text-muted-foreground">
+            File restore needs an exclusive active worktree; conversation
+            rollback stays available.
+          </p>
+        ) : null}
       </div>
     );
   };
@@ -266,6 +372,20 @@ export function VirtualTimeline({
   const renderRow = (row: TimelineRow) => {
     if (row.type === "turn") {
       return renderTurn(row.turn);
+    }
+    if (row.type === "activity") {
+      return (
+        <div className="py-1">
+          {row.activity.kind === "checkpoint_skipped_files_warning" ? (
+            <CheckpointSkippedFilesWarning summary={row.activity.summary} />
+          ) : (
+            <SystemNotice
+              summary={row.activity.summary}
+              tone={row.activity.kind === "error" ? "danger" : "neutral"}
+            />
+          )}
+        </div>
+      );
     }
     if (row.type === "approval") {
       return (
@@ -369,7 +489,7 @@ export function VirtualTimeline({
           }
         }}
         title="Restore skipped files"
-        description="This checkpoint left some files out. Confirming restores the checkpoint and reports the skipped files."
+        description="This checkpoint left some files out. Skipped paths that were never captured stay untouched on disk, while any of them that also exist in the target tree are overwritten and cannot be undone."
       >
         <div className="flex flex-col gap-2">
           <ul className="max-h-40 overflow-auto font-mono text-xs text-foreground">
