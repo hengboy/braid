@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Validates the declarative check registry: required metadata, unique
- * identifiers, UTC review and freeze dates, recursive commands, fixture
- * ownership and the single continuous-integration gate step.
+ * Validates the declarative check registry: required metadata, required check
+ * identities, owner and date governance, unit-test coverage, package scripts,
+ * pre-commit hook wiring, and CI/canary workflow integrity.
  */
 
 import fs from "node:fs";
@@ -19,21 +19,58 @@ const REQUIRED_FIELDS = [
   "review_by",
 ];
 
+const DEFAULT_ALLOWED_OWNERS = ["backend", "frontend", "documentation"];
+const MAX_REVIEW_DAYS = 365;
+const MAX_FREEZE_DAYS = 30;
+const MS_PER_DAY = 86_400_000;
+
+const REQUIRED_PACKAGE_SCRIPTS = {
+  verify: "node scripts/verify.js",
+  "verify:fast": "node scripts/verify.js --fast",
+  "verify:diff": "node scripts/verify.js --diff",
+  "hooks:install": "git config core.hooksPath .githooks",
+};
+
+const REQUIRED_CI_TRIGGERS = ["push", "pull_request", "merge_group"];
+
 const RECURSIVE_SCRIPT = /(^|[\s/])scripts\/verify\.js(\s|$)/;
 const RECURSIVE_PNPM =
   /\b(?:pnpm|npm|yarn)\b[^\n]*\bverify(?::(?:fast|diff))?\b/;
 
 const GATE_COMMAND = /^pnpm\s+verify$/;
 const DIRECT_GATE_COMMANDS = [
-  /\bcargo\s+(test|clippy|fmt)\b/,
-  /\bpnpm\s+(test|build|typecheck|lint)\b/,
+  /\bcargo\s+(?:(?:\+\S+|--\S+(?:\s+\S+)?)\s+)*(?:test|clippy|fmt)\b/,
+  /\bpnpm\b[^\n]*\b(?:test|build|typecheck|lint)\b/,
+  /\bpnpm\b[^\n]*\bverify(?::[^\s]+)?\b/,
   /\bbiome\b/,
-  /\bscripts\/verify[.-][^\s]*/,
-  /\bnode\s+--test\b/,
-  /\bpnpm\s+verify:(?:fast|diff)\b/,
+  /\bvitest\b/,
+  /\btsc\b/,
+  /\bscripts\/verify[^\s]*/,
+  /\bscripts\/check-[^\s]*\.js\b/,
+  /\bnode\b[^\n]*--test\b/,
 ];
 
+const CANARY_REQUIRED_COMMANDS = [
+  { label: "cargo test", pattern: /\bcargo\s+test\b/ },
+  { label: "biome", pattern: /\bbiome\b/ },
+  { label: "check-registry.js", pattern: /\bcheck-registry\.js\b/ },
+  { label: "check-suite.js", pattern: /\bcheck-suite\.js\b/ },
+  { label: "node --test", pattern: /\bnode\b[^\n]*--test\b/ },
+];
+
+const CANARY_FORBIDDEN_COMMANDS = [
+  /\bpnpm\b[^\n]*\bverify(?::[^\s]+)?\b/,
+  /\bscripts\/verify\.js\b/,
+];
+
+const HOOK_VERIFY_FAST =
+  /(?:^|&&|\|\||;)\s*(?:exec\s+)?pnpm\s+verify:fast(?:\s|$)/;
+
 class UsageError extends Error {}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 function utcToday() {
   return new Date().toISOString().slice(0, 10);
@@ -47,6 +84,12 @@ function isIsoDate(value) {
     !Number.isNaN(parsed.getTime()) &&
     parsed.toISOString().slice(0, 10) === value
   );
+}
+
+function addDays(isoDate, days) {
+  return new Date(Date.parse(`${isoDate}T00:00:00Z`) + days * MS_PER_DAY)
+    .toISOString()
+    .slice(0, 10);
 }
 
 function isRecursive(parts) {
@@ -63,49 +106,982 @@ function isRecursive(parts) {
   return false;
 }
 
-function stripInlineComment(value) {
-  return value.replace(/\s+#.*$/, "").trim();
+function arraysEqual(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right)) return false;
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
 }
 
 /**
- * Collect every `run:` value in a workflow file, expanding block scalars so a
- * multi-line shell step is inspected as one command.
+ * Strip YAML comments outside quoted strings while preserving leading
+ * indentation so block nesting remains intact.
  */
-function extractRunCommands(text) {
-  const lines = String(text).split("\n");
-  const commands = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const match = /^(\s*)(?:-\s+)?run:\s*(.*)$/.exec(lines[index]);
-    if (match === null) continue;
-    const indent = match[1].length;
-    const value = stripInlineComment(match[2]);
-    if (!/^[|>]/.test(value)) {
-      commands.push(value);
+function stripYamlLineComment(line) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const ch = line[index];
+    if (inSingle) {
+      if (ch === "'") {
+        if (line[index + 1] === "'") {
+          index += 1;
+        } else {
+          inSingle = false;
+        }
+      }
       continue;
     }
-    const block = [];
-    let next = index + 1;
-    for (; next < lines.length; next += 1) {
-      const line = lines[next];
-      if (line.trim() === "") {
-        block.push("");
+    if (inDouble) {
+      if (ch === "\\") {
+        index += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "#" && (index === 0 || /\s/.test(line[index - 1]))) {
+      return line.slice(0, index);
+    }
+  }
+  return line;
+}
+
+function unquoteYamlScalar(raw) {
+  const trimmed = String(raw).trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+function isBlockScalarHeader(value) {
+  return /^[|>][+-]?\d*$/.test(value.trim());
+}
+
+function consumeBlockScalar(rawLines, startIndex, parentIndent) {
+  const block = [];
+  let index = startIndex;
+  for (; index < rawLines.length; index += 1) {
+    const line = rawLines[index];
+    if (line.trim() === "") {
+      block.push("");
+      continue;
+    }
+    const lineIndent = line.length - line.trimStart().length;
+    if (lineIndent <= parentIndent) break;
+    block.push(line.trim());
+  }
+  return {
+    value: block.join("\n").trim(),
+    nextIndex: index,
+  };
+}
+
+function stripShellComments(script) {
+  const lines = String(script).replace(/\r\n?/g, "\n").split("\n");
+  const active = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const uncommented = stripYamlLineComment(line).trim();
+    if (uncommented.length > 0) {
+      active.push(uncommented);
+    }
+  }
+  return active.join("\n");
+}
+
+function lineIndentOf(line) {
+  return line.length - line.trimStart().length;
+}
+
+function parseKeyValue(trimmed) {
+  const match = /^(['"]?)([A-Za-z0-9_.-]+)\1\s*:(.*)$/.exec(trimmed);
+  if (match === null) return null;
+  return { key: match[2], rest: match[3].trim() };
+}
+
+function parseOnInlineTriggers(rest, triggers) {
+  const value = rest.trim();
+  if (value.startsWith("[") && value.endsWith("]")) {
+    const inner = value.slice(1, -1);
+    for (const part of inner.split(",")) {
+      const name = unquoteYamlScalar(part);
+      if (name.length > 0) triggers.add(name);
+    }
+    return;
+  }
+  if (value.startsWith("{") && value.endsWith("}")) {
+    const inner = value.slice(1, -1);
+    let depth = 0;
+    let token = "";
+    for (let i = 0; i <= inner.length; i += 1) {
+      const ch = inner[i];
+      if (ch === "{" || ch === "[") depth += 1;
+      else if (ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
+      if (i === inner.length || (ch === "," && depth === 0)) {
+        const kv = parseKeyValue(token.trim());
+        if (kv !== null) triggers.add(kv.key);
+        token = "";
+      } else {
+        token += ch;
+      }
+    }
+    return;
+  }
+  const single = unquoteYamlScalar(value);
+  if (single.length > 0) triggers.add(single);
+}
+
+function parseDefaultsBlock(rawLines, startIndex, defaultsIndent) {
+  const runProps = new Map();
+  let index = startIndex;
+  while (index < rawLines.length) {
+    const cleaned = stripYamlLineComment(rawLines[index]);
+    const trimmed = cleaned.trim();
+    if (trimmed === "") {
+      index += 1;
+      continue;
+    }
+    const indent = lineIndentOf(cleaned);
+    if (indent <= defaultsIndent) break;
+    const kv = parseKeyValue(trimmed);
+    if (kv !== null && kv.key === "run") {
+      const runIndent = indent;
+      index += 1;
+      while (index < rawLines.length) {
+        const subCleaned = stripYamlLineComment(rawLines[index]);
+        const subTrimmed = subCleaned.trim();
+        if (subTrimmed === "") {
+          index += 1;
+          continue;
+        }
+        const subIndent = lineIndentOf(subCleaned);
+        if (subIndent <= runIndent) break;
+        const subKv = parseKeyValue(subTrimmed);
+        if (subKv !== null) {
+          if (isBlockScalarHeader(subKv.rest)) {
+            const block = consumeBlockScalar(rawLines, index + 1, subIndent);
+            runProps.set(subKv.key, block.value);
+            index = block.nextIndex;
+            continue;
+          }
+          runProps.set(subKv.key, unquoteYamlScalar(subKv.rest));
+        }
+        index += 1;
+      }
+      continue;
+    }
+    index += 1;
+  }
+  return { runProps, nextIndex: index };
+}
+
+function parseMappingBlock(rawLines, startIndex, parentIndent) {
+  const map = new Map();
+  let index = startIndex;
+  let entryIndent = null;
+  while (index < rawLines.length) {
+    const cleaned = stripYamlLineComment(rawLines[index]);
+    const trimmed = cleaned.trim();
+    if (trimmed === "") {
+      index += 1;
+      continue;
+    }
+    const indent = lineIndentOf(cleaned);
+    if (indent <= parentIndent) break;
+    if (entryIndent === null) entryIndent = indent;
+    if (indent > entryIndent) {
+      index += 1;
+      continue;
+    }
+    const kv = parseKeyValue(trimmed);
+    if (kv !== null) {
+      if (isBlockScalarHeader(kv.rest)) {
+        const block = consumeBlockScalar(rawLines, index + 1, indent);
+        map.set(kv.key, block.value);
+        index = block.nextIndex;
         continue;
       }
-      const lineIndent = line.length - line.trimStart().length;
-      if (lineIndent <= indent) break;
-      block.push(line.trim());
+      map.set(kv.key, unquoteYamlScalar(kv.rest));
     }
-    commands.push(block.join("\n").trim());
-    index = next - 1;
+    index += 1;
   }
-  return commands;
+  return { map, nextIndex: index };
+}
+
+function skipNestedBlock(rawLines, startIndex, parentIndent) {
+  let index = startIndex;
+  while (index < rawLines.length) {
+    const cleaned = stripYamlLineComment(rawLines[index]);
+    const trimmed = cleaned.trim();
+    if (trimmed === "") {
+      index += 1;
+      continue;
+    }
+    if (lineIndentOf(cleaned) <= parentIndent) break;
+    index += 1;
+  }
+  return index;
+}
+
+function parseStepsBlock(rawLines, startIndex, stepsKeyIndent) {
+  const steps = [];
+  let index = startIndex;
+  let dashIndent = null;
+
+  while (index < rawLines.length) {
+    const cleaned = stripYamlLineComment(rawLines[index]);
+    const trimmed = cleaned.trim();
+    if (trimmed === "") {
+      index += 1;
+      continue;
+    }
+    const indent = lineIndentOf(cleaned);
+    const isDash = /^-(?:\s|$)/.test(trimmed);
+    if (indent < stepsKeyIndent || (indent === stepsKeyIndent && !isDash)) {
+      break;
+    }
+    if (!isDash) {
+      index += 1;
+      continue;
+    }
+    if (dashIndent === null) dashIndent = indent;
+    if (indent !== dashIndent) {
+      index += 1;
+      continue;
+    }
+
+    const step = { props: new Map(), withProps: new Map() };
+    steps.push(step);
+
+    const afterDash = trimmed.slice(1).trim();
+    let stepPropIndent = null;
+    if (afterDash.length > 0) {
+      const dashPrefix = cleaned.slice(indent).match(/^-\s*/)[0];
+      stepPropIndent = indent + dashPrefix.length;
+      const kv = parseKeyValue(afterDash);
+      if (kv !== null) {
+        if (kv.key === "with" && kv.rest === "") {
+          const parsed = parseMappingBlock(rawLines, index + 1, stepPropIndent);
+          step.withProps = parsed.map;
+          index = parsed.nextIndex;
+        } else if (isBlockScalarHeader(kv.rest)) {
+          const block = consumeBlockScalar(rawLines, index + 1, stepPropIndent);
+          step.props.set(kv.key, block.value);
+          index = block.nextIndex;
+        } else {
+          step.props.set(kv.key, unquoteYamlScalar(kv.rest));
+          if (kv.rest === "") {
+            index = skipNestedBlock(rawLines, index + 1, stepPropIndent);
+          } else {
+            index += 1;
+          }
+        }
+      } else {
+        index += 1;
+      }
+    } else {
+      index += 1;
+    }
+
+    while (index < rawLines.length) {
+      const subCleaned = stripYamlLineComment(rawLines[index]);
+      const subTrimmed = subCleaned.trim();
+      if (subTrimmed === "") {
+        index += 1;
+        continue;
+      }
+      const subIndent = lineIndentOf(subCleaned);
+      if (subIndent <= dashIndent) break;
+      if (stepPropIndent === null) stepPropIndent = subIndent;
+      if (subIndent > stepPropIndent) {
+        index += 1;
+        continue;
+      }
+      const kv = parseKeyValue(subTrimmed);
+      if (kv === null) {
+        index += 1;
+        continue;
+      }
+      if (kv.key === "with" && kv.rest === "") {
+        const parsed = parseMappingBlock(rawLines, index + 1, subIndent);
+        step.withProps = parsed.map;
+        index = parsed.nextIndex;
+        continue;
+      }
+      if (isBlockScalarHeader(kv.rest)) {
+        const block = consumeBlockScalar(rawLines, index + 1, subIndent);
+        step.props.set(kv.key, block.value);
+        index = block.nextIndex;
+        continue;
+      }
+      step.props.set(kv.key, unquoteYamlScalar(kv.rest));
+      if (kv.rest === "") {
+        index = skipNestedBlock(rawLines, index + 1, subIndent);
+      } else {
+        index += 1;
+      }
+    }
+  }
+
+  return { steps, nextIndex: index };
 }
 
 /**
- * Compare the registry, fixture ownership and CI text against the declared
- * metadata contract. Pure: reads nothing and reports one record per problem.
+ * Parse the structural workflow elements needed for CI and canary validation:
+ * top-level `on:` triggers, top-level `defaults.run`, and every job with its
+ * direct properties, `defaults.run`, and `steps`.
+ */
+function parseWorkflow(text) {
+  const rawLines = String(text).replace(/\r\n?/g, "\n").split("\n");
+  const triggers = new Set();
+  const topDefaultsRun = new Map();
+  const jobs = [];
+
+  let index = 0;
+  while (index < rawLines.length) {
+    const cleaned = stripYamlLineComment(rawLines[index]);
+    const trimmed = cleaned.trim();
+    if (trimmed === "") {
+      index += 1;
+      continue;
+    }
+    const indent = lineIndentOf(cleaned);
+    if (indent !== 0) {
+      index += 1;
+      continue;
+    }
+    const kv = parseKeyValue(trimmed);
+    if (kv === null) {
+      index += 1;
+      continue;
+    }
+
+    if (kv.key === "on") {
+      if (kv.rest.length > 0) {
+        parseOnInlineTriggers(kv.rest, triggers);
+        index += 1;
+        continue;
+      }
+      index += 1;
+      let childIndent = null;
+      while (index < rawLines.length) {
+        const subCleaned = stripYamlLineComment(rawLines[index]);
+        const subTrimmed = subCleaned.trim();
+        if (subTrimmed === "") {
+          index += 1;
+          continue;
+        }
+        const subIndent = lineIndentOf(subCleaned);
+        if (subIndent === 0) break;
+        if (childIndent === null) childIndent = subIndent;
+        if (subIndent === childIndent) {
+          if (/^-\s+/.test(subTrimmed)) {
+            const name = unquoteYamlScalar(subTrimmed.slice(1));
+            if (name.length > 0) triggers.add(name);
+          } else {
+            const subKv = parseKeyValue(subTrimmed);
+            if (subKv !== null) triggers.add(subKv.key);
+          }
+        }
+        index += 1;
+      }
+      continue;
+    }
+
+    if (kv.key === "defaults" && kv.rest === "") {
+      const parsed = parseDefaultsBlock(rawLines, index + 1, 0);
+      for (const [k, v] of parsed.runProps) topDefaultsRun.set(k, v);
+      index = parsed.nextIndex;
+      continue;
+    }
+
+    if (kv.key === "jobs" && kv.rest === "") {
+      index += 1;
+      let jobIndent = null;
+      while (index < rawLines.length) {
+        const jobCleaned = stripYamlLineComment(rawLines[index]);
+        const jobTrimmed = jobCleaned.trim();
+        if (jobTrimmed === "") {
+          index += 1;
+          continue;
+        }
+        const jIndent = lineIndentOf(jobCleaned);
+        if (jIndent === 0) break;
+        if (jobIndent === null) jobIndent = jIndent;
+        if (jIndent > jobIndent) {
+          index += 1;
+          continue;
+        }
+        const jobKv = parseKeyValue(jobTrimmed);
+        if (jobKv === null) {
+          index += 1;
+          continue;
+        }
+        const job = {
+          id: jobKv.key,
+          props: new Map(),
+          defaultsRun: new Map(),
+          steps: [],
+        };
+        jobs.push(job);
+        index += 1;
+
+        let propIndent = null;
+        while (index < rawLines.length) {
+          const propCleaned = stripYamlLineComment(rawLines[index]);
+          const propTrimmed = propCleaned.trim();
+          if (propTrimmed === "") {
+            index += 1;
+            continue;
+          }
+          const pIndent = lineIndentOf(propCleaned);
+          if (pIndent <= jobIndent) break;
+          if (propIndent === null) propIndent = pIndent;
+          if (pIndent > propIndent) {
+            index += 1;
+            continue;
+          }
+          const propKv = parseKeyValue(propTrimmed);
+          if (propKv === null) {
+            index += 1;
+            continue;
+          }
+          if (propKv.key === "steps") {
+            const parsed = parseStepsBlock(rawLines, index + 1, pIndent);
+            job.steps = parsed.steps;
+            index = parsed.nextIndex;
+            continue;
+          }
+          if (propKv.key === "defaults" && propKv.rest === "") {
+            const parsed = parseDefaultsBlock(rawLines, index + 1, pIndent);
+            job.defaultsRun = parsed.runProps;
+            index = parsed.nextIndex;
+            continue;
+          }
+          if (isBlockScalarHeader(propKv.rest)) {
+            const block = consumeBlockScalar(rawLines, index + 1, pIndent);
+            job.props.set(propKv.key, block.value);
+            index = block.nextIndex;
+            continue;
+          }
+          job.props.set(propKv.key, unquoteYamlScalar(propKv.rest));
+          if (propKv.rest === "") {
+            index = skipNestedBlock(rawLines, index + 1, pIndent);
+          } else {
+            index += 1;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (isBlockScalarHeader(kv.rest)) {
+      const block = consumeBlockScalar(rawLines, index + 1, 0);
+      index = block.nextIndex;
+      continue;
+    }
+    index += 1;
+  }
+
+  return { triggers, topDefaultsRun, jobs };
+}
+
+function isContinueOnErrorBypass(value) {
+  if (value === undefined) return false;
+  return value.trim().toLowerCase() !== "false";
+}
+
+function isLocalAction(uses) {
+  return typeof uses === "string" && /^\.\//.test(uses.trim());
+}
+
+function validateCiWorkflow(ciText, add) {
+  const workflow = parseWorkflow(ciText);
+
+  for (const trigger of REQUIRED_CI_TRIGGERS) {
+    if (!workflow.triggers.has(trigger)) {
+      add("registry", "ci", `CI "on" block must declare "${trigger}"`);
+    }
+  }
+
+  const gateEntries = [];
+
+  for (const job of workflow.jobs) {
+    const jobUses = job.props.get("uses");
+    if (isLocalAction(jobUses)) {
+      add(
+        "registry",
+        "ci",
+        `CI job "${job.id}" must not reference a local workflow: ${jobUses}`,
+      );
+    }
+
+    for (const step of job.steps) {
+      const uses = step.props.get("uses");
+      if (isLocalAction(uses)) {
+        add(
+          "registry",
+          "ci",
+          `CI must not reference a local composite action: ${uses}`,
+        );
+      }
+
+      if (
+        typeof uses === "string" &&
+        /^dtolnay\/rust-toolchain(?:@|$)/i.test(uses.trim())
+      ) {
+        const componentsRaw = step.withProps.get("components") ?? "";
+        const components = new Set(
+          componentsRaw
+            .split(/[\s,]+/)
+            .map((token) => token.trim())
+            .filter(Boolean),
+        );
+        if (!components.has("clippy") || !components.has("rustfmt")) {
+          add(
+            "registry",
+            "ci",
+            'dtolnay/rust-toolchain step must declare components including "clippy" and "rustfmt"',
+          );
+        }
+      }
+
+      const rawRun = step.props.get("run");
+      if (rawRun === undefined) continue;
+      const trimmedRun = rawRun.trim();
+      const activeRun = stripShellComments(trimmedRun);
+
+      if (GATE_COMMAND.test(trimmedRun)) {
+        gateEntries.push({ job, step });
+        continue;
+      }
+
+      if (
+        activeRun.length > 0 &&
+        DIRECT_GATE_COMMANDS.some((pattern) => pattern.test(activeRun))
+      ) {
+        add(
+          "registry",
+          "ci",
+          `CI must not run a direct gate command: ${activeRun.split("\n")[0]}`,
+        );
+      }
+    }
+  }
+
+  if (gateEntries.length !== 1) {
+    add(
+      "registry",
+      "ci",
+      `CI must contain exactly one "run: pnpm verify" step; found ${gateEntries.length}`,
+    );
+  }
+
+  for (const { job, step } of gateEntries) {
+    if (isContinueOnErrorBypass(step.props.get("continue-on-error"))) {
+      add(
+        "registry",
+        "ci",
+        'the "pnpm verify" step must not set continue-on-error',
+      );
+    }
+    if (step.props.has("if")) {
+      add("registry", "ci", 'the "pnpm verify" step must not declare "if"');
+    }
+    if (step.props.has("shell")) {
+      add("registry", "ci", 'the "pnpm verify" step must not override "shell"');
+    }
+    if (step.props.has("working-directory")) {
+      add(
+        "registry",
+        "ci",
+        'the "pnpm verify" step must not override "working-directory"',
+      );
+    }
+
+    if (isContinueOnErrorBypass(job.props.get("continue-on-error"))) {
+      add(
+        "registry",
+        "ci",
+        `job "${job.id}" running "pnpm verify" must not set continue-on-error`,
+      );
+    }
+    if (job.props.has("if")) {
+      add(
+        "registry",
+        "ci",
+        `job "${job.id}" running "pnpm verify" must not declare "if"`,
+      );
+    }
+    if (
+      job.props.has("shell") ||
+      job.defaultsRun.has("shell") ||
+      workflow.topDefaultsRun.has("shell")
+    ) {
+      add(
+        "registry",
+        "ci",
+        `job "${job.id}" running "pnpm verify" must not override "shell"`,
+      );
+    }
+    if (
+      job.props.has("working-directory") ||
+      job.defaultsRun.has("working-directory") ||
+      workflow.topDefaultsRun.has("working-directory")
+    ) {
+      add(
+        "registry",
+        "ci",
+        `job "${job.id}" running "pnpm verify" must not override "working-directory"`,
+      );
+    }
+  }
+}
+
+function validateCanaryWorkflow(canaryCiText, add) {
+  if (typeof canaryCiText !== "string" || canaryCiText.trim().length === 0) {
+    add(
+      "registry",
+      "canary_ci",
+      "verify-canary.yml must be a non-empty workflow file",
+    );
+    return;
+  }
+
+  const workflow = parseWorkflow(canaryCiText);
+
+  for (const trigger of REQUIRED_CI_TRIGGERS) {
+    if (!workflow.triggers.has(trigger)) {
+      add(
+        "registry",
+        "canary_ci",
+        `canary workflow "on" block must declare "${trigger}"`,
+      );
+    }
+  }
+
+  const activeRuns = [];
+
+  for (const job of workflow.jobs) {
+    if (isContinueOnErrorBypass(job.props.get("continue-on-error"))) {
+      add(
+        "registry",
+        "canary_ci",
+        `canary job "${job.id}" must not set continue-on-error`,
+      );
+    }
+    if (job.props.has("if")) {
+      add(
+        "registry",
+        "canary_ci",
+        `canary job "${job.id}" must not declare "if"`,
+      );
+    }
+    const jobUses = job.props.get("uses");
+    if (isLocalAction(jobUses)) {
+      add(
+        "registry",
+        "canary_ci",
+        `canary job "${job.id}" must not reference a local workflow: ${jobUses}`,
+      );
+    }
+
+    for (const step of job.steps) {
+      const uses = step.props.get("uses");
+      if (isLocalAction(uses)) {
+        add(
+          "registry",
+          "canary_ci",
+          `canary workflow must not reference a local composite action: ${uses}`,
+        );
+      }
+      if (isContinueOnErrorBypass(step.props.get("continue-on-error"))) {
+        add(
+          "registry",
+          "canary_ci",
+          `canary step in job "${job.id}" must not set continue-on-error`,
+        );
+      }
+      if (step.props.has("if")) {
+        add(
+          "registry",
+          "canary_ci",
+          `canary step in job "${job.id}" must not declare "if"`,
+        );
+      }
+
+      const rawRun = step.props.get("run");
+      if (rawRun === undefined) continue;
+      const activeRun = stripShellComments(rawRun);
+      if (activeRun.length === 0) continue;
+      activeRuns.push(activeRun);
+
+      if (
+        CANARY_FORBIDDEN_COMMANDS.some((pattern) => pattern.test(activeRun))
+      ) {
+        add(
+          "registry",
+          "canary_ci",
+          `canary workflow must not depend on pnpm verify: ${activeRun.split("\n")[0]}`,
+        );
+      }
+    }
+  }
+
+  const combinedRuns = activeRuns.join("\n");
+  for (const requirement of CANARY_REQUIRED_COMMANDS) {
+    if (!requirement.pattern.test(combinedRuns)) {
+      add(
+        "registry",
+        "canary_ci",
+        `canary workflow must directly execute "${requirement.label}"`,
+      );
+    }
+  }
+}
+
+function validatePackageScripts(packageJson, add) {
+  if (!isPlainObject(packageJson) || !isPlainObject(packageJson.scripts)) {
+    add(
+      "registry",
+      "package",
+      'package.json must be a JSON object with a "scripts" object',
+    );
+    return;
+  }
+  for (const [name, expected] of Object.entries(REQUIRED_PACKAGE_SCRIPTS)) {
+    const actual = packageJson.scripts[name];
+    if (actual !== expected) {
+      add(
+        "registry",
+        "package",
+        `package.json scripts["${name}"] must be ${JSON.stringify(expected)}; found ${JSON.stringify(actual)}`,
+      );
+    }
+  }
+}
+
+function validatePreCommitHook(hookText, hookExecutable, add) {
+  if (hookText !== null && hookText !== undefined) {
+    if (typeof hookText !== "string" || hookText.trim().length === 0) {
+      add(
+        "registry",
+        "hook",
+        ".githooks/pre-commit must exist and be non-empty",
+      );
+    } else {
+      const activeLines = stripShellComments(hookText).split("\n");
+      const invokesFast = activeLines.some((line) =>
+        HOOK_VERIFY_FAST.test(line),
+      );
+      if (!invokesFast) {
+        add(
+          "registry",
+          "hook",
+          '.githooks/pre-commit must invoke "pnpm verify:fast" in a non-comment line',
+        );
+      }
+    }
+  }
+
+  if (hookExecutable !== null && hookExecutable !== undefined) {
+    if (hookExecutable !== true) {
+      add("registry", "hook", ".githooks/pre-commit must be executable");
+    }
+  }
+}
+
+function resolveAllowedOwners(required, add) {
+  if (required === null || required === undefined) {
+    return new Set(DEFAULT_ALLOWED_OWNERS);
+  }
+  if (!isPlainObject(required)) {
+    add("required", "required", "required manifest must be a JSON object");
+    return new Set(DEFAULT_ALLOWED_OWNERS);
+  }
+  if (required.allowed_owners === undefined) {
+    return new Set(DEFAULT_ALLOWED_OWNERS);
+  }
+  if (
+    !Array.isArray(required.allowed_owners) ||
+    required.allowed_owners.length === 0 ||
+    required.allowed_owners.some(
+      (owner) => typeof owner !== "string" || owner.trim().length === 0,
+    )
+  ) {
+    add(
+      "required",
+      "allowed_owners",
+      "required.allowed_owners must be a non-empty array of strings",
+    );
+    return new Set(DEFAULT_ALLOWED_OWNERS);
+  }
+  return new Set(required.allowed_owners);
+}
+
+function validateRequiredChecks(required, checksById, add) {
+  if (!isPlainObject(required)) return;
+
+  if (
+    !Array.isArray(required.required_checks) ||
+    required.required_checks.length === 0
+  ) {
+    add(
+      "required",
+      "required_checks",
+      "required.required_checks must be a non-empty array",
+    );
+    return;
+  }
+
+  for (const expected of required.required_checks) {
+    if (
+      !isPlainObject(expected) ||
+      typeof expected.id !== "string" ||
+      expected.id.trim().length === 0
+    ) {
+      add(
+        "required",
+        "required_checks",
+        "every required check entry must be an object with a non-empty id",
+      );
+      continue;
+    }
+
+    const actual = checksById.get(expected.id);
+    if (actual === undefined) {
+      add(
+        expected.id,
+        "required",
+        `required check "${expected.id}" is missing from registry`,
+      );
+      continue;
+    }
+
+    if (actual.kind !== expected.kind) {
+      add(
+        expected.id,
+        "kind",
+        `required check "${expected.id}" must have kind "${expected.kind}"`,
+      );
+    }
+    if (actual.tier !== expected.tier) {
+      add(
+        expected.id,
+        "tier",
+        `required check "${expected.id}" must have tier "${expected.tier}"`,
+      );
+    }
+
+    if (expected.kind === "command") {
+      if (
+        !Array.isArray(expected.command) ||
+        expected.command.length === 0 ||
+        !arraysEqual(actual.command, expected.command)
+      ) {
+        add(
+          expected.id,
+          "command",
+          `required check "${expected.id}" command does not match required manifest`,
+        );
+      }
+    } else if (expected.kind === "rule") {
+      if (
+        typeof expected.module !== "string" ||
+        expected.module.length === 0 ||
+        actual.module !== expected.module
+      ) {
+        add(
+          expected.id,
+          "module",
+          `required check "${expected.id}" module does not match required manifest`,
+        );
+      }
+    } else {
+      add(
+        expected.id,
+        "required",
+        `required check "${expected.id}" has unsupported kind "${expected.kind}"`,
+      );
+    }
+  }
+}
+
+function validateUnitTestFiles(unitTestFiles, required, add) {
+  if (unitTestFiles === null || unitTestFiles === undefined) return;
+  if (
+    !Array.isArray(unitTestFiles) ||
+    unitTestFiles.length === 0 ||
+    unitTestFiles.some(
+      (file) => typeof file !== "string" || file.trim().length === 0,
+    )
+  ) {
+    add(
+      "registry",
+      "unit_tests",
+      "checks/tests must contain at least one unit test file",
+    );
+    return;
+  }
+
+  if (isPlainObject(required) && required.required_unit_tests !== undefined) {
+    if (
+      !Array.isArray(required.required_unit_tests) ||
+      required.required_unit_tests.length === 0 ||
+      required.required_unit_tests.some(
+        (file) => typeof file !== "string" || file.trim().length === 0,
+      )
+    ) {
+      add(
+        "required",
+        "required_unit_tests",
+        "required.required_unit_tests must be a non-empty array of filenames",
+      );
+      return;
+    }
+
+    const present = new Set(unitTestFiles);
+    for (const file of required.required_unit_tests) {
+      if (!present.has(file)) {
+        add(
+          "registry",
+          "unit_tests",
+          `required unit test file "${file}" is missing from checks/tests`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Compare the registry, required manifest, fixture ownership, unit test files,
+ * package scripts, pre-commit hook and CI/canary workflows against the declared
+ * metadata and wiring contract. Pure: reads nothing from disk.
  *
- * @param {{ registry: unknown, today?: string, fixtureIds?: string[], ciText?: string | null }} input
+ * @param {{
+ *   registry: unknown,
+ *   today?: string,
+ *   fixtureIds?: string[],
+ *   ciText?: string | null,
+ *   required?: unknown,
+ *   packageJson?: unknown,
+ *   hookText?: string | null,
+ *   hookExecutable?: boolean | null,
+ *   canaryCiText?: string | null,
+ *   unitTestFiles?: string[] | null,
+ * }} input
  * @returns {{ ok: boolean, errors: Array<{ id: string, field: string, message: string }> }}
  */
 export function validateRegistry({
@@ -113,17 +1089,19 @@ export function validateRegistry({
   today = utcToday(),
   fixtureIds = [],
   ciText = null,
+  required = null,
+  packageJson = null,
+  hookText = null,
+  hookExecutable = null,
+  canaryCiText = null,
+  unitTestFiles = null,
 } = {}) {
   const errors = [];
   const add = (id, field, message) => {
     errors.push({ id, field, message });
   };
 
-  if (
-    registry === null ||
-    typeof registry !== "object" ||
-    Array.isArray(registry)
-  ) {
+  if (!isPlainObject(registry)) {
     add("registry", "checks", "registry must be a JSON object");
     return { ok: false, errors };
   }
@@ -135,12 +1113,18 @@ export function validateRegistry({
     add("registry", "checks", "registry must register at least one check");
   }
 
+  const allowedOwners = resolveAllowedOwners(required, add);
+  const maxReviewBy = isIsoDate(today) ? addDays(today, MAX_REVIEW_DAYS) : null;
+  const maxFrozenUntil = isIsoDate(today)
+    ? addDays(today, MAX_FREEZE_DAYS)
+    : null;
+
   const seen = new Set();
-  const registered = new Set();
+  const checksById = new Map();
   const ruleIds = [];
 
   for (const check of registry.checks) {
-    if (check === null || typeof check !== "object" || Array.isArray(check)) {
+    if (!isPlainObject(check)) {
       add("registry", "checks", "every check must be a JSON object");
       continue;
     }
@@ -154,7 +1138,7 @@ export function validateRegistry({
       continue;
     }
     seen.add(id);
-    registered.add(id);
+    checksById.set(id, check);
 
     for (const field of REQUIRED_FIELDS) {
       if (field === "id") continue;
@@ -162,6 +1146,18 @@ export function validateRegistry({
       if (typeof value !== "string" || value.trim().length === 0) {
         add(id, field, `${field} must be a non-empty string`);
       }
+    }
+
+    if (
+      typeof check.owner === "string" &&
+      check.owner.trim().length > 0 &&
+      !allowedOwners.has(check.owner)
+    ) {
+      add(
+        id,
+        "owner",
+        `owner "${check.owner}" is not in allowed owners (${[...allowedOwners].join(", ")})`,
+      );
     }
 
     if (check.kind !== "command" && check.kind !== "rule") {
@@ -180,6 +1176,12 @@ export function validateRegistry({
           "review_by",
           `review_by ${check.review_by} is before today ${today}`,
         );
+      } else if (maxReviewBy !== null && check.review_by > maxReviewBy) {
+        add(
+          id,
+          "review_by",
+          `review_by ${check.review_by} exceeds maximum horizon ${maxReviewBy} (${MAX_REVIEW_DAYS} days from ${today})`,
+        );
       }
     }
 
@@ -192,11 +1194,55 @@ export function validateRegistry({
           "frozen_until",
           `frozen_until ${check.frozen_until} is before today ${today}`,
         );
+      } else if (
+        maxFrozenUntil !== null &&
+        check.frozen_until > maxFrozenUntil
+      ) {
+        add(
+          id,
+          "frozen_until",
+          `frozen_until ${check.frozen_until} exceeds maximum ${MAX_FREEZE_DAYS}-day freeze limit ${maxFrozenUntil}`,
+        );
+      }
+
+      if (
+        typeof check.freeze_reason !== "string" ||
+        check.freeze_reason.trim().length === 0
+      ) {
+        add(
+          id,
+          "freeze_reason",
+          "frozen checks must provide a non-empty freeze_reason",
+        );
+      }
+      if (
+        typeof check.freeze_owner !== "string" ||
+        check.freeze_owner.trim().length === 0 ||
+        !allowedOwners.has(check.freeze_owner)
+      ) {
+        add(
+          id,
+          "freeze_owner",
+          `frozen checks must provide a freeze_owner in allowed owners (${[...allowedOwners].join(", ")})`,
+        );
       }
     }
 
     if (check.diff !== undefined && typeof check.diff !== "boolean") {
       add(id, "diff", "diff must be a boolean");
+    }
+
+    if (
+      check.max_blind_spots !== undefined &&
+      (typeof check.max_blind_spots !== "number" ||
+        !Number.isInteger(check.max_blind_spots) ||
+        check.max_blind_spots < 0)
+    ) {
+      add(
+        id,
+        "max_blind_spots",
+        "max_blind_spots must be a non-negative integer",
+      );
     }
 
     if (check.kind === "command") {
@@ -220,9 +1266,13 @@ export function validateRegistry({
     }
   }
 
+  if (required !== null && required !== undefined) {
+    validateRequiredChecks(required, checksById, add);
+  }
+
   const fixtures = Array.isArray(fixtureIds) ? fixtureIds : [];
   for (const fixtureId of fixtures) {
-    if (!registered.has(fixtureId)) {
+    if (!checksById.has(fixtureId)) {
       add(
         fixtureId,
         "fixtures",
@@ -236,26 +1286,25 @@ export function validateRegistry({
     }
   }
 
+  validateUnitTestFiles(unitTestFiles, required, add);
+
+  if (packageJson !== null && packageJson !== undefined) {
+    validatePackageScripts(packageJson, add);
+  }
+
+  if (
+    (hookText !== null && hookText !== undefined) ||
+    (hookExecutable !== null && hookExecutable !== undefined)
+  ) {
+    validatePreCommitHook(hookText, hookExecutable, add);
+  }
+
   if (ciText !== null && ciText !== undefined) {
-    const commands = extractRunCommands(ciText);
-    const gates = commands.filter((command) => GATE_COMMAND.test(command));
-    if (gates.length !== 1) {
-      add(
-        "registry",
-        "ci",
-        `CI must contain exactly one "run: pnpm verify" step; found ${gates.length}`,
-      );
-    }
-    for (const command of commands) {
-      if (GATE_COMMAND.test(command)) continue;
-      if (DIRECT_GATE_COMMANDS.some((pattern) => pattern.test(command))) {
-        add(
-          "registry",
-          "ci",
-          `CI must not run a direct gate command: ${command.split("\n")[0]}`,
-        );
-      }
-    }
+    validateCiWorkflow(ciText, add);
+  }
+
+  if (canaryCiText !== null && canaryCiText !== undefined) {
+    validateCanaryWorkflow(canaryCiText, add);
   }
 
   return { ok: errors.length === 0, errors };
@@ -296,40 +1345,105 @@ function listFixtureIds(root) {
     .sort();
 }
 
+function listUnitTestFiles(root) {
+  const directory = path.join(root, "checks", "tests");
+  let entries;
+  try {
+    entries = fs.readdirSync(directory, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".test.js"))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+function readRequiredText(filePath, label) {
+  try {
+    return { ok: true, value: fs.readFileSync(filePath, "utf8") };
+  } catch (error) {
+    console.error(
+      `check-registry: cannot read ${label}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return { ok: false, value: null };
+  }
+}
+
+function readRequiredJson(filePath, label) {
+  const text = readRequiredText(filePath, label);
+  if (!text.ok) return text;
+  try {
+    return { ok: true, value: JSON.parse(text.value) };
+  } catch (error) {
+    console.error(
+      `check-registry: cannot parse ${label}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return { ok: false, value: null };
+  }
+}
+
+function isFileExecutable(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    return stat.isFile() && (stat.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 function main() {
   const root = path.resolve(import.meta.dirname, "..");
   const options = parseArgs(process.argv.slice(2));
-  const registryPath = path.join(root, "checks", "registry.json");
 
-  let registry;
-  try {
-    registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
-  } catch (error) {
-    console.error(
-      `check-registry: cannot read ${registryPath}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return 1;
-  }
+  const registryFile = readRequiredJson(
+    path.join(root, "checks", "registry.json"),
+    "checks/registry.json",
+  );
+  if (!registryFile.ok) return 1;
 
-  let ciText;
-  try {
-    ciText = fs.readFileSync(
-      path.join(root, ".github", "workflows", "ci.yml"),
-      "utf8",
-    );
-  } catch (error) {
-    console.error(
-      `check-registry: cannot read .github/workflows/ci.yml: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return 1;
-  }
+  const requiredFile = readRequiredJson(
+    path.join(root, "checks", "required.json"),
+    "checks/required.json",
+  );
+  if (!requiredFile.ok) return 1;
+
+  const packageFile = readRequiredJson(
+    path.join(root, "package.json"),
+    "package.json",
+  );
+  if (!packageFile.ok) return 1;
+
+  const hookPath = path.join(root, ".githooks", "pre-commit");
+  const hookFile = readRequiredText(hookPath, ".githooks/pre-commit");
+  if (!hookFile.ok) return 1;
+  const hookExecutable = isFileExecutable(hookPath);
+
+  const ciFile = readRequiredText(
+    path.join(root, ".github", "workflows", "ci.yml"),
+    ".github/workflows/ci.yml",
+  );
+  if (!ciFile.ok) return 1;
+
+  const canaryFile = readRequiredText(
+    path.join(root, ".github", "workflows", "verify-canary.yml"),
+    ".github/workflows/verify-canary.yml",
+  );
+  if (!canaryFile.ok) return 1;
 
   const fixtureIds = listFixtureIds(root);
+  const unitTestFiles = listUnitTestFiles(root);
   const result = validateRegistry({
-    registry,
+    registry: registryFile.value,
     today: options.today,
     fixtureIds,
-    ciText,
+    ciText: ciFile.value,
+    required: requiredFile.value,
+    packageJson: packageFile.value,
+    hookText: hookFile.value,
+    hookExecutable,
+    canaryCiText: canaryFile.value,
+    unitTestFiles,
   });
 
   for (const error of result.errors) {
@@ -341,15 +1455,23 @@ function main() {
   }
 
   console.log(
-    `check-registry: OK (${registry.checks.length} checks, ${fixtureIds.length} fixture directories)`,
+    `check-registry: OK (${registryFile.value.checks.length} checks, ${fixtureIds.length} fixture directories, ${unitTestFiles.length} unit test files)`,
   );
   return 0;
 }
 
-if (
-  process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === import.meta.filename
-) {
+function isDirectEntry() {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return (
+      fs.realpathSync(process.argv[1]) === fs.realpathSync(import.meta.filename)
+    );
+  } catch {
+    return path.resolve(process.argv[1]) === import.meta.filename;
+  }
+}
+
+if (isDirectEntry()) {
   try {
     process.exitCode = main();
   } catch (error) {
