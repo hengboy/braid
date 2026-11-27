@@ -1246,6 +1246,48 @@ describe("Braid workbench app flow", () => {
     );
   });
 
+  it("creating a worktree thread refreshes its branch badge without a reload", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    const createdWorkspace = workspaceFixture({
+      workspace_id: "ws-1",
+      branch_name: "braid/fresh-thread",
+      kind: "worktree",
+      status: "active",
+    });
+    // Empty projection on first load; after thread creation the host already
+    // owns the new worktree row. Keyed on call count, so no timer is involved.
+    client.http.listWorkspaces.mockImplementation(async () =>
+      client.http.listWorkspaces.mock.calls.length === 1
+        ? []
+        : [createdWorkspace],
+    );
+
+    renderApp(client);
+
+    await waitFor(() =>
+      expect(client.http.listWorkspaces).toHaveBeenCalledTimes(1),
+    );
+    await user.selectOptions(
+      screen.getByLabelText("Workspace mode"),
+      "worktree",
+    );
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+
+    expect(dispatched(client, "thread_create")).toEqual([
+      expect.objectContaining({ workspace_mode: "worktree" }),
+    ]);
+
+    // The project's workspace projection must refetch after creation, with no
+    // manual page reload, so the newly created branch becomes visible.
+    await waitFor(() =>
+      expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(1),
+    );
+    expect(await screen.findByText("braid/fresh-thread")).toBeInTheDocument();
+  });
+
   it("uploaded attachments appear immediately without refetching threads", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

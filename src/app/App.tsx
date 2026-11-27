@@ -536,9 +536,19 @@ export function App({ client }: AppProps) {
     // client subscribes to only after selecting the thread. Merging the command
     // result shows the row now, and this mutation refresh reconciles it with the
     // committed projection.
-    await queryClient.invalidateQueries({
-      queryKey: threadKeys.list(client.hostId, selectedProjectId).queryKey,
-    });
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: threadKeys.list(client.hostId, selectedProjectId).queryKey,
+      }),
+      // An isolated worktree row is persisted together with the thread, but the
+      // command result carries only the thread, so the project's workspace
+      // projection must refetch for the new branch badge to appear without a
+      // reload.
+      queryClient.invalidateQueries({
+        queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId)
+          .queryKey,
+      }),
+    ]);
   };
 
   const submitMessage = (draft: ComposerDraft) => {
