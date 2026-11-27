@@ -3423,7 +3423,7 @@ mod slice_b1 {
     use braid_protocol::domain::{
         ActionApprovalStatus, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
         RestoreMode, Turn, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
-        WorkspaceStatus,
+        WorkspaceMode, WorkspaceStatus,
     };
     use braid_protocol::error::ErrorCode;
     use braid_protocol::rpc::EventEnvelope;
@@ -3453,6 +3453,7 @@ mod slice_b1 {
         touched: Vec<String>,
         merged: Vec<WorktreeMergeRequest>,
         removed: Vec<(String, PathBuf, bool)>,
+        worktrees: Vec<WorktreeRequest>,
         spawned: Vec<QuickActionSpawnRequest>,
         closed: Vec<String>,
         purged: Vec<String>,
@@ -3502,6 +3503,7 @@ mod slice_b1 {
             &self,
             request: WorktreeRequest,
         ) -> Result<WorktreeCheckout, PortError> {
+            self.calls.lock().unwrap().worktrees.push(request.clone());
             Ok(WorktreeCheckout {
                 branch_name: request.branch_prefix,
                 worktree_path: request.repository_root.join("worktree"),
@@ -3573,6 +3575,12 @@ mod slice_b1 {
         }
 
         async fn delete_checkpoint(&self, request: CheckpointDeletion) -> Result<(), PortError> {
+            if self.b2_behavior.lock().unwrap().delete_fails {
+                return Err(PortError::new(
+                    ErrorCode::Internal,
+                    "checkpoint ref deletion failed",
+                ));
+            }
             let checkpoint_id = request
                 .git_ref
                 .rsplit('/')
@@ -3957,6 +3965,189 @@ mod slice_b1 {
             }
         }
         panic!("expected event was not broadcast");
+    }
+
+    // REQ-001 / AC-001: the orchestrator passes the persisted thread id and raw title to Git and
+    // stores the branch the Git port actually returned.
+    #[tokio::test]
+    async fn b1_worktree_thread_create_passes_thread_id_title_and_persists_branch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("repo-root");
+        std::fs::create_dir_all(&root).expect("usable project root");
+        let storage = open_storage(dir.path()).await;
+        let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+        let ports = Arc::new(FakePorts::default());
+        let handle = Runtime::spawn_with_ports(
+            storage.clone(),
+            registry,
+            BlobStore::new(dir.path().join("blobs")),
+            RuntimeConfig::default(),
+            RuntimePorts {
+                git: ports.clone() as Arc<dyn GitWorkspacePort>,
+                watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+                quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            },
+        )
+        .await
+        .expect("runtime with injected ports");
+        let pid = storage
+            .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+            .await
+            .expect("project")
+            .project_id;
+        let response = handle
+            .submit(envelope(
+                "create-worktree-thread",
+                Command::ThreadCreate(ThreadCreateParams {
+                    project_id: pid.clone(),
+                    title: "Review the branch".to_owned(),
+                    provider: "codex".to_owned(),
+                    model: "model-a".to_owned(),
+                    reasoning_effort: None,
+                    permission_mode: PermissionMode::Supervised,
+                    interaction_mode: InteractionMode::Normal,
+                    workspace_mode: Some(WorkspaceMode::Worktree),
+                }),
+            ))
+            .await
+            .expect("submit thread create");
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let tid = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let created = ports.calls().worktrees;
+        assert_eq!(created.len(), 1, "exactly one worktree must be requested");
+        assert_eq!(
+            created[0].thread_id, tid,
+            "the Git port receives the persisted thread id"
+        );
+        assert_eq!(
+            created[0].branch_prefix, "Review the branch",
+            "the Git port receives the raw title without a braid/ prefix or short id"
+        );
+        let thread = storage
+            .get_thread(&tid)
+            .await
+            .expect("thread")
+            .expect("persisted thread");
+        let workspace = storage
+            .get_workspace(&thread.workspace_id)
+            .await
+            .expect("workspace")
+            .expect("persisted workspace");
+        assert_eq!(
+            workspace.branch_name, "Review the branch",
+            "the composed path persists exactly the branch returned by the Git port"
+        );
+        handle.shutdown().await;
+    }
+
+    // REQ-008 / AC-014: resolved attachments reach the provider on start and on a promoted steer.
+    #[tokio::test]
+    async fn b1_provider_receives_resolved_attachments_on_start_and_promoted_steer() {
+        let rig = PortsRig::new(caps(true, true, true), Some(gated_hold())).await;
+        add_attachment(&rig, &rig.tid, "start-att").await;
+        let first = rig
+            .submit(
+                "att-start",
+                Command::MessageSubmit(MessageSubmitParams {
+                    thread_id: rig.tid.clone(),
+                    message: UserMessage {
+                        text: "start".to_owned(),
+                        attachments: vec!["start-att".to_owned()],
+                    },
+                    dispatch_mode: DispatchMode::StartImmediately,
+                    delivery_intent: DeliveryIntent::Auto,
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                    interaction_mode: None,
+                }),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        rig.provider.release_start();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
+        assert!(
+            wait_until(|| {
+                let provider = rig.provider.clone();
+                async move { !provider.contexts().is_empty() }
+            })
+            .await,
+            "the provider must be started"
+        );
+        let context = rig
+            .provider
+            .contexts()
+            .into_iter()
+            .find(|context| context.turn_id == first_id)
+            .expect("start context");
+        assert_eq!(
+            context.resolved_attachments.len(),
+            1,
+            "start forwards the attachment"
+        );
+        let started = &context.resolved_attachments[0];
+        assert_eq!(started.filename, "note.txt");
+        assert_eq!(started.mime_type, "text/plain");
+        assert!(started.path.exists(), "the resolved blob is readable");
+
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "att-queued",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "queued",
+            &[],
+        )
+        .await;
+        add_attachment(&rig, &rig.tid, "steer-att").await;
+        sqlx::query("UPDATE proj_turns SET user_message_json = ? WHERE turn_id = 'att-queued'")
+            .bind(
+                serde_json::to_string(&UserMessage {
+                    text: "queued".to_owned(),
+                    attachments: vec!["steer-att".to_owned()],
+                })
+                .expect("json"),
+            )
+            .execute(rig.storage.write_pool())
+            .await
+            .expect("attach to queued turn");
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+        let promoted = rig
+            .submit(
+                "att-promote",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "att-queued".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(promoted.status, CommandStatus::Accepted, "{promoted:?}");
+        let steer = rig
+            .provider
+            .steer_inputs()
+            .into_iter()
+            .find(|input| input.text == "queued")
+            .expect("steer input");
+        assert_eq!(
+            steer.resolved_attachments.len(),
+            1,
+            "steer forwards the attachment"
+        );
+        assert_eq!(steer.resolved_attachments[0].filename, "note.txt");
+        assert_eq!(steer.resolved_attachments[0].mime_type, "text/plain");
+        assert!(
+            steer.resolved_attachments[0].path.exists(),
+            "the steered blob is readable"
+        );
+        rig.handle.shutdown().await;
     }
 
     // REQ-001 / AC-002: merge rejects missing, foreign and non-active/non-worktree workspaces.
@@ -5270,6 +5461,7 @@ mod slice_b1 {
     struct B2Behavior {
         skipped: Vec<String>,
         restore_outcome: Option<CheckpointRestoreOutcome>,
+        delete_fails: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -5441,6 +5633,9 @@ mod slice_b1 {
         }
         fn b2_set_restore_outcome(&self, outcome: CheckpointRestoreOutcome) {
             self.b2_behavior.lock().unwrap().restore_outcome = Some(outcome);
+        }
+        fn b2_set_delete_failure(&self, fail: bool) {
+            self.b2_behavior.lock().unwrap().delete_fails = fail;
         }
     }
 
@@ -6836,12 +7031,107 @@ mod slice_b1 {
         rig.handle.shutdown().await;
     }
 
+    // REQ-003 / AC-005: a failed ref deletion must not reject an otherwise committed undo or
+    // leave the conversation half rolled back.
+    #[tokio::test]
+    async fn b2_undo_restore_survives_checkpoint_ref_deletion_failure() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.b2_attach(rig.storage.clone());
+        let thread = "b2-undo-delete-failure";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        b2_set_thread_session(&rig.storage, thread, Some("stale-session")).await;
+        for (id, ordinal) in [("b2-del-1", 1), ("b2-del-2", 2)] {
+            insert_turn(
+                &rig.storage,
+                thread,
+                id,
+                ordinal,
+                TurnStatus::Completed,
+                None,
+                None,
+                "turn",
+                &[],
+            )
+            .await;
+        }
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-del-pr",
+            thread,
+            "b2-del-1",
+            "pre_rollback",
+            now_ms(),
+            &[],
+            Some(2),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE proj_turns SET rolled_back_at = ?, rolled_back_by_checkpoint_id = ? \
+             WHERE turn_id = 'b2-del-2'",
+        )
+        .bind(now_ms())
+        .bind("b2-del-pr")
+        .execute(rig.storage.write_pool())
+        .await
+        .expect("mark rolled back");
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread, 0)
+            .await
+            .expect("subscribe undo thread");
+
+        rig.ports.b2_set_delete_failure(true);
+        let response = rig
+            .submit(
+                "undo-delete-failure",
+                Command::CheckpointUndoRestore {
+                    thread_id: thread.to_owned(),
+                },
+            )
+            .await;
+        rig.ports.b2_set_delete_failure(false);
+        assert_eq!(
+            response.status,
+            CommandStatus::Accepted,
+            "a ref deletion failure must not reject a committed undo: {response:?}"
+        );
+        let result: CheckpointUndoResult =
+            serde_json::from_value(response.data).expect("undo result");
+        assert_eq!(result.restored_turn_ids, vec!["b2-del-2".to_owned()]);
+        let restored = rig
+            .storage
+            .get_turn("b2-del-2")
+            .await
+            .expect("turn")
+            .expect("exists");
+        assert_eq!(restored.rolled_back_at, None, "the marker is cleared");
+        assert_eq!(restored.rolled_back_by_checkpoint_id, None);
+        assert_eq!(
+            rig.storage
+                .get_thread(thread)
+                .await
+                .expect("thread")
+                .expect("exists")
+                .provider_session_id,
+            None,
+            "the stale provider session is cleared"
+        );
+        recv_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::Activity { activity }
+                if activity.kind == ActivityKind::System)
+        })
+        .await;
+        assert_eq!(rig.ports.b2_calls().restored.len(), 1);
+        rig.handle.shutdown().await;
+    }
+
     // Slice B3: Quick Actions, trust approvals and setup actions through the public command,
     // event and persistence boundary. Every runtime reads its trust store from a per-test path.
     use braid_core::trust::{TrustStore, canonical_sha256};
     use braid_protocol::domain::{
         ActionApprovalOutcome, ActionApprovalRespondResult, QuickActionCommand,
-        QuickActionRunResult, WorkspaceMode,
+        QuickActionRunResult,
     };
     use braid_protocol::rpc::{ThreadSubscribeParams, ThreadSubscribeResult};
 

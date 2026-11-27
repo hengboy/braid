@@ -41,6 +41,7 @@ type AnyRecord = Record<string, unknown>;
 type MockCall<A extends unknown[], R> = Mock<(...args: A) => R>;
 type FakeClient = {
   hostId: string;
+  wsUrl?: string;
   store: BraidStoreApi;
   submit: MockCall<[AnyRecord], Promise<AnyRecord>>;
   emit: (envelope: EventEnvelope) => void;
@@ -730,12 +731,54 @@ describe("review workbench, queue and attachments", () => {
     expect(await screen.findByText(/new-a/)).toBeInTheDocument();
   });
 
+  it("diff and worktree controls dispatch the exact command payloads", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    renderDrawer(client, {
+      workspace: { ...workspaceFixture(), base_branch: "main" },
+    });
+
+    await user.click(screen.getByRole("button", { name: /^merge$/i }));
+    await user.click(screen.getByRole("button", { name: /^confirm$/i }));
+    await user.click(screen.getByRole("button", { name: /^clean$/i }));
+    await user.click(screen.getByRole("button", { name: /^confirm$/i }));
+    await user.click(screen.getByRole("button", { name: /^restore$/i }));
+
+    expect(dispatched(client, "workspace_merge")).toEqual([
+      {
+        method: "workspace_merge",
+        project_id: "proj-1",
+        workspace_id: "ws-1",
+        merge_target_branch: "main",
+      },
+    ]);
+    expect(dispatched(client, "workspace_clean")).toEqual([
+      {
+        method: "workspace_clean",
+        project_id: "proj-1",
+        workspace_id: "ws-1",
+        force: false,
+      },
+    ]);
+    expect(dispatched(client, "checkpoint_restore")).toEqual([
+      {
+        method: "checkpoint_restore",
+        thread_id: "thread-1",
+        target_turn_id: expect.any(String),
+        restore_mode: "files_and_conversation",
+        checkpoint_id: null,
+        confirm_skipped_files: false,
+      },
+    ]);
+  });
+
   it("terminal attaches the pty session and handles resize, exit and error", async () => {
     const client = createFakeClient();
+    client.wsUrl = "ws://127.0.0.1:1/ws/rpc";
     const sent: string[] = [];
     let socket: PtySocket | null = null;
     const makeSocket = vi.fn((url: string): PtySocket => {
-      expect(url).toContain("/ws/pty/pty-1");
+      expect(url).toBe("ws://127.0.0.1:1/ws/pty/pty-1");
       const stub: PtySocket = {
         readyState: 1,
         send: (data) => sent.push(String(data)),
@@ -750,7 +793,7 @@ describe("review workbench, queue and attachments", () => {
     await waitFor(() =>
       expect(client.http.createPtySession).toHaveBeenCalledWith("ws-1"),
     );
-    expect(makeSocket.mock.calls[0]?.[0]).toContain("/ws/pty/pty-1");
+    expect(makeSocket.mock.calls[0]?.[0]).toBe("ws://127.0.0.1:1/ws/pty/pty-1");
     expect(
       document.querySelector(".xterm") !== null ||
         screen.queryByText(/terminal unavailable/i),

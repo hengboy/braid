@@ -1717,7 +1717,12 @@ cwd = "."
         .await,
     )
     .await;
-    assert_error(status, &body, "validation_failed", "foreign workspace");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a missing workspace id is NotFound: {body}"
+    );
+    assert_error(status, &body, "not_found", "missing workspace");
 
     let (status, _, body) = response_json(
         http(
@@ -1868,6 +1873,44 @@ cwd = "."
     assert!(
         trusted.get("error").is_none(),
         "trust_always must spawn a PTY: {trusted}"
+    );
+
+    // Worktree-scoped listing must reflect trust recorded under the canonical project root.
+    let (status, _, body) = response_json(
+        http(
+            &rig.state,
+            bearer(
+                req(
+                    "GET",
+                    &format!(
+                        "/api/projects/{}/quick-actions?workspace_id={quota_workspace}",
+                        rig.project_id
+                    ),
+                ),
+                TOKEN,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "worktree listing must stay readable: {body}"
+    );
+    assert_eq!(body["workspace_id"], json!(quota_workspace));
+    let echo = body["actions"]
+        .as_array()
+        .and_then(|actions| {
+            actions
+                .iter()
+                .find(|action| action["action_id"] == json!("echo"))
+        })
+        .expect("the declared echo action");
+    assert_eq!(
+        echo["trust"],
+        json!("trusted"),
+        "a worktree action trusted at the canonical project root must not show stale untrusted: {body}"
     );
 
     let (status, sessions) = pty_sessions(&rig, &quota_workspace).await;

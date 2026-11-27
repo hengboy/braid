@@ -555,15 +555,34 @@ export function DiffViewer({
     setCursor(previous);
   };
 
+  /**
+   * Restores the turn that owns the visible checkpoint, falling back to the
+   * thread's latest live turn. A files-and-conversation restore may name only
+   * the target turn's own checkpoint, while a conversation-only restore must
+   * carry no checkpoint id at all.
+   */
   const restore = (mode: "files_and_conversation" | "conversation_only") => {
     if (!onCommand) {
       return;
     }
+    const turns =
+      client.store?.getState().hosts[hostId]?.turnsByThread[threadId] ?? [];
+    const target =
+      turns.find(
+        (turn) => checkpointId !== null && turn.checkpoint_id === checkpointId,
+      ) ??
+      [...turns].reverse().find((turn) => turn.rolled_back_at == null) ??
+      turns[turns.length - 1];
     void onCommand({
       method: "checkpoint_restore",
       thread_id: threadId,
-      checkpoint_id: checkpointId,
+      target_turn_id: target?.turn_id ?? threadId,
       restore_mode: mode,
+      checkpoint_id:
+        mode === "files_and_conversation"
+          ? (target?.checkpoint_id ?? null)
+          : null,
+      confirm_skipped_files: false,
     });
   };
 
@@ -576,13 +595,17 @@ export function DiffViewer({
     if (action === "merge") {
       void onCommand({
         method: "workspace_merge",
+        project_id: projectId,
         workspace_id: workspace.workspace_id,
+        merge_target_branch: workspace.base_branch ?? null,
       });
     }
     if (action === "clean") {
       void onCommand({
         method: "workspace_clean",
+        project_id: projectId,
         workspace_id: workspace.workspace_id,
+        force: false,
       });
     }
   };

@@ -396,7 +396,9 @@ pub struct WorktreeRequest {
     pub repository_root: PathBuf,
     /// Branch the worktree starts from.
     pub base_branch: String,
-    /// Prefix for the generated branch name; implementations keep it a valid short branch.
+    /// Thread the worktree is created for.
+    pub thread_id: String,
+    /// Raw thread title; implementations derive a valid branch slug from it.
     pub branch_prefix: String,
     /// Workspace identifier the host already recorded.
     pub workspace_id: String,

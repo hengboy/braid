@@ -1162,12 +1162,6 @@ impl Actor {
         let mut created_workspace: Option<Workspace> = None;
         let workspace_id = if use_worktree {
             let workspace_id = uuid::Uuid::now_v7().to_string();
-            let short_id: String = thread_id
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .take(8)
-                .collect::<String>()
-                .to_lowercase();
             let checkout = match self
                 .ports
                 .git
@@ -1175,7 +1169,8 @@ impl Actor {
                     project_id: params.project_id.clone(),
                     repository_root: PathBuf::from(&project_root),
                     base_branch: default_branch.clone(),
-                    branch_prefix: format!("braid/{}-{short_id}", params.title),
+                    thread_id: thread_id.clone(),
+                    branch_prefix: params.title.clone(),
                     workspace_id: workspace_id.clone(),
                 })
                 .await
@@ -1386,6 +1381,19 @@ impl Actor {
                 terminal_cleanup: None,
             });
         }
+        if !attachments_belong_to_thread(
+            &self.storage,
+            &params.thread_id,
+            &params.message.attachments,
+        )
+        .await?
+        {
+            return Ok(Outcome::rejected_with(
+                params.thread_id,
+                ErrorCode::ValidationFailed,
+                "an attachment does not belong to this thread",
+            ));
+        }
         let thread = load_thread(transaction, &params.thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
@@ -1571,12 +1579,27 @@ impl Actor {
                 });
             }
             dispatch_policy::DispatchDecision::SteerActive { target_turn_id } => {
+                let resolved_attachments = match self
+                    .storage
+                    .resolve_attachments(&thread.thread_id, &params.message.attachments)
+                    .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(CoreError::InvalidInput(message)) => {
+                        return Ok(Outcome::rejected_with(
+                            thread.thread_id,
+                            ErrorCode::ValidationFailed,
+                            message,
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
                 outcome.actions.push(Action::Steer {
                     turn_id: target_turn_id.clone(),
                     input: SteerInput {
                         text: params.message.text.clone(),
                         attachments: params.message.attachments.clone(),
-                        resolved_attachments: Vec::new(),
+                        resolved_attachments,
                     },
                 });
                 outcome.data = json!({
@@ -2382,12 +2405,27 @@ impl Actor {
                 outcome
                     .events
                     .push(queue_changed_event(transaction, thread_id, thread.queue_held).await?);
+                let resolved_attachments = match self
+                    .storage
+                    .resolve_attachments(thread_id, &turn.user_message.attachments)
+                    .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(CoreError::InvalidInput(message)) => {
+                        return Ok(Outcome::rejected_with(
+                            thread_id,
+                            ErrorCode::ValidationFailed,
+                            message,
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
                 outcome.actions.push(Action::Steer {
                     turn_id: target_turn_id,
                     input: SteerInput {
                         text: turn.user_message.text.clone(),
                         attachments: turn.user_message.attachments.clone(),
-                        resolved_attachments: Vec::new(),
+                        resolved_attachments,
                     },
                 });
                 outcome.data = serde_json::to_value(PromoteToSteerResult {
@@ -3264,6 +3302,18 @@ impl Actor {
         }
         thread.updated_at = now;
 
+        let mut events: Vec<(&'static str, ServerEvent)> = vec![(
+            "checkpoint_restored",
+            ServerEvent::CheckpointRestored {
+                thread_id: thread_id.to_owned(),
+                restore_mode: RestoreMode::FilesAndConversation,
+                rolled_back_turn_ids: Vec::new(),
+                restored_turn_ids: restored_ids.clone(),
+            },
+        )];
+        // The conversation and file state are already restored, so the consumed reference is a
+        // best-effort cleanup: a Git failure surfaces as a warning instead of rejecting a result
+        // whose effects are committed.
         if let Err(error) = self
             .ports
             .git
@@ -3273,7 +3323,24 @@ impl Actor {
             })
             .await
         {
-            return Ok(port_rejection(thread_id, error));
+            events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: Activity {
+                        activity_id: uuid::Uuid::now_v7().to_string(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: None,
+                        kind: ActivityKind::System,
+                        summary: "the restored checkpoint reference could not be deleted"
+                            .to_owned(),
+                        payload: json!({
+                            "checkpoint_id": pre_rollback.checkpoint_id,
+                            "error": error.to_string(),
+                        }),
+                        created_at: now,
+                    },
+                },
+            ));
         }
         sqlx::query("UPDATE proj_turns SET checkpoint_id = NULL WHERE checkpoint_id = ?")
             .bind(&pre_rollback.checkpoint_id)
@@ -3290,15 +3357,6 @@ impl Actor {
                 restored_turns.push(turn);
             }
         }
-        let mut events: Vec<(&'static str, ServerEvent)> = vec![(
-            "checkpoint_restored",
-            ServerEvent::CheckpointRestored {
-                thread_id: thread_id.to_owned(),
-                restore_mode: RestoreMode::FilesAndConversation,
-                rolled_back_turn_ids: Vec::new(),
-                restored_turn_ids: restored_ids.clone(),
-            },
-        )];
         for turn in restored_turns {
             events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
         }
@@ -3800,12 +3858,27 @@ impl Actor {
             promoted.status = TurnStatus::Completed;
             promoted.steer_when_ready_turn_id = None;
             promoted.finished_at = Some(now);
+            let resolved_attachments = match self
+                .storage
+                .resolve_attachments(&thread_id, &promoted.user_message.attachments)
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    tracing::warn!(
+                        turn_id = %promoted.turn_id,
+                        %error,
+                        "resolving staged-turn attachments failed"
+                    );
+                    Vec::new()
+                }
+            };
             actions.push(Action::Steer {
                 turn_id: turn_id.clone(),
                 input: SteerInput {
                     text: promoted.user_message.text.clone(),
                     attachments: promoted.user_message.attachments.clone(),
-                    resolved_attachments: Vec::new(),
+                    resolved_attachments,
                 },
             });
             events.push(("turn_updated", ServerEvent::TurnUpdated { turn: promoted }));

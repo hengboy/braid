@@ -7,8 +7,8 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use braid_core::ports::{
-    CheckpointDeletion, CheckpointRequest, GitWorkspacePort, PortError, WorktreeCheckout,
-    WorktreeMergeRequest, WorktreeRequest,
+    CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest, GitWorkspacePort, PortError,
+    WorktreeCheckout, WorktreeMergeRequest, WorktreeRequest,
 };
 use braid_git::{GitWorkspace, GitWorkspaceConfig};
 use braid_protocol::domain::CheckpointKind;
@@ -131,12 +131,59 @@ fn git_workspace(root: &Path) -> GitWorkspace {
     })
 }
 
-fn request(repo: &Repo, workspace_id: &str, prefix: &str) -> WorktreeRequest {
+/// A deterministic thread id derived from the workspace id, so composed branch names stay stable.
+fn thread_id_for(workspace_id: &str) -> String {
+    let mut short: String = workspace_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .flat_map(char::to_lowercase)
+        .collect();
+    while short.len() < 8 {
+        short.push('0');
+    }
+    format!("{short}-0000-4000-8000-000000000000")
+}
+
+fn short_id(thread_id: &str) -> String {
+    thread_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Git-ref slug the implementation derives from a raw title for the titles used below.
+fn sanitized_title(title: &str) -> String {
+    let mut out = String::new();
+    let mut pending_separator = false;
+    for character in title.chars() {
+        if character.is_alphanumeric() || character == '_' {
+            if pending_separator && !out.is_empty() {
+                out.push('-');
+            }
+            pending_separator = false;
+            out.extend(character.to_lowercase());
+        } else {
+            pending_separator = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "thread".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn request(repo: &Repo, workspace_id: &str, title: &str) -> WorktreeRequest {
     WorktreeRequest {
         project_id: format!("project-{workspace_id}"),
         repository_root: repo.root.clone(),
         base_branch: "main".to_owned(),
-        branch_prefix: prefix.to_owned(),
+        thread_id: thread_id_for(workspace_id),
+        branch_prefix: title.to_owned(),
         workspace_id: workspace_id.to_owned(),
     }
 }
@@ -147,8 +194,23 @@ async fn checkout(ws: &GitWorkspace, repo: &Repo, id: &str, prefix: &str) -> Wor
         .expect("create worktree")
 }
 
-fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, prefix: &str) {
-    assert!(wt.branch_name.starts_with("braid/"), "branch is namespaced");
+fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, title: &str, workspace_id: &str) {
+    let suffix = short_id(&thread_id_for(workspace_id));
+    let expected_branch = format!("braid/{}-{suffix}", sanitized_title(title));
+    assert_eq!(
+        wt.branch_name, expected_branch,
+        "branch is exactly one braid slug plus one thread-id suffix"
+    );
+    assert_eq!(
+        wt.branch_name.matches("braid/").count(),
+        1,
+        "branch has exactly one braid namespace"
+    );
+    assert_eq!(
+        wt.branch_name.matches(&format!("-{suffix}")).count(),
+        1,
+        "branch has exactly one short-id suffix"
+    );
     assert!(
         repo.git_result_at(
             &repo.root,
@@ -158,9 +220,6 @@ fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, prefix: &str) 
         .success(),
         "branch is a valid Git ref"
     );
-    let tail = wt.branch_name.trim_start_matches("braid/");
-    let (_, short_id) = tail.rsplit_once('-').expect("branch has short id");
-    assert_eq!(short_id.chars().count(), 8, "short id has 8 characters");
 
     let path = &wt.worktree_path;
     assert!(
@@ -174,7 +233,11 @@ fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, prefix: &str) 
     );
     let name = path.file_name().expect("worktree name").to_string_lossy();
     let (dir_prefix, hash) = name.rsplit_once('-').expect("directory has hash");
-    assert_eq!(dir_prefix, prefix, "directory starts with branch prefix");
+    assert_eq!(
+        dir_prefix,
+        sanitized_title(title),
+        "directory starts with the composed branch prefix"
+    );
     assert_eq!(hash.len(), 16, "hash is 16 characters");
     assert!(
         hash.chars()
@@ -209,7 +272,7 @@ async fn worktree_is_external_named_and_leaves_main_clean() {
     let ws = git_workspace(&root);
 
     let wt = checkout(&ws, &repo, "ws-1", "feature").await;
-    assert_layout(&repo, &root, &wt, "feature");
+    assert_layout(&repo, &root, &wt, "feature", "ws-1");
     assert!(
         wt.worktree_path.join("f.txt").exists(),
         "worktree has files"
@@ -231,8 +294,8 @@ async fn same_basename_at_different_paths_hashes_differently() {
 
     let a = checkout(&ws, &first, "ws-a", "feature").await;
     let b = checkout(&ws, &second, "ws-b", "feature").await;
-    assert_layout(&first, &root, &a, "feature");
-    assert_layout(&second, &root, &b, "feature");
+    assert_layout(&first, &root, &a, "feature", "ws-a");
+    assert_layout(&second, &root, &b, "feature", "ws-b");
     assert_ne!(a.worktree_path, b.worktree_path, "distinct absolute repos");
     assert_ne!(
         a.worktree_path.file_name(),
@@ -287,6 +350,11 @@ async fn multibyte_prefix_truncates_on_a_character_boundary() {
 
     let wt = checkout(&ws, &repo, "ws-utf8", &title).await;
     assert!(wt.branch_name.starts_with("braid/"), "branch is namespaced");
+    assert_eq!(
+        wt.branch_name,
+        format!("braid/{sanitized}-{}", short_id(&thread_id_for("ws-utf8"))),
+        "branch is exactly one braid slug plus one thread-id suffix"
+    );
     assert!(
         repo.git_result_at(
             &repo.root,
@@ -778,5 +846,186 @@ async fn delete_checkpoint_removes_the_snapshot_ref() {
             .status
             .success(),
         "snapshot ref is gone"
+    );
+}
+
+// REQ-003 / AC-005: restore reports skipped paths before writing, then aligns tracked and
+// untracked files without touching paths hidden by .gitignore.
+#[tokio::test]
+async fn restore_requires_confirmation_then_aligns_files_and_spares_ignored_paths() {
+    let repo = Repo::init("restore");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("restore"));
+    let wt = checkout(&ws, &repo, "ws-restore", "restore").await;
+    let dir = &wt.worktree_path;
+    repo.write_at(dir, ".gitignore", "ignored.log\n");
+    repo.write_at(dir, "captured.txt", "baseline\n");
+    repo.write_at(dir, "ignored.log", "ignored baseline\n");
+
+    let snapshot = ws
+        .create_checkpoint(checkpoint_request(dir, "thread-restore", "cp-restore"))
+        .await
+        .expect("baseline checkpoint");
+    let request = |confirm: bool| CheckpointRestoreRequest {
+        project_id: "project-ws-restore".to_owned(),
+        worktree_path: dir.clone(),
+        commit_sha: snapshot.commit_sha.clone(),
+        confirm_skipped_files: confirm,
+    };
+
+    repo.write_at(dir, "f.txt", "modified\n");
+    std::fs::remove_file(dir.join("captured.txt")).expect("delete a snapshotted file");
+    repo.write_at(dir, "extra.txt", "never snapshotted\n");
+    repo.write_at(dir, "ignored.log", "ignored after snapshot\n");
+
+    let unconfirmed = ws
+        .restore_checkpoint(request(false))
+        .await
+        .expect("preflight succeeds");
+    assert!(
+        unconfirmed.requires_confirmation,
+        "skipped paths require confirmation"
+    );
+    assert!(
+        unconfirmed
+            .affected_skipped_files
+            .iter()
+            .any(|path| path.ends_with("extra.txt")),
+        "the untracked extra path is reported: {:?}",
+        unconfirmed.affected_skipped_files
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("f.txt")).expect("read tracked file"),
+        "modified\n",
+        "no write before confirmation"
+    );
+    assert!(
+        dir.join("extra.txt").exists(),
+        "no deletion before confirmation"
+    );
+    assert!(
+        !dir.join("captured.txt").exists(),
+        "no restore before confirmation"
+    );
+
+    let confirmed = ws
+        .restore_checkpoint(request(true))
+        .await
+        .expect("confirmed restore succeeds");
+    assert!(!confirmed.requires_confirmation);
+    assert!(
+        confirmed
+            .affected_skipped_files
+            .iter()
+            .any(|p| p.ends_with("extra.txt"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("f.txt")).expect("restored tracked file"),
+        "base\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("captured.txt")).expect("restored untracked file"),
+        "baseline\n",
+        "a snapshotted untracked file is aligned"
+    );
+    assert!(
+        !dir.join("extra.txt").exists(),
+        "a path absent from the snapshot is deleted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("ignored.log")).expect("ignored file"),
+        "ignored after snapshot\n",
+        "a .gitignore-matched path is untouched"
+    );
+    assert_port_error(
+        ws.restore_checkpoint(CheckpointRestoreRequest {
+            commit_sha: "absent".to_owned(),
+            ..request(true)
+        })
+        .await,
+        ErrorCode::NotFound,
+    );
+}
+
+// REQ-002 / AC-004: build output directories are skipped even when they are not gitignored.
+#[tokio::test]
+async fn checkpoint_skips_unignored_build_directories_under_the_untracked_cap() {
+    let repo = Repo::init("skip-dirs");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("skip-dirs"));
+    let wt = checkout(&ws, &repo, "ws-skip-dirs", "skipdirs").await;
+    let dir = &wt.worktree_path;
+    repo.write_at(dir, "target/debug/out.bin", "build output\n");
+    repo.write_at(dir, "node_modules/pkg/index.js", "module\n");
+    repo.write_at(dir, "keep.txt", "keep\n");
+
+    let snapshot = ws
+        .create_checkpoint(checkpoint_request(dir, "thread-skip-dirs", "cp-skip-dirs"))
+        .await
+        .expect("checkpoint succeeds");
+    for path in ["target/debug/out.bin", "node_modules/pkg/index.js"] {
+        assert!(
+            snapshot.skipped_files.iter().any(|p| p.ends_with(path)),
+            "{path} must be recorded as skipped: {:?}",
+            snapshot.skipped_files
+        );
+    }
+    let tree = repo.stdout_at(dir, &["ls-tree", "-r", "--name-only", &snapshot.commit_sha]);
+    let files: Vec<&str> = tree.lines().collect();
+    assert!(
+        files.contains(&"keep.txt"),
+        "an ordinary untracked file stays in the snapshot"
+    );
+    assert!(
+        !files.iter().any(|path| path
+            .split('/')
+            .any(|part| part == "target" || part == "node_modules")),
+        "build directories are absent from the snapshot: {files:?}"
+    );
+}
+
+// REQ-001 / AC-002: an unforced removal needs a clean tree and never deletes the branch.
+#[tokio::test]
+async fn clean_removal_succeeds_without_force_and_dirty_removal_is_refused() {
+    let repo = Repo::init("remove-contract");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let ws = git_workspace(&root_for("remove-contract"));
+    let clean = checkout(&ws, &repo, "ws-clean-remove", "cleanremove").await;
+    let id = "project-ws-clean-remove";
+    ws.remove_worktree(id, &clean.worktree_path, false)
+        .await
+        .expect("a clean worktree is removable without force");
+    assert!(!clean.worktree_path.exists(), "the directory is removed");
+    assert!(
+        repo.git_result_at(
+            &repo.root,
+            &[
+                "show-ref",
+                "--verify",
+                &format!("refs/heads/{}", clean.branch_name)
+            ]
+        )
+        .status
+        .success(),
+        "removal leaves the branch usable"
+    );
+
+    let dirty = checkout(&ws, &repo, "ws-dirty-remove", "dirtyremove").await;
+    repo.write_at(&dirty.worktree_path, "f.txt", "dirty\n");
+    assert_port_error(
+        ws.remove_worktree("project-ws-dirty-remove", &dirty.worktree_path, false)
+            .await,
+        ErrorCode::DirtyWorktree,
+    );
+    assert!(
+        dirty.worktree_path.exists(),
+        "a refused removal keeps the tree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dirty.worktree_path.join("f.txt")).expect("read dirty file"),
+        "dirty\n"
     );
 }

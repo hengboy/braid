@@ -308,9 +308,13 @@ fn nested_git_paths(root: &Path) -> Vec<String> {
     found
 }
 
-/// A path is excluded when it is oversized, nests its own Git metadata, or is not a regular file.
+/// A path is excluded when it is oversized, nests its own Git metadata, or lives in a build or
+/// dependency directory whose contents never belong in a snapshot.
 fn excluded_path(path: &str, worktree: &Path, max_file_bytes: u64) -> bool {
-    if path.split('/').any(|component| component == ".git") {
+    if path
+        .split('/')
+        .any(|component| component == ".git" || SCAN_SKIP_DIRECTORIES.contains(&component))
+    {
         return true;
     }
     match std::fs::metadata(worktree.join(path)) {

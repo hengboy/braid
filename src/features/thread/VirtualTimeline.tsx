@@ -26,8 +26,6 @@ export type VirtualTimelineProps = {
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
   /** Workspace of the thread, which decides whether files can be restored. */
   workspace?: Workspace | null;
-  /** Highest checkpoint the thread can roll back to. */
-  checkpointId?: string | null;
 };
 
 /** Estimated row height used before a row reports its measured size. */
@@ -116,7 +114,6 @@ export function VirtualTimeline({
   attachments = [],
   onGetAttachment,
   workspace,
-  checkpointId = null,
 }: VirtualTimelineProps) {
   "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -125,6 +122,9 @@ export function VirtualTimeline({
   );
   const [pendingRestore, setPendingRestore] = useState<{
     mode: RestoreMode;
+    threadId: string;
+    targetTurnId: string;
+    checkpointId: string | null;
     skippedFiles: string[];
   } | null>(null);
 
@@ -181,15 +181,24 @@ export function VirtualTimeline({
     }
   }, [totalRows]);
 
-  const restore = async (mode: RestoreMode) => {
+  /**
+   * Restores one turn: a files-and-conversation restore names that turn's own
+   * checkpoint, while a conversation-only restore must carry no checkpoint id.
+   * A skipped-files confirmation repeats the same target with confirmation on.
+   */
+  const restore = async (mode: RestoreMode, turn: Turn) => {
     if (!onCommand) {
       return;
     }
+    const checkpointId =
+      mode === "files_and_conversation" ? (turn.checkpoint_id ?? null) : null;
     const result = await onCommand({
       method: "checkpoint_restore",
-      thread_id: turns[0]?.thread_id ?? "",
-      checkpoint_id: checkpointId,
+      thread_id: turn.thread_id,
+      target_turn_id: turn.turn_id,
       restore_mode: mode,
+      checkpoint_id: checkpointId,
+      confirm_skipped_files: false,
     });
     const data = (
       typeof result === "object" && result !== null
@@ -199,6 +208,9 @@ export function VirtualTimeline({
     if (data?.confirmation_required) {
       setPendingRestore({
         mode,
+        threadId: turn.thread_id,
+        targetTurnId: turn.turn_id,
+        checkpointId,
         skippedFiles: data.affected_skipped_files,
       });
     }
@@ -215,14 +227,7 @@ export function VirtualTimeline({
         <Button
           size="sm"
           variant="outline"
-          onClick={() =>
-            void onCommand?.({
-              method: "checkpoint_restore",
-              thread_id: turn.thread_id,
-              checkpoint_id: turn.checkpoint_id,
-              restore_mode: "conversation_only",
-            })
-          }
+          onClick={() => void restore("conversation_only", turn)}
         >
           Restore conversation to this turn
         </Button>
@@ -239,7 +244,9 @@ export function VirtualTimeline({
               ? turn.checkpoint_id
               : null
           }
-          onRestoreCheckpoint={() => void restore("files_and_conversation")}
+          onRestoreCheckpoint={() =>
+            void restore("files_and_conversation", turn)
+          }
         />
         {hasAssistantOutput(turn) ? (
           <MessageBubble
@@ -383,9 +390,10 @@ export function VirtualTimeline({
                 }
                 void onCommand({
                   method: "checkpoint_restore",
-                  thread_id: turns[0]?.thread_id ?? "",
-                  checkpoint_id: checkpointId,
+                  thread_id: pending.threadId,
+                  target_turn_id: pending.targetTurnId,
                   restore_mode: pending.mode,
+                  checkpoint_id: pending.checkpointId,
                   confirm_skipped_files: true,
                 });
               }}

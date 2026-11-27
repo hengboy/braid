@@ -109,19 +109,22 @@ pub(crate) async fn quick_actions(
     UrlPath(project_id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<QuickActionsResponse>, ApiError> {
-    require_project(&state, &project_id).await?;
+    let project = require_project(&state, &project_id).await?;
     let workspace = match query.get("workspace_id") {
-        Some(workspace_id) if !workspace_id.trim().is_empty() => state
-            .storage
-            .get_workspace(workspace_id.trim())
-            .await?
-            .filter(|workspace| workspace.project_id == project_id)
-            .ok_or_else(|| {
-                ApiError::bad_request(
+        Some(workspace_id) if !workspace_id.trim().is_empty() => {
+            let workspace = state
+                .storage
+                .get_workspace(workspace_id.trim())
+                .await?
+                .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+            if workspace.project_id != project_id {
+                return Err(ApiError::bad_request(
                     ErrorCode::ValidationFailed,
                     "workspace does not belong to this project",
-                )
-            })?,
+                ));
+            }
+            workspace
+        }
         _ => state
             .storage
             .list_workspaces(&project_id)
@@ -138,8 +141,11 @@ pub(crate) async fn quick_actions(
         ));
     }
 
-    let root = PathBuf::from(&workspace.worktree_path);
-    let config = parse_workspace_config(&workspace_config_path(&root));
+    // The config is read from the addressed workspace, while trust is recorded against the
+    // canonical project root, so a worktree action shares the trust of its project.
+    let workspace_root = PathBuf::from(&workspace.worktree_path);
+    let project_root = PathBuf::from(&project.root_path);
+    let config = parse_workspace_config(&workspace_config_path(&workspace_root));
     let trust = TrustStore::new(&state.trust_store_path);
     let mut groups: Vec<(String, Vec<QuickActionCommand>)> = Vec::new();
     for command in config.actions {
@@ -154,7 +160,7 @@ pub(crate) async fn quick_actions(
     let mut actions = Vec::with_capacity(groups.len());
     for (action_id, commands) in groups {
         let digest = canonical_sha256(&action_id, &commands);
-        let trust_status = trust.status(&root, &action_id, &digest)?;
+        let trust_status = trust.status(&project_root, &action_id, &digest)?;
         actions.push(QuickActionSummary {
             title: action_id.clone(),
             description: commands

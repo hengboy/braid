@@ -137,10 +137,12 @@ impl GitWorkspace {
             .filter(|name| !name.is_empty())
             .ok_or_else(|| GitError::git_unavailable("repository root has no directory name"))?;
         let common_dir = common_dir(&repository_root)?;
+        // The branch carries one `braid/` namespace and one short thread identifier; the title
+        // only supplies the human-readable slug, so a raw title never breaks the ref name.
         let branch_name = format!(
             "braid/{}-{}",
             sanitize_slug(&request.branch_prefix),
-            short_id(&request.workspace_id)
+            short_id(&request.thread_id)
         );
         let hash = hash16(&common_dir, &branch_name);
         let directory_prefix = truncate_edge(&truncate_utf8(
@@ -214,7 +216,12 @@ impl GitWorkspace {
         }
         let common = common_dir(&canonical)?;
         let main_root = main_checkout_root(&common)?;
-        let mut remove = args(&["worktree", "remove", "--force"]);
+        // Force is opt-in: an unforced removal of a clean tree must let Git validate the tree, and
+        // a dirty tree was already refused above.
+        let mut remove = args(&["worktree", "remove"]);
+        if force {
+            remove.push("--force".to_owned());
+        }
         remove.push(canonical.to_string_lossy().into_owned());
         let output = git_capture(&main_root, &remove)?;
         if !output.status.success() {

@@ -28,14 +28,17 @@ type TerminalState =
 const FALLBACK_COLS = 80;
 const FALLBACK_ROWS = 24;
 
+/**
+ * Terminal sockets live beside, never under, the RPC socket: the RPC path is
+ * stripped from the advertised URL before the PTY path is appended.
+ */
 function socketUrl(client: ReviewClient, sessionId: string): string {
   const base = (client.wsUrl ?? client.baseUrl ?? "ws://braid.local")
     .replace(/\/+$/, "")
     .replace(/^http:/i, "ws:")
-    .replace(/^https:/i, "wss:");
-  return base.endsWith(`/ws/pty/${sessionId}`)
-    ? base
-    : `${base}/ws/pty/${sessionId}`;
+    .replace(/^https:/i, "wss:")
+    .replace(/\/ws\/rpc$/i, "");
+  return `${base}/ws/pty/${sessionId}`;
 }
 
 /**

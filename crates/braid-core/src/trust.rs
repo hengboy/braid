@@ -360,6 +360,18 @@ fn collect_actions(
             ));
             continue;
         }
+        if let Some(env) = &raw.env
+            && let Some(key) = env.keys().find(|key| !is_valid_env_key(key))
+        {
+            config.warnings.push(warning(
+                &raw.action_id,
+                format!(
+                    "action `{}` declares an invalid environment key `{key}`",
+                    raw.action_id
+                ),
+            ));
+            continue;
+        }
         let cwd = raw.cwd.unwrap_or_else(|| ".".to_string());
         if let Some(root) = root
             && validate_action_cwd(root, &cwd).is_err()
@@ -381,6 +393,13 @@ fn collect_actions(
             env: raw.env.unwrap_or_default(),
         });
     }
+}
+
+/// Whether `key` is a portable shell identifier an environment variable may use.
+fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn canonical_root(project_root: &Path) -> String {

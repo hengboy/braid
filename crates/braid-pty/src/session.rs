@@ -537,7 +537,13 @@ fn action_script(commands: &[QuickActionCommand], worktree_path: &Path) -> Strin
         let directory = resolve_directory(worktree_path, &command.cwd);
         script.push_str(&format!("cd {} || exit 125\n", shell_quote(&directory)));
         for (key, value) in &command.env {
-            script.push_str(&format!("export {key}={}\n", shell_quote(value)));
+            // Both halves are quoted: a config-controlled name or value reaches the shell as
+            // literal text instead of being parsed as syntax.
+            script.push_str(&format!(
+                "export {}={}\n",
+                shell_quote(key),
+                shell_quote(value)
+            ));
         }
         script.push_str(&shell_quote(&command.command));
         for argument in &command.args {

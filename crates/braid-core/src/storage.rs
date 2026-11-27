@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
+use crate::ports::ResolvedAttachment;
 use crate::runtime::event_bus::{StreamSnapshotReader, thread_stream_id};
 
 /// Selected columns of a persisted project, in the order [`project_from_row`] reads them.
@@ -77,6 +78,8 @@ const READ_CONNECTIONS: u32 = 4;
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 /// Age after which an unreferenced attachment row becomes collectable.
 const ATTACHMENT_ORPHAN_AGE_MS: i64 = DAY_MS;
+/// Grace window protecting blobs written by a turn that has not persisted its outputs yet.
+const BLOB_SPILL_GRACE_MS: i64 = DAY_MS;
 
 /// Configuration of a [`Storage`] instance.
 #[derive(Clone, Debug)]
@@ -525,7 +528,12 @@ impl Storage {
         Ok(referenced)
     }
 
-    /// Delete blob files whose digest no attachment row and no assistant answer addresses.
+    /// Delete blob files whose digest no attachment row, no persisted assistant answer and no
+    /// persisted tool-call output addresses.
+    ///
+    /// While a turn is still live, output it spilled to a blob has no row to reference it yet, so a
+    /// blob modified inside the grace window is kept; once no turn can be writing spill output, any
+    /// unreferenced digest is collectable.
     async fn purge_unreferenced_blobs(&self) -> Result<u64, CoreError> {
         let blob_store = self.blob_store();
         let digests = blob_store.digests()?;
@@ -549,10 +557,35 @@ impl Storage {
         for row in &answers {
             referenced.insert(row.try_get::<String, _>("assistant_blob_sha256")?);
         }
+        let tool_calls = self
+            .fetch_all_read(sqlx::query(
+                "SELECT tool_calls_json FROM proj_turns WHERE tool_calls_json IS NOT NULL",
+            ))
+            .await?;
+        for row in &tool_calls {
+            let raw: String = row.try_get("tool_calls_json")?;
+            let Ok(calls) = serde_json::from_str::<Vec<ToolCallProgress>>(&raw) else {
+                continue;
+            };
+            referenced.extend(calls.into_iter().filter_map(|call| call.blob_sha256));
+        }
+
+        let live_turns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proj_turns \
+             WHERE status IN ('preparing', 'running', 'waiting_approval')",
+        )
+        .fetch_one(&self.write_pool)
+        .await?;
 
         let mut deleted = 0u64;
         for digest in digests {
             if referenced.contains(&digest) {
+                continue;
+            }
+            if live_turns > 0
+                && let Ok(path) = blob_store.path_for(&digest)
+                && blob_modified_within(&path, BLOB_SPILL_GRACE_MS)
+            {
                 continue;
             }
             if blob_store.remove(&digest).await? {
@@ -949,6 +982,39 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(attachment_id))
             .await?;
         rows.first().map(attachment_from_row).transpose()
+    }
+
+    /// Resolve attachment identifiers into readable blobs for a provider turn.
+    ///
+    /// Every identifier must name an attachment uploaded for `thread_id`; a missing or foreign
+    /// record fails before an adapter could read another thread's file. Resolved entries expose the
+    /// blob path so an adapter can forward it unchanged or encode its bytes.
+    pub async fn resolve_attachments(
+        &self,
+        thread_id: &str,
+        attachment_ids: &[String],
+    ) -> Result<Vec<ResolvedAttachment>, CoreError> {
+        let mut resolved = Vec::with_capacity(attachment_ids.len());
+        for attachment_id in attachment_ids {
+            let record = self.get_attachment(attachment_id).await?.ok_or_else(|| {
+                CoreError::InvalidInput(format!("attachment `{attachment_id}` does not exist"))
+            })?;
+            if record.thread_id.as_deref() != Some(thread_id) {
+                return Err(CoreError::InvalidInput(format!(
+                    "attachment `{attachment_id}` does not belong to thread `{thread_id}`"
+                )));
+            }
+            let path = self.blob_store().path_for(&record.sha256)?;
+            resolved.push(ResolvedAttachment {
+                attachment_id: record.attachment_id,
+                filename: record.filename,
+                mime_type: record.mime_type,
+                size_bytes: record.size_bytes,
+                sha256: record.sha256,
+                path,
+            });
+        }
+        Ok(resolved)
     }
 
     /// Persist a Quick Action approval request with its immutable command snapshot.
@@ -1381,6 +1447,18 @@ pub(crate) fn checkpoint_from_row(row: &SqliteRow) -> Result<CheckpointInfo, Cor
         captured_max_turn_ordinal: row.try_get("captured_max_turn_ordinal")?,
         created_at: row.try_get("created_at")?,
     })
+}
+
+/// Whether a blob file was written inside the grace window.
+fn blob_modified_within(path: &Path, window_ms: i64) -> bool {
+    let Ok(modified) = std::fs::metadata(path).and_then(|metadata| metadata.modified()) else {
+        return false;
+    };
+    match modified.elapsed() {
+        Ok(age) => (age.as_millis() as i64) < window_ms,
+        // A timestamp ahead of the clock still counts as freshly written.
+        Err(_) => true,
+    }
 }
 
 /// Decode an attachment row selected with [`ATTACHMENT_COLUMNS`].

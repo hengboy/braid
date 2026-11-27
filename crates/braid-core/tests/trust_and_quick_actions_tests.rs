@@ -103,6 +103,70 @@ fn malformed_or_wrong_typed_config_fails_safe_without_actions() {
     }
 }
 
+// REQ-005 / AC-008, AC-009: hostile or malformed env keys fail safe while valid keys are kept.
+#[test]
+fn action_env_keys_are_validated_fail_safe() {
+    for bad_key in ["X$(touch pwned)", "BAD-KEY", "A B"] {
+        let dir = tempfile::tempdir().expect("temp workspace root");
+        let contents = format!(
+            r#"
+[[quick_actions]]
+action_id = "build"
+command = "cargo"
+args = ["build"]
+cwd = "."
+
+[quick_actions.env]
+"{bad_key}" = "value"
+"#
+        );
+        let path = write_braid_config(dir.path(), &contents);
+        let parsed = parse_workspace_config(&path);
+        assert_eq!(
+            parsed.permission_mode,
+            PermissionMode::Supervised,
+            "a hostile env key must not raise permissions: {bad_key}"
+        );
+        assert!(
+            parsed.actions.is_empty(),
+            "an action with an invalid env key must be skipped: {bad_key}"
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| !warning.message.is_empty()),
+            "an invalid env key must surface a TrustWarning: {bad_key}"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("temp workspace root");
+    let path = write_braid_config(
+        dir.path(),
+        r#"
+[[quick_actions]]
+action_id = "build"
+command = "cargo"
+args = ["build"]
+cwd = "."
+
+[quick_actions.env]
+FOO_BAR = "value"
+"#,
+    );
+    let parsed = parse_workspace_config(&path);
+    assert_eq!(parsed.actions.len(), 1, "a valid env key keeps the action");
+    assert_eq!(
+        parsed.actions[0].env.get("FOO_BAR").map(String::as_str),
+        Some("value")
+    );
+    assert!(
+        parsed.warnings.is_empty(),
+        "a valid env key must not warn: {:?}",
+        parsed.warnings
+    );
+}
+
 // REQ-005 / AC-008
 #[test]
 fn action_cwd_must_be_relative_and_resolve_inside_the_workspace_root() {

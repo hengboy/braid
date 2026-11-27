@@ -121,6 +121,20 @@ impl ActiveRunSupervisor {
         )));
         self.bus.register_buffer(buffer.clone());
 
+        let resolved_attachments = match self
+            .storage
+            .resolve_attachments(&thread.thread_id, &turn.user_message.attachments)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.bus.remove_buffer(&thread.thread_id);
+                self.report_failure(&turn.turn_id, "attachment_unavailable", error.to_string())
+                    .await;
+                return Ok(());
+            }
+        };
+
         let context = TurnContext {
             thread_id: thread.thread_id.clone(),
             turn_id: turn.turn_id.clone(),
@@ -132,7 +146,7 @@ impl ActiveRunSupervisor {
             interaction_mode: thread.interaction_mode,
             cwd,
             env: Vec::new(),
-            resolved_attachments: Vec::new(),
+            resolved_attachments,
         };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
         let handle = match adapter.start_turn(context, events).await {

@@ -2008,6 +2008,83 @@ async fn maintenance_prunes_orphan_attachments_and_only_unreferenced_blobs() {
     }
 }
 
+// REQ-008: a blob referenced only by a persisted tool call survives maintenance.
+#[tokio::test]
+async fn maintenance_keeps_blob_referenced_only_by_tool_calls_json() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "tc-project", "Tool Calls", base).await;
+    insert_workspace_row(&storage, "tc-ws", "tc-project", base).await;
+    insert_thread_row(
+        &storage,
+        "tc-thread",
+        "tc-project",
+        "tc-ws",
+        "TC",
+        "idle",
+        base,
+    )
+    .await;
+
+    let tool_sha = storage
+        .blob_store()
+        .put(b"oversized tool output")
+        .await
+        .expect("tool blob");
+    let assistant_sha = storage
+        .blob_store()
+        .put(b"assistant answer")
+        .await
+        .expect("assistant blob");
+    let unreferenced_sha = storage
+        .blob_store()
+        .put(b"nobody references this")
+        .await
+        .expect("unreferenced blob");
+    let tool_calls = serde_json::to_string(&vec![ToolCallProgress {
+        tool_call_id: "call-1".to_owned(),
+        name: "grep".to_owned(),
+        status: ToolCallStatus::Completed,
+        output_preview: None,
+        blob_sha256: Some(tool_sha.clone()),
+    }])
+    .expect("tool calls json");
+
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, \
+              assistant_blob_sha256, tool_calls_json, created_at) \
+             VALUES ('tc-turn', 'tc-thread', 0, 'completed', 'codex', 'gpt-5', {}, {}, {}, {base})",
+            sql_text(r#"{"text":"see tool output","attachments":[]}"#),
+            sql_text(&assistant_sha),
+            sql_text(&tool_calls),
+        ))
+        .await
+        .expect("seed turn with tool blob");
+
+    let report = storage.maintenance().await.expect("maintenance");
+    assert_eq!(
+        report.blobs_purged, 1,
+        "only the truly unreferenced blob is purged"
+    );
+    for sha in [&tool_sha, &assistant_sha] {
+        assert!(
+            storage.blob_store().path_for(sha).expect("path").exists(),
+            "referenced blob {sha} must survive"
+        );
+    }
+    assert!(
+        !storage
+            .blob_store()
+            .path_for(&unreferenced_sha)
+            .expect("path")
+            .exists(),
+        "the unreferenced blob must be removed"
+    );
+}
+
 // REQ-002 / AC-004
 #[tokio::test]
 async fn checkpoint_gc_prunes_only_old_low_rank_turns_and_stale_pre_rollbacks() {
