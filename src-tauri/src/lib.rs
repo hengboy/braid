@@ -22,12 +22,18 @@ use braid_core::HostConfig;
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
-use braid_core::ports::{ProviderRegistry, SecretStore};
-use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimeHandle};
+use braid_core::ports::{ProviderRegistry, QuickActionRunnerPort, SecretStore};
+use braid_core::runtime::{
+    ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts,
+};
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
+use braid_git::{
+    GitDiffService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher, WorkspaceWatcherConfig,
+};
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind};
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION};
-use braid_server::{ServerConfig, ServerHandle, ServerState, serve};
+use braid_pty::{PtyManager, PtyManagerConfig};
+use braid_server::{ServerCollaborators, ServerConfig, ServerHandle, ServerState, serve};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -143,12 +149,16 @@ pub fn decide_exit_request(has_active_turn: bool, confirmed: bool) -> ExitAction
 }
 
 /// Apply an exit request to `handle`, shutting the embedded host down when the exit is allowed.
+///
+/// A live terminal blocks an unconfirmed exit exactly like an active turn, because closing the
+/// window would otherwise kill a command the operator is still watching.
 pub async fn handle_exit_request(
     handle: &LocalHostHandle,
     has_active_turn: bool,
     confirmed: bool,
 ) -> ExitAction {
-    let action = decide_exit_request(has_active_turn, confirmed);
+    let busy = has_active_turn || handle.has_running_pty().await;
+    let action = decide_exit_request(busy, confirmed);
     if action == ExitAction::Allow {
         handle.shutdown().await;
     }
@@ -168,6 +178,7 @@ struct StartedHost {
     limits: RuntimeLimits,
     origins: Vec<String>,
     storage: Storage,
+    pty: Arc<PtyManager>,
 }
 
 /// Handle to the embedded local host started for this process.
@@ -177,6 +188,7 @@ pub struct LocalHostHandle {
     limits: RuntimeLimits,
     origins: Vec<String>,
     storage: Storage,
+    pty: Arc<PtyManager>,
     secret_store: Arc<dyn SecretStore>,
     runtime_shutdown: AtomicBool,
     service: Mutex<Option<HostService>>,
@@ -225,6 +237,29 @@ impl LocalHostHandle {
             .await
             .unwrap_or(0)
             > 0
+    }
+
+    /// Whether any workspace still has a terminal whose child is alive.
+    ///
+    /// A session that already exited keeps its replay buffer but no longer holds the exit guard,
+    /// so closing a window never waits on a finished command.
+    pub async fn has_running_pty(&self) -> bool {
+        let workspaces = self
+            .storage
+            .read_string_column("SELECT workspace_id FROM proj_workspaces")
+            .await
+            .unwrap_or_default();
+        for workspace_id in workspaces {
+            if self
+                .pty
+                .has_running_pty(&workspace_id)
+                .await
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Stop accepting requests, cancel supervised turns and release the listener.
@@ -288,19 +323,22 @@ pub fn start_local_host_with_secret_store(
                 .build()
                 .context("build the embedded host runtime")?;
             runtime.block_on(async move {
-                let (started, server, runtime_handle) = match start_host(data_dir).await {
-                    Ok(parts) => parts,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(format!("{error:#}")));
-                        return Ok(());
-                    }
-                };
+                let (started, server, runtime_handle, pty, watcher) =
+                    match start_host(data_dir).await {
+                        Ok(parts) => parts,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(format!("{error:#}")));
+                            return Ok(());
+                        }
+                    };
                 if ready_tx.send(Ok(started)).is_err() {
                     return Ok(());
                 }
                 let _ = shutdown_rx.await;
                 server.shutdown().await;
                 runtime_handle.shutdown().await;
+                pty.shutdown().await;
+                drop(watcher);
                 Ok(())
             })
         })
@@ -313,6 +351,7 @@ pub fn start_local_host_with_secret_store(
             limits: started.limits,
             origins: started.origins,
             storage: started.storage,
+            pty: started.pty,
             secret_store,
             runtime_shutdown: AtomicBool::new(false),
             service: Mutex::new(Some(HostService {
@@ -333,10 +372,19 @@ pub fn start_local_host_with_secret_store(
 }
 
 /// Assemble and bind the embedded host on the calling runtime.
-async fn start_host(data_dir: PathBuf) -> Result<(StartedHost, ServerHandle, RuntimeHandle)> {
+async fn start_host(
+    data_dir: PathBuf,
+) -> Result<(
+    StartedHost,
+    ServerHandle,
+    RuntimeHandle,
+    Arc<PtyManager>,
+    Arc<WorkspaceWatcher>,
+)> {
     let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
         .context("load the host configuration")?;
     let limits = RuntimeLimits::from_config(&config);
+    let max_attachment_bytes = config.max_attachment_bytes;
 
     let storage = Storage::open(StorageConfig {
         data_dir: data_dir.clone(),
@@ -373,15 +421,42 @@ async fn start_host(data_dir: PathBuf) -> Result<(StartedHost, ServerHandle, Run
     }
     let providers: Arc<dyn ProviderRegistry> = registry;
 
-    let runtime_handle = Runtime::spawn(
+    let trust_store_path = data_dir.join("trusted_actions.json");
+    let pty = Arc::new(PtyManager::new(PtyManagerConfig {
+        max_sessions: usize::try_from(config.max_pty_sessions)
+            .unwrap_or(usize::MAX)
+            .max(1),
+        ..PtyManagerConfig::default()
+    }));
+    let watcher = Arc::new(WorkspaceWatcher::new(WorkspaceWatcherConfig {
+        max_watchers: usize::try_from(config.max_watchers)
+            .unwrap_or(usize::MAX)
+            .max(1),
+    }));
+    let ports = RuntimePorts {
+        git: Arc::new(GitWorkspace::new(GitWorkspaceConfig {
+            worktrees_root: config.worktrees_directory.clone(),
+            previous_worktrees_roots: config.previous_worktrees_directories.clone(),
+        })),
+        watcher: watcher.clone(),
+        quick_action: pty.clone(),
+    };
+
+    let runtime_handle = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers),
         blobs.clone(),
         RuntimeConfig {
             outbox_poll_interval: Duration::from_millis(limits.outbox_poll_interval_ms),
             maintenance_interval: Duration::from_secs(limits.maintenance_interval_secs),
+            checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
+            checkpoint_max_untracked: config.checkpoint_max_untracked,
+            checkpoint_max_count: config.checkpoint_max_count,
+            checkpoint_max_age_days: config.checkpoint_max_age_days,
+            trust_store_path: trust_store_path.clone(),
             ..RuntimeConfig::default()
         },
+        ports.clone(),
     )
     .await
     .context("start the turn runtime")?;
@@ -402,7 +477,7 @@ async fn start_host(data_dir: PathBuf) -> Result<(StartedHost, ServerHandle, Run
         host_kind: HostKind::LocalEmbedded,
     };
     let host_id = identity.host_id.clone();
-    let state = ServerState::new(
+    let state = ServerState::with_collaborators(
         storage.clone(),
         tokens,
         pairing,
@@ -411,6 +486,13 @@ async fn start_host(data_dir: PathBuf) -> Result<(StartedHost, ServerHandle, Run
         providers,
         identity,
         config,
+        ServerCollaborators {
+            pty: pty.clone(),
+            diff: GitDiffService::new(),
+            ports,
+            trust_store_path,
+            max_attachment_bytes,
+        },
     );
     let server = serve(state)
         .await
@@ -428,8 +510,9 @@ async fn start_host(data_dir: PathBuf) -> Result<(StartedHost, ServerHandle, Run
         limits,
         origins,
         storage,
+        pty: pty.clone(),
     };
-    Ok((started, server, runtime_handle))
+    Ok((started, server, runtime_handle, pty, watcher))
 }
 
 /// Describe the embedded host the same way the WebSocket handshake does.
@@ -445,12 +528,12 @@ fn host_descriptor(identity: &HostIdentity, providers: &dyn ProviderRegistry) ->
         min_compatible_protocol: MIN_COMPATIBLE_PROTOCOL,
         available_providers: providers.summaries(),
         capabilities: HostCapabilities {
-            supports_pty: false,
+            supports_pty: true,
             supports_steering: true,
             supports_queued_messages: true,
-            supports_paginated_diff: false,
-            supports_attachments: false,
-            max_attachment_bytes: 0,
+            supports_paginated_diff: true,
+            supports_attachments: true,
+            max_attachment_bytes: braid_server::config::DEFAULT_MAX_ATTACHMENT_BYTES,
             supports_sdk_bridge: false,
         },
     }

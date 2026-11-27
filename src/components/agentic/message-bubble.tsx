@@ -1,5 +1,7 @@
-import type { ToolCallProgress } from "@braid/protocol-ts";
+import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
+import type { ReactNode } from "react";
 import { cn } from "../../lib/utils";
+import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput, ToolTrace } from "./tool-trace";
 
 export type MessageAuthor = "user" | "assistant";
@@ -14,12 +16,53 @@ export type MessageBubbleProps = {
   /** Digest of assistant text that overflowed the hot buffer. */
   blobSha256?: string | null;
   getBlob?: (sha256: string) => Promise<Blob>;
+  /** Attachment metadata already hydrated for this message. */
+  attachments?: AttachmentInfo[];
+  getAttachment?: (attachmentId: string) => Promise<Blob>;
+  /** Checkpoint captured after this turn, when one exists. */
+  checkpointId?: string | null;
+  onRestoreCheckpoint?: () => void;
 };
+
+const CONTEXT_LINK = /\[([^\]]+)\]\((braid-ctx:\/\/[^\s)]+)\)/g;
+
+/**
+ * Renders Braid context references inside plain message text. Only the
+ * `braid-ctx://` scheme becomes a link, so pasted external URLs stay inert and
+ * no HTML in a provider response is interpreted.
+ */
+function renderContextLinks(text: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  let match = CONTEXT_LINK.exec(text);
+  while (match) {
+    if (match.index > cursor) {
+      nodes.push(text.slice(cursor, match.index));
+    }
+    nodes.push(
+      <a
+        key={`${match.index}-${match[2]}`}
+        className="text-accent underline"
+        href={match[2]}
+      >
+        {match[1]}
+      </a>,
+    );
+    cursor = match.index + match[0].length;
+    match = CONTEXT_LINK.exec(text);
+  }
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+  CONTEXT_LINK.lastIndex = 0;
+  return nodes;
+}
 
 /**
  * One timeline message rendered from Braid's own turn model. Assistant
  * messages also carry the reasoning summary, tool trace and an expansion
- * control for text that was spilled to the blob store.
+ * control for text that was spilled to the blob store; user messages carry
+ * attachment chips and a checkpoint restore entry when the turn has one.
  */
 export function MessageBubble({
   author,
@@ -28,8 +71,14 @@ export function MessageBubble({
   tools,
   blobSha256,
   getBlob,
+  attachments,
+  getAttachment,
+  checkpointId,
+  onRestoreCheckpoint,
 }: MessageBubbleProps) {
   const isAssistant = author === "assistant";
+  const showsAttachments =
+    !isAssistant && attachments && attachments.length > 0 && getAttachment;
   return (
     <article
       className={cn(
@@ -43,7 +92,29 @@ export function MessageBubble({
         {isAssistant ? "Agent" : "You"}
       </span>
       {text ? (
-        <p className="text-sm whitespace-pre-wrap text-foreground">{text}</p>
+        <p className="text-sm whitespace-pre-wrap text-foreground">
+          {renderContextLinks(text)}
+        </p>
+      ) : null}
+      {showsAttachments ? (
+        <div className="flex flex-wrap gap-2">
+          {attachments.map((attachment) => (
+            <AttachmentChip
+              key={attachment.attachment_id}
+              attachment={attachment}
+              getBlob={getAttachment}
+            />
+          ))}
+        </div>
+      ) : null}
+      {!isAssistant && checkpointId && onRestoreCheckpoint ? (
+        <button
+          type="button"
+          className="self-start text-xs text-accent underline"
+          onClick={onRestoreCheckpoint}
+        >
+          Restore checkpoint
+        </button>
       ) : null}
       {isAssistant && reasoning ? (
         <details className="rounded-md border border-border bg-surface-muted px-2 py-1">

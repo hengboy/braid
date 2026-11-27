@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (.ai-workflow/notes/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+# ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-11-26-worktree-checkpoint-trust-and-review-channels.md
+2026-11-26-worktree-checkpoint-trust-and-review-channels.md: 85c05ff488ca40a98fe4590e3cdaf105057d4bcc
+2026-11-26-worktree-checkpoint-trust-and-review-channels.zh.md: 83dea8fa421f72e23269637d23160333352a468b

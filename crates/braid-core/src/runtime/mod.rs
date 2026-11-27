@@ -22,11 +22,142 @@ pub use orchestrator::{Runtime, RuntimeHandle};
 pub use supervisor::{ActiveRunSupervisor, ReconcileReport};
 pub use worker::{EffectHandler, Heartbeat, OutboxWorker};
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use braid_protocol::error::ErrorCode;
 
-use crate::ports::NormalizedAgentEvent;
+use crate::ports::{
+    CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
+    GitWorkspacePort, NormalizedAgentEvent, PortError, QuickActionRunnerPort,
+    QuickActionSpawnRequest, WorkspaceWatcherPort, WorktreeCheckout, WorktreeMergeOutcome,
+    WorktreeMergeRequest, WorktreeRequest,
+};
+
+/// Externally owned capabilities the runtime invokes on behalf of a command.
+///
+/// Git worktree operations, workspace watching and Quick Action terminals live outside the core
+/// crate, so the host injects them once at startup. A host without those capabilities uses
+/// [`RuntimePorts::default`], whose Git operations report unavailability and whose watcher is a
+/// no-op.
+#[derive(Clone)]
+pub struct RuntimePorts {
+    /// Isolated worktrees and checkpoint snapshots.
+    pub git: Arc<dyn GitWorkspacePort>,
+    /// File watching for active workspaces.
+    pub watcher: Arc<dyn WorkspaceWatcherPort>,
+    /// Terminal sessions backing repository Quick Actions.
+    pub quick_action: Arc<dyn QuickActionRunnerPort>,
+}
+
+impl Default for RuntimePorts {
+    fn default() -> Self {
+        let ports = Arc::new(UnavailablePorts);
+        Self {
+            git: ports.clone(),
+            watcher: ports.clone(),
+            quick_action: ports,
+        }
+    }
+}
+
+/// Stand-in ports for a host that cannot reach Git, the filesystem watcher or a terminal engine.
+///
+/// Watching is harmless to skip, while a Git or Quick Action request fails with the wire code a
+/// client already understands instead of silently pretending to succeed.
+struct UnavailablePorts;
+
+impl UnavailablePorts {
+    fn git_unavailable() -> PortError {
+        PortError::new(
+            ErrorCode::GitUnavailable,
+            "this host does not provide Git workspace operations",
+        )
+    }
+}
+
+#[async_trait]
+impl GitWorkspacePort for UnavailablePorts {
+    async fn create_worktree(
+        &self,
+        _request: WorktreeRequest,
+    ) -> Result<WorktreeCheckout, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn remove_worktree(
+        &self,
+        _project_id: &str,
+        _worktree_path: &Path,
+        _force: bool,
+    ) -> Result<(), PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn merge_worktree(
+        &self,
+        _request: WorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn create_checkpoint(
+        &self,
+        _request: CheckpointRequest,
+    ) -> Result<crate::ports::CheckpointSnapshot, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn restore_checkpoint(
+        &self,
+        _request: CheckpointRestoreRequest,
+    ) -> Result<CheckpointRestoreOutcome, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn delete_checkpoint(&self, _request: CheckpointDeletion) -> Result<(), PortError> {
+        Err(Self::git_unavailable())
+    }
+}
+
+#[async_trait]
+impl WorkspaceWatcherPort for UnavailablePorts {
+    async fn watch(&self, _workspace_id: &str, _path: &Path) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn unwatch(&self, _workspace_id: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn touch(&self, _workspace_id: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl QuickActionRunnerPort for UnavailablePorts {
+    async fn spawn_action(&self, _request: QuickActionSpawnRequest) -> Result<String, PortError> {
+        Err(PortError::new(
+            ErrorCode::Unsupported,
+            "this host does not provide a Quick Action terminal engine",
+        ))
+    }
+
+    async fn close_session(&self, _session_id: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn has_running_pty(&self, _workspace_id: &str) -> Result<bool, PortError> {
+        Ok(false)
+    }
+
+    async fn purge_exited_for_workspace(&self, _workspace_id: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+}
 
 /// Receives normalised agent events for persistence and fan-out.
 ///
@@ -51,6 +182,16 @@ pub struct RuntimeConfig {
     pub outbox_poll_interval: Duration,
     /// Spacing of the background storage maintenance pass.
     pub maintenance_interval: Duration,
+    /// Largest single file a checkpoint snapshot may include.
+    pub checkpoint_max_file_bytes: u64,
+    /// Largest number of untracked files a checkpoint snapshot may include.
+    pub checkpoint_max_untracked: u64,
+    /// Number of turn checkpoints a thread keeps before age-based collection.
+    pub checkpoint_max_count: u64,
+    /// Age in days after which a checkpoint beyond the retention count becomes collectable.
+    pub checkpoint_max_age_days: u64,
+    /// File holding the operator's trusted Quick Action digests.
+    pub trust_store_path: PathBuf,
 }
 
 impl Default for RuntimeConfig {
@@ -61,6 +202,16 @@ impl Default for RuntimeConfig {
             command_capacity: 256,
             outbox_poll_interval: Duration::from_secs(1),
             maintenance_interval: Duration::from_secs(300),
+            checkpoint_max_file_bytes: 10 * 1024 * 1024,
+            checkpoint_max_untracked: 5_000,
+            checkpoint_max_count: 50,
+            // The runtime keeps a checkpoint beyond the count cap for a seven-day retention window,
+            // so a burst of turns is never pruned while the operator may still restore it. A host
+            // that loads its own configuration supplies the configured retention window instead.
+            checkpoint_max_age_days: 7,
+            // Trust records live beside the rest of the host state, so a host that never supplies a
+            // path still keeps them under the data directory.
+            trust_store_path: crate::storage::default_data_dir().join("trusted_actions.json"),
         }
     }
 }

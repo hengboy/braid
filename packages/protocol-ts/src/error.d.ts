@@ -3,4 +3,4 @@
 /**
  * Canonical error taxonomy for both transport and domain failures.
  */
-export type ErrorCode = "validation_failed" | "invalid_request" | "unauthenticated" | "forbidden" | "not_found" | "conflict" | "rate_limited" | "provider_not_installed" | "provider_unauthenticated" | "provider_error" | "auth_required" | "invalid_state" | "queue_held" | "approval_already_resolved" | "blob_invalid_hash" | "payload_too_large" | "unsupported" | "internal" | "unknown";
+export type ErrorCode = "validation_failed" | "invalid_request" | "unauthenticated" | "forbidden" | "not_found" | "conflict" | "rate_limited" | "provider_not_installed" | "provider_unauthenticated" | "provider_error" | "auth_required" | "invalid_state" | "queue_held" | "git_unavailable" | "worktree_conflict" | "dirty_worktree" | "restore_blocked" | "quota_exceeded" | "approval_already_resolved" | "blob_invalid_hash" | "payload_too_large" | "unsupported" | "internal" | "unknown";

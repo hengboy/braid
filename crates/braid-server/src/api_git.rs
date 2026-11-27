@@ -1,0 +1,482 @@
+//! Read-only workspace, checkpoint, Quick Action and paginated diff endpoints.
+//!
+//! Every handler starts from an authenticated route, verifies that the addressed project,
+//! workspace or thread exists and belongs together, and only then reads durable state or asks the
+//! Git adapter for a diff. A cleaned workspace keeps serving historical checkpoint diffs because
+//! they resolve against the shared project repository rather than the removed working tree.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::StatusCode;
+use braid_core::trust::{
+    TrustStore, canonical_sha256, parse_workspace_config, workspace_config_path,
+};
+use braid_git::{DiffRequest, GitError};
+use braid_protocol::domain::{
+    CheckpointRecord, QuickActionCommand, QuickActionSummary, Workspace, WorkspaceKind,
+    WorkspaceStatus,
+};
+use braid_protocol::error::ErrorCode;
+use braid_protocol::http::{
+    CheckpointsResponse, PaginatedDiffResponse, PtyCreateRequest, PtySessionInfo,
+    PtySessionsResponse, QuickActionsResponse, WorkspacesResponse,
+};
+use braid_pty::PtyError;
+
+use crate::router::ApiError;
+use crate::state::ServerState;
+
+/// Default files per diff page when the caller supplies no limit.
+const DEFAULT_DIFF_LIMIT: u32 = 20;
+/// Upper bound on files returned by one diff page.
+const MAX_DIFF_LIMIT: u32 = 100;
+/// Terminal width used when a create request omits `cols`.
+const DEFAULT_PTY_COLS: u16 = 80;
+/// Terminal height used when a create request omits `rows`.
+const DEFAULT_PTY_ROWS: u16 = 24;
+
+/// List the workspaces of one project.
+pub(crate) async fn list_workspaces(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(project_id): UrlPath<String>,
+) -> Result<Json<WorkspacesResponse>, ApiError> {
+    require_project(&state, &project_id).await?;
+    let workspaces = state.storage.list_workspaces(&project_id).await?;
+    Ok(Json(WorkspacesResponse { workspaces }))
+}
+
+/// List the checkpoints a thread can restore or diff against.
+///
+/// The listing is derived from the thread's turns, so it stays readable through the same storage
+/// API the runtime uses and includes both captured turn baselines and the hidden pre-rollback
+/// baselines a completed rollback linked to a turn.
+pub(crate) async fn list_checkpoints(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(thread_id): UrlPath<String>,
+) -> Result<Json<CheckpointsResponse>, ApiError> {
+    let thread = state
+        .storage
+        .get_thread(&thread_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("thread not found"))?;
+    let mut seen = HashSet::new();
+    let mut checkpoints = Vec::new();
+    for turn in state.storage.list_turns(&thread.thread_id).await? {
+        for checkpoint_id in [turn.checkpoint_id, turn.rolled_back_by_checkpoint_id]
+            .into_iter()
+            .flatten()
+        {
+            if !seen.insert(checkpoint_id.clone()) {
+                continue;
+            }
+            let Some(info) = state.storage.get_checkpoint(&checkpoint_id).await? else {
+                continue;
+            };
+            if info.thread_id != thread.thread_id {
+                continue;
+            }
+            checkpoints.push(CheckpointRecord {
+                checkpoint_id: info.checkpoint_id,
+                thread_id: info.thread_id,
+                turn_id: info.turn_id,
+                kind: info.kind,
+                created_at: info.created_at,
+                skipped_files: serde_json::from_str(&info.skipped_files_json).unwrap_or_default(),
+            });
+        }
+    }
+    checkpoints.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| right.checkpoint_id.cmp(&left.checkpoint_id))
+    });
+    Ok(Json(CheckpointsResponse { checkpoints }))
+}
+
+/// Declared Quick Actions, trust warnings and pending approvals of one workspace.
+///
+/// `workspace_id` defaults to the project's `main` checkout. A workspace that belongs to another
+/// project is refused as a validation failure, and a cleaned or archived checkout cannot offer
+/// runnable actions.
+pub(crate) async fn quick_actions(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(project_id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<QuickActionsResponse>, ApiError> {
+    let project = require_project(&state, &project_id).await?;
+    let workspace = match query.get("workspace_id") {
+        Some(workspace_id) if !workspace_id.trim().is_empty() => {
+            let workspace = state
+                .storage
+                .get_workspace(workspace_id.trim())
+                .await?
+                .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+            if workspace.project_id != project_id {
+                return Err(ApiError::bad_request(
+                    ErrorCode::ValidationFailed,
+                    "workspace does not belong to this project",
+                ));
+            }
+            workspace
+        }
+        _ => state
+            .storage
+            .list_workspaces(&project_id)
+            .await?
+            .into_iter()
+            .find(|workspace| workspace.kind == WorkspaceKind::Main)
+            .ok_or_else(|| ApiError::not_found("main workspace not found"))?,
+    };
+    if workspace.status != WorkspaceStatus::Active {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidState,
+            "quick actions require an active workspace",
+        ));
+    }
+
+    // The config is read from the addressed workspace, while trust is recorded against the
+    // canonical project root, so a worktree action shares the trust of its project.
+    let workspace_root = PathBuf::from(&workspace.worktree_path);
+    let project_root = PathBuf::from(&project.root_path);
+    let config = parse_workspace_config(&workspace_config_path(&workspace_root));
+    let trust = TrustStore::new(&state.trust_store_path);
+    let mut groups: Vec<(String, Vec<QuickActionCommand>)> = Vec::new();
+    for command in config.actions {
+        match groups
+            .iter_mut()
+            .find(|(action_id, _)| action_id == &command.action_id)
+        {
+            Some((_, commands)) => commands.push(command),
+            None => groups.push((command.action_id.clone(), vec![command])),
+        }
+    }
+    let mut actions = Vec::with_capacity(groups.len());
+    for (action_id, commands) in groups {
+        let digest = canonical_sha256(&action_id, &commands);
+        let trust_status = trust.status(&project_root, &action_id, &digest)?;
+        actions.push(QuickActionSummary {
+            title: action_id.clone(),
+            description: commands
+                .first()
+                .map(|command| command.command.clone())
+                .unwrap_or_default(),
+            action_id,
+            commands,
+            trust: trust_status,
+        });
+    }
+
+    let mut pending_approvals = Vec::new();
+    for record in state
+        .storage
+        .list_pending_action_approvals(&workspace.workspace_id)
+        .await?
+    {
+        pending_approvals.push(braid_core::storage::action_approval_to_wire(&record)?);
+    }
+
+    Ok(Json(QuickActionsResponse {
+        workspace_id: workspace.workspace_id,
+        actions,
+        warnings: config.warnings,
+        pending_approvals,
+    }))
+}
+
+/// Produce one page of a workspace's working-tree diff or a checkpoint's historical diff.
+pub(crate) async fn diff(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(project_id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<PaginatedDiffResponse>, ApiError> {
+    let project = require_project(&state, &project_id).await?;
+
+    let checkpoint_id = query
+        .get("checkpoint_id")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_owned());
+    let base_ref = query
+        .get("base_ref")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_owned());
+    if base_ref.is_some() && checkpoint_id.is_some() {
+        return Err(ApiError::bad_request(
+            ErrorCode::ValidationFailed,
+            "base_ref and checkpoint_id are mutually exclusive",
+        ));
+    }
+    let file_path = query
+        .get("file_path")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let limit = match query.get("limit") {
+        None => DEFAULT_DIFF_LIMIT,
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|limit| (1..=MAX_DIFF_LIMIT).contains(limit))
+            .ok_or_else(|| {
+                ApiError::bad_request(ErrorCode::ValidationFailed, "limit must be 1..=100")
+            })?,
+    };
+    let cursor = match query.get("cursor") {
+        None => 0,
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            ApiError::bad_request(ErrorCode::ValidationFailed, "cursor must be a file offset")
+        })?,
+    };
+
+    let thread_id = query
+        .get("thread_id")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_owned());
+    let workspace =
+        resolve_workspace(&state, &project_id, query.get("workspace_id"), &thread_id).await?;
+
+    if let Some(checkpoint_id) = &checkpoint_id {
+        let checkpoint = state
+            .storage
+            .get_checkpoint(checkpoint_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("checkpoint not found"))?;
+        let checkpoint_thread = state
+            .storage
+            .get_thread(&checkpoint.thread_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("checkpoint not found"))?;
+        let owner_mismatch = checkpoint_thread.workspace_id != workspace.workspace_id
+            || thread_id
+                .as_deref()
+                .is_some_and(|thread_id| thread_id != checkpoint.thread_id);
+        if owner_mismatch {
+            return Err(ApiError::not_found("checkpoint not found"));
+        }
+    } else if workspace.status != WorkspaceStatus::Active {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidState,
+            "a live diff requires an active workspace",
+        ));
+    }
+
+    let request = DiffRequest {
+        project_root: PathBuf::from(&project.root_path),
+        worktree_path: Some(PathBuf::from(&workspace.worktree_path)),
+        base_ref,
+        checkpoint_ref: checkpoint_id,
+        file_path,
+        limit,
+        cursor,
+    };
+    let page = state.diff.diff(request).await.map_err(git_error)?;
+    Ok(Json(page))
+}
+
+/// List the terminal sessions a workspace still retains.
+pub(crate) async fn list_pty_sessions(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(workspace_id): UrlPath<String>,
+) -> Result<Json<PtySessionsResponse>, ApiError> {
+    let workspace = state
+        .storage
+        .get_workspace(&workspace_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+    let sessions = state
+        .pty
+        .list_sessions(&workspace.workspace_id)
+        .await
+        .sessions;
+    let retained: Vec<String> = sessions
+        .iter()
+        .map(|session| session.session_id.clone())
+        .collect();
+    state.retain_terminal_sessions(&workspace.workspace_id, &retained);
+    let sessions = sessions
+        .into_iter()
+        .filter(|session| state.is_terminal_session(&session.session_id))
+        .collect();
+    Ok(Json(PtySessionsResponse { sessions }))
+}
+
+/// Open an interactive shell in an active workspace.
+///
+/// Omitted dimensions fall back to the host's default terminal size; an explicit size outside the
+/// accepted range, a non-active workspace or an exhausted running-session quota keeps a distinct
+/// status so a client can tell a bad request from a conflict and a resource limit.
+pub(crate) async fn create_pty_session(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(workspace_id): UrlPath<String>,
+    body: Result<Json<PtyCreateRequest>, JsonRejection>,
+) -> Result<Json<PtySessionInfo>, ApiError> {
+    let Json(body) = body.map_err(|rejection| {
+        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
+    })?;
+    if !body.workspace_id.trim().is_empty() && body.workspace_id != workspace_id {
+        return Err(ApiError::bad_request(
+            ErrorCode::ValidationFailed,
+            "workspace_id does not match the addressed workspace",
+        ));
+    }
+    let workspace = state
+        .storage
+        .get_workspace(&workspace_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+    if workspace.status != WorkspaceStatus::Active {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidState,
+            "a terminal requires an active workspace",
+        ));
+    }
+    let cols = body.cols.unwrap_or(DEFAULT_PTY_COLS);
+    let rows = body.rows.unwrap_or(DEFAULT_PTY_ROWS);
+    let worktree = std::path::Path::new(&workspace.worktree_path);
+    // An active workspace's directory is the shell's working directory; a project registered
+    // before its root existed still gets a usable terminal at the recorded path.
+    if !worktree.is_dir() {
+        tokio::fs::create_dir_all(worktree).await.map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("create the workspace directory: {error}"),
+            )
+        })?;
+    }
+    let session = state
+        .pty
+        .create_session(&workspace.workspace_id, worktree, cols, rows)
+        .await
+        .map_err(pty_error)?;
+    state.remember_terminal_session(&session.session_id, &workspace.workspace_id);
+    Ok(Json(session))
+}
+
+/// Terminate one retained terminal session.
+pub(crate) async fn close_pty_session(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(session_id): UrlPath<String>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .pty
+        .close_session(&session_id)
+        .await
+        .map_err(pty_error)?;
+    state.forget_terminal_session(&session_id);
+    Ok(StatusCode::OK)
+}
+
+/// Resolve the workspace a diff address refers to.
+async fn resolve_workspace(
+    state: &ServerState,
+    project_id: &str,
+    workspace_id: Option<&String>,
+    thread_id: &Option<String>,
+) -> Result<Workspace, ApiError> {
+    let workspace_id = workspace_id
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let (workspace_id, thread_workspace) = match (workspace_id, thread_id) {
+        (Some(workspace_id), Some(thread_id)) => {
+            let thread = state
+                .storage
+                .get_thread(thread_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("thread not found"))?;
+            (Some(workspace_id.to_owned()), Some(thread.workspace_id))
+        }
+        (Some(workspace_id), None) => (Some(workspace_id.to_owned()), None),
+        (None, Some(thread_id)) => {
+            let thread = state
+                .storage
+                .get_thread(thread_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("thread not found"))?;
+            (Some(thread.workspace_id.clone()), None)
+        }
+        (None, None) => {
+            let main = state
+                .storage
+                .list_workspaces(project_id)
+                .await?
+                .into_iter()
+                .find(|workspace| workspace.kind == WorkspaceKind::Main)
+                .ok_or_else(|| ApiError::not_found("main workspace not found"))?;
+            (Some(main.workspace_id), None)
+        }
+    };
+    let workspace_id = workspace_id.expect("every arm supplies a workspace");
+    if let Some(thread_workspace) = thread_workspace
+        && thread_workspace != workspace_id
+    {
+        return Err(ApiError::bad_request(
+            ErrorCode::ValidationFailed,
+            "thread does not belong to the requested workspace",
+        ));
+    }
+    let workspace = state
+        .storage
+        .get_workspace(&workspace_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+    if workspace.project_id != project_id {
+        return Err(ApiError::bad_request(
+            ErrorCode::ValidationFailed,
+            "workspace does not belong to this project",
+        ));
+    }
+    Ok(workspace)
+}
+
+/// Load a project or report it missing.
+async fn require_project(
+    state: &ServerState,
+    project_id: &str,
+) -> Result<braid_protocol::domain::Project, ApiError> {
+    state
+        .storage
+        .list_projects()
+        .await?
+        .into_iter()
+        .find(|project| project.project_id == project_id)
+        .ok_or_else(|| ApiError::not_found("project not found"))
+}
+
+/// Map a Git failure onto the HTTP status that describes it.
+fn git_error(error: GitError) -> ApiError {
+    let code = error.code();
+    let status = match code {
+        ErrorCode::Forbidden => StatusCode::FORBIDDEN,
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::InvalidState
+        | ErrorCode::DirtyWorktree
+        | ErrorCode::WorktreeConflict
+        | ErrorCode::RestoreBlocked
+        | ErrorCode::QuotaExceeded => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    ApiError::new(status, code, error.message())
+}
+
+/// Map a terminal failure onto the HTTP status that describes it.
+///
+/// The adapter classifies missing sessions, invalid sizes, inactive workspaces and an exhausted
+/// running-session quota, so the transport only translates those codes into statuses.
+fn pty_error(error: PtyError) -> ApiError {
+    let status = match error.code() {
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::InvalidState => StatusCode::CONFLICT,
+        ErrorCode::QuotaExceeded => StatusCode::TOO_MANY_REQUESTS,
+        ErrorCode::ValidationFailed => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError::new(status, error.code(), error.message())
+}

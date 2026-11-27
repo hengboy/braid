@@ -1,10 +1,22 @@
 import type {
+  ActionApprovalOutcome,
+  ActionApprovalRespondResult,
+  CheckpointRestoreResult,
+  CheckpointUndoResult,
   HelloParams,
   HelloResult,
   HostDescriptor,
+  PromoteToSteerResult,
+  QueueReorderResult,
+  QuickActionRunResult,
+  RestoreMode,
   RpcErrorObject,
   RpcId,
   ServerEvent,
+  Turn,
+  UserMessage,
+  WorkspaceCleanResult,
+  WorkspaceMergeResult,
 } from "@braid/protocol-ts";
 
 /** Protocol version this client speaks. */
@@ -263,6 +275,117 @@ export class RpcClient {
     return this.request("thread_subscribe", {
       thread_id: threadId,
       last_seq: lastSeq,
+    });
+  }
+
+  /** Rewrites the text and attachments of one still-queued turn. */
+  editQueuedTurn(
+    threadId: string,
+    turnId: string,
+    message: UserMessage,
+  ): Promise<Turn> {
+    return this.request("queued_turn_edit", {
+      thread_id: threadId,
+      turn_id: turnId,
+      message,
+    });
+  }
+
+  /** Reorders a thread's queue and returns the densified queue. */
+  reorderQueuedTurns(
+    threadId: string,
+    orderedTurnIds: string[],
+    commandId?: string,
+  ): Promise<QueueReorderResult> {
+    return this.request(
+      "queued_turn_reorder",
+      { thread_id: threadId, ordered_turn_ids: orderedTurnIds },
+      commandId,
+    );
+  }
+
+  /** Promotes a queued turn into the active turn or the steer slot. */
+  promoteQueuedTurn(
+    threadId: string,
+    turnId: string,
+  ): Promise<PromoteToSteerResult> {
+    return this.request("queued_turn_promote_to_steer", {
+      thread_id: threadId,
+      turn_id: turnId,
+    });
+  }
+
+  /** Merges a workspace branch back into its target branch. */
+  mergeWorkspace(
+    projectId: string,
+    workspaceId: string,
+    mergeTargetBranch?: string | null,
+  ): Promise<WorkspaceMergeResult> {
+    return this.request("workspace_merge", {
+      project_id: projectId,
+      workspace_id: workspaceId,
+      merge_target_branch: mergeTargetBranch ?? null,
+    });
+  }
+
+  /** Removes a workspace and cancels the approvals it still held. */
+  cleanWorkspace(
+    projectId: string,
+    workspaceId: string,
+    force = false,
+  ): Promise<WorkspaceCleanResult> {
+    return this.request("workspace_clean", {
+      project_id: projectId,
+      workspace_id: workspaceId,
+      force,
+    });
+  }
+
+  /** Restores files and/or conversation up to a checkpoint. */
+  restoreCheckpoint(params: {
+    threadId: string;
+    targetTurnId: string;
+    restoreMode: RestoreMode;
+    checkpointId?: string | null;
+    confirmSkippedFiles?: boolean;
+  }): Promise<CheckpointRestoreResult> {
+    return this.request("checkpoint_restore", {
+      thread_id: params.threadId,
+      target_turn_id: params.targetTurnId,
+      restore_mode: params.restoreMode,
+      checkpoint_id: params.checkpointId ?? null,
+      confirm_skipped_files: params.confirmSkippedFiles ?? false,
+    });
+  }
+
+  /** Undoes the latest rollback of a thread. */
+  undoCheckpointRestore(threadId: string): Promise<CheckpointUndoResult> {
+    return this.request("checkpoint_undo_restore", { thread_id: threadId });
+  }
+
+  /** Runs a workspace Quick Action, possibly returning an approval request. */
+  runQuickAction(params: {
+    projectId: string;
+    workspaceId: string;
+    actionId: string;
+    threadId?: string | null;
+  }): Promise<QuickActionRunResult> {
+    return this.request("quick_action_run", {
+      project_id: params.projectId,
+      workspace_id: params.workspaceId,
+      action_id: params.actionId,
+      thread_id: params.threadId ?? null,
+    });
+  }
+
+  /** Answers a persisted Quick Action approval request. */
+  respondActionApproval(
+    approvalId: string,
+    outcome: ActionApprovalOutcome,
+  ): Promise<ActionApprovalRespondResult> {
+    return this.request("action_approval_respond", {
+      approval_id: approvalId,
+      outcome,
     });
   }
 

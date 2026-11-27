@@ -1,0 +1,137 @@
+//! Git workspace adapter for Braid.
+//!
+//! The crate keeps user repositories clean by running every isolated worktree, checkpoint, diff
+//! and file watch through the `git` executable and its existing credential and hook configuration.
+//! State that changes a repository is serialized per project and staged through temporary Git
+//! indexes, so a checkpoint never rewrites the index a user is working with.
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+mod checkpoint;
+mod diff;
+mod error;
+mod lock;
+mod watcher;
+mod worktree;
+
+pub use diff::{DiffRequest, GitDiffService};
+pub use error::GitError;
+pub use watcher::{WorkspaceFileChange, WorkspaceWatcher, WorkspaceWatcherConfig};
+pub use worktree::{GitWorkspace, GitWorkspaceConfig};
+
+/// Collect owned Git arguments from string literals.
+pub(crate) fn args(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+/// Build a `git` command bound to a working directory.
+pub(crate) fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir);
+    command
+}
+
+/// Run Git and return its raw output without judging the exit status.
+pub(crate) fn git_capture(dir: &Path, arguments: &[String]) -> Result<Output, GitError> {
+    let output = git_command(dir)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()?;
+    Ok(output)
+}
+
+/// Run Git, rejecting a non-zero exit status with the stderr text.
+pub(crate) fn git_success(dir: &Path, arguments: &[String]) -> Result<Output, GitError> {
+    let output = git_capture(dir, arguments)?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(GitError::git_unavailable(git_failure_message(
+            arguments, &output,
+        )))
+    }
+}
+
+/// Run Git and return trimmed UTF-8 stdout.
+pub(crate) fn git_text(dir: &Path, arguments: &[String]) -> Result<String, GitError> {
+    let output = git_success(dir, arguments)?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Run Git with extra environment entries and return its raw output.
+pub(crate) fn git_capture_env(
+    dir: &Path,
+    arguments: &[String],
+    environment: &[(String, String)],
+) -> Result<Output, GitError> {
+    let output = git_command(dir)
+        .args(arguments)
+        .envs(environment.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null())
+        .output()?;
+    Ok(output)
+}
+
+/// Run Git with extra environment entries and bounded stdin, returning raw output.
+pub(crate) fn git_capture_input(
+    dir: &Path,
+    arguments: &[String],
+    environment: &[(String, String)],
+    input: &[u8],
+) -> Result<Output, GitError> {
+    use std::io::Write;
+
+    let mut child = git_command(dir)
+        .args(arguments)
+        .envs(environment.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input)?;
+    }
+    Ok(child.wait_with_output()?)
+}
+
+/// Whether a successful Git invocation produced a non-empty stdout.
+pub(crate) fn git_succeeds(dir: &Path, arguments: &[String]) -> bool {
+    git_capture(dir, arguments).is_ok_and(|output| output.status.success())
+}
+
+/// Describe a failed invocation for the surfaced error message.
+pub(crate) fn git_failure_message(arguments: &[String], output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        format!("git {} exited with {}", arguments.join(" "), output.status)
+    } else {
+        format!("git {}: {stderr}", arguments.join(" "))
+    }
+}
+
+/// Whether a failed Git invocation reports an index or ref lock held by another process.
+pub(crate) fn is_lock_conflict(error: &GitError) -> bool {
+    let message = error.message().to_ascii_lowercase();
+    message.contains(".lock")
+        && (message.contains("file exists")
+            || message.contains("unable to create")
+            || message.contains("another git process"))
+}
+
+/// Identity overrides used only when the host has no committer identity configured.
+pub(crate) fn identity_overrides(dir: &Path) -> Vec<String> {
+    let name = git_text(dir, &args(&["config", "--get", "user.name"])).unwrap_or_default();
+    let email = git_text(dir, &args(&["config", "--get", "user.email"])).unwrap_or_default();
+    if name.is_empty() || email.is_empty() {
+        vec![
+            "-c".to_owned(),
+            "user.name=Braid".to_owned(),
+            "-c".to_owned(),
+            "user.email=braid@localhost".to_owned(),
+        ]
+    } else {
+        Vec::new()
+    }
+}

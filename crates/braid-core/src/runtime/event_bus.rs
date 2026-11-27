@@ -108,6 +108,50 @@ impl EventBus {
         let _ = self.sender.send(envelope);
     }
 
+    /// Announce that files changed in a workspace without persisting anything.
+    ///
+    /// The frame goes only to the streams of threads that live in that workspace, and it carries
+    /// `seq = 0` so a subscriber that resynchronises from its committed watermark never mistakes
+    /// the transient notification for a durable gap.
+    pub fn publish_workspace_files_changed(&self, workspace_id: &str, thread_ids: &[String]) {
+        for thread_id in thread_ids {
+            self.broadcast(EventEnvelope {
+                seq: 0,
+                stream_id: thread_stream_id(thread_id),
+                event: ServerEvent::WorkspaceFilesChanged {
+                    workspace_id: workspace_id.to_owned(),
+                },
+            });
+        }
+    }
+
+    /// Publish a workspace-scoped event to the streams of the threads that live there.
+    ///
+    /// A workspace without threads still publishes once on a synthetic workspace stream so a host
+    /// observing the raw stream sees a lifecycle change it has no thread to attach it to.
+    pub fn publish_workspace_event(
+        &self,
+        workspace_id: &str,
+        thread_ids: &[String],
+        event: ServerEvent,
+    ) {
+        if thread_ids.is_empty() {
+            self.broadcast(EventEnvelope {
+                seq: 0,
+                stream_id: format!("workspace:{workspace_id}"),
+                event,
+            });
+            return;
+        }
+        for thread_id in thread_ids {
+            self.broadcast(EventEnvelope {
+                seq: 0,
+                stream_id: thread_stream_id(thread_id),
+                event: event.clone(),
+            });
+        }
+    }
+
     /// Record the highest committed sequence observed for a thread.
     ///
     /// The watermark only moves forward, so a late report of an older sequence cannot roll it back.

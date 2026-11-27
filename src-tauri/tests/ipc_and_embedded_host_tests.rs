@@ -476,3 +476,129 @@ async fn connect_ws(
     );
     connect_async(request).await
 }
+
+async fn desktop_http(
+    endpoint: &LocalHostEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+) -> (String, String) {
+    let addr = endpoint.http_url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to embedded host");
+    let payload = body.unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        endpoint.session_token,
+        payload.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write embedded host request");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("embedded host responds promptly")
+        .expect("read response");
+    let response = String::from_utf8_lossy(&response).into_owned();
+    let status = response
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+/// AC-012/AC-013: the embedded host advertises the same channels and its exit guard observes
+/// running PTYs through the real HTTP surface, tearing everything down on a confirmed exit.
+#[tokio::test]
+async fn desktop_l4_wiring_and_pty_aware_exit_guard() {
+    let home = isolated_braid_home();
+    let handle = start_local_host(home.path().to_path_buf()).expect("embedded host starts");
+    let capabilities = handle.descriptor().capabilities;
+    assert!(capabilities.supports_pty, "desktop host must enable PTY");
+    assert!(
+        capabilities.supports_paginated_diff,
+        "desktop host must enable paginated diff"
+    );
+    assert!(
+        capabilities.supports_attachments,
+        "desktop host must enable attachments"
+    );
+    assert_eq!(capabilities.max_attachment_bytes, 10 * 1024 * 1024);
+
+    let endpoint = handle.endpoint();
+    let (status, body) = desktop_http(
+        &endpoint,
+        "POST",
+        "/api/projects",
+        Some(
+            serde_json::json!({
+                "name": "desktop-wiring",
+                "root_path": home.path().to_string_lossy(),
+                "default_branch": "main",
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert!(status.contains("200 OK"), "create project: {status} {body}");
+    let project: serde_json::Value = serde_json::from_str(body.trim()).expect("project json");
+    let project_id = project["project_id"].as_str().expect("project id");
+    let (status, body) = desktop_http(
+        &endpoint,
+        "GET",
+        &format!("/api/projects/{project_id}/workspaces"),
+        None,
+    )
+    .await;
+    assert!(
+        status.contains("200 OK"),
+        "workspace listing: {status} {body}"
+    );
+    let workspaces: serde_json::Value = serde_json::from_str(body.trim()).expect("workspaces json");
+    let workspace_id = workspaces["workspaces"][0]["workspace_id"]
+        .as_str()
+        .expect("workspace id")
+        .to_owned();
+
+    let (status, body) = desktop_http(
+        &endpoint,
+        "POST",
+        &format!("/api/workspaces/{workspace_id}/pty"),
+        Some(serde_json::json!({ "workspace_id": workspace_id }).to_string()),
+    )
+    .await;
+    assert!(status.contains("200 OK"), "create PTY: {status} {body}");
+    let session: serde_json::Value = serde_json::from_str(body.trim()).expect("pty json");
+    let session_id = session["session_id"].as_str().expect("session id");
+
+    assert_eq!(
+        handle_exit_request(&handle, false, false).await,
+        ExitAction::Block,
+        "a running PTY must block an unconfirmed exit"
+    );
+    assert!(!handle.runtime_is_shutdown());
+
+    let (status, body) =
+        desktop_http(&endpoint, "DELETE", &format!("/api/pty/{session_id}"), None).await;
+    assert!(status.contains("200 OK"), "close PTY: {status} {body}");
+    assert_eq!(
+        handle_exit_request(&handle, false, true).await,
+        ExitAction::Allow,
+        "a confirmed exit must tear down the host"
+    );
+    assert!(handle.runtime_is_shutdown());
+    let addr = endpoint.http_url.trim_start_matches("http://").to_owned();
+    assert!(
+        tokio::net::TcpStream::connect(addr.as_str()).await.is_err(),
+        "confirmed shutdown must release the listener and all watchers"
+    );
+}

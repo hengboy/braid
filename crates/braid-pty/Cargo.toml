@@ -1,0 +1,19 @@
+[package]
+name = "braid-pty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Braid terminal adapter: workspace PTY sessions, coalesced output and Quick Action runs."
+
+[dependencies]
+braid-core.workspace = true
+braid-protocol.workspace = true
+async-trait.workspace = true
+portable-pty.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

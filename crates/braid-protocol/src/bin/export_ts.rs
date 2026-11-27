@@ -10,10 +10,15 @@ use std::path::{Path, PathBuf};
 use ts_rs::{Config, TS};
 
 use braid_protocol::domain::{
+    ActionApproval, ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus,
     Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome,
-    ApprovalRequest, ApprovalStatus, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
-    Project, ServerEvent, Thread, ThreadStatus, ToolCallProgress, ToolCallStatus, Turn, TurnStatus,
-    TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    ApprovalRequest, ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
+    CheckpointUndoResult, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, Project,
+    PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult, QuickActionCommand,
+    QuickActionRunResult, QuickActionSummary, QuickActionTrustStatus, RestoreMode, ServerEvent,
+    Thread, ThreadStatus, ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnStatus,
+    TurnUsage, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
+    WorkspaceMode, WorkspaceStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -21,8 +26,12 @@ use braid_protocol::host::{
     ProviderHealth, ProviderHealthStatus, ProviderSummary,
 };
 use braid_protocol::http::{
-    AuthTokenInfo, AuthTokensResponse, CreateProjectRequest, ErrorBody, HealthResponse,
-    LogoutResponse, PairRequest, PairResponse, ProjectsResponse, ThreadsResponse, TurnsResponse,
+    AttachmentInfo, AttachmentsResponse, AuthTokenInfo, AuthTokensResponse, CheckpointsResponse,
+    CreateProjectRequest, DiffFilePatch, DiffFileSummary, ErrorBody, HealthResponse,
+    LogoutResponse, PaginatedDiffResponse, PairRequest, PairResponse, ProjectsResponse,
+    PtyClientMessage, PtyCreateRequest, PtyServerMessage, PtySessionInfo, PtySessionStatus,
+    PtySessionsResponse, QuickActionsResponse, ThreadsResponse, TurnsResponse,
+    UpdateProjectRequest, WorkspacesResponse,
 };
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, HelloParams,
@@ -100,6 +109,10 @@ fn host_module(cfg: &Config) -> String {
 
 fn domain_module(cfg: &Config) -> String {
     render_module(&[
+        chunk::<ActionApproval>(cfg),
+        chunk::<ActionApprovalOutcome>(cfg),
+        chunk::<ActionApprovalRespondResult>(cfg),
+        chunk::<ActionApprovalStatus>(cfg),
         chunk::<Activity>(cfg),
         chunk::<ActivityKind>(cfg),
         chunk::<Approval>(cfg),
@@ -108,22 +121,38 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<ApprovalOutcome>(cfg),
         chunk::<ApprovalRequest>(cfg),
         chunk::<ApprovalStatus>(cfg),
+        chunk::<CheckpointKind>(cfg),
+        chunk::<CheckpointRecord>(cfg),
+        chunk::<CheckpointRestoreResult>(cfg),
+        chunk::<CheckpointUndoResult>(cfg),
         chunk::<DeliveryIntent>(cfg),
         chunk::<DispatchMode>(cfg),
         chunk::<InteractionMode>(cfg),
         chunk::<PermissionMode>(cfg),
         chunk::<Project>(cfg),
+        chunk::<PromoteDispatchOutcome>(cfg),
+        chunk::<PromoteToSteerResult>(cfg),
+        chunk::<QuickActionCommand>(cfg),
+        chunk::<QuickActionRunResult>(cfg),
+        chunk::<QuickActionSummary>(cfg),
+        chunk::<QuickActionTrustStatus>(cfg),
+        chunk::<QueueReorderResult>(cfg),
+        chunk::<RestoreMode>(cfg),
         chunk::<ServerEvent>(cfg),
         chunk::<Thread>(cfg),
         chunk::<ThreadStatus>(cfg),
         chunk::<ToolCallProgress>(cfg),
         chunk::<ToolCallStatus>(cfg),
+        chunk::<TrustWarning>(cfg),
         chunk::<Turn>(cfg),
         chunk::<TurnStatus>(cfg),
         chunk::<TurnUsage>(cfg),
         chunk::<UserMessage>(cfg),
         chunk::<Workspace>(cfg),
+        chunk::<WorkspaceCleanResult>(cfg),
         chunk::<WorkspaceKind>(cfg),
+        chunk::<WorkspaceMergeResult>(cfg),
+        chunk::<WorkspaceMode>(cfg),
         chunk::<WorkspaceStatus>(cfg),
     ])
 }
@@ -152,17 +181,32 @@ fn rpc_module(cfg: &Config) -> String {
 
 fn http_module(cfg: &Config) -> String {
     render_module(&[
+        chunk::<AttachmentInfo>(cfg),
+        chunk::<AttachmentsResponse>(cfg),
         chunk::<AuthTokenInfo>(cfg),
         chunk::<AuthTokensResponse>(cfg),
+        chunk::<CheckpointsResponse>(cfg),
         chunk::<CreateProjectRequest>(cfg),
+        chunk::<DiffFilePatch>(cfg),
+        chunk::<DiffFileSummary>(cfg),
         chunk::<ErrorBody>(cfg),
         chunk::<HealthResponse>(cfg),
         chunk::<LogoutResponse>(cfg),
+        chunk::<PaginatedDiffResponse>(cfg),
         chunk::<PairRequest>(cfg),
         chunk::<PairResponse>(cfg),
         chunk::<ProjectsResponse>(cfg),
+        chunk::<PtyClientMessage>(cfg),
+        chunk::<PtyCreateRequest>(cfg),
+        chunk::<PtyServerMessage>(cfg),
+        chunk::<PtySessionInfo>(cfg),
+        chunk::<PtySessionStatus>(cfg),
+        chunk::<PtySessionsResponse>(cfg),
+        chunk::<QuickActionsResponse>(cfg),
         chunk::<ThreadsResponse>(cfg),
         chunk::<TurnsResponse>(cfg),
+        chunk::<UpdateProjectRequest>(cfg),
+        chunk::<WorkspacesResponse>(cfg),
     ])
 }
 

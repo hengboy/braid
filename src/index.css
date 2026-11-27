@@ -33,4 +33,19 @@
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
+
+  /* Resizable separators stay visible between panes and react to focus. */
+  [data-separator] {
+    transition: background-color 120ms ease;
+  }
+
+  [data-separator]:hover,
+  [data-separator]:focus-visible {
+    background-color: var(--color-accent);
+    outline: none;
+  }
+
+  .xterm {
+    height: 100%;
+  }
 }

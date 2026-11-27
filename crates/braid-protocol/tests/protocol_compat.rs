@@ -11,6 +11,17 @@ use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams,
     RpcErrorResponse, RpcRequest, RpcSuccess, TurnHotSnapshot,
 };
+use braid_protocol::{
+    ActionApproval, ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus,
+    ActivityKind, AttachmentInfo, AttachmentsResponse, CheckpointKind, CheckpointRecord,
+    CheckpointRestoreResult, CheckpointUndoResult, CheckpointsResponse, DiffFilePatch,
+    DiffFileSummary, PaginatedDiffResponse, Project, PromoteDispatchOutcome, PromoteToSteerResult,
+    PtyClientMessage, PtyCreateRequest, PtyServerMessage, PtySessionInfo, PtySessionStatus,
+    PtySessionsResponse, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
+    QuickActionSummary, QuickActionTrustStatus, QuickActionsResponse, RestoreMode,
+    ThreadCreateParams, ThreadSubscribeResult, TrustWarning, UpdateProjectRequest, Workspace,
+    WorkspaceCleanResult, WorkspaceMergeResult, WorkspaceMode, WorkspacesResponse,
+};
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
 
 #[test]
@@ -523,4 +534,808 @@ fn turn_with_new_fields_and_unknown_extras_still_decodes() {
     assert_eq!(turn.checkpoint_id.as_deref(), Some("cp-21"));
     let back = serde_json::to_value(&turn).unwrap();
     assert!(back.get("future_field").is_none());
+}
+
+// ---- Additive workspace and project DTOs ---------------------------------
+
+#[test]
+fn project_auto_worktree_round_trips_and_legacy_payload_omits_it() {
+    let project: Project = serde_json::from_value(json!({
+        "project_id": "p-1",
+        "name": "Demo",
+        "auto_worktree": true,
+        "future_flag": 1
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&project).unwrap();
+    assert_eq!(value["auto_worktree"], json!(true));
+    assert!(value.get("future_flag").is_none());
+
+    let legacy: Project = serde_json::from_value(json!({ "project_id": "p-2" })).unwrap();
+    let legacy_value = serde_json::to_value(legacy).unwrap();
+    assert!(legacy_value["auto_worktree"].is_null());
+}
+
+#[test]
+fn update_project_request_round_trips_optional_auto_worktree() {
+    let request: UpdateProjectRequest =
+        serde_json::from_value(json!({ "auto_worktree": false })).unwrap();
+    assert_eq!(
+        serde_json::to_value(&request).unwrap()["auto_worktree"],
+        json!(false)
+    );
+
+    let empty: UpdateProjectRequest = serde_json::from_value(json!({})).unwrap();
+    assert!(serde_json::to_value(empty).unwrap()["auto_worktree"].is_null());
+}
+
+#[test]
+fn workspace_base_branch_round_trips_and_defaults_to_absent() {
+    let workspace: Workspace = serde_json::from_value(json!({
+        "workspace_id": "ws-1",
+        "base_branch": "develop"
+    }))
+    .unwrap();
+    assert_eq!(workspace.base_branch.as_deref(), Some("develop"));
+    assert_eq!(
+        serde_json::to_value(&workspace).unwrap()["base_branch"],
+        json!("develop")
+    );
+
+    let legacy: Workspace = serde_json::from_value(json!({ "workspace_id": "ws-2" })).unwrap();
+    assert!(legacy.base_branch.is_none());
+}
+
+#[test]
+fn workspace_mode_round_trips_every_mode_and_unknown() {
+    for wire in ["auto", "main", "worktree"] {
+        let mode: WorkspaceMode = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(mode.as_str(), wire);
+        assert_eq!(serde_json::to_value(mode).unwrap(), json!(wire));
+    }
+    let unknown: WorkspaceMode = serde_json::from_value(json!("orphan")).unwrap();
+    assert!(matches!(unknown, WorkspaceMode::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn thread_create_defaults_workspace_mode_and_round_trips_explicit_mode() {
+    let legacy: ThreadCreateParams =
+        serde_json::from_value(json!({ "project_id": "p-1", "title": "t" })).unwrap();
+    assert!(legacy.workspace_mode.is_none());
+
+    let explicit: ThreadCreateParams =
+        serde_json::from_value(json!({ "workspace_mode": "worktree" })).unwrap();
+    assert!(matches!(
+        explicit.workspace_mode,
+        Some(WorkspaceMode::Worktree)
+    ));
+    assert_eq!(
+        serde_json::to_value(explicit).unwrap()["workspace_mode"],
+        json!("worktree")
+    );
+}
+
+#[test]
+fn workspaces_response_round_trips_collection_and_ignores_unknown_extras() {
+    let response: WorkspacesResponse = serde_json::from_value(json!({
+        "workspaces": [{ "workspace_id": "ws-1", "kind": "worktree", "status": "active" }],
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["workspaces"][0]["workspace_id"], json!("ws-1"));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
+fn workspace_merge_and_clean_results_round_trip_identity_fields() {
+    let merged: WorkspaceMergeResult = serde_json::from_value(json!({
+        "workspace": { "workspace_id": "ws-1" },
+        "target_branch": "main",
+        "merged_commit_sha": "abc123"
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&merged).unwrap();
+    assert_eq!(value["workspace"]["workspace_id"], json!("ws-1"));
+    assert_eq!(value["target_branch"], json!("main"));
+    assert_eq!(value["merged_commit_sha"], json!("abc123"));
+
+    let cleaned: WorkspaceCleanResult = serde_json::from_value(json!({
+        "workspace": { "workspace_id": "ws-1" },
+        "cancelled_approval_ids": ["ap-1", "ap-2"]
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&cleaned).unwrap();
+    assert_eq!(value["workspace"]["workspace_id"], json!("ws-1"));
+    assert_eq!(value["cancelled_approval_ids"], json!(["ap-1", "ap-2"]));
+}
+
+// ---- Checkpoints and rollback ---------------------------------------------
+
+#[test]
+fn checkpoint_skipped_files_warning_activity_kind_round_trips() {
+    let kind: ActivityKind =
+        serde_json::from_value(json!("checkpoint_skipped_files_warning")).unwrap();
+    assert!(matches!(kind, ActivityKind::CheckpointSkippedFilesWarning));
+    assert_eq!(
+        serde_json::to_value(kind).unwrap(),
+        json!("checkpoint_skipped_files_warning")
+    );
+}
+
+#[test]
+fn checkpoint_kind_round_trips_known_kinds_and_unknown() {
+    let turn: CheckpointKind = serde_json::from_value(json!("turn")).unwrap();
+    assert!(matches!(turn, CheckpointKind::Turn));
+    assert_eq!(serde_json::to_value(turn).unwrap(), json!("turn"));
+
+    let pre: CheckpointKind = serde_json::from_value(json!("pre_rollback")).unwrap();
+    assert!(matches!(pre, CheckpointKind::PreRollback));
+    assert_eq!(serde_json::to_value(pre).unwrap(), json!("pre_rollback"));
+
+    let unknown: CheckpointKind = serde_json::from_value(json!("snapshot")).unwrap();
+    assert!(matches!(unknown, CheckpointKind::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn restore_mode_round_trips_both_modes_and_unknown() {
+    let files: RestoreMode = serde_json::from_value(json!("files_and_conversation")).unwrap();
+    assert!(matches!(files, RestoreMode::FilesAndConversation));
+    assert_eq!(
+        serde_json::to_value(files).unwrap(),
+        json!("files_and_conversation")
+    );
+
+    let conversation: RestoreMode = serde_json::from_value(json!("conversation_only")).unwrap();
+    assert!(matches!(conversation, RestoreMode::ConversationOnly));
+    assert_eq!(
+        serde_json::to_value(conversation).unwrap(),
+        json!("conversation_only")
+    );
+
+    let unknown: RestoreMode = serde_json::from_value(json!("everything")).unwrap();
+    assert!(matches!(unknown, RestoreMode::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn checkpoint_dtos_tolerate_missing_fields_and_unknown_extras() {
+    let record: CheckpointRecord = serde_json::from_value(json!({
+        "checkpoint_id": "cp-1",
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&record).unwrap();
+    assert_eq!(value["checkpoint_id"], json!("cp-1"));
+    assert!(value.get("future").is_none());
+
+    let response: CheckpointsResponse = serde_json::from_value(json!({
+        "checkpoints": [{ "checkpoint_id": "cp-1" }]
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["checkpoints"][0]["checkpoint_id"], json!("cp-1"));
+
+    let empty: CheckpointsResponse = serde_json::from_value(json!({})).unwrap();
+    assert!(serde_json::to_value(empty).unwrap()["checkpoints"].is_array());
+}
+
+#[test]
+fn checkpoint_restore_result_round_trips_confirmation_and_rollback_fields() {
+    let result: CheckpointRestoreResult = serde_json::from_value(json!({
+        "confirmation_required": true,
+        "affected_skipped_files": ["a.txt"],
+        "pre_rollback_checkpoint_id": "cp-pre",
+        "rolled_back_turn_ids": ["u-2", "u-3"]
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["confirmation_required"], json!(true));
+    assert_eq!(value["affected_skipped_files"], json!(["a.txt"]));
+    assert_eq!(value["pre_rollback_checkpoint_id"], json!("cp-pre"));
+    assert_eq!(value["rolled_back_turn_ids"], json!(["u-2", "u-3"]));
+}
+
+#[test]
+fn checkpoint_undo_result_round_trips_thread_and_restored_ids() {
+    let result: CheckpointUndoResult = serde_json::from_value(json!({
+        "thread_id": "t-1",
+        "restored_pre_rollback_checkpoint_id": "cp-pre",
+        "restored_turn_ids": ["u-2"]
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(
+        value["restored_pre_rollback_checkpoint_id"],
+        json!("cp-pre")
+    );
+    assert_eq!(value["restored_turn_ids"], json!(["u-2"]));
+}
+
+#[test]
+fn rollback_fields_default_to_absent_and_round_trip_when_present() {
+    let legacy: Turn = serde_json::from_value(json!({ "turn_id": "u-1" })).unwrap();
+    assert!(legacy.rolled_back_at.is_none());
+    assert!(legacy.rolled_back_by_checkpoint_id.is_none());
+
+    let rolled_back: Turn = serde_json::from_value(json!({
+        "turn_id": "u-2",
+        "rolled_back_at": 1700000000000i64,
+        "rolled_back_by_checkpoint_id": "cp-1"
+    }))
+    .unwrap();
+    assert_eq!(rolled_back.rolled_back_at, Some(1700000000000));
+    assert_eq!(
+        rolled_back.rolled_back_by_checkpoint_id.as_deref(),
+        Some("cp-1")
+    );
+
+    let value = serde_json::to_value(&rolled_back).unwrap();
+    assert_eq!(value["rolled_back_at"], json!(1700000000000i64));
+    assert_eq!(value["rolled_back_by_checkpoint_id"], json!("cp-1"));
+}
+
+// ---- Queue manipulation ----------------------------------------------------
+
+#[test]
+fn queue_reorder_result_round_trips_thread_and_queued_turns() {
+    let result: QueueReorderResult = serde_json::from_value(json!({
+        "thread_id": "t-1",
+        "queued_turns": [{ "turn_id": "u-2", "status": "queued", "queue_position": 1 }]
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["queued_turns"][0]["turn_id"], json!("u-2"));
+    assert_eq!(value["queued_turns"][0]["queue_position"], json!(1));
+}
+
+#[test]
+fn promote_dispatch_outcome_round_trips_every_outcome_and_unknown() {
+    for wire in [
+        "steer_active",
+        "stage_for_ready",
+        "restart_active",
+        "start_immediately",
+        "queue_after_active",
+    ] {
+        let outcome: PromoteDispatchOutcome = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(outcome.as_str(), wire);
+        assert_eq!(serde_json::to_value(outcome).unwrap(), json!(wire));
+    }
+    let unknown: PromoteDispatchOutcome = serde_json::from_value(json!("teleport")).unwrap();
+    assert!(matches!(unknown, PromoteDispatchOutcome::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn promote_to_steer_result_round_trips_turn_dispatch_and_queue_held() {
+    let result: PromoteToSteerResult = serde_json::from_value(json!({
+        "turn": { "turn_id": "u-3", "status": "queued" },
+        "dispatch": "steer_active",
+        "queue_held": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["turn"]["turn_id"], json!("u-3"));
+    assert_eq!(value["dispatch"], json!("steer_active"));
+    assert_eq!(value["queue_held"], json!(true));
+}
+
+// ---- Quick actions and trust ------------------------------------------------
+
+#[test]
+fn quick_action_trust_enums_round_trip_known_values_and_unknown() {
+    let trusted: QuickActionTrustStatus = serde_json::from_value(json!("trusted")).unwrap();
+    assert!(matches!(trusted, QuickActionTrustStatus::Trusted));
+    assert_eq!(serde_json::to_value(trusted).unwrap(), json!("trusted"));
+
+    let untrusted: QuickActionTrustStatus = serde_json::from_value(json!("untrusted")).unwrap();
+    assert!(matches!(untrusted, QuickActionTrustStatus::Untrusted));
+    assert_eq!(serde_json::to_value(untrusted).unwrap(), json!("untrusted"));
+
+    let changed: QuickActionTrustStatus = serde_json::from_value(json!("hash_changed")).unwrap();
+    assert!(matches!(changed, QuickActionTrustStatus::HashChanged));
+    assert_eq!(
+        serde_json::to_value(changed).unwrap(),
+        json!("hash_changed")
+    );
+
+    let unknown: QuickActionTrustStatus = serde_json::from_value(json!("vetted")).unwrap();
+    assert!(matches!(unknown, QuickActionTrustStatus::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn action_approval_status_round_trips_every_status_and_unknown() {
+    for wire in [
+        "pending",
+        "allowed_once",
+        "trusted_always",
+        "denied",
+        "cancelled",
+    ] {
+        let status: ActionApprovalStatus = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(status.as_str(), wire);
+        assert_eq!(serde_json::to_value(status).unwrap(), json!(wire));
+    }
+    let unknown: ActionApprovalStatus = serde_json::from_value(json!("expired")).unwrap();
+    assert!(matches!(unknown, ActionApprovalStatus::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn action_approval_outcome_round_trips_every_outcome_and_unknown() {
+    for wire in ["allow_once", "trust_always", "denied"] {
+        let outcome: ActionApprovalOutcome = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(outcome.as_str(), wire);
+        assert_eq!(serde_json::to_value(outcome).unwrap(), json!(wire));
+    }
+    // Explicit variant names are part of the stable public wire surface.
+    assert!(matches!(
+        serde_json::from_value::<ActionApprovalOutcome>(json!("allow_once")).unwrap(),
+        ActionApprovalOutcome::AllowOnce
+    ));
+    assert!(matches!(
+        serde_json::from_value::<ActionApprovalOutcome>(json!("trust_always")).unwrap(),
+        ActionApprovalOutcome::TrustAlways
+    ));
+    assert!(matches!(
+        serde_json::from_value::<ActionApprovalOutcome>(json!("denied")).unwrap(),
+        ActionApprovalOutcome::Denied
+    ));
+    let unknown: ActionApprovalOutcome = serde_json::from_value(json!("maybe")).unwrap();
+    assert!(matches!(unknown, ActionApprovalOutcome::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn action_approval_round_trips_all_wire_fields_and_ignores_extras() {
+    let approval: ActionApproval = serde_json::from_value(json!({
+        "approval_id": "ap-1",
+        "workspace_id": "ws-1",
+        "thread_id": "t-1",
+        "action_id": "a-1",
+        "command_sha256": "sha-1",
+        "canonical_commands": ["echo hi"],
+        "status": "pending",
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&approval).unwrap();
+    assert_eq!(value["approval_id"], json!("ap-1"));
+    assert_eq!(value["workspace_id"], json!("ws-1"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["action_id"], json!("a-1"));
+    assert_eq!(value["command_sha256"], json!("sha-1"));
+    assert_eq!(value["canonical_commands"], json!(["echo hi"]));
+    assert_eq!(value["status"], json!("pending"));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
+fn quick_action_config_dtos_tolerate_missing_fields_and_unknown_extras() {
+    let command: QuickActionCommand = serde_json::from_value(json!({
+        "action_id": "a-1",
+        "command": "echo hi",
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&command).unwrap();
+    assert!(value.is_object());
+    assert!(value.get("future").is_none());
+    let back: QuickActionCommand = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(back).unwrap(), value);
+
+    let summary: QuickActionSummary =
+        serde_json::from_value(json!({ "action_id": "a-1", "future": true })).unwrap();
+    let value = serde_json::to_value(&summary).unwrap();
+    assert!(value.is_object());
+    assert!(value.get("future").is_none());
+
+    let warning: TrustWarning =
+        serde_json::from_value(json!({ "action_id": "a-1", "message": "untrusted" })).unwrap();
+    let value = serde_json::to_value(&warning).unwrap();
+    assert!(value.is_object());
+}
+
+#[test]
+fn quick_actions_response_round_trips_actions_warnings_and_pending_approvals() {
+    let response: QuickActionsResponse = serde_json::from_value(json!({
+        "workspace_id": "ws-1",
+        "actions": [{ "action_id": "a-1" }],
+        "warnings": [{ "action_id": "a-1" }],
+        "pending_approvals": [{ "approval_id": "ap-1" }]
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["workspace_id"], json!("ws-1"));
+    assert_eq!(value["actions"][0]["action_id"], json!("a-1"));
+    assert_eq!(value["warnings"][0]["action_id"], json!("a-1"));
+    assert_eq!(value["pending_approvals"][0]["approval_id"], json!("ap-1"));
+}
+
+#[test]
+fn quick_action_run_result_tags_started_approval_required_and_unknown() {
+    let started: QuickActionRunResult = serde_json::from_value(json!({
+        "outcome": "started",
+        "workspace_id": "ws-1",
+        "action_id": "a-1",
+        "pty_session_id": "pty-1"
+    }))
+    .unwrap();
+    assert!(matches!(started, QuickActionRunResult::Started { .. }));
+    let value = serde_json::to_value(&started).unwrap();
+    assert_eq!(value["outcome"], json!("started"));
+    assert_eq!(value["pty_session_id"], json!("pty-1"));
+
+    let approval: QuickActionRunResult = serde_json::from_value(json!({
+        "outcome": "approval_required",
+        "workspace_id": "ws-1",
+        "approval": { "approval_id": "ap-1" }
+    }))
+    .unwrap();
+    assert!(matches!(
+        approval,
+        QuickActionRunResult::ApprovalRequired { .. }
+    ));
+    let value = serde_json::to_value(&approval).unwrap();
+    assert_eq!(value["outcome"], json!("approval_required"));
+    assert_eq!(value["approval"]["approval_id"], json!("ap-1"));
+
+    let unknown: QuickActionRunResult =
+        serde_json::from_value(json!({ "outcome": "future_outcome" })).unwrap();
+    assert!(matches!(unknown, QuickActionRunResult::Unknown));
+    assert_eq!(
+        serde_json::to_value(unknown).unwrap()["outcome"],
+        json!("unknown")
+    );
+}
+
+#[test]
+fn action_approval_respond_result_round_trips_optional_pty_session() {
+    let with_session: ActionApprovalRespondResult = serde_json::from_value(json!({
+        "approval": { "approval_id": "ap-1" },
+        "workspace_id": "ws-1",
+        "pty_session_id": "pty-1"
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&with_session).unwrap();
+    assert_eq!(value["approval"]["approval_id"], json!("ap-1"));
+    assert_eq!(value["workspace_id"], json!("ws-1"));
+    assert_eq!(value["pty_session_id"], json!("pty-1"));
+
+    let denied: ActionApprovalRespondResult = serde_json::from_value(json!({
+        "approval": { "approval_id": "ap-1" },
+        "workspace_id": "ws-1"
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(denied).unwrap()["pty_session_id"],
+        json!(null)
+    );
+}
+
+// ---- PTY DTOs and text control frames --------------------------------------
+
+#[test]
+fn pty_session_status_round_trips_known_states_and_unknown() {
+    let running: PtySessionStatus = serde_json::from_value(json!("running")).unwrap();
+    assert!(matches!(running, PtySessionStatus::Running));
+    assert_eq!(serde_json::to_value(running).unwrap(), json!("running"));
+
+    let exited: PtySessionStatus = serde_json::from_value(json!("exited")).unwrap();
+    assert!(matches!(exited, PtySessionStatus::Exited));
+    assert_eq!(serde_json::to_value(exited).unwrap(), json!("exited"));
+
+    let unknown: PtySessionStatus = serde_json::from_value(json!("zombie")).unwrap();
+    assert!(matches!(unknown, PtySessionStatus::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn pty_session_info_round_trips_exit_code_and_defaults_it_to_absent() {
+    let running: PtySessionInfo = serde_json::from_value(json!({ "status": "running" })).unwrap();
+    let value = serde_json::to_value(&running).unwrap();
+    assert_eq!(value["status"], json!("running"));
+    assert_eq!(value["exit_code"], json!(null));
+
+    let exited: PtySessionInfo =
+        serde_json::from_value(json!({ "status": "exited", "exit_code": 2 })).unwrap();
+    let value = serde_json::to_value(&exited).unwrap();
+    assert_eq!(value["status"], json!("exited"));
+    assert_eq!(value["exit_code"], json!(2));
+}
+
+#[test]
+fn pty_create_request_and_sessions_response_tolerate_missing_fields_and_extras() {
+    let request: PtyCreateRequest = serde_json::from_value(json!({
+        "workspace_id": "ws-1",
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&request).unwrap();
+    assert!(value.is_object());
+    assert!(value.get("future").is_none());
+
+    let response: PtySessionsResponse = serde_json::from_value(json!({
+        "sessions": [{ "session_id": "pty-1", "status": "running" }],
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["sessions"][0]["status"], json!("running"));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
+fn pty_client_resize_frame_round_trips_and_unknown_type_falls_back() {
+    let resize: PtyClientMessage = serde_json::from_value(json!({
+        "type": "resize",
+        "cols": 120,
+        "rows": 40,
+        "future": true
+    }))
+    .unwrap();
+    assert!(matches!(resize, PtyClientMessage::Resize { .. }));
+    let value = serde_json::to_value(&resize).unwrap();
+    assert_eq!(value["type"], json!("resize"));
+    assert_eq!(value["cols"], json!(120));
+    assert_eq!(value["rows"], json!(40));
+    assert!(value.get("future").is_none());
+
+    let unknown: PtyClientMessage =
+        serde_json::from_value(json!({ "type": "future_frame" })).unwrap();
+    assert!(matches!(unknown, PtyClientMessage::Unknown));
+    assert_eq!(
+        serde_json::to_value(unknown).unwrap()["type"],
+        json!("unknown")
+    );
+}
+
+#[test]
+fn pty_server_exit_error_and_unknown_frames_round_trip() {
+    let exit: PtyServerMessage =
+        serde_json::from_value(json!({ "type": "exit", "exit_code": 0 })).unwrap();
+    assert!(matches!(exit, PtyServerMessage::Exit { .. }));
+    assert_eq!(serde_json::to_value(exit).unwrap()["exit_code"], json!(0));
+
+    let error: PtyServerMessage = serde_json::from_value(json!({
+        "type": "error",
+        "code": "git_unavailable",
+        "message": "git missing"
+    }))
+    .unwrap();
+    assert!(matches!(error, PtyServerMessage::Error { .. }));
+    let value = serde_json::to_value(&error).unwrap();
+    assert_eq!(value["type"], json!("error"));
+    assert_eq!(value["code"], json!("git_unavailable"));
+    assert_eq!(value["message"], json!("git missing"));
+
+    let unknown: PtyServerMessage =
+        serde_json::from_value(json!({ "type": "future_frame" })).unwrap();
+    assert!(matches!(unknown, PtyServerMessage::Unknown));
+    assert_eq!(
+        serde_json::to_value(unknown).unwrap()["type"],
+        json!("unknown")
+    );
+}
+
+// ---- Paginated diff and attachment DTOs ------------------------------------
+
+#[test]
+fn diff_dtos_tolerate_missing_fields_and_unknown_extras() {
+    let summary: DiffFileSummary = serde_json::from_value(json!({
+        "path": "src/main.rs",
+        "additions": 2,
+        "deletions": 1,
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&summary).unwrap();
+    assert_eq!(value["path"], json!("src/main.rs"));
+    assert!(value.get("future").is_none());
+
+    let patch: DiffFilePatch = serde_json::from_value(json!({
+        "path": "src/main.rs",
+        "patch": "@@ -1 +1 @@",
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&patch).unwrap();
+    assert_eq!(value["path"], json!("src/main.rs"));
+    assert!(value.get("future").is_none());
+
+    let page: PaginatedDiffResponse = serde_json::from_value(json!({ "future": true })).unwrap();
+    let value = serde_json::to_value(&page).unwrap();
+    assert!(value.is_object());
+    assert!(value.get("future").is_none());
+    let back: PaginatedDiffResponse = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(back).unwrap(), value);
+}
+
+#[test]
+fn attachment_dtos_tolerate_missing_fields_and_unknown_extras() {
+    let info: AttachmentInfo = serde_json::from_value(json!({
+        "attachment_id": "att-1",
+        "name": "a.txt",
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&info).unwrap();
+    assert_eq!(value["attachment_id"], json!("att-1"));
+    assert!(value.get("future").is_none());
+
+    let response: AttachmentsResponse = serde_json::from_value(json!({
+        "attachments": [{ "attachment_id": "att-1" }],
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["attachments"][0]["attachment_id"], json!("att-1"));
+    assert!(value.get("future").is_none());
+}
+
+// ---- Additive commands, events and subscription defaults --------------------
+
+/// A known method either decodes to a real variant or is rejected for an incomplete payload;
+/// only an unrecognized method takes the `Unknown` fallback.
+fn command_method_is_known(method: &str) -> bool {
+    match serde_json::from_value::<Command>(json!({ "method": method })) {
+        Ok(Command::Unknown) => false,
+        Ok(_) | Err(_) => true,
+    }
+}
+
+/// A known event type either decodes to a real variant or is rejected for an incomplete payload;
+/// only an unrecognized type takes the `Unknown` fallback.
+fn event_type_is_known(event_type: &str) -> bool {
+    match serde_json::from_value::<ServerEvent>(json!({ "type": event_type })) {
+        Ok(ServerEvent::Unknown) => false,
+        Ok(_) | Err(_) => true,
+    }
+}
+
+#[test]
+fn additive_commands_are_recognized_instead_of_falling_back_to_unknown() {
+    for method in [
+        "queued_turn_edit",
+        "queued_turn_reorder",
+        "queued_turn_promote_to_steer",
+        "workspace_merge",
+        "workspace_clean",
+        "checkpoint_restore",
+        "checkpoint_undo_restore",
+        "quick_action_run",
+        "action_approval_respond",
+    ] {
+        assert!(command_method_is_known(method), "{method} must be known");
+    }
+}
+
+#[test]
+fn additive_event_types_are_recognized_instead_of_falling_back_to_unknown() {
+    for event_type in [
+        "workspace_updated",
+        "workspace_files_changed",
+        "checkpoint_created",
+        "checkpoint_restored",
+        "action_approval_requested",
+        "action_approval_resolved",
+        "quick_actions_updated",
+    ] {
+        assert!(
+            event_type_is_known(event_type),
+            "{event_type} must be known"
+        );
+    }
+}
+
+#[test]
+fn action_approval_events_carry_approval_workspace_and_optional_pty_session() {
+    for event_type in ["action_approval_requested", "action_approval_resolved"] {
+        let event: ServerEvent = serde_json::from_value(json!({
+            "type": event_type,
+            "approval": { "approval_id": "ap-1", "status": "pending" },
+            "workspace_id": "ws-1",
+            "pty_session_id": "pty-1",
+            "future": true
+        }))
+        .unwrap();
+
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], json!(event_type));
+        assert_eq!(value["approval"]["approval_id"], json!("ap-1"));
+        assert_eq!(value["workspace_id"], json!("ws-1"));
+        assert_eq!(value["pty_session_id"], json!("pty-1"));
+        assert!(value.get("future").is_none());
+    }
+
+    let resolved: ServerEvent = serde_json::from_value(json!({
+        "type": "action_approval_resolved",
+        "approval": { "approval_id": "ap-1" },
+        "workspace_id": "ws-1"
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(resolved).unwrap()["pty_session_id"],
+        json!(null)
+    );
+}
+
+#[test]
+fn legacy_thread_subscribe_result_defaults_approval_and_attachment_lists() {
+    let result: ThreadSubscribeResult = serde_json::from_value(json!({
+        "thread": { "thread_id": "t-1" },
+        "committed_seq": 7
+    }))
+    .unwrap();
+    assert!(result.action_approvals.is_empty());
+    assert!(result.attachments.is_empty());
+
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["action_approvals"], json!([]));
+    assert_eq!(value["attachments"], json!([]));
+
+    let populated: ThreadSubscribeResult = serde_json::from_value(json!({
+        "action_approvals": [{ "approval_id": "ap-1" }],
+        "attachments": [{ "attachment_id": "att-1" }]
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&populated).unwrap();
+    assert_eq!(value["action_approvals"][0]["approval_id"], json!("ap-1"));
+    assert_eq!(value["attachments"][0]["attachment_id"], json!("att-1"));
+}
+
+#[test]
+fn additive_error_codes_round_trip_and_legacy_codes_stay_usable() {
+    for wire in [
+        "git_unavailable",
+        "worktree_conflict",
+        "dirty_worktree",
+        "restore_blocked",
+        "quota_exceeded",
+        "payload_too_large",
+        "approval_already_resolved",
+    ] {
+        let code: ErrorCode = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(code.as_str(), wire);
+        assert_eq!(serde_json::to_value(code).unwrap(), json!(wire));
+    }
+
+    assert!(matches!(
+        serde_json::from_value::<ErrorCode>(json!("git_unavailable")).unwrap(),
+        ErrorCode::GitUnavailable
+    ));
+    assert!(matches!(
+        serde_json::from_value::<ErrorCode>(json!("worktree_conflict")).unwrap(),
+        ErrorCode::WorktreeConflict
+    ));
+    assert!(matches!(
+        serde_json::from_value::<ErrorCode>(json!("dirty_worktree")).unwrap(),
+        ErrorCode::DirtyWorktree
+    ));
+    assert!(matches!(
+        serde_json::from_value::<ErrorCode>(json!("restore_blocked")).unwrap(),
+        ErrorCode::RestoreBlocked
+    ));
+    assert!(matches!(
+        serde_json::from_value::<ErrorCode>(json!("quota_exceeded")).unwrap(),
+        ErrorCode::QuotaExceeded
+    ));
+    assert!(matches!(
+        serde_json::from_value::<ErrorCode>(json!("brand_new_error")).unwrap(),
+        ErrorCode::Unknown
+    ));
 }

@@ -1,29 +1,40 @@
+import type { DiffQueryParams } from "@braid/client-runtime";
 import {
   type BraidStoreApi,
   type FollowUpBehavior,
   type HostState,
   projectKeys,
   threadKeys,
+  workspaceKeys,
 } from "@braid/client-runtime";
 import type {
+  AttachmentInfo,
   CreateProjectRequest,
   EventEnvelope,
   HealthResponse,
   HostDescriptor,
+  PaginatedDiffResponse,
   PairRequest,
   PairResponse,
   Project,
+  PtySessionInfo,
+  QuickActionsResponse,
   Thread,
   ThreadSubscribeResult,
   Turn,
   TurnHotSnapshot,
+  UpdateProjectRequest,
+  Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { Group, Panel, Separator } from "react-resizable-panels";
 import { HostHeader } from "../features/host-status/HostHeader";
 import { PairDialog } from "../features/pairing/PairDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
+import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
+import { ThreadListColumn } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { platformMode } from "../platform";
 
@@ -31,10 +42,28 @@ export type AppHttp = {
   health: () => Promise<HealthResponse>;
   listProjects: () => Promise<Project[]>;
   createProject: (request: CreateProjectRequest) => Promise<Project>;
+  /** Persists a project policy, including its isolated-worktree default. */
+  updateProject?: (
+    projectId: string,
+    request: UpdateProjectRequest,
+  ) => Promise<Project>;
   listThreads: (projectId: string) => Promise<Thread[]>;
   listTurns: (threadId: string) => Promise<Turn[]>;
   getBlob: (sha256: string) => Promise<Blob>;
   pair: (request: PairRequest) => Promise<PairResponse>;
+  listWorkspaces?: (projectId: string) => Promise<Workspace[]>;
+  getDiff?: (
+    projectId: string,
+    params?: DiffQueryParams,
+  ) => Promise<PaginatedDiffResponse>;
+  listQuickActions?: (
+    projectId: string,
+    workspaceId?: string,
+  ) => Promise<QuickActionsResponse>;
+  createPtySession?: (workspaceId: string) => Promise<PtySessionInfo>;
+  listAttachments?: (threadId: string) => Promise<AttachmentInfo[]>;
+  uploadAttachment?: (threadId: string, file: File) => Promise<AttachmentInfo>;
+  getAttachment?: (attachmentId: string) => Promise<Blob>;
 };
 
 /** Structural client contract the workbench drives. */
@@ -45,6 +74,9 @@ export type BraidClient = {
   subscribeThread: (threadId: string) => Promise<unknown>;
   /** Re-establishes the RPC session, honouring a freshly set session cookie. */
   reconnect?: () => Promise<unknown>;
+  /** Websocket origin of the host; the PTY channel is derived from it. */
+  wsUrl?: string;
+  baseUrl?: string;
   http: AppHttp;
   onEvent?: (listener: (envelope: EventEnvelope) => void) => () => void;
 };
@@ -65,6 +97,11 @@ const ACTIVE_STATUSES = new Set<Turn["status"]>([
   "running",
   "waiting_approval",
 ]);
+
+const DEFAULT_SIDEBAR_PERCENT = 16;
+const DEFAULT_THREAD_PERCENT = 20;
+const DEFAULT_WORKSPACE_PERCENT = 64;
+const DEFAULT_DRAWER_PERCENT = 30;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -100,6 +137,20 @@ function createdThreadFromCommand(result: unknown): Thread | null {
   return null;
 }
 
+/** Placeholder workspace for a thread whose workspace row is not loaded yet. */
+function placeholderWorkspace(thread: Thread, projectId: string): Workspace {
+  return {
+    workspace_id: thread.workspace_id,
+    project_id: projectId,
+    kind: "unknown",
+    status: "active",
+    branch_name: "",
+    worktree_path: "",
+    created_at: 0,
+    updated_at: 0,
+  };
+}
+
 /**
  * Root workbench. It subscribes to the shared client store through
  * `useSyncExternalStore`, loads the REST projections through TanStack Query,
@@ -119,12 +170,14 @@ export function App({ client }: AppProps) {
   const projects = host?.projects ?? [];
   const threads = host?.threads ?? [];
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
+  const preferences = state.preferences;
 
   const [explicitThreadId, setExplicitThreadId] = useState<string | null>(null);
   const [explicitProjectId, setExplicitProjectId] = useState<string | null>(
     null,
   );
   const [paired, setPaired] = useState(false);
+  const [layoutMeasured, setLayoutMeasured] = useState(false);
 
   const selectedProjectId =
     explicitProjectId &&
@@ -164,8 +217,16 @@ export function App({ client }: AppProps) {
   const hot: TurnHotSnapshot | undefined = selectedThreadId
     ? host?.hotByThread[selectedThreadId]
     : undefined;
+  const attachments = selectedThreadId
+    ? (host?.attachmentsByThread[selectedThreadId] ?? [])
+    : [];
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
+
+  const drawerOpen = preferences.drawer?.open ?? false;
+  const drawerTab = preferences.drawer?.tab ?? "diff";
+  const sidebarPercent = preferences.layout?.sidebarPercent;
+  const threadPercent = preferences.layout?.threadPercent;
 
   const projectsQuery = useQuery({
     queryKey: projectKeys.list(client.hostId).queryKey,
@@ -174,6 +235,15 @@ export function App({ client }: AppProps) {
   const threadsQuery = useQuery({
     queryKey: threadKeys.list(client.hostId, selectedProjectId ?? "").queryKey,
     queryFn: () => client.http.listThreads(selectedProjectId ?? ""),
+    enabled: selectedProjectId !== null,
+  });
+  const workspacesQuery = useQuery({
+    queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId ?? "")
+      .queryKey,
+    queryFn: () =>
+      client.http.listWorkspaces
+        ? client.http.listWorkspaces(selectedProjectId ?? "")
+        : Promise.resolve([] as Workspace[]),
     enabled: selectedProjectId !== null,
   });
 
@@ -194,12 +264,26 @@ export function App({ client }: AppProps) {
   }, [client, selectedProjectId, threadsQuery.data]);
 
   useEffect(() => {
+    if (!preferences.layout) {
+      client.store.setPreferences({
+        layout: {
+          sidebarPercent: DEFAULT_SIDEBAR_PERCENT,
+          threadPercent: DEFAULT_THREAD_PERCENT,
+        },
+      });
+    }
+  }, [client, preferences.layout]);
+
+  useEffect(() => {
     if (!selectedThreadId) {
       return;
     }
+    const subscribe = client.subscribeThread?.bind(client);
+    if (!subscribe) {
+      return;
+    }
     let active = true;
-    void client
-      .subscribeThread(selectedThreadId)
+    void Promise.resolve(subscribe(selectedThreadId))
       .then((result) => {
         // A client may apply the authoritative subscription snapshot itself or
         // return it; applying it here keeps both shapes consistent.
@@ -224,13 +308,17 @@ export function App({ client }: AppProps) {
     });
   }, [client]);
 
-  const runCommand = (command: Record<string, unknown>) => {
-    void client
-      .submit({ ...command, command_id: nextCommandId() })
-      .catch(() => {
-        // Command failures surface as host events; keep the composer usable.
-      });
+  const measureGroup = (element: HTMLDivElement | null) => {
+    if (element && element.getBoundingClientRect().width > 0) {
+      setLayoutMeasured(true);
+    }
   };
+
+  const runCommand = (command: Record<string, unknown>): Promise<unknown> =>
+    client.submit({ ...command, command_id: nextCommandId() }).catch(() => {
+      // Command failures surface as host events; keep the composer usable.
+      return null;
+    });
 
   const createProject = async (request: CreateProjectRequest) => {
     const created = await client.http.createProject(request);
@@ -248,7 +336,28 @@ export function App({ client }: AppProps) {
     });
   };
 
-  const newThread = async () => {
+  const toggleAutoWorktree = (projectId: string, enabled: boolean) => {
+    const update = client.http.updateProject?.bind(client.http);
+    if (!update) {
+      return;
+    }
+    void update(projectId, { auto_worktree: enabled })
+      .then((updated) => {
+        const current =
+          client.store.getState().hosts[client.hostId]?.projects ?? [];
+        client.store.setProjects(
+          client.hostId,
+          current.map((project) =>
+            project.project_id === projectId ? updated : project,
+          ),
+        );
+      })
+      .catch(() => {
+        // The failure is reported by the host; the checkbox keeps its value.
+      });
+  };
+
+  const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
     if (!selectedProjectId) {
       return;
     }
@@ -267,6 +376,7 @@ export function App({ client }: AppProps) {
         reasoning_effort: model?.default_reasoning_effort ?? null,
         permission_mode: "supervised",
         interaction_mode: "normal",
+        workspace_mode: workspaceMode,
         command_id: nextCommandId(),
       });
     } catch {
@@ -298,10 +408,10 @@ export function App({ client }: AppProps) {
     if (!selectedThread) {
       return;
     }
-    runCommand({
+    void runCommand({
       method: "message_submit",
       thread_id: selectedThread.thread_id,
-      message: { text: draft.text, attachments: [] },
+      message: { text: draft.text, attachments: draft.attachments },
       dispatch_mode: draft.dispatchMode,
       delivery_intent: draft.deliveryIntent,
       interaction_mode: draft.interactionMode,
@@ -314,6 +424,32 @@ export function App({ client }: AppProps) {
 
   const changeFollowUpBehavior = (behavior: FollowUpBehavior) => {
     client.store.setFollowUpBehavior(behavior);
+  };
+
+  const toggleDrawer = () => {
+    client.store.setPreferences({
+      drawer: { open: !drawerOpen, tab: drawerTab },
+    });
+  };
+
+  const changeDrawerTab = (tab: string) => {
+    client.store.setPreferences({ drawer: { tab } });
+  };
+
+  const queuedCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const [threadId, turns] of Object.entries(host?.queuedTurns ?? {})) {
+      counts[threadId] = turns.length;
+    }
+    return counts;
+  }, [host?.queuedTurns]);
+
+  const workspaceFor = (thread: Thread): Workspace => {
+    const projectId = thread.project_id || selectedProjectId || "";
+    const known = (workspacesQuery.data ?? []).find(
+      (workspace) => workspace.workspace_id === thread.workspace_id,
+    );
+    return known ?? placeholderWorkspace(thread, projectId);
   };
 
   const pair = async (pairingCode: string) => {
@@ -337,37 +473,131 @@ export function App({ client }: AppProps) {
     });
   };
 
+  const workspace = selectedThread ? workspaceFor(selectedThread) : null;
+  const uploadAttachment = client.http.uploadAttachment
+    ? (file: File) =>
+        client.http.uploadAttachment?.(selectedThread?.thread_id ?? "", file) ??
+        Promise.reject(new Error("attachment upload is unavailable"))
+    : undefined;
+  const getAttachment = client.http.getAttachment
+    ? (attachmentId: string) =>
+        client.http.getAttachment?.(attachmentId) ??
+        Promise.reject(new Error("attachment download is unavailable"))
+    : undefined;
+
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
       <HostHeader descriptor={descriptor} />
-      <div className="flex min-h-0 flex-1">
-        <ProjectSidebar
-          projects={projects}
-          selectedProjectId={selectedProjectId}
-          onSelectProject={setExplicitProjectId}
-          onCreateProject={createProject}
-          mode={platformMode}
-        />
-        <ThreadWorkspace
-          descriptor={descriptor}
-          threads={threads}
-          selectedThreadId={selectedThreadId}
-          onSelectThread={setExplicitThreadId}
-          selectedProjectId={selectedProjectId}
-          onNewThread={newThread}
-          thread={selectedThread}
-          turns={turns}
-          queuedTurns={queuedTurns}
-          approvals={approvals}
-          hot={hot}
-          activeTurn={activeTurn}
-          followUpBehavior={followUpBehavior}
-          onFollowUpChange={changeFollowUpBehavior}
-          onComposerSubmit={submitMessage}
-          onCommand={runCommand}
-          onGetBlob={(sha256) => client.http.getBlob(sha256)}
-        />
-      </div>
+      <Group
+        orientation="horizontal"
+        className="min-h-0 flex-1"
+        // A group without a measurable extent has no meaningful hit regions,
+        // and its full-width separator hit testing would consume pointer
+        // presses meant for the panes. Enable resizing once it is measured.
+        disabled={!layoutMeasured}
+        elementRef={measureGroup}
+        onLayoutChanged={(layout) => {
+          const sidebar = layout.sidebar;
+          const threadPane = layout.threads;
+          if (typeof sidebar !== "number" || typeof threadPane !== "number") {
+            return;
+          }
+          const sidebarPercent = Math.round(sidebar * 100) / 100;
+          const threadPercent = Math.round(threadPane * 100) / 100;
+          const stored = client.store.getState().preferences.layout;
+          if (
+            stored?.sidebarPercent === sidebarPercent &&
+            stored.threadPercent === threadPercent
+          ) {
+            return;
+          }
+          client.store.setPreferences({
+            layout: { sidebarPercent, threadPercent },
+          });
+        }}
+      >
+        <Panel
+          id="sidebar"
+          minSize="10%"
+          maxSize="40%"
+          defaultSize={`${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`}
+        >
+          <ProjectSidebar
+            projects={projects}
+            selectedProjectId={selectedProjectId}
+            onSelectProject={setExplicitProjectId}
+            onCreateProject={createProject}
+            onToggleAutoWorktree={toggleAutoWorktree}
+            mode={platformMode}
+          />
+        </Panel>
+        <Separator className="w-px bg-border" />
+        <Panel
+          id="threads"
+          minSize="12%"
+          maxSize="45%"
+          defaultSize={`${threadPercent ?? DEFAULT_THREAD_PERCENT}%`}
+        >
+          <ThreadListColumn
+            threads={projectThreads}
+            selectedThreadId={selectedThreadId}
+            selectedProjectId={selectedProjectId}
+            onSelectThread={setExplicitThreadId}
+            onNewThread={(mode) => void newThread(mode)}
+            queuedCounts={queuedCounts}
+            workspaces={workspacesQuery.data ?? []}
+          />
+        </Panel>
+        <Separator className="w-px bg-border" />
+        <Panel
+          id="workspace"
+          minSize="30%"
+          defaultSize={`${DEFAULT_WORKSPACE_PERCENT}%`}
+        >
+          <ThreadWorkspace
+            descriptor={descriptor}
+            thread={selectedThread}
+            turns={turns}
+            queuedTurns={queuedTurns}
+            approvals={approvals}
+            hot={hot}
+            activeTurn={activeTurn}
+            followUpBehavior={followUpBehavior}
+            onFollowUpChange={changeFollowUpBehavior}
+            onComposerSubmit={submitMessage}
+            onCommand={runCommand}
+            onGetBlob={(sha256) => client.http.getBlob(sha256)}
+            workspace={workspace}
+            attachments={attachments}
+            onUploadAttachment={uploadAttachment}
+            onGetAttachment={getAttachment}
+            reviewOpen={drawerOpen}
+            onToggleReview={toggleDrawer}
+          />
+        </Panel>
+        {drawerOpen && selectedThread && workspace ? (
+          <>
+            <Separator className="w-px bg-border" />
+            <Panel
+              id="review"
+              minSize="15%"
+              maxSize="60%"
+              defaultSize={`${DEFAULT_DRAWER_PERCENT}%`}
+            >
+              <ReviewDrawer
+                open
+                client={client}
+                projectId={selectedThread.project_id}
+                threadId={selectedThread.thread_id}
+                workspace={workspace}
+                tab={drawerTab}
+                onTabChange={changeDrawerTab}
+                onCommand={runCommand}
+              />
+            </Panel>
+          </>
+        ) : null}
+      </Group>
       <PairDialog
         open={platformMode === "web" && !descriptor && !paired}
         onPair={pair}

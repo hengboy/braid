@@ -19,6 +19,7 @@ if (args.includes("login") && args.includes("status")) {
 
 const env = process.env;
 const logPath = env.FAKE_CODEX_LOG;
+const inputLogPath = env.FAKE_CODEX_INPUT_LOG;
 const THREAD_ID = "thread-fake-1";
 const SESSION_ID = "session-fake-1";
 const ITEM_ID = "item-1";
@@ -162,6 +163,19 @@ lines.on("line", (line) => {
   }
   record(frame);
 
+  // A focused view of the wire inputs the tests audit: turn start/steer and rewind. It is
+  // additive to the full frame log and keeps assertions off private adapter internals.
+  if (inputLogPath && ["turn/start", "turn/steer", "thread/rollback"].includes(frame.method)) {
+    try {
+      appendFileSync(
+        inputLogPath,
+        `${JSON.stringify({ method: frame.method, params: frame.params })}\n`,
+      );
+    } catch {
+      // Input logging is best-effort, like frame logging.
+    }
+  }
+
   // A response to our pending server request has an id and a result, but no method.
   if (pendingApproval && frame.method === undefined && String(frame.id) === "900") {
     pendingApproval = null;
@@ -185,7 +199,15 @@ lines.on("line", (line) => {
       });
       break;
     case "thread/rollback":
-      reply(frame.id, { rolledBack: true });
+      if (env.FAKE_CODEX_REWIND_ERROR === "1") {
+        send({
+          jsonrpc: "2.0",
+          id: frame.id,
+          error: { code: -32000, message: "rewind rejected by fake" },
+        });
+      } else {
+        reply(frame.id, { rolledBack: true });
+      }
       break;
     case "turn/start":
       handleTurnStart(frame.id);

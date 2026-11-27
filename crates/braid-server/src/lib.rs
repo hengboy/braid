@@ -5,15 +5,18 @@
 //! scheduling stay in [`braid_core`]; this crate turns their APIs into the wire contract defined
 //! by [`braid_protocol`] and enforces the CSWSH, Origin, pairing and fail-closed binding rules.
 
+mod api_attachments;
 mod api_auth;
 mod api_blobs;
+mod api_git;
 mod api_health;
 mod api_projects;
 pub mod config;
 pub mod router;
 pub mod state;
+pub mod ws_pty;
 pub mod ws_rpc;
 
 pub use config::ServerConfig;
 pub use router::{ServerHandle, build_router, serve};
-pub use state::ServerState;
+pub use state::{ServerCollaborators, ServerState};

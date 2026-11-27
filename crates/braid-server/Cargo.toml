@@ -8,7 +8,9 @@ description = "Axum host server exposing the Braid HTTP data plane and the JSON-
 
 [dependencies]
 braid-core.workspace = true
+braid-git.workspace = true
 braid-protocol.workspace = true
+braid-pty.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 serde.workspace = true
@@ -17,6 +19,7 @@ sha2.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true

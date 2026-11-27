@@ -1,0 +1,312 @@
+import type { AttachmentInfo, Thread, Turn } from "@braid/protocol-ts";
+import { useRef, useState } from "react";
+import { AttachmentChip } from "@/components/agentic/attachment-chip";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
+
+export type QueueBarProps = {
+  thread: Thread;
+  queuedTurns: Turn[];
+  onCommand: (command: Record<string, unknown>) => void;
+  /** Uploads one file and returns the persisted attachment metadata. */
+  onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
+  /** Downloads one attachment for preview and download chips. */
+  onGetAttachment?: (attachmentId: string) => Promise<Blob>;
+  /** Attachment metadata already known for the queued turns. */
+  attachments?: AttachmentInfo[];
+};
+
+type Draft = { text: string; attachments: AttachmentInfo[] };
+
+function placeholderAttachment(id: string): AttachmentInfo {
+  return {
+    attachment_id: id,
+    thread_id: "",
+    name: id,
+    mime_type: "application/octet-stream",
+    size_bytes: 0,
+    sha256: "",
+    created_at: 0,
+  };
+}
+
+/**
+ * The queue of a thread: every queued turn can be edited, cancelled, reordered
+ * and promoted to a steer, and a held queue can be resumed. Attachments are
+ * carried through inline edits by id and rendered as previewable chips.
+ */
+export function QueueBar({
+  thread,
+  queuedTurns,
+  onCommand,
+  onUploadAttachment,
+  onGetAttachment,
+  attachments,
+}: QueueBarProps) {
+  const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Draft>({ text: "", attachments: [] });
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const fileInput = useRef<HTMLInputElement | null>(null);
+
+  if (queuedTurns.length === 0) {
+    return null;
+  }
+
+  const known = new Map(
+    (attachments ?? []).map(
+      (attachment) => [attachment.attachment_id, attachment] as const,
+    ),
+  );
+
+  const startEditing = (turn: Turn) => {
+    setUploadError(null);
+    setEditingTurnId(turn.turn_id);
+    setDraft({
+      text: turn.user_message.text,
+      attachments: turn.user_message.attachments.map(
+        (id) => known.get(id) ?? placeholderAttachment(id),
+      ),
+    });
+  };
+
+  const stopEditing = () => {
+    setEditingTurnId(null);
+    setUploadError(null);
+  };
+
+  const save = (turn: Turn) => {
+    onCommand({
+      method: "queued_turn_edit",
+      thread_id: thread.thread_id,
+      turn_id: turn.turn_id,
+      message: {
+        text: draft.text,
+        attachments: draft.attachments.map(
+          (attachment) => attachment.attachment_id,
+        ),
+      },
+    });
+    stopEditing();
+  };
+
+  const upload = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file || !onUploadAttachment) {
+      return;
+    }
+    setUploadError(null);
+    try {
+      const uploaded = await onUploadAttachment(file);
+      setDraft((current) => ({
+        ...current,
+        attachments: [...current.attachments, uploaded],
+      }));
+    } catch {
+      setUploadError("Could not upload the attachment.");
+    } finally {
+      if (fileInput.current) {
+        fileInput.current.value = "";
+      }
+    }
+  };
+
+  const move = (from: number, to: number) => {
+    if (to < 0 || to >= queuedTurns.length) {
+      return;
+    }
+    const ordered = queuedTurns.slice();
+    const [moved] = ordered.splice(from, 1);
+    if (!moved) {
+      return;
+    }
+    ordered.splice(to, 0, moved);
+    onCommand({
+      method: "queued_turn_reorder",
+      thread_id: thread.thread_id,
+      ordered_turn_ids: ordered.map((turn) => turn.turn_id),
+    });
+  };
+
+  return (
+    <section
+      aria-label="Queued turns"
+      className="flex flex-col gap-2 border-t border-border px-3 py-2"
+    >
+      <div className="flex items-center gap-2">
+        <span className="text-xs font-semibold text-foreground">Queued</span>
+        <Badge tone="info">{queuedTurns.length}</Badge>
+        {thread.queue_held ? (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              onCommand({
+                method: "queue_resume",
+                thread_id: thread.thread_id,
+              })
+            }
+          >
+            Resume queue
+          </Button>
+        ) : null}
+      </div>
+
+      <ul className="flex flex-col gap-1">
+        {queuedTurns.map((turn, index) => {
+          const editing = editingTurnId === turn.turn_id;
+          return (
+            <li
+              key={turn.turn_id}
+              className="flex flex-col gap-1 rounded-md bg-surface-muted px-2 py-1"
+            >
+              {editing ? (
+                <div className="flex flex-col gap-1">
+                  <textarea
+                    aria-label="Queued message"
+                    className={cn(
+                      "min-h-16 w-full resize-y rounded-md border border-border bg-surface px-2 py-1 text-sm text-foreground",
+                      "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+                    )}
+                    value={draft.text}
+                    onChange={(event) =>
+                      setDraft((current) => ({
+                        ...current,
+                        text: event.target.value,
+                      }))
+                    }
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onUploadAttachment ? (
+                      <input
+                        ref={fileInput}
+                        type="file"
+                        aria-label="Attach file to queued message"
+                        className="text-xs"
+                        onChange={(event) => void upload(event.target.files)}
+                      />
+                    ) : null}
+                    <Button size="sm" onClick={() => save(turn)}>
+                      Save
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={stopEditing}>
+                      Cancel editing
+                    </Button>
+                  </div>
+                  {draft.attachments.length > 0 && onGetAttachment ? (
+                    <div className="flex flex-col gap-1">
+                      {draft.attachments.map((attachment) => (
+                        <span
+                          key={attachment.attachment_id}
+                          className="flex items-center gap-2"
+                        >
+                          <AttachmentChip
+                            attachment={attachment}
+                            getBlob={onGetAttachment}
+                          />
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() =>
+                              setDraft((current) => ({
+                                ...current,
+                                attachments: current.attachments.filter(
+                                  (candidate) =>
+                                    candidate.attachment_id !==
+                                    attachment.attachment_id,
+                                ),
+                              }))
+                            }
+                          >
+                            Remove
+                          </Button>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  {uploadError ? (
+                    <p className="text-xs text-danger" role="alert">
+                      {uploadError}
+                    </p>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-xs text-foreground">
+                    {turn.user_message.text}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {onGetAttachment
+                      ? turn.user_message.attachments.map((id) => (
+                          <AttachmentChip
+                            key={id}
+                            attachment={
+                              known.get(id) ?? placeholderAttachment(id)
+                            }
+                            getBlob={onGetAttachment}
+                          />
+                        ))
+                      : null}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => startEditing(turn)}
+                    >
+                      Edit
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        onCommand({
+                          method: "queued_turn_cancel",
+                          thread_id: thread.thread_id,
+                          turn_id: turn.turn_id,
+                        })
+                      }
+                    >
+                      Cancel
+                    </Button>
+                    {index > 0 ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => move(index, index - 1)}
+                      >
+                        Move up
+                      </Button>
+                    ) : null}
+                    {index < queuedTurns.length - 1 ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => move(index, index + 1)}
+                      >
+                        Move down
+                      </Button>
+                    ) : null}
+                    {index === 0 ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          onCommand({
+                            method: "queued_turn_promote_to_steer",
+                            thread_id: thread.thread_id,
+                            turn_id: turn.turn_id,
+                          })
+                        }
+                      >
+                        Promote to steer
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}

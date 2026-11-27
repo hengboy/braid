@@ -26,6 +26,22 @@
       "entry_kinds": ["file"]
     },
     {
+      "id": "git-worktree",
+      "path": "crates/braid-git",
+      "owner_role": "backend",
+      "responsibility": "Isolated Git worktrees, temporary-index checkpoints, snapshot restore, working-tree diff and workspace file watching.",
+      "language": "rust",
+      "entry_kinds": ["file"]
+    },
+    {
+      "id": "pty-terminal",
+      "path": "crates/braid-pty",
+      "owner_role": "backend",
+      "responsibility": "Bounded terminal sessions for repository Quick Actions with frame coalescing and post-exit replay.",
+      "language": "rust",
+      "entry_kinds": ["file"]
+    },
+    {
       "id": "server",
       "path": "crates/braid-server",
       "owner_role": "backend",
@@ -149,7 +165,7 @@
     {
       "id": "core-runtime",
       "name": "Host core storage and turn runtime",
-      "aliases": ["core-runtime", "braid-core", "runtime", "storage", "host-config", "orchestrator", "hot-buffer", "outbox"],
+      "aliases": ["core-runtime", "braid-core", "runtime", "storage", "host-config", "orchestrator", "hot-buffer", "outbox", "trust", "quick-actions"],
       "module_root": "core-runtime",
       "entries": ["crates/braid-core/src/lib.rs"],
       "symbols": [
@@ -157,6 +173,18 @@
           "file": "crates/braid-core/src/storage.rs",
           "name": "Storage",
           "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/trust.rs",
+          "name": "TrustStore",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/trust.rs",
+          "name": "parse_workspace_config",
+          "kind": "function",
           "visibility": "public"
         },
         {
@@ -212,6 +240,7 @@
         "crates/braid-core/build.rs",
         "crates/braid-core/migrations/0001_initial_schema.sql",
         "crates/braid-core/migrations/0002_turn_outputs.sql",
+        "crates/braid-core/migrations/0003_workspace_rollback_and_action_approvals.sql",
         "crates/braid-core/src/auth.rs",
         "crates/braid-core/src/blob_store.rs",
         "crates/braid-core/src/config.rs",
@@ -225,21 +254,24 @@
         "crates/braid-core/src/runtime/orchestrator.rs",
         "crates/braid-core/src/runtime/supervisor.rs",
         "crates/braid-core/src/runtime/worker.rs",
-        "crates/braid-core/src/storage.rs"
+        "crates/braid-core/src/storage.rs",
+        "crates/braid-core/src/trust.rs"
       ],
       "tests": [
         "crates/braid-core/tests/hot_buffer_and_subscribe_tests.rs",
         "crates/braid-core/tests/orchestrator_and_concurrency_tests.rs",
-        "crates/braid-core/tests/storage_and_auth_tests.rs"
+        "crates/braid-core/tests/storage_and_auth_tests.rs",
+        "crates/braid-core/tests/trust_and_quick_actions_tests.rs"
       ],
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs and bounded hot state.",
+      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs, bounded hot state, the workspace trust ceiling and port traits for Git and terminal services.",
       "read_scope": [
         "crates/braid-core/build.rs",
         "crates/braid-core/migrations/0001_initial_schema.sql",
         "crates/braid-core/migrations/0002_turn_outputs.sql",
+        "crates/braid-core/migrations/0003_workspace_rollback_and_action_approvals.sql",
         "crates/braid-core/src/auth.rs",
         "crates/braid-core/src/blob_store.rs",
         "crates/braid-core/src/config.rs",
@@ -255,9 +287,11 @@
         "crates/braid-core/src/runtime/supervisor.rs",
         "crates/braid-core/src/runtime/worker.rs",
         "crates/braid-core/src/storage.rs",
+        "crates/braid-core/src/trust.rs",
         "crates/braid-core/tests/hot_buffer_and_subscribe_tests.rs",
         "crates/braid-core/tests/orchestrator_and_concurrency_tests.rs",
-        "crates/braid-core/tests/storage_and_auth_tests.rs"
+        "crates/braid-core/tests/storage_and_auth_tests.rs",
+        "crates/braid-core/tests/trust_and_quick_actions_tests.rs"
       ],
       "shared_entry": false
     },
@@ -335,9 +369,121 @@
       "shared_entry": false
     },
     {
+      "id": "git-worktree",
+      "name": "Isolated worktrees, checkpoints and workspace Git services",
+      "aliases": ["git-worktree", "braid-git", "worktree-isolation", "checkpoint", "checkpoints", "rollback", "snapshot", "diff-service", "workspace-watcher"],
+      "module_root": "git-worktree",
+      "entries": ["crates/braid-git/src/lib.rs"],
+      "symbols": [
+        {
+          "file": "crates/braid-git/src/worktree.rs",
+          "name": "GitWorkspace",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-git/src/worktree.rs",
+          "name": "GitWorkspaceConfig",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-git/src/diff.rs",
+          "name": "GitDiffService",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-git/src/watcher.rs",
+          "name": "WorkspaceWatcher",
+          "kind": "struct",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "crates/braid-git/src/checkpoint.rs",
+        "crates/braid-git/src/diff.rs",
+        "crates/braid-git/src/error.rs",
+        "crates/braid-git/src/lib.rs",
+        "crates/braid-git/src/lock.rs",
+        "crates/braid-git/src/watcher.rs",
+        "crates/braid-git/src/worktree.rs",
+        "crates/braid-core/src/ports.rs"
+      ],
+      "tests": [
+        "crates/braid-git/tests/diff_and_watcher_tests.rs",
+        "crates/braid-git/tests/worktree_and_checkpoint_tests.rs"
+      ],
+      "depends_on": ["protocol", "core-runtime"],
+      "relations": [],
+      "owner_role": "backend",
+      "responsibility": "Creates and removes managed worktrees, captures and restores temporary-index checkpoints, computes paginated diffs and watches workspace files without writing host state into the repository.",
+      "read_scope": [
+        "crates/braid-core/src/ports.rs",
+        "crates/braid-git/src/checkpoint.rs",
+        "crates/braid-git/src/diff.rs",
+        "crates/braid-git/src/error.rs",
+        "crates/braid-git/src/lib.rs",
+        "crates/braid-git/src/lock.rs",
+        "crates/braid-git/src/watcher.rs",
+        "crates/braid-git/src/worktree.rs",
+        "crates/braid-git/tests/diff_and_watcher_tests.rs",
+        "crates/braid-git/tests/worktree_and_checkpoint_tests.rs"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "pty-terminal",
+      "name": "Quick Action terminal sessions",
+      "aliases": ["pty-terminal", "braid-pty", "pty", "terminal", "quick-action-runner", "terminal-session"],
+      "module_root": "pty-terminal",
+      "entries": ["crates/braid-pty/src/lib.rs"],
+      "symbols": [
+        {
+          "file": "crates/braid-pty/src/session.rs",
+          "name": "PtyManager",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-pty/src/session.rs",
+          "name": "PtyManagerConfig",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-pty/src/session.rs",
+          "name": "PtyAttachment",
+          "kind": "struct",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "crates/braid-pty/src/coalescer.rs",
+        "crates/braid-pty/src/error.rs",
+        "crates/braid-pty/src/lib.rs",
+        "crates/braid-pty/src/session.rs",
+        "crates/braid-core/src/ports.rs"
+      ],
+      "tests": ["crates/braid-pty/tests/pty_session_and_backpressure_tests.rs"],
+      "depends_on": ["protocol", "core-runtime"],
+      "relations": [],
+      "owner_role": "backend",
+      "responsibility": "Runs repository Quick Actions in bounded terminal sessions, coalesces their output and retains a replay buffer after exit.",
+      "read_scope": [
+        "crates/braid-core/src/ports.rs",
+        "crates/braid-pty/src/coalescer.rs",
+        "crates/braid-pty/src/error.rs",
+        "crates/braid-pty/src/lib.rs",
+        "crates/braid-pty/src/session.rs",
+        "crates/braid-pty/tests/pty_session_and_backpressure_tests.rs"
+      ],
+      "shared_entry": false
+    },
+    {
       "id": "server",
       "name": "Axum control and data plane",
-      "aliases": ["server", "braid-server", "ws-rpc", "http-api", "pairing", "cswsh"],
+      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api"],
       "module_root": "server",
       "entries": ["crates/braid-server/src/lib.rs"],
       "symbols": [
@@ -367,30 +513,40 @@
         }
       ],
       "related_files": [
+        "crates/braid-server/src/api_attachments.rs",
         "crates/braid-server/src/api_auth.rs",
         "crates/braid-server/src/api_blobs.rs",
+        "crates/braid-server/src/api_git.rs",
         "crates/braid-server/src/api_health.rs",
         "crates/braid-server/src/api_projects.rs",
         "crates/braid-server/src/config.rs",
         "crates/braid-server/src/router.rs",
         "crates/braid-server/src/state.rs",
+        "crates/braid-server/src/ws_pty.rs",
         "crates/braid-server/src/ws_rpc.rs"
       ],
-      "tests": ["crates/braid-server/tests/server_ws_and_auth_tests.rs"],
-      "depends_on": ["protocol", "core-runtime", "adapters"],
+      "tests": [
+        "crates/braid-server/tests/server_pty_diff_attachments_tests.rs",
+        "crates/braid-server/tests/server_ws_and_auth_tests.rs"
+      ],
+      "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Serves the wire protocol without owning state, and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
+      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff and attachment channels, and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
       "read_scope": [
+        "crates/braid-server/src/api_attachments.rs",
         "crates/braid-server/src/api_auth.rs",
         "crates/braid-server/src/api_blobs.rs",
+        "crates/braid-server/src/api_git.rs",
         "crates/braid-server/src/api_health.rs",
         "crates/braid-server/src/api_projects.rs",
         "crates/braid-server/src/config.rs",
         "crates/braid-server/src/lib.rs",
         "crates/braid-server/src/router.rs",
         "crates/braid-server/src/state.rs",
+        "crates/braid-server/src/ws_pty.rs",
         "crates/braid-server/src/ws_rpc.rs",
+        "crates/braid-server/tests/server_pty_diff_attachments_tests.rs",
         "crates/braid-server/tests/server_ws_and_auth_tests.rs"
       ],
       "shared_entry": false
@@ -407,7 +563,7 @@
         "crates/braid-cli/src/secret_file.rs"
       ],
       "tests": ["crates/braid-cli/tests/cli_serve_and_crash_recovery_tests.rs"],
-      "depends_on": ["protocol", "core-runtime", "adapters", "server"],
+      "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal", "server"],
       "relations": [],
       "owner_role": "backend",
       "responsibility": "Serves the host without a window and mints or revokes device credentials from the same data directory.",
@@ -467,10 +623,10 @@
         "src-tauri/tauri.conf.json"
       ],
       "tests": ["src-tauri/tests/ipc_and_embedded_host_tests.rs"],
-      "depends_on": ["protocol", "core-runtime", "adapters", "server"],
+      "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal", "server"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, loads the built workbench and exposes only native window, dialog and tray commands.",
+      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, guards exit while a turn or terminal is live, loads the built workbench and exposes only native window, dialog and tray commands.",
       "read_scope": [
         "src-tauri/build.rs",
         "src-tauri/capabilities/default.json",
@@ -487,7 +643,7 @@
     {
       "id": "client-runtime",
       "name": "Frontend host state and transports",
-      "aliases": ["client-runtime", "frontend-runtime", "store", "rpc-client", "http-client"],
+      "aliases": ["client-runtime", "frontend-runtime", "store", "rpc-client", "http-client", "pty-client"],
       "module_root": "client-runtime",
       "entries": ["packages/client-runtime/src/index.ts"],
       "symbols": [
@@ -510,6 +666,12 @@
           "visibility": "public"
         },
         {
+          "file": "packages/client-runtime/src/pty-client.ts",
+          "name": "PtyClient",
+          "kind": "class",
+          "visibility": "public"
+        },
+        {
           "file": "packages/client-runtime/src/queries.ts",
           "name": "projectKeys",
           "kind": "variable",
@@ -518,6 +680,7 @@
       ],
       "related_files": [
         "packages/client-runtime/src/http-client.ts",
+        "packages/client-runtime/src/pty-client.ts",
         "packages/client-runtime/src/queries.ts",
         "packages/client-runtime/src/rpc-client.ts",
         "packages/client-runtime/src/store.ts"
@@ -526,10 +689,11 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Keeps per-host state isolated, applies committed events in sequence and resynchronises gaps without importing React or Tauri.",
+      "responsibility": "Keeps per-host state isolated, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
       "read_scope": [
         "packages/client-runtime/src/http-client.ts",
         "packages/client-runtime/src/index.ts",
+        "packages/client-runtime/src/pty-client.ts",
         "packages/client-runtime/src/queries.ts",
         "packages/client-runtime/src/rpc-client.ts",
         "packages/client-runtime/src/store.ts",
@@ -540,7 +704,7 @@
     {
       "id": "workbench-ui",
       "name": "React workbench and platform boundary",
-      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog"],
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips"],
       "module_root": "workbench-ui",
       "entries": ["src/main.tsx"],
       "symbols": [
@@ -561,40 +725,80 @@
           "name": "Platform",
           "kind": "interface",
           "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/VirtualTimeline.tsx",
+          "name": "VirtualTimeline",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/review/ReviewDrawer.tsx",
+          "name": "ReviewDrawer",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
+        "src/__tests__/review-and-queue.test.tsx",
+        "src/__tests__/setup.ts",
         "src/app/App.tsx",
         "src/app/providers.tsx",
+        "src/components/agentic/attachment-chip.tsx",
         "src/components/ui/checkbox.tsx",
         "src/components/ui/dialog.tsx",
         "src/features/host-status/HostHeader.tsx",
         "src/features/pairing/PairDialog.tsx",
         "src/features/projects/ProjectSidebar.tsx",
+        "src/features/review/DiffViewer.tsx",
+        "src/features/review/QuickActionsPanel.tsx",
+        "src/features/review/ReviewDrawer.tsx",
+        "src/features/review/TerminalPane.tsx",
+        "src/features/review/diff-highlighter.worker.ts",
+        "src/features/review/index.ts",
         "src/features/thread/Composer.tsx",
+        "src/features/thread/QueueBar.tsx",
+        "src/features/thread/ThreadListColumn.tsx",
         "src/features/thread/ThreadWorkspace.tsx",
+        "src/features/thread/VirtualTimeline.tsx",
         "src/platform/index.ts",
         "src/platform/tauri-adapter.ts",
         "src/platform/types.ts",
         "src/platform/web-adapter.ts"
       ],
-      "tests": ["scripts/verify-browser-e2e.js", "src/__tests__/app-flow.test.tsx"],
+      "tests": [
+        "scripts/verify-browser-e2e.js",
+        "src/__tests__/app-flow.test.tsx",
+        "src/__tests__/review-and-queue.test.tsx"
+      ],
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders projects, threads, streaming turns and approval cards, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar and the review drawer, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
+        "src/__tests__/review-and-queue.test.tsx",
+        "src/__tests__/setup.ts",
         "src/app/App.tsx",
         "src/app/providers.tsx",
+        "src/components/agentic/attachment-chip.tsx",
         "src/components/ui/checkbox.tsx",
         "src/components/ui/dialog.tsx",
         "src/features/host-status/HostHeader.tsx",
         "src/features/pairing/PairDialog.tsx",
         "src/features/projects/ProjectSidebar.tsx",
+        "src/features/review/DiffViewer.tsx",
+        "src/features/review/QuickActionsPanel.tsx",
+        "src/features/review/ReviewDrawer.tsx",
+        "src/features/review/TerminalPane.tsx",
+        "src/features/review/diff-highlighter.worker.ts",
+        "src/features/review/index.ts",
         "src/features/thread/Composer.tsx",
+        "src/features/thread/QueueBar.tsx",
+        "src/features/thread/ThreadListColumn.tsx",
         "src/features/thread/ThreadWorkspace.tsx",
+        "src/features/thread/VirtualTimeline.tsx",
         "src/main.tsx",
         "src/platform/index.ts",
         "src/platform/tauri-adapter.ts",

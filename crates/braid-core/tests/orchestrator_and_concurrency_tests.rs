@@ -29,6 +29,7 @@ use braid_protocol::rpc::{
     ThreadCreateParams,
 };
 use serde_json::{Value, json};
+use sqlx::Row;
 use tokio::sync::mpsc;
 
 fn config(dir: &Path) -> StorageConfig {
@@ -135,6 +136,7 @@ async fn create_thread(
                 reasoning_effort: None,
                 permission_mode: permission,
                 interaction_mode: interaction,
+                workspace_mode: None,
             }),
         ))
         .await
@@ -819,6 +821,7 @@ async fn duplicate_command_id_emits_once() {
             reasoning_effort: None,
             permission_mode: PermissionMode::Supervised,
             interaction_mode: InteractionMode::Normal,
+            workspace_mode: None,
         }),
     );
     let first = rig
@@ -2075,8 +2078,8 @@ impl ProviderAdapter for RecordingProvider {
         self.inner.fork_session(session_id).await
     }
 
-    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
-        self.inner.rewind(session_id, checkpoint_id).await
+    async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
+        self.inner.rewind(session_id, num_turns).await
     }
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
@@ -2625,8 +2628,8 @@ impl ProviderAdapter for DrivingProvider {
         self.inner.fork_session(session_id).await
     }
 
-    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
-        self.inner.rewind(session_id, checkpoint_id).await
+    async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
+        self.inner.rewind(session_id, num_turns).await
     }
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
@@ -3398,4 +3401,5116 @@ async fn completed_overflow_turn_persists_trailing_window_and_full_blob() {
         "the persisted digest must address the complete original answer"
     );
     rig.handle.shutdown().await;
+}
+
+// Slice B1: workspace lifecycle, non-active guardrails, filtered watcher fan-out and queue
+// manipulation, exercised through the public command/result surface and event bus.
+mod slice_b1 {
+    use super::*;
+    use async_trait::async_trait;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    use braid_core::ports::{
+        CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
+        GitWorkspacePort, PortError, QuickActionRunnerPort, QuickActionSpawnRequest,
+        WorkspaceWatcherPort, WorktreeCheckout, WorktreeMergeOutcome, WorktreeMergeRequest,
+        WorktreeRequest,
+    };
+    use braid_core::runtime::RuntimePorts;
+    use braid_core::runtime::event_bus::thread_stream_id;
+    use braid_core::storage::ActionApprovalRecord;
+    use braid_protocol::domain::{
+        ActionApprovalStatus, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
+        RestoreMode, Turn, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
+        WorkspaceMode, WorkspaceStatus,
+    };
+    use braid_protocol::error::ErrorCode;
+    use braid_protocol::rpc::EventEnvelope;
+    use tokio::sync::broadcast;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum MergeBehavior {
+        #[default]
+        Success,
+        Dirty,
+        Conflict,
+        NotFound,
+        InvalidState,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum RemoveBehavior {
+        #[default]
+        Success,
+        Dirty,
+    }
+
+    #[derive(Clone, Default)]
+    struct PortCalls {
+        watched: Vec<(String, PathBuf)>,
+        unwatched: Vec<String>,
+        touched: Vec<String>,
+        merged: Vec<WorktreeMergeRequest>,
+        removed: Vec<(String, PathBuf, bool)>,
+        worktrees: Vec<WorktreeRequest>,
+        spawned: Vec<QuickActionSpawnRequest>,
+        closed: Vec<String>,
+        purged: Vec<String>,
+        running: HashSet<String>,
+        exited: HashSet<String>,
+    }
+
+    #[derive(Default)]
+    struct FakePorts {
+        calls: Arc<Mutex<PortCalls>>,
+        merge_behavior: Arc<Mutex<MergeBehavior>>,
+        remove_behavior: Arc<Mutex<RemoveBehavior>>,
+        b2: Arc<Mutex<B2Calls>>,
+        b2_behavior: Arc<Mutex<B2Behavior>>,
+        b2_storage: Arc<Mutex<Option<Storage>>>,
+    }
+
+    impl FakePorts {
+        fn set_merge(&self, behavior: MergeBehavior) {
+            *self.merge_behavior.lock().unwrap() = behavior;
+        }
+        fn set_remove(&self, behavior: RemoveBehavior) {
+            *self.remove_behavior.lock().unwrap() = behavior;
+        }
+        fn set_running(&self, workspace_id: &str) {
+            self.calls
+                .lock()
+                .unwrap()
+                .running
+                .insert(workspace_id.to_owned());
+        }
+        fn set_exited(&self, workspace_id: &str) {
+            self.calls
+                .lock()
+                .unwrap()
+                .exited
+                .insert(workspace_id.to_owned());
+        }
+        fn calls(&self) -> PortCalls {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl GitWorkspacePort for FakePorts {
+        async fn create_worktree(
+            &self,
+            request: WorktreeRequest,
+        ) -> Result<WorktreeCheckout, PortError> {
+            self.calls.lock().unwrap().worktrees.push(request.clone());
+            Ok(WorktreeCheckout {
+                branch_name: request.branch_prefix,
+                worktree_path: request.repository_root.join("worktree"),
+            })
+        }
+
+        async fn remove_worktree(
+            &self,
+            project_id: &str,
+            worktree_path: &Path,
+            force: bool,
+        ) -> Result<(), PortError> {
+            self.calls.lock().unwrap().removed.push((
+                project_id.to_owned(),
+                worktree_path.to_path_buf(),
+                force,
+            ));
+            if *self.remove_behavior.lock().unwrap() == RemoveBehavior::Dirty {
+                return Err(PortError::new(ErrorCode::DirtyWorktree, "dirty source"));
+            }
+            Ok(())
+        }
+
+        async fn merge_worktree(
+            &self,
+            request: WorktreeMergeRequest,
+        ) -> Result<WorktreeMergeOutcome, PortError> {
+            self.calls.lock().unwrap().merged.push(request);
+            match *self.merge_behavior.lock().unwrap() {
+                MergeBehavior::Success => Ok(WorktreeMergeOutcome {
+                    merged_commit_sha: "merge-sha".to_owned(),
+                }),
+                MergeBehavior::Dirty => {
+                    Err(PortError::new(ErrorCode::DirtyWorktree, "dirty source"))
+                }
+                MergeBehavior::Conflict => Err(PortError::new(
+                    ErrorCode::WorktreeConflict,
+                    "merge conflict",
+                )),
+                MergeBehavior::NotFound => Err(PortError::not_found("missing branch")),
+                MergeBehavior::InvalidState => Err(PortError::invalid_state("wrong main checkout")),
+            }
+        }
+
+        async fn create_checkpoint(
+            &self,
+            request: CheckpointRequest,
+        ) -> Result<braid_core::ports::CheckpointSnapshot, PortError> {
+            self.b2.lock().unwrap().created.push(request);
+            Ok(braid_core::ports::CheckpointSnapshot {
+                git_ref: "refs/braid/checkpoints/test".to_owned(),
+                commit_sha: "checkpoint-sha".to_owned(),
+                skipped_files: self.b2_behavior.lock().unwrap().skipped.clone(),
+            })
+        }
+
+        async fn restore_checkpoint(
+            &self,
+            request: CheckpointRestoreRequest,
+        ) -> Result<CheckpointRestoreOutcome, PortError> {
+            self.b2.lock().unwrap().restored.push(request);
+            Ok(self
+                .b2_behavior
+                .lock()
+                .unwrap()
+                .restore_outcome
+                .clone()
+                .unwrap_or_default())
+        }
+
+        async fn delete_checkpoint(&self, request: CheckpointDeletion) -> Result<(), PortError> {
+            if self.b2_behavior.lock().unwrap().delete_fails {
+                return Err(PortError::new(
+                    ErrorCode::Internal,
+                    "checkpoint ref deletion failed",
+                ));
+            }
+            let checkpoint_id = request
+                .git_ref
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let maybe_storage = self.b2_storage.lock().unwrap().clone();
+            let row_present = match maybe_storage {
+                Some(storage) => storage
+                    .get_checkpoint(&checkpoint_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some(),
+                None => true,
+            };
+            self.b2.lock().unwrap().deleted.push((request, row_present));
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceWatcherPort for FakePorts {
+        async fn watch(&self, workspace_id: &str, path: &Path) -> Result<(), PortError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .watched
+                .push((workspace_id.to_owned(), path.to_path_buf()));
+            Ok(())
+        }
+
+        async fn unwatch(&self, workspace_id: &str) -> Result<(), PortError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .unwatched
+                .push(workspace_id.to_owned());
+            Ok(())
+        }
+
+        async fn touch(&self, workspace_id: &str) -> Result<(), PortError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .touched
+                .push(workspace_id.to_owned());
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl QuickActionRunnerPort for FakePorts {
+        async fn spawn_action(
+            &self,
+            request: QuickActionSpawnRequest,
+        ) -> Result<String, PortError> {
+            self.calls.lock().unwrap().spawned.push(request);
+            Ok("pty-session-1".to_owned())
+        }
+
+        async fn close_session(&self, session_id: &str) -> Result<(), PortError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .closed
+                .push(session_id.to_owned());
+            Ok(())
+        }
+
+        async fn has_running_pty(&self, workspace_id: &str) -> Result<bool, PortError> {
+            Ok(self.calls.lock().unwrap().running.contains(workspace_id))
+        }
+
+        async fn purge_exited_for_workspace(&self, workspace_id: &str) -> Result<(), PortError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .purged
+                .push(workspace_id.to_owned());
+            Ok(())
+        }
+    }
+
+    struct PortsRig {
+        _dir: tempfile::TempDir,
+        storage: Storage,
+        blobs: BlobStore,
+        handle: RuntimeHandle,
+        provider: Arc<MockProvider>,
+        ports: Arc<FakePorts>,
+        pid: String,
+        main_ws: String,
+        wt_ws: String,
+        tid: String,
+    }
+
+    impl PortsRig {
+        async fn new(capabilities: ProviderCapabilities, script: Option<MockTurnScript>) -> Self {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let storage = open_storage(dir.path()).await;
+            let blobs = BlobStore::new(dir.path().join("blobs"));
+            let provider = Arc::new(MockProvider::new("codex", capabilities));
+            if let Some(script) = script {
+                provider.queue_turn(script);
+            }
+            let registry: Arc<dyn ProviderRegistry> =
+                Arc::new(MockRegistry::new(vec![provider.clone()]));
+            let ports = Arc::new(FakePorts::default());
+            let handle = Runtime::spawn_with_ports(
+                storage.clone(),
+                registry,
+                blobs.clone(),
+                RuntimeConfig::default(),
+                RuntimePorts {
+                    git: ports.clone() as Arc<dyn GitWorkspacePort>,
+                    watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+                    quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+                },
+            )
+            .await
+            .expect("runtime should spawn with injected ports");
+            let pid = project(&storage).await;
+            let main_ws = storage
+                .list_workspaces(&pid)
+                .await
+                .expect("workspaces")
+                .into_iter()
+                .find(|workspace| workspace.kind == WorkspaceKind::Main)
+                .expect("main workspace")
+                .workspace_id;
+            let wt_ws = "ws-worktree".to_owned();
+            storage
+                .execute_write(&format!(
+                    "INSERT INTO proj_workspaces \
+                     (workspace_id, project_id, kind, status, branch_name, worktree_path, \
+                      created_at, updated_at, base_branch) VALUES \
+                     ('{wt_ws}', '{pid}', 'worktree', 'active', 'braid/demo-12345678', '{}', {}, {}, 'main')",
+                    dir.path().join("worktree").to_string_lossy(),
+                    now_ms(),
+                    now_ms()
+                ))
+                .await
+                .expect("insert worktree workspace");
+            let tid = create_thread(
+                &handle,
+                "thread-create-main",
+                &pid,
+                "codex",
+                PermissionMode::Supervised,
+                InteractionMode::Normal,
+            )
+            .await;
+            Self {
+                _dir: dir,
+                storage,
+                blobs,
+                handle,
+                provider,
+                ports,
+                pid,
+                main_ws,
+                wt_ws,
+                tid,
+            }
+        }
+
+        async fn submit(&self, id: &str, command: Command) -> CommandResponse {
+            self.handle
+                .submit(envelope(id, command))
+                .await
+                .expect("submit")
+        }
+
+        fn merge(&self, branch: Option<&str>) -> Command {
+            Command::WorkspaceMerge {
+                project_id: self.pid.clone(),
+                workspace_id: self.wt_ws.clone(),
+                merge_target_branch: branch.map(str::to_owned),
+            }
+        }
+
+        fn clean(&self, force: bool) -> Command {
+            Command::WorkspaceClean {
+                project_id: self.pid.clone(),
+                workspace_id: self.wt_ws.clone(),
+                force,
+            }
+        }
+
+        async fn edit(
+            &self,
+            id: &str,
+            turn_id: &str,
+            text: &str,
+            attachments: Vec<String>,
+        ) -> CommandResponse {
+            self.submit(
+                id,
+                Command::QueuedTurnEdit {
+                    thread_id: self.tid.clone(),
+                    turn_id: turn_id.to_owned(),
+                    message: UserMessage {
+                        text: text.to_owned(),
+                        attachments,
+                    },
+                },
+            )
+            .await
+        }
+
+        async fn reorder(&self, id: &str, ids: Vec<String>) -> CommandResponse {
+            self.submit(
+                id,
+                Command::QueuedTurnReorder {
+                    thread_id: self.tid.clone(),
+                    ordered_turn_ids: ids,
+                },
+            )
+            .await
+        }
+    }
+
+    fn gated_hold() -> MockTurnScript {
+        MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }
+    }
+
+    fn assert_code(response: &CommandResponse, expected: ErrorCode) {
+        assert_eq!(
+            response.status,
+            CommandStatus::Rejected,
+            "unexpected response: {response:?}"
+        );
+        assert_eq!(
+            response.error.as_ref().expect("structured error").code,
+            expected
+        );
+    }
+
+    async fn add_thread(storage: &Storage, project_id: &str, workspace_id: &str, thread_id: &str) {
+        sqlx::query(
+            "INSERT INTO proj_threads \
+             (thread_id, project_id, workspace_id, title, status, provider, model, \
+              permission_mode, interaction_mode, queue_held, last_event_seq, updated_at) \
+             VALUES (?, ?, ?, 'Thread', 'idle', 'codex', 'model-a', 'supervised', 'normal', 0, 0, ?)",
+        )
+        .bind(thread_id)
+        .bind(project_id)
+        .bind(workspace_id)
+        .bind(now_ms())
+        .execute(storage.write_pool())
+        .await
+        .expect("insert thread");
+    }
+
+    async fn set_workspace_status(storage: &Storage, workspace_id: &str, status: WorkspaceStatus) {
+        sqlx::query("UPDATE proj_workspaces SET status = ? WHERE workspace_id = ?")
+            .bind(status.as_str())
+            .bind(workspace_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("set workspace status");
+    }
+
+    // Test fixture mirrors the persisted turn-row columns; bundling them would churn dozens of call sites.
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_turn(
+        storage: &Storage,
+        thread_id: &str,
+        turn_id: &str,
+        ordinal: i64,
+        status: TurnStatus,
+        queue_position: Option<u32>,
+        staged: Option<&str>,
+        text: &str,
+        attachments: &[String],
+    ) {
+        let message = serde_json::to_string(&UserMessage {
+            text: text.to_owned(),
+            attachments: attachments.to_vec(),
+        })
+        .expect("message json");
+        sqlx::query(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, queue_position, steer_when_ready_turn_id, \
+              provider, model, user_message_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(turn_id)
+        .bind(thread_id)
+        .bind(ordinal)
+        .bind(status.as_str())
+        .bind(queue_position.map(i64::from))
+        .bind(staged)
+        .bind("codex")
+        .bind("model-a")
+        .bind(message)
+        .bind(now_ms())
+        .execute(storage.write_pool())
+        .await
+        .expect("insert turn");
+    }
+
+    async fn set_turn_status(storage: &Storage, turn_id: &str, status: TurnStatus) {
+        sqlx::query("UPDATE proj_turns SET status = ? WHERE turn_id = ?")
+            .bind(status.as_str())
+            .bind(turn_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("set turn status");
+    }
+
+    async fn set_queue_held(storage: &Storage, thread_id: &str, held: bool) {
+        sqlx::query("UPDATE proj_threads SET queue_held = ? WHERE thread_id = ?")
+            .bind(i64::from(held))
+            .bind(thread_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("set queue_held");
+    }
+
+    async fn add_approval(storage: &Storage, id: &str, project_id: &str, workspace_id: &str) {
+        let record = ActionApprovalRecord {
+            approval_id: id.to_owned(),
+            project_id: project_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            thread_id: None,
+            action_id: "fmt".to_owned(),
+            canonical_commands_json: "[]".to_owned(),
+            command_sha256: format!("sha-{id}"),
+            status: ActionApprovalStatus::Pending,
+            outcome: None,
+            created_at: now_ms(),
+            resolved_at: None,
+        };
+        storage
+            .insert_action_approval(&record)
+            .await
+            .expect("insert approval");
+    }
+
+    async fn add_attachment(rig: &PortsRig, thread_id: &str, id: &str) {
+        let sha = rig.blobs.put(b"attachment bytes").await.expect("blob");
+        rig.storage
+            .insert_attachment(
+                id,
+                Some(thread_id),
+                &sha,
+                "note.txt",
+                "text/plain",
+                15,
+                now_ms(),
+            )
+            .await
+            .expect("insert attachment");
+    }
+
+    async fn wait_status(storage: &Storage, turn_id: &str, expected: TurnStatus) -> bool {
+        let storage = storage.clone();
+        let turn_id = turn_id.to_owned();
+        wait_until(move || {
+            let storage = storage.clone();
+            let id = turn_id.clone();
+            async move { turn_status(&storage, &id).await == Some(expected) }
+        })
+        .await
+    }
+
+    async fn recv_event(
+        rx: &mut broadcast::Receiver<EventEnvelope>,
+        matches: impl Fn(&EventEnvelope) -> bool,
+    ) -> EventEnvelope {
+        for _ in 0..200 {
+            if let Ok(Ok(envelope)) =
+                tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
+                && matches(&envelope)
+            {
+                return envelope;
+            }
+        }
+        panic!("expected event was not broadcast");
+    }
+
+    // REQ-001 / AC-001: the orchestrator passes the persisted thread id and raw title to Git and
+    // stores the branch the Git port actually returned.
+    #[tokio::test]
+    async fn b1_worktree_thread_create_passes_thread_id_title_and_persists_branch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("repo-root");
+        std::fs::create_dir_all(&root).expect("usable project root");
+        let storage = open_storage(dir.path()).await;
+        let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+        let ports = Arc::new(FakePorts::default());
+        let handle = Runtime::spawn_with_ports(
+            storage.clone(),
+            registry,
+            BlobStore::new(dir.path().join("blobs")),
+            RuntimeConfig::default(),
+            RuntimePorts {
+                git: ports.clone() as Arc<dyn GitWorkspacePort>,
+                watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+                quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            },
+        )
+        .await
+        .expect("runtime with injected ports");
+        let pid = storage
+            .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+            .await
+            .expect("project")
+            .project_id;
+        let response = handle
+            .submit(envelope(
+                "create-worktree-thread",
+                Command::ThreadCreate(ThreadCreateParams {
+                    project_id: pid.clone(),
+                    title: "Review the branch".to_owned(),
+                    provider: "codex".to_owned(),
+                    model: "model-a".to_owned(),
+                    reasoning_effort: None,
+                    permission_mode: PermissionMode::Supervised,
+                    interaction_mode: InteractionMode::Normal,
+                    workspace_mode: Some(WorkspaceMode::Worktree),
+                }),
+            ))
+            .await
+            .expect("submit thread create");
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let tid = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let created = ports.calls().worktrees;
+        assert_eq!(created.len(), 1, "exactly one worktree must be requested");
+        assert_eq!(
+            created[0].thread_id, tid,
+            "the Git port receives the persisted thread id"
+        );
+        assert_eq!(
+            created[0].branch_prefix, "Review the branch",
+            "the Git port receives the raw title without a braid/ prefix or short id"
+        );
+        let thread = storage
+            .get_thread(&tid)
+            .await
+            .expect("thread")
+            .expect("persisted thread");
+        let workspace = storage
+            .get_workspace(&thread.workspace_id)
+            .await
+            .expect("workspace")
+            .expect("persisted workspace");
+        assert_eq!(
+            workspace.branch_name, "Review the branch",
+            "the composed path persists exactly the branch returned by the Git port"
+        );
+        handle.shutdown().await;
+    }
+
+    // REQ-008 / AC-014: resolved attachments reach the provider on start and on a promoted steer.
+    #[tokio::test]
+    async fn b1_provider_receives_resolved_attachments_on_start_and_promoted_steer() {
+        let rig = PortsRig::new(caps(true, true, true), Some(gated_hold())).await;
+        add_attachment(&rig, &rig.tid, "start-att").await;
+        let first = rig
+            .submit(
+                "att-start",
+                Command::MessageSubmit(MessageSubmitParams {
+                    thread_id: rig.tid.clone(),
+                    message: UserMessage {
+                        text: "start".to_owned(),
+                        attachments: vec!["start-att".to_owned()],
+                    },
+                    dispatch_mode: DispatchMode::StartImmediately,
+                    delivery_intent: DeliveryIntent::Auto,
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                    interaction_mode: None,
+                }),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        rig.provider.release_start();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
+        assert!(
+            wait_until(|| {
+                let provider = rig.provider.clone();
+                async move { !provider.contexts().is_empty() }
+            })
+            .await,
+            "the provider must be started"
+        );
+        let context = rig
+            .provider
+            .contexts()
+            .into_iter()
+            .find(|context| context.turn_id == first_id)
+            .expect("start context");
+        assert_eq!(
+            context.resolved_attachments.len(),
+            1,
+            "start forwards the attachment"
+        );
+        let started = &context.resolved_attachments[0];
+        assert_eq!(started.filename, "note.txt");
+        assert_eq!(started.mime_type, "text/plain");
+        assert!(started.path.exists(), "the resolved blob is readable");
+
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "att-queued",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "queued",
+            &[],
+        )
+        .await;
+        add_attachment(&rig, &rig.tid, "steer-att").await;
+        sqlx::query("UPDATE proj_turns SET user_message_json = ? WHERE turn_id = 'att-queued'")
+            .bind(
+                serde_json::to_string(&UserMessage {
+                    text: "queued".to_owned(),
+                    attachments: vec!["steer-att".to_owned()],
+                })
+                .expect("json"),
+            )
+            .execute(rig.storage.write_pool())
+            .await
+            .expect("attach to queued turn");
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+        let promoted = rig
+            .submit(
+                "att-promote",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "att-queued".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(promoted.status, CommandStatus::Accepted, "{promoted:?}");
+        let steer = rig
+            .provider
+            .steer_inputs()
+            .into_iter()
+            .find(|input| input.text == "queued")
+            .expect("steer input");
+        assert_eq!(
+            steer.resolved_attachments.len(),
+            1,
+            "steer forwards the attachment"
+        );
+        assert_eq!(steer.resolved_attachments[0].filename, "note.txt");
+        assert_eq!(steer.resolved_attachments[0].mime_type, "text/plain");
+        assert!(
+            steer.resolved_attachments[0].path.exists(),
+            "the steered blob is readable"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: merge rejects missing, foreign and non-active/non-worktree workspaces.
+    #[tokio::test]
+    async fn b1_merge_rejects_missing_foreign_and_inactive_workspaces() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        assert_code(
+            &rig.submit(
+                "merge-missing",
+                Command::WorkspaceMerge {
+                    project_id: rig.pid.clone(),
+                    workspace_id: "ws-missing".to_owned(),
+                    merge_target_branch: None,
+                },
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        assert_code(
+            &rig.submit(
+                "merge-foreign",
+                Command::WorkspaceMerge {
+                    project_id: "foreign-project".to_owned(),
+                    workspace_id: rig.wt_ws.clone(),
+                    merge_target_branch: None,
+                },
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        assert_code(
+            &rig.submit(
+                "merge-main",
+                Command::WorkspaceMerge {
+                    project_id: rig.pid.clone(),
+                    workspace_id: rig.main_ws.clone(),
+                    merge_target_branch: None,
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Cleaned).await;
+        assert_code(
+            &rig.submit("merge-cleaned", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
+        assert!(
+            rig.ports.calls().merged.is_empty(),
+            "no Git merge may run for rejected requests"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: active or queued turns on either source worktree or main block a merge.
+    #[tokio::test]
+    async fn b1_merge_rejects_active_and_queued_turns_on_source_and_main() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let wt_tid = "thread-worktree";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
+        insert_turn(
+            &rig.storage,
+            wt_tid,
+            "turn-source-active",
+            1,
+            TurnStatus::Preparing,
+            None,
+            None,
+            "source",
+            &[],
+        )
+        .await;
+        assert_code(
+            &rig.submit("m-source-active", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
+
+        set_turn_status(&rig.storage, "turn-source-active", TurnStatus::Completed).await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "turn-main-active",
+            1,
+            TurnStatus::Running,
+            None,
+            None,
+            "main",
+            &[],
+        )
+        .await;
+        assert_code(
+            &rig.submit("m-main-active", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
+
+        set_turn_status(&rig.storage, "turn-main-active", TurnStatus::Completed).await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "turn-main-queued",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "main queued",
+            &[],
+        )
+        .await;
+        assert_code(
+            &rig.submit("m-main-queued", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
+
+        set_turn_status(&rig.storage, "turn-main-queued", TurnStatus::Completed).await;
+        insert_turn(
+            &rig.storage,
+            wt_tid,
+            "turn-source-queued",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "source queued",
+            &[],
+        )
+        .await;
+        assert_code(
+            &rig.submit("m-source-queued", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
+        assert!(rig.ports.calls().merged.is_empty());
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: a dirty source and anti-injection target branch names are rejected.
+    #[tokio::test]
+    async fn b1_merge_rejects_dirty_source_and_invalid_target_branch_names() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.set_merge(MergeBehavior::Dirty);
+        assert_code(
+            &rig.submit("m-dirty", rig.merge(Some("main"))).await,
+            ErrorCode::DirtyWorktree,
+        );
+        let merge_calls_after_dirty = rig.ports.calls().merged.len();
+        assert_eq!(
+            merge_calls_after_dirty, 1,
+            "dirty source must reach the Git merge port"
+        );
+        rig.ports.set_merge(MergeBehavior::Success);
+
+        for (index, branch) in ["", "-bad", "bad\nname", "a..b", "a\0b"]
+            .into_iter()
+            .enumerate()
+        {
+            let response = rig
+                .submit(&format!("m-bad-{index}"), rig.merge(Some(branch)))
+                .await;
+            assert_code(&response, ErrorCode::ValidationFailed);
+        }
+        assert_eq!(
+            rig.ports.calls().merged.len(),
+            merge_calls_after_dirty,
+            "invalid branch names must never reach the Git merge port",
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: Git-side target failures keep their wire error classification.
+    #[tokio::test]
+    async fn b1_merge_propagates_target_branch_and_conflict_failures() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        for (behavior, code) in [
+            (MergeBehavior::NotFound, ErrorCode::NotFound),
+            (MergeBehavior::InvalidState, ErrorCode::InvalidState),
+            (MergeBehavior::Dirty, ErrorCode::DirtyWorktree),
+            (MergeBehavior::Conflict, ErrorCode::WorktreeConflict),
+        ] {
+            rig.ports.set_merge(behavior);
+            let response = rig
+                .submit(&format!("m-{behavior:?}"), rig.merge(Some("release")))
+                .await;
+            assert_code(&response, code);
+        }
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: a successful merge returns the DTO, broadcasts and keeps the source active.
+    #[tokio::test]
+    async fn b1_merge_success_returns_result_broadcasts_and_keeps_source_active() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let mut events = rig.handle.events();
+        let response = rig.submit("m-ok", rig.merge(Some("release"))).await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: WorkspaceMergeResult =
+            serde_json::from_value(response.data).expect("merge result DTO");
+        assert_eq!(result.workspace.workspace_id, rig.wt_ws);
+        assert_eq!(result.target_branch, "release");
+        assert_eq!(result.merged_commit_sha, "merge-sha");
+        assert_eq!(result.workspace.status, WorkspaceStatus::Active);
+        assert!(
+            rig.ports
+                .calls()
+                .merged
+                .iter()
+                .any(|request| request.merge_target_branch == "release")
+        );
+        let stored = rig
+            .storage
+            .list_workspaces(&rig.pid)
+            .await
+            .expect("workspaces");
+        assert_eq!(
+            stored
+                .iter()
+                .find(|ws| ws.workspace_id == rig.wt_ws)
+                .expect("source")
+                .status,
+            WorkspaceStatus::Active
+        );
+        let envelope = recv_event(&mut events, |event| {
+            matches!(event.event, ServerEvent::WorkspaceUpdated { .. })
+        })
+        .await;
+        assert!(
+            matches!(envelope.event, ServerEvent::WorkspaceUpdated { workspace } if workspace.workspace_id == rig.wt_ws)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: clean rejects missing, foreign, main, inactive and busy workspaces.
+    #[tokio::test]
+    async fn b1_clean_rejects_missing_foreign_main_inactive_and_busy_workspaces() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        assert_code(
+            &rig.submit(
+                "c-missing",
+                Command::WorkspaceClean {
+                    project_id: rig.pid.clone(),
+                    workspace_id: "ws-missing".to_owned(),
+                    force: false,
+                },
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        assert_code(
+            &rig.submit(
+                "c-foreign",
+                Command::WorkspaceClean {
+                    project_id: "foreign-project".to_owned(),
+                    workspace_id: rig.wt_ws.clone(),
+                    force: false,
+                },
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        assert_code(
+            &rig.submit(
+                "c-main",
+                Command::WorkspaceClean {
+                    project_id: rig.pid.clone(),
+                    workspace_id: rig.main_ws.clone(),
+                    force: false,
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Cleaned).await;
+        assert_code(
+            &rig.submit("c-cleaned", rig.clean(false)).await,
+            ErrorCode::InvalidState,
+        );
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Active).await;
+
+        let wt_tid = "thread-worktree";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
+        insert_turn(
+            &rig.storage,
+            wt_tid,
+            "c-active",
+            1,
+            TurnStatus::WaitingApproval,
+            None,
+            None,
+            "active",
+            &[],
+        )
+        .await;
+        assert_code(
+            &rig.submit("c-active-turn", rig.clean(false)).await,
+            ErrorCode::InvalidState,
+        );
+        set_turn_status(&rig.storage, "c-active", TurnStatus::Completed).await;
+        insert_turn(
+            &rig.storage,
+            wt_tid,
+            "c-queued",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "queued",
+            &[],
+        )
+        .await;
+        assert_code(
+            &rig.submit("c-queued-turn", rig.clean(false)).await,
+            ErrorCode::InvalidState,
+        );
+        set_turn_status(&rig.storage, "c-queued", TurnStatus::Completed).await;
+
+        rig.ports.set_running(&rig.wt_ws);
+        assert_code(
+            &rig.submit("c-running-pty", rig.clean(false)).await,
+            ErrorCode::InvalidState,
+        );
+        assert!(rig.ports.calls().removed.is_empty());
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: dirty trees need force, while an exited replay buffer never blocks clean.
+    #[tokio::test]
+    async fn b1_clean_requires_force_and_exited_pty_does_not_block() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.set_remove(RemoveBehavior::Dirty);
+        assert_code(
+            &rig.submit("c-dirty", rig.clean(false)).await,
+            ErrorCode::DirtyWorktree,
+        );
+        let stored = rig
+            .storage
+            .list_workspaces(&rig.pid)
+            .await
+            .expect("workspaces");
+        assert_eq!(
+            stored
+                .iter()
+                .find(|ws| ws.workspace_id == rig.wt_ws)
+                .expect("worktree")
+                .status,
+            WorkspaceStatus::Active,
+            "rejected dirty clean must leave the workspace active"
+        );
+
+        rig.ports.set_remove(RemoveBehavior::Success);
+        rig.ports.set_exited(&rig.wt_ws);
+        let response = rig.submit("c-force", rig.clean(true)).await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: WorkspaceCleanResult =
+            serde_json::from_value(response.data).expect("clean result DTO");
+        assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
+        assert!(rig.ports.calls().removed.iter().any(|(_, _, force)| *force));
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: clean unwatches, purges, removes, cancels approvals and preserves history.
+    #[tokio::test]
+    async fn b1_clean_unwatches_purges_removes_cancels_and_preserves_threads() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let mut events = rig.handle.events();
+        let wt_tid = "thread-worktree";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
+        insert_turn(
+            &rig.storage,
+            wt_tid,
+            "c-history",
+            1,
+            TurnStatus::Completed,
+            None,
+            None,
+            "history",
+            &[],
+        )
+        .await;
+        add_approval(&rig.storage, "approval-a", &rig.pid, &rig.wt_ws).await;
+        add_approval(&rig.storage, "approval-b", &rig.pid, &rig.wt_ws).await;
+        add_approval(&rig.storage, "approval-other", &rig.pid, &rig.main_ws).await;
+        rig.ports.set_exited(&rig.wt_ws);
+
+        let response = rig.submit("c-success", rig.clean(false)).await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: WorkspaceCleanResult =
+            serde_json::from_value(response.data).expect("clean result DTO");
+        assert_eq!(result.workspace.workspace_id, rig.wt_ws);
+        assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
+        assert_eq!(result.cancelled_approval_ids.len(), 2);
+        assert!(
+            result
+                .cancelled_approval_ids
+                .contains(&"approval-a".to_owned())
+        );
+        assert!(
+            result
+                .cancelled_approval_ids
+                .contains(&"approval-b".to_owned())
+        );
+
+        let calls = rig.ports.calls();
+        assert!(calls.unwatched.contains(&rig.wt_ws));
+        assert!(calls.purged.contains(&rig.wt_ws));
+        assert!(
+            calls
+                .removed
+                .iter()
+                .any(|(project, _, force)| project == &rig.pid && !force)
+        );
+        assert!(calls.spawned.is_empty() && calls.closed.is_empty());
+        assert!(
+            rig.storage
+                .get_action_approval("approval-a")
+                .await
+                .expect("approval")
+                .expect("exists")
+                .status
+                == ActionApprovalStatus::Cancelled
+        );
+        assert!(
+            rig.storage
+                .get_action_approval("approval-other")
+                .await
+                .expect("approval")
+                .expect("exists")
+                .status
+                == ActionApprovalStatus::Pending
+        );
+        assert!(
+            rig.storage
+                .get_thread(wt_tid)
+                .await
+                .expect("thread")
+                .is_some()
+        );
+        assert!(
+            rig.storage
+                .get_turn("c-history")
+                .await
+                .expect("turn")
+                .is_some()
+        );
+
+        let updated = recv_event(&mut events, |event| {
+            matches!(event.event, ServerEvent::WorkspaceUpdated { .. })
+        })
+        .await;
+        assert!(
+            matches!(updated.event, ServerEvent::WorkspaceUpdated { workspace } if workspace.status == WorkspaceStatus::Cleaned)
+        );
+        let mut cancelled = 0;
+        while cancelled < 2 {
+            let event = recv_event(&mut events, |event| {
+                matches!(event.event, ServerEvent::ActionApprovalResolved { .. })
+            })
+            .await;
+            let value = serde_json::to_value(&event.event).expect("event json");
+            assert_eq!(value["approval"]["status"], "cancelled");
+            assert_eq!(value["workspace_id"], rig.wt_ws);
+            cancelled += 1;
+        }
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: non-active workspaces reject mutations but keep reads and conversation-only restore.
+    #[tokio::test]
+    async fn b1_non_active_workspace_guardrails_keep_read_and_conversation_paths() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let wt_tid = "thread-worktree";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
+        insert_turn(
+            &rig.storage,
+            wt_tid,
+            "g-queued",
+            1,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "queued",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            wt_tid,
+            "g-done",
+            2,
+            TurnStatus::Completed,
+            None,
+            None,
+            "done",
+            &[],
+        )
+        .await;
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Archived).await;
+
+        let submit = |id: &'static str, command: Command| rig.submit(id, command);
+        assert_code(
+            &submit(
+                "g-message",
+                Command::MessageSubmit(MessageSubmitParams {
+                    thread_id: wt_tid.to_owned(),
+                    message: UserMessage {
+                        text: "blocked".to_owned(),
+                        attachments: vec![],
+                    },
+                    dispatch_mode: DispatchMode::StartImmediately,
+                    delivery_intent: DeliveryIntent::Explicit,
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                    interaction_mode: None,
+                }),
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit(
+                "g-resume",
+                Command::QueueResume {
+                    thread_id: wt_tid.to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit(
+                "g-edit",
+                Command::QueuedTurnEdit {
+                    thread_id: wt_tid.to_owned(),
+                    turn_id: "g-queued".to_owned(),
+                    message: UserMessage {
+                        text: "blocked".to_owned(),
+                        attachments: vec![],
+                    },
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit(
+                "g-reorder",
+                Command::QueuedTurnReorder {
+                    thread_id: wt_tid.to_owned(),
+                    ordered_turn_ids: vec!["g-queued".to_owned()],
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit(
+                "g-promote",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: wt_tid.to_owned(),
+                    turn_id: "g-queued".to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit(
+                "g-quick",
+                Command::QuickActionRun {
+                    project_id: rig.pid.clone(),
+                    workspace_id: rig.wt_ws.clone(),
+                    thread_id: Some(wt_tid.to_owned()),
+                    action_id: "fmt".to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert!(
+            rig.ports.calls().spawned.is_empty(),
+            "guardrail must run before any PTY spawn"
+        );
+        assert_code(
+            &submit(
+                "g-files",
+                Command::CheckpointRestore {
+                    thread_id: wt_tid.to_owned(),
+                    target_turn_id: "g-done".to_owned(),
+                    restore_mode: RestoreMode::FilesAndConversation,
+                    checkpoint_id: None,
+                    confirm_skipped_files: false,
+                },
+            )
+            .await,
+            ErrorCode::RestoreBlocked,
+        );
+
+        assert!(
+            rig.handle.subscribe_thread(wt_tid, 0).await.is_ok(),
+            "history subscription must stay available"
+        );
+        let conversation = submit(
+            "g-conversation",
+            Command::CheckpointRestore {
+                thread_id: wt_tid.to_owned(),
+                target_turn_id: "g-done".to_owned(),
+                restore_mode: RestoreMode::ConversationOnly,
+                checkpoint_id: None,
+                confirm_skipped_files: false,
+            },
+        )
+        .await;
+        assert_eq!(conversation.status, CommandStatus::Accepted);
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-004 / AC-007: a workspace file change is transient, seq 0 and thread-scoped.
+    #[tokio::test]
+    async fn b1_workspace_files_changed_is_transient_and_thread_scoped() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let thread_a = "thread-ws-a";
+        let thread_b = "thread-ws-b";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread_a).await;
+        add_thread(&rig.storage, &rig.pid, &rig.main_ws, thread_b).await;
+        let mut subscription_a = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread_a, 0)
+            .await
+            .expect("subscribe a");
+        let mut subscription_b = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread_b, 0)
+            .await
+            .expect("subscribe b");
+        let before = rig
+            .storage
+            .read_scalar_i64("SELECT COUNT(*) FROM events")
+            .await
+            .expect("count");
+
+        rig.handle
+            .bus()
+            .publish_workspace_files_changed(&rig.wt_ws, &[thread_a.to_owned()]);
+
+        let envelope = recv_event(&mut subscription_a.rx, |event| {
+            matches!(event.event, ServerEvent::WorkspaceFilesChanged { .. })
+        })
+        .await;
+        assert_eq!(envelope.seq, 0);
+        assert_eq!(envelope.stream_id, thread_stream_id(thread_a));
+        assert!(
+            matches!(&envelope.event, ServerEvent::WorkspaceFilesChanged { workspace_id } if workspace_id == &rig.wt_ws)
+        );
+        assert!(subscription_a.should_deliver(&envelope));
+        if let Ok(frame) = subscription_b.rx.try_recv() {
+            assert!(
+                !subscription_b.should_deliver(&frame),
+                "unrelated thread must reject the shared frame"
+            );
+            if matches!(&frame.event, ServerEvent::WorkspaceFilesChanged { .. }) {
+                assert_eq!(
+                    frame.stream_id,
+                    thread_stream_id(thread_a),
+                    "shared frame belongs to A"
+                );
+            }
+        }
+        let after = rig
+            .storage
+            .read_scalar_i64("SELECT COUNT(*) FROM events")
+            .await
+            .expect("count");
+        assert_eq!(after, before, "transient event must not be persisted");
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-015: queued edits update text and validated attachments with strict guards.
+    #[tokio::test]
+    async fn b1_queued_turn_edit_updates_text_and_attachments_and_rejects_invalid() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let other_tid = "thread-other";
+        add_thread(&rig.storage, &rig.pid, &rig.main_ws, other_tid).await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "e-queued",
+            1,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "old",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "e-staged",
+            2,
+            TurnStatus::Queued,
+            Some(2),
+            Some("e-queued"),
+            "staged",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "e-done",
+            3,
+            TurnStatus::Completed,
+            None,
+            None,
+            "done",
+            &[],
+        )
+        .await;
+        add_attachment(&rig, &rig.tid, "att-own").await;
+        add_attachment(&rig, other_tid, "att-foreign").await;
+
+        let response = rig
+            .edit("e-ok", "e-queued", "new text", vec!["att-own".to_owned()])
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let turn: Turn = serde_json::from_value(response.data).expect("turn DTO");
+        assert_eq!(turn.user_message.text, "new text");
+        assert_eq!(turn.user_message.attachments, vec!["att-own".to_owned()]);
+        assert_eq!(turn.status, TurnStatus::Queued);
+        assert_code(
+            &rig.edit("e-empty", "e-queued", "   ", vec![]).await,
+            ErrorCode::ValidationFailed,
+        );
+        assert_eq!(
+            rig.edit("e-non-queued", "e-done", "text", vec![])
+                .await
+                .status,
+            CommandStatus::Rejected
+        );
+        assert_code(
+            &rig.edit("e-staged", "e-staged", "text", vec![]).await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &rig.edit(
+                "e-foreign",
+                "e-queued",
+                "text",
+                vec!["att-foreign".to_owned()],
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-015: reorder accepts exact permutations, rewrites dense positions, rejects bad sets.
+    #[tokio::test]
+    async fn b1_queued_turn_reorder_permutes_and_rejects_bad_sets() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        for (index, name) in ["r-1", "r-2", "r-3"].iter().enumerate() {
+            insert_turn(
+                &rig.storage,
+                &rig.tid,
+                name,
+                index as i64 + 1,
+                TurnStatus::Queued,
+                Some(index as u32 + 1),
+                None,
+                name,
+                &[],
+            )
+            .await;
+        }
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "r-staged",
+            4,
+            TurnStatus::Queued,
+            Some(4),
+            Some("r-1"),
+            "staged",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "r-done",
+            5,
+            TurnStatus::Completed,
+            None,
+            None,
+            "done",
+            &[],
+        )
+        .await;
+        let response = rig
+            .reorder(
+                "r-ok",
+                vec!["r-3".to_owned(), "r-1".to_owned(), "r-2".to_owned()],
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: QueueReorderResult =
+            serde_json::from_value(response.data).expect("reorder result DTO");
+        assert_eq!(result.thread_id, rig.tid);
+        assert_eq!(
+            result
+                .queued_turns
+                .iter()
+                .map(|turn| turn.turn_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r-3", "r-1", "r-2"]
+        );
+        assert_eq!(
+            result
+                .queued_turns
+                .iter()
+                .map(|turn| turn.queue_position)
+                .collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(3)]
+        );
+        for (index, ids) in [
+            vec!["r-1", "r-1", "r-2"],
+            vec!["r-1", "r-2"],
+            vec!["r-1", "r-2", "missing"],
+            vec!["r-1", "r-2", "r-staged"],
+            vec!["r-1", "r-2", "r-done"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = rig
+                .reorder(
+                    &format!("r-bad-{index}"),
+                    ids.into_iter().map(str::to_owned).collect(),
+                )
+                .await;
+            assert_eq!(
+                response.status,
+                CommandStatus::Rejected,
+                "bad set: {response:?}"
+            );
+        }
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: promotion rejects non-queued and staged turns before dispatch.
+    #[tokio::test]
+    async fn b1_promote_rejects_non_queued_and_staged_turns() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "p-staged",
+            1,
+            TurnStatus::Queued,
+            Some(1),
+            Some("anchor"),
+            "staged",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "p-done",
+            2,
+            TurnStatus::Completed,
+            None,
+            None,
+            "done",
+            &[],
+        )
+        .await;
+        for (id, turn_id) in [("p-staged-id", "p-staged"), ("p-done-id", "p-done")] {
+            let response = rig
+                .submit(
+                    id,
+                    Command::QueuedTurnPromoteToSteer {
+                        thread_id: rig.tid.clone(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                )
+                .await;
+            assert_code(&response, ErrorCode::InvalidState);
+        }
+        assert_eq!(rig.provider.start_calls(), 0);
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: steering a running turn forwards attachments, leaves the queue and compacts.
+    #[tokio::test]
+    async fn b1_promote_steer_active_forwards_attachments_and_compacts_queue() {
+        let rig = PortsRig::new(caps(true, true, true), Some(gated_hold())).await;
+        let first = rig
+            .submit(
+                "p-first",
+                message(
+                    &rig.tid,
+                    "first",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        rig.provider.release_start();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
+        for (index, name) in ["p-q1", "p-q2", "p-q3"].iter().enumerate() {
+            insert_turn(
+                &rig.storage,
+                &rig.tid,
+                name,
+                index as i64 + 2,
+                TurnStatus::Queued,
+                Some(index as u32 + 1),
+                None,
+                name,
+                &[],
+            )
+            .await;
+        }
+        add_attachment(&rig, &rig.tid, "p-att").await;
+        sqlx::query("UPDATE proj_turns SET user_message_json = ? WHERE turn_id = 'p-q2'")
+            .bind(
+                serde_json::to_string(&UserMessage {
+                    text: "p-q2".to_owned(),
+                    attachments: vec!["p-att".to_owned()],
+                })
+                .expect("json"),
+            )
+            .execute(rig.storage.write_pool())
+            .await
+            .expect("attach to queued turn");
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-steer",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "p-q2".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::SteerActive);
+        assert!(result.queue_held);
+        assert_eq!(result.turn.status, TurnStatus::Completed);
+        assert_eq!(result.turn.queue_position, None);
+        let steer = rig
+            .provider
+            .steer_inputs()
+            .into_iter()
+            .find(|input| input.text == "p-q2")
+            .expect("steered text");
+        assert!(steer.attachments.contains(&"p-att".to_owned()));
+        assert_eq!(
+            rig.storage
+                .get_turn("p-q1")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(1)
+        );
+        assert_eq!(
+            rig.storage
+                .get_turn("p-q3")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(2)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: preparing active turns stage the promoted turn until the turn is ready.
+    #[tokio::test]
+    async fn b1_promote_stage_for_ready_leaves_queue_and_compacts() {
+        let rig = PortsRig::new(caps(true, true, true), Some(gated())).await;
+        let first = rig
+            .submit(
+                "p-preparing",
+                message(
+                    &rig.tid,
+                    "first",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Preparing).await);
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "s-q1",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "s-q1",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "s-q2",
+            3,
+            TurnStatus::Queued,
+            Some(2),
+            None,
+            "s-q2",
+            &[],
+        )
+        .await;
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-stage",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "s-q1".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::StageForReady);
+        assert!(result.queue_held);
+        let staged = rig
+            .storage
+            .get_turn("s-q1")
+            .await
+            .expect("turn")
+            .expect("exists");
+        assert_eq!(staged.queue_position, None);
+        assert_eq!(
+            staged.steer_when_ready_turn_id.as_deref(),
+            Some(first_id.as_str())
+        );
+        assert_eq!(
+            rig.storage
+                .get_turn("s-q2")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(1)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: restartable providers cancel the active turn and start the promoted one.
+    #[tokio::test]
+    async fn b1_promote_restart_active_preserves_queue_held() {
+        let rig = PortsRig::new(caps(false, true, true), Some(gated_hold())).await;
+        let first = rig
+            .submit(
+                "p-restart-first",
+                message(
+                    &rig.tid,
+                    "first",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        rig.provider.release_start();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "r-q1",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "r-q1",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "r-q2",
+            3,
+            TurnStatus::Queued,
+            Some(2),
+            None,
+            "r-q2",
+            &[],
+        )
+        .await;
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-restart",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "r-q1".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::RestartActive);
+        assert!(result.queue_held);
+        assert!(rig.provider.cancel_calls() >= 1);
+        assert_eq!(
+            rig.storage
+                .get_turn("r-q1")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .status,
+            TurnStatus::Preparing
+        );
+        assert_eq!(
+            rig.storage
+                .get_turn("r-q2")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(1)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: idle promotion starts immediately and clears a held queue.
+    #[tokio::test]
+    async fn b1_promote_start_immediately_clears_queue_held() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "i-q1",
+            1,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "i-q1",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "i-q2",
+            2,
+            TurnStatus::Queued,
+            Some(2),
+            None,
+            "i-q2",
+            &[],
+        )
+        .await;
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-idle",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "i-q1".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::StartImmediately);
+        assert!(!result.queue_held);
+        assert_eq!(result.turn.status, TurnStatus::Preparing);
+        assert_eq!(result.turn.queue_position, None);
+        assert!(
+            !rig.storage
+                .get_thread(&rig.tid)
+                .await
+                .expect("thread")
+                .expect("exists")
+                .queue_held
+        );
+        assert_eq!(
+            rig.storage
+                .get_turn("i-q2")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(1)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: an unsupported steer keeps the promoted turn queued at a dense position.
+    #[tokio::test]
+    async fn b1_promote_queue_after_active_stays_queued() {
+        let rig = PortsRig::new(caps(false, false, false), Some(gated_hold())).await;
+        let first = rig
+            .submit(
+                "p-queue-first",
+                message(
+                    &rig.tid,
+                    "first",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        rig.provider.release_start();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "q-q1",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "q-q1",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "q-q2",
+            3,
+            TurnStatus::Queued,
+            Some(2),
+            None,
+            "q-q2",
+            &[],
+        )
+        .await;
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-queue-after",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "q-q1".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::QueueAfterActive);
+        assert!(result.queue_held);
+        assert_eq!(result.turn.status, TurnStatus::Queued);
+        assert_eq!(result.turn.queue_position, Some(1));
+        assert_eq!(
+            rig.storage
+                .get_turn("q-q2")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(2)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // Slice B2: checkpoints, GC, checkpoint restore and rollback undo, all driven through the
+    // public command/event/outbox boundary. Persistence is seeded with the same raw-SQL helpers
+    // the surrounding tests use; the fake records only observable port calls.
+    use braid_core::ports::AdapterError;
+    use braid_protocol::domain::{
+        ActivityKind, CheckpointKind, CheckpointRestoreResult, CheckpointUndoResult,
+    };
+
+    #[derive(Clone, Default)]
+    struct B2Calls {
+        created: Vec<CheckpointRequest>,
+        restored: Vec<CheckpointRestoreRequest>,
+        deleted: Vec<(CheckpointDeletion, bool)>,
+    }
+
+    #[derive(Clone, Default)]
+    struct B2Behavior {
+        skipped: Vec<String>,
+        restore_outcome: Option<CheckpointRestoreOutcome>,
+        delete_fails: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RewindFailure {
+        Unsupported,
+        RuntimeError,
+    }
+
+    struct RewindProvider {
+        inner: Arc<MockProvider>,
+        failure: RewindFailure,
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for RewindProvider {
+        fn provider_id(&self) -> &'static str {
+            self.inner.provider_id()
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            self.inner.capabilities()
+        }
+        async fn probe_health(&self) -> ProviderHealth {
+            self.inner.probe_health().await
+        }
+        async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+            self.inner.list_models().await
+        }
+        async fn start_turn(
+            &self,
+            ctx: TurnContext,
+            tx: mpsc::Sender<NormalizedAgentEvent>,
+        ) -> Result<TurnHandle, AdapterError> {
+            self.inner.start_turn(ctx, tx).await
+        }
+        async fn steer_turn(
+            &self,
+            handle: &TurnHandle,
+            input: SteerInput,
+        ) -> Result<SteerAck, AdapterError> {
+            self.inner.steer_turn(handle, input).await
+        }
+        async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+            self.inner.cancel(handle).await
+        }
+        async fn respond_approval(
+            &self,
+            handle: &TurnHandle,
+            request_id: &str,
+            decision: ApprovalDecision,
+        ) -> Result<(), AdapterError> {
+            self.inner
+                .respond_approval(handle, request_id, decision)
+                .await
+        }
+        async fn respond_user_input(
+            &self,
+            handle: &TurnHandle,
+            request_id: &str,
+            answers: UserInputAnswers,
+        ) -> Result<(), AdapterError> {
+            self.inner
+                .respond_user_input(handle, request_id, answers)
+                .await
+        }
+        async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+            self.inner.fork_session(session_id).await
+        }
+        async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
+            // Record the exact num_turns through the inner mock before applying the failure, so
+            // the rig can audit the count without changing any production behavior.
+            self.inner.rewind(session_id, num_turns).await?;
+            match self.failure {
+                RewindFailure::Unsupported => {
+                    Err(AdapterError::Unsupported("no rewind".to_owned()))
+                }
+                RewindFailure::RuntimeError => Err(AdapterError::Io("rewind failed".to_owned())),
+            }
+        }
+        async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+            self.inner.close_session(session_id).await
+        }
+    }
+
+    struct RewindRegistry {
+        provider: Arc<dyn ProviderAdapter>,
+    }
+
+    impl ProviderRegistry for RewindRegistry {
+        fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+            (self.provider.provider_id() == provider_id).then(|| self.provider.clone())
+        }
+        fn summaries(&self) -> Vec<ProviderSummary> {
+            Vec::new()
+        }
+    }
+
+    async fn b2_rig_with_rewind_failure(failure: RewindFailure) -> PortsRig {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = open_storage(dir.path()).await;
+        let blobs = BlobStore::new(dir.path().join("blobs"));
+        let inner = Arc::new(MockProvider::new("claude", caps(true, true, true)));
+        let provider = Arc::new(RewindProvider {
+            inner: inner.clone(),
+            failure,
+        });
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(RewindRegistry {
+            provider: provider.clone() as Arc<dyn ProviderAdapter>,
+        });
+        let ports = Arc::new(FakePorts::default());
+        let handle = Runtime::spawn_with_ports(
+            storage.clone(),
+            registry,
+            blobs.clone(),
+            RuntimeConfig::default(),
+            RuntimePorts {
+                git: ports.clone() as Arc<dyn GitWorkspacePort>,
+                watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+                quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            },
+        )
+        .await
+        .expect("runtime with rewind-failing provider");
+        let pid = project(&storage).await;
+        let main_ws = storage
+            .list_workspaces(&pid)
+            .await
+            .expect("workspaces")
+            .into_iter()
+            .find(|workspace| workspace.kind == WorkspaceKind::Main)
+            .expect("main workspace")
+            .workspace_id;
+        let wt_ws = "ws-worktree".to_owned();
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_workspaces \
+                 (workspace_id, project_id, kind, status, branch_name, worktree_path, \
+                  created_at, updated_at, base_branch) VALUES \
+                 ('{wt_ws}', '{pid}', 'worktree', 'active', 'braid/demo-12345678', '{}', {}, {}, 'main')",
+                dir.path().join("worktree").to_string_lossy(),
+                now_ms(),
+                now_ms()
+            ))
+            .await
+            .expect("insert worktree workspace");
+        let tid = "b2-rewind-thread".to_owned();
+        add_thread(&storage, &pid, &wt_ws, &tid).await;
+        b2_set_thread_provider(&storage, &tid, "claude").await;
+        PortsRig {
+            _dir: dir,
+            storage,
+            blobs,
+            handle,
+            provider: inner,
+            ports,
+            pid,
+            main_ws,
+            wt_ws,
+            tid,
+        }
+    }
+
+    impl FakePorts {
+        fn b2_attach(&self, storage: Storage) {
+            *self.b2_storage.lock().unwrap() = Some(storage);
+        }
+        fn b2_calls(&self) -> B2Calls {
+            self.b2.lock().unwrap().clone()
+        }
+        fn b2_set_skipped(&self, paths: &[&str]) {
+            self.b2_behavior.lock().unwrap().skipped =
+                paths.iter().map(|path| (*path).to_owned()).collect();
+        }
+        fn b2_set_restore_outcome(&self, outcome: CheckpointRestoreOutcome) {
+            self.b2_behavior.lock().unwrap().restore_outcome = Some(outcome);
+        }
+        fn b2_set_delete_failure(&self, fail: bool) {
+            self.b2_behavior.lock().unwrap().delete_fails = fail;
+        }
+    }
+
+    // Test fixture mirrors the persisted checkpoint columns; bundling them would churn many call sites.
+    #[allow(clippy::too_many_arguments)]
+    async fn b2_seed_checkpoint(
+        storage: &Storage,
+        id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        kind: &str,
+        created_at: i64,
+        skipped: &[&str],
+        captured_max: Option<i64>,
+    ) {
+        sqlx::query(
+            "INSERT INTO checkpoints \
+             (checkpoint_id, thread_id, turn_id, kind, git_ref, commit_sha, \
+              skipped_files_json, created_at, captured_max_turn_ordinal) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(thread_id)
+        .bind(turn_id)
+        .bind(kind)
+        .bind(format!("refs/braid/checkpoints/{thread_id}/{id}"))
+        .bind(format!("sha-{id}"))
+        .bind(serde_json::to_string(&skipped).expect("skipped json"))
+        .bind(created_at)
+        .bind(captured_max)
+        .execute(storage.write_pool())
+        .await
+        .expect("seed checkpoint");
+    }
+
+    async fn b2_link_turn_checkpoint(storage: &Storage, turn_id: &str, checkpoint_id: &str) {
+        sqlx::query("UPDATE proj_turns SET checkpoint_id = ? WHERE turn_id = ?")
+            .bind(checkpoint_id)
+            .bind(turn_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("link turn checkpoint");
+    }
+
+    async fn b2_set_thread_session(storage: &Storage, thread_id: &str, session: Option<&str>) {
+        sqlx::query("UPDATE proj_threads SET provider_session_id = ? WHERE thread_id = ?")
+            .bind(session)
+            .bind(thread_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("set provider session");
+    }
+
+    async fn b2_set_thread_provider(storage: &Storage, thread_id: &str, provider: &str) {
+        sqlx::query("UPDATE proj_threads SET provider = ? WHERE thread_id = ?")
+            .bind(provider)
+            .bind(thread_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("set thread provider");
+    }
+
+    async fn b2_set_turn_provider(storage: &Storage, turn_id: &str, provider: &str) {
+        sqlx::query("UPDATE proj_turns SET provider = ? WHERE turn_id = ?")
+            .bind(provider)
+            .bind(turn_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("set turn provider");
+    }
+
+    async fn b2_seed_gc_effect(storage: &Storage, effect_id: &str, thread_id: &str) {
+        sqlx::query(
+            "INSERT INTO outbox_effects \
+             (effect_id, effect_type, dedupe_key, payload_json, status, locked_until, \
+              retry_count, max_retries, created_at, updated_at) \
+             VALUES (?, 'gc_checkpoints', NULL, ?, 'pending', NULL, 0, 3, ?, ?)",
+        )
+        .bind(effect_id)
+        .bind(serde_json::to_string(&json!({ "thread_id": thread_id })).expect("gc payload"))
+        .bind(now_ms())
+        .bind(now_ms())
+        .execute(storage.write_pool())
+        .await
+        .expect("seed gc effect");
+    }
+
+    async fn b2_outbox_rows(storage: &Storage, effect_type: &str) -> Vec<(String, Option<String>)> {
+        let rows =
+            sqlx::query("SELECT effect_id, dedupe_key FROM outbox_effects WHERE effect_type = ?")
+                .bind(effect_type)
+                .fetch_all(storage.write_pool())
+                .await
+                .expect("outbox rows");
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row.try_get::<String, _>("effect_id").expect("effect id"),
+                    row.try_get::<Option<String>, _>("dedupe_key")
+                        .expect("dedupe key"),
+                )
+            })
+            .collect()
+    }
+
+    async fn b2_drive_outbox(handle: &RuntimeHandle, times: usize) {
+        for _ in 0..times {
+            handle.run_outbox_once().await.expect("drive outbox");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn b2_restore_command(
+        thread_id: &str,
+        target_turn_id: &str,
+        mode: RestoreMode,
+        checkpoint_id: Option<&str>,
+        confirm: bool,
+    ) -> Command {
+        Command::CheckpointRestore {
+            thread_id: thread_id.to_owned(),
+            target_turn_id: target_turn_id.to_owned(),
+            restore_mode: mode,
+            checkpoint_id: checkpoint_id.map(str::to_owned),
+            confirm_skipped_files: confirm,
+        }
+    }
+
+    // REQ-002 / AC-003: one deduped create_checkpoint effect per completed turn on a worktree.
+    #[tokio::test]
+    async fn b2_completed_turn_enqueues_and_runs_create_checkpoint() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.b2_attach(rig.storage.clone());
+        let thread = "b2-cp-thread";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread, 0)
+            .await
+            .expect("subscribe checkpoint thread");
+        let response = rig
+            .submit(
+                "b2-cp-message",
+                message(
+                    thread,
+                    "capture me",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let turn_id = response.data["turn_id"]
+            .as_str()
+            .expect("turn id")
+            .to_owned();
+        assert!(wait_status(&rig.storage, &turn_id, TurnStatus::Completed).await);
+
+        let effects = b2_outbox_rows(&rig.storage, "create_checkpoint").await;
+        assert_eq!(effects.len(), 1, "exactly one checkpoint effect per turn");
+        assert_eq!(effects[0].1.as_deref(), Some(turn_id.as_str()));
+        b2_drive_outbox(&rig.handle, 6).await;
+
+        let calls = rig.ports.b2_calls().created;
+        assert_eq!(calls.len(), 1, "outbox must call the Git port once");
+        assert_eq!(calls[0].thread_id, thread);
+        assert_eq!(calls[0].project_id, rig.pid);
+        assert_eq!(calls[0].worktree_path, rig._dir.path().join("worktree"));
+        let checkpoint = rig
+            .storage
+            .get_turn(&turn_id)
+            .await
+            .expect("turn")
+            .expect("exists")
+            .checkpoint_id
+            .expect("turn checkpoint link");
+        let row = rig
+            .storage
+            .get_checkpoint(&checkpoint)
+            .await
+            .expect("checkpoint")
+            .expect("persisted");
+        assert_eq!(row.kind, CheckpointKind::Turn);
+        assert_eq!(row.thread_id, thread);
+        let envelope = recv_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::CheckpointCreated { .. })
+        })
+        .await;
+        assert!(
+            matches!(&envelope.event, ServerEvent::CheckpointCreated { checkpoint }
+                if checkpoint.checkpoint_id == row.checkpoint_id)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-002 / AC-004: skipped paths persist and surface as a system warning without failing a turn.
+    #[tokio::test]
+    async fn b2_checkpoint_skipped_files_persist_and_emit_warning() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.b2_attach(rig.storage.clone());
+        rig.ports.b2_set_skipped(&["large.bin", "nested/.git"]);
+        let thread = "b2-skipped-thread";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread, 0)
+            .await
+            .expect("subscribe skipped thread");
+        let response = rig
+            .submit(
+                "b2-skipped-message",
+                message(
+                    thread,
+                    "skipped files",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let turn_id = response.data["turn_id"]
+            .as_str()
+            .expect("turn id")
+            .to_owned();
+        assert!(wait_status(&rig.storage, &turn_id, TurnStatus::Completed).await);
+        b2_drive_outbox(&rig.handle, 6).await;
+
+        let envelope = recv_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::Activity { activity }
+                if activity.kind == ActivityKind::CheckpointSkippedFilesWarning)
+        })
+        .await;
+        let ServerEvent::Activity { activity } = &envelope.event else {
+            panic!("expected skipped-files activity");
+        };
+        for path in ["large.bin", "nested/.git"] {
+            assert!(
+                serde_json::to_string(&activity.payload)
+                    .expect("payload json")
+                    .contains(path),
+                "warning must name {path}"
+            );
+        }
+        let checkpoint = rig
+            .storage
+            .get_turn(&turn_id)
+            .await
+            .expect("turn")
+            .expect("exists")
+            .checkpoint_id
+            .expect("checkpoint link");
+        let row = rig
+            .storage
+            .get_checkpoint(&checkpoint)
+            .await
+            .expect("checkpoint")
+            .expect("row");
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&row.skipped_files_json).expect("skipped json"),
+            vec!["large.bin", "nested/.git"]
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-002 / AC-004: GC prunes only old high-rank turns and the earlier pre_rollback row.
+    #[tokio::test]
+    async fn b2_gc_prunes_exact_predicate_and_skips_active_thread() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.b2_attach(rig.storage.clone());
+        let thread = "b2-gc-thread";
+        let busy_thread = "b2-gc-busy";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, busy_thread).await;
+        let day = 24 * 60 * 60 * 1_000;
+        let now = now_ms();
+        for index in 0..55 {
+            let turn_id = format!("b2-gc-turn-{index}");
+            let created = if index >= 52 {
+                // Ranks 53..=55 are 8/9/10 days old, past the seven-day window; ranks 51..=52 stay fresh.
+                now - (8 + (index - 52) as i64) * day
+            } else if index == 50 {
+                now - 2 * day
+            } else if index == 51 {
+                now - 3 * day
+            } else {
+                now - index as i64 * 1_000
+            };
+            insert_turn(
+                &rig.storage,
+                thread,
+                &turn_id,
+                index as i64 + 1,
+                TurnStatus::Completed,
+                None,
+                None,
+                "gc",
+                &[],
+            )
+            .await;
+            let checkpoint = format!("b2-gc-cp-{index}");
+            b2_seed_checkpoint(
+                &rig.storage,
+                &checkpoint,
+                thread,
+                &turn_id,
+                "turn",
+                created,
+                &[],
+                None,
+            )
+            .await;
+            b2_link_turn_checkpoint(&rig.storage, &turn_id, &checkpoint).await;
+        }
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-gc-pr-old",
+            thread,
+            "b2-gc-turn-0",
+            "pre_rollback",
+            now - 2 * day,
+            &[],
+            Some(55),
+        )
+        .await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-gc-pr-new",
+            thread,
+            "b2-gc-turn-0",
+            "pre_rollback",
+            now - 2 * day,
+            &[],
+            Some(55),
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            busy_thread,
+            "b2-gc-active",
+            1,
+            TurnStatus::Running,
+            None,
+            None,
+            "busy",
+            &[],
+        )
+        .await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-gc-busy-1",
+            busy_thread,
+            "b2-gc-active",
+            "pre_rollback",
+            now - 3 * day,
+            &[],
+            Some(1),
+        )
+        .await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-gc-busy-2",
+            busy_thread,
+            "b2-gc-active",
+            "pre_rollback",
+            now - 3 * day,
+            &[],
+            Some(1),
+        )
+        .await;
+        b2_seed_gc_effect(&rig.storage, "b2-gc-effect", thread).await;
+
+        for _ in 0..20 {
+            rig.handle.run_outbox_once().await.expect("gc effect");
+            if rig.ports.b2_calls().deleted.len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let deleted = rig.ports.b2_calls().deleted;
+        let mut pruned: Vec<String> = deleted
+            .iter()
+            .map(|(request, present)| {
+                assert!(*present, "ref deletion must precede row deletion");
+                request.git_ref.rsplit('/').next().expect("id").to_owned()
+            })
+            .collect();
+        pruned.sort();
+        assert_eq!(
+            pruned,
+            vec![
+                "b2-gc-cp-52".to_owned(),
+                "b2-gc-cp-53".to_owned(),
+                "b2-gc-cp-54".to_owned(),
+                "b2-gc-pr-old".to_owned()
+            ]
+        );
+        for id in ["b2-gc-cp-52", "b2-gc-cp-53", "b2-gc-cp-54", "b2-gc-pr-old"] {
+            assert!(
+                rig.storage
+                    .get_checkpoint(id)
+                    .await
+                    .expect("lookup")
+                    .is_none()
+            );
+        }
+        assert!(
+            rig.storage
+                .get_checkpoint("b2-gc-pr-new")
+                .await
+                .expect("lookup")
+                .is_some()
+        );
+        assert!(
+            rig.storage
+                .get_checkpoint("b2-gc-busy-1")
+                .await
+                .expect("lookup")
+                .is_some()
+        );
+        assert!(
+            rig.storage
+                .get_checkpoint("b2-gc-busy-2")
+                .await
+                .expect("lookup")
+                .is_some()
+        );
+        for index in 52..55 {
+            let turn_id = format!("b2-gc-turn-{index}");
+            assert_eq!(
+                rig.storage
+                    .get_turn(&turn_id)
+                    .await
+                    .expect("turn")
+                    .expect("exists")
+                    .checkpoint_id,
+                None
+            );
+        }
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-005, AC-006: thread and target pre-flight guards precede any mutation.
+    #[tokio::test]
+    async fn b2_restore_preflight_rejects_missing_busy_and_bad_targets() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let thread = "b2-guard-thread";
+        let other = "b2-guard-other";
+        add_thread(&rig.storage, &rig.pid, &rig.main_ws, thread).await;
+        add_thread(&rig.storage, &rig.pid, &rig.main_ws, other).await;
+        insert_turn(
+            &rig.storage,
+            thread,
+            "b2-guard-target",
+            1,
+            TurnStatus::Completed,
+            None,
+            None,
+            "target",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            thread,
+            "b2-guard-running",
+            2,
+            TurnStatus::Running,
+            None,
+            None,
+            "running",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            other,
+            "b2-guard-foreign",
+            1,
+            TurnStatus::Completed,
+            None,
+            None,
+            "foreign",
+            &[],
+        )
+        .await;
+        let mode = RestoreMode::ConversationOnly;
+        assert_code(
+            &rig.submit(
+                "b2-guard-missing-thread",
+                b2_restore_command("no-thread", "b2-guard-target", mode, None, false),
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        assert_code(
+            &rig.submit(
+                "b2-guard-busy",
+                b2_restore_command(thread, "b2-guard-target", mode, None, false),
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        set_turn_status(&rig.storage, "b2-guard-running", TurnStatus::Queued).await;
+        assert_code(
+            &rig.submit(
+                "b2-guard-queued",
+                b2_restore_command(thread, "b2-guard-target", mode, None, false),
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        set_turn_status(&rig.storage, "b2-guard-running", TurnStatus::Completed).await;
+        assert_code(
+            &rig.submit(
+                "b2-guard-missing-turn",
+                b2_restore_command(thread, "no-turn", mode, None, false),
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        assert_code(
+            &rig.submit(
+                "b2-guard-foreign-turn",
+                b2_restore_command(thread, "b2-guard-foreign", mode, None, false),
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        insert_turn(
+            &rig.storage,
+            thread,
+            "b2-guard-nonterminal",
+            3,
+            TurnStatus::Preparing,
+            None,
+            None,
+            "preparing",
+            &[],
+        )
+        .await;
+        assert_code(
+            &rig.submit(
+                "b2-guard-nonterminal-target",
+                b2_restore_command(thread, "b2-guard-nonterminal", mode, None, false),
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        set_turn_status(&rig.storage, "b2-guard-nonterminal", TurnStatus::Completed).await;
+        sqlx::query("UPDATE proj_turns SET rolled_back_at = ? WHERE turn_id = ?")
+            .bind(now_ms())
+            .bind("b2-guard-nonterminal")
+            .execute(rig.storage.write_pool())
+            .await
+            .expect("mark rolled back");
+        assert_code(
+            &rig.submit(
+                "b2-guard-rolled-back-target",
+                b2_restore_command(thread, "b2-guard-nonterminal", mode, None, false),
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert!(rig.ports.b2_calls().restored.is_empty());
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-005, AC-006: file restore is exclusive, conversation-only works elsewhere.
+    #[tokio::test]
+    async fn b2_file_restore_blocked_workspaces_keep_conversation_only() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.b2_attach(rig.storage.clone());
+        let main_thread = "b2-ws-main";
+        let shared = "b2-ws-shared";
+        let cleaned = "b2-ws-cleaned";
+        let non_git = "b2-ws-non-git";
+        add_thread(&rig.storage, &rig.pid, &rig.main_ws, main_thread).await;
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, shared).await;
+        insert_turn(
+            &rig.storage,
+            shared,
+            "b2-ws-shared-2",
+            2,
+            TurnStatus::Completed,
+            None,
+            None,
+            "second thread",
+            &[],
+        )
+        .await;
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, cleaned).await;
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Cleaned).await;
+        sqlx::query(
+            "INSERT INTO proj_workspaces \
+             (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, updated_at) \
+             VALUES (?, ?, 'directory', 'active', 'main', ?, ?, ?)",
+        )
+        .bind(non_git)
+        .bind(&rig.pid)
+        .bind(rig._dir.path().join("plain").to_string_lossy().as_ref())
+        .bind(now_ms())
+        .bind(now_ms())
+        .execute(rig.storage.write_pool())
+        .await
+        .expect("insert non-git workspace");
+        add_thread(&rig.storage, &rig.pid, non_git, "b2-ws-non-git-thread").await;
+
+        for (thread, target) in [
+            (main_thread, "b2-ws-main-target"),
+            (shared, "b2-ws-shared-target"),
+            (cleaned, "b2-ws-cleaned-target"),
+            ("b2-ws-non-git-thread", "b2-ws-non-git-target"),
+        ] {
+            insert_turn(
+                &rig.storage,
+                thread,
+                target,
+                1,
+                TurnStatus::Completed,
+                None,
+                None,
+                "target",
+                &[],
+            )
+            .await;
+            insert_turn(
+                &rig.storage,
+                thread,
+                &format!("{target}-later"),
+                2,
+                TurnStatus::Completed,
+                None,
+                None,
+                "later",
+                &[],
+            )
+            .await;
+            assert_code(
+                &rig.submit(
+                    &format!("b2-ws-files-{thread}"),
+                    b2_restore_command(
+                        thread,
+                        target,
+                        RestoreMode::FilesAndConversation,
+                        None,
+                        true,
+                    ),
+                )
+                .await,
+                ErrorCode::RestoreBlocked,
+            );
+        }
+        assert!(rig.ports.b2_calls().restored.is_empty());
+
+        for (thread, target) in [
+            (main_thread, "b2-ws-main-target"),
+            ("b2-ws-non-git-thread", "b2-ws-non-git-target"),
+        ] {
+            let response = rig
+                .submit(
+                    &format!("b2-ws-conversation-{thread}"),
+                    b2_restore_command(thread, target, RestoreMode::ConversationOnly, None, false),
+                )
+                .await;
+            assert_eq!(response.status, CommandStatus::Accepted, "{thread}");
+            let result: CheckpointRestoreResult =
+                serde_json::from_value(response.data).expect("restore result");
+            assert_eq!(result.rolled_back_turn_ids, vec![format!("{target}-later")]);
+        }
+        assert!(
+            rig.ports.b2_calls().restored.is_empty(),
+            "conversation-only never touches disk"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-005: explicit checkpoint ids must resolve to the target turn's own turn baseline.
+    #[tokio::test]
+    async fn b2_restore_explicit_checkpoint_must_match_turn_and_kind() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let thread = "b2-cp-guard-thread";
+        let other = "b2-cp-guard-other";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, other).await;
+        insert_turn(
+            &rig.storage,
+            thread,
+            "b2-cp-guard-target",
+            1,
+            TurnStatus::Completed,
+            None,
+            None,
+            "target",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            other,
+            "b2-cp-guard-foreign-turn",
+            1,
+            TurnStatus::Completed,
+            None,
+            None,
+            "foreign",
+            &[],
+        )
+        .await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-cp-guard-target-cp",
+            thread,
+            "b2-cp-guard-target",
+            "turn",
+            now_ms(),
+            &[],
+            None,
+        )
+        .await;
+        b2_link_turn_checkpoint(&rig.storage, "b2-cp-guard-target", "b2-cp-guard-target-cp").await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-cp-guard-foreign",
+            other,
+            "b2-cp-guard-foreign-turn",
+            "turn",
+            now_ms(),
+            &[],
+            None,
+        )
+        .await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-cp-guard-hidden",
+            thread,
+            "b2-cp-guard-target",
+            "pre_rollback",
+            now_ms(),
+            &[],
+            Some(1),
+        )
+        .await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-cp-guard-other-turn",
+            thread,
+            "b2-cp-guard-target",
+            "turn",
+            now_ms(),
+            &[],
+            None,
+        )
+        .await;
+        assert_code(
+            &rig.submit(
+                "b2-cp-guard-conversation-id",
+                b2_restore_command(
+                    thread,
+                    "b2-cp-guard-target",
+                    RestoreMode::ConversationOnly,
+                    Some("b2-cp-guard-target-cp"),
+                    false,
+                ),
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        assert_code(
+            &rig.submit(
+                "b2-cp-guard-missing-id",
+                b2_restore_command(
+                    thread,
+                    "b2-cp-guard-target",
+                    RestoreMode::FilesAndConversation,
+                    Some("b2-cp-guard-absent"),
+                    true,
+                ),
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        for (id, label) in [
+            ("b2-cp-guard-foreign", "foreign"),
+            ("b2-cp-guard-hidden", "hidden pre_rollback"),
+            ("b2-cp-guard-other-turn", "other turn checkpoint"),
+        ] {
+            assert_code(
+                &rig.submit(
+                    &format!("b2-cp-guard-{label}"),
+                    b2_restore_command(
+                        thread,
+                        "b2-cp-guard-target",
+                        RestoreMode::FilesAndConversation,
+                        Some(id),
+                        true,
+                    ),
+                )
+                .await,
+                ErrorCode::ValidationFailed,
+            );
+        }
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-005: unconfirmed skipped paths leave no side effect at all.
+    #[tokio::test]
+    async fn b2_unconfirmed_skipped_files_require_confirmation_without_side_effects() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.b2_attach(rig.storage.clone());
+        let thread = "b2-confirm-thread";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        insert_turn(
+            &rig.storage,
+            thread,
+            "b2-confirm-1",
+            1,
+            TurnStatus::Completed,
+            None,
+            None,
+            "target",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            thread,
+            "b2-confirm-2",
+            2,
+            TurnStatus::Completed,
+            None,
+            None,
+            "later",
+            &[],
+        )
+        .await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-confirm-cp",
+            thread,
+            "b2-confirm-1",
+            "turn",
+            now_ms(),
+            &["huge.bin"],
+            None,
+        )
+        .await;
+        b2_link_turn_checkpoint(&rig.storage, "b2-confirm-1", "b2-confirm-cp").await;
+        rig.ports.b2_set_restore_outcome(CheckpointRestoreOutcome {
+            affected_skipped_files: vec!["huge.bin".to_owned()],
+            requires_confirmation: true,
+        });
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread, 0)
+            .await
+            .expect("subscribe confirm thread");
+        let response = rig
+            .submit(
+                "b2-confirm-unconfirmed",
+                b2_restore_command(
+                    thread,
+                    "b2-confirm-1",
+                    RestoreMode::FilesAndConversation,
+                    Some("b2-confirm-cp"),
+                    false,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: CheckpointRestoreResult =
+            serde_json::from_value(response.data).expect("restore result");
+        assert!(result.confirmation_required);
+        assert_eq!(result.affected_skipped_files, vec!["huge.bin"]);
+        assert!(result.pre_rollback_checkpoint_id.is_none());
+        assert!(result.rolled_back_turn_ids.is_empty());
+        assert_eq!(
+            rig.storage.read_scalar_i64("SELECT COUNT(*) FROM checkpoints WHERE kind = 'pre_rollback' AND thread_id = 'b2-confirm-thread'").await.expect("count"),
+            0
+        );
+        assert_eq!(
+            rig.storage
+                .get_turn("b2-confirm-2")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .rolled_back_at,
+            None
+        );
+        assert!(rig.ports.b2_calls().restored.is_empty());
+        assert!(rig.provider.rewind_calls().is_empty());
+        while let Ok(envelope) = subscription.rx.try_recv() {
+            assert!(
+                !matches!(&envelope.event, ServerEvent::CheckpointRestored { .. }),
+                "no restore may be broadcast"
+            );
+        }
+
+        let response = rig
+            .submit(
+                "b2-confirm-accepted",
+                b2_restore_command(
+                    thread,
+                    "b2-confirm-1",
+                    RestoreMode::FilesAndConversation,
+                    Some("b2-confirm-cp"),
+                    true,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        assert_eq!(rig.ports.b2_calls().restored.len(), 1);
+        assert!(rig.ports.b2_calls().restored[0].confirm_skipped_files);
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-005, AC-006: confirmed restore captures pre_rollback and rewinds only the
+    // terminal turns that belong to the thread's current provider.
+    #[tokio::test]
+    async fn b2_confirmed_restore_captures_pre_rollback_and_rewinds_current_provider() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.b2_attach(rig.storage.clone());
+        let thread = "b2-restore-thread";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        b2_set_thread_session(&rig.storage, thread, Some("b2-session")).await;
+        for (id, ordinal, provider) in [
+            ("b2-restore-1", 1, "codex"),
+            ("b2-restore-2", 2, "codex"),
+            ("b2-restore-3", 3, "claude"),
+        ] {
+            insert_turn(
+                &rig.storage,
+                thread,
+                id,
+                ordinal,
+                TurnStatus::Completed,
+                None,
+                None,
+                "turn",
+                &[],
+            )
+            .await;
+            sqlx::query("UPDATE proj_turns SET provider = ? WHERE turn_id = ?")
+                .bind(provider)
+                .bind(id)
+                .execute(rig.storage.write_pool())
+                .await
+                .expect("set turn provider");
+        }
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-restore-cp",
+            thread,
+            "b2-restore-1",
+            "turn",
+            now_ms(),
+            &[],
+            None,
+        )
+        .await;
+        b2_link_turn_checkpoint(&rig.storage, "b2-restore-1", "b2-restore-cp").await;
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread, 0)
+            .await
+            .expect("subscribe restore thread");
+        let response = rig
+            .submit(
+                "b2-restore-confirm",
+                b2_restore_command(
+                    thread,
+                    "b2-restore-1",
+                    RestoreMode::FilesAndConversation,
+                    Some("b2-restore-cp"),
+                    true,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: CheckpointRestoreResult =
+            serde_json::from_value(response.data).expect("restore result");
+        assert_eq!(
+            result.rolled_back_turn_ids,
+            vec!["b2-restore-2".to_owned(), "b2-restore-3".to_owned()]
+        );
+        let pre_id = result.pre_rollback_checkpoint_id.expect("pre_rollback id");
+        let pre = rig
+            .storage
+            .get_checkpoint(&pre_id)
+            .await
+            .expect("lookup")
+            .expect("pre_rollback row");
+        assert_eq!(pre.kind, CheckpointKind::PreRollback);
+        assert_eq!(pre.turn_id, "b2-restore-1");
+        assert_eq!(pre.captured_max_turn_ordinal, Some(3));
+        assert_eq!(rig.ports.b2_calls().restored.len(), 1);
+        assert_eq!(
+            rig.provider.rewind_calls(),
+            vec![("b2-session".to_owned(), 1)]
+        );
+        let envelope = recv_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::CheckpointRestored { .. })
+        })
+        .await;
+        assert!(
+            matches!(&envelope.event, ServerEvent::CheckpointRestored { rolled_back_turn_ids, .. }
+                if rolled_back_turn_ids == &result.rolled_back_turn_ids)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-006: failed rewinds clear the session, warning only on a runtime error.
+    #[tokio::test]
+    async fn b2_rewind_failure_clears_provider_session() {
+        for (failure, want_warning) in [
+            (RewindFailure::Unsupported, false),
+            (RewindFailure::RuntimeError, true),
+        ] {
+            let rig = b2_rig_with_rewind_failure(failure).await;
+            let thread = &rig.tid;
+            b2_set_thread_session(&rig.storage, thread, Some("b2-claude-session")).await;
+            insert_turn(
+                &rig.storage,
+                thread,
+                "b2-claude-1",
+                1,
+                TurnStatus::Completed,
+                None,
+                None,
+                "target",
+                &[],
+            )
+            .await;
+            insert_turn(
+                &rig.storage,
+                thread,
+                "b2-claude-2",
+                2,
+                TurnStatus::Completed,
+                None,
+                None,
+                "later",
+                &[],
+            )
+            .await;
+            b2_set_turn_provider(&rig.storage, "b2-claude-1", "claude").await;
+            b2_set_turn_provider(&rig.storage, "b2-claude-2", "claude").await;
+            let mut subscription = rig
+                .handle
+                .bus()
+                .open_subscription(&rig.storage, thread, 0)
+                .await
+                .expect("subscribe claude thread");
+            let response = rig
+                .submit(
+                    "b2-claude-restore",
+                    b2_restore_command(
+                        thread,
+                        "b2-claude-1",
+                        RestoreMode::ConversationOnly,
+                        None,
+                        true,
+                    ),
+                )
+                .await;
+            assert_eq!(response.status, CommandStatus::Accepted);
+            assert_eq!(
+                rig.storage
+                    .get_thread(thread)
+                    .await
+                    .expect("thread")
+                    .expect("exists")
+                    .provider_session_id,
+                None
+            );
+            let saw_warning = {
+                let mut seen = false;
+                while let Ok(envelope) = subscription.rx.try_recv() {
+                    if matches!(&envelope.event, ServerEvent::Activity { activity }
+                        if activity.kind == ActivityKind::System)
+                    {
+                        seen = true;
+                    }
+                }
+                seen
+            };
+            assert_eq!(saw_warning, want_warning, "runtime errors must warn");
+            rig.handle.shutdown().await;
+        }
+    }
+
+    // REQ-003 / AC-005: undo rejects every state that would make snapshot replay ambiguous.
+    #[tokio::test]
+    async fn b2_undo_restore_rejects_invalid_states_and_blocked_workspace() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let thread = "b2-undo-guard";
+        let busy = "b2-undo-busy";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, busy).await;
+        insert_turn(
+            &rig.storage,
+            busy,
+            "b2-undo-busy-turn",
+            1,
+            TurnStatus::Running,
+            None,
+            None,
+            "busy",
+            &[],
+        )
+        .await;
+
+        assert_code(
+            &rig.submit(
+                "b2-undo-no-pre",
+                Command::CheckpointUndoRestore {
+                    thread_id: thread.to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        insert_turn(
+            &rig.storage,
+            thread,
+            "b2-undo-1",
+            1,
+            TurnStatus::Completed,
+            None,
+            None,
+            "target",
+            &[],
+        )
+        .await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-undo-pr",
+            thread,
+            "b2-undo-1",
+            "pre_rollback",
+            now_ms(),
+            &[],
+            Some(3),
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            thread,
+            "b2-undo-2",
+            2,
+            TurnStatus::Completed,
+            None,
+            None,
+            "later",
+            &[],
+        )
+        .await;
+        assert_code(
+            &rig.submit(
+                "b2-undo-later-unrolled",
+                Command::CheckpointUndoRestore {
+                    thread_id: thread.to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        sqlx::query("UPDATE proj_turns SET rolled_back_at = ? WHERE turn_id = ?")
+            .bind(now_ms())
+            .bind("b2-undo-2")
+            .execute(rig.storage.write_pool())
+            .await
+            .expect("mark rolled back");
+        insert_turn(
+            &rig.storage,
+            thread,
+            "b2-undo-4",
+            4,
+            TurnStatus::Completed,
+            None,
+            None,
+            "beyond max",
+            &[],
+        )
+        .await;
+        sqlx::query("UPDATE proj_turns SET rolled_back_at = ? WHERE turn_id = ?")
+            .bind(now_ms())
+            .bind("b2-undo-4")
+            .execute(rig.storage.write_pool())
+            .await
+            .expect("mark beyond max rolled back");
+        assert_code(
+            &rig.submit(
+                "b2-undo-beyond-max",
+                Command::CheckpointUndoRestore {
+                    thread_id: thread.to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        sqlx::query("DELETE FROM proj_turns WHERE turn_id = 'b2-undo-4'")
+            .execute(rig.storage.write_pool())
+            .await
+            .expect("remove beyond max");
+        assert_code(
+            &rig.submit(
+                "b2-undo-busy-thread",
+                Command::CheckpointUndoRestore {
+                    thread_id: busy.to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &rig.submit(
+                "b2-undo-missing-thread",
+                Command::CheckpointUndoRestore {
+                    thread_id: "b2-undo-absent".to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Cleaned).await;
+        assert_code(
+            &rig.submit(
+                "b2-undo-blocked",
+                Command::CheckpointUndoRestore {
+                    thread_id: thread.to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::RestoreBlocked,
+        );
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Active).await;
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, "b2-undo-shared").await;
+        assert_code(
+            &rig.submit(
+                "b2-undo-shared-workspace",
+                Command::CheckpointUndoRestore {
+                    thread_id: thread.to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::RestoreBlocked,
+        );
+        assert!(rig.ports.b2_calls().restored.is_empty());
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-005: undo consumes the latest pre_rollback and clears only its markers.
+    #[tokio::test]
+    async fn b2_undo_restore_consumes_latest_pre_rollback_and_clears_only_its_markers() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.b2_attach(rig.storage.clone());
+        let thread = "b2-undo-ok";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        b2_set_thread_session(&rig.storage, thread, Some("b2-undo-session")).await;
+        for id in ["b2-undo-ok-1", "b2-undo-ok-2", "b2-undo-ok-3"] {
+            insert_turn(
+                &rig.storage,
+                thread,
+                id,
+                match id {
+                    "b2-undo-ok-1" => 1,
+                    "b2-undo-ok-2" => 2,
+                    _ => 3,
+                },
+                TurnStatus::Completed,
+                None,
+                None,
+                "turn",
+                &[],
+            )
+            .await;
+        }
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-undo-ok-pr",
+            thread,
+            "b2-undo-ok-1",
+            "pre_rollback",
+            now_ms(),
+            &[],
+            Some(3),
+        )
+        .await;
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-undo-ok-pr-older",
+            thread,
+            "b2-undo-ok-1",
+            "pre_rollback",
+            now_ms(),
+            &[],
+            Some(3),
+        )
+        .await;
+        for (turn_id, marker) in [
+            ("b2-undo-ok-2", "b2-undo-ok-pr"),
+            ("b2-undo-ok-3", "b2-undo-ok-pr-older"),
+        ] {
+            sqlx::query(
+                "UPDATE proj_turns SET rolled_back_at = ?, rolled_back_by_checkpoint_id = ? \
+                 WHERE turn_id = ?",
+            )
+            .bind(now_ms())
+            .bind(marker)
+            .bind(turn_id)
+            .execute(rig.storage.write_pool())
+            .await
+            .expect("mark rolled back");
+        }
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread, 0)
+            .await
+            .expect("subscribe undo thread");
+        let response = rig
+            .submit(
+                "b2-undo-ok-command",
+                Command::CheckpointUndoRestore {
+                    thread_id: thread.to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: CheckpointUndoResult =
+            serde_json::from_value(response.data).expect("undo result");
+        assert_eq!(result.thread_id, thread);
+        assert_eq!(
+            result.restored_pre_rollback_checkpoint_id,
+            "b2-undo-ok-pr-older"
+        );
+        assert_eq!(result.restored_turn_ids, vec!["b2-undo-ok-3".to_owned()]);
+        assert!(
+            rig.storage
+                .get_checkpoint("b2-undo-ok-pr-older")
+                .await
+                .expect("lookup")
+                .is_none()
+        );
+        assert_eq!(rig.ports.b2_calls().restored.len(), 1);
+        assert_eq!(rig.ports.b2_calls().deleted.len(), 1);
+        let second = rig
+            .storage
+            .get_turn("b2-undo-ok-2")
+            .await
+            .expect("turn")
+            .expect("exists");
+        assert!(second.rolled_back_at.is_some());
+        assert_eq!(
+            second.rolled_back_by_checkpoint_id.as_deref(),
+            Some("b2-undo-ok-pr")
+        );
+        let third = rig
+            .storage
+            .get_turn("b2-undo-ok-3")
+            .await
+            .expect("turn")
+            .expect("exists");
+        assert_eq!(third.rolled_back_at, None);
+        assert_eq!(third.rolled_back_by_checkpoint_id, None);
+        assert_eq!(
+            rig.storage
+                .get_thread(thread)
+                .await
+                .expect("thread")
+                .expect("exists")
+                .provider_session_id,
+            None
+        );
+        let envelope = recv_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::CheckpointRestored { .. })
+        })
+        .await;
+        assert!(
+            matches!(&envelope.event, ServerEvent::CheckpointRestored { restored_turn_ids, .. }
+                if restored_turn_ids == &result.restored_turn_ids)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-005: a failed ref deletion must not reject an otherwise committed undo or
+    // leave the conversation half rolled back.
+    #[tokio::test]
+    async fn b2_undo_restore_survives_checkpoint_ref_deletion_failure() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.b2_attach(rig.storage.clone());
+        let thread = "b2-undo-delete-failure";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread).await;
+        b2_set_thread_session(&rig.storage, thread, Some("stale-session")).await;
+        for (id, ordinal) in [("b2-del-1", 1), ("b2-del-2", 2)] {
+            insert_turn(
+                &rig.storage,
+                thread,
+                id,
+                ordinal,
+                TurnStatus::Completed,
+                None,
+                None,
+                "turn",
+                &[],
+            )
+            .await;
+        }
+        b2_seed_checkpoint(
+            &rig.storage,
+            "b2-del-pr",
+            thread,
+            "b2-del-1",
+            "pre_rollback",
+            now_ms(),
+            &[],
+            Some(2),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE proj_turns SET rolled_back_at = ?, rolled_back_by_checkpoint_id = ? \
+             WHERE turn_id = 'b2-del-2'",
+        )
+        .bind(now_ms())
+        .bind("b2-del-pr")
+        .execute(rig.storage.write_pool())
+        .await
+        .expect("mark rolled back");
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread, 0)
+            .await
+            .expect("subscribe undo thread");
+
+        rig.ports.b2_set_delete_failure(true);
+        let response = rig
+            .submit(
+                "undo-delete-failure",
+                Command::CheckpointUndoRestore {
+                    thread_id: thread.to_owned(),
+                },
+            )
+            .await;
+        rig.ports.b2_set_delete_failure(false);
+        assert_eq!(
+            response.status,
+            CommandStatus::Accepted,
+            "a ref deletion failure must not reject a committed undo: {response:?}"
+        );
+        let result: CheckpointUndoResult =
+            serde_json::from_value(response.data).expect("undo result");
+        assert_eq!(result.restored_turn_ids, vec!["b2-del-2".to_owned()]);
+        let restored = rig
+            .storage
+            .get_turn("b2-del-2")
+            .await
+            .expect("turn")
+            .expect("exists");
+        assert_eq!(restored.rolled_back_at, None, "the marker is cleared");
+        assert_eq!(restored.rolled_back_by_checkpoint_id, None);
+        assert_eq!(
+            rig.storage
+                .get_thread(thread)
+                .await
+                .expect("thread")
+                .expect("exists")
+                .provider_session_id,
+            None,
+            "the stale provider session is cleared"
+        );
+        recv_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::Activity { activity }
+                if activity.kind == ActivityKind::System)
+        })
+        .await;
+        assert_eq!(rig.ports.b2_calls().restored.len(), 1);
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-006: a conversation-only rollback rewinds only the newly rolled-back terminal
+    // turns belonging to the thread's current provider after a provider switch.
+    #[tokio::test]
+    async fn b2_conversation_rollback_rewinds_only_current_provider_turns() {
+        let rig = b2_rig_with_rewind_failure(RewindFailure::Unsupported).await;
+        let thread = &rig.tid;
+        b2_set_thread_session(&rig.storage, thread, Some("b2-mixed-session")).await;
+        for (id, ordinal, provider) in [
+            ("b2-mixed-1", 1, "codex"),
+            ("b2-mixed-2", 2, "codex"),
+            ("b2-mixed-3", 3, "claude"),
+        ] {
+            insert_turn(
+                &rig.storage,
+                thread,
+                id,
+                ordinal,
+                TurnStatus::Completed,
+                None,
+                None,
+                "turn",
+                &[],
+            )
+            .await;
+            b2_set_turn_provider(&rig.storage, id, provider).await;
+        }
+        let response = rig
+            .submit(
+                "b2-mixed-restore",
+                b2_restore_command(
+                    thread,
+                    "b2-mixed-1",
+                    RestoreMode::ConversationOnly,
+                    None,
+                    true,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: CheckpointRestoreResult =
+            serde_json::from_value(response.data).expect("restore result");
+        assert_eq!(
+            result.rolled_back_turn_ids,
+            vec!["b2-mixed-2".to_owned(), "b2-mixed-3".to_owned()]
+        );
+        assert_eq!(
+            rig.provider.rewind_calls(),
+            vec![("b2-mixed-session".to_owned(), 1)],
+            "only the rolled-back claude turn belongs to the current provider"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // Slice B3: Quick Actions, trust approvals and setup actions through the public command,
+    // event and persistence boundary. Every runtime reads its trust store from a per-test path.
+    use braid_core::trust::{TrustStore, canonical_sha256};
+    use braid_protocol::domain::{
+        ActionApprovalOutcome, ActionApprovalRespondResult, QuickActionCommand,
+        QuickActionRunResult,
+    };
+    use braid_protocol::rpc::{ThreadSubscribeParams, ThreadSubscribeResult};
+
+    static B3_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn b3_ws_id() -> String {
+        format!(
+            "ws-b3-{}",
+            B3_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum B3SpawnOutcome {
+        #[default]
+        Success,
+        Quota,
+        System,
+    }
+
+    #[derive(Clone, Default)]
+    struct B3QuickCalls {
+        spawned: Vec<QuickActionSpawnRequest>,
+        closed: Vec<String>,
+    }
+
+    struct B3QuickPorts {
+        calls: Arc<Mutex<B3QuickCalls>>,
+        outcome: Arc<Mutex<B3SpawnOutcome>>,
+        session: Arc<Mutex<String>>,
+    }
+
+    impl Default for B3QuickPorts {
+        fn default() -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(B3QuickCalls::default())),
+                outcome: Arc::new(Mutex::new(B3SpawnOutcome::default())),
+                session: Arc::new(Mutex::new("pty-b3-1".to_owned())),
+            }
+        }
+    }
+
+    impl B3QuickPorts {
+        fn set_outcome(&self, outcome: B3SpawnOutcome) {
+            *self.outcome.lock().unwrap() = outcome;
+        }
+        fn calls(&self) -> B3QuickCalls {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl QuickActionRunnerPort for B3QuickPorts {
+        async fn spawn_action(
+            &self,
+            request: QuickActionSpawnRequest,
+        ) -> Result<String, PortError> {
+            self.calls.lock().unwrap().spawned.push(request);
+            match *self.outcome.lock().unwrap() {
+                B3SpawnOutcome::Success => Ok(self.session.lock().unwrap().clone()),
+                B3SpawnOutcome::Quota => Err(PortError::new(ErrorCode::QuotaExceeded, "b3 quota")),
+                B3SpawnOutcome::System => {
+                    Err(PortError::new(ErrorCode::Internal, "b3 spawn failure"))
+                }
+            }
+        }
+
+        async fn close_session(&self, session_id: &str) -> Result<(), PortError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .closed
+                .push(session_id.to_owned());
+            Ok(())
+        }
+
+        async fn has_running_pty(&self, _workspace_id: &str) -> Result<bool, PortError> {
+            Ok(false)
+        }
+
+        async fn purge_exited_for_workspace(&self, _workspace_id: &str) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    struct B3Rig {
+        _dir: tempfile::TempDir,
+        storage: Storage,
+        handle: RuntimeHandle,
+        quick: Arc<B3QuickPorts>,
+        pid: String,
+        main_ws: String,
+        wt_ws: String,
+        tid: String,
+        project_root: PathBuf,
+        worktree_root: PathBuf,
+        trust_path: PathBuf,
+    }
+
+    impl B3Rig {
+        async fn new(trust_path: Option<PathBuf>) -> Self {
+            let dir = tempfile::tempdir().expect("b3 temp dir");
+            let project_root = dir.path().join("project");
+            let worktree_root = dir.path().join("worktree");
+            std::fs::create_dir_all(&project_root).expect("project root");
+            std::fs::create_dir_all(&worktree_root).expect("worktree root");
+            write_b3_config(&project_root, "");
+            write_b3_config(&worktree_root, "");
+            let trust_path = trust_path.unwrap_or_else(|| dir.path().join("trusted_actions.json"));
+            let storage = open_storage(dir.path()).await;
+            let blobs = BlobStore::new(dir.path().join("blobs"));
+            let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+            let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+            let ports = Arc::new(FakePorts::default());
+            let quick = Arc::new(B3QuickPorts::default());
+            let runtime_config = RuntimeConfig {
+                trust_store_path: trust_path.clone(),
+                ..Default::default()
+            };
+            let handle = Runtime::spawn_with_ports(
+                storage.clone(),
+                registry,
+                blobs,
+                runtime_config,
+                RuntimePorts {
+                    git: ports.clone() as Arc<dyn GitWorkspacePort>,
+                    watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+                    quick_action: quick.clone() as Arc<dyn QuickActionRunnerPort>,
+                },
+            )
+            .await
+            .expect("b3 runtime");
+            let project = storage
+                .create_project("B3", &project_root.to_string_lossy(), "main")
+                .await
+                .expect("b3 project");
+            let pid = project.project_id;
+            let main_ws = storage
+                .list_workspaces(&pid)
+                .await
+                .expect("b3 workspaces")
+                .into_iter()
+                .find(|workspace| workspace.kind == WorkspaceKind::Main)
+                .expect("b3 main workspace")
+                .workspace_id;
+            let wt_ws = b3_ws_id();
+            storage
+                .execute_write(&format!(
+                    "INSERT INTO proj_workspaces \
+                     (workspace_id, project_id, kind, status, branch_name, worktree_path, \
+                      created_at, updated_at, base_branch) VALUES \
+                     ('{wt_ws}', '{pid}', 'worktree', 'active', 'braid/b3', '{}', {}, {}, 'main')",
+                    worktree_root.to_string_lossy(),
+                    now_ms(),
+                    now_ms()
+                ))
+                .await
+                .expect("b3 worktree workspace");
+            let tid = "b3-thread".to_owned();
+            add_thread(&storage, &pid, &wt_ws, &tid).await;
+            Self {
+                _dir: dir,
+                storage,
+                handle,
+                quick,
+                pid,
+                main_ws,
+                wt_ws,
+                tid,
+                project_root,
+                worktree_root,
+                trust_path,
+            }
+        }
+
+        async fn submit(&self, id: &str, command: Command) -> CommandResponse {
+            self.handle
+                .submit(envelope(id, command))
+                .await
+                .expect("b3 submit")
+        }
+
+        fn quick_run(&self, _id: &str, ws: &str, thread: Option<&str>, action: &str) -> Command {
+            Command::QuickActionRun {
+                project_id: self.pid.clone(),
+                workspace_id: ws.to_owned(),
+                thread_id: thread.map(str::to_owned),
+                action_id: action.to_owned(),
+            }
+        }
+
+        fn respond(&self, _id: &str, approval_id: &str, outcome: ActionApprovalOutcome) -> Command {
+            Command::ActionApprovalRespond {
+                approval_id: approval_id.to_owned(),
+                outcome,
+            }
+        }
+
+        async fn approval(&self, id: &str) -> Option<braid_core::storage::ActionApprovalRecord> {
+            self.storage
+                .get_action_approval(id)
+                .await
+                .expect("b3 approval lookup")
+        }
+
+        fn seed_trust(&self, root: &Path, action: &str, sha: &str) {
+            TrustStore::new(&self.trust_path)
+                .trust(root, action, sha)
+                .expect("b3 seed trust");
+        }
+    }
+
+    fn write_b3_config(root: &Path, contents: &str) {
+        let dir = root.join(".braid");
+        std::fs::create_dir_all(&dir).expect("b3 .braid dir");
+        std::fs::write(dir.join("config.toml"), contents).expect("b3 config");
+    }
+
+    fn b3_command(action_id: &str, command: &str, args: &[&str], cwd: &str) -> QuickActionCommand {
+        QuickActionCommand {
+            action_id: action_id.to_owned(),
+            command: command.to_owned(),
+            args: args.iter().map(|value| (*value).to_owned()).collect(),
+            cwd: cwd.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn b3_toml(section: &str, action: &str, command: &str, args: &[&str], cwd: &str) -> String {
+        let args = args
+            .iter()
+            .map(|value| format!("\"{value}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "[[{section}]]\naction_id = \"{action}\"\ncommand = \"{command}\"\nargs = [{args}]\ncwd = \"{cwd}\"\n"
+        )
+    }
+
+    async fn b3_no_event(
+        rx: &mut broadcast::Receiver<EventEnvelope>,
+        matches: impl Fn(&EventEnvelope) -> bool,
+    ) {
+        for _ in 0..20 {
+            if let Ok(Ok(envelope)) =
+                tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
+            {
+                assert!(!matches(&envelope), "unexpected b3 event: {envelope:?}");
+            }
+        }
+    }
+
+    fn b3_replay_event(
+        replay: &[EventEnvelope],
+        matches: impl Fn(&EventEnvelope) -> bool,
+    ) -> EventEnvelope {
+        replay
+            .iter()
+            .find(|envelope| matches(envelope))
+            .expect("expected event was not replayed")
+            .clone()
+    }
+
+    async fn b3_pending_approval(
+        rig: &B3Rig,
+        ws: &str,
+        action: &str,
+        thread: Option<&str>,
+    ) -> String {
+        let id = format!("b3-run-{}", b3_ws_id());
+        let response = rig
+            .submit(&id, rig.quick_run(&id, ws, thread, action))
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let result: QuickActionRunResult =
+            serde_json::from_value(response.data).expect("b3 run result");
+        match result {
+            QuickActionRunResult::ApprovalRequired {
+                workspace_id,
+                approval,
+            } => {
+                assert_eq!(workspace_id, ws);
+                approval.approval_id
+            }
+            other => panic!("expected approval_required, got {other:?}"),
+        }
+    }
+
+    // REQ-005 / AC-009: workspace, thread and action validation precedes any port call.
+    #[tokio::test]
+    async fn b3_quick_action_run_validates_workspace_thread_and_action() {
+        let rig = B3Rig::new(None).await;
+        let foreign = rig
+            .storage
+            .create_project("B3 foreign", &rig.worktree_root.to_string_lossy(), "main")
+            .await
+            .expect("b3 foreign project");
+        let foreign_ws = rig
+            .storage
+            .list_workspaces(&foreign.project_id)
+            .await
+            .expect("b3 foreign workspaces")
+            .into_iter()
+            .find(|workspace| workspace.kind == WorkspaceKind::Main)
+            .expect("b3 foreign main workspace")
+            .workspace_id;
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        assert_code(
+            &rig.submit(
+                "b3-q-missing",
+                rig.quick_run("b3-q-missing", "ws-missing", None, "fmt"),
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        assert_code(
+            &rig.submit(
+                "b3-q-foreign",
+                rig.quick_run("b3-q-foreign", &foreign_ws, None, "fmt"),
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Archived).await;
+        assert_code(
+            &rig.submit(
+                "b3-q-inactive",
+                rig.quick_run("b3-q-inactive", &rig.wt_ws, None, "fmt"),
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Active).await;
+        assert_code(
+            &rig.submit(
+                "b3-q-unknown",
+                rig.quick_run("b3-q-unknown", &rig.wt_ws, None, "nope"),
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        assert_code(
+            &rig.submit(
+                "b3-q-thread-missing",
+                rig.quick_run(
+                    "b3-q-thread-missing",
+                    &rig.wt_ws,
+                    Some("thread-missing"),
+                    "fmt",
+                ),
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        add_thread(&rig.storage, &rig.pid, &rig.main_ws, "b3-foreign-thread").await;
+        assert_code(
+            &rig.submit(
+                "b3-q-thread-foreign",
+                rig.quick_run(
+                    "b3-q-thread-foreign",
+                    &rig.wt_ws,
+                    Some("b3-foreign-thread"),
+                    "fmt",
+                ),
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        assert!(rig.quick.calls().spawned.is_empty());
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.wt_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-008: malformed TOML and escaping/absolute cwd never persist or run.
+    #[tokio::test]
+    async fn b3_quick_action_run_malformed_config_and_escaping_cwd_never_persist() {
+        let rig = B3Rig::new(None).await;
+        write_b3_config(&rig.worktree_root, "this is not = [valid toml");
+        assert_code(
+            &rig.submit(
+                "b3-q-bad-toml",
+                rig.quick_run("b3-q-bad-toml", &rig.wt_ws, Some(&rig.tid), "fmt"),
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["leak"], "../outside"),
+        );
+        assert_code(
+            &rig.submit(
+                "b3-q-bad-cwd",
+                rig.quick_run("b3-q-bad-cwd", &rig.wt_ws, Some(&rig.tid), "fmt"),
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["leak"], "/etc"),
+        );
+        assert_code(
+            &rig.submit(
+                "b3-q-abs-cwd",
+                rig.quick_run("b3-q-abs-cwd", &rig.wt_ws, Some(&rig.tid), "fmt"),
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        assert!(rig.quick.calls().spawned.is_empty());
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.wt_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: a trusted action spawns canonical commands and broadcasts an update.
+    #[tokio::test]
+    async fn b3_quick_action_run_trusted_spawns_and_broadcasts() {
+        let rig = B3Rig::new(None).await;
+        let command = b3_command("fmt", "echo", &["ok"], ".");
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        let sha = canonical_sha256("fmt", std::slice::from_ref(&command));
+        rig.seed_trust(&rig.project_root, "fmt", &sha);
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &rig.tid, 0)
+            .await
+            .expect("b3 subscribe");
+        let response = rig
+            .submit(
+                "b3-q-trusted",
+                rig.quick_run("b3-q-trusted", &rig.wt_ws, Some(&rig.tid), "fmt"),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let result: QuickActionRunResult =
+            serde_json::from_value(response.data).expect("b3 run result");
+        assert!(
+            matches!(&result, QuickActionRunResult::Started { workspace_id, action_id, pty_session_id }
+                if workspace_id == &rig.wt_ws && action_id == "fmt" && pty_session_id == "pty-b3-1")
+        );
+        let spawned = rig.quick.calls().spawned;
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].workspace_id, rig.wt_ws);
+        assert_eq!(spawned[0].commands, vec![command]);
+        let envelope = recv_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::QuickActionsUpdated { .. })
+        })
+        .await;
+        assert!(
+            matches!(&envelope.event, ServerEvent::QuickActionsUpdated { workspace_id }
+            if workspace_id == &rig.wt_ws)
+        );
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.wt_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: a trusted spawn at quota rejects without broadcasting an update.
+    #[tokio::test]
+    async fn b3_quick_action_run_trusted_quota_exceeded_no_event() {
+        let rig = B3Rig::new(None).await;
+        let command = b3_command("fmt", "echo", &["ok"], ".");
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        let sha = canonical_sha256("fmt", std::slice::from_ref(&command));
+        rig.seed_trust(&rig.project_root, "fmt", &sha);
+        rig.quick.set_outcome(B3SpawnOutcome::Quota);
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &rig.tid, 0)
+            .await
+            .expect("b3 subscribe");
+        assert_code(
+            &rig.submit(
+                "b3-q-quota",
+                rig.quick_run("b3-q-quota", &rig.wt_ws, Some(&rig.tid), "fmt"),
+            )
+            .await,
+            ErrorCode::QuotaExceeded,
+        );
+        b3_no_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::QuickActionsUpdated { .. })
+        })
+        .await;
+        assert_eq!(rig.quick.calls().spawned.len(), 1);
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: untrusted runs persist an immutable snapshot and surface a request.
+    #[tokio::test]
+    async fn b3_quick_action_run_untrusted_persists_immutable_snapshot() {
+        let rig = B3Rig::new(None).await;
+        let command = b3_command("fmt", "echo", &["ok"], ".");
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &rig.tid, 0)
+            .await
+            .expect("b3 subscribe");
+        let response = rig
+            .submit(
+                "b3-q-untrusted",
+                rig.quick_run("b3-q-untrusted", &rig.wt_ws, Some(&rig.tid), "fmt"),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let result: QuickActionRunResult =
+            serde_json::from_value(response.data).expect("b3 run result");
+        let approval_id = match result {
+            QuickActionRunResult::ApprovalRequired {
+                workspace_id,
+                approval,
+            } => {
+                assert_eq!(workspace_id, rig.wt_ws);
+                assert_eq!(approval.thread_id.as_deref(), Some(rig.tid.as_str()));
+                assert_eq!(approval.status, ActionApprovalStatus::Pending);
+                approval.approval_id
+            }
+            other => panic!("expected approval_required, got {other:?}"),
+        };
+        let row = rig
+            .approval(&approval_id)
+            .await
+            .expect("persisted approval");
+        assert_eq!(row.workspace_id, rig.wt_ws);
+        assert_eq!(row.thread_id.as_deref(), Some(rig.tid.as_str()));
+        assert_eq!(row.action_id, "fmt");
+        assert_eq!(
+            row.command_sha256,
+            canonical_sha256("fmt", std::slice::from_ref(&command))
+        );
+        assert_eq!(
+            serde_json::from_str::<Vec<QuickActionCommand>>(&row.canonical_commands_json)
+                .expect("snapshot json"),
+            vec![command]
+        );
+        assert!(rig.quick.calls().spawned.is_empty());
+        let envelope = recv_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::ActionApprovalRequested { .. })
+        })
+        .await;
+        assert!(
+            matches!(&envelope.event, ServerEvent::ActionApprovalRequested { approval, .. }
+            if approval.approval_id == approval_id)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: strict precedence, receipt idempotency and no second PTY.
+    #[tokio::test]
+    async fn b3_approval_respond_precedence_missing_idempotent_and_resolved() {
+        let rig = B3Rig::new(None).await;
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        let approval_id = b3_pending_approval(&rig, &rig.wt_ws, "fmt", Some(&rig.tid)).await;
+        assert_code(
+            &rig.submit(
+                "b3-r-missing",
+                rig.respond("b3-r-missing", "no-such", ActionApprovalOutcome::AllowOnce),
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        let first = rig
+            .submit(
+                "b3-r-once",
+                rig.respond("b3-r-once", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await;
+        assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+        let again = rig
+            .submit(
+                "b3-r-once",
+                rig.respond("b3-r-once", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await;
+        assert_eq!(again.status, CommandStatus::AlreadyAccepted);
+        assert_eq!(again.data, first.data);
+        assert_code(
+            &rig.submit(
+                "b3-r-new",
+                rig.respond("b3-r-new", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await,
+            ErrorCode::ApprovalAlreadyResolved,
+        );
+        add_approval(&rig.storage, "b3-cancelled", &rig.pid, &rig.wt_ws).await;
+        let clean = rig
+            .submit(
+                "b3-clean",
+                Command::WorkspaceClean {
+                    project_id: rig.pid.clone(),
+                    workspace_id: rig.wt_ws.clone(),
+                    force: true,
+                },
+            )
+            .await;
+        assert_eq!(clean.status, CommandStatus::Accepted, "{clean:?}");
+        assert_code(
+            &rig.submit(
+                "b3-r-cancelled",
+                rig.respond(
+                    "b3-r-cancelled",
+                    "b3-cancelled",
+                    ActionApprovalOutcome::AllowOnce,
+                ),
+            )
+            .await,
+            ErrorCode::ApprovalAlreadyResolved,
+        );
+        assert_eq!(rig.quick.calls().spawned.len(), 1);
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: denied marks the row and runs nothing.
+    #[tokio::test]
+    async fn b3_approval_respond_denied_marks_denied_without_spawn() {
+        let rig = B3Rig::new(None).await;
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        let approval_id = b3_pending_approval(&rig, &rig.wt_ws, "fmt", Some(&rig.tid)).await;
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &rig.tid, 0)
+            .await
+            .expect("b3 subscribe");
+        let response = rig
+            .submit(
+                "b3-r-denied",
+                rig.respond("b3-r-denied", &approval_id, ActionApprovalOutcome::Denied),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let result: ActionApprovalRespondResult =
+            serde_json::from_value(response.data).expect("b3 respond result");
+        assert_eq!(result.pty_session_id, None);
+        assert_eq!(result.approval.status, ActionApprovalStatus::Denied);
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Denied
+        );
+        assert!(rig.quick.calls().spawned.is_empty());
+        let envelope = recv_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::ActionApprovalResolved { .. })
+        })
+        .await;
+        assert!(
+            matches!(&envelope.event, ServerEvent::ActionApprovalResolved { pty_session_id, .. }
+            if pty_session_id.is_none())
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: non-active workspace and symlink escape leave zero side effects.
+    #[tokio::test]
+    async fn b3_approval_respond_inactive_workspace_and_symlink_swap_zero_side_effects() {
+        let rig = B3Rig::new(None).await;
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        let approval_id = b3_pending_approval(&rig, &rig.wt_ws, "fmt", Some(&rig.tid)).await;
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &rig.tid, 0)
+            .await
+            .expect("b3 subscribe");
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Archived).await;
+        assert_code(
+            &rig.submit(
+                "b3-r-archived",
+                rig.respond(
+                    "b3-r-archived",
+                    &approval_id,
+                    ActionApprovalOutcome::AllowOnce,
+                ),
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Pending
+        );
+        assert!(rig.quick.calls().spawned.is_empty());
+        assert!(!rig.trust_path.exists());
+        b3_no_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::ActionApprovalResolved { .. })
+        })
+        .await;
+        rig.handle.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn b3_approval_respond_symlink_swap_rejects_with_zero_side_effects() {
+        use std::os::unix::fs::symlink;
+
+        let rig = B3Rig::new(None).await;
+        let inner = rig.worktree_root.join("inner");
+        let outside = rig.project_root.join("elsewhere");
+        std::fs::create_dir_all(&inner).expect("inner dir");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        let link = rig.worktree_root.join("link");
+        symlink(&inner, &link).expect("valid symlink");
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "link"),
+        );
+        let approval_id = b3_pending_approval(&rig, &rig.wt_ws, "fmt", Some(&rig.tid)).await;
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &rig.tid, 0)
+            .await
+            .expect("b3 subscribe");
+        std::fs::remove_file(&link).expect("remove symlink");
+        symlink(&outside, &link).expect("escaped symlink");
+        assert_code(
+            &rig.submit(
+                "b3-r-symlink",
+                rig.respond(
+                    "b3-r-symlink",
+                    &approval_id,
+                    ActionApprovalOutcome::TrustAlways,
+                ),
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Pending
+        );
+        assert!(rig.quick.calls().spawned.is_empty());
+        assert!(!rig.trust_path.exists());
+        b3_no_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::ActionApprovalResolved { .. })
+        })
+        .await;
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: spawn failures leave the approval pending and the trust store untouched.
+    #[tokio::test]
+    async fn b3_approval_respond_spawn_failure_zero_side_effects() {
+        let rig = B3Rig::new(None).await;
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        rig.quick.set_outcome(B3SpawnOutcome::Quota);
+        let approval_id = b3_pending_approval(&rig, &rig.wt_ws, "fmt", Some(&rig.tid)).await;
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &rig.tid, 0)
+            .await
+            .expect("b3 subscribe");
+        assert_code(
+            &rig.submit(
+                "b3-r-quota",
+                rig.respond("b3-r-quota", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await,
+            ErrorCode::QuotaExceeded,
+        );
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Pending
+        );
+        assert!(!rig.trust_path.exists());
+        b3_no_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::ActionApprovalResolved { .. })
+        })
+        .await;
+        rig.quick.set_outcome(B3SpawnOutcome::System);
+        assert_code(
+            &rig.submit(
+                "b3-r-os",
+                rig.respond("b3-r-os", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await,
+            ErrorCode::Internal,
+        );
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Pending
+        );
+        assert!(!rig.trust_path.exists());
+        b3_no_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::ActionApprovalResolved { .. })
+        })
+        .await;
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: allow_once replays the persisted snapshot despite config tampering.
+    #[tokio::test]
+    async fn b3_approval_respond_allow_once_runs_persisted_snapshot() {
+        let rig = B3Rig::new(None).await;
+        let command = b3_command("fmt", "echo", &["ok"], ".");
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        let approval_id = b3_pending_approval(&rig, &rig.wt_ws, "fmt", Some(&rig.tid)).await;
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["TAMPERED"], "."),
+        );
+        let response = rig
+            .submit(
+                "b3-r-allow",
+                rig.respond("b3-r-allow", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let result: ActionApprovalRespondResult =
+            serde_json::from_value(response.data).expect("b3 respond result");
+        assert_eq!(result.pty_session_id.as_deref(), Some("pty-b3-1"));
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::AllowedOnce
+        );
+        let spawned = rig.quick.calls().spawned;
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].commands, vec![command]);
+        assert!(!rig.trust_path.exists());
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: trust_always overwrites the old digest at a 0600 store path.
+    #[tokio::test]
+    async fn b3_approval_respond_trust_always_writes_and_overwrites_hash() {
+        let rig = B3Rig::new(None).await;
+        let command = b3_command("fmt", "echo", &["ok"], ".");
+        write_b3_config(
+            &rig.worktree_root,
+            &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
+        );
+        rig.seed_trust(&rig.project_root, "fmt", "old-hash");
+        let approval_id = b3_pending_approval(&rig, &rig.wt_ws, "fmt", Some(&rig.tid)).await;
+        let response = rig
+            .submit(
+                "b3-r-trust",
+                rig.respond(
+                    "b3-r-trust",
+                    &approval_id,
+                    ActionApprovalOutcome::TrustAlways,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let result: ActionApprovalRespondResult =
+            serde_json::from_value(response.data).expect("b3 respond result");
+        assert_eq!(result.pty_session_id.as_deref(), Some("pty-b3-1"));
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::TrustedAlways
+        );
+        let sha = canonical_sha256("fmt", std::slice::from_ref(&command));
+        let contents = std::fs::read_to_string(&rig.trust_path).expect("trust file");
+        assert!(contents.contains(&sha), "new digest persisted: {contents}");
+        assert!(
+            !contents.contains("old-hash"),
+            "old digest overwritten: {contents}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&rig.trust_path)
+                .expect("trust metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(rig.quick.calls().closed, Vec::<String>::new());
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: a failed trust write closes the new PTY and keeps the approval pending.
+    #[tokio::test]
+    async fn b3_approval_respond_trust_write_failure_closes_session_and_keeps_pending() {
+        let dir = tempfile::tempdir().expect("b3 trust temp");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").expect("blocking file");
+        let rig = B3Rig::new(Some(blocker.join("trusted_actions.json"))).await;
+        add_approval(&rig.storage, "b3-trust-fail", &rig.pid, &rig.wt_ws).await;
+        let mut subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &rig.tid, 0)
+            .await
+            .expect("b3 subscribe");
+        let response = rig
+            .submit(
+                "b3-r-trust-fail",
+                rig.respond(
+                    "b3-r-trust-fail",
+                    "b3-trust-fail",
+                    ActionApprovalOutcome::TrustAlways,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Rejected, "{response:?}");
+        assert_eq!(
+            rig.approval("b3-trust-fail").await.expect("row").status,
+            ActionApprovalStatus::Pending
+        );
+        assert_eq!(rig.quick.calls().closed, vec!["pty-b3-1".to_owned()]);
+        b3_no_event(&mut subscription.rx, |event| {
+            matches!(&event.event, ServerEvent::ActionApprovalResolved { .. })
+        })
+        .await;
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: subscribe surfaces only pending approvals of the thread's workspace.
+    #[tokio::test]
+    async fn b3_thread_subscribe_action_approvals_are_workspace_scoped() {
+        let rig = B3Rig::new(None).await;
+        let main_thread = "b3-main-thread";
+        add_thread(&rig.storage, &rig.pid, &rig.main_ws, main_thread).await;
+        add_approval(&rig.storage, "b3-wt-pending", &rig.pid, &rig.wt_ws).await;
+        add_approval(&rig.storage, "b3-main-pending", &rig.pid, &rig.main_ws).await;
+        add_approval(&rig.storage, "b3-wt-cancelled", &rig.pid, &rig.wt_ws).await;
+        rig.storage
+            .execute_write(
+                "UPDATE proj_action_approvals SET status = 'cancelled' WHERE approval_id = 'b3-wt-cancelled'",
+            )
+            .await
+            .expect("cancel approval");
+
+        async fn ids(rig: &B3Rig, thread: &str) -> Vec<String> {
+            let response = rig
+                .submit(
+                    "b3-subscribe",
+                    Command::ThreadSubscribe(ThreadSubscribeParams {
+                        thread_id: thread.to_owned(),
+                        last_seq: 0,
+                    }),
+                )
+                .await;
+            assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+            let result: ThreadSubscribeResult =
+                serde_json::from_value(response.data).expect("subscribe result");
+            result
+                .action_approvals
+                .into_iter()
+                .map(|approval| approval.approval_id)
+                .collect()
+        }
+
+        assert_eq!(ids(&rig, &rig.tid).await, vec!["b3-wt-pending".to_owned()]);
+        assert_eq!(
+            ids(&rig, main_thread).await,
+            vec!["b3-main-pending".to_owned()]
+        );
+        rig.handle.shutdown().await;
+    }
+
+    fn b3_thread_create(_id: &str, project_id: &str, mode: Option<WorkspaceMode>) -> Command {
+        Command::ThreadCreate(ThreadCreateParams {
+            project_id: project_id.to_owned(),
+            title: "B3 setup".to_owned(),
+            provider: "codex".to_owned(),
+            model: "model-a".to_owned(),
+            reasoning_effort: None,
+            permission_mode: PermissionMode::Supervised,
+            interaction_mode: InteractionMode::Normal,
+            workspace_mode: mode,
+        })
+    }
+
+    async fn b3_new_worktree_ws(rig: &B3Rig) -> String {
+        rig.storage
+            .list_workspaces(&rig.pid)
+            .await
+            .expect("workspaces")
+            .into_iter()
+            .find(|workspace| {
+                workspace.kind == WorkspaceKind::Worktree && workspace.workspace_id != rig.wt_ws
+            })
+            .expect("newly created worktree workspace")
+            .workspace_id
+    }
+
+    // REQ-005 / AC-009: creating on main never evaluates setup_actions.
+    #[tokio::test]
+    async fn b3_thread_create_on_main_never_evaluates_setup_actions() {
+        let rig = B3Rig::new(None).await;
+        write_b3_config(
+            &rig.project_root,
+            &b3_toml("setup_actions", "setup", "echo", &["setup"], "."),
+        );
+        let response = rig
+            .submit(
+                "b3-create-main",
+                b3_thread_create("b3-create-main", &rig.pid, Some(WorkspaceMode::Main)),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        assert!(rig.quick.calls().spawned.is_empty());
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.main_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.wt_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: a new worktree runs trusted setup actions immediately.
+    #[tokio::test]
+    async fn b3_thread_create_new_worktree_runs_trusted_setup_actions() {
+        let rig = B3Rig::new(None).await;
+        let command = b3_command("setup", "echo", &["setup"], ".");
+        write_b3_config(
+            &rig.project_root.join("worktree"),
+            &b3_toml("setup_actions", "setup", "echo", &["setup"], "."),
+        );
+        let sha = canonical_sha256("setup", std::slice::from_ref(&command));
+        rig.seed_trust(&rig.project_root, "setup", &sha);
+        let response = rig
+            .submit(
+                "b3-create-wt",
+                b3_thread_create("b3-create-wt", &rig.pid, Some(WorkspaceMode::Worktree)),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let ws = b3_new_worktree_ws(&rig).await;
+        let spawned = rig.quick.calls().spawned;
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].workspace_id, ws);
+        assert_eq!(spawned[0].commands, vec![command]);
+        let subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &thread_id, 0)
+            .await
+            .expect("b3 subscribe");
+        let envelope = b3_replay_event(&subscription.replay, |event| {
+            matches!(&event.event, ServerEvent::QuickActionsUpdated { .. })
+        });
+        assert!(
+            matches!(&envelope.event, ServerEvent::QuickActionsUpdated { workspace_id }
+            if workspace_id == &ws)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: a setup spawn failure still creates the thread with a System warning.
+    #[tokio::test]
+    async fn b3_thread_create_setup_action_spawn_failure_still_succeeds() {
+        let rig = B3Rig::new(None).await;
+        let command = b3_command("setup", "echo", &["setup"], ".");
+        write_b3_config(
+            &rig.project_root.join("worktree"),
+            &b3_toml("setup_actions", "setup", "echo", &["setup"], "."),
+        );
+        rig.seed_trust(
+            &rig.project_root,
+            "setup",
+            &canonical_sha256("setup", std::slice::from_ref(&command)),
+        );
+        rig.quick.set_outcome(B3SpawnOutcome::Quota);
+        let response = rig
+            .submit(
+                "b3-create-fail",
+                b3_thread_create("b3-create-fail", &rig.pid, Some(WorkspaceMode::Worktree)),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &thread_id, 0)
+            .await
+            .expect("b3 subscribe");
+        let envelope = b3_replay_event(&subscription.replay, |event| {
+            matches!(&event.event, ServerEvent::Activity { activity }
+                if activity.kind == ActivityKind::System)
+        });
+        assert!(matches!(&envelope.event, ServerEvent::Activity { .. }));
+        assert!(!subscription.replay.iter().any(|event| {
+            matches!(&event.event, ServerEvent::QuickActionsUpdated { .. })
+                || matches!(&event.event, ServerEvent::ActionApprovalRequested { .. })
+        }));
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: untrusted setup actions persist a pending row and broadcast a request.
+    #[tokio::test]
+    async fn b3_thread_create_untrusted_setup_action_creates_pending() {
+        let rig = B3Rig::new(None).await;
+        write_b3_config(
+            &rig.project_root.join("worktree"),
+            &b3_toml("setup_actions", "setup", "echo", &["setup"], "."),
+        );
+        let response = rig
+            .submit(
+                "b3-create-untrusted",
+                b3_thread_create(
+                    "b3-create-untrusted",
+                    &rig.pid,
+                    Some(WorkspaceMode::Worktree),
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let ws = b3_new_worktree_ws(&rig).await;
+        let pending = rig
+            .storage
+            .list_pending_action_approvals(&ws)
+            .await
+            .expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action_id, "setup");
+        assert!(rig.quick.calls().spawned.is_empty());
+        let subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &thread_id, 0)
+            .await
+            .expect("b3 subscribe");
+        let envelope = b3_replay_event(&subscription.replay, |event| {
+            matches!(&event.event, ServerEvent::ActionApprovalRequested { .. })
+        });
+        assert!(
+            matches!(&envelope.event, ServerEvent::ActionApprovalRequested { approval, .. }
+            if approval.approval_id == pending[0].approval_id)
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-008: malformed or escaping setup actions are skipped with a warning.
+    #[tokio::test]
+    async fn b3_thread_create_malformed_or_bad_cwd_setup_actions_skipped() {
+        let rig = B3Rig::new(None).await;
+        write_b3_config(&rig.project_root.join("worktree"), "not = [valid toml");
+        let first = rig
+            .submit(
+                "b3-create-bad-toml",
+                b3_thread_create(
+                    "b3-create-bad-toml",
+                    &rig.pid,
+                    Some(WorkspaceMode::Worktree),
+                ),
+            )
+            .await;
+        assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+        let thread_id = first.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let ws = b3_new_worktree_ws(&rig).await;
+        let subscription = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, &thread_id, 0)
+            .await
+            .expect("b3 subscribe");
+        let envelope = b3_replay_event(&subscription.replay, |event| {
+            matches!(&event.event, ServerEvent::Activity { activity }
+                if activity.kind == ActivityKind::System || activity.kind == ActivityKind::Error)
+        });
+        assert!(matches!(&envelope.event, ServerEvent::Activity { .. }));
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        assert!(rig.quick.calls().spawned.is_empty());
+
+        let rig2 = B3Rig::new(None).await;
+        write_b3_config(
+            &rig2.project_root.join("worktree"),
+            &b3_toml("setup_actions", "setup", "echo", &["bad"], "../outside"),
+        );
+        let second = rig2
+            .submit(
+                "b3-create-bad-cwd",
+                b3_thread_create(
+                    "b3-create-bad-cwd",
+                    &rig2.pid,
+                    Some(WorkspaceMode::Worktree),
+                ),
+            )
+            .await;
+        assert_eq!(second.status, CommandStatus::Accepted, "{second:?}");
+        let ws2 = b3_new_worktree_ws(&rig2).await;
+        assert!(
+            rig2.storage
+                .list_pending_action_approvals(&ws2)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        assert!(rig2.quick.calls().spawned.is_empty());
+        rig.handle.shutdown().await;
+        rig2.handle.shutdown().await;
+    }
+
+    // REQ-005 / AC-009: startup reconciliation cancels approvals left pending by a prior run.
+    #[tokio::test]
+    async fn b3_startup_reconciliation_cancels_pending_approvals() {
+        let dir = tempfile::tempdir().expect("b3 startup temp");
+        let storage = open_storage(dir.path()).await;
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).expect("project root");
+        let pid = storage
+            .create_project("B3 startup", &root.to_string_lossy(), "main")
+            .await
+            .expect("project")
+            .project_id;
+        let ws = storage
+            .list_workspaces(&pid)
+            .await
+            .expect("workspaces")
+            .into_iter()
+            .find(|workspace| workspace.kind == WorkspaceKind::Main)
+            .expect("main workspace")
+            .workspace_id;
+        add_approval(&storage, "b3-startup-pending", &pid, &ws).await;
+        assert_eq!(
+            storage
+                .get_action_approval("b3-startup-pending")
+                .await
+                .expect("row")
+                .expect("exists")
+                .status,
+            ActionApprovalStatus::Pending
+        );
+        let blobs = BlobStore::new(dir.path().join("blobs"));
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(Vec::new()));
+        let ports = Arc::new(FakePorts::default());
+        let runtime_config = RuntimeConfig {
+            trust_store_path: dir.path().join("trusted_actions.json"),
+            ..Default::default()
+        };
+        let handle = Runtime::spawn_with_ports(
+            storage.clone(),
+            registry,
+            blobs,
+            runtime_config,
+            RuntimePorts {
+                git: ports.clone() as Arc<dyn GitWorkspacePort>,
+                watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+                quick_action: Arc::new(B3QuickPorts::default()) as Arc<dyn QuickActionRunnerPort>,
+            },
+        )
+        .await
+        .expect("b3 runtime");
+        assert_eq!(
+            storage
+                .get_action_approval("b3-startup-pending")
+                .await
+                .expect("row")
+                .expect("exists")
+                .status,
+            ActionApprovalStatus::Cancelled
+        );
+        handle.shutdown().await;
+    }
 }

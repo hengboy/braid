@@ -262,6 +262,12 @@ lines.on("line", (line) => {
     return;
   }
 
+  if (frame?.type === "user") {
+    // Record the exact stream-json input the adapter wrote, so tests can audit attachment blocks
+    // at the process boundary without inspecting Rust internals.
+    log({ input_frame: frame });
+  }
+
   if (frame?.type === "control_response") {
     log(frame);
     const resolve = resolveControl;

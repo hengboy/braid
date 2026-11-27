@@ -1221,3 +1221,848 @@ describe("client runtime", () => {
     }
   });
 });
+
+import type {
+  ActionApproval,
+  AttachmentInfo,
+  CheckpointRecord,
+  PaginatedDiffResponse,
+  PtySessionInfo,
+  QueueReorderResult,
+  QuickActionsResponse,
+  Workspace,
+} from "@braid/protocol-ts";
+import * as clientIndex from "../src/index";
+import * as clientQueries from "../src/queries";
+
+type FetchCall = { url: string; init: Record<string, unknown> };
+
+function captureHttp(body: unknown): {
+  client: HttpClient;
+  calls: FetchCall[];
+} {
+  const calls: FetchCall[] = [];
+  const client = new HttpClient({
+    baseUrl: "https://host.example",
+    token: "device-token",
+    fetchImpl: (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init: (init ?? {}) as Record<string, unknown> });
+      return jsonResponse(200, body);
+    }) as typeof fetch,
+  });
+  return { client, calls };
+}
+
+function captureBlob(blob: Blob): { client: HttpClient; calls: FetchCall[] } {
+  const calls: FetchCall[] = [];
+  const client = new HttpClient({
+    baseUrl: "https://host.example",
+    token: "device-token",
+    fetchImpl: (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init: (init ?? {}) as Record<string, unknown> });
+      return { ok: true, status: 200, blob: async () => blob } as Response;
+    }) as typeof fetch,
+  });
+  return { client, calls };
+}
+
+type HttpClientExtension = {
+  updateProject?: (
+    projectId: string,
+    body: { auto_worktree: boolean },
+  ) => Promise<Project>;
+  listWorkspaces?: (projectId: string) => Promise<Workspace[]>;
+  listCheckpoints?: (threadId: string) => Promise<CheckpointRecord[]>;
+  listQuickActions?: (
+    projectId: string,
+    workspaceId?: string,
+  ) => Promise<QuickActionsResponse>;
+  listAttachments?: (threadId: string) => Promise<AttachmentInfo[]>;
+  listPtySessions?: (workspaceId: string) => Promise<PtySessionInfo[]>;
+  createPtySession?: (
+    workspaceId: string,
+    size: { cols: number; rows: number },
+  ) => Promise<PtySessionInfo>;
+  closePtySession?: (sessionId: string) => Promise<void>;
+  getDiff?: (
+    projectId: string,
+    params: Record<string, string | number>,
+  ) => Promise<PaginatedDiffResponse>;
+  uploadAttachment?: (threadId: string, file: File) => Promise<AttachmentInfo>;
+  getAttachment?: (attachmentId: string) => Promise<Blob>;
+};
+
+function httpExtension(client: HttpClient): HttpClientExtension {
+  return client as HttpClientExtension;
+}
+
+function workspaceFixture(
+  workspaceId: string,
+  status: Workspace["status"] = "active",
+): Workspace {
+  return {
+    workspace_id: workspaceId,
+    project_id: "p1",
+    kind: "worktree",
+    status,
+    branch_name: `braid/${workspaceId}`,
+    worktree_path: `/worktrees/${workspaceId}`,
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
+function checkpointFixture(
+  checkpointId: string,
+  threadId: string,
+): CheckpointRecord {
+  return {
+    checkpoint_id: checkpointId,
+    thread_id: threadId,
+    turn_id: "turn-1",
+    kind: "turn",
+    created_at: 1,
+    skipped_files: [],
+  };
+}
+
+function approvalFixture(
+  approvalId: string,
+  workspaceId: string,
+  status: ActionApproval["status"] = "pending",
+): ActionApproval {
+  return {
+    approval_id: approvalId,
+    workspace_id: workspaceId,
+    thread_id: "t1",
+    action_id: "build",
+    command_sha256: "abc123",
+    canonical_commands: ["npm test"],
+    status,
+  };
+}
+
+function quickActionsFixture(workspaceId: string): QuickActionsResponse {
+  return {
+    workspace_id: workspaceId,
+    actions: [
+      {
+        action_id: "build",
+        title: "Build",
+        description: "run tests",
+        commands: [
+          {
+            action_id: "build",
+            command: "npm",
+            args: ["test"],
+            cwd: ".",
+            env: {},
+          },
+        ],
+        trust: "untrusted",
+      },
+    ],
+    warnings: [],
+    pending_approvals: [],
+  };
+}
+
+function attachmentFixture(
+  attachmentId: string,
+  threadId: string,
+): AttachmentInfo {
+  return {
+    attachment_id: attachmentId,
+    thread_id: threadId,
+    name: "note.txt",
+    mime_type: "text/plain",
+    size_bytes: 5,
+    sha256: "abc123",
+    created_at: 1,
+  };
+}
+
+function ptySessionFixture(sessionId: string): PtySessionInfo {
+  return { session_id: sessionId, status: "running", exit_code: null };
+}
+
+function diffPageFixture(): PaginatedDiffResponse {
+  return {
+    files: [{ path: "src/a.ts", additions: 1, deletions: 0 }],
+    patches: [{ path: "src/a.ts", patch: "@@" }],
+    next_cursor: null,
+    has_more: false,
+  };
+}
+
+describe("client runtime extension", () => {
+  // REQ-001/REQ-010: project settings and workspace listing reach the REST contract.
+  it("http_client_patches_project_and_lists_workspaces", async () => {
+    const patch = captureHttp({ ...project("p1"), auto_worktree: true });
+    const updated = await httpExtension(patch.client).updateProject?.("p1", {
+      auto_worktree: true,
+    });
+    expect(patch.calls[0]?.url).toBe("https://host.example/api/projects/p1");
+    expect(patch.calls[0]?.init.method).toBe("PATCH");
+    expect(JSON.parse(String(patch.calls[0]?.init.body))).toEqual({
+      auto_worktree: true,
+    });
+    expect(headerValue(patch.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+    expect(updated?.auto_worktree).toBe(true);
+
+    const list = captureHttp({ workspaces: [workspaceFixture("ws1")] });
+    const workspaces = await httpExtension(list.client).listWorkspaces?.("p1");
+    expect(list.calls[0]?.url).toBe(
+      "https://host.example/api/projects/p1/workspaces",
+    );
+    expect(list.calls[0]?.init.method).toBe("GET");
+    expect(workspaces).toEqual([workspaceFixture("ws1")]);
+  });
+
+  // REQ-003/REQ-005: checkpoint and Quick Action DTOs are parsed from one source.
+  it("http_client_lists_checkpoints_and_quick_actions", async () => {
+    const checkpointCall = captureHttp({
+      checkpoints: [checkpointFixture("cp1", "t1")],
+    });
+    const checkpoints = await httpExtension(
+      checkpointCall.client,
+    ).listCheckpoints?.("t1");
+    expect(checkpointCall.calls[0]?.url).toBe(
+      "https://host.example/api/threads/t1/checkpoints",
+    );
+    expect(checkpoints).toEqual([checkpointFixture("cp1", "t1")]);
+
+    const plain = captureHttp(quickActionsFixture("main"));
+    const actions = await httpExtension(plain.client).listQuickActions?.("p1");
+    expect(plain.calls[0]?.url).toBe(
+      "https://host.example/api/projects/p1/quick-actions",
+    );
+    expect(plain.calls[0]?.url).not.toContain("workspace_id");
+    expect(actions?.actions[0]?.action_id).toBe("build");
+
+    const scoped = captureHttp(quickActionsFixture("ws1"));
+    await httpExtension(scoped.client).listQuickActions?.("p1", "ws1");
+    const url = new URL(String(scoped.calls[0]?.url));
+    expect(url.pathname).toBe("/api/projects/p1/quick-actions");
+    expect(url.searchParams.get("workspace_id")).toBe("ws1");
+  });
+
+  // REQ-006/REQ-008: attachment and PTY listings use the exact REST paths.
+  it("http_client_lists_attachments_and_pty_sessions", async () => {
+    const attachments = captureHttp({
+      attachments: [attachmentFixture("att-1", "t1")],
+    });
+    const listed = await httpExtension(attachments.client).listAttachments?.(
+      "t1",
+    );
+    expect(attachments.calls[0]?.url).toBe(
+      "https://host.example/api/threads/t1/attachments",
+    );
+    expect(listed).toEqual([attachmentFixture("att-1", "t1")]);
+
+    const sessions = captureHttp({ sessions: [ptySessionFixture("s1")] });
+    const listedSessions = await httpExtension(
+      sessions.client,
+    ).listPtySessions?.("ws1");
+    expect(sessions.calls[0]?.url).toBe(
+      "https://host.example/api/workspaces/ws1/pty",
+    );
+    expect(listedSessions).toEqual([ptySessionFixture("s1")]);
+  });
+
+  // REQ-006: PTY creation and close map to the host lifecycle endpoints.
+  it("http_client_creates_and_closes_pty_sessions", async () => {
+    const create = captureHttp(ptySessionFixture("s1"));
+    const created = await httpExtension(create.client).createPtySession?.(
+      "ws1",
+      { cols: 100, rows: 40 },
+    );
+    expect(create.calls[0]?.url).toBe(
+      "https://host.example/api/workspaces/ws1/pty",
+    );
+    expect(create.calls[0]?.init.method).toBe("POST");
+    expect(JSON.parse(String(create.calls[0]?.init.body))).toMatchObject({
+      cols: 100,
+      rows: 40,
+    });
+    expect(created?.session_id).toBe("s1");
+
+    const close = captureHttp(undefined);
+    await httpExtension(close.client).closePtySession?.("s1");
+    expect(close.calls[0]?.url).toBe("https://host.example/api/pty/s1");
+    expect(close.calls[0]?.init.method).toBe("DELETE");
+  });
+
+  // REQ-007/AC-019: only caller-supplied diff parameters are serialized.
+  it("http_client_sends_only_supplied_diff_params", async () => {
+    const page = diffPageFixture();
+    const all = captureHttp(page);
+    const result = await httpExtension(all.client).getDiff?.("p1", {
+      workspace_id: "ws1",
+      thread_id: "t1",
+      base_ref: "HEAD~1",
+      checkpoint_id: "cp1",
+      file_path: "src/a.ts",
+      limit: 20,
+      cursor: "5",
+    });
+    const url = new URL(String(all.calls[0]?.url));
+    expect(url.pathname).toBe("/api/projects/p1/diff");
+    expect(Object.fromEntries(url.searchParams.entries())).toEqual({
+      workspace_id: "ws1",
+      thread_id: "t1",
+      base_ref: "HEAD~1",
+      checkpoint_id: "cp1",
+      file_path: "src/a.ts",
+      limit: "20",
+      cursor: "5",
+    });
+    expect(result).toEqual(page);
+
+    const minimal = captureHttp(page);
+    await httpExtension(minimal.client).getDiff?.("p1", { limit: 2 });
+    const minimalUrl = new URL(String(minimal.calls[0]?.url));
+    expect(Array.from(minimalUrl.searchParams.keys())).toEqual(["limit"]);
+  });
+
+  // REQ-008/AC-018: uploads use FormData; downloads return an authenticated Blob.
+  it("http_client_uploads_form_data_and_downloads_blobs", async () => {
+    const file = new File(["hello"], "note.txt", { type: "text/plain" });
+    const upload = captureHttp(attachmentFixture("att-1", "t1"));
+    const saved = await httpExtension(upload.client).uploadAttachment?.(
+      "t1",
+      file,
+    );
+    expect(upload.calls[0]?.url).toBe("https://host.example/api/attachments");
+    expect(upload.calls[0]?.init.method).toBe("POST");
+    expect(headerValue(upload.calls[0]?.init, "content-type")).toBeUndefined();
+    const body = upload.calls[0]?.init.body as FormData;
+    expect(body).toBeInstanceOf(FormData);
+    expect(String(body.get("thread_id"))).toBe("t1");
+    expect((body.get("file") as File).name).toBe("note.txt");
+    expect(saved?.attachment_id).toBe("att-1");
+
+    const expected = new Blob(["bytes"], { type: "image/png" });
+    const download = captureBlob(expected);
+    const blob = await httpExtension(download.client).getAttachment?.("att-1");
+    expect(download.calls[0]?.url).toBe(
+      "https://host.example/api/attachments/att-1",
+    );
+    expect(headerValue(download.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+    expect(blob).toBe(expected);
+  });
+
+  it("new_query_keys_are_host_scoped_and_distinct", () => {
+    function keyFor(name: string, args: unknown[]): unknown[] {
+      const group = (clientQueries as unknown as Record<string, unknown>)[name];
+      const record = group as Record<string, unknown> | undefined;
+      const factory = record?.list ?? record?.all;
+      if (typeof factory !== "function") {
+        throw new Error(`${name} key factory is missing`);
+      }
+      const value = (factory as (...values: unknown[]) => unknown)(...args);
+      const key = Array.isArray(value)
+        ? value
+        : (value as { queryKey?: unknown } | undefined)?.queryKey;
+      if (!Array.isArray(key)) {
+        throw new Error(`${name} query key is missing`);
+      }
+      return key;
+    }
+
+    const cases: Array<{
+      name: string;
+      domain: string;
+      args: unknown[];
+    }> = [
+      {
+        name: "workspaceKeys",
+        domain: "workspace",
+        args: ["hostA", "p1", "ws1"],
+      },
+      { name: "diffKeys", domain: "diff", args: ["hostA", "p1", "ws1"] },
+      { name: "checkpointKeys", domain: "checkpoint", args: ["hostA", "t1"] },
+      {
+        name: "quickActionKeys",
+        domain: "quick",
+        args: ["hostA", "p1", "ws1"],
+      },
+      {
+        name: "attachmentKeys",
+        domain: "attachment",
+        args: ["hostA", "t1"],
+      },
+    ];
+    for (const { name, domain, args } of cases) {
+      const key = keyFor(name, args);
+      expect(key[0], name).toBe("hostA");
+      expect(String(key[1]).toLowerCase(), name).toContain(domain);
+      for (const id of args.slice(1)) {
+        expect(key, name).toContain(id);
+      }
+      expect(keyFor(name, ["hostB", ...args.slice(1)]), name).not.toEqual(key);
+      const last = args[args.length - 1];
+      expect(
+        keyFor(name, [...args.slice(0, -1), `${String(last)}-2`]),
+        name,
+      ).not.toEqual(key);
+    }
+  });
+
+  type HostRecord = Record<string, unknown>;
+  type StoreExtension = BraidStoreApi & {
+    applyQueueReorder?: (hostId: string, result: QueueReorderResult) => void;
+    setQueueReorder?: (hostId: string, result: QueueReorderResult) => void;
+    applyCommandResult?: (
+      hostId: string,
+      method: string,
+      result: unknown,
+    ) => void;
+    applyRpcResult?: (hostId: string, method: string, result: unknown) => void;
+    applyResult?: (hostId: string, method: string, result: unknown) => void;
+    setQuickActions?: (
+      hostId: string,
+      workspaceId: string,
+      value: QuickActionsResponse,
+    ) => void;
+    applyQuickActions?: (
+      hostId: string,
+      workspaceId: string,
+      value: QuickActionsResponse,
+    ) => void;
+    setPreferences?: (value: Record<string, unknown>) => void;
+    setUiPreferences?: (value: Record<string, unknown>) => void;
+    setLayoutPreferences?: (value: unknown) => void;
+    setDrawerPreferences?: (value: unknown) => void;
+    setDiffPreferences?: (value: unknown) => void;
+  };
+
+  function hostRecord(store: BraidStoreApi): HostRecord {
+    return (store.getState().hosts.hostA ?? {}) as HostRecord;
+  }
+
+  function hostSlice(store: BraidStoreApi, name: string): HostRecord {
+    const value = hostRecord(store)[name];
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error(`${name} slice is missing`);
+    }
+    return value as HostRecord;
+  }
+
+  function versionOf(value: unknown): unknown {
+    if (typeof value === "number") return value;
+    if (value && typeof value === "object") {
+      return (value as { version?: unknown }).version;
+    }
+    return undefined;
+  }
+
+  function applyQueueReorder(
+    store: BraidStoreApi,
+    result: QueueReorderResult,
+  ): void {
+    const extended = store as StoreExtension;
+    const direct = extended.applyQueueReorder ?? extended.setQueueReorder;
+    if (typeof direct === "function") {
+      direct.call(store, "hostA", result);
+      return;
+    }
+    const generic =
+      extended.applyCommandResult ??
+      extended.applyRpcResult ??
+      extended.applyResult;
+    if (typeof generic === "function") {
+      generic.call(store, "hostA", "queued_turn_reorder", result);
+      return;
+    }
+    throw new Error("queue reorder reducer is missing");
+  }
+
+  // REQ-010/AC-017/AC-019: workspace and watcher events land in per-host slices.
+  it("store_workspace_updated_and_files_changed_slices", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "workspace_updated",
+        workspace: workspaceFixture("ws1"),
+      }),
+    );
+    expect(hostSlice(store, "workspacesByProject").p1).toContainEqual(
+      workspaceFixture("ws1"),
+    );
+
+    const before = { ...hostRecord(store) };
+    delete before.fileChangesVersionByWorkspace;
+    store.applyEvent(
+      "hostA",
+      envelope(0, "t1", {
+        type: "workspace_files_changed",
+        workspace_id: "ws1",
+      }),
+    );
+    const after = { ...hostRecord(store) };
+    const versions = after.fileChangesVersionByWorkspace as
+      | Record<string, unknown>
+      | undefined;
+    expect(versions, "fileChangesVersionByWorkspace").toBeDefined();
+    expect(versionOf(versions?.ws1)).toBeDefined();
+    delete after.fileChangesVersionByWorkspace;
+    expect(after).toEqual(before);
+  });
+
+  // REQ-003: checkpoint events populate the thread slice and soft-rollback turns.
+  it("store_checkpoint_events_mark_rolled_back_turns", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "checkpoint_created",
+        checkpoint: checkpointFixture("cp1", "t1"),
+      }),
+    );
+    expect(
+      JSON.stringify(hostSlice(store, "checkpointsByThread").t1),
+    ).toContain("cp1");
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", {
+        type: "turn_completed",
+        turn: turn("turn-1", "t1", 1, "completed"),
+      }),
+    );
+    const before = JSON.stringify(hostSlice(store, "checkpointsByThread"));
+    store.applyEvent(
+      "hostA",
+      envelope(3, "t1", {
+        type: "checkpoint_restored",
+        thread_id: "t1",
+        restore_mode: "files_and_conversation",
+        rolled_back_turn_ids: ["turn-1"],
+        restored_turn_ids: [],
+      }),
+    );
+    expect(JSON.stringify(hostSlice(store, "checkpointsByThread"))).not.toBe(
+      before,
+    );
+    const rolled = (hostRecord(store).turnsByThread as Record<string, Turn[]>)
+      .t1?.[0];
+    expect(rolled?.rolled_back_at ?? null).not.toBeNull();
+    expect(rolled?.rolled_back_by_checkpoint_id ?? null).not.toBeNull();
+  });
+
+  // REQ-009: turn edits, reorders and queue changes keep dense positions.
+  it("store_queue_mutations_update_positions", () => {
+    const store = createBraidStore();
+    const queued = ["q1", "q2", "q3"].map((id, index) => ({
+      ...turn(id, "t1", index + 1, "queued" as const),
+      queue_position: index + 1,
+    }));
+    for (const item of queued) {
+      store.applyEvent(
+        "hostA",
+        envelope(item.ordinal, "t1", { type: "turn_queued", turn: item }),
+      );
+    }
+    store.applyEvent(
+      "hostA",
+      envelope(4, "t1", {
+        type: "turn_updated",
+        turn: {
+          ...queued[1],
+          user_message: { text: "edited", attachments: [] },
+        },
+      }),
+    );
+    applyQueueReorder(store, {
+      thread_id: "t1",
+      queued_turns: [queued[2], queued[1], queued[0]],
+    });
+    const rows =
+      (hostRecord(store).queuedTurns as Record<string, Turn[]>).t1 ?? [];
+    expect(rows.map((item) => item.turn_id)).toEqual(["q3", "q2", "q1"]);
+    expect(rows.map((item) => item.queue_position)).toEqual([1, 2, 3]);
+    expect(rows.find((item) => item.turn_id === "q2")?.user_message.text).toBe(
+      "edited",
+    );
+
+    store.applyEvent(
+      "hostA",
+      envelope(5, "t1", {
+        type: "queue_changed",
+        thread_id: "t1",
+        queue_held: true,
+        queued_turn_ids: ["q1", "q3"],
+      }),
+    );
+    const next =
+      (hostRecord(store).queuedTurns as Record<string, Turn[]>).t1 ?? [];
+    expect(next.map((item) => item.turn_id)).toEqual(["q1", "q3"]);
+    expect(
+      (hostRecord(store).threads as Thread[]).find(
+        (item) => item.thread_id === "t1",
+      )?.queue_held,
+    ).toBe(true);
+  });
+
+  // REQ-005/AC-020: workspace approvals, including cancelled ones, stay visible.
+  it("store_action_approval_requests_and_cancellations", () => {
+    const store = createBraidStore();
+    const pending = approvalFixture("ap1", "ws1");
+    store.applyEvent(
+      "hostA",
+      envelope(1, "ws1", {
+        type: "action_approval_requested",
+        approval: pending,
+        workspace_id: "ws1",
+      }),
+    );
+    expect(hostSlice(store, "actionApprovalsByWorkspace").ws1).toContainEqual(
+      pending,
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "ws1", {
+        type: "action_approval_resolved",
+        approval: approvalFixture("ap1", "ws1", "allowed_once"),
+        workspace_id: "ws1",
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(3, "ws1", {
+        type: "action_approval_resolved",
+        approval: approvalFixture("ap2", "ws1", "cancelled"),
+        workspace_id: "ws1",
+        pty_session_id: null,
+      }),
+    );
+    const approvals = hostSlice(store, "actionApprovalsByWorkspace").ws1 as
+      | ActionApproval[]
+      | undefined;
+    expect(approvals?.find((item) => item.approval_id === "ap1")?.status).toBe(
+      "allowed_once",
+    );
+    expect(approvals?.find((item) => item.approval_id === "ap2")?.status).toBe(
+      "cancelled",
+    );
+  });
+
+  // REQ-011/AC-020: Quick Action refresh has a dedicated workspace slice.
+  it("store_quick_actions_updated_refreshes_slice", () => {
+    const store = createBraidStore();
+    const extended = store as StoreExtension;
+    const setter = extended.setQuickActions ?? extended.applyQuickActions;
+    if (typeof setter === "function") {
+      setter.call(store, "hostA", "ws1", quickActionsFixture("ws1"));
+    }
+    store.applyEvent(
+      "hostA",
+      envelope(1, "ws1", {
+        type: "quick_actions_updated",
+        workspace_id: "ws1",
+      }),
+    );
+    const stored = hostSlice(store, "quickActionsByWorkspace").ws1;
+    expect(stored).toBeDefined();
+    if (typeof setter === "function") {
+      expect(JSON.stringify(stored)).toContain("build");
+    }
+  });
+
+  // REQ-010/AC-017: only non-sensitive preferences reach localStorage.
+  it("store_persists_layout_drawer_and_diff_preferences_without_tokens", () => {
+    const store = createBraidStore();
+    const extended = store as StoreExtension;
+    const combined = extended.setPreferences ?? extended.setUiPreferences;
+    const prefs = {
+      layout: { sidebarPercent: 20, threadPercent: 25 },
+      drawer: { open: true, tab: "diff" },
+      diff: { view: "split", wrap: false },
+    };
+    if (typeof combined === "function") {
+      combined.call(store, prefs);
+    } else {
+      extended.setLayoutPreferences?.call(store, prefs.layout);
+      extended.setDrawerPreferences?.call(store, prefs.drawer);
+      extended.setDiffPreferences?.call(store, prefs.diff);
+    }
+    const raw = window.localStorage.getItem("braid.preferences");
+    expect(raw).not.toBeNull();
+    const serialized = raw ?? "";
+    expect(serialized).toContain("sidebarPercent");
+    expect(serialized).toContain("split");
+    const lowered = serialized.toLowerCase();
+    expect(lowered).not.toContain("token");
+    expect(lowered).not.toContain("auth");
+    expect(lowered).not.toContain("secret");
+  });
+
+  type PtyLike = {
+    status?: unknown;
+    getStatus?: () => unknown;
+    resize?: (...args: unknown[]) => void;
+    close?: () => void;
+    disconnect?: () => void;
+  };
+
+  class FakePtyWebSocket {
+    static instances: FakePtyWebSocket[] = [];
+    readonly sent: unknown[] = [];
+    binaryType = "blob";
+    onopen?: () => void;
+    onmessage?: (event: { data: unknown }) => void;
+    onclose?: () => void;
+
+    constructor(
+      readonly url: string,
+      readonly protocols?: string | string[],
+    ) {
+      FakePtyWebSocket.instances.push(this);
+    }
+
+    send(data: unknown): void {
+      this.sent.push(data);
+    }
+
+    close(): void {
+      this.onclose?.();
+    }
+
+    open(): void {
+      this.onopen?.();
+    }
+
+    deliver(data: unknown): void {
+      this.onmessage?.({ data });
+    }
+  }
+
+  function bytesOf(value: unknown): number[] {
+    if (value instanceof Uint8Array) return Array.from(value);
+    if (value instanceof ArrayBuffer) {
+      return Array.from(new Uint8Array(value));
+    }
+    return Array.isArray(value) ? (value as number[]) : [];
+  }
+
+  function lastFrame(
+    socket: FakePtyWebSocket | undefined,
+  ): Record<string, unknown> | undefined {
+    if (!socket || socket.sent.length === 0) return undefined;
+    const raw = socket.sent[socket.sent.length - 1];
+    if (typeof raw !== "string") return undefined;
+    try {
+      return JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function ptyStatus(client: PtyLike): unknown {
+    if (client.status !== undefined) return client.status;
+    return typeof client.getStatus === "function"
+      ? client.getStatus()
+      : undefined;
+  }
+
+  // REQ-006/REQ-011: /ws/pty carries auth subprotocols, binary I/O and control frames.
+  it("pty_client_streams_binary_frames_and_control_messages", async () => {
+    const globals = globalThis as unknown as { WebSocket?: unknown };
+    const original = globals.WebSocket;
+    FakePtyWebSocket.instances.length = 0;
+    globals.WebSocket = FakePtyWebSocket;
+    try {
+      const exported = (clientIndex as unknown as Record<string, unknown>)
+        .PtyClient;
+      if (typeof exported !== "function") {
+        throw new Error("PtyClient is not exported by the client runtime");
+      }
+      const PtyClient = exported as new (
+        options: Record<string, unknown>,
+      ) => PtyLike;
+      const bytes = vi.fn();
+      const exit = vi.fn();
+      const error = vi.fn();
+      const options = {
+        baseUrl: "wss://host.example",
+        url: "wss://host.example/ws/pty/s1",
+        wsUrl: "wss://host.example/ws/pty/s1",
+        sessionId: "s1",
+        token: "device-token",
+        onBytes: bytes,
+        onData: bytes,
+        onBinary: bytes,
+        onExit: exit,
+        onError: error,
+      };
+      const client = new PtyClient(options);
+      const socket = FakePtyWebSocket.instances[0];
+      expect(socket?.url).toContain("/ws/pty/s1");
+      const protocols = String(socket?.protocols);
+      expect(protocols).toContain("braid.v1");
+      expect(protocols).toContain("auth.device-token");
+      expect(ptyStatus(client)).toBeDefined();
+
+      socket?.open();
+      socket?.deliver(new Uint8Array([1, 2, 3]));
+      expect(bytes).toHaveBeenCalled();
+      expect(bytesOf(bytes.mock.calls[0]?.[0])).toEqual([1, 2, 3]);
+
+      const resize = client.resize;
+      expect(typeof resize, "PtyClient.resize").toBe("function");
+      try {
+        resize?.call(client, 100, 40);
+      } catch {
+        // Implementations may prefer a single size object; retried below.
+      }
+      let frame = lastFrame(socket);
+      if (frame?.type !== "resize" || frame.cols !== 100 || frame.rows !== 40) {
+        resize?.call(client, { cols: 100, rows: 40 });
+        frame = lastFrame(socket);
+      }
+      expect(frame).toMatchObject({ type: "resize", cols: 100, rows: 40 });
+
+      socket?.deliver(JSON.stringify({ type: "exit", exit_code: 7 }));
+      expect(exit).toHaveBeenCalled();
+      const exitArg = exit.mock.calls[0]?.[0];
+      expect(
+        exitArg === 7 ||
+          (exitArg !== null &&
+            typeof exitArg === "object" &&
+            "exit_code" in exitArg &&
+            exitArg.exit_code === 7),
+      ).toBe(true);
+
+      socket?.deliver(
+        JSON.stringify({
+          type: "error",
+          code: "validation_failed",
+          message: "bad resize",
+        }),
+      );
+      expect(error).toHaveBeenCalled();
+      const errorArg = error.mock.calls[0]?.[0];
+      const errorText =
+        JSON.stringify(errorArg) +
+        String((errorArg as { message?: unknown })?.message ?? "");
+      expect(errorText).toContain("bad resize");
+      expect(errorText).toContain("validation_failed");
+
+      const close = client.close ?? client.disconnect;
+      close?.call(client);
+      expect(ptyStatus(client)).toBe("closed");
+
+      new PtyClient({ ...options, sessionId: "s2", token: undefined });
+      const second = FakePtyWebSocket.instances[1];
+      expect(String(second?.protocols)).toContain("braid.v1");
+      expect(String(second?.protocols)).not.toContain("auth.");
+    } finally {
+      globals.WebSocket = original;
+    }
+  });
+});

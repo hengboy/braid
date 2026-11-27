@@ -1,0 +1,546 @@
+//! External worktree creation, removal and merge lifecycle.
+//!
+//! A workspace lives at `{worktrees_root}/{repo_name}/{directory_prefix}-{hash16}`. The hash binds
+//! the directory to the repository's canonical common Git directory and the generated branch, so
+//! two repositories that share a basename still receive distinct managed directories.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use braid_core::ports::{
+    CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
+    CheckpointSnapshot, GitWorkspacePort, PortError, WorktreeCheckout, WorktreeMergeOutcome,
+    WorktreeMergeRequest, WorktreeRequest,
+};
+use sha2::{Digest, Sha256};
+
+use crate::checkpoint;
+use crate::error::GitError;
+use crate::lock::{RepoLock, with_lock_retry};
+use crate::{args, git_capture, git_failure_message, git_succeeds, git_text, identity_overrides};
+
+/// Configuration for the managed worktree root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitWorkspaceConfig {
+    /// Root directory that holds every managed repository directory.
+    pub worktrees_root: PathBuf,
+    /// Roots used by earlier configurations; still recognized for guarded removal.
+    pub previous_worktrees_roots: Vec<PathBuf>,
+}
+
+/// Git-backed implementation of the workspace and checkpoint port.
+pub struct GitWorkspace {
+    pub(crate) config: GitWorkspaceConfig,
+    pub(crate) locks: RepoLock,
+    pub(crate) repositories: Mutex<HashMap<String, PathBuf>>,
+}
+
+impl GitWorkspace {
+    /// Build an adapter from an explicit worktree root configuration.
+    pub fn new(config: GitWorkspaceConfig) -> Self {
+        Self {
+            config,
+            locks: RepoLock::default(),
+            repositories: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Remember the shared repository a project's managed work is rooted in.
+    pub(crate) fn remember_repository(&self, project_id: &str, repository_root: &Path) {
+        let mut repositories = self
+            .repositories
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        repositories.insert(project_id.to_owned(), repository_root.to_path_buf());
+    }
+
+    /// The shared repository recorded for a project.
+    pub(crate) fn repository_for(&self, project_id: &str) -> Option<PathBuf> {
+        self.repositories
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(project_id)
+            .cloned()
+    }
+
+    fn managed_roots(&self) -> Vec<&Path> {
+        std::iter::once(self.config.worktrees_root.as_path())
+            .chain(
+                self.config
+                    .previous_worktrees_roots
+                    .iter()
+                    .map(PathBuf::as_path),
+            )
+            .collect()
+    }
+
+    fn validate_roots(&self) -> Result<(), GitError> {
+        for root in self.managed_roots() {
+            if !root.is_absolute() || root.parent().is_none() {
+                return Err(GitError::forbidden(format!(
+                    "managed worktree root must be a non-root absolute path: {}",
+                    root.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a candidate path and require it to be a direct second-level managed directory.
+    fn managed_guard(&self, candidate: &Path) -> Result<PathBuf, GitError> {
+        let canonical = candidate.canonicalize().map_err(|error| {
+            GitError::forbidden(format!(
+                "worktree path is not a managed directory: {} ({error})",
+                candidate.display()
+            ))
+        })?;
+        for root in self.managed_roots() {
+            let Ok(root) = root.canonicalize() else {
+                continue;
+            };
+            let Ok(relative) = canonical.strip_prefix(&root) else {
+                continue;
+            };
+            let components: Vec<Component<'_>> = relative.components().collect();
+            if components.len() == 2
+                && components
+                    .iter()
+                    .all(|component| matches!(component, Component::Normal(_)))
+            {
+                return Ok(canonical);
+            }
+        }
+        Err(GitError::forbidden(format!(
+            "worktree path escapes its managed root: {}",
+            canonical.display()
+        )))
+    }
+
+    async fn create_worktree_inner(
+        &self,
+        request: WorktreeRequest,
+    ) -> Result<WorktreeCheckout, GitError> {
+        let _guard = self.locks.acquire(&request.project_id).await;
+        self.validate_roots()?;
+
+        let repository_root = request.repository_root.canonicalize().map_err(|error| {
+            GitError::git_unavailable(format!(
+                "repository root is not usable: {} ({error})",
+                request.repository_root.display()
+            ))
+        })?;
+        let repo_name = repository_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| GitError::git_unavailable("repository root has no directory name"))?;
+        let common_dir = common_dir(&repository_root)?;
+        // The branch carries one `braid/` namespace and one short thread identifier; the title
+        // only supplies the human-readable slug, so a raw title never breaks the ref name.
+        let branch_name = format!(
+            "braid/{}-{}",
+            sanitize_slug(&request.branch_prefix),
+            short_id(&request.thread_id)
+        );
+        let hash = hash16(&common_dir, &branch_name);
+        let directory_prefix = truncate_edge(&truncate_utf8(
+            &sanitize_slug(&request.branch_prefix).replace('/', "-"),
+            23,
+        ));
+        let parent = self.config.worktrees_root.join(&repo_name);
+        std::fs::create_dir_all(&parent)?;
+
+        let mut suffix = 1u32;
+        let worktree_path = loop {
+            let name = if suffix == 1 {
+                format!("{directory_prefix}-{hash}")
+            } else {
+                format!("{directory_prefix}-{hash}-{suffix}")
+            };
+            let candidate = parent.join(name);
+            match std::fs::symlink_metadata(&candidate) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break candidate,
+                Err(error) => return Err(error.into()),
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        // A link into a real managed directory is treated as a collision; a link
+                        // that leaves the managed root is rejected instead of followed.
+                        self.managed_guard(&candidate)?;
+                    }
+                }
+            }
+            suffix += 1;
+            if suffix > 1_000 {
+                return Err(GitError::validation(
+                    "no free managed worktree directory was found",
+                ));
+            }
+        };
+
+        let mut add = args(&["worktree", "add", "-B", &branch_name]);
+        add.push(worktree_path.to_string_lossy().into_owned());
+        add.push(request.base_branch.clone());
+        let output = git_capture(&repository_root, &add)?;
+        if !output.status.success() {
+            return Err(GitError::git_unavailable(git_failure_message(
+                &add, &output,
+            )));
+        }
+        self.remember_repository(&request.project_id, &repository_root);
+
+        Ok(WorktreeCheckout {
+            branch_name,
+            worktree_path,
+        })
+    }
+
+    async fn remove_worktree_inner(
+        &self,
+        project_id: &str,
+        worktree_path: &Path,
+        force: bool,
+    ) -> Result<(), GitError> {
+        let _guard = self.locks.acquire(project_id).await;
+        self.validate_roots()?;
+        if std::fs::symlink_metadata(worktree_path).is_err() {
+            return Ok(());
+        }
+        let canonical = self.managed_guard(worktree_path)?;
+        if worktree_is_dirty(&canonical)? && !force {
+            return Err(GitError::dirty_worktree(format!(
+                "worktree has uncommitted changes: {}",
+                canonical.display()
+            )));
+        }
+        let common = common_dir(&canonical)?;
+        let main_root = main_checkout_root(&common)?;
+        // Force is opt-in: an unforced removal of a clean tree must let Git validate the tree, and
+        // a dirty tree was already refused above.
+        let mut remove = args(&["worktree", "remove"]);
+        if force {
+            remove.push("--force".to_owned());
+        }
+        remove.push(canonical.to_string_lossy().into_owned());
+        let output = git_capture(&main_root, &remove)?;
+        if !output.status.success() {
+            if !force {
+                return Err(GitError::git_unavailable(git_failure_message(
+                    &remove, &output,
+                )));
+            }
+            std::fs::remove_dir_all(&canonical)?;
+        }
+        if self.repository_for(project_id).is_none() {
+            self.remember_repository(project_id, &main_root);
+        }
+        Ok(())
+    }
+
+    async fn merge_worktree_inner(
+        &self,
+        request: WorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, GitError> {
+        let _guard = self.locks.acquire(&request.project_id).await;
+        self.validate_roots()?;
+        validate_branch_name(&request.merge_target_branch)?;
+
+        let worktree_path = request.worktree_path.canonicalize().map_err(|error| {
+            GitError::not_found(format!(
+                "worktree does not exist: {} ({error})",
+                request.worktree_path.display()
+            ))
+        })?;
+        let common = common_dir(&worktree_path)?;
+        let main_root = main_checkout_root(&common)?;
+
+        if worktree_is_dirty(&worktree_path)? {
+            return Err(GitError::dirty_worktree(
+                "source worktree has uncommitted changes",
+            ));
+        }
+
+        let target_ref = format!("refs/heads/{}", request.merge_target_branch);
+        let verify = args(&[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{target_ref}^{{commit}}"),
+        ]);
+        if !git_succeeds(&main_root, &verify) {
+            return Err(GitError::not_found(format!(
+                "target branch does not exist: {}",
+                request.merge_target_branch
+            )));
+        }
+
+        let head_ref = git_capture(&main_root, &args(&["symbolic-ref", "-q", "HEAD"]))?;
+        let head_text = String::from_utf8_lossy(&head_ref.stdout).trim().to_owned();
+        if !head_ref.status.success() || head_text != target_ref {
+            return Err(GitError::invalid_state(format!(
+                "main checkout is not on {}",
+                request.merge_target_branch
+            )));
+        }
+
+        if worktree_is_dirty(&main_root)? || merge_in_progress(&main_root)? {
+            return Err(GitError::dirty_worktree(
+                "main checkout is dirty or has an operation in progress",
+            ));
+        }
+
+        let source_ref = git_capture(&worktree_path, &args(&["symbolic-ref", "-q", "HEAD"]))?;
+        let source_ref = String::from_utf8_lossy(&source_ref.stdout)
+            .trim()
+            .to_owned();
+        let Some(source_branch) = source_ref.strip_prefix("refs/heads/") else {
+            return Err(GitError::invalid_state(
+                "source worktree is not on a named branch",
+            ));
+        };
+        let source_branch = source_branch.to_owned();
+
+        let mut merge = identity_overrides(&main_root);
+        merge.extend(args(&["merge", "--no-ff", "--no-edit", &source_branch]));
+        let merge_result = with_lock_retry(|| {
+            let output = git_capture(&main_root, &merge)?;
+            if output.status.success() {
+                return Ok(());
+            }
+            let message = git_failure_message(&merge, &output);
+            if looks_like_conflict(&message) {
+                Err(GitError::worktree_conflict(message))
+            } else {
+                Err(GitError::git_unavailable(message))
+            }
+        })
+        .await;
+
+        if let Err(error) = merge_result {
+            let _ = git_capture(&main_root, &args(&["merge", "--abort"]));
+            return Err(error);
+        }
+
+        let merged_commit_sha = git_text(&main_root, &args(&["rev-parse", "HEAD"]))?;
+        Ok(WorktreeMergeOutcome { merged_commit_sha })
+    }
+}
+
+#[async_trait]
+impl GitWorkspacePort for GitWorkspace {
+    async fn create_worktree(
+        &self,
+        request: WorktreeRequest,
+    ) -> Result<WorktreeCheckout, PortError> {
+        Ok(self.create_worktree_inner(request).await?)
+    }
+
+    async fn remove_worktree(
+        &self,
+        project_id: &str,
+        worktree_path: &Path,
+        force: bool,
+    ) -> Result<(), PortError> {
+        Ok(self
+            .remove_worktree_inner(project_id, worktree_path, force)
+            .await?)
+    }
+
+    async fn merge_worktree(
+        &self,
+        request: WorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, PortError> {
+        Ok(self.merge_worktree_inner(request).await?)
+    }
+
+    async fn create_checkpoint(
+        &self,
+        request: CheckpointRequest,
+    ) -> Result<CheckpointSnapshot, PortError> {
+        Ok(checkpoint::create_checkpoint(self, request).await?)
+    }
+
+    async fn restore_checkpoint(
+        &self,
+        request: CheckpointRestoreRequest,
+    ) -> Result<CheckpointRestoreOutcome, PortError> {
+        Ok(checkpoint::restore_checkpoint(self, request).await?)
+    }
+
+    async fn delete_checkpoint(&self, request: CheckpointDeletion) -> Result<(), PortError> {
+        Ok(checkpoint::delete_checkpoint(self, request).await?)
+    }
+}
+
+/// Whether a checked-out directory has tracked or untracked changes.
+pub(crate) fn worktree_is_dirty(dir: &Path) -> Result<bool, GitError> {
+    let output = git_capture(dir, &args(&["status", "--porcelain"]))?;
+    if !output.status.success() {
+        return Err(GitError::git_unavailable(git_failure_message(
+            &args(&["status", "--porcelain"]),
+            &output,
+        )));
+    }
+    Ok(!output.stdout.is_empty())
+}
+
+/// Whether the main checkout is in the middle of a merge, rebase, cherry-pick or revert.
+fn merge_in_progress(main_root: &Path) -> Result<bool, GitError> {
+    let git_dir = git_text(
+        main_root,
+        &args(&["rev-parse", "--path-format=absolute", "--git-dir"]),
+    )?;
+    let git_dir = PathBuf::from(git_dir);
+    Ok([
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .iter()
+    .any(|marker| git_dir.join(marker).exists()))
+}
+
+/// The canonical common Git directory, resolved against the checkout before canonicalizing.
+pub(crate) fn common_dir(dir: &Path) -> Result<PathBuf, GitError> {
+    let raw = git_text(
+        dir,
+        &args(&["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+    )?;
+    let path = PathBuf::from(raw);
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        dir.join(path)
+    };
+    absolute.canonicalize().map_err(|error| {
+        GitError::git_unavailable(format!("git common directory is not resolvable: {error}"))
+    })
+}
+
+/// The working checkout that owns a common Git directory.
+pub(crate) fn main_checkout_root(common: &Path) -> Result<PathBuf, GitError> {
+    let Some(parent) = common.parent() else {
+        return Err(GitError::git_unavailable(
+            "git common directory has no parent checkout",
+        ));
+    };
+    Ok(parent.to_path_buf())
+}
+
+/// Reject an empty, option-like or malformed branch name before it reaches Git arguments.
+fn validate_branch_name(name: &str) -> Result<(), GitError> {
+    let invalid = name.is_empty()
+        || name.starts_with('-')
+        || name.contains("..")
+        || name.contains('\0')
+        || name.contains("@{")
+        || name.ends_with(".lock")
+        || name.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        });
+    if invalid {
+        return Err(GitError::validation(format!(
+            "invalid merge target branch: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn looks_like_conflict(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("conflict")
+        || message.contains("automatic merge failed")
+        || message.contains("would be overwritten")
+}
+
+fn short_id(workspace_id: &str) -> String {
+    let mut id: String = workspace_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .take(8)
+        .collect();
+    if id.len() < 8 {
+        let digest = Sha256::digest(workspace_id.as_bytes());
+        let hex = hex_lower(&digest);
+        let padding: String = hex.chars().take(8 - id.len()).collect();
+        id.push_str(&padding);
+    }
+    id
+}
+
+fn hash16(common_dir: &Path, branch_name: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(common_dir.to_string_lossy().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(branch_name.as_bytes());
+    hex_lower(&hasher.finalize()).chars().take(16).collect()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
+}
+
+/// Turn a user-supplied prefix into a Git-ref-safe slug.
+fn sanitize_slug(input: &str) -> String {
+    let lowered = input.to_lowercase();
+    let mut output = String::with_capacity(lowered.len());
+    let mut previous_dash = false;
+    for character in lowered.chars() {
+        let kept =
+            character.is_alphanumeric() || character == '-' || character == '_' || character == '.';
+        let character = if kept { character } else { '-' };
+        if character == '-' {
+            if previous_dash {
+                continue;
+            }
+            previous_dash = true;
+        } else {
+            previous_dash = false;
+        }
+        output.push(character);
+    }
+    while output.contains("..") {
+        output = output.replace("..", "-");
+    }
+    let trimmed = output.trim_matches(|character| character == '-' || character == '.');
+    let mut trimmed = trimmed.to_owned();
+    while trimmed.ends_with(".lock") {
+        trimmed.truncate(trimmed.len() - ".lock".len());
+        trimmed = trimmed.trim_end_matches(['-', '.']).to_owned();
+    }
+    if trimmed.is_empty() {
+        "thread".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+fn truncate_edge(value: &str) -> String {
+    let trimmed = value.trim_end_matches(['-', '.']);
+    if trimmed.is_empty() {
+        "thread".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}

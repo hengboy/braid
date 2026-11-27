@@ -1,6 +1,7 @@
 import type { CreateProjectRequest, Project } from "@braid/protocol-ts";
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { getPlatform, type PlatformMode } from "@/platform";
@@ -10,6 +11,8 @@ export type ProjectSidebarProps = {
   selectedProjectId: string | null;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (request: CreateProjectRequest) => Promise<void>;
+  /** Persists the project's isolated-worktree default on the host. */
+  onToggleAutoWorktree?: (projectId: string, enabled: boolean) => void;
   mode: PlatformMode;
 };
 
@@ -19,6 +22,7 @@ export function ProjectSidebar({
   selectedProjectId,
   onSelectProject,
   onCreateProject,
+  onToggleAutoWorktree,
   mode,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
@@ -61,7 +65,10 @@ export function ProjectSidebar({
   };
 
   return (
-    <aside className="flex w-64 shrink-0 flex-col gap-4 border-r border-border bg-surface/60 p-3">
+    <aside
+      aria-label="Projects"
+      className="flex h-full min-h-0 w-full flex-col gap-4 overflow-y-auto border-r border-border bg-surface/60 p-3"
+    >
       <section className="flex flex-col gap-2">
         <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
           Projects
@@ -69,9 +76,9 @@ export function ProjectSidebar({
         {projects.length === 0 ? (
           <p className="text-xs text-muted-foreground">No projects yet.</p>
         ) : (
-          <ul className="flex flex-col gap-1">
+          <ul className="flex flex-col gap-2">
             {projects.map((project) => (
-              <li key={project.project_id}>
+              <li key={project.project_id} className="flex flex-col gap-1">
                 <button
                   type="button"
                   onClick={() => onSelectProject(project.project_id)}
@@ -93,6 +100,23 @@ export function ProjectSidebar({
                 <p className="truncate px-2 text-xs text-muted-foreground">
                   {project.root_path}
                 </p>
+                <label
+                  className="flex items-center gap-2 px-2 text-xs text-muted-foreground"
+                  htmlFor={`auto-worktree-${project.project_id}`}
+                >
+                  <Checkbox
+                    id={`auto-worktree-${project.project_id}`}
+                    aria-label={`Auto worktree for ${project.name}`}
+                    checked={project.auto_worktree === true}
+                    onCheckedChange={(checked) => {
+                      if (!onToggleAutoWorktree) {
+                        return;
+                      }
+                      onToggleAutoWorktree(project.project_id, checked);
+                    }}
+                  />
+                  <span>Auto worktree</span>
+                </label>
               </li>
             ))}
           </ul>

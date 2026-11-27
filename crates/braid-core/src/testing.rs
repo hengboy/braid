@@ -51,7 +51,7 @@ struct MockState {
     cancelled: HashSet<String>,
     closed_sessions: Vec<String>,
     forked_sessions: Vec<String>,
-    rewinds: Vec<(String, String)>,
+    rewinds: Vec<(String, u64)>,
     starts: usize,
     cancels: usize,
 }
@@ -149,8 +149,8 @@ impl MockProvider {
         lock(&self.shared.state).forked_sessions.clone()
     }
 
-    /// Rewind requests received as `(session_id, checkpoint_id)`, in arrival order.
-    pub fn rewind_calls(&self) -> Vec<(String, String)> {
+    /// Rewind requests received as `(session_id, num_turns)`, in arrival order.
+    pub fn rewind_calls(&self) -> Vec<(String, u64)> {
         lock(&self.shared.state).rewinds.clone()
     }
 
@@ -258,11 +258,9 @@ impl ProviderAdapter for MockProvider {
         Ok(format!("{session_id}-fork"))
     }
 
-    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
+    async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
         let mut state = self.state();
-        state
-            .rewinds
-            .push((session_id.to_owned(), checkpoint_id.to_owned()));
+        state.rewinds.push((session_id.to_owned(), num_turns));
         Ok(())
     }
 
