@@ -1,0 +1,60 @@
+{
+  "cases": [
+    {
+      "name": "budgeted suppressions, comments and rust iterator skip pass",
+      "files": {
+        "biome.json": "{\n  \"files\": {\n    \"includes\": [\"**/*.ts\", \"!dist\", \"!node_modules\"]\n  }\n}\n",
+        "checks/suppressions.json": "{\n  \"biome_excludes\": [\"!dist\", \"!node_modules\"],\n  \"entries\": [\n    {\n      \"path\": \"crates/demo/src/lib.rs\",\n      \"kind\": \"rust-allow\",\n      \"max_count\": 1,\n      \"owner\": \"backend\",\n      \"reason\": \"Budgeted legacy constructor argument list.\",\n      \"expires_on\": \"2099-12-31\"\n    },\n    {\n      \"path\": \"crates/demo/tests/live.rs\",\n      \"kind\": \"rust-ignore\",\n      \"max_count\": 1,\n      \"owner\": \"backend\",\n      \"reason\": \"Requires live external CLI binary.\",\n      \"expires_on\": \"2099-12-31\"\n    }\n  ]\n}\n",
+        "crates/demo/src/lib.rs": "// #[allow(dead_code)] in comment is ignored\n#[allow(clippy::too_many_arguments)]\npub fn example(items: Vec<i32>) -> Vec<i32> {\n    items.into_iter().skip(1).collect()\n}\n",
+        "crates/demo/tests/live.rs": "//! Every test here is `#[ignore]` in docs.\n#[test]\n#[ignore = \"requires live binary\"]\nfn smoke() {}\n",
+        "src/app.ts": "export const label = \"biome-ignore it.skip(\";\n"
+      },
+      "expect": { "exit": 0, "findings": [] }
+    },
+    {
+      "name": "unbudgeted rust allow attribute fails",
+      "files": {
+        "biome.json": "{\n  \"files\": {\n    \"includes\": [\"**/*.ts\", \"!dist\"]\n  }\n}\n",
+        "checks/suppressions.json": "{\n  \"biome_excludes\": [\"!dist\"],\n  \"entries\": []\n}\n",
+        "crates/demo/src/lib.rs": "#[allow(clippy::unwrap_used)]\npub fn bad() {}\n"
+      },
+      "expect": { "exit": 1, "findings": ["unbudgeted-suppression"] }
+    },
+    {
+      "name": "unbudgeted biome-ignore comment fails",
+      "files": {
+        "biome.json": "{\n  \"files\": {\n    \"includes\": [\"**/*.ts\", \"!dist\"]\n  }\n}\n",
+        "checks/suppressions.json": "{\n  \"biome_excludes\": [\"!dist\"],\n  \"entries\": []\n}\n",
+        "src/app.ts": "// biome-ignore lint/suspicious/noExplicitAny: temporary bypass\nexport const value: any = 1;\n"
+      },
+      "expect": { "exit": 1, "findings": ["unbudgeted-suppression"] }
+    },
+    {
+      "name": "unbudgeted it.skip call fails",
+      "files": {
+        "biome.json": "{\n  \"files\": {\n    \"includes\": [\"**/*.ts\", \"!dist\"]\n  }\n}\n",
+        "checks/suppressions.json": "{\n  \"biome_excludes\": [\"!dist\"],\n  \"entries\": []\n}\n",
+        "src/app.test.ts": "it.skip(\"disabled behavior\", () => {});\n"
+      },
+      "expect": { "exit": 1, "findings": ["unbudgeted-suppression"] }
+    },
+    {
+      "name": "expired suppression entry fails",
+      "files": {
+        "biome.json": "{\n  \"files\": {\n    \"includes\": [\"**/*.ts\", \"!dist\"]\n  }\n}\n",
+        "checks/suppressions.json": "{\n  \"biome_excludes\": [\"!dist\"],\n  \"entries\": [\n    {\n      \"path\": \"crates/demo/src/lib.rs\",\n      \"kind\": \"rust-allow\",\n      \"max_count\": 1,\n      \"owner\": \"backend\",\n      \"reason\": \"Expired temporary allowance.\",\n      \"expires_on\": \"2020-01-01\"\n    }\n  ]\n}\n",
+        "crates/demo/src/lib.rs": "#[allow(clippy::too_many_arguments)]\npub fn example() {}\n"
+      },
+      "expect": { "exit": 1, "findings": ["expired-suppression"] }
+    },
+    {
+      "name": "unexpected biome.json exclude fails",
+      "files": {
+        "biome.json": "{\n  \"files\": {\n    \"includes\": [\"**/*.ts\", \"!dist\", \"!src/legacy\"]\n  }\n}\n",
+        "checks/suppressions.json": "{\n  \"biome_excludes\": [\"!dist\"],\n  \"entries\": []\n}\n",
+        "src/app.ts": "export const ok = true;\n"
+      },
+      "expect": { "exit": 1, "findings": ["unexpected-biome-exclude"] }
+    }
+  ]
+}

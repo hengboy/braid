@@ -1,0 +1,56 @@
+{
+  "biome_excludes": [
+    "!dist",
+    "!node_modules",
+    "!target",
+    "!packages/protocol-ts/src/*.d.ts",
+    "!pnpm-lock.yaml",
+    "!.ai-workflow",
+    "!.localdocs",
+    "!.worktrees",
+    "!.idea",
+    "!src-tauri/gen"
+  ],
+  "entries": [
+    {
+      "path": "crates/braid-server/src/state.rs",
+      "kind": "rust-allow",
+      "max_count": 1,
+      "owner": "backend",
+      "reason": "AppState constructor accepts explicit runtime dependencies rather than a hidden service locator.",
+      "expires_on": "2027-05-26"
+    },
+    {
+      "path": "crates/braid-core/src/runtime/orchestrator.rs",
+      "kind": "rust-allow",
+      "max_count": 1,
+      "owner": "backend",
+      "reason": "Turn execution helper threads explicit persistence and watchdog handles across async boundaries.",
+      "expires_on": "2027-05-26"
+    },
+    {
+      "path": "crates/braid-core/src/storage.rs",
+      "kind": "rust-allow",
+      "max_count": 1,
+      "owner": "backend",
+      "reason": "Terminal turn projection write binds every persisted output column in one atomic SQLite statement.",
+      "expires_on": "2027-05-26"
+    },
+    {
+      "path": "crates/braid-adapters/tests/live_cli_smoke.rs",
+      "kind": "rust-ignore",
+      "max_count": 3,
+      "owner": "backend",
+      "reason": "Live CLI adapter smoke tests require authenticated local codex and claude binaries opted in via BRAID_LIVE_CLI_SMOKE=1.",
+      "expires_on": "2027-05-26"
+    },
+    {
+      "path": "crates/braid-cli/tests/e2e_live_cli_smoke.rs",
+      "kind": "rust-ignore",
+      "max_count": 1,
+      "owner": "backend",
+      "reason": "Headless live CLI smoke test requires authenticated local codex and claude binaries opted in via BRAID_LIVE_CLI_SMOKE=1.",
+      "expires_on": "2027-05-26"
+    }
+  ]
+}

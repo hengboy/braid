@@ -1,0 +1,42 @@
+{
+  "rust_workspace": {
+    "min_total": 232,
+    "max_ignored": 4
+  },
+  "rust_desktop": {
+    "min_total": 11,
+    "max_ignored": 0
+  },
+  "vitest_root": {
+    "min_total": 17,
+    "max_pending": 0
+  },
+  "vitest_client_runtime": {
+    "min_total": 23,
+    "max_pending": 0
+  },
+  "check_unit_test_files": [
+    "verify.test.js",
+    "changed.test.js",
+    "registry.test.js",
+    "docs.test.js",
+    "suite.test.js",
+    "suppressions.test.js",
+    "inventory.test.js"
+  ],
+  "fixtures": {
+    "arch-boundaries": {
+      "min_cases": 2
+    },
+    "tauri-command-registry": {
+      "min_cases": 9
+    },
+    "suppressions": {
+      "min_cases": 2
+    },
+    "protocol-drift": {
+      "min_cases": 2
+    }
+  },
+  "min_incidents": 1
+}
