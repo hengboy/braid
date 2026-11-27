@@ -15,25 +15,33 @@
     {
       "path": "crates/braid-server/src/state.rs",
       "kind": "rust-allow",
-      "max_count": 1,
+      "max_count": 2,
       "owner": "backend",
-      "reason": "AppState constructor accepts explicit runtime dependencies rather than a hidden service locator.",
+      "reason": "AppState constructors accept explicit runtime dependencies and collaborators rather than a hidden service locator.",
       "expires_on": "2027-05-26"
     },
     {
       "path": "crates/braid-core/src/runtime/orchestrator.rs",
       "kind": "rust-allow",
-      "max_count": 1,
+      "max_count": 2,
       "owner": "backend",
-      "reason": "Turn execution helper threads explicit persistence and watchdog handles across async boundaries.",
+      "reason": "Restore planning threads explicit persistence and rollback handles, and turn construction binds every persisted field; structs would hide those call sites.",
       "expires_on": "2027-05-26"
     },
     {
       "path": "crates/braid-core/src/storage.rs",
       "kind": "rust-allow",
-      "max_count": 1,
+      "max_count": 2,
       "owner": "backend",
-      "reason": "Terminal turn projection write binds every persisted output column in one atomic SQLite statement.",
+      "reason": "Attachment insert and terminal turn projection write bind every persisted column in one atomic SQLite statement.",
+      "expires_on": "2027-05-26"
+    },
+    {
+      "path": "crates/braid-core/tests/orchestrator_and_concurrency_tests.rs",
+      "kind": "rust-allow",
+      "max_count": 2,
+      "owner": "backend",
+      "reason": "Behavior-test rig helpers take explicit fixtures and handles so each seeded row is legible; grouping them into structs would obscure the tests.",
       "expires_on": "2027-05-26"
     },
     {
