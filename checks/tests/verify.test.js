@@ -28,6 +28,16 @@ function commandCheck(id, command, extra = {}) {
   };
 }
 
+function cleanGitEnv(extra = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_")) {
+      delete env[key];
+    }
+  }
+  return { ...env, ...extra };
+}
+
 function fixture(t, entries) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "braid-verify-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -59,13 +69,14 @@ function fixture(t, entries) {
       return spawnSync(process.execPath, ["scripts/verify.js", ...args], {
         cwd: root,
         encoding: "utf8",
+        env: cleanGitEnv(),
       });
     },
     runWithEnv(env, ...args) {
       return spawnSync(process.execPath, ["scripts/verify.js", ...args], {
         cwd: root,
         encoding: "utf8",
-        env,
+        env: cleanGitEnv(env),
       });
     },
   };
@@ -95,7 +106,11 @@ function writeRule(root, name, source) {
 }
 
 function git(repo, ...args) {
-  const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+  const result = spawnSync("git", args, {
+    cwd: repo,
+    encoding: "utf8",
+    env: cleanGitEnv(),
+  });
   assert.equal(result.status, 0, `git ${args.join(" ")}: ${combined(result)}`);
 }
 
