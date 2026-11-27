@@ -1043,6 +1043,8 @@ async fn pty_rest_ws_auth_replay_and_control_frames() {
     .await
     .expect("valid resize");
     let mut errors = 0;
+    // The live PTY forwards binary output frames interleaved with control errors, so drain
+    // non-error frames until the expected typed errors arrive instead of counting raw reads.
     for bad in [
         json!({ "type": "resize", "cols": 0, "rows": 24 }),
         json!({ "type": "unknown_future_frame" }),
@@ -1053,10 +1055,11 @@ async fn pty_rest_ws_auth_replay_and_control_frames() {
         ws.send(WsMessage::Text("{malformed".to_owned().into()))
             .await
             .expect("malformed frame");
-        for _ in 0..2 {
+        let mut pair_errors = 0;
+        while pair_errors < 2 {
             let frame = timeout(Duration::from_secs(2), ws.next())
                 .await
-                .expect("error frame arrives")
+                .expect("PTY frame arrives within 2s while collecting typed errors")
                 .expect("frame")
                 .expect("frame result");
             if let WsMessage::Text(text) = frame
@@ -1064,6 +1067,7 @@ async fn pty_rest_ws_auth_replay_and_control_frames() {
                 && value["type"] == json!("error")
             {
                 assert_eq!(value["code"], json!("validation_failed"), "{value}");
+                pair_errors += 1;
                 errors += 1;
             }
         }
