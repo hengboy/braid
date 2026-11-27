@@ -120,22 +120,38 @@ export function evaluateInventory(manifest, observed, options = {}) {
     return { ok: false, errors };
   }
 
-  const unitFiles = observed.check_unit_test_files;
-  if (!Array.isArray(unitFiles) || unitFiles.length === 0) {
+  const requiredUnitFiles = manifest.check_unit_test_files;
+  if (
+    !Array.isArray(requiredUnitFiles) ||
+    requiredUnitFiles.length === 0 ||
+    requiredUnitFiles.some(
+      (name) => typeof name !== "string" || name.trim().length === 0,
+    )
+  ) {
     errors.push({
       section: "check_unit_test_files",
-      code: "empty-unit-test-dir",
-      message: "checks/tests contains no unit test files",
+      code: "invalid-manifest",
+      message:
+        "manifest must declare check_unit_test_files as a non-empty array of file names",
     });
-  } else if (Array.isArray(manifest.check_unit_test_files)) {
-    const present = new Set(unitFiles);
-    for (const requiredFile of manifest.check_unit_test_files) {
-      if (!present.has(requiredFile)) {
-        errors.push({
-          section: "check_unit_test_files",
-          code: "missing-unit-test-file",
-          message: `required unit test file missing from checks/tests: ${requiredFile}`,
-        });
+  } else {
+    const unitFiles = observed.check_unit_test_files;
+    if (!Array.isArray(unitFiles) || unitFiles.length === 0) {
+      errors.push({
+        section: "check_unit_test_files",
+        code: "empty-unit-test-dir",
+        message: "checks/tests contains no unit test files",
+      });
+    } else {
+      const present = new Set(unitFiles);
+      for (const requiredFile of requiredUnitFiles) {
+        if (!present.has(requiredFile)) {
+          errors.push({
+            section: "check_unit_test_files",
+            code: "missing-unit-test-file",
+            message: `required unit test file missing from checks/tests: ${requiredFile}`,
+          });
+        }
       }
     }
   }
@@ -147,10 +163,17 @@ export function evaluateInventory(manifest, observed, options = {}) {
       ? observed.fixtures
       : {};
   if (
-    manifest.fixtures !== null &&
-    typeof manifest.fixtures === "object" &&
-    !Array.isArray(manifest.fixtures)
+    manifest.fixtures === null ||
+    typeof manifest.fixtures !== "object" ||
+    Array.isArray(manifest.fixtures) ||
+    Object.keys(manifest.fixtures).length === 0
   ) {
+    errors.push({
+      section: "fixtures",
+      code: "invalid-manifest",
+      message: "manifest must declare a non-empty fixtures baseline object",
+    });
+  } else {
     for (const [fixtureId, spec] of Object.entries(manifest.fixtures)) {
       const minCases = spec?.min_cases;
       if (!isNonNegativeInt(minCases)) {
@@ -172,7 +195,13 @@ export function evaluateInventory(manifest, observed, options = {}) {
     }
   }
 
-  if (isNonNegativeInt(manifest.min_incidents)) {
+  if (!isNonNegativeInt(manifest.min_incidents)) {
+    errors.push({
+      section: "incidents",
+      code: "invalid-manifest",
+      message: "manifest must declare a non-negative integer min_incidents",
+    });
+  } else {
     const actualIncidents = observed.incidents;
     if (
       !isNonNegativeInt(actualIncidents) ||
@@ -186,66 +215,94 @@ export function evaluateInventory(manifest, observed, options = {}) {
     }
   }
 
-  if (!fast) {
-    for (const suiteKey of ["rust_workspace", "rust_desktop"]) {
-      const baseline = manifest[suiteKey];
-      if (baseline === undefined) continue;
-      const actual = observed[suiteKey];
-      if (
-        actual === null ||
-        typeof actual !== "object" ||
-        !isNonNegativeInt(actual.total) ||
-        !isNonNegativeInt(actual.ignored)
-      ) {
-        errors.push({
-          section: suiteKey,
-          code: "missing-suite-observation",
-          message: `${suiteKey} observation must provide non-negative integer total and ignored counts`,
-        });
-        continue;
-      }
-      if (actual.total < baseline.min_total) {
-        errors.push({
-          section: suiteKey,
-          code: "test-count-below-baseline",
-          message: `${suiteKey} total tests ${actual.total} is below baseline ${baseline.min_total}`,
-        });
-      }
-      if (actual.ignored > baseline.max_ignored) {
-        errors.push({
-          section: suiteKey,
-          code: "ignored-tests-above-baseline",
-          message: `${suiteKey} ignored tests ${actual.ignored} exceeds baseline ${baseline.max_ignored}`,
-        });
-      }
+  for (const suiteKey of ["rust_workspace", "rust_desktop"]) {
+    const baseline = manifest[suiteKey];
+    if (
+      baseline === null ||
+      typeof baseline !== "object" ||
+      Array.isArray(baseline) ||
+      !isNonNegativeInt(baseline.min_total) ||
+      !isNonNegativeInt(baseline.max_ignored)
+    ) {
+      errors.push({
+        section: suiteKey,
+        code: "invalid-manifest",
+        message: `manifest ${suiteKey} must declare non-negative integer min_total and max_ignored`,
+      });
+      continue;
     }
+    if (fast) continue;
 
-    for (const suiteKey of ["vitest_root", "vitest_client_runtime"]) {
-      const baseline = manifest[suiteKey];
-      if (baseline === undefined) continue;
-      const actual = normalizeVitestObserved(observed[suiteKey]);
-      if (actual === null) {
-        errors.push({
-          section: suiteKey,
-          code: "missing-suite-observation",
-          message: `${suiteKey} observation must provide non-negative integer total and pending counts`,
-        });
-        continue;
-      }
-      if (actual.total < baseline.min_total) {
-        errors.push({
-          section: suiteKey,
-          code: "test-count-below-baseline",
-          message: `${suiteKey} total tests ${actual.total} is below baseline ${baseline.min_total}`,
-        });
-      }
-      if (actual.pending > baseline.max_pending) {
-        errors.push({
-          section: suiteKey,
-          code: "pending-tests-above-baseline",
-          message: `${suiteKey} pending/todo tests ${actual.pending} exceeds baseline ${baseline.max_pending}`,
-        });
-      }
+    const actual = observed[suiteKey];
+    if (
+      actual === null ||
+      typeof actual !== "object" ||
+      !isNonNegativeInt(actual.total) ||
+      !isNonNegativeInt(actual.ignored)
+    ) {
+      errors.push({
+        section: suiteKey,
+        code: "missing-suite-observation",
+        message: `${suiteKey} observation must provide non-negative integer total and ignored counts`,
+      });
+      continue;
+    }
+    if (actual.total < baseline.min_total) {
+      errors.push({
+        section: suiteKey,
+        code: "test-count-below-baseline",
+        message: `${suiteKey} total tests ${actual.total} is below baseline ${baseline.min_total}`,
+      });
+    }
+    if (actual.ignored > baseline.max_ignored) {
+      errors.push({
+        section: suiteKey,
+        code: "ignored-tests-above-baseline",
+        message: `${suiteKey} ignored tests ${actual.ignored} exceeds baseline ${baseline.max_ignored}`,
+      });
+    }
+  }
+
+  for (const suiteKey of ["vitest_root", "vitest_client_runtime"]) {
+    const baseline = manifest[suiteKey];
+    if (
+      baseline === null ||
+      typeof baseline !== "object" ||
+      Array.isArray(baseline) ||
+      !isNonNegativeInt(baseline.min_total) ||
+      !isNonNegativeInt(baseline.max_pending)
+    ) {
+      errors.push({
+        section: suiteKey,
+        code: "invalid-manifest",
+        message: `manifest ${suiteKey} must declare non-negative integer min_total and max_pending`,
+      });
+      continue;
+    }
+    if (fast) continue;
+
+    const actual = normalizeVitestObserved(observed[suiteKey]);
+    if (actual === null) {
+      errors.push({
+        section: suiteKey,
+        code: "missing-suite-observation",
+        message: `${suiteKey} observation must provide non-negative integer total and pending counts`,
+      });
+      continue;
+    }
+    if (actual.total < baseline.min_total) {
+      errors.push({
+        section: suiteKey,
+        code: "test-count-below-baseline",
+        message: `${suiteKey} total tests ${actual.total} is below baseline ${baseline.min_total}`,
+      });
+    }
+    if (actual.pending > baseline.max_pending) {
+      errors.push({
+        section: suiteKey,
+        code: "pending-tests-above-baseline",
+        message: `${suiteKey} pending/todo tests ${actual.pending} exceeds baseline ${baseline.max_pending}`,
+      });
     }
   }
 

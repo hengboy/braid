@@ -335,6 +335,7 @@ function partitionJsSource(text) {
   let index = 0;
   let lastTokenType = "start";
   let lastIdentifier = "";
+  let lastNonSpaceChar = "";
 
   const maskRange = (from, to) => {
     for (let cursor = from; cursor < to; cursor += 1) {
@@ -354,6 +355,7 @@ function partitionJsSource(text) {
         maskRange(start, cursor + 1);
         lastTokenType = "literal";
         lastIdentifier = "";
+        lastNonSpaceChar = "`";
         return cursor + 1;
       }
       if (current === "$" && text[cursor + 1] === "{") {
@@ -361,6 +363,7 @@ function partitionJsSource(text) {
         templateBraceDepths.push(0);
         lastTokenType = "operator";
         lastIdentifier = "";
+        lastNonSpaceChar = "{";
         return cursor + 2;
       }
       cursor += 1;
@@ -409,6 +412,7 @@ function partitionJsSource(text) {
       maskRange(start, index);
       lastTokenType = "literal";
       lastIdentifier = "";
+      lastNonSpaceChar = quote;
       continue;
     }
 
@@ -418,32 +422,42 @@ function partitionJsSource(text) {
       continue;
     }
 
-    if (ch === "/" && canStartRegex(lastTokenType, lastIdentifier)) {
-      const start = index;
-      index += 1;
+    if (
+      ch === "/" &&
+      lastNonSpaceChar !== "<" &&
+      canStartRegex(lastTokenType, lastIdentifier)
+    ) {
+      let cursor = index + 1;
       let inCharClass = false;
-      while (index < text.length) {
-        const current = text[index];
-        if (current === "\\" && index + 1 < text.length) {
-          index += 2;
+      let closed = false;
+      while (cursor < text.length) {
+        const current = text[cursor];
+        if (current === "\\" && cursor + 1 < text.length) {
+          if (text[cursor + 1] === "\n" || text[cursor + 1] === "\r") break;
+          cursor += 2;
           continue;
         }
-        if (current === "\n") break;
+        if (current === "\n" || current === "\r") break;
         if (current === "[") inCharClass = true;
         else if (current === "]") inCharClass = false;
         else if (current === "/" && !inCharClass) {
-          index += 1;
-          while (index < text.length && /[A-Za-z]/.test(text[index])) {
-            index += 1;
+          cursor += 1;
+          while (cursor < text.length && /[A-Za-z]/.test(text[cursor])) {
+            cursor += 1;
           }
+          closed = true;
           break;
         }
-        index += 1;
+        cursor += 1;
       }
-      maskRange(start, index);
-      lastTokenType = "literal";
-      lastIdentifier = "";
-      continue;
+      if (closed) {
+        maskRange(index, cursor);
+        index = cursor;
+        lastTokenType = "literal";
+        lastIdentifier = "";
+        lastNonSpaceChar = "/";
+        continue;
+      }
     }
 
     if (ch === "{" && templateBraceDepths.length > 0) {
@@ -452,6 +466,7 @@ function partitionJsSource(text) {
       index += 1;
       lastTokenType = "operator";
       lastIdentifier = "";
+      lastNonSpaceChar = ch;
       continue;
     }
 
@@ -468,6 +483,7 @@ function partitionJsSource(text) {
       index += 1;
       lastTokenType = "closing";
       lastIdentifier = "";
+      lastNonSpaceChar = ch;
       continue;
     }
 
@@ -485,6 +501,7 @@ function partitionJsSource(text) {
       }
       lastTokenType = "identifier";
       lastIdentifier = text.slice(start, index);
+      lastNonSpaceChar = text[index - 1];
       continue;
     }
 
@@ -495,6 +512,7 @@ function partitionJsSource(text) {
       }
       lastTokenType = "literal";
       lastIdentifier = "";
+      lastNonSpaceChar = text[index - 1];
       continue;
     }
 
@@ -503,6 +521,7 @@ function partitionJsSource(text) {
     lastTokenType =
       ch === ")" || ch === "]" || ch === "}" ? "closing" : "operator";
     lastIdentifier = "";
+    lastNonSpaceChar = ch;
   }
 
   return { code: code.join(""), comments };

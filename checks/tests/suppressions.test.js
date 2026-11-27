@@ -305,3 +305,30 @@ test("pure scanners distinguish Rust iterator skip and JS member skip", () => {
     ["!dist", "!target"],
   );
 });
+
+test("JSX closing tags and fragments do not hide same-line suppressions or skips", () => {
+  assert.deepEqual(
+    scanJsSuppressions(
+      "export const View = () => <div>ok</div>; // @ts-ignore\n",
+    ),
+    [{ kind: "ts-ignore", line: 1 }],
+  );
+  assert.deepEqual(
+    scanJsSuppressions(
+      "export const View = () => <div>ok</div> /* biome-ignore lint/a: b */;\n",
+    ),
+    [{ kind: "biome-ignore", line: 1 }],
+  );
+  assert.deepEqual(
+    scanJsSuppressions(
+      'export const View = () => <div>ok</div>; it.skip("x", () => {});\n',
+    ),
+    [{ kind: "js-skip", line: 1 }],
+  );
+  assert.deepEqual(
+    scanJsSuppressions(
+      "export const Frag = () => <><span>a</span><span>b</span></>; // @ts-expect-error\n",
+    ),
+    [{ kind: "ts-expect-error", line: 1 }],
+  );
+});

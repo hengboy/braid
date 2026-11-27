@@ -264,3 +264,54 @@ test("collectStaticInventory counts unit files, fixture cases and incidents on d
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("missing or malformed manifest sections and thresholds fail closed", () => {
+  const emptyManifestResult = evaluateInventory({}, validObserved());
+  assert.equal(emptyManifestResult.ok, false);
+  for (const section of [
+    "check_unit_test_files",
+    "fixtures",
+    "incidents",
+    "rust_workspace",
+    "rust_desktop",
+    "vitest_root",
+    "vitest_client_runtime",
+  ]) {
+    assert.ok(
+      emptyManifestResult.errors.some(
+        (error) =>
+          error.section === section && error.code === "invalid-manifest",
+      ),
+      `expected invalid-manifest error for ${section}`,
+    );
+  }
+
+  const badThresholds = validManifest();
+  badThresholds.rust_workspace = { min_total: null, max_ignored: "4" };
+  badThresholds.vitest_root = { min_total: -1, max_pending: undefined };
+  const thresholdResult = evaluateInventory(badThresholds, validObserved());
+  assert.equal(thresholdResult.ok, false);
+  assert.ok(
+    thresholdResult.errors.some(
+      (error) =>
+        error.section === "rust_workspace" && error.code === "invalid-manifest",
+    ),
+  );
+  assert.ok(
+    thresholdResult.errors.some(
+      (error) =>
+        error.section === "vitest_root" && error.code === "invalid-manifest",
+    ),
+  );
+
+  const fastBadManifest = evaluateInventory(badThresholds, validObserved(), {
+    fast: true,
+  });
+  assert.equal(fastBadManifest.ok, false);
+  assert.ok(
+    fastBadManifest.errors.some(
+      (error) =>
+        error.section === "rust_workspace" && error.code === "invalid-manifest",
+    ),
+  );
+});
