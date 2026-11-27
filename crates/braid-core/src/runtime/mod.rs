@@ -182,6 +182,14 @@ pub struct RuntimeConfig {
     pub outbox_poll_interval: Duration,
     /// Spacing of the background storage maintenance pass.
     pub maintenance_interval: Duration,
+    /// Largest single file a checkpoint snapshot may include.
+    pub checkpoint_max_file_bytes: u64,
+    /// Largest number of untracked files a checkpoint snapshot may include.
+    pub checkpoint_max_untracked: u64,
+    /// Number of turn checkpoints a thread keeps before age-based collection.
+    pub checkpoint_max_count: u64,
+    /// Age in days after which a checkpoint beyond the retention count becomes collectable.
+    pub checkpoint_max_age_days: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -192,6 +200,13 @@ impl Default for RuntimeConfig {
             command_capacity: 256,
             outbox_poll_interval: Duration::from_secs(1),
             maintenance_interval: Duration::from_secs(300),
+            checkpoint_max_file_bytes: 10 * 1024 * 1024,
+            checkpoint_max_untracked: 5_000,
+            checkpoint_max_count: 50,
+            // The runtime keeps a checkpoint beyond the count cap for a seven-day retention window,
+            // so a burst of turns is never pruned while the operator may still restore it. A host
+            // that loads its own configuration supplies the configured retention window instead.
+            checkpoint_max_age_days: 7,
         }
     }
 }

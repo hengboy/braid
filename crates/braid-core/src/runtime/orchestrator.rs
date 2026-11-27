@@ -14,10 +14,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use braid_protocol::domain::{
     Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome,
-    ApprovalRequest, ApprovalStatus, CheckpointRestoreResult, PromoteDispatchOutcome,
-    PromoteToSteerResult, QueueReorderResult, RestoreMode, ServerEvent, Thread, ThreadStatus,
-    ToolCallProgress, ToolCallStatus, Turn, TurnStatus, UserMessage, Workspace,
-    WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceStatus,
+    ApprovalRequest, ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
+    CheckpointUndoResult, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
+    RestoreMode, ServerEvent, Thread, ThreadStatus, ToolCallProgress, ToolCallStatus, Turn,
+    TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
+    WorkspaceStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::ErrorBody;
@@ -31,7 +32,10 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
-use crate::ports::{NormalizedAgentEvent, ProviderRegistry, SteerInput};
+use crate::ports::{
+    AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
+    CheckpointSnapshot, NormalizedAgentEvent, ProviderRegistry, SteerInput,
+};
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
@@ -39,9 +43,9 @@ use crate::runtime::supervisor::ActiveRunSupervisor;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
 use crate::runtime::{RuntimeConfig, RuntimePorts, RuntimeSink};
 use crate::storage::{
-    ACTION_APPROVAL_COLUMNS, APPROVAL_COLUMNS, Storage, THREAD_COLUMNS, TURN_COLUMNS,
-    WORKSPACE_COLUMNS, action_approval_from_row, action_approval_to_wire, approval_from_row,
-    thread_from_row, turn_from_row, workspace_from_row,
+    ACTION_APPROVAL_COLUMNS, APPROVAL_COLUMNS, CHECKPOINT_COLUMNS, Storage, THREAD_COLUMNS,
+    TURN_COLUMNS, WORKSPACE_COLUMNS, action_approval_from_row, action_approval_to_wire,
+    approval_from_row, checkpoint_from_row, thread_from_row, turn_from_row, workspace_from_row,
 };
 
 /// Lease held by the runtime's own outbox worker.
@@ -102,6 +106,28 @@ impl Runtime {
                 requests: tx.clone(),
             }),
         );
+        let ports = Arc::new(ports);
+        outbox.register(
+            "create_checkpoint",
+            Arc::new(CreateCheckpointHandler {
+                handle: tokio::runtime::Handle::current(),
+                storage: storage.clone(),
+                ports: ports.clone(),
+                requests: tx.clone(),
+                max_file_bytes: config.checkpoint_max_file_bytes,
+                max_untracked: config.checkpoint_max_untracked,
+            }),
+        );
+        outbox.register(
+            "gc_checkpoints",
+            Arc::new(GcCheckpointsHandler {
+                handle: tokio::runtime::Handle::current(),
+                storage: storage.clone(),
+                ports: ports.clone(),
+                max_count: config.checkpoint_max_count,
+                max_age_days: config.checkpoint_max_age_days,
+            }),
+        );
 
         // Adapter-owned background loops release completed provider subprocesses once their idle
         // budget elapses, so a finished session does not keep a child alive for the host lifetime.
@@ -115,7 +141,9 @@ impl Runtime {
             supervisor: supervisor.clone(),
             outbox: outbox.clone(),
             blobs,
-            ports: Arc::new(ports),
+            ports,
+            checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
+            checkpoint_max_untracked: config.checkpoint_max_untracked,
         };
         tokio::spawn(async move { actor.run(rx).await });
 
@@ -131,6 +159,7 @@ impl Runtime {
         )));
         background.push(tokio::spawn(run_maintenance_loop(
             storage.clone(),
+            outbox.clone(),
             config.maintenance_interval,
             stop_rx,
         )));
@@ -204,8 +233,12 @@ async fn run_outbox_loop(
 }
 
 /// Run the storage maintenance pass on a fixed cadence until the runtime stops.
+///
+/// Each pass also schedules checkpoint collection; the outbox deduplicates the pending effect so a
+/// slow collection cannot accumulate behind the maintenance timer.
 async fn run_maintenance_loop(
     storage: Storage,
+    outbox: OutboxWorker,
     interval: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -221,6 +254,12 @@ async fn run_maintenance_loop(
         }
         if let Err(error) = storage.maintenance().await {
             tracing::warn!(%error, "background storage maintenance failed");
+        }
+        if let Err(error) = outbox
+            .enqueue("gc_checkpoints", Some("periodic"), json!({}), 3)
+            .await
+        {
+            tracing::warn!(%error, "periodic checkpoint collection could not be scheduled");
         }
     }
 }
@@ -352,6 +391,14 @@ enum RuntimeRequest {
     RenameThread {
         thread_id: String,
         title: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    /// Persist one captured turn checkpoint, link its turn and publish the result.
+    PersistCheckpoint {
+        thread_id: String,
+        turn_id: String,
+        checkpoint_id: String,
+        snapshot: CheckpointSnapshot,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     /// Stop the actor after the current request.
@@ -493,6 +540,8 @@ struct Actor {
     outbox: OutboxWorker,
     blobs: BlobStore,
     ports: Arc<RuntimePorts>,
+    checkpoint_max_file_bytes: u64,
+    checkpoint_max_untracked: u64,
 }
 
 impl Actor {
@@ -514,6 +563,18 @@ impl Actor {
                     reply,
                 } => {
                     let result = self.rename_thread(thread_id, title).await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::PersistCheckpoint {
+                    thread_id,
+                    turn_id,
+                    checkpoint_id,
+                    snapshot,
+                    reply,
+                } => {
+                    let result = self
+                        .persist_checkpoint(thread_id, turn_id, checkpoint_id, snapshot)
+                        .await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::Shutdown { reply } => {
@@ -659,9 +720,11 @@ impl Actor {
                 self.plan_quick_action_run(&mut transaction, &project_id, &workspace_id, &action_id)
                     .await?
             }
-            Command::CheckpointUndoRestore { .. } | Command::ActionApprovalRespond { .. } => {
-                not_handled_by_runtime()
+            Command::CheckpointUndoRestore { thread_id } => {
+                self.plan_checkpoint_undo(&mut transaction, &thread_id, now)
+                    .await?
             }
+            Command::ActionApprovalRespond { .. } => not_handled_by_runtime(),
         };
 
         let receipt = serde_json::to_string(&outcome.data)?;
@@ -795,6 +858,90 @@ impl Actor {
             now,
         )
         .await
+    }
+
+    /// Persist one captured turn checkpoint, link its turn and publish the committed result.
+    ///
+    /// The turn is claimed only while it is still a completed baseline, so a checkpoint captured
+    /// before a rollback cannot re-link a turn the operator already collapsed. Skipped paths stay a
+    /// warning activity: they never fail the turn that produced the snapshot.
+    async fn persist_checkpoint(
+        &self,
+        thread_id: String,
+        turn_id: String,
+        checkpoint_id: String,
+        snapshot: CheckpointSnapshot,
+    ) -> Result<(), CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let claim = sqlx::query(
+            "UPDATE proj_turns SET checkpoint_id = ? \
+             WHERE turn_id = ? AND status = 'completed' AND rolled_back_at IS NULL",
+        )
+        .bind(&checkpoint_id)
+        .bind(&turn_id)
+        .execute(&mut *transaction)
+        .await?;
+        if claim.rows_affected() == 0 {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO checkpoints \
+             (checkpoint_id, thread_id, turn_id, kind, git_ref, commit_sha, skipped_files_json, \
+              created_at) VALUES (?, ?, ?, 'turn', ?, ?, ?, ?)",
+        )
+        .bind(&checkpoint_id)
+        .bind(&thread_id)
+        .bind(&turn_id)
+        .bind(&snapshot.git_ref)
+        .bind(&snapshot.commit_sha)
+        .bind(serde_json::to_string(&snapshot.skipped_files)?)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
+        self.outbox
+            .enqueue_in_tx(
+                &mut transaction,
+                "gc_checkpoints",
+                Some(&format!("thread:{thread_id}")),
+                json!({ "thread_id": thread_id }),
+                3,
+            )
+            .await?;
+
+        let record = CheckpointRecord {
+            checkpoint_id,
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            kind: CheckpointKind::Turn,
+            created_at: now,
+            skipped_files: snapshot.skipped_files.clone(),
+        };
+        let mut events: Vec<(&'static str, ServerEvent)> = vec![(
+            "checkpoint_created",
+            ServerEvent::CheckpointCreated { checkpoint: record },
+        )];
+        if !snapshot.skipped_files.is_empty() {
+            events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: Activity {
+                        activity_id: uuid::Uuid::now_v7().to_string(),
+                        thread_id: thread_id.clone(),
+                        turn_id: Some(turn_id),
+                        kind: ActivityKind::CheckpointSkippedFilesWarning,
+                        summary: format!(
+                            "checkpoint skipped {} path(s) beyond the snapshot budget",
+                            snapshot.skipped_files.len()
+                        ),
+                        payload: json!({ "skipped_files": snapshot.skipped_files }),
+                        created_at: now,
+                    },
+                },
+            ));
+        }
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await
     }
 
     async fn execute(&self, actions: Vec<Action>) {
@@ -2373,10 +2520,12 @@ impl Actor {
         Ok(outcome)
     }
 
-    /// Guard a restore, then apply the conversation-only soft rollback.
+    /// Guard a restore, align the worktree and soft-roll back the conversation.
     ///
-    /// File restoration stays outside this slice; a workspace that is no longer active must never
-    /// reach it, so the guard answers with the dedicated blocked classification first.
+    /// Every pre-flight check runs before the first disk, database or provider mutation, and an
+    /// unconfirmed request returns the affected skipped paths with no side effect at all. A file
+    /// restore first captures a hidden `pre_rollback` snapshot so the operation stays undoable even
+    /// after the worktree has moved on.
     #[allow(clippy::too_many_arguments)]
     async fn plan_checkpoint_restore(
         &self,
@@ -2385,37 +2534,16 @@ impl Actor {
         target_turn_id: &str,
         restore_mode: RestoreMode,
         checkpoint_id: Option<String>,
-        _confirm_skipped_files: bool,
+        confirm_skipped_files: bool,
         now: i64,
     ) -> Result<Outcome, CoreError> {
-        let Some(thread) = load_thread(transaction, thread_id).await? else {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
             return Ok(Outcome::rejected_with(
                 thread_id,
                 ErrorCode::NotFound,
                 format!("thread `{thread_id}` does not exist"),
             ));
         };
-        let workspace = load_workspace(transaction, &thread.workspace_id).await?;
-        if restore_mode == RestoreMode::FilesAndConversation {
-            if workspace
-                .as_ref()
-                .is_none_or(|workspace| workspace.status != WorkspaceStatus::Active)
-            {
-                return Ok(Outcome::rejected_with(
-                    thread_id,
-                    ErrorCode::RestoreBlocked,
-                    "file restoration requires an active workspace",
-                ));
-            }
-            return Ok(not_handled_by_runtime());
-        }
-        if checkpoint_id.is_some() {
-            return Ok(Outcome::rejected_with(
-                thread_id,
-                ErrorCode::ValidationFailed,
-                "a conversation-only restore may not name a checkpoint",
-            ));
-        }
         let Some(target) = load_turn(transaction, target_turn_id).await? else {
             return Ok(Outcome::rejected_with(
                 thread_id,
@@ -2438,9 +2566,195 @@ impl Actor {
             ));
         }
 
+        let mut pre_rollback_checkpoint_id = None;
+        let mut rollback_marker = uuid::Uuid::now_v7().to_string();
+        if restore_mode == RestoreMode::FilesAndConversation {
+            // A named checkpoint is validated before the workspace guard so a caller naming an
+            // absent or foreign snapshot gets that exact classification; the implicit baseline is
+            // resolved only after the workspace is known to permit file restoration.
+            let explicit = match checkpoint_id.as_deref() {
+                Some(id) => {
+                    let Some(row) = self.storage.get_checkpoint(id).await? else {
+                        return Ok(Outcome::rejected_with(
+                            thread_id,
+                            ErrorCode::NotFound,
+                            format!("checkpoint `{id}` does not exist"),
+                        ));
+                    };
+                    if row.thread_id != thread_id
+                        || row.turn_id != target_turn_id
+                        || row.kind != CheckpointKind::Turn
+                        || target.checkpoint_id.as_deref() != Some(id)
+                    {
+                        return Ok(Outcome::rejected_with(
+                            thread_id,
+                            ErrorCode::ValidationFailed,
+                            "the named checkpoint is not the target turn's own baseline",
+                        ));
+                    }
+                    Some(row)
+                }
+                None => None,
+            };
+            let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await? else {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::RestoreBlocked,
+                    "file restoration requires an active isolated worktree",
+                ));
+            };
+            if workspace.kind != WorkspaceKind::Worktree
+                || workspace.status != WorkspaceStatus::Active
+                || thread_count_for_workspace(transaction, &workspace.workspace_id).await? != 1
+            {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::RestoreBlocked,
+                    "file restoration requires an active, exclusively owned worktree",
+                ));
+            }
+
+            if thread_has_active_turns(transaction, thread_id).await? {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::InvalidState,
+                    "a thread with an active or queued turn cannot be rolled back",
+                ));
+            }
+
+            let resolved = match explicit {
+                Some(row) => row,
+                None => {
+                    let Some(id) = target.checkpoint_id.as_deref() else {
+                        return Ok(Outcome::rejected_with(
+                            thread_id,
+                            ErrorCode::NotFound,
+                            format!("turn `{target_turn_id}` has no checkpoint to restore"),
+                        ));
+                    };
+                    let Some(row) = self.storage.get_checkpoint(id).await? else {
+                        return Ok(Outcome::rejected_with(
+                            thread_id,
+                            ErrorCode::NotFound,
+                            format!("checkpoint `{id}` does not exist"),
+                        ));
+                    };
+                    if row.kind != CheckpointKind::Turn {
+                        return Ok(Outcome::rejected_with(
+                            thread_id,
+                            ErrorCode::ValidationFailed,
+                            "a hidden pre-rollback checkpoint cannot be restored directly",
+                        ));
+                    }
+                    row
+                }
+            };
+
+            let affected =
+                skipped_paths_for_restore(transaction, thread_id, target.ordinal).await?;
+            if !confirm_skipped_files && !affected.is_empty() {
+                return confirmation_outcome(thread_id, affected);
+            }
+
+            let pre_id = uuid::Uuid::now_v7().to_string();
+            let snapshot = match self
+                .ports
+                .git
+                .create_checkpoint(CheckpointRequest {
+                    project_id: thread.project_id.clone(),
+                    thread_id: thread_id.to_owned(),
+                    checkpoint_id: pre_id.clone(),
+                    worktree_path: workspace.worktree_path.clone().into(),
+                    kind: CheckpointKind::PreRollback,
+                    max_file_bytes: self.checkpoint_max_file_bytes,
+                    max_untracked: self.checkpoint_max_untracked,
+                })
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => return Ok(port_rejection(thread_id, error)),
+            };
+            let restore = self
+                .ports
+                .git
+                .restore_checkpoint(CheckpointRestoreRequest {
+                    project_id: thread.project_id.clone(),
+                    worktree_path: workspace.worktree_path.clone().into(),
+                    commit_sha: resolved.commit_sha.clone(),
+                    confirm_skipped_files,
+                })
+                .await;
+            let restore = match restore {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let _ = self
+                        .ports
+                        .git
+                        .delete_checkpoint(CheckpointDeletion {
+                            project_id: thread.project_id.clone(),
+                            git_ref: snapshot.git_ref.clone(),
+                        })
+                        .await;
+                    return Ok(port_rejection(thread_id, error));
+                }
+            };
+            if restore.requires_confirmation && !confirm_skipped_files {
+                let _ = self
+                    .ports
+                    .git
+                    .delete_checkpoint(CheckpointDeletion {
+                        project_id: thread.project_id.clone(),
+                        git_ref: snapshot.git_ref.clone(),
+                    })
+                    .await;
+                return confirmation_outcome(thread_id, restore.affected_skipped_files);
+            }
+
+            let captured_max = max_turn_ordinal(transaction, thread_id).await?;
+            sqlx::query(
+                "INSERT INTO checkpoints \
+                 (checkpoint_id, thread_id, turn_id, kind, git_ref, commit_sha, \
+                  skipped_files_json, created_at, captured_max_turn_ordinal) \
+                 VALUES (?, ?, ?, 'pre_rollback', ?, ?, ?, ?, ?)",
+            )
+            .bind(&pre_id)
+            .bind(thread_id)
+            .bind(target_turn_id)
+            .bind(&snapshot.git_ref)
+            .bind(&snapshot.commit_sha)
+            .bind(serde_json::to_string(&snapshot.skipped_files)?)
+            .bind(now)
+            .bind(captured_max)
+            .execute(&mut **transaction)
+            .await?;
+            pre_rollback_checkpoint_id = Some(pre_id.clone());
+            rollback_marker = pre_id;
+        } else {
+            // A workspace that can no longer dispatch turns freezes its queue, so a conversation
+            // rollback there cannot race a turn that is about to start; an active workspace still
+            // rejects an active or queued turn outright.
+            let active_workspace = load_workspace(transaction, &thread.workspace_id)
+                .await?
+                .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active);
+            if active_workspace && thread_has_active_turns(transaction, thread_id).await? {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::InvalidState,
+                    "a thread with an active or queued turn cannot be rolled back",
+                ));
+            }
+            if checkpoint_id.is_some() {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::ValidationFailed,
+                    "a conversation-only restore may not name a checkpoint",
+                ));
+            }
+        }
+
         let turns = list_turns(transaction, thread_id).await?;
-        let mut rolled_back_turn_ids = Vec::new();
-        for turn in &turns {
+        let mut rolled_back = Vec::new();
+        for mut turn in turns {
             if turn.ordinal <= target.ordinal
                 || turn.rolled_back_at.is_some()
                 || !is_terminal(turn.status)
@@ -2448,18 +2762,65 @@ impl Actor {
                 continue;
             }
             sqlx::query(
-                "UPDATE proj_turns SET rolled_back_at = ?, rolled_back_by_checkpoint_id = NULL \
+                "UPDATE proj_turns SET rolled_back_at = ?, rolled_back_by_checkpoint_id = ? \
                  WHERE turn_id = ?",
             )
             .bind(now)
+            .bind(&rollback_marker)
             .bind(&turn.turn_id)
             .execute(&mut **transaction)
             .await?;
-            rolled_back_turn_ids.push(turn.turn_id.clone());
+            turn.rolled_back_at = Some(now);
+            turn.rolled_back_by_checkpoint_id = Some(rollback_marker.clone());
+            rolled_back.push(turn);
+        }
+        let rolled_back_turn_ids: Vec<String> = rolled_back
+            .iter()
+            .map(|turn| turn.turn_id.clone())
+            .collect();
+
+        let had_session = thread.provider_session_id.is_some();
+        let mut warning = None;
+        if let Some(session) = thread.provider_session_id.clone()
+            && !rolled_back_turn_ids.is_empty()
+        {
+            match self.providers.get(&thread.provider) {
+                Some(provider) => match provider
+                    .rewind(&session, rolled_back_turn_ids.len() as u64)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(AdapterError::Unsupported(_)) => {
+                        clear_provider_session(transaction, thread_id, now).await?;
+                        thread.provider_session_id = None;
+                    }
+                    Err(error) => {
+                        let _ = provider.close_session(&session).await;
+                        clear_provider_session(transaction, thread_id, now).await?;
+                        thread.provider_session_id = None;
+                        warning = Some(Activity {
+                            activity_id: uuid::Uuid::now_v7().to_string(),
+                            thread_id: thread_id.to_owned(),
+                            turn_id: None,
+                            kind: ActivityKind::System,
+                            summary: "rewinding the provider session failed; the session was reset"
+                                .to_owned(),
+                            payload: json!({
+                                "provider": thread.provider,
+                                "error": error.to_string(),
+                            }),
+                            created_at: now,
+                        });
+                    }
+                },
+                None => {
+                    clear_provider_session(transaction, thread_id, now).await?;
+                    thread.provider_session_id = None;
+                }
+            }
         }
 
-        let mut outcome = Outcome::accepted(thread_id);
-        outcome.events.push((
+        let mut events: Vec<(&'static str, ServerEvent)> = vec![(
             "checkpoint_restored",
             ServerEvent::CheckpointRestored {
                 thread_id: thread_id.to_owned(),
@@ -2467,12 +2828,210 @@ impl Actor {
                 rolled_back_turn_ids: rolled_back_turn_ids.clone(),
                 restored_turn_ids: Vec::new(),
             },
-        ));
+        )];
+        for turn in &rolled_back {
+            events.push((
+                "turn_updated",
+                ServerEvent::TurnUpdated { turn: turn.clone() },
+            ));
+        }
+        if had_session && thread.provider_session_id.is_none() {
+            thread.updated_at = now;
+            events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread.clone(),
+                },
+            ));
+        }
+        if let Some(activity) = warning {
+            events.push(("activity", ServerEvent::Activity { activity }));
+        }
+
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events = events;
         outcome.data = serde_json::to_value(CheckpointRestoreResult {
             confirmation_required: false,
             affected_skipped_files: Vec::new(),
-            pre_rollback_checkpoint_id: None,
+            pre_rollback_checkpoint_id,
             rolled_back_turn_ids,
+        })?;
+        Ok(outcome)
+    }
+
+    /// Undo the latest file rollback of a thread, restoring its hidden baseline.
+    async fn plan_checkpoint_undo(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("thread `{thread_id}` does not exist"),
+            ));
+        };
+        if thread_has_active_turns(transaction, thread_id).await? {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "a thread with an active or queued turn cannot be rolled back",
+            ));
+        }
+        let sql = format!(
+            "SELECT {CHECKPOINT_COLUMNS} FROM checkpoints \
+             WHERE thread_id = ? AND kind = 'pre_rollback' ORDER BY rowid DESC LIMIT 1"
+        );
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(thread_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+        let Some(pre_rollback) = row.as_ref().map(checkpoint_from_row).transpose()? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "the thread has no rollback to undo",
+            ));
+        };
+        let Some(anchor) = load_turn(transaction, &pre_rollback.turn_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "the rollback anchor turn no longer exists",
+            ));
+        };
+        if anchor.rolled_back_at.is_some() {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "the rollback anchor has already been rolled back",
+            ));
+        }
+        let captured_max = pre_rollback
+            .captured_max_turn_ordinal
+            .unwrap_or(anchor.ordinal);
+        let turns = list_turns(transaction, thread_id).await?;
+        if turns.iter().any(|turn| {
+            turn.ordinal > captured_max
+                || (turn.ordinal > anchor.ordinal && turn.rolled_back_at.is_none())
+        }) {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "the conversation moved past the rollback and cannot be undone",
+            ));
+        }
+
+        let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::RestoreBlocked,
+                "undoing a file rollback requires an active isolated worktree",
+            ));
+        };
+        if workspace.kind != WorkspaceKind::Worktree
+            || workspace.status != WorkspaceStatus::Active
+            || thread_count_for_workspace(transaction, &workspace.workspace_id).await? != 1
+        {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::RestoreBlocked,
+                "undoing a file rollback requires an active, exclusively owned worktree",
+            ));
+        }
+
+        if let Err(error) = self
+            .ports
+            .git
+            .restore_checkpoint(CheckpointRestoreRequest {
+                project_id: thread.project_id.clone(),
+                worktree_path: workspace.worktree_path.clone().into(),
+                commit_sha: pre_rollback.commit_sha.clone(),
+                confirm_skipped_files: true,
+            })
+            .await
+        {
+            return Ok(port_rejection(thread_id, error));
+        }
+
+        let restored_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT turn_id FROM proj_turns WHERE thread_id = ? AND rolled_back_by_checkpoint_id = ? \
+             ORDER BY ordinal",
+        )
+        .bind(thread_id)
+        .bind(&pre_rollback.checkpoint_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+        sqlx::query(
+            "UPDATE proj_turns SET rolled_back_at = NULL, rolled_back_by_checkpoint_id = NULL \
+             WHERE thread_id = ? AND rolled_back_by_checkpoint_id = ?",
+        )
+        .bind(thread_id)
+        .bind(&pre_rollback.checkpoint_id)
+        .execute(&mut **transaction)
+        .await?;
+        if let Some(session) = thread.provider_session_id.clone() {
+            if let Some(provider) = self.providers.get(&thread.provider) {
+                let _ = provider.close_session(&session).await;
+            }
+            clear_provider_session(transaction, thread_id, now).await?;
+            thread.provider_session_id = None;
+        }
+        thread.updated_at = now;
+
+        if let Err(error) = self
+            .ports
+            .git
+            .delete_checkpoint(CheckpointDeletion {
+                project_id: thread.project_id.clone(),
+                git_ref: pre_rollback.git_ref.clone(),
+            })
+            .await
+        {
+            return Ok(port_rejection(thread_id, error));
+        }
+        sqlx::query("UPDATE proj_turns SET checkpoint_id = NULL WHERE checkpoint_id = ?")
+            .bind(&pre_rollback.checkpoint_id)
+            .execute(&mut **transaction)
+            .await?;
+        sqlx::query("DELETE FROM checkpoints WHERE checkpoint_id = ?")
+            .bind(&pre_rollback.checkpoint_id)
+            .execute(&mut **transaction)
+            .await?;
+
+        let mut restored_turns = Vec::new();
+        for turn_id in &restored_ids {
+            if let Some(turn) = load_turn(transaction, turn_id).await? {
+                restored_turns.push(turn);
+            }
+        }
+        let mut events: Vec<(&'static str, ServerEvent)> = vec![(
+            "checkpoint_restored",
+            ServerEvent::CheckpointRestored {
+                thread_id: thread_id.to_owned(),
+                restore_mode: RestoreMode::FilesAndConversation,
+                rolled_back_turn_ids: Vec::new(),
+                restored_turn_ids: restored_ids.clone(),
+            },
+        )];
+        for turn in restored_turns {
+            events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
+        }
+        events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread.clone(),
+            },
+        ));
+
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events = events;
+        outcome.data = serde_json::to_value(CheckpointUndoResult {
+            thread_id: thread_id.to_owned(),
+            restored_pre_rollback_checkpoint_id: pre_rollback.checkpoint_id,
+            restored_turn_ids: restored_ids,
         })?;
         Ok(outcome)
     }
@@ -2923,6 +3482,21 @@ impl Actor {
         if claimed.rows_affected() == 0 {
             return Ok(());
         }
+        // One deduped snapshot per completed turn. The checkpoint id is fixed here so a retried
+        // outbox pass reuses the same reference instead of leaving an orphan behind.
+        self.outbox
+            .enqueue_in_tx(
+                &mut transaction,
+                "create_checkpoint",
+                Some(&turn_id),
+                json!({
+                    "thread_id": &thread_id,
+                    "turn_id": &turn_id,
+                    "checkpoint_id": uuid::Uuid::now_v7().to_string(),
+                }),
+                3,
+            )
+            .await?;
         let completed = Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,
@@ -3755,6 +4329,113 @@ async fn list_turns(
     rows.iter().map(turn_from_row).collect()
 }
 
+/// Whether a thread currently has a turn that owns the conversation.
+async fn thread_has_active_turns(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<bool, CoreError> {
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM proj_turns WHERE thread_id = ? \
+         AND status IN ('preparing', 'running', 'waiting_approval', 'queued')",
+    )
+    .bind(thread_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Number of threads that live in one workspace; file restore needs exactly one owner.
+async fn thread_count_for_workspace(
+    transaction: &mut Transaction<'_, Sqlite>,
+    workspace_id: &str,
+) -> Result<i64, CoreError> {
+    Ok(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM proj_threads WHERE workspace_id = ?")
+            .bind(workspace_id)
+            .fetch_one(&mut **transaction)
+            .await?,
+    )
+}
+
+/// Highest turn ordinal persisted for a thread.
+async fn max_turn_ordinal(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<Option<i64>, CoreError> {
+    Ok(sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(ordinal) FROM proj_turns WHERE thread_id = ?",
+    )
+    .bind(thread_id)
+    .fetch_one(&mut **transaction)
+    .await?)
+}
+
+/// Union of the skipped paths recorded by the target and every later turn checkpoint.
+///
+/// A file restore that would touch one of these paths is reported before the first write so the
+/// caller can confirm it; the target's own snapshot and every snapshot the restore would revert
+/// contribute.
+async fn skipped_paths_for_restore(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    target_ordinal: i64,
+) -> Result<Vec<String>, CoreError> {
+    let rows = sqlx::query(
+        "SELECT c.skipped_files_json FROM checkpoints c \
+         JOIN proj_turns t ON t.turn_id = c.turn_id \
+         WHERE c.thread_id = ? AND c.kind = 'turn' AND t.ordinal >= ? \
+         ORDER BY t.ordinal, c.created_at",
+    )
+    .bind(thread_id)
+    .bind(target_ordinal)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let mut paths = Vec::new();
+    for row in &rows {
+        let json: String = row.try_get("skipped_files_json")?;
+        let skipped: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+        for path in skipped {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Clear a thread's resumable provider session after a rollback invalidated it.
+async fn clear_provider_session(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    now: i64,
+) -> Result<(), CoreError> {
+    sqlx::query(
+        "UPDATE proj_threads SET provider_session_id = NULL, updated_at = ? WHERE thread_id = ?",
+    )
+    .bind(now)
+    .bind(thread_id)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Outcome for a restore probe that must not change anything until the paths are confirmed.
+fn confirmation_outcome(thread_id: &str, affected: Vec<String>) -> Result<Outcome, CoreError> {
+    let mut outcome = Outcome::accepted(thread_id);
+    outcome.data = serde_json::to_value(CheckpointRestoreResult {
+        confirmation_required: true,
+        affected_skipped_files: affected,
+        pre_rollback_checkpoint_id: None,
+        rolled_back_turn_ids: Vec::new(),
+    })?;
+    Ok(outcome)
+}
+
+/// Rejection that preserves the wire classification of a failed Git operation.
+fn port_rejection(thread_id: &str, error: crate::ports::PortError) -> Outcome {
+    Outcome::rejected_with(thread_id, error.code, error.message)
+}
+
 async fn list_staged(
     transaction: &mut Transaction<'_, Sqlite>,
     thread_id: &str,
@@ -3945,6 +4626,159 @@ impl EffectHandler for GenTitleHandler {
                 .await
                 .map_err(|_| "runtime stopped before renaming the thread".to_owned())?
                 .map_err(|error| error.to_string())
+        })
+    }
+}
+
+/// Outbox effect that captures one completed turn's worktree snapshot.
+///
+/// The effect resolves the thread's workspace and asks the Git port for a temporary-index snapshot
+/// with the host's configured file and untracked budgets. Persistence, the checkpoint event and the
+/// skipped-path warning are committed by the serial actor, so this handler only drives Git and then
+/// hands the durable write over.
+struct CreateCheckpointHandler {
+    handle: tokio::runtime::Handle,
+    storage: Storage,
+    ports: Arc<RuntimePorts>,
+    requests: mpsc::Sender<RuntimeRequest>,
+    max_file_bytes: u64,
+    max_untracked: u64,
+}
+
+impl EffectHandler for CreateCheckpointHandler {
+    fn handle(&self, payload: &Value, _heartbeat: &Heartbeat) -> Result<(), String> {
+        let thread_id = payload
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "create_checkpoint payload has no thread_id".to_owned())?
+            .to_owned();
+        let turn_id = payload
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "create_checkpoint payload has no turn_id".to_owned())?
+            .to_owned();
+        let checkpoint_id = payload
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "create_checkpoint payload has no checkpoint_id".to_owned())?
+            .to_owned();
+        let storage = self.storage.clone();
+        let git = self.ports.git.clone();
+        let requests = self.requests.clone();
+        let max_file_bytes = self.max_file_bytes;
+        let max_untracked = self.max_untracked;
+        self.handle.block_on(async move {
+            let Some(thread) = storage
+                .get_thread(&thread_id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            let Some(workspace) = storage
+                .get_workspace(&thread.workspace_id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            if workspace.status != WorkspaceStatus::Active {
+                return Ok(());
+            }
+            let snapshot = match git
+                .create_checkpoint(CheckpointRequest {
+                    project_id: thread.project_id.clone(),
+                    thread_id: thread_id.clone(),
+                    checkpoint_id: checkpoint_id.clone(),
+                    worktree_path: workspace.worktree_path.into(),
+                    kind: CheckpointKind::Turn,
+                    max_file_bytes,
+                    max_untracked,
+                })
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                // A host without Git support or a repository that cannot be snapshotted must not
+                // fail the turn that already completed; the checkpoint is simply absent.
+                Err(error) => {
+                    tracing::warn!(
+                        %thread_id,
+                        %error,
+                        "turn checkpoint could not be captured"
+                    );
+                    return Ok(());
+                }
+            };
+            let (reply, response) = oneshot::channel();
+            requests
+                .send(RuntimeRequest::PersistCheckpoint {
+                    thread_id,
+                    turn_id,
+                    checkpoint_id,
+                    snapshot,
+                    reply,
+                })
+                .await
+                .map_err(|_| "runtime is not accepting checkpoint writes".to_owned())?;
+            response
+                .await
+                .map_err(|_| "runtime stopped before persisting the checkpoint".to_owned())?
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+/// Outbox effect that deletes collectable checkpoint refs and their rows.
+///
+/// References are removed before the rows so a crash in between leaves an orphan row that the next
+/// pass retries, never a reference whose row is already gone.
+struct GcCheckpointsHandler {
+    handle: tokio::runtime::Handle,
+    storage: Storage,
+    ports: Arc<RuntimePorts>,
+    max_count: u64,
+    max_age_days: u64,
+}
+
+impl EffectHandler for GcCheckpointsHandler {
+    fn handle(&self, payload: &Value, _heartbeat: &Heartbeat) -> Result<(), String> {
+        let thread_id = payload
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let storage = self.storage.clone();
+        let git = self.ports.git.clone();
+        let max_count = self.max_count;
+        let max_age_days = self.max_age_days;
+        self.handle.block_on(async move {
+            let collectable = storage
+                .collectable_checkpoints(thread_id.as_deref(), max_count, max_age_days)
+                .await
+                .map_err(|error| error.to_string())?;
+            for checkpoint in collectable {
+                match git
+                    .delete_checkpoint(CheckpointDeletion {
+                        project_id: checkpoint.project_id,
+                        git_ref: checkpoint.git_ref,
+                    })
+                    .await
+                {
+                    Ok(()) => {
+                        storage
+                            .delete_checkpoint_row(&checkpoint.checkpoint_id)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            checkpoint_id = %checkpoint.checkpoint_id,
+                            %error,
+                            "checkpoint reference could not be deleted"
+                        );
+                    }
+                }
+            }
+            Ok(())
         })
     }
 }

@@ -142,6 +142,17 @@ pub struct CheckpointInfo {
     pub created_at: i64,
 }
 
+/// A checkpoint the collector may remove, with the project its Git reference lives in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectableCheckpoint {
+    /// Checkpoint identifier.
+    pub checkpoint_id: String,
+    /// Project whose repository holds the reference.
+    pub project_id: String,
+    /// Fully qualified reference to delete before the row.
+    pub git_ref: String,
+}
+
 /// A persisted attachment row referencing one content-addressed blob.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachmentRecord {
@@ -675,6 +686,124 @@ impl Storage {
             return Err(CoreError::NotFound);
         }
         self.get_turn(turn_id).await?.ok_or(CoreError::NotFound)
+    }
+
+    /// Look up one workspace by identifier.
+    pub async fn get_workspace(&self, workspace_id: &str) -> Result<Option<Workspace>, CoreError> {
+        let sql = format!("SELECT {WORKSPACE_COLUMNS} FROM proj_workspaces WHERE workspace_id = ?");
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(workspace_id))
+            .await?;
+        rows.first().map(workspace_from_row).transpose()
+    }
+
+    /// Checkpoints the collector may delete, with the project whose repository holds each ref.
+    ///
+    /// Selection is read-only and mirrors the durable retention rule: a thread with an active or
+    /// queued turn is skipped entirely, `turn` snapshots are ranked by `created_at DESC, rowid DESC`
+    /// and become collectable only past `max_count` and once their age reaches `max_age_days`, and
+    /// only the newest `pre_rollback` snapshot of a thread is retained. Deleting the references is
+    /// the caller's job because it owns the Git port; the returned rows stay untouched here.
+    pub async fn collectable_checkpoints(
+        &self,
+        thread_id: Option<&str>,
+        max_count: u64,
+        max_age_days: u64,
+    ) -> Result<Vec<CollectableCheckpoint>, CoreError> {
+        let max_age_ms = i64::try_from(max_age_days)
+            .unwrap_or(i64::MAX / DAY_MS)
+            .saturating_mul(DAY_MS);
+        let cutoff = crate::now_ms().saturating_sub(max_age_ms);
+        let thread_ids: Vec<String> = match thread_id {
+            Some(id) => vec![id.to_owned()],
+            None => self
+                .fetch_all_read(sqlx::query("SELECT DISTINCT thread_id FROM checkpoints"))
+                .await?
+                .iter()
+                .map(|row| row.try_get("thread_id"))
+                .collect::<Result<_, _>>()?,
+        };
+
+        let mut collectable = Vec::new();
+        for thread_id in thread_ids {
+            let busy = sqlx::query(
+                "SELECT COUNT(*) FROM proj_turns WHERE thread_id = ? \
+                 AND status IN ('preparing', 'running', 'waiting_approval', 'queued')",
+            )
+            .bind(&thread_id)
+            .fetch_one(self.read_pool())
+            .await?
+            .try_get::<i64, _>(0)?;
+            if busy > 0 {
+                continue;
+            }
+            let Some(project_id) = sqlx::query_scalar::<_, String>(
+                "SELECT project_id FROM proj_threads WHERE thread_id = ?",
+            )
+            .bind(&thread_id)
+            .fetch_optional(self.read_pool())
+            .await?
+            else {
+                continue;
+            };
+
+            let mut ids = Vec::new();
+            let turns = sqlx::query(
+                "SELECT checkpoint_id, created_at FROM checkpoints \
+                 WHERE thread_id = ? AND kind = 'turn' ORDER BY created_at DESC, rowid DESC",
+            )
+            .bind(&thread_id)
+            .fetch_all(self.read_pool())
+            .await?;
+            for (index, turn) in turns.iter().enumerate() {
+                let rank = index as u64 + 1;
+                let created_at: i64 = turn.try_get("created_at")?;
+                if rank > max_count && created_at <= cutoff {
+                    ids.push(turn.try_get::<String, _>("checkpoint_id")?);
+                }
+            }
+
+            let pre_rollbacks = sqlx::query(
+                "SELECT checkpoint_id FROM checkpoints \
+                 WHERE thread_id = ? AND kind = 'pre_rollback' ORDER BY rowid DESC",
+            )
+            .bind(&thread_id)
+            .fetch_all(self.read_pool())
+            .await?;
+            for pre_rollback in pre_rollbacks.iter().skip(1) {
+                ids.push(pre_rollback.try_get("checkpoint_id")?);
+            }
+
+            for checkpoint_id in ids {
+                let git_ref = sqlx::query_scalar::<_, String>(
+                    "SELECT git_ref FROM checkpoints WHERE checkpoint_id = ?",
+                )
+                .bind(&checkpoint_id)
+                .fetch_one(self.read_pool())
+                .await?;
+                collectable.push(CollectableCheckpoint {
+                    checkpoint_id,
+                    project_id: project_id.clone(),
+                    git_ref,
+                });
+            }
+        }
+        Ok(collectable)
+    }
+
+    /// Delete one checkpoint row and clear the turns that referenced it.
+    pub async fn delete_checkpoint_row(&self, checkpoint_id: &str) -> Result<(), CoreError> {
+        let mut transaction = self.write_pool.begin().await?;
+        sqlx::query("UPDATE proj_turns SET checkpoint_id = NULL WHERE checkpoint_id = ?")
+            .bind(checkpoint_id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM checkpoints WHERE checkpoint_id = ?")
+            .bind(checkpoint_id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Look up one checkpoint by identifier.
