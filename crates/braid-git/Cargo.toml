@@ -1,0 +1,23 @@
+[package]
+name = "braid-git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Braid Git workspace adapter: isolated worktrees, checkpoints, diffs and file watching."
+
+[dependencies]
+braid-core.workspace = true
+braid-protocol.workspace = true
+async-trait.workspace = true
+notify.workspace = true
+notify-debouncer-mini.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

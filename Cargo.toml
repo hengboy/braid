@@ -14,6 +14,7 @@ license = "MIT"
 [workspace.dependencies]
 braid-adapters = { path = "crates/braid-adapters" }
 braid-core = { path = "crates/braid-core" }
+braid-git = { path = "crates/braid-git" }
 braid-protocol = { path = "crates/braid-protocol" }
 braid-server = { path = "crates/braid-server" }
 
@@ -27,6 +28,8 @@ fs2 = "0.4"
 futures-util = "0.3"
 hex = "0.4"
 libc = "0.2"
+notify = "8.2"
+notify-debouncer-mini = "0.7.0"
 open = "5"
 rand = "0.9"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
