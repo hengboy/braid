@@ -547,9 +547,15 @@ impl ProviderAdapter for ClaudeCliAdapter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
+        // A steer is a second user message, so it carries the same content blocks as a turn start:
+        // images as base64 blocks and other files as local-path metadata.
+        let content = protocol::user_content(&input.text, &input.resolved_attachments)?;
         runtime.monitor.touch();
         runtime
-            .write(&protocol::user_frame(&input.text, session.as_deref()))
+            .write(&protocol::user_frame_with_content(
+                content,
+                session.as_deref(),
+            ))
             .await?;
         Ok(SteerAck { accepted: true })
     }

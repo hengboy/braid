@@ -5529,7 +5529,10 @@ mod slice_b1 {
         async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
             self.inner.fork_session(session_id).await
         }
-        async fn rewind(&self, _session_id: &str, _num_turns: u64) -> Result<(), AdapterError> {
+        async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
+            // Record the exact num_turns through the inner mock before applying the failure, so
+            // the rig can audit the count without changing any production behavior.
+            self.inner.rewind(session_id, num_turns).await?;
             match self.failure {
                 RewindFailure::Unsupported => {
                     Err(AdapterError::Unsupported("no rewind".to_owned()))
@@ -6643,7 +6646,7 @@ mod slice_b1 {
         assert_eq!(rig.ports.b2_calls().restored.len(), 1);
         assert_eq!(
             rig.provider.rewind_calls(),
-            vec![("b2-session".to_owned(), 2)]
+            vec![("b2-session".to_owned(), 1)]
         );
         let envelope = recv_event(&mut subscription.rx, |event| {
             matches!(&event.event, ServerEvent::CheckpointRestored { .. })
@@ -7123,6 +7126,59 @@ mod slice_b1 {
         })
         .await;
         assert_eq!(rig.ports.b2_calls().restored.len(), 1);
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-003 / AC-006: a conversation-only rollback rewinds only the newly rolled-back terminal
+    // turns belonging to the thread's current provider after a provider switch.
+    #[tokio::test]
+    async fn b2_conversation_rollback_rewinds_only_current_provider_turns() {
+        let rig = b2_rig_with_rewind_failure(RewindFailure::Unsupported).await;
+        let thread = &rig.tid;
+        b2_set_thread_session(&rig.storage, thread, Some("b2-mixed-session")).await;
+        for (id, ordinal, provider) in [
+            ("b2-mixed-1", 1, "codex"),
+            ("b2-mixed-2", 2, "codex"),
+            ("b2-mixed-3", 3, "claude"),
+        ] {
+            insert_turn(
+                &rig.storage,
+                thread,
+                id,
+                ordinal,
+                TurnStatus::Completed,
+                None,
+                None,
+                "turn",
+                &[],
+            )
+            .await;
+            b2_set_turn_provider(&rig.storage, id, provider).await;
+        }
+        let response = rig
+            .submit(
+                "b2-mixed-restore",
+                b2_restore_command(
+                    thread,
+                    "b2-mixed-1",
+                    RestoreMode::ConversationOnly,
+                    None,
+                    true,
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: CheckpointRestoreResult =
+            serde_json::from_value(response.data).expect("restore result");
+        assert_eq!(
+            result.rolled_back_turn_ids,
+            vec!["b2-mixed-2".to_owned(), "b2-mixed-3".to_owned()]
+        );
+        assert_eq!(
+            rig.provider.rewind_calls(),
+            vec![("b2-mixed-session".to_owned(), 1)],
+            "only the rolled-back claude turn belongs to the current provider"
+        );
         rig.handle.shutdown().await;
     }
 

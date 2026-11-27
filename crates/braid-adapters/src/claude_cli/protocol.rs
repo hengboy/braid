@@ -54,11 +54,6 @@ pub(crate) fn user_content(
     Ok(content)
 }
 
-/// Builds the first or a steering user frame.
-pub(crate) fn user_frame(text: &str, session: Option<&str>) -> Value {
-    user_frame_with_content(vec![json!({ "type": "text", "text": text })], session)
-}
-
 /// Builds a user frame from already assembled Anthropic content blocks.
 pub(crate) fn user_frame_with_content(content: Vec<Value>, session: Option<&str>) -> Value {
     let mut frame = json!({

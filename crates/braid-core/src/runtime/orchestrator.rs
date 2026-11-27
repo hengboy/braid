@@ -3100,40 +3100,49 @@ impl Actor {
             .map(|turn| turn.turn_id.clone())
             .collect();
 
+        // A provider switch leaves the session holding only the turns it ran, so a rollback
+        // rewinds the newly rolled-back terminal turns of the current provider alone.
+        let current_provider_turns = rolled_back
+            .iter()
+            .filter(|turn| turn.provider == thread.provider)
+            .count() as u64;
+
         let had_session = thread.provider_session_id.is_some();
         let mut warning = None;
         if let Some(session) = thread.provider_session_id.clone()
             && !rolled_back_turn_ids.is_empty()
         {
             match self.providers.get(&thread.provider) {
-                Some(provider) => match provider
-                    .rewind(&session, rolled_back_turn_ids.len() as u64)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(AdapterError::Unsupported(_)) => {
-                        clear_provider_session(transaction, thread_id, now).await?;
-                        thread.provider_session_id = None;
+                Some(provider) => {
+                    if current_provider_turns > 0 {
+                        match provider.rewind(&session, current_provider_turns).await {
+                            Ok(()) => {}
+                            Err(AdapterError::Unsupported(_)) => {
+                                clear_provider_session(transaction, thread_id, now).await?;
+                                thread.provider_session_id = None;
+                            }
+                            Err(error) => {
+                                let _ = provider.close_session(&session).await;
+                                clear_provider_session(transaction, thread_id, now).await?;
+                                thread.provider_session_id = None;
+                                warning = Some(Activity {
+                                    activity_id: uuid::Uuid::now_v7().to_string(),
+                                    thread_id: thread_id.to_owned(),
+                                    turn_id: None,
+                                    kind: ActivityKind::System,
+                                    summary:
+                                        "rewinding the provider session failed; the session was reset"
+                                            .to_owned(),
+                                    payload: json!({
+                                        "provider": thread.provider,
+                                        "error": error.to_string(),
+                                    }),
+                                    created_at: now,
+                                });
+                            }
+                        }
                     }
-                    Err(error) => {
-                        let _ = provider.close_session(&session).await;
-                        clear_provider_session(transaction, thread_id, now).await?;
-                        thread.provider_session_id = None;
-                        warning = Some(Activity {
-                            activity_id: uuid::Uuid::now_v7().to_string(),
-                            thread_id: thread_id.to_owned(),
-                            turn_id: None,
-                            kind: ActivityKind::System,
-                            summary: "rewinding the provider session failed; the session was reset"
-                                .to_owned(),
-                            payload: json!({
-                                "provider": thread.provider,
-                                "error": error.to_string(),
-                            }),
-                            created_at: now,
-                        });
-                    }
-                },
+                }
                 None => {
                     clear_provider_session(transaction, thread_id, now).await?;
                     thread.provider_session_id = None;
