@@ -29,10 +29,10 @@
       "min_cases": 2
     },
     "tauri-command-registry": {
-      "min_cases": 9
+      "min_cases": 15
     },
     "suppressions": {
-      "min_cases": 2
+      "min_cases": 6
     },
     "protocol-drift": {
       "min_cases": 2

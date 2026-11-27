@@ -1,0 +1,149 @@
+{
+  "allowed_owners": ["backend", "frontend", "documentation"],
+  "required_unit_tests": [
+    "verify.test.js",
+    "changed.test.js",
+    "registry.test.js",
+    "docs.test.js",
+    "suite.test.js",
+    "suppressions.test.js",
+    "inventory.test.js"
+  ],
+  "required_checks": [
+    {
+      "id": "rust-fmt",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["cargo", "fmt", "--all", "--", "--check"]
+    },
+    {
+      "id": "ts-biome",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["pnpm", "exec", "biome", "check", "."]
+    },
+    {
+      "id": "typecheck-root",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["pnpm", "typecheck"]
+    },
+    {
+      "id": "typecheck-client-runtime",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["pnpm", "--filter", "@braid/client-runtime", "typecheck"]
+    },
+    {
+      "id": "check-registry",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-registry.js"]
+    },
+    {
+      "id": "check-suite",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-suite.js"]
+    },
+    {
+      "id": "check-unit-tests",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "--test", "checks/tests"]
+    },
+    {
+      "id": "check-docs",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-docs.js"]
+    },
+    {
+      "id": "tauri-command-registry",
+      "kind": "rule",
+      "tier": "fast",
+      "module": "checks/rules/tauri-command-registry.js"
+    },
+    {
+      "id": "suppressions",
+      "kind": "rule",
+      "tier": "fast",
+      "module": "checks/rules/suppressions.js"
+    },
+    {
+      "id": "test-inventory-fast",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-test-inventory.js", "--fast"]
+    },
+    {
+      "id": "rust-clippy",
+      "kind": "command",
+      "tier": "full",
+      "command": [
+        "cargo",
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings"
+      ]
+    },
+    {
+      "id": "test-rust",
+      "kind": "command",
+      "tier": "full",
+      "command": ["cargo", "test", "--locked"]
+    },
+    {
+      "id": "test-desktop",
+      "kind": "command",
+      "tier": "full",
+      "command": [
+        "cargo",
+        "test",
+        "--manifest-path",
+        "src-tauri/Cargo.toml",
+        "--locked"
+      ]
+    },
+    {
+      "id": "test-frontend",
+      "kind": "command",
+      "tier": "full",
+      "command": ["pnpm", "test"]
+    },
+    {
+      "id": "test-client-runtime",
+      "kind": "command",
+      "tier": "full",
+      "command": ["pnpm", "--filter", "@braid/client-runtime", "test"]
+    },
+    {
+      "id": "build-frontend",
+      "kind": "command",
+      "tier": "full",
+      "command": ["pnpm", "build"]
+    },
+    {
+      "id": "protocol-drift",
+      "kind": "command",
+      "tier": "full",
+      "command": ["bash", "scripts/verify-protocol-ts.sh"]
+    },
+    {
+      "id": "arch-boundaries",
+      "kind": "command",
+      "tier": "full",
+      "command": ["bash", "scripts/verify-arch-boundaries.sh", "--strict-final"]
+    },
+    {
+      "id": "test-inventory",
+      "kind": "command",
+      "tier": "full",
+      "command": ["node", "scripts/check-test-inventory.js"]
+    }
+  ]
+}
