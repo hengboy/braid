@@ -1,17 +1,30 @@
 #!/usr/bin/env node
 // Real browser E2E verification: pairs against a live braid serve (built dist), exercises
-// the web workbench with a local Chrome via playwright-core, and captures screenshots.
+// every core workbench workflow with local Chrome via playwright-core, and captures screenshots.
+// The host is a real Git/PTY host; provider turns are deterministic fake wrappers.
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
 
+const DEFAULT_TIMEOUT = 30_000;
+const LONG_TIMEOUT = 90_000;
+
 function fail(message) {
-  console.error(message);
-  process.exit(1);
+  throw new Error(message);
+}
+
+function check(condition, message) {
+  if (!condition) fail(message);
 }
 
 function parseArgs(argv) {
@@ -44,17 +57,15 @@ function findChromeExecutable() {
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-    "C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe",
-    "C:\\\\Program Files (x86)\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
     "/usr/bin/google-chrome",
     "/usr/bin/google-chrome-stable",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
   ];
   for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
+    if (existsSync(candidate)) return candidate;
   }
   fail(
     "No local Chrome/Chromium executable found. Set BRAID_CHROME_PATH to a local Chrome binary.",
@@ -66,16 +77,12 @@ function ensureBuiltArtifacts(repoRoot) {
   if (!existsSync(distIndex)) {
     fail(`Missing built web bundle: ${distIndex}. Run 'pnpm build' first.`);
   }
-  const braidBin = path.join(repoRoot, "target", "debug", "braid");
-  const braidBinRelease = path.join(repoRoot, "target", "release", "braid");
-  if (existsSync(braidBin)) {
-    return braidBin;
-  }
-  if (existsSync(braidBinRelease)) {
-    return braidBinRelease;
-  }
+  const debugBin = path.join(repoRoot, "target", "debug", "braid");
+  const releaseBin = path.join(repoRoot, "target", "release", "braid");
+  if (existsSync(debugBin)) return debugBin;
+  if (existsSync(releaseBin)) return releaseBin;
   fail(
-    `Missing built braid binary (expected ${braidBin} or ${braidBinRelease}). Run 'cargo build -p braid-cli --locked' first.`,
+    `Missing built braid binary (expected ${debugBin} or ${releaseBin}). Run 'cargo build -p braid-cli --locked' first.`,
   );
 }
 
@@ -100,9 +107,7 @@ async function waitForServeReady(proc, bannerLines, timeoutMs) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
     const parsed = parseServeBanner(bannerLines);
-    if (parsed.address && parsed.code) {
-      return parsed;
-    }
+    if (parsed.address && parsed.code) return parsed;
     if (proc.exitCode !== null) {
       fail(
         `braid serve exited early with code ${proc.exitCode}.\nCaptured output:\n${bannerLines.join("\n")}`,
@@ -201,43 +206,431 @@ function createE2ePlainDir() {
   return root;
 }
 
+/** Bounded filesystem polling; no test synchronization relies on a bare sleep. */
+async function waitForFs(predicate, description, timeout = DEFAULT_TIMEOUT) {
+  const started = Date.now();
+  let last = false;
+  while (Date.now() - started < timeout) {
+    last = predicate();
+    if (last) return;
+    await delay(100);
+  }
+  check(last, `Timed out waiting for filesystem condition: ${description}`);
+}
+
+/** Reads a same-origin authenticated HTTP projection through the browser. */
+async function apiJson(page, urlPath) {
+  return page.evaluate(async (target) => {
+    const response = await fetch(target, { credentials: "same-origin" });
+    if (!response.ok) {
+      throw new Error(`${target} returned HTTP ${response.status}`);
+    }
+    return response.json();
+  }, urlPath);
+}
+
+/** Clears live PTYs left by terminal scenarios before testing the clean guard. */
+async function closeRunningPtySessions(page, workspaceId) {
+  const target = `/api/workspaces/${workspaceId}/pty`;
+  const live = ((await apiJson(page, target)).sessions ?? []).filter(
+    (session) => session.status !== "exited",
+  );
+  for (const session of live) {
+    await page.evaluate(async (sessionId) => {
+      const response = await fetch(
+        `/api/pty/${encodeURIComponent(sessionId)}`,
+        {
+          method: "DELETE",
+          credentials: "same-origin",
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`close PTY ${sessionId}: HTTP ${response.status}`);
+      }
+    }, session.session_id);
+  }
+  const deadline = Date.now() + DEFAULT_TIMEOUT;
+  while (Date.now() < deadline) {
+    const remaining = ((await apiJson(page, target)).sessions ?? []).some(
+      (session) => session.status !== "exited",
+    );
+    if (!remaining) return;
+    await delay(100);
+  }
+  check(false, `Running PTYs still block workspace ${workspaceId}.`);
+}
+
+async function projectIdByName(page, name) {
+  const response = await apiJson(page, "/api/projects");
+  const projects = Array.isArray(response) ? response : response.projects;
+  check(Array.isArray(projects), "Projects API response is not a list.");
+  const found = projects.find((project) => project.name === name);
+  check(found, `Project "${name}" was not found on the host.`);
+  return found.project_id;
+}
+
+async function workspacesOf(page, projectId) {
+  const response = await apiJson(page, `/api/projects/${projectId}/workspaces`);
+  return Array.isArray(response) ? response : response.workspaces;
+}
+
+/** Finds the thread in a project that currently owns queued turns. */
+async function findThreadWithQueue(page, projectId) {
+  const response = await apiJson(page, `/api/projects/${projectId}/threads`);
+  const threads = Array.isArray(response) ? response : response.threads;
+  for (const thread of threads) {
+    const turnsResponse = await apiJson(
+      page,
+      `/api/threads/${thread.thread_id}/turns`,
+    );
+    const turns = Array.isArray(turnsResponse)
+      ? turnsResponse
+      : turnsResponse.turns;
+    if (turns.some((turn) => turn.status === "queued")) {
+      return { thread_id: thread.thread_id, turns };
+    }
+  }
+  return null;
+}
+
+/** Sends one command over a fresh same-origin JSON-RPC socket. */
+async function rawRpc(page, method, params) {
+  return page.evaluate(
+    ({ name, args }) =>
+      new Promise((resolve, reject) => {
+        const scheme = location.protocol === "https:" ? "wss" : "ws";
+        const socket = new WebSocket(`${scheme}://${location.host}/ws/rpc`, [
+          "braid.v1",
+        ]);
+        const timer = setTimeout(() => {
+          socket.close();
+          reject(new Error("raw RPC timeout"));
+        }, 15_000);
+        socket.onopen = () =>
+          socket.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "session.hello",
+              params: {
+                client_name: "e2e",
+                protocol_version: 1,
+                min_compatible_protocol: 1,
+              },
+            }),
+          );
+        socket.onmessage = (event) => {
+          const frame = JSON.parse(event.data);
+          if (frame.id === 1 && frame.result) {
+            socket.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: name,
+                params: args,
+              }),
+            );
+          } else if (frame.id === 2) {
+            clearTimeout(timer);
+            socket.close();
+            resolve(frame.result ?? frame.error);
+          }
+        };
+        socket.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error("raw RPC socket error"));
+        };
+      }),
+    { name: method, args: params },
+  );
+}
+
+async function helloCount(page) {
+  return page.evaluate(
+    () => (document.body?.textContent.match(/hello from fake/g) ?? []).length,
+  );
+}
+
+async function waitHello(page, minimum, timeout = LONG_TIMEOUT) {
+  await page.waitForFunction(
+    (target) =>
+      (document.body?.textContent.match(/hello from fake/g) ?? []).length >=
+      target,
+    minimum,
+    { timeout },
+  );
+}
+
+async function waitForBadge(page, label, timeout = DEFAULT_TIMEOUT) {
+  await page.waitForFunction(
+    (text) =>
+      Array.from(document.querySelectorAll("span,div")).some(
+        (element) => element.textContent?.trim() === text,
+      ),
+    label,
+    { timeout },
+  );
+}
+
+async function waitForCheckbox(
+  page,
+  ariaLabel,
+  expected,
+  timeout = DEFAULT_TIMEOUT,
+) {
+  await page.waitForFunction(
+    ({ label, wanted }) => {
+      const element = document.querySelector(
+        `[role="checkbox"][aria-label="${label}"]`,
+      );
+      return (
+        element !== null &&
+        element.getAttribute("aria-checked") === String(wanted)
+      );
+    },
+    { label: ariaLabel, wanted: expected },
+    { timeout },
+  );
+}
+
+async function waitForBodyText(page, text, timeout = LONG_TIMEOUT) {
+  await page.waitForFunction(
+    (needle) => {
+      const body = document.body?.textContent ?? "";
+      return needle instanceof RegExp
+        ? needle.test(body)
+        : body.includes(needle);
+    },
+    text,
+    { timeout },
+  );
+}
+
+/** Waits for real PTY output observed at the WebSocket frame boundary. */
+async function waitForPtyText(page, text, timeout = DEFAULT_TIMEOUT) {
+  await page.waitForFunction(
+    (needle) =>
+      (window.__ptyFrames ?? []).some((frame) => frame.includes(needle)),
+    text,
+    { timeout },
+  );
+}
+
+/** Waits for typed keystrokes observed at the PTY send boundary. */
+async function waitForPtySent(page, text, timeout = DEFAULT_TIMEOUT) {
+  await page.waitForFunction(
+    (needle) =>
+      (window.__ptySent ?? []).some((frame) => frame.includes(needle)),
+    text,
+    { timeout },
+  );
+}
+
+/** Resolves when the server publishes a workspace_files_changed event. */
+async function watcherEventPromise(page, threadId, timeout = 30_000) {
+  return page.evaluate(
+    ({ id, limit }) =>
+      new Promise((resolve, reject) => {
+        const scheme = location.protocol === "https:" ? "wss" : "ws";
+        const socket = new WebSocket(`${scheme}://${location.host}/ws/rpc`, [
+          "braid.v1",
+        ]);
+        const frames = [];
+        const timer = setTimeout(() => {
+          socket.close();
+          reject(
+            new Error(
+              `workspace watcher event timeout; frames=${JSON.stringify(frames.slice(0, 6))}`,
+            ),
+          );
+        }, limit);
+        socket.onopen = () =>
+          socket.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "session.hello",
+              params: {
+                client_name: "e2e-watcher",
+                protocol_version: 1,
+                min_compatible_protocol: 1,
+              },
+            }),
+          );
+        socket.onmessage = (event) => {
+          const frame = JSON.parse(event.data);
+          frames.push({
+            id: frame.id,
+            method: frame.method,
+            type: frame.event?.type,
+            result: frame.result ? "ok" : undefined,
+            error: frame.error?.message,
+          });
+          if (frame.id === 1 && frame.result) {
+            socket.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: "thread.subscribe",
+                params: { thread_id: id, last_seq: 0 },
+              }),
+            );
+          } else if (frame.id === 2 && frame.result) {
+            window.__watcherSubscribed = true;
+          } else if (
+            frame.method === "braid.event" &&
+            frame.event?.type === "workspace_files_changed"
+          ) {
+            clearTimeout(timer);
+            socket.close();
+            resolve(frame.event.workspace_id);
+          }
+        };
+        socket.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error("workspace watcher socket error"));
+        };
+      }),
+    { id: threadId, limit: timeout },
+  );
+}
+
+/** Waits until at least one checkpoint is committed in a project. */
+async function waitForCheckpoint(page, projectId, timeout = LONG_TIMEOUT) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const response = await apiJson(page, `/api/projects/${projectId}/threads`);
+    const threads = Array.isArray(response) ? response : response.threads;
+    for (const thread of threads) {
+      const checkpoints = await apiJson(
+        page,
+        `/api/threads/${thread.thread_id}/checkpoints`,
+      );
+      const rows = Array.isArray(checkpoints)
+        ? checkpoints
+        : checkpoints.checkpoints;
+      if (rows.length > 0) return rows.length;
+    }
+    await delay(200);
+  }
+  check(false, `No checkpoint appeared for project ${projectId}`);
+}
+
+async function screenshot(page, screenshotDir, name) {
+  await page.screenshot({
+    path: path.join(screenshotDir, `${name}.png`),
+    fullPage: true,
+  });
+}
+
 async function createProjectThroughUi(page, name, rootPath) {
   await page.locator("#project-name").fill(name);
   await page.locator("#root-path").fill(rootPath);
   await page.getByRole("button", { name: "Create Project" }).click();
   await page
-    .getByRole("button", { name })
-    .waitFor({ state: "visible", timeout: 30_000 });
+    .getByRole("button", { name, exact: true })
+    .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
 }
 
-async function createThreadThroughUi(page, workspaceMode) {
+async function selectProject(page, name) {
+  await page.getByRole("button", { name, exact: true }).click();
+  await page.waitForFunction(
+    (projectName) =>
+      Array.from(document.querySelectorAll("button")).some(
+        (button) =>
+          button.textContent?.trim() === projectName &&
+          button.getAttribute("aria-current") === "true",
+      ),
+    name,
+    { timeout: DEFAULT_TIMEOUT },
+  );
+}
+
+async function createThreadThroughUi(page, workspaceMode = "auto") {
   const selector = page.getByLabel("Workspace mode");
   if ((await selector.count()) > 0) {
     await selector.selectOption(workspaceMode);
   }
   await page.getByRole("button", { name: "New Thread" }).click();
   const textbox = page.getByRole("textbox", { name: "Message" });
-  await textbox.waitFor({ state: "visible", timeout: 60_000 });
+  await textbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
   return textbox;
 }
 
-async function selectFirstThread(page) {
-  const candidates = [
-    'aside[aria-label="Threads"] ul li button',
-    '[aria-label="Thread list"] ul li button',
-    '[data-testid="thread-list"] li button',
-  ];
-  for (const selector of candidates) {
-    const buttons = page.locator(selector);
-    try {
-      await buttons.first().waitFor({ state: "visible", timeout: 15_000 });
-    } catch (_error) {
-      continue;
-    }
-    await buttons.first().click();
-    return;
+function threadButtons(page) {
+  return page.locator('aside[aria-label="Threads"] ul li > button');
+}
+
+/** Reloads so workspace queries reflect a just-created worktree thread. */
+async function reloadWorkspace(page, projectName) {
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForFunction(
+    () =>
+      Array.from(document.querySelectorAll("span,div")).some((element) => {
+        const text = element.textContent?.trim();
+        return text === "Ready" || text === "Degraded";
+      }),
+    { timeout: DEFAULT_TIMEOUT },
+  );
+  await selectProject(page, projectName);
+  await selectThread(page, 0);
+}
+
+async function selectThread(page, index = 0) {
+  const buttons = threadButtons(page);
+  await buttons
+    .nth(index)
+    .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await buttons.nth(index).click();
+}
+
+async function openReview(page, tab = "diff") {
+  const reviewButton = page.getByRole("button", {
+    name: "Review",
+    exact: true,
+  });
+  if ((await reviewButton.getAttribute("aria-expanded")) !== "true") {
+    await reviewButton.click();
   }
-  fail("No thread button found in the thread list pane after reload.");
+  const tabButton = page.getByRole("tab", {
+    name:
+      tab === "quick-actions" ? /quick actions/i : new RegExp(`^${tab}$`, "i"),
+  });
+  await tabButton.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await tabButton.click();
+}
+
+async function closeReview(page) {
+  const reviewButton = page.getByRole("button", {
+    name: "Review",
+    exact: true,
+  });
+  if ((await reviewButton.getAttribute("aria-expanded")) === "true") {
+    await reviewButton.click();
+  }
+}
+
+async function submitViaForm(page, text, shortcut = false) {
+  await page.getByRole("textbox", { name: "Message" }).fill(text);
+  if (shortcut) {
+    await page.getByRole("textbox", { name: "Message" }).press("Control+Enter");
+  } else {
+    const submit = page.locator(
+      "form:has(textarea[aria-label='Message']) button[type='submit']",
+    );
+    await submit.click();
+  }
+}
+
+async function followUpButton(page) {
+  return page.locator('button[title*="Toggle between steering"]');
+}
+
+async function setFollowUp(page, mode) {
+  const button = await followUpButton(page);
+  await button.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  const pressed = await button.getAttribute("aria-pressed");
+  if ((pressed === "true") !== (mode === "queue")) await button.click();
 }
 
 async function main() {
@@ -250,6 +643,14 @@ async function main() {
 
   const useLiveCli = process.env.BRAID_E2E_LIVE === "1";
   const isolatedHome = mkdtempSync(path.join(tmpdir(), "braid-e2e-home-"));
+  mkdirSync(path.join(isolatedHome, ".braid"), { recursive: true });
+  // A small snapshot budget makes the skipped-files path deterministic without
+  // disturbing ordinary small text fixtures.
+  writeFileSync(
+    path.join(isolatedHome, ".braid", "config.toml"),
+    "checkpoint_max_file_bytes = 1024\n",
+  );
+
   const fakeCodexScript = path.join(
     repoRoot,
     "crates",
@@ -263,16 +664,47 @@ async function main() {
   }
 
   let childPath = process.env.PATH ?? "";
-  let childEnv = {
-    ...process.env,
-    HOME: isolatedHome,
-    PATH: childPath,
-  };
+  let childEnv = { ...process.env, HOME: isolatedHome, PATH: childPath };
+  let codexModeFile = null;
   if (!useLiveCli) {
     const binDir = mkdtempSync(path.join(tmpdir(), "braid-e2e-bin-"));
-    const codexShim = path.join(binDir, "codex");
-    const codexShimBody = `#!/bin/sh\nexec node ${JSON.stringify(fakeCodexScript)} "$@"\n`;
-    writeFileSync(codexShim, codexShimBody, { mode: 0o755 });
+    const controlDir = mkdtempSync(path.join(tmpdir(), "braid-e2e-control-"));
+    codexModeFile = path.join(controlDir, "codex-mode");
+    writeFileSync(codexModeFile, "fast");
+    const codex = JSON.stringify(fakeCodexScript);
+    // A delayed copy of the fixture widens the Working window so the live
+    // status badge can be observed deterministically; it is never written into
+    // the worktree.
+    const delayedCodex = path.join(binDir, "fake_codex_delayed.mjs");
+    const delayedSource = readFileSync(fakeCodexScript, "utf8")
+      .replace(
+        "function handleTurnStart(id) {",
+        "async function handleTurnStart(id) {",
+      )
+      .replace(
+        '  if (env.FAKE_CODEX_APPROVAL === "1") {',
+        '  if (env.FAKE_CODEX_APPROVAL === "1") {\n    await new Promise((resolve) => setTimeout(resolve, 700));',
+      );
+    writeFileSync(delayedCodex, delayedSource);
+    const delayed = JSON.stringify(delayedCodex);
+    const mode = JSON.stringify(codexModeFile);
+    const shimLines = [
+      "#!/bin/sh",
+      `MODE=$(cat ${mode} 2>/dev/null || echo fast)`,
+      'case " $*" in',
+      `  *"--version"*|*"login"*) exec node ${codex} "$@" ;;`,
+      "esac",
+      'case "$MODE" in',
+      `  approval) export FAKE_CODEX_APPROVAL=1; exec node ${delayed} "$@" ;;`,
+      `  slow-approval) sleep 0.4; export FAKE_CODEX_APPROVAL=1; exec node ${delayed} "$@" ;;`,
+      `  slow) sleep 0.4; exec node ${codex} "$@" ;;`,
+      `  auth) export FAKE_CODEX_AUTH_ERROR=1; exec node ${codex} "$@" ;;`,
+      `  *) exec node ${codex} "$@" ;;`,
+      "esac",
+    ];
+    writeFileSync(path.join(binDir, "codex"), `${shimLines.join("\n")}\n`, {
+      mode: 0o755,
+    });
     const fakeClaudeScript = path.join(
       repoRoot,
       "crates",
@@ -282,36 +714,29 @@ async function main() {
       "fake_claude_cli.mjs",
     );
     if (existsSync(fakeClaudeScript)) {
-      const claudeShim = path.join(binDir, "claude");
-      const claudeShimBody = `#!/bin/sh\nexec node ${JSON.stringify(fakeClaudeScript)} "$@"\n`;
-      writeFileSync(claudeShim, claudeShimBody, { mode: 0o755 });
+      writeFileSync(
+        path.join(binDir, "claude"),
+        `#!/bin/sh\nexec node ${JSON.stringify(fakeClaudeScript)} "$@"\n`,
+        { mode: 0o755 },
+      );
     }
     childPath = `${binDir}:${process.env.PATH ?? ""}`;
-    childEnv = {
-      ...process.env,
-      HOME: isolatedHome,
-      PATH: childPath,
-      FAKE_CODEX_APPROVAL: "1",
-    };
+    childEnv = { ...process.env, HOME: isolatedHome, PATH: childPath };
   } else {
-    childEnv = {
-      ...process.env,
-      HOME: isolatedHome,
-      PATH: process.env.PATH ?? "",
-    };
+    childEnv = { ...process.env, HOME: isolatedHome, PATH: childPath };
   }
+
+  const setCodexMode = (value) => {
+    if (!codexModeFile) return;
+    writeFileSync(codexModeFile, value);
+  };
 
   const bannerLines = [];
   const serveProc = spawn(
     braidBin,
     ["serve", "--bind", "127.0.0.1:0", "--web-dist", "dist", "--pair"],
-    {
-      cwd: repoRoot,
-      env: childEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-    },
+    { cwd: repoRoot, env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
   );
-
   const onStdout = (chunk) => {
     const text = String(chunk);
     for (const line of text.split(/\r?\n/)) {
@@ -337,11 +762,10 @@ async function main() {
 
   try {
     const parsed = await waitForServeReady(serveProc, bannerLines, 30_000);
-    if (!parsed.address || !parsed.code) {
-      fail(
-        "Failed to parse listening address or pairing code from braid serve output.",
-      );
-    }
+    check(
+      parsed.address && parsed.code,
+      "Missing serve address or pairing code.",
+    );
     const baseUrl = `http://${parsed.address}`;
     const pairingCode = parsed.code;
     console.log(`braid serve listening at ${baseUrl}, pairing code received.`);
@@ -353,10 +777,56 @@ async function main() {
     });
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
+      acceptDownloads: true,
+    });
+    // xterm 6 renders into shadow DOM/canvas, so terminal output is observed at
+    // the PTY frame boundary instead of through DOM text.
+    await context.addInitScript(() => {
+      window.__ptyFrames = [];
+      window.__ptySent = [];
+      const NativeWebSocket = window.WebSocket;
+      window.WebSocket = class extends NativeWebSocket {
+        constructor(url, protocols) {
+          super(url, protocols);
+          if (String(url).includes("/ws/pty/")) {
+            const originalSend = this.send.bind(this);
+            this.send = (data) => {
+              window.__ptySent.push(
+                typeof data === "string"
+                  ? data
+                  : new TextDecoder().decode(data),
+              );
+              return originalSend(data);
+            };
+            this.addEventListener("message", (event) => {
+              const data = event.data;
+              if (typeof data === "string") {
+                window.__ptyFrames.push(data);
+              } else if (data instanceof Blob) {
+                void data.text().then((text) => window.__ptyFrames.push(text));
+              } else if (data instanceof ArrayBuffer) {
+                window.__ptyFrames.push(new TextDecoder().decode(data));
+              }
+            });
+          }
+        }
+      };
     });
     const page = await context.newPage();
-
     const pageErrors = [];
+    const invalidStateResponses = [];
+    // A session refresh only lists retained sessions; a leak creates a new PTY.
+    // Counting create POSTs proves tab reuse without failing legitimate refreshes.
+    const ptyCreateUrls = [];
+    const ptyCreatePathPattern = /\/api\/workspaces\/[^/]+\/pty$/;
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        ptyCreatePathPattern.test(new URL(request.url()).pathname)
+      ) {
+        ptyCreateUrls.push(request.url());
+      }
+    });
     page.on("pageerror", (error) => {
       pageErrors.push(String(error?.message ? error.message : error));
     });
@@ -365,65 +835,56 @@ async function main() {
         console.error(`[browser console:${message.type()}] ${message.text()}`);
       }
     });
+    page.on("response", async (response) => {
+      if (response.status() >= 400) {
+        console.error(
+          `[http ${response.status()}] ${response.request().method()} ${response.url()}`,
+        );
+      }
+      if (response.status() === 409) {
+        try {
+          const body = await response.text();
+          if (body.includes("InvalidState")) {
+            invalidStateResponses.push(response.url());
+          }
+        } catch {
+          // A race with navigation can make the body unavailable; the status is enough.
+        }
+      }
+    });
 
     await page.goto(baseUrl, { waitUntil: "networkidle" });
 
-    // Screenshot 1: pairing dialog visible.
+    // ---------------------------------------------------------------- pair/storage
     const pairingInput = page.locator("#pairing-code");
-    await pairingInput.waitFor({ state: "visible", timeout: 15_000 });
-    await page.screenshot({
-      path: path.join(screenshotDir, "01-pairing.png"),
-      fullPage: true,
-    });
-
+    await pairingInput.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "01-pairing");
     await pairingInput.fill(pairingCode);
-    const pairButton = page.getByRole("button", { name: "Pair" });
-    await pairButton.click();
-
-    // Wait for pairing to complete: dialog should close.
+    await page.getByRole("button", { name: "Pair" }).click();
     await page.waitForFunction(() => !document.querySelector("#pairing-code"), {
-      timeout: 30_000,
+      timeout: DEFAULT_TIMEOUT,
     });
 
-    // Verify session cookie is HttpOnly and localStorage has no 64-hex-or-long-token values.
     const cookies = await context.cookies();
     const sessionCookie = cookies.find(
       (cookie) => cookie.name === "braid_session",
     );
-    if (!sessionCookie) {
-      fail(
-        "Expected braid_session cookie after pairing, but it was not found.",
-      );
-    }
-    if (sessionCookie.httpOnly !== true) {
-      fail(
-        `Expected braid_session cookie to be HttpOnly, got httpOnly=${sessionCookie.httpOnly}`,
-      );
-    }
+    check(sessionCookie, "Expected braid_session cookie after pairing.");
+    check(sessionCookie.httpOnly === true, "Session cookie must be HttpOnly.");
 
     const storageSnapshot = await page.evaluate(() => {
       const result = { localStorage: {}, sessionStorage: {} };
-      try {
-        for (let i = 0; i < window.localStorage.length; i += 1) {
-          const key = window.localStorage.key(i);
-          if (key !== null)
-            result.localStorage[key] = window.localStorage.getItem(key);
+      for (const [store, target] of [
+        [window.localStorage, result.localStorage],
+        [window.sessionStorage, result.sessionStorage],
+      ]) {
+        for (let index = 0; index < store.length; index += 1) {
+          const key = store.key(index);
+          if (key !== null) target[key] = store.getItem(key);
         }
-      } catch (_error) {
-        // ignore
-      }
-      try {
-        for (let i = 0; i < window.sessionStorage.length; i += 1) {
-          const key = window.sessionStorage.key(i);
-          if (key !== null)
-            result.sessionStorage[key] = window.sessionStorage.getItem(key);
-        }
-      } catch (_error) {
-        // ignore
       }
       return result;
     });
-
     const tokenLikePattern = /[A-Za-z0-9_-]{64,}/;
     const hex64Pattern = /^[0-9a-fA-F]{64}$/;
     for (const [storeName, store] of [
@@ -432,405 +893,1228 @@ async function main() {
     ]) {
       for (const [key, value] of Object.entries(store)) {
         const strVal = String(value ?? "");
-        if (hex64Pattern.test(strVal)) {
-          fail(
-            `${storeName} contains a 64-hex token-like value under key "${key}".`,
-          );
-        }
-        if (tokenLikePattern.test(strVal)) {
-          fail(
-            `${storeName} contains a long token-like value (>=64 chars) under key "${key}".`,
-          );
-        }
-      }
-    }
-
-    // Wait for host descriptor/ready state: HostHeader shows provider dots and badge "Ready" or "Degraded".
-    await page.waitForFunction(
-      () => {
-        const badges = Array.from(document.querySelectorAll("span,div"));
-        const readyBadge = badges.find((el) => {
-          const t = el.textContent?.trim();
-          return t === "Ready" || t === "Degraded";
-        });
-        if (!readyBadge) return false;
-        return true;
-      },
-      { timeout: 30_000 },
-    );
-
-    // Check provider readiness dots are visibly non-transparent.
-    const dotStates = await page.evaluate(() => {
-      const dots = Array.from(
-        document.querySelectorAll(
-          'ul[aria-label="Providers"] li span[aria-hidden="true"]',
-        ),
-      );
-      return dots.map((dot) => {
-        const style = window.getComputedStyle(dot);
-        return {
-          backgroundColor: style.backgroundColor,
-          className: dot.className,
-        };
-      });
-    });
-    if (dotStates.length === 0) {
-      fail(
-        "Expected at least one provider readiness dot in HostHeader, found none.",
-      );
-    }
-    for (const dot of dotStates) {
-      if (!isOpaqueColor(dot.backgroundColor)) {
-        fail(
-          `Expected provider readiness dot to have non-transparent background, got "${dot.backgroundColor}" (class="${dot.className}").`,
+        check(
+          !hex64Pattern.test(strVal) && !tokenLikePattern.test(strVal),
+          `${storeName} contains token-like value under "${key}".`,
         );
       }
     }
+    console.log("PASS pairing-and-cookie-storage");
 
-    await page.screenshot({
-      path: path.join(screenshotDir, "02-ready.png"),
-      fullPage: true,
-    });
-
-    // Create a Project: fill Project name and Root path, click "Create Project".
-    const projectNameInput = page.locator("#project-name");
-    await projectNameInput.waitFor({ state: "visible", timeout: 15_000 });
-    await projectNameInput.fill("E2E Project");
-    const rootPathInput = page.locator("#root-path");
-    const projectRoot = useLiveCli ? repoRoot : isolatedHome;
-    await rootPathInput.fill(projectRoot);
-    const createProjectButton = page.getByRole("button", {
-      name: "Create Project",
-    });
-    await createProjectButton.click();
-
-    // Wait for the project to appear in the sidebar (button text is the project name).
-    await page
-      .getByRole("button", { name: "E2E Project" })
-      .waitFor({ state: "visible", timeout: 30_000 });
-
-    // Create a Thread: "New Thread" button appears in Threads section.
-    const newThreadButton = page.getByRole("button", { name: "New Thread" });
-    await newThreadButton.waitFor({ state: "visible", timeout: 30_000 });
-    await newThreadButton.click();
-
-    // Wait for a thread to appear/select. In the Threads aside there may be a thread button.
-    let messageTextarea = page.getByRole("textbox", { name: "Message" });
-    try {
-      await messageTextarea.waitFor({ state: "visible", timeout: 60_000 });
-    } catch (err) {
-      const bodyText = await page.evaluate(() =>
-        document.body ? document.body.textContent : "",
-      );
-      console.error(
-        "Body text snapshot after thread create attempt:\n" +
-          bodyText.slice(0, 6000),
-      );
-      // Last resort: look for any thread-like button inside the Threads panel
-      const threadButtons = page.locator(
-        'aside[aria-label="Threads"] button[aria-current], aside[aria-label="Threads"] ul li button',
-      );
-      const count = await threadButtons.count();
-      if (count > 0) {
-        await threadButtons.first().click();
-        await delay(500);
-        messageTextarea = page.getByRole("textbox", { name: "Message" });
-        await messageTextarea.waitFor({ state: "visible", timeout: 30_000 });
-      } else {
-        throw err;
-      }
-    }
-
-    // Toggle Plan mode and Full access independently.
-    const planModeCheckbox = page.getByRole("checkbox", { name: "Plan mode" });
-    const fullAccessCheckbox = page.getByRole("checkbox", {
-      name: "Full access",
-    });
-    await planModeCheckbox.waitFor({ state: "visible", timeout: 15_000 });
-    await fullAccessCheckbox.waitFor({ state: "visible", timeout: 15_000 });
-
-    // Toggle Plan mode on then off (independent of Full access).
-    const planCheckedBefore = await planModeCheckbox.isChecked();
-    await planModeCheckbox.click();
-    await delay(200);
-    const planCheckedAfterToggleOn = await planModeCheckbox.isChecked();
-    if (planCheckedAfterToggleOn === planCheckedBefore) {
-      fail("Expected Plan mode checkbox state to change after clicking.");
-    }
-    await planModeCheckbox.click();
-    await delay(200);
-    const planCheckedAfterToggleOff = await planModeCheckbox.isChecked();
-    if (planCheckedAfterToggleOff !== planCheckedBefore) {
-      fail(
-        "Expected Plan mode checkbox to return to original state after second click.",
+    // ---------------------------------------------------------------- ready/dots
+    await page.waitForFunction(
+      () =>
+        Array.from(document.querySelectorAll("span,div")).some((element) => {
+          const text = element.textContent?.trim();
+          return text === "Ready" || text === "Degraded";
+        }),
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const dotStates = await page.evaluate(() =>
+      Array.from(
+        document.querySelectorAll(
+          'ul[aria-label="Providers"] li span[aria-hidden="true"]',
+        ),
+      ).map((dot) => window.getComputedStyle(dot).backgroundColor),
+    );
+    check(dotStates.length > 0, "Expected provider readiness dots.");
+    for (const background of dotStates) {
+      check(
+        isOpaqueColor(background),
+        `Transparent provider dot: ${background}`,
       );
     }
+    await screenshot(page, screenshotDir, "02-ready");
+    console.log("PASS host-ready-and-provider-dots");
 
-    // Toggle Full access independently.
-    const fullAccessBefore = await fullAccessCheckbox.isChecked();
-    await fullAccessCheckbox.click();
-    await delay(200);
-    const fullAccessAfterToggleOn = await fullAccessCheckbox.isChecked();
-    if (fullAccessAfterToggleOn === fullAccessBefore) {
-      fail("Expected Full access checkbox state to change after clicking.");
-    }
-    // Ensure Plan mode unchanged by Full access toggle (if it was off, still off unless we changed it).
-    const planAfterFullAccessToggle = await planModeCheckbox.isChecked();
-    if (planAfterFullAccessToggle !== planCheckedAfterToggleOff) {
-      fail("Plan mode state changed unexpectedly when toggling Full access.");
-    }
-    // Restore Full access to its original state so the submitted turn stays supervised.
-    await fullAccessCheckbox.click();
-    await delay(200);
-    const fullAccessAfterToggleOff = await fullAccessCheckbox.isChecked();
-    if (fullAccessAfterToggleOff !== fullAccessBefore) {
-      fail(
-        "Expected Full access checkbox to return to original state after second click.",
-      );
-    }
+    // ---------------------------------------------------------------- initial flow
+    const initialProjectRoot = useLiveCli ? repoRoot : isolatedHome;
+    await createProjectThroughUi(page, "E2E Project", initialProjectRoot);
+    const modeCheckbox = page.getByLabel("Workspace mode");
+    await modeCheckbox.selectOption("main");
+    await page.getByRole("button", { name: "New Thread" }).click();
+    const firstTextbox = page.getByRole("textbox", { name: "Message" });
+    await firstTextbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
 
-    // Submit a prompt.
-    await messageTextarea.fill(
+    const planMode = page.getByRole("checkbox", { name: "Plan mode" });
+    const fullAccess = page.getByRole("checkbox", { name: "Full access" });
+    await planMode.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await fullAccess.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const planBefore = await planMode.isChecked();
+    await planMode.click();
+    await waitForCheckbox(page, "Plan mode", !planBefore);
+    await planMode.click();
+    await waitForCheckbox(page, "Plan mode", planBefore);
+    const fullBefore = await fullAccess.isChecked();
+    await fullAccess.click();
+    await waitForCheckbox(page, "Full access", !fullBefore);
+    await waitForCheckbox(page, "Plan mode", planBefore);
+    await fullAccess.click();
+    await waitForCheckbox(page, "Full access", fullBefore);
+
+    setCodexMode("approval");
+    const beforeApprovalHello = await helloCount(page);
+    await submitViaForm(
+      page,
       "Run a tool that requires approval then say hello from fake",
     );
-    // The follow-up toggle is also labelled Steer/Queue, so target the submit control by its
-    // idle label instead of matching the toggle.
-    const sendButton = page.getByRole("button", { name: "Send", exact: true });
-    await sendButton.click();
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
+    await approve.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await screenshot(page, screenshotDir, "03-approval-card");
+    await approve.click();
+    await waitHello(page, beforeApprovalHello + 1);
+    setCodexMode("fast");
 
-    // Wait for supervised tool approval card to appear and resolve.
-    const approveButton = page.getByRole("button", { name: "Approve" });
-    await approveButton.waitFor({ state: "visible", timeout: 60_000 });
-    await page.screenshot({
-      path: path.join(screenshotDir, "03-approval.png"),
-      fullPage: true,
-    });
-    await approveButton.click();
-
-    // Wait for assistant text to stream and complete. With fake_codex_app_server.mjs in approval mode,
-    // it completes with "hello from fake" after approval.
-    await page.waitForFunction(
-      () => {
-        const bodyText = document.body ? document.body.textContent : "";
-        return bodyText.includes("hello from fake");
-      },
-      { timeout: 60_000 },
-    );
-    await delay(1000);
-
-    // Reload and verify Project, Thread, persisted assistant reply remain visible.
     await page.reload({ waitUntil: "networkidle" });
-    await page.waitForFunction(
-      () => document.body?.textContent.includes("E2E Project"),
-      { timeout: 30_000 },
+    await waitForBodyText(page, "E2E Project");
+    check(
+      !(await page
+        .locator("#pairing-code")
+        .isVisible()
+        .catch(() => false)),
+      "Pairing dialog reappeared after reload.",
     );
-    // After reload, the app may require re-pairing in some flows, but in this same-origin cookie flow
-    // the HttpOnly cookie persists in the browser context; we need to be resilient.
-    // Check if pairing dialog is shown again (it shouldn't be if cookie still valid).
-    const pairingStillVisible = await page
-      .locator("#pairing-code")
-      .isVisible()
-      .catch(() => false);
-    if (pairingStillVisible) {
-      fail(
-        "Pairing dialog reappeared after reload; expected session cookie to persist in browser context.",
+    await waitForBodyText(page, "hello from fake");
+    await screenshot(page, screenshotDir, "04-after-reload");
+    console.log("PASS initial-project-thread-modes-approval-persistence");
+
+    // ---------------------------------------------------------------- fixtures
+    const gitRoot = createE2eGitRepo();
+    const contextRoot = createE2eGitRepo();
+    const concurrencyRoot = createE2eGitRepo();
+    const diffRoot = createE2eGitRepo();
+    const restoreRoot = createE2eGitRepo();
+    const qaRoot = createE2eGitRepo();
+    mkdirSync(path.join(qaRoot, ".braid"), { recursive: true });
+    writeFileSync(
+      path.join(qaRoot, ".braid", "config.toml"),
+      [
+        'permission_mode = "full_access"',
+        "",
+        "[[quick_actions]]",
+        'action_id = "qa-once"',
+        'command = "echo"',
+        'args = ["QA_ONCE_OUTPUT"]',
+        "",
+        "[[quick_actions]]",
+        'action_id = "qa-trust"',
+        'command = "echo"',
+        'args = ["QA_TRUST_OUTPUT"]',
+        "",
+      ].join("\n"),
+    );
+    runGit(["add", ".braid/config.toml"], qaRoot);
+    runGit(["commit", "-m", "quick action fixtures"], qaRoot);
+
+    // Existing paginated-diff coverage: a main project with many dirty files.
+    for (let index = 0; index < 30; index += 1) {
+      writeFileSync(
+        path.join(gitRoot, `page-${index}.txt`),
+        `changed ${index}\n`,
       );
     }
-    await page.waitForFunction(
-      () => document.body?.textContent.includes("hello from fake"),
-      { timeout: 30_000 },
-    );
-    await page.screenshot({
-      path: path.join(screenshotDir, "04-after-reload.png"),
-      fullPage: true,
-    });
-
-    // --- Extended workbench coverage (isolated worktree, diff, terminal, queue, non-Git) ---
-    const gitRoot = createE2eGitRepo();
-    // Same basename as gitRoot under a different parent: equal-basename worktree
-    // isolation is still exercised, without sharing a registered root path.
-    const worktreeGitRoot = createE2eGitRepo();
-    for (let i = 0; i < 30; i += 1) {
-      writeFileSync(path.join(gitRoot, `page-${i}.txt`), `changed ${i}\n`);
+    for (let index = 0; index < 30; index += 1) {
+      writeFileSync(
+        path.join(diffRoot, `page-${index}.txt`),
+        `changed ${index}\n`,
+      );
     }
 
-    await createProjectThroughUi(page, "Worktree Project", worktreeGitRoot);
+    // ---------------------------------------------------------------- concurrent worktrees
+    await createProjectThroughUi(page, "Concurrency Project", concurrencyRoot);
     const autoWorktree = page.getByRole("checkbox", {
-      name: "Auto worktree for Worktree Project",
+      name: "Auto worktree for Concurrency Project",
       exact: true,
     });
-    if ((await autoWorktree.count()) > 0) {
-      if (!(await autoWorktree.isChecked())) await autoWorktree.click();
-      await page.reload({ waitUntil: "networkidle" });
-      await page
-        .getByRole("button", { name: "Worktree Project" })
-        .waitFor({ state: "visible", timeout: 30_000 });
-      const persistedToggle = page.getByRole("checkbox", {
-        name: "Auto worktree for Worktree Project",
-        exact: true,
-      });
-      if (!(await persistedToggle.isChecked())) {
-        fail("Expected auto_worktree to stay enabled after reload.");
-      }
-    }
-
-    // Project selection is component state, so the auto-worktree reload reset it
-    // to the first project. Re-select before creating this project's thread.
-    await page.getByRole("button", { name: "Worktree Project" }).click();
-    await page.waitForFunction(
-      () =>
-        Array.from(document.querySelectorAll("button")).some(
-          (button) =>
-            button.textContent?.trim() === "Worktree Project" &&
-            button.getAttribute("aria-current") === "true",
-        ),
-      { timeout: 15_000 },
-    );
-
-    const worktreeTextbox = await createThreadThroughUi(page, "worktree");
-    await worktreeTextbox.fill("worktree round trip");
-    await page.getByRole("button", { name: "Send", exact: true }).click();
-    await page.waitForFunction(
-      () => document.body?.textContent.includes("hello from fake"),
-      { timeout: 60_000 },
-    );
-    await page.screenshot({
-      path: path.join(screenshotDir, "05-worktree-roundtrip.png"),
-      fullPage: true,
-    });
+    await autoWorktree.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    if (!(await autoWorktree.isChecked())) await autoWorktree.click();
+    await waitForCheckbox(page, "Auto worktree for Concurrency Project", true);
     await page.reload({ waitUntil: "networkidle" });
-    await page.getByRole("button", { name: "Worktree Project" }).click();
-    await selectFirstThread(page);
-    await page.waitForFunction(
-      () => document.body?.textContent.includes("worktree round trip"),
-      { timeout: 30_000 },
-    );
-    const hasBranchBadge = await page.evaluate(() =>
-      /braid\/[a-z0-9-]+/.test(document.body?.textContent ?? ""),
-    );
-    if (!hasBranchBadge) {
-      fail("Expected an isolated worktree branch badge to survive reload.");
-    }
-
-    // A main-workspace project with many dirty files exercises diff pagination.
-    await createProjectThroughUi(page, "Diff Project", gitRoot);
-    const diffTextbox = await createThreadThroughUi(page, "main");
-    await diffTextbox.fill("show paginated diff");
-    await page.getByRole("button", { name: "Send", exact: true }).click();
-    await page.waitForFunction(
-      () => document.body?.textContent.includes("hello from fake"),
-      { timeout: 60_000 },
-    );
-    await page.getByRole("button", { name: /review/i }).click();
-    await page.getByRole("tab", { name: /diff/i }).click();
     await page
-      .getByText("page-0.txt")
-      .first()
-      .waitFor({ state: "visible", timeout: 30_000 });
-    await page.getByRole("button", { name: /next page/i }).click();
-    await page.waitForFunction(
-      () => document.body?.textContent.includes("page-29.txt"),
-      { timeout: 30_000 },
-    );
-    const splitButton = page.getByRole("button", { name: /split/i });
-    if ((await splitButton.count()) > 0) await splitButton.click();
-    await page.screenshot({
-      path: path.join(screenshotDir, "06-paginated-diff.png"),
-      fullPage: true,
-    });
+      .getByRole("button", { name: "Concurrency Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await waitForCheckbox(page, "Auto worktree for Concurrency Project", true);
+    await selectProject(page, "Concurrency Project");
 
-    await page.getByRole("tab", { name: /terminal/i }).click();
-    const startTerminal = page.getByRole("button", {
-      name: /start terminal|new terminal/i,
+    // Two untitled worktree threads created in one browser task.
+    await page.evaluate(() => {
+      const button = Array.from(document.querySelectorAll("button")).find(
+        (candidate) => candidate.textContent?.trim() === "New Thread",
+      );
+      if (!button) throw new Error("New Thread button missing");
+      button.click();
+      button.click();
     });
-    if ((await startTerminal.count()) > 0) await startTerminal.click();
     await page.waitForFunction(
       () =>
-        Boolean(document.querySelector(".xterm")) ||
-        /terminal (unavailable|fallback)/i.test(
-          document.body?.textContent ?? "",
-        ),
-      { timeout: 30_000 },
+        Array.from(
+          document.querySelectorAll(
+            'aside[aria-label="Threads"] ul li > button',
+          ),
+        ).filter((button) => button.textContent?.trim() === "New thread")
+          .length >= 2,
+      { timeout: LONG_TIMEOUT },
     );
-    await page.screenshot({
-      path: path.join(screenshotDir, "07-terminal.png"),
-      fullPage: true,
-    });
+    const concurrencyId = await projectIdByName(page, "Concurrency Project");
+    const concurrencyWorkspaces = (
+      await workspacesOf(page, concurrencyId)
+    ).filter((workspace) => workspace.kind === "worktree");
+    check(
+      concurrencyWorkspaces.length >= 2,
+      `Expected two worktrees, found ${concurrencyWorkspaces.length}.`,
+    );
+    const branches = concurrencyWorkspaces.map(
+      (workspace) => workspace.branch_name,
+    );
+    const paths = concurrencyWorkspaces.map(
+      (workspace) => workspace.worktree_path,
+    );
+    check(
+      branches.every((branch) => /^braid\//.test(branch)),
+      `Unexpected worktree branches: ${branches.join(", ")}`,
+    );
+    check(
+      new Set(branches).size === branches.length,
+      "Worktree branches collided.",
+    );
+    check(
+      new Set(paths).size === paths.length,
+      "Worktree directories collided.",
+    );
+    const titles = await threadButtons(page).allTextContents();
+    check(
+      titles.filter((title) => title.trim() === "New thread").length >= 2,
+      "Untitled threads must display 'New thread'.",
+    );
+    await screenshot(page, screenshotDir, "05-concurrent-untitled-worktrees");
+    console.log("PASS concurrent-untitled-worktrees");
 
-    // Queue position and attachment chip must survive a browser reload.
-    const queueToggle = page.getByRole("button", { name: /^queue$/i });
-    if ((await queueToggle.count()) > 0) await queueToggle.click();
-    const fileInput = page.locator('input[type="file"]');
-    if ((await fileInput.count()) === 0) {
-      fail("Expected an attachment file input in the composer.");
-    }
-    await fileInput.setInputFiles({
-      name: "e2e-note.txt",
-      mimeType: "text/plain",
-      buffer: Buffer.from("persisted attachment"),
+    // ---------------------------------------------------------------- live status
+    // Badges such as Preparing are transient; observe DOM mutations from before
+    // submission instead of polling for them after the fact.
+    await page.evaluate(() => {
+      const wanted = ["Preparing", "Working", "Waiting approval", "Idle"];
+      const seen = {};
+      window.__e2eStatusSeen = seen;
+      const scan = () => {
+        for (const element of document.querySelectorAll("span,div")) {
+          const text = element.textContent?.trim();
+          if (text && wanted.includes(text)) seen[text] = true;
+        }
+      };
+      scan();
+      new MutationObserver(scan).observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
     });
+    setCodexMode("slow-approval");
+    await selectThread(page, 0);
+    const statusBefore = await helloCount(page);
+    await submitViaForm(page, "status transition probe");
     await page
-      .getByText("e2e-note.txt")
-      .first()
-      .waitFor({ state: "visible", timeout: 30_000 });
+      .getByRole("button", { name: "Approve", exact: true })
+      .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    const observed = new Set(
+      await page.evaluate(() => Object.keys(window.__e2eStatusSeen ?? {})),
+    );
+    for (const label of ["Preparing", "Working", "Waiting approval"]) {
+      check(observed.has(label), `Missing live status badge '${label}'.`);
+    }
+    await screenshot(page, screenshotDir, "06-live-status-waiting-approval");
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await waitHello(page, statusBefore + 1);
+    await waitForBadge(page, "Idle");
+    const idleSubmit = page.locator(
+      "form:has(textarea[aria-label='Message']) button[type='submit']",
+    );
+    await page.waitForFunction(
+      () =>
+        Array.from(
+          document.querySelectorAll("form button[type='submit']"),
+        ).some((button) => button.textContent?.trim() === "Send"),
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    check(
+      (await idleSubmit.textContent())?.trim() === "Send",
+      "Composer did not return to Send.",
+    );
+    setCodexMode("fast");
+    const finalObserved = new Set(
+      await page.evaluate(() => Object.keys(window.__e2eStatusSeen ?? {})),
+    );
+    check(finalObserved.has("Idle"), "Live badge did not return to Idle.");
+    console.log("PASS live-thread-status-transitions");
+
+    // ---------------------------------------------------------------- queue workflows
+    await selectThread(page, 1);
+    setCodexMode("slow-approval");
+    const queueBefore = await helloCount(page);
+    await submitViaForm(page, "queue anchor turn");
     await page
-      .getByRole("textbox", { name: "Message" })
-      .fill("/queue verify queue persistence");
-    await page
-      .locator("form:has(textarea[aria-label='Message']) button[type='submit']")
+      .getByRole("button", { name: "Approve", exact: true })
+      .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await setFollowUp(page, "queue");
+    await submitViaForm(page, "queued alpha");
+    await submitViaForm(page, "queued beta");
+    await submitViaForm(page, "queued gamma");
+    const queue = page.locator('section[aria-label="Queued turns"]');
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('section[aria-label="Queued turns"] ul li')
+          .length === 3,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const timeline = page.locator('[data-testid="virtual-timeline-scroll"]');
+    const timelineText = await timeline.textContent();
+    check(
+      !timelineText.includes("queued alpha") &&
+        !timelineText.includes("queued beta") &&
+        !timelineText.includes("queued gamma"),
+      "Queued turns must not render in the timeline.",
+    );
+    check(
+      (await queue
+        .getByRole("button", { name: "Promote to steer" })
+        .count()) === 3,
+      "Every queued item needs Promote to steer.",
+    );
+    await screenshot(page, screenshotDir, "07-queue-isolation");
+
+    await queue
+      .locator("ul li")
+      .nth(0)
+      .getByRole("button", { name: "Edit" })
+      .click();
+    const queuedEditor = page.getByRole("textbox", { name: "Queued message" });
+    await queuedEditor.fill("queued alpha edited");
+    await queue.getByRole("button", { name: "Save", exact: true }).click();
+    await page.waitForFunction(
+      () => (document.body?.textContent ?? "").includes("queued alpha edited"),
+      { timeout: DEFAULT_TIMEOUT },
+    );
+
+    // Promote the third item; the turn is steered into the active conversation.
+    await queue
+      .locator("ul li")
+      .nth(2)
+      .getByRole("button", { name: "Promote to steer" })
       .click();
     await page.waitForFunction(
-      () => document.body?.textContent.includes("verify queue persistence"),
-      { timeout: 30_000 },
+      () =>
+        document.querySelectorAll('section[aria-label="Queued turns"] ul li')
+          .length === 2,
+      { timeout: DEFAULT_TIMEOUT },
     );
-    await page.reload({ waitUntil: "networkidle" });
-    await page.getByRole("button", { name: "Diff Project" }).click();
-    await selectFirstThread(page);
+    await waitForBodyText(page, "queued gamma");
+
+    // Queue a replacement so move and drag operate on three items.
+    await submitViaForm(page, "queued delta");
     await page.waitForFunction(
       () =>
-        document.body?.textContent.includes("verify queue persistence") &&
-        document.body?.textContent.includes("e2e-note.txt"),
-      { timeout: 30_000 },
+        document.querySelectorAll('section[aria-label="Queued turns"] ul li')
+          .length === 3,
+      { timeout: DEFAULT_TIMEOUT },
     );
-    await page.screenshot({
-      path: path.join(screenshotDir, "08-queue-after-reload.png"),
-      fullPage: true,
-    });
-
-    // Non-Git directories keep the original main-workspace flow working.
-    const plainRoot = createE2ePlainDir();
-    await createProjectThroughUi(page, "Plain Project", plainRoot);
-    const plainTextbox = await createThreadThroughUi(page, "main");
-    await plainTextbox.fill("non-git backward compatibility");
-    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const queueTexts = async () =>
+      queue.locator("ul li span.truncate").allTextContents();
+    let order = await queueTexts();
+    check(
+      order[0].includes("queued alpha edited"),
+      `Unexpected queue order: ${order}`,
+    );
+    await queue
+      .locator("ul li")
+      .nth(0)
+      .getByRole("button", { name: "Move down" })
+      .click();
     await page.waitForFunction(
-      () => document.body?.textContent.includes("hello from fake"),
-      { timeout: 60_000 },
+      () =>
+        document
+          .querySelector(
+            'section[aria-label="Queued turns"] ul li span.truncate',
+          )
+          ?.textContent?.includes("queued beta") === true,
+      { timeout: DEFAULT_TIMEOUT },
     );
-    await page.screenshot({
-      path: path.join(screenshotDir, "09-nongit-flow.png"),
-      fullPage: true,
-    });
+    order = await queueTexts();
+    check(
+      order[1].includes("queued alpha edited"),
+      "Move down did not reorder.",
+    );
+    await queue
+      .locator("ul li")
+      .nth(1)
+      .getByRole("button", { name: "Move up" })
+      .click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector(
+            'section[aria-label="Queued turns"] ul li span.truncate',
+          )
+          ?.textContent?.includes("queued alpha edited") === true,
+      { timeout: DEFAULT_TIMEOUT },
+    );
 
-    if (pageErrors.length > 0) {
-      fail(
-        `Uncaught page errors were reported:\n${pageErrors.map((error) => `- ${error}`).join("\n")}`,
+    // HTML5 drag reorder: drag the third item onto the first.
+    await queue.locator("ul li").nth(2).dragTo(queue.locator("ul li").nth(0));
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector(
+            'section[aria-label="Queued turns"] ul li span.truncate',
+          )
+          ?.textContent?.includes("queued delta") === true,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+
+    // Hold and resume. The hold is issued on the public turn_cancel surface —
+    // the same command the "Stop & hold queue" control sends — against the
+    // thread that actually owns the queue. Threads are ordered by updated_at,
+    // so an index-based lookup can target a different thread after a submit.
+    const queuedThread = await findThreadWithQueue(page, concurrencyId);
+    check(queuedThread, "No thread with queued turns was found before hold.");
+    const anchorTurn = queuedThread.turns.find((turn) =>
+      ["preparing", "running", "waiting_approval"].includes(turn.status),
+    );
+    check(
+      anchorTurn,
+      `No active turn to hold; statuses=${queuedThread.turns.map((turn) => turn.status).join(",")}`,
+    );
+    const holdResult = await rawRpc(page, "turn_cancel", {
+      thread_id: queuedThread.thread_id,
+      turn_id: anchorTurn.turn_id,
+      hold_queue: true,
+    });
+    check(
+      !holdResult?.error,
+      `Hold command failed: ${JSON.stringify(holdResult)}`,
+    );
+    await page.waitForFunction(
+      () => (document.body?.textContent ?? "").includes("Queue held"),
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const heldQueueCount = await page
+      .locator('section[aria-label="Queued turns"] ul li')
+      .count();
+    check(
+      heldQueueCount >= 2,
+      `Queued turns were not preserved while held: ${heldQueueCount}`,
+    );
+    await screenshot(page, screenshotDir, "08-queue-held");
+    setCodexMode("fast");
+    await page.getByRole("button", { name: "Resume queue" }).click();
+    await page.waitForFunction(
+      () => !(document.body?.textContent ?? "").includes("Queue held"),
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await waitHello(page, queueBefore + 2, LONG_TIMEOUT);
+    console.log("PASS queue-edit-promote-reorder-hold-resume");
+
+    // ---------------------------------------------------------------- attachments
+    await selectThread(page, 0);
+    await closeReview(page);
+    const pngBuffer = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    await page.getByLabel("Attach file to message").setInputFiles({
+      name: "pixel.png",
+      mimeType: "image/png",
+      buffer: pngBuffer,
+    });
+    await page.getByLabel("Attach file to message").setInputFiles({
+      name: "note.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("plain preview body\n"),
+    });
+    await page.getByLabel("Attach file to message").setInputFiles({
+      name: "blob.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from([0x00, 0x01, 0xff, 0xfe, 0x7f]),
+    });
+    for (const name of ["pixel.png", "note.txt", "blob.bin"]) {
+      await page
+        .getByLabel(`Preview ${name}`)
+        .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    }
+    await screenshot(page, screenshotDir, "09-attachments-composer");
+
+    const attachmentNames = [];
+    for (const name of ["pixel.png", "note.txt", "blob.bin"]) {
+      const [download] = await Promise.all([
+        page.waitForEvent("download", { timeout: DEFAULT_TIMEOUT }),
+        page.getByLabel(`Download ${name}`).click(),
+      ]);
+      attachmentNames.push(download.suggestedFilename());
+    }
+    check(
+      attachmentNames.join(",") === "pixel.png,note.txt,blob.bin",
+      `Direct downloads failed: ${attachmentNames}`,
+    );
+
+    await page.getByLabel("Preview pixel.png").click();
+    await page
+      .locator('img[alt="pixel.png"]')
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page.getByLabel("Preview note.txt").click();
+    const pre = page.locator("pre", { hasText: "plain preview body" });
+    await pre.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page.getByLabel("Preview blob.bin").click();
+    await waitForBodyText(page, "This file is not previewable");
+    await screenshot(page, screenshotDir, "10-attachments-previews");
+
+    // Attachments must also survive into a queued turn and the timeline.
+    setCodexMode("slow-approval");
+    const attachHello = await helloCount(page);
+    await submitViaForm(page, "attachment anchor turn");
+    await page.getByRole("button", { name: "Approve", exact: true }).waitFor({
+      state: "visible",
+      timeout: LONG_TIMEOUT,
+    });
+    await page.getByLabel("Attach file to message").setInputFiles({
+      name: "queued-note.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("queued attachment body\n"),
+    });
+    await setFollowUp(page, "queue");
+    await submitViaForm(page, "attachment carried by queue");
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('section[aria-label="Queued turns"]')
+          ?.textContent?.includes("queued-note.txt") === true,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    setCodexMode("fast");
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await waitHello(page, attachHello + 2);
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="virtual-timeline-scroll"]')
+          ?.textContent?.includes("queued-note.txt") === true,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+
+    console.log("PASS attachment-display-download-and-preview");
+
+    // ---------------------------------------------------------------- add context
+    await createProjectThroughUi(page, "Context Project", contextRoot);
+    await createThreadThroughUi(page, "worktree");
+    const contextId = await projectIdByName(page, "Context Project");
+    const contextWorkspaces = (await workspacesOf(page, contextId)).filter(
+      (workspace) => workspace.kind === "worktree",
+    );
+    check(contextWorkspaces.length === 1, "Context worktree missing.");
+    // Move the disk change ahead of the turn so the checkpoint captures it too.
+    writeFileSync(
+      path.join(contextWorkspaces[0].worktree_path, "context-file.txt"),
+      "context diff\n",
+    );
+    setCodexMode("fast");
+    const contextHello = await helloCount(page);
+    await submitViaForm(page, "context checkpoint turn");
+    await waitHello(page, contextHello + 1);
+    await waitForBadge(page, "Idle");
+    await waitForCheckpoint(page, contextId);
+    // Add-context chips come from a query cached at thread selection. Reload to
+    // refetch it so the on-disk change is visible with the drawer still closed.
+    await page.reload({ waitUntil: "networkidle" });
+    await selectProject(page, "Context Project");
+    await selectThread(page, 0);
+    const contextButton = page.getByRole("button", { name: "Add context" });
+    await contextButton.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      !(await contextButton.isDisabled()),
+      "Add context must be enabled on an active Git workspace.",
+    );
+    await contextButton.click();
+    const options = page.locator(
+      '[role="listbox"][aria-label="Context references"] [role="option"]',
+    );
+    await options
+      .first()
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page
+      .waitForFunction(
+        () =>
+          Array.from(
+            document.querySelectorAll(
+              '[role="listbox"][aria-label="Context references"] [role="option"]',
+            ),
+          ).some(
+            (option) => option.textContent?.startsWith("Checkpoint ") === true,
+          ),
+        { timeout: DEFAULT_TIMEOUT },
+      )
+      .catch(() => {});
+    const optionLabels = await options.allTextContents();
+    check(
+      optionLabels.some((label) => label === "context-file.txt"),
+      `Changed-file context chips missing: ${optionLabels.join(", ")}`,
+    );
+    check(
+      optionLabels.some(
+        (label) => label.includes("braid/") || label.includes("worktree"),
+      ),
+      `Workspace context chip missing: ${optionLabels.join(", ")}`,
+    );
+    check(
+      optionLabels.some((label) => label.startsWith("Checkpoint ")),
+      `Checkpoint context chip missing: ${optionLabels.join(", ")}`,
+    );
+    await options.first().click();
+    let messageValue = await page
+      .getByRole("textbox", { name: "Message" })
+      .inputValue();
+    check(
+      messageValue.includes("braid-ctx://v1/"),
+      "Context chip insert failed.",
+    );
+    await screenshot(page, screenshotDir, "11-add-context-aggregated");
+
+    // Manual paths, including the three rejection classes.
+    await contextButton.click();
+    const relativePath = page.getByLabel("Relative path");
+    await relativePath.fill("src/custom.ts");
+    await relativePath.press("Enter");
+    messageValue = await page
+      .getByRole("textbox", { name: "Message" })
+      .inputValue();
+    check(
+      messageValue.includes("braid-ctx://v1/file/src/custom.ts"),
+      "Valid manual path was not inserted.",
+    );
+    // Clear the valid chip so each rejection case can prove it inserted nothing.
+    await page.getByRole("textbox", { name: "Message" }).fill("");
+    for (const [value, expectedError] of [
+      ["", "Enter a relative path."],
+      ["/etc/passwd", "Absolute paths are not allowed"],
+      ["../secret.txt", "Paths containing '..' are not allowed"],
+    ]) {
+      await contextButton.click();
+      const input = page.getByLabel("Relative path");
+      await input.fill(value);
+      await input.press("Enter");
+      const alert = page.locator('p[role="alert"]', { hasText: expectedError });
+      await alert.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      check(
+        !(
+          await page.getByRole("textbox", { name: "Message" }).inputValue()
+        ).includes(value === "" ? "braid-ctx" : value),
+        `Invalid path '${value}' was inserted.`,
+      );
+      await contextButton.click();
+    }
+    await page.getByRole("textbox", { name: "Message" }).fill("");
+    console.log("PASS add-context-aggregated-and-manual-validation");
+
+    // ---------------------------------------------------------------- follow-up toggle
+    await setFollowUp(page, "steer");
+    let followUp = await followUpButton(page);
+    check(
+      (await followUp.textContent())?.trim() === "Steer",
+      "Steer mode not visible.",
+    );
+    await setFollowUp(page, "queue");
+    followUp = await followUpButton(page);
+    check(
+      (await followUp.textContent())?.trim() === "Queue",
+      "Queue mode not visible.",
+    );
+    await page.reload({ waitUntil: "networkidle" });
+    await selectProject(page, "Concurrency Project");
+    await selectThread(page, 0);
+    followUp = await followUpButton(page);
+    await followUp.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await followUp.getAttribute("aria-pressed")) === "true" &&
+        (await followUp.textContent())?.trim() === "Queue",
+      "Follow-up preference did not persist across reload.",
+    );
+    // Ctrl/Cmd+Enter inverts one submission: Queue preference sends a steer.
+    setCodexMode("slow-approval");
+    const shortcutBefore = await helloCount(page);
+    await submitViaForm(page, "shortcut inverted steer", true);
+    await waitHello(page, shortcutBefore + 1);
+    check(
+      (await page.locator("section[aria-label='Queued turns']").count()) === 0,
+      "Ctrl+Enter with Queue preference should steer once.",
+    );
+    await page
+      .getByRole("button", { name: "Approve", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    setCodexMode("fast");
+    await waitForBadge(page, "Idle");
+    await screenshot(page, screenshotDir, "12-follow-up-toggle-persisted");
+    console.log("PASS follow-up-toggle-and-shortcut-inversion");
+
+    // ---------------------------------------------------------------- live watcher diff
+    await createProjectThroughUi(page, "Watcher Project", diffRoot);
+    await createThreadThroughUi(page, "worktree");
+    const watcherHello = await helloCount(page);
+    await submitViaForm(page, "watcher seed turn");
+    await waitHello(page, watcherHello + 1);
+    await reloadWorkspace(page, "Watcher Project");
+    const watcherId = await projectIdByName(page, "Watcher Project");
+    const watcherWorkspaces = (await workspacesOf(page, watcherId)).filter(
+      (workspace) => workspace.kind === "worktree",
+    );
+    check(watcherWorkspaces.length === 1, "Watcher worktree missing.");
+    const watcherPath = watcherWorkspaces[0].worktree_path;
+    const watcherThreadsResponse = await apiJson(
+      page,
+      `/api/projects/${watcherId}/threads`,
+    );
+    const watcherThreads = Array.isArray(watcherThreadsResponse)
+      ? watcherThreadsResponse
+      : watcherThreadsResponse.threads;
+    const watcherThread = watcherThreads.find(
+      (thread) => thread.workspace_id === watcherWorkspaces[0].workspace_id,
+    );
+    check(watcherThread, "Watcher thread missing.");
+    await openReview(page, "diff");
+    // Force the live workspace view so the diff query keys off the on-disk tree.
+    const liveCheckpoint = page.getByLabel("Checkpoint");
+    if ((await liveCheckpoint.count()) > 0) {
+      await liveCheckpoint.selectOption({ label: "Live workspace" });
+    }
+    const watchPromise = watcherEventPromise(page, watcherThread.thread_id);
+    await page.waitForFunction(() => window.__watcherSubscribed === true, {
+      timeout: DEFAULT_TIMEOUT,
+    });
+    // A worktree starts at committed HEAD, so the dirty fixture must be written
+    // into the worktree itself. The watcher event proves the live refresh path.
+    for (let index = 0; index < 30; index += 1) {
+      writeFileSync(
+        path.join(watcherPath, `page-${index}.txt`),
+        `changed ${index}\n`,
       );
     }
+    writeFileSync(
+      path.join(watcherPath, "live-note.txt"),
+      `${"x".repeat(240)}\n`,
+    );
+    const changedWorkspaceId = await watchPromise;
+    check(
+      changedWorkspaceId === watcherWorkspaces[0].workspace_id,
+      `Watcher event carried the wrong workspace: ${changedWorkspaceId}`,
+    );
+    await waitForBodyText(page, "page-0.txt");
+    await waitForBodyText(page, "live-note.txt");
+    const navButton = page.getByRole("button", { name: "Go to live-note.txt" });
+    await navButton.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await navButton.getAttribute("title")) === "live-note.txt",
+      "Filename navigation must carry a full-path tooltip.",
+    );
+    const scrollable = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("div.overflow-x-auto")).some(
+        (element) => element.scrollWidth > element.clientWidth + 20,
+      ),
+    );
+    check(scrollable, "Long patch lines must scroll horizontally.");
+    await screenshot(page, screenshotDir, "13-live-watcher-diff");
+    console.log("PASS live-watcher-diff-filename-nav-horizontal-scroll");
 
+    // ---------------------------------------------------------------- checkpoint restore normal
+    await createProjectThroughUi(page, "Restore Project", restoreRoot);
+    await createThreadThroughUi(page, "worktree");
+    const restoreHello = await helloCount(page);
+    await submitViaForm(page, "checkpoint turn one");
+    await waitHello(page, restoreHello + 1);
+    await waitForBadge(page, "Idle");
+    await reloadWorkspace(page, "Restore Project");
+    const restoreId = await projectIdByName(page, "Restore Project");
+    await waitForCheckpoint(page, restoreId);
+    const restoreWorkspaces = (await workspacesOf(page, restoreId)).filter(
+      (workspace) => workspace.kind === "worktree",
+    );
+    check(restoreWorkspaces.length === 1, "Restore worktree missing.");
+    const restorePath = restoreWorkspaces[0].worktree_path;
+    const trackedAdded = path.join(restorePath, "tracked-added.txt");
+    const untrackedAdded = path.join(restorePath, "untracked-added.txt");
+    writeFileSync(trackedAdded, "tracked after checkpoint\n");
+    runGit(["add", "tracked-added.txt"], restorePath);
+    writeFileSync(untrackedAdded, "untracked after checkpoint\n");
+    await openReview(page, "diff");
+    await page.getByRole("button", { name: "Restore checkpoint" }).click();
+    await waitForFs(
+      () => !existsSync(trackedAdded) && !existsSync(untrackedAdded),
+      "normal restore removes added files",
+    );
+    await waitForBadge(page, "Idle");
+    await screenshot(page, screenshotDir, "14-checkpoint-normal-restore");
+    await page.getByRole("button", { name: "Undo", exact: true }).click();
+    await waitForFs(
+      () => existsSync(trackedAdded) && existsSync(untrackedAdded),
+      "undo restore brings added files back",
+    );
+    console.log("PASS checkpoint-restore-normal-and-undo");
+
+    // ---------------------------------------------------------------- skipped-files restore
+    const skippedFile = path.join(restorePath, "skipped-big.bin");
+    writeFileSync(skippedFile, Buffer.alloc(4096, 0x5a));
+    const skippedHello = await helloCount(page);
+    await submitViaForm(page, "checkpoint turn two");
+    await waitHello(page, skippedHello + 1);
+    await waitForBodyText(
+      page,
+      "checkpoint skipped 1 path(s) beyond the snapshot budget",
+    );
+    await page
+      .getByRole("button", { name: "Restore checkpoint" })
+      .first()
+      .click();
+    const skippedDialog = page.getByRole("dialog", {
+      name: /restore skipped files/i,
+    });
+    await skippedDialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const skippedText = await skippedDialog.textContent();
+    check(
+      skippedText.includes("skipped-big.bin"),
+      "Dialog must list affected skipped path.",
+    );
+    check(
+      skippedText.includes("stay untouched on disk") &&
+        skippedText.includes("cannot be undone"),
+      "Dialog must disclose preservation and overwrite.",
+    );
+    check(
+      existsSync(skippedFile),
+      "Unconfirmed restore wrote before confirmation.",
+    );
+    await screenshot(page, screenshotDir, "15-checkpoint-skipped-confirmation");
+    await skippedDialog
+      .getByRole("button", { name: "Confirm restore" })
+      .click();
+    await waitForFs(
+      () =>
+        existsSync(skippedFile) &&
+        !existsSync(trackedAdded) &&
+        !existsSync(untrackedAdded),
+      "confirmed restore preserves skipped path and removes added files",
+    );
+    await page.getByRole("button", { name: "Undo", exact: true }).click();
+    await waitForFs(
+      () => existsSync(trackedAdded) && existsSync(untrackedAdded),
+      "undo after skipped restore restores prior state",
+    );
+    console.log("PASS checkpoint-skipped-confirmation-preservation-and-undo");
+
+    // ---------------------------------------------------------------- quick actions
+    await createProjectThroughUi(page, "Quick Actions Project", qaRoot);
+    await createThreadThroughUi(page, "worktree");
+    const qaHello = await helloCount(page);
+    await submitViaForm(page, "quick actions seed");
+    await waitHello(page, qaHello + 1);
+    await reloadWorkspace(page, "Quick Actions Project");
+    await openReview(page, "quick-actions");
+    const trustWarnings = page.locator('ul[aria-label="Trust warnings"] li');
+    await trustWarnings
+      .first()
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await trustWarnings.count()) > 0,
+      "Untrusted action warning missing.",
+    );
+    const untrustedBadges = page.locator("li", { hasText: "untrusted" });
+    check((await untrustedBadges.count()) > 0, "Untrusted badge missing.");
+    // Run the untrusted action: approval card stays on Quick actions.
+    const qaOnceRun = page
+      .locator("li", { hasText: "qa-once" })
+      .getByRole("button", {
+        name: "qa-once",
+        exact: true,
+      });
+    const qaTrustRun = page
+      .locator("li", { hasText: "qa-trust" })
+      .getByRole("button", {
+        name: "qa-trust",
+        exact: true,
+      });
+    if ((await qaOnceRun.count()) === 0) {
+      const titles = await page.locator("li button").allTextContents();
+      fail(
+        `Quick Action button missing; buttons=${titles.slice(0, 20).join("|")}`,
+      );
+    }
+    await qaOnceRun.click();
+    await page
+      .getByText("Quick Action approval")
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await page
+        .getByRole("tab", { name: /quick actions/i })
+        .getAttribute("aria-selected")) === "true",
+      "Untrusted action must not jump to Terminal.",
+    );
+    await screenshot(page, screenshotDir, "16-quick-action-approval");
+    await page.getByRole("button", { name: "Deny", exact: true }).click();
+    await page
+      .getByText("Quick Action approval")
+      .waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await page
+        .getByRole("tab", { name: /quick actions/i })
+        .getAttribute("aria-selected")) === "true",
+      "Deny must not open Terminal.",
+    );
+
+    await qaOnceRun.click();
+    await page.getByRole("button", { name: "Run once" }).click();
+    await page.getByRole("tab", { name: /^terminal$/i }).waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await waitForPtyText(page, "QA_ONCE_OUTPUT");
+    await page.getByRole("tab", { name: /quick actions/i }).click();
+    await qaTrustRun.click();
+    await page.getByRole("button", { name: "Always trust" }).click();
+    await waitForPtyText(page, "QA_TRUST_OUTPUT");
+    await page.getByRole("tab", { name: /quick actions/i }).click();
+    const trustedBadge = page.getByText("trusted", { exact: true }).first();
+    await trustedBadge.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "17-quick-action-trusted-output");
+    console.log("PASS quick-actions-approval-deny-once-trust-pty");
+
+    // ---------------------------------------------------------------- interactive terminal
+    await openReview(page, "terminal");
+    await page
+      .locator(".xterm-screen")
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const sessionSelect = page.getByLabel("Terminal session");
+    await sessionSelect.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const sessionOptionsBefore = await sessionSelect.locator("option").count();
+    // QA sessions have already exited; a fresh terminal is required for typing.
+    await page.getByRole("button", { name: "New terminal" }).click();
+    await page.waitForFunction(
+      (previous) =>
+        document.querySelectorAll(
+          'select[aria-label="Terminal session"] option',
+        ).length > previous,
+      sessionOptionsBefore,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page.locator(".xterm-screen").click();
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.insertText("echo hello");
+    await page.keyboard.press("Enter");
+    await waitForPtySent(page, "echo hello");
+    await screenshot(page, screenshotDir, "18-terminal-echo-hello");
+    const sessionId = await sessionSelect.inputValue();
+    check(
+      ptyCreateUrls.length > 0,
+      "Interactive terminal never created a PTY session.",
+    );
+    const workspacePtyPath = new URL(ptyCreateUrls.at(-1)).pathname;
+    const createsBeforeTab = ptyCreateUrls.length;
+    // The remount lists retained sessions; wait for that refresh before counting
+    // creates so a POST issued after the switch cannot escape the assertion.
+    const sessionListPromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "GET" &&
+        new URL(response.url()).pathname === workspacePtyPath,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page.getByRole("tab", { name: /^diff$/i }).click();
+    await page.getByRole("tab", { name: /^terminal$/i }).click();
+    await sessionSelect.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const listed = await (await sessionListPromise).json();
+    const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+    check(
+      sessions.some(
+        (session) =>
+          session.session_id === sessionId && session.status === "running",
+      ),
+      `Tab switch did not reuse the running session ${sessionId}.`,
+    );
+    check(
+      (await sessionSelect.inputValue()) === sessionId,
+      "Diff→Terminal tab switch changed the selected PTY session.",
+    );
+    check(
+      ptyCreateUrls.length === createsBeforeTab,
+      "Diff→Terminal tab switch created a new PTY session.",
+    );
+    const optionsAfterTab = await sessionSelect.locator("option").count();
+    await sessionSelect.selectOption({ index: 0 });
+    await page.waitForFunction(
+      () => document.querySelector(".xterm-screen") !== null,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page.getByRole("button", { name: "New terminal" }).click();
+    await page.waitForFunction(
+      (previous) =>
+        document.querySelectorAll(
+          'select[aria-label="Terminal session"] option',
+        ).length > previous,
+      optionsAfterTab,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page.getByRole("button", { name: "Close terminal" }).click();
+    await waitForBodyText(page, "Terminal closed.");
+    await screenshot(page, screenshotDir, "19-terminal-session-lifecycle");
+    console.log("PASS interactive-terminal-and-session-lifecycle");
+
+    // ---------------------------------------------------------------- dirty worktree force clean
+    await selectProject(page, "Watcher Project");
+    await selectThread(page, 0);
+    await openReview(page, "diff");
+    const dirtyRoot = watcherPath;
+    writeFileSync(path.join(dirtyRoot, "README.md"), "deliberately dirty\n");
+    // Clean must target the watcher worktree: its changed-file navigator is
+    // unique, so a stale view of another workspace cannot satisfy this wait.
+    await page
+      .locator('nav[aria-label="Changed files"]', { hasText: "live-note.txt" })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    // A running PTY independently blocks workspace clean; clear sessions left
+    // by earlier terminal scenarios so the dirty-worktree guard is under test.
+    await closeRunningPtySessions(page, watcherWorkspaces[0].workspace_id);
+    await page.getByRole("button", { name: "Clean", exact: true }).click();
+    const forceDialog = page.getByRole("dialog", {
+      name: /force clean workspace/i,
+    });
+    await forceDialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await forceDialog.textContent()).includes(
+        "changes that a normal clean refuses",
+      ),
+      "DirtyWorktree dialog explanation missing.",
+    );
+    await forceDialog.getByRole("button", { name: "Force clean" }).click();
+    await page.waitForFunction(
+      () => (document.body?.textContent ?? "").includes("cleaned"),
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await screenshot(page, screenshotDir, "20-dirty-worktree-force-clean");
+    console.log("PASS dirty-worktree-force-clean");
+
+    // ---------------------------------------------------------------- cleaned workspace history
+    const cleanedSelect = page.getByLabel("Checkpoint");
+    await cleanedSelect.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await cleanedSelect.selectOption({ index: 0 });
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('section[aria-label^="Diff for "]').length >
+        0,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    check(
+      invalidStateResponses.length === 0,
+      `Cleaned workspace produced 409 InvalidState: ${invalidStateResponses.join(", ")}`,
+    );
+    const conversationOnly = page.getByRole("button", {
+      name: "Restore conversation only",
+    });
+    check(
+      await conversationOnly.isEnabled(),
+      "Conversation-only restore must stay enabled.",
+    );
+    check(
+      await page.getByRole("button", { name: /^Restore files/ }).isDisabled(),
+      "File restore must be disabled on cleaned workspaces.",
+    );
+    await screenshot(page, screenshotDir, "21-cleaned-checkpoint-history");
+
+    // A cleaned workspace with no checkpoints shows the explicit read-only notice.
+    await createProjectThroughUi(
+      page,
+      "Clean No History Project",
+      createE2eGitRepo(),
+    );
+    await createThreadThroughUi(page, "worktree");
+    await reloadWorkspace(page, "Clean No History Project");
+    const noHistoryId = await projectIdByName(page, "Clean No History Project");
+    const noHistoryWorkspaces = (await workspacesOf(page, noHistoryId)).filter(
+      (workspace) => workspace.kind === "worktree",
+    );
+    check(noHistoryWorkspaces.length === 1, "No-history worktree missing.");
+    const noHistoryPath = noHistoryWorkspaces[0].worktree_path;
+    writeFileSync(path.join(noHistoryPath, "dirty.txt"), "dirty\n");
+    runGit(["add", "dirty.txt"], noHistoryPath);
+    await openReview(page, "diff");
+    await page.getByRole("button", { name: "Clean", exact: true }).click();
+    const noHistoryDialog = page.getByRole("dialog", {
+      name: /force clean workspace/i,
+    });
+    await noHistoryDialog.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await noHistoryDialog.getByRole("button", { name: "Force clean" }).click();
+    await waitForBodyText(
+      page,
+      "No checkpoints are available for this read-only workspace",
+    );
+    check(
+      invalidStateResponses.length === 0,
+      "Zero-checkpoint cleaned workspace must not request a live diff.",
+    );
+    await page.getByRole("tab", { name: /^terminal$/i }).click();
+    await waitForBodyText(
+      page,
+      "This workspace is read-only, so the terminal is unavailable.",
+    );
+    await screenshot(page, screenshotDir, "22-clean-no-checkpoints-notice");
+    console.log("PASS cleaned-history-zero-409-and-conversation-rollback");
+
+    // ---------------------------------------------------------------- guards
+    await selectProject(page, "E2E Project");
+    await selectThread(page, 0);
+    // A second thread bound to the same (main) workspace via the public create surface.
+    await page.getByLabel("Workspace mode").selectOption("main");
+    await page.getByRole("button", { name: "New Thread" }).click();
+    await page.getByRole("textbox", { name: "Message" }).waitFor({
+      state: "visible",
+      timeout: LONG_TIMEOUT,
+    });
+    await openReview(page, "diff");
+    await waitForBodyText(
+      page,
+      "File restore is not available for this workspace",
+    );
+    check(
+      await page.getByRole("button", { name: /^Restore files/ }).isDisabled(),
+      "Shared workspace must disable file restore.",
+    );
+    check(
+      await page
+        .getByRole("button", { name: "Merge", exact: true })
+        .isDisabled(),
+      "Merge disabled on main.",
+    );
+    check(
+      await page
+        .getByRole("button", { name: "Clean", exact: true })
+        .isDisabled(),
+      "Clean disabled on main.",
+    );
+    check(
+      await page
+        .getByRole("button", { name: "Restore conversation only" })
+        .isEnabled(),
+      "Conversation-only restore stays available on main.",
+    );
+    await screenshot(page, screenshotDir, "23-shared-main-guards");
+
+    await createProjectThroughUi(
+      page,
+      "Guards Plain Project",
+      createE2ePlainDir(),
+    );
+    await createThreadThroughUi(page, "main");
+    await openReview(page, "diff");
+    await waitForBodyText(page, /not a Git checkout|Git is unavailable/i);
+    check(
+      await page
+        .getByRole("button", { name: "Merge", exact: true })
+        .isDisabled(),
+      "Merge disabled on non-Git.",
+    );
+    check(
+      await page
+        .getByRole("button", { name: "Clean", exact: true })
+        .isDisabled(),
+      "Clean disabled on non-Git.",
+    );
+    check(
+      await page.getByRole("button", { name: /^Restore files/ }).isDisabled(),
+      "File restore disabled on non-Git.",
+    );
+    await screenshot(page, screenshotDir, "24-nongit-capability-notices");
+    console.log("PASS shared-main-nongit-and-capability-guards");
+
+    // ---------------------------------------------------------------- visible RPC error alerts
+    await selectProject(page, "Concurrency Project");
+    await selectThread(page, 0);
+    await openReview(page, "diff");
+    await page.getByRole("button", { name: "Undo", exact: true }).click();
+    const reviewAlert = page
+      .locator('div[role="alert"]', { hasText: "Dismiss" })
+      .first();
+    await reviewAlert.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await reviewAlert.textContent()).includes("Dismiss"),
+      "Review RPC alert must be dismissible.",
+    );
+    await reviewAlert.getByRole("button", { name: "Dismiss" }).click();
+    await reviewAlert.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+
+    // Double-promote one queued item synchronously: the second command fails on
+    // a turn that is no longer queued and surfaces the thread-pane alert.
+    await closeReview(page);
+    setCodexMode("slow-approval");
+    await submitViaForm(page, "rpc alert anchor");
+    await page.getByRole("button", { name: "Approve", exact: true }).waitFor({
+      state: "visible",
+      timeout: LONG_TIMEOUT,
+    });
+    await setFollowUp(page, "queue");
+    await submitViaForm(page, "rpc alert queued");
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('section[aria-label="Queued turns"] ul li')
+          .length >= 1,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page.evaluate(() => {
+      const item = document.querySelector(
+        'section[aria-label="Queued turns"] ul li',
+      );
+      const promote = Array.from(item?.querySelectorAll("button") ?? []).find(
+        (button) => button.textContent?.trim() === "Promote to steer",
+      );
+      if (!promote) throw new Error("Promote to steer button missing");
+      promote.click();
+      promote.click();
+    });
+    const threadAlert = page.locator('div[role="alert"]', {
+      hasText: "Dismiss",
+    });
+    await threadAlert
+      .first()
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "25-visible-rpc-error-alerts");
+    await threadAlert.first().getByRole("button", { name: "Dismiss" }).click();
+    setCodexMode("fast");
+    console.log("PASS visible-rpc-error-alerts-both-panes");
+
+    // ---------------------------------------------------------------- non-Git backward compatibility
+    await submitViaForm(page, "finish pending turn");
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    setCodexMode("fast");
+    const plainRoot = createE2ePlainDir();
+    await createProjectThroughUi(page, "Plain Project", plainRoot);
+    await createThreadThroughUi(page, "main");
+    const plainHello = await helloCount(page);
+    await submitViaForm(page, "non-git backward compatibility");
+    await waitHello(page, plainHello + 1);
+    await screenshot(page, screenshotDir, "26-nongit-flow");
+    console.log("PASS non-git-backward-compatibility");
+
+    check(
+      pageErrors.length === 0,
+      `Uncaught page errors:\n${pageErrors.join("\n")}`,
+    );
     await context.close();
     await browser.close();
     browser = null;
-
     console.log(`E2E screenshots written to: ${screenshotDir}`);
+    console.log("E2E RESULT: PASS (all core workflows asserted)");
   } catch (error) {
     if (browser) {
       try {
         await browser.close();
-      } catch (_closeError) {
+      } catch {
         // ignore
       }
     }
+    console.error("E2E RESULT: FAIL");
     console.error(error);
     process.exitCode = 1;
   } finally {
@@ -840,7 +2124,7 @@ async function main() {
       if (serveProc.exitCode === null) {
         try {
           serveProc.kill("SIGKILL");
-        } catch (_error) {
+        } catch {
           // ignore
         }
       }

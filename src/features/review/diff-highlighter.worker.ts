@@ -1,10 +1,13 @@
 /**
- * Syntax highlighting worker for the review drawer. Shiki loads grammars and
- * themes off the main thread so a large patch never blocks input, and the
- * answer is a plain token list rather than HTML so the renderer stays the only
- * place that writes markup.
+ * Syntax highlighting worker for the review drawer. Shiki runs off the main
+ * thread on its JavaScript regex engine, so the worker ships no WebAssembly,
+ * and the theme and each grammar arrive as separate dynamic imports the first
+ * time a patch asks for them. The answer is a plain token list rather than HTML
+ * so the renderer stays the only place that writes markup.
  */
-import { type BundledLanguage, createHighlighter } from "shiki";
+import type { HighlighterCore, LanguageRegistration } from "shiki/core";
+import { createHighlighterCore } from "shiki/core";
+import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
 
 type HighlightRequest = {
   id: number;
@@ -26,41 +29,62 @@ type WorkerScope = {
 const scope = self as unknown as WorkerScope;
 
 const THEME = "github-light";
-const LANGUAGES: BundledLanguage[] = [
-  "typescript",
-  "tsx",
-  "javascript",
-  "jsx",
-  "json",
-  "css",
-  "html",
-  "markdown",
-  "rust",
-  "python",
-  "go",
-  "shellscript",
-  "yaml",
-  "toml",
-];
 
-type Highlighter = Awaited<ReturnType<typeof createHighlighter>>;
+/**
+ * Grammars that ship as their own chunk, keyed by the language id a patch
+ * reports. A language outside this map highlights as plain text instead of
+ * pulling in extra grammars.
+ */
+const LANGUAGE_LOADERS = {
+  typescript: () => import("shiki/langs/typescript.mjs"),
+  tsx: () => import("shiki/langs/tsx.mjs"),
+  javascript: () => import("shiki/langs/javascript.mjs"),
+  jsx: () => import("shiki/langs/jsx.mjs"),
+  json: () => import("shiki/langs/json.mjs"),
+  css: () => import("shiki/langs/css.mjs"),
+  html: () => import("shiki/langs/html.mjs"),
+  markdown: () => import("shiki/langs/markdown.mjs"),
+  rust: () => import("shiki/langs/rust.mjs"),
+  python: () => import("shiki/langs/python.mjs"),
+  go: () => import("shiki/langs/go.mjs"),
+  shellscript: () => import("shiki/langs/shellscript.mjs"),
+  yaml: () => import("shiki/langs/yaml.mjs"),
+  toml: () => import("shiki/langs/toml.mjs"),
+} satisfies Record<string, () => Promise<{ default: LanguageRegistration[] }>>;
 
-let highlighterPromise: Promise<Highlighter> | null = null;
+type SupportedLanguage = keyof typeof LANGUAGE_LOADERS;
 
-function getHighlighter(): Promise<Highlighter> {
-  if (!highlighterPromise) {
-    highlighterPromise = createHighlighter({
-      themes: [THEME],
-      langs: LANGUAGES,
+let corePromise: Promise<HighlighterCore> | null = null;
+
+const loadedLanguages = new Map<SupportedLanguage, Promise<void>>();
+
+function getCore(): Promise<HighlighterCore> {
+  if (!corePromise) {
+    corePromise = createHighlighterCore({
+      engine: createJavaScriptRegexEngine(),
+      themes: [() => import("shiki/themes/github-light.mjs")],
     });
   }
-  return highlighterPromise;
+  return corePromise;
 }
 
-function resolveLanguage(language: string): BundledLanguage | "text" {
-  return LANGUAGES.includes(language as BundledLanguage)
-    ? (language as BundledLanguage)
-    : "text";
+function resolveLanguage(language: string): SupportedLanguage | null {
+  return Object.hasOwn(LANGUAGE_LOADERS, language)
+    ? (language as SupportedLanguage)
+    : null;
+}
+
+/** Imports a grammar once; concurrent requests share the same import. */
+function loadLanguage(
+  core: HighlighterCore,
+  language: SupportedLanguage,
+): Promise<void> {
+  let loading = loadedLanguages.get(language);
+  if (!loading) {
+    loading = core.loadLanguage(LANGUAGE_LOADERS[language]);
+    loadedLanguages.set(language, loading);
+  }
+  return loading;
 }
 
 async function highlight(
@@ -69,9 +93,13 @@ async function highlight(
   if (request.lines.length === 0) {
     return [];
   }
-  const highlighter = await getHighlighter();
-  const result = await highlighter.codeToTokens(request.lines.join("\n"), {
-    lang: resolveLanguage(request.language),
+  const core = await getCore();
+  const language = resolveLanguage(request.language);
+  if (language) {
+    await loadLanguage(core, language);
+  }
+  const result = core.codeToTokens(request.lines.join("\n"), {
+    lang: language ?? "text",
     theme: THEME,
   });
   return result.tokens.map((line) =>

@@ -3,7 +3,7 @@
 //! A snapshot is built from a copy of the user's real index so staged and unstaged work is captured
 //! without touching what `git status` reports. The temporary index is always removed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -195,20 +195,33 @@ pub(crate) async fn restore_checkpoint(
     )
     .map_err(|_| GitError::not_found("checkpoint commit does not exist"))?;
 
-    let snapshot_files: BTreeSet<String> = zlist(&git_capture(
-        &worktree,
-        &args(&["ls-tree", "-r", "-z", "--name-only", &commit]),
-    )?)?
-    .into_iter()
-    .collect();
-    let untracked = zlist(&git_capture(
-        &worktree,
-        &args(&["ls-files", "--others", "--exclude-standard", "-z"]),
-    )?)?;
-    let affected: Vec<String> = untracked
-        .into_iter()
-        .filter(|path| !snapshot_files.contains(path))
-        .collect();
+    let snapshot_sizes = tree_sizes(&worktree, &commit)?;
+    let protected = ProtectedPaths::scan(&worktree)?;
+    let current = current_files(&worktree)?;
+
+    // A path is affected only when the restore could reach it: a path the snapshot omitted for its
+    // own circuit breakers, or a file that now exceeds the capture limit. A snapshot cannot restore
+    // content it never captured, so an affected path absent from the target tree stays on disk.
+    let mut affected = BTreeSet::new();
+    for path in &request.skipped_files {
+        if !protected.contains(path) {
+            affected.insert(path.clone());
+        }
+    }
+    for path in current.iter().chain(snapshot_sizes.keys()) {
+        if protected.contains(path) {
+            continue;
+        }
+        let oversized_on_disk = std::fs::metadata(worktree.join(path))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > request.max_file_bytes);
+        let oversized_in_snapshot = snapshot_sizes
+            .get(path)
+            .is_some_and(|size| *size > request.max_file_bytes);
+        if oversized_on_disk || oversized_in_snapshot {
+            affected.insert(path.clone());
+        }
+    }
+    let affected: Vec<String> = affected.into_iter().collect();
 
     if !affected.is_empty() && !request.confirm_skipped_files {
         return Ok(CheckpointRestoreOutcome {
@@ -217,21 +230,26 @@ pub(crate) async fn restore_checkpoint(
         });
     }
 
-    let output = git_capture(&worktree, &args(&["checkout", &commit, "--", "."]))?;
-    if !output.status.success() {
-        return Err(GitError::git_unavailable(format!(
-            "git checkout failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    if request.confirm_skipped_files {
-        for path in &affected {
-            let target = worktree.join(path);
-            if target.is_file() {
-                std::fs::remove_file(&target)?;
-            }
+    write_snapshot_tree(&worktree, &commit)?;
+    // Everything the target tree does not contain and that is neither protected nor an affected
+    // skipped path was added after the snapshot, so it is removed; a skipped path is never deleted.
+    let mut removed = Vec::new();
+    for path in &current {
+        if snapshot_sizes.contains_key(path) || protected.contains(path) || affected.contains(path)
+        {
+            continue;
         }
+        let target = worktree.join(path);
+        let Ok(metadata) = std::fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            continue;
+        }
+        std::fs::remove_file(&target)?;
+        removed.push(path.clone());
     }
+    prune_emptied_directories(&worktree, &removed)?;
 
     Ok(CheckpointRestoreOutcome {
         affected_skipped_files: affected,
@@ -250,9 +268,15 @@ pub(crate) async fn delete_checkpoint(
             "only Braid checkpoint refs may be deleted",
         ));
     }
-    let repository = workspace
-        .repository_for(&request.project_id)
-        .ok_or_else(|| GitError::not_found("project repository is not known"))?;
+    // A host that restarted holds no in-memory project map, so an explicit repository root from the
+    // persisted project row is authoritative; the recorded map stays the fallback for older callers.
+    let repository = if request.repository_root.as_os_str().is_empty() {
+        workspace
+            .repository_for(&request.project_id)
+            .ok_or_else(|| GitError::not_found("project repository is not known"))?
+    } else {
+        request.repository_root
+    };
     with_lock_retry(|| {
         let output = git_capture(&repository, &args(&["update-ref", "-d", &request.git_ref]))?;
         if output.status.success() {
@@ -265,6 +289,168 @@ pub(crate) async fn delete_checkpoint(
         }
     })
     .await
+}
+
+/// Paths a restore must never write or delete, whatever the snapshot or the caller recorded.
+struct ProtectedPaths {
+    nested_git: BTreeSet<String>,
+    ignored: BTreeSet<String>,
+}
+
+impl ProtectedPaths {
+    fn scan(worktree: &Path) -> Result<Self, GitError> {
+        Ok(Self {
+            nested_git: nested_git_paths(worktree).into_iter().collect(),
+            ignored: zlist(&git_capture(
+                worktree,
+                &args(&[
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                ]),
+            )?)?
+            .into_iter()
+            .collect(),
+        })
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        if path
+            .split('/')
+            .any(|component| component == ".git" || SCAN_SKIP_DIRECTORIES.contains(&component))
+        {
+            return true;
+        }
+        if self
+            .nested_git
+            .iter()
+            .any(|nested| path == nested || path.starts_with(&format!("{nested}/")))
+        {
+            return true;
+        }
+        let mut current = path;
+        loop {
+            if self.ignored.contains(current) {
+                return true;
+            }
+            match current.rfind('/') {
+                Some(index) => current = &current[..index],
+                None => return false,
+            }
+        }
+    }
+}
+
+/// Regular files a restore may align: tracked paths plus untracked paths Git does not ignore.
+fn current_files(worktree: &Path) -> Result<BTreeSet<String>, GitError> {
+    let mut files: BTreeSet<String> = zlist(&git_capture(
+        worktree,
+        &args(&["ls-files", "--cached", "-z"]),
+    )?)?
+    .into_iter()
+    .collect();
+    files.extend(zlist(&git_capture(
+        worktree,
+        &args(&["ls-files", "--others", "--exclude-standard", "-z"]),
+    )?)?);
+    Ok(files)
+}
+
+/// Blob paths of a commit with their byte sizes.
+fn tree_sizes(worktree: &Path, commit: &str) -> Result<BTreeMap<String, u64>, GitError> {
+    let output = git_capture(
+        worktree,
+        &args(&["ls-tree", "-r", "-l", "-z", "--full-tree", commit]),
+    )?;
+    if !output.status.success() {
+        return Err(GitError::git_unavailable(format!(
+            "git ls-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let mut sizes = BTreeMap::new();
+    for chunk in output.stdout.split(|byte| *byte == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(chunk);
+        let Some((metadata, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let mut fields = metadata.split_whitespace();
+        let _mode = fields.next();
+        let kind = fields.next().unwrap_or_default();
+        let _object = fields.next();
+        if kind != "blob" {
+            continue;
+        }
+        if let Some(size) = fields.next().and_then(|raw| raw.parse::<u64>().ok()) {
+            sizes.insert(path.to_owned(), size);
+        }
+    }
+    Ok(sizes)
+}
+
+/// Materialize every file of a commit through a throw-away index.
+///
+/// `read-tree` plus `checkout-index` writes the working tree without touching the user's real index,
+/// so `git status` keeps the operator's staged changes intact even if the host stops mid-restore.
+fn write_snapshot_tree(worktree: &Path, commit: &str) -> Result<(), GitError> {
+    let index_path = PathBuf::from(git_text(
+        worktree,
+        &args(&["rev-parse", "--path-format=absolute", "--git-path", "index"]),
+    )?);
+    let parent = index_path
+        .parent()
+        .ok_or_else(|| GitError::git_unavailable("Git index has no parent directory"))?;
+    let temporary = TemporaryIndex(parent.join(format!(
+        ".braid-restore-idx-{}-{}",
+        std::process::id(),
+        nanos()
+    )));
+    let environment = vec![(
+        "GIT_INDEX_FILE".to_owned(),
+        temporary.0.to_string_lossy().into_owned(),
+    )];
+    for command in [
+        vec!["read-tree", commit],
+        vec!["checkout-index", "-a", "-f"],
+    ] {
+        let output = git_capture_env(worktree, &args(&command), &environment)?;
+        if !output.status.success() {
+            return Err(GitError::git_unavailable(format!(
+                "git {} failed: {}",
+                command[0],
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Remove directories under the worktree that the restore emptied, deepest first.
+fn prune_emptied_directories(worktree: &Path, removed: &[String]) -> Result<(), GitError> {
+    let mut directories = BTreeSet::new();
+    for path in removed {
+        let mut current = Path::new(path).parent();
+        while let Some(directory) = current {
+            if directory.as_os_str().is_empty() {
+                break;
+            }
+            directories.insert(directory.to_path_buf());
+            current = directory.parent();
+        }
+    }
+    // Deepest paths first so a parent is only removed after its children are gone.
+    for directory in directories.iter().rev() {
+        let absolute = worktree.join(directory);
+        if std::fs::read_dir(&absolute).is_ok_and(|mut entries| entries.next().is_none()) {
+            std::fs::remove_dir(&absolute)?;
+        }
+    }
+    Ok(())
 }
 
 /// Directories that never contribute a useful snapshot and would make a filesystem scan expensive.

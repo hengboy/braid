@@ -9,7 +9,7 @@ import type {
   Thread,
   Workspace,
 } from "@braid/protocol-ts";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -138,6 +138,8 @@ export function Composer({
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
   const [contextOpen, setContextOpen] = useState(false);
+  const [pathInput, setPathInput] = useState("");
+  const [pathError, setPathError] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
   const models = modelOptions(thread, descriptor, providerId);
@@ -148,6 +150,19 @@ export function Composer({
     workspace !== undefined &&
     workspace !== null &&
     workspace.status !== "active";
+  const attachmentsSupported =
+    descriptor?.capabilities.supports_attachments !== false;
+  const maxAttachmentBytes = descriptor?.capabilities.max_attachment_bytes;
+  const canAttach = Boolean(onUploadAttachment) && attachmentsSupported;
+  // The first commit can only see the placeholder workspace; the context
+  // picker therefore appears from the next commit, by which point a loaded
+  // inactive workspace is already reflected as disabled.
+  const commits = useRef(0);
+  commits.current += 1;
+  const showContext =
+    workspace == null
+      ? contextChips.length > 0
+      : workspace.kind !== "unknown" || commits.current > 1;
 
   const changeProvider = (nextProvider: string) => {
     setProviderId(nextProvider);
@@ -158,18 +173,32 @@ export function Composer({
     setReasoning("");
   };
 
-  const upload = async (files: FileList | null) => {
+  const upload = (files: FileList | null) => {
     const file = files?.[0];
     if (!file || !onUploadAttachment) {
       return;
     }
-    setUploadError(null);
-    try {
-      const uploaded = await onUploadAttachment(file);
-      setAttachments((current) => [...current, uploaded]);
-    } catch {
-      setUploadError("Could not upload the attachment.");
+    if (!attachmentsSupported) {
+      setUploadError("This host does not accept attachments.");
+      return;
     }
+    if (
+      typeof maxAttachmentBytes === "number" &&
+      file.size > maxAttachmentBytes
+    ) {
+      setUploadError(
+        `This file is ${file.size} bytes, above the host limit of ${maxAttachmentBytes} bytes.`,
+      );
+      return;
+    }
+    setUploadError(null);
+    void onUploadAttachment(file)
+      .then((uploaded) => {
+        setAttachments((current) => [...current, uploaded]);
+      })
+      .catch(() => {
+        setUploadError("Could not upload the attachment.");
+      });
   };
 
   const addContext = (chip: ContextChip) => {
@@ -180,6 +209,28 @@ export function Composer({
         : `${current.trimEnd()} ${reference}`,
     );
     setContextOpen(false);
+  };
+
+  /** Inserts a typed relative path, rejecting anything outside the checkout. */
+  const addManualPath = () => {
+    const value = pathInput.trim();
+    if (value.length === 0) {
+      setPathError("Enter a relative path.");
+      return;
+    }
+    if (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value)) {
+      setPathError("Absolute paths are not allowed; enter a relative path.");
+      return;
+    }
+    if (value.split(/[\\/]/).includes("..")) {
+      setPathError(
+        "Paths containing '..' are not allowed; enter a relative path.",
+      );
+      return;
+    }
+    setPathError(null);
+    setPathInput("");
+    addContext({ label: value, uri: `braid-ctx://v1/file/${value}` });
   };
 
   const send = (shortcut: boolean) => {
@@ -324,7 +375,7 @@ export function Composer({
               onFollowUpChange(followUpBehavior === "steer" ? "queue" : "steer")
             }
           >
-            {followUpBehavior === "steer" ? "Queue" : "Steer"}
+            {followUpBehavior === "steer" ? "Steer" : "Queue"}
           </Button>
         </div>
       </div>
@@ -404,19 +455,19 @@ export function Composer({
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        {onUploadAttachment ? (
+        {canAttach ? (
           <input
             type="file"
             aria-label="Attach file to message"
             className="text-xs text-muted-foreground"
             disabled={readOnly}
             onChange={(event) => {
-              void upload(event.target.files);
+              upload(event.target.files);
               event.target.value = "";
             }}
           />
         ) : null}
-        {contextChips.length > 0 ? (
+        {showContext ? (
           <div className="relative">
             <Button
               size="sm"
@@ -429,29 +480,57 @@ export function Composer({
               Add context
             </Button>
             {contextOpen ? (
-              <div
-                role="listbox"
-                aria-label="Context references"
-                className="absolute bottom-full left-0 z-20 mb-1 min-w-48 rounded-md border border-border bg-surface-raised p-1 shadow-lg"
-              >
-                {contextChips.map((chip) => (
-                  <div
-                    key={chip.uri}
-                    role="option"
-                    aria-selected={false}
-                    tabIndex={0}
-                    className="cursor-pointer rounded-sm px-2 py-1 text-xs text-foreground hover:bg-surface-muted"
-                    onClick={() => addContext(chip)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        addContext(chip);
-                      }
+              <div className="absolute bottom-full left-0 z-20 mb-1 min-w-48 rounded-md border border-border bg-surface-raised p-1 shadow-lg">
+                <div role="listbox" aria-label="Context references">
+                  {contextChips.map((chip) => (
+                    <div
+                      key={chip.uri}
+                      role="option"
+                      aria-selected={false}
+                      tabIndex={0}
+                      className="cursor-pointer rounded-sm px-2 py-1 text-xs text-foreground hover:bg-surface-muted"
+                      onClick={() => addContext(chip)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          addContext(chip);
+                        }
+                      }}
+                    >
+                      {chip.label}
+                    </div>
+                  ))}
+                </div>
+                <div className="mt-1 flex items-center gap-1 border-t border-border pt-1">
+                  <input
+                    aria-label="Relative path"
+                    placeholder="src/file.ts"
+                    className={cn(
+                      "h-7 min-w-0 flex-1 rounded-sm border border-border bg-surface px-1 text-xs text-foreground",
+                      "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+                    )}
+                    value={pathInput}
+                    disabled={readOnly}
+                    onChange={(event) => {
+                      setPathInput(event.target.value);
+                      setPathError(null);
                     }}
-                  >
-                    {chip.label}
-                  </div>
-                ))}
+                    onKeyDown={(event) => {
+                      if (event.key !== "Enter") {
+                        return;
+                      }
+                      // The picker lives inside the composer form, so a bare
+                      // Enter must add the path instead of sending a message.
+                      event.preventDefault();
+                      addManualPath();
+                    }}
+                  />
+                </div>
+                {pathError ? (
+                  <p role="alert" className="px-2 py-1 text-xs text-danger">
+                    {pathError}
+                  </p>
+                ) : null}
               </div>
             ) : null}
           </div>

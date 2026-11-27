@@ -603,6 +603,15 @@ impl Storage {
         rows.iter().map(project_from_row).collect()
     }
 
+    /// Look up one project by identifier.
+    pub async fn get_project(&self, project_id: &str) -> Result<Option<Project>, CoreError> {
+        let sql = format!("SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE project_id = ?");
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
+            .await?;
+        rows.first().map(project_from_row).transpose()
+    }
+
     /// List the threads of a project, most recently updated first.
     pub async fn list_threads(&self, project_id: &str) -> Result<Vec<Thread>, CoreError> {
         let sql = format!(
@@ -613,6 +622,25 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
             .await?;
         rows.iter().map(thread_from_row).collect()
+    }
+
+    /// Thread identifiers bound to one workspace, in the same order as the durable thread list.
+    pub async fn list_thread_ids_by_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT thread_id FROM proj_threads WHERE workspace_id = ? \
+                     ORDER BY updated_at DESC, thread_id",
+                )
+                .bind(workspace_id),
+            )
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get("thread_id").map_err(CoreError::from))
+            .collect()
     }
 
     /// Look up one thread by identifier.

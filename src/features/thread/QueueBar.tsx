@@ -90,25 +90,36 @@ export function QueueBar({
     stopEditing();
   };
 
-  const upload = async (files: FileList | null) => {
+  const upload = (files: FileList | null) => {
+    const input = fileInput.current;
+    // Clear the input before the upload settles so picking the same file twice
+    // still fires a change event; the picker is never left with a stale value.
+    if (input) {
+      input.value = "";
+    }
     const file = files?.[0];
     if (!file || !onUploadAttachment) {
       return;
     }
     setUploadError(null);
-    try {
-      const uploaded = await onUploadAttachment(file);
-      setDraft((current) => ({
-        ...current,
-        attachments: [...current.attachments, uploaded],
-      }));
-    } catch {
-      setUploadError("Could not upload the attachment.");
-    } finally {
-      if (fileInput.current) {
-        fileInput.current.value = "";
-      }
-    }
+    void onUploadAttachment(file)
+      .then((uploaded) => {
+        setDraft((current) => ({
+          ...current,
+          attachments: [...current.attachments, uploaded],
+        }));
+      })
+      .catch(() => {
+        setUploadError("Could not upload the attachment.");
+      });
+  };
+
+  const reorder = (ordered: Turn[]) => {
+    onCommand({
+      method: "queued_turn_reorder",
+      thread_id: thread.thread_id,
+      ordered_turn_ids: ordered.map((turn) => turn.turn_id),
+    });
   };
 
   const move = (from: number, to: number) => {
@@ -121,11 +132,23 @@ export function QueueBar({
       return;
     }
     ordered.splice(to, 0, moved);
-    onCommand({
-      method: "queued_turn_reorder",
-      thread_id: thread.thread_id,
-      ordered_turn_ids: ordered.map((turn) => turn.turn_id),
-    });
+    reorder(ordered);
+  };
+
+  /** Drops a dragged turn onto the position of the item it was released over. */
+  const drop = (targetIndex: number, dataTransfer: DataTransfer) => {
+    const draggedId = dataTransfer.getData("text/plain");
+    const from = queuedTurns.findIndex((turn) => turn.turn_id === draggedId);
+    if (from < 0 || from === targetIndex) {
+      return;
+    }
+    const ordered = queuedTurns.slice();
+    const [moved] = ordered.splice(from, 1);
+    if (!moved) {
+      return;
+    }
+    ordered.splice(targetIndex, 0, moved);
+    reorder(ordered);
   };
 
   return (
@@ -158,6 +181,19 @@ export function QueueBar({
           return (
             <li
               key={turn.turn_id}
+              draggable={!editing}
+              onDragStart={(event) => {
+                event.dataTransfer.setData("text/plain", turn.turn_id);
+                event.dataTransfer.effectAllowed = "move";
+              }}
+              onDragOver={(event) => {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+              }}
+              onDrop={(event) => {
+                event.preventDefault();
+                drop(index, event.dataTransfer);
+              }}
               className="flex flex-col gap-1 rounded-md bg-surface-muted px-2 py-1"
             >
               {editing ? (
@@ -285,21 +321,19 @@ export function QueueBar({
                         Move down
                       </Button>
                     ) : null}
-                    {index === 0 ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          onCommand({
-                            method: "queued_turn_promote_to_steer",
-                            thread_id: thread.thread_id,
-                            turn_id: turn.turn_id,
-                          })
-                        }
-                      >
-                        Promote to steer
-                      </Button>
-                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        onCommand({
+                          method: "queued_turn_promote_to_steer",
+                          thread_id: thread.thread_id,
+                          turn_id: turn.turn_id,
+                        })
+                      }
+                    >
+                      Promote to steer
+                    </Button>
                   </div>
                 </div>
               )}

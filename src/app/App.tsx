@@ -1,6 +1,8 @@
 import type { DiffQueryParams } from "@braid/client-runtime";
 import {
   type BraidStoreApi,
+  checkpointKeys,
+  diffKeys,
   type FollowUpBehavior,
   type HostState,
   projectKeys,
@@ -8,7 +10,9 @@ import {
   workspaceKeys,
 } from "@braid/client-runtime";
 import type {
+  Activity,
   AttachmentInfo,
+  CheckpointRecord,
   CreateProjectRequest,
   EventEnvelope,
   HealthResponse,
@@ -29,6 +33,7 @@ import type {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
+import { Button } from "../components/ui/button";
 import { HostHeader } from "../features/host-status/HostHeader";
 import { PairDialog } from "../features/pairing/PairDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
@@ -64,6 +69,9 @@ export type AppHttp = {
   listAttachments?: (threadId: string) => Promise<AttachmentInfo[]>;
   uploadAttachment?: (threadId: string, file: File) => Promise<AttachmentInfo>;
   getAttachment?: (attachmentId: string) => Promise<Blob>;
+  listCheckpoints?: (threadId: string) => Promise<CheckpointRecord[]>;
+  listPtySessions?: (workspaceId: string) => Promise<PtySessionInfo[]>;
+  closePtySession?: (sessionId: string) => Promise<void>;
 };
 
 /** Structural client contract the workbench drives. */
@@ -76,6 +84,8 @@ export type BraidClient = {
   reconnect?: () => Promise<unknown>;
   /** Websocket origin of the host; the PTY channel is derived from it. */
   wsUrl?: string;
+  /** Device token the PTY channel presents as its `auth.<token>` subprotocol. */
+  ptyToken?: string;
   baseUrl?: string;
   http: AppHttp;
   onEvent?: (listener: (envelope: EventEnvelope) => void) => () => void;
@@ -107,6 +117,18 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+/** Human-readable text for a rejected RPC command. */
+function describeError(error: unknown): string {
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  const record = asRecord(error);
+  const message = record?.message;
+  return typeof message === "string" && message.length > 0
+    ? message
+    : String(error);
 }
 
 /** Recognizes a subscribe response so a client may hand back the snapshot. */
@@ -220,8 +242,13 @@ export function App({ client }: AppProps) {
   const attachments = selectedThreadId
     ? (host?.attachmentsByThread[selectedThreadId] ?? [])
     : [];
+  const activities: Activity[] = selectedThreadId
+    ? (host?.activitiesByThread[selectedThreadId] ?? [])
+    : [];
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
+
+  const [commandError, setCommandError] = useState<string | null>(null);
 
   const drawerOpen = preferences.drawer?.open ?? false;
   const drawerTab = preferences.drawer?.tab ?? "diff";
@@ -245,6 +272,80 @@ export function App({ client }: AppProps) {
         ? client.http.listWorkspaces(selectedProjectId ?? "")
         : Promise.resolve([] as Workspace[]),
     enabled: selectedProjectId !== null,
+  });
+
+  // Committed `workspace_updated` events land in the store immediately, while
+  // the HTTP projection lags until it is refetched; the store therefore wins
+  // for a row both sources know so a status change is visible at once.
+  const knownWorkspaces = useMemo(() => {
+    const byId = new Map<string, Workspace>();
+    for (const row of workspacesQuery.data ?? []) {
+      byId.set(row.workspace_id, row);
+    }
+    for (const row of host?.workspacesByProject[selectedProjectId ?? ""] ??
+      []) {
+      byId.set(row.workspace_id, row);
+    }
+    return [...byId.values()];
+  }, [host?.workspacesByProject, selectedProjectId, workspacesQuery.data]);
+
+  const workspaceFor = (thread: Thread): Workspace => {
+    const projectId = thread.project_id || selectedProjectId || "";
+    const known = knownWorkspaces.find(
+      (candidate) => candidate.workspace_id === thread.workspace_id,
+    );
+    return known ?? placeholderWorkspace(thread, projectId);
+  };
+
+  const workspace = selectedThread ? workspaceFor(selectedThread) : null;
+  // A file restore rewrites the checkout, so it is only safe when this thread
+  // is the sole owner of an active isolated worktree.
+  const workspaceExclusive = Boolean(
+    workspace &&
+      workspace.kind === "worktree" &&
+      workspace.status === "active" &&
+      projectThreads.filter(
+        (thread) => thread.workspace_id === workspace.workspace_id,
+      ).length === 1,
+  );
+
+  const checkpointsQuery = useQuery({
+    queryKey: checkpointKeys.list(client.hostId, selectedThreadId ?? "")
+      .queryKey,
+    queryFn: () =>
+      client.http.listCheckpoints?.(selectedThreadId ?? "") ??
+      Promise.resolve([] as CheckpointRecord[]),
+    enabled: Boolean(selectedThreadId && client.http.listCheckpoints),
+  });
+
+  // `Add context` offers the changed files of the active Git checkout even
+  // while the review drawer is closed, so the composer does not depend on it.
+  const diffContextQuery = useQuery({
+    queryKey: diffKeys.list(
+      client.hostId,
+      selectedProjectId ?? "",
+      workspace?.workspace_id,
+      { limit: 100 },
+    ).queryKey,
+    queryFn: () =>
+      client.http.getDiff?.(selectedProjectId ?? "", {
+        workspace_id: workspace?.workspace_id,
+        limit: 100,
+      }) ??
+      Promise.resolve({
+        files: [],
+        patches: [],
+        next_cursor: null,
+        has_more: false,
+      }),
+    enabled: Boolean(
+      selectedProjectId &&
+        workspace &&
+        workspace.status === "active" &&
+        (workspace.kind === "worktree" || workspace.kind === "main") &&
+        descriptor?.capabilities.supports_paginated_diff !== false &&
+        client.http.getDiff,
+    ),
   });
 
   useEffect(() => {
@@ -314,11 +415,43 @@ export function App({ client }: AppProps) {
     }
   };
 
-  const runCommand = (command: Record<string, unknown>): Promise<unknown> =>
-    client.submit({ ...command, command_id: nextCommandId() }).catch(() => {
-      // Command failures surface as host events; keep the composer usable.
-      return null;
+  const refreshWorkspaceProjection = (command: Record<string, unknown>) => {
+    if (
+      command.method !== "workspace_clean" &&
+      command.method !== "workspace_merge"
+    ) {
+      return;
+    }
+    if (!selectedProjectId) {
+      return;
+    }
+    void queryClient.invalidateQueries({
+      queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId)
+        .queryKey,
     });
+  };
+
+  /**
+   * Dispatches one RPC command. A failure is announced in the workbench banner
+   * while the structured error also returns to the caller, so a surface that
+   * owns a dedicated dialog (a dirty worktree, for example) can still inspect
+   * the host error code.
+   */
+  const runCommand = async (
+    command: Record<string, unknown>,
+  ): Promise<unknown> => {
+    try {
+      const result = await client.submit({
+        ...command,
+        command_id: nextCommandId(),
+      });
+      refreshWorkspaceProjection(command);
+      return result;
+    } catch (error) {
+      setCommandError(describeError(error));
+      return { ok: false, error };
+    }
+  };
 
   const createProject = async (request: CreateProjectRequest) => {
     const created = await client.http.createProject(request);
@@ -333,6 +466,10 @@ export function App({ client }: AppProps) {
     await queryClient.prefetchQuery({
       queryKey: threadKeys.list(client.hostId, created.project_id).queryKey,
       queryFn: () => client.http.listThreads(created.project_id),
+    });
+    await queryClient.invalidateQueries({
+      queryKey: workspaceKeys.byProject(client.hostId, created.project_id)
+        .queryKey,
     });
   };
 
@@ -379,8 +516,8 @@ export function App({ client }: AppProps) {
         workspace_mode: workspaceMode,
         command_id: nextCommandId(),
       });
-    } catch {
-      // Command failures surface as host events; keep the composer usable.
+    } catch (error) {
+      setCommandError(describeError(error));
       return;
     }
     const created = createdThreadFromCommand(result);
@@ -399,9 +536,19 @@ export function App({ client }: AppProps) {
     // client subscribes to only after selecting the thread. Merging the command
     // result shows the row now, and this mutation refresh reconciles it with the
     // committed projection.
-    await queryClient.invalidateQueries({
-      queryKey: threadKeys.list(client.hostId, selectedProjectId).queryKey,
-    });
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: threadKeys.list(client.hostId, selectedProjectId).queryKey,
+      }),
+      // An isolated worktree row is persisted together with the thread, but the
+      // command result carries only the thread, so the project's workspace
+      // projection must refetch for the new branch badge to appear without a
+      // reload.
+      queryClient.invalidateQueries({
+        queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId)
+          .queryKey,
+      }),
+    ]);
   };
 
   const submitMessage = (draft: ComposerDraft) => {
@@ -444,14 +591,6 @@ export function App({ client }: AppProps) {
     return counts;
   }, [host?.queuedTurns]);
 
-  const workspaceFor = (thread: Thread): Workspace => {
-    const projectId = thread.project_id || selectedProjectId || "";
-    const known = (workspacesQuery.data ?? []).find(
-      (workspace) => workspace.workspace_id === thread.workspace_id,
-    );
-    return known ?? placeholderWorkspace(thread, projectId);
-  };
-
   const pair = async (pairingCode: string) => {
     const response = await client.http.pair({
       pairing_code: pairingCode,
@@ -473,11 +612,19 @@ export function App({ client }: AppProps) {
     });
   };
 
-  const workspace = selectedThread ? workspaceFor(selectedThread) : null;
   const uploadAttachment = client.http.uploadAttachment
-    ? (file: File) =>
-        client.http.uploadAttachment?.(selectedThread?.thread_id ?? "", file) ??
-        Promise.reject(new Error("attachment upload is unavailable"))
+    ? async (file: File) => {
+        const threadId = selectedThread?.thread_id ?? "";
+        const uploaded = await client.http.uploadAttachment?.(threadId, file);
+        if (!uploaded) {
+          throw new Error("attachment upload is unavailable");
+        }
+        // The persisted row is committed on the thread stream, which a client
+        // without a live subscription would not see; caching it here keeps the
+        // chip visible without refetching the thread list.
+        client.store.addAttachment(client.hostId, threadId, uploaded);
+        return uploaded;
+      }
     : undefined;
   const getAttachment = client.http.getAttachment
     ? (attachmentId: string) =>
@@ -485,9 +632,48 @@ export function App({ client }: AppProps) {
         Promise.reject(new Error("attachment download is unavailable"))
     : undefined;
 
+  const contextChips = useMemo(() => {
+    const chips: Array<{ label: string; uri: string }> = [];
+    for (const file of diffContextQuery.data?.files ?? []) {
+      chips.push({
+        label: file.path,
+        uri: `braid-ctx://v1/file/${file.path}`,
+      });
+    }
+    if (workspace) {
+      const branch = workspace.branch_name || workspace.kind;
+      chips.push({
+        label: `${branch} (${workspace.workspace_id})`,
+        uri: `braid-ctx://v1/workspace/${workspace.workspace_id}`,
+      });
+    }
+    for (const checkpoint of checkpointsQuery.data ?? []) {
+      chips.push({
+        label: `Checkpoint ${checkpoint.checkpoint_id}`,
+        uri: `braid-ctx://v1/checkpoint/${checkpoint.checkpoint_id}`,
+      });
+    }
+    return chips;
+  }, [checkpointsQuery.data, diffContextQuery.data, workspace]);
+
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
       <HostHeader descriptor={descriptor} />
+      {commandError ? (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 border-b border-danger/60 bg-danger-surface px-4 py-1 text-xs text-danger"
+        >
+          <span className="min-w-0 truncate">{commandError}</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setCommandError(null)}
+          >
+            Dismiss
+          </Button>
+        </div>
+      ) : null}
       <Group
         orientation="horizontal"
         className="min-h-0 flex-1"
@@ -545,7 +731,7 @@ export function App({ client }: AppProps) {
             onSelectThread={setExplicitThreadId}
             onNewThread={(mode) => void newThread(mode)}
             queuedCounts={queuedCounts}
-            workspaces={workspacesQuery.data ?? []}
+            workspaces={knownWorkspaces}
           />
         </Panel>
         <Separator className="w-px bg-border" />
@@ -569,6 +755,9 @@ export function App({ client }: AppProps) {
             onGetBlob={(sha256) => client.http.getBlob(sha256)}
             workspace={workspace}
             attachments={attachments}
+            activities={activities}
+            workspaceExclusive={workspaceExclusive}
+            contextChips={contextChips}
             onUploadAttachment={uploadAttachment}
             onGetAttachment={getAttachment}
             reviewOpen={drawerOpen}
@@ -591,6 +780,8 @@ export function App({ client }: AppProps) {
                 threadId={selectedThread.thread_id}
                 workspace={workspace}
                 tab={drawerTab}
+                workspaceExclusive={workspaceExclusive}
+                checkpoints={checkpointsQuery.data ?? []}
                 onTabChange={changeDrawerTab}
                 onCommand={runCommand}
               />

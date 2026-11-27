@@ -124,6 +124,17 @@ fn root_for(tag: &str) -> PathBuf {
     dir
 }
 
+fn index_bytes(repo: &Repo, dir: &Path) -> Vec<u8> {
+    let relative = repo.stdout_at(dir, &["rev-parse", "--git-path", "index"]);
+    let path = PathBuf::from(relative);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        dir.join(path)
+    };
+    std::fs::read(&path).expect("read the real Git index")
+}
+
 fn git_workspace(root: &Path) -> GitWorkspace {
     GitWorkspace::new(GitWorkspaceConfig {
         worktrees_root: root.to_path_buf(),
@@ -145,13 +156,30 @@ fn thread_id_for(workspace_id: &str) -> String {
     format!("{short}-0000-4000-8000-000000000000")
 }
 
+/// Shard identifier the implementation derives from the full thread id.
 fn short_id(thread_id: &str) -> String {
-    thread_id
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(8)
-        .flat_map(char::to_lowercase)
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(thread_id.as_bytes());
+    digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// Managed directory prefix derived from a branch name, truncated on a UTF-8 boundary.
+fn expected_dir_prefix(branch_name: &str) -> String {
+    let replaced = branch_name.replace('/', "-");
+    let mut end = replaced.len().min(23);
+    while end > 0 && !replaced.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = replaced[..end].trim_end_matches(['-', '.']).to_owned();
+    if prefix.is_empty() {
+        "thread".to_owned()
+    } else {
+        prefix
+    }
 }
 
 /// Git-ref slug the implementation derives from a raw title for the titles used below.
@@ -235,8 +263,12 @@ fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, title: &str, w
     let (dir_prefix, hash) = name.rsplit_once('-').expect("directory has hash");
     assert_eq!(
         dir_prefix,
-        sanitized_title(title),
-        "directory starts with the composed branch prefix"
+        expected_dir_prefix(&wt.branch_name),
+        "directory prefix derives from the branch name"
+    );
+    assert!(
+        dir_prefix.starts_with("braid-"),
+        "managed directories keep the braid namespace"
     );
     assert_eq!(hash.len(), 16, "hash is 16 characters");
     assert!(
@@ -389,19 +421,130 @@ async fn multibyte_prefix_truncates_on_a_character_boundary() {
         "hash is lowercase hex"
     );
     assert!(!dir_prefix.is_empty(), "directory prefix is non-empty");
-    assert!(dir_prefix.len() <= 23, "prefix stays within 23 bytes");
+    assert!(
+        dir_prefix.len() <= 23,
+        "prefix stays within 23 bytes, got {}",
+        dir_prefix.len()
+    );
     assert!(
         std::str::from_utf8(dir_prefix.as_bytes()).is_ok(),
         "prefix is valid UTF-8"
     );
     assert!(
-        sanitized.starts_with(dir_prefix),
-        "prefix is a whole-character prefix of the sanitized title"
+        dir_prefix.starts_with("braid-"),
+        "the branch namespace survives UTF-8 truncation"
     );
+    assert_eq!(
+        dir_prefix,
+        expected_dir_prefix(&wt.branch_name),
+        "prefix is derived from the branch name on a character boundary"
+    );
+    let branch_dir = wt.branch_name.replace('/', "-");
     assert!(
-        sanitized.is_char_boundary(dir_prefix.len()),
-        "prefix ends on a character boundary"
+        branch_dir.is_char_boundary(dir_prefix.len()),
+        "prefix ends on a character boundary of the branch-derived name"
     );
+}
+
+// AC-002: concurrent worktrees with empty or identical titles must not share a short id or directory.
+#[tokio::test]
+async fn concurrent_untitled_worktrees_get_distinct_branches_and_directories() {
+    let repo = Repo::init("untitled");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let root = root_for("untitled");
+    let ws = git_workspace(&root);
+
+    // Two UUIDv7-shaped ids minted in the same instant share their first eight characters,
+    // so a prefix-based short id would collide even though the full ids are distinct.
+    let mut first = request(&repo, "ws-untitled-a", "");
+    first.thread_id = "01912a3b4c5d7e8f9a0b1c2d3e4f5a6b".to_owned();
+    let mut second = request(&repo, "ws-untitled-b", "");
+    second.thread_id = "01912a3b4c5d7e81112233445566778899".to_owned();
+    let mut third = request(&repo, "ws-untitled-c", "identical title");
+    third.thread_id = "01912a3b4c5d7e9abcdefabcdefabcdefab".to_owned();
+    let mut fourth = request(&repo, "ws-untitled-d", "identical title");
+    fourth.thread_id = "01912a3b4c5d7eafedcba9876543210fedcba".to_owned();
+    let ids = [
+        first.thread_id.clone(),
+        second.thread_id.clone(),
+        third.thread_id.clone(),
+        fourth.thread_id.clone(),
+    ];
+    for req in [&mut first, &mut second, &mut third, &mut fourth] {
+        req.project_id = "project-untitled".to_owned();
+    }
+
+    let (a, b, c, d) = tokio::join!(
+        ws.create_worktree(first),
+        ws.create_worktree(second),
+        ws.create_worktree(third),
+        ws.create_worktree(fourth),
+    );
+    let checkouts = [
+        a.expect("first"),
+        b.expect("second"),
+        c.expect("third"),
+        d.expect("fourth"),
+    ];
+    let branches: Vec<&str> = checkouts
+        .iter()
+        .map(|checkout| checkout.branch_name.as_str())
+        .collect();
+    let unique_branches: std::collections::BTreeSet<&str> = branches.iter().copied().collect();
+    assert_eq!(
+        unique_branches.len(),
+        4,
+        "each worktree owns a distinct branch: {branches:?}"
+    );
+
+    for (checkout, thread_id) in checkouts.iter().zip(ids.iter()) {
+        let suffix = short_id(thread_id);
+        assert_eq!(
+            suffix.len(),
+            8,
+            "short id has eight lowercase hex characters"
+        );
+        assert!(
+            suffix
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "short id is lowercase hex: {suffix}"
+        );
+        let expected_slug = if checkout.branch_name.contains("identical-title") {
+            "identical-title"
+        } else {
+            "thread"
+        };
+        assert_eq!(
+            checkout.branch_name,
+            format!("braid/{expected_slug}-{suffix}"),
+            "branch combines one slug with the thread-id digest"
+        );
+        assert!(
+            repo.git_result_at(
+                &repo.root,
+                &["check-ref-format", "--branch", &checkout.branch_name]
+            )
+            .status
+            .success(),
+            "branch is a valid Git ref"
+        );
+        let name = checkout
+            .worktree_path
+            .file_name()
+            .expect("worktree name")
+            .to_string_lossy();
+        let (dir_prefix, hash) = name.rsplit_once('-').expect("directory has hash");
+        assert_eq!(dir_prefix, expected_dir_prefix(&checkout.branch_name));
+        assert!(dir_prefix.starts_with("braid-"));
+        assert_eq!(hash.len(), 16);
+    }
+    let paths: std::collections::BTreeSet<&Path> = checkouts
+        .iter()
+        .map(|checkout| checkout.worktree_path.as_path())
+        .collect();
+    assert_eq!(paths.len(), 4, "managed directories must be distinct");
 }
 
 #[tokio::test]
@@ -827,19 +970,29 @@ async fn delete_checkpoint_removes_the_snapshot_ref() {
     let repo = Repo::init("delete-cp");
     repo.write("f.txt", "base\n");
     repo.commit("base");
-    let ws = git_workspace(&root_for("delete-cp"));
+    let root = root_for("delete-cp");
+    let ws = git_workspace(&root);
     let wt = checkout(&ws, &repo, "ws-delete-cp", "deletecp").await;
     let snapshot = ws
         .create_checkpoint(checkpoint_request(&wt.worktree_path, "thread-d", "cp-d"))
         .await
         .expect("checkpoint succeeds");
-
-    ws.delete_checkpoint(CheckpointDeletion {
-        project_id: "project-thread-d".to_owned(),
-        git_ref: snapshot.git_ref.clone(),
-    })
-    .await
-    .expect("delete checkpoint succeeds");
+    assert!(
+        repo.git_result_at(&repo.root, &["show-ref", "--verify", &snapshot.git_ref])
+            .status
+            .success(),
+        "ref exists before deletion"
+    );
+    // A new instance has no in-memory repository map, as after a host restart.
+    let restarted = git_workspace(&root);
+    restarted
+        .delete_checkpoint(CheckpointDeletion {
+            project_id: "project-thread-d".to_owned(),
+            git_ref: snapshot.git_ref.clone(),
+            repository_root: repo.root.clone(),
+        })
+        .await
+        .expect("a fresh instance deletes the checkpoint ref through repository_root");
     assert!(
         !repo
             .git_result_at(&repo.root, &["show-ref", "--verify", &snapshot.git_ref])
@@ -849,35 +1002,158 @@ async fn delete_checkpoint_removes_the_snapshot_ref() {
     );
 }
 
-// REQ-003 / AC-005: restore reports skipped paths before writing, then aligns tracked and
-// untracked files without touching paths hidden by .gitignore.
+// AC-003: with no affected skipped paths restore needs no confirmation, aligns files through a
+// temporary index and leaves the real index plus statically protected paths untouched.
 #[tokio::test]
-async fn restore_requires_confirmation_then_aligns_files_and_spares_ignored_paths() {
-    let repo = Repo::init("restore");
-    repo.write("f.txt", "base\n");
-    repo.commit("base");
-    let ws = git_workspace(&root_for("restore"));
-    let wt = checkout(&ws, &repo, "ws-restore", "restore").await;
+async fn restore_without_affected_skipped_files_is_index_clean_and_preserves_protected_paths() {
+    let repo = Repo::init("restore-clean");
+    repo.write("f.txt", "turn-one\n");
+    repo.write("captured.txt", "captured-turn-one\n");
+    repo.write(".gitignore", "ignored.log\n");
+    repo.commit("turn one");
+    let ws = git_workspace(&root_for("restore-clean"));
+    let wt = checkout(&ws, &repo, "ws-restore-clean", "restoreclean").await;
     let dir = &wt.worktree_path;
-    repo.write_at(dir, ".gitignore", "ignored.log\n");
-    repo.write_at(dir, "captured.txt", "baseline\n");
     repo.write_at(dir, "ignored.log", "ignored baseline\n");
+    repo.write_at(dir, "vendor/nested/.git/config", "[core]\n");
+    repo.write_at(dir, "target/artifact.bin", "build baseline\n");
 
     let snapshot = ws
-        .create_checkpoint(checkpoint_request(dir, "thread-restore", "cp-restore"))
+        .create_checkpoint(checkpoint_request(dir, "thread-restore-clean", "cp-clean"))
         .await
-        .expect("baseline checkpoint");
+        .expect("turn one checkpoint");
+    assert_eq!(
+        snapshot.commit_sha.len(),
+        40,
+        "the checkpoint resolves to a commit"
+    );
+
+    repo.write_at(dir, "f.txt", "staged-change\n");
+    repo.git_at(dir, &["add", "f.txt"]);
+    repo.write_at(dir, "added/regular.txt", "added regular\n");
+    repo.git_at(dir, &["add", "added/regular.txt"]);
+    repo.write_at(dir, "added/untracked.txt", "added untracked\n");
+    repo.write_at(dir, "scratch/deep/extra.txt", "scratch\n");
+    repo.write_at(dir, "captured.txt", "edited after turn one\n");
+    repo.write_at(dir, "ignored.log", "ignored after turn one\n");
+    repo.write_at(dir, "vendor/nested/.git/config", "[core]\nafter\n");
+    repo.write_at(dir, "target/artifact.bin", "build after\n");
+    let index_before = index_bytes(&repo, dir);
+
+    let outcome = ws
+        .restore_checkpoint(CheckpointRestoreRequest {
+            project_id: "project-ws-restore-clean".to_owned(),
+            worktree_path: dir.clone(),
+            commit_sha: snapshot.commit_sha.clone(),
+            confirm_skipped_files: false,
+            skipped_files: Vec::new(),
+            max_file_bytes: 1024,
+        })
+        .await
+        .expect("restore without affected skipped files");
+    assert!(
+        !outcome.requires_confirmation,
+        "no affected skipped paths means no confirmation"
+    );
+    assert!(
+        outcome.affected_skipped_files.is_empty(),
+        "no skipped path can be affected: {:?}",
+        outcome.affected_skipped_files
+    );
+
+    for (relative, expected) in [
+        ("f.txt", "turn-one\n"),
+        ("captured.txt", "captured-turn-one\n"),
+        ("ignored.log", "ignored after turn one\n"),
+        ("vendor/nested/.git/config", "[core]\nafter\n"),
+        ("target/artifact.bin", "build after\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(relative)).expect("read restored file"),
+            expected,
+            "{relative} has the expected content"
+        );
+    }
+    for relative in ["added/regular.txt", "added/untracked.txt", "scratch"] {
+        assert!(
+            !dir.join(relative).exists(),
+            "{relative} is absent from turn one and must be removed"
+        );
+    }
+    assert_eq!(
+        index_bytes(&repo, dir),
+        index_before,
+        "real .git/index is unchanged"
+    );
+    let base_request = CheckpointRestoreRequest {
+        project_id: "project-ws-restore-clean".to_owned(),
+        worktree_path: dir.clone(),
+        commit_sha: snapshot.commit_sha.clone(),
+        confirm_skipped_files: false,
+        skipped_files: Vec::new(),
+        max_file_bytes: 1024,
+    };
+    assert_port_error(
+        ws.restore_checkpoint(CheckpointRestoreRequest {
+            commit_sha: "absent".to_owned(),
+            ..base_request
+        })
+        .await,
+        ErrorCode::NotFound,
+    );
+}
+
+// AC-003: recorded oversized paths require explicit confirmation; uncaptured ones survive a
+// confirmed restore while a captured path is restored and ordinary added files are removed.
+#[tokio::test]
+async fn restore_confirmation_excludes_protected_paths_and_preserves_uncaptured_skipped_files() {
+    let repo = Repo::init("restore-confirm");
+    repo.write("f.txt", "turn-one\n");
+    repo.write("growing.txt", "small\n");
+    repo.write(".gitignore", "ignored.log\n");
+    repo.commit("turn one");
+    let ws = git_workspace(&root_for("restore-confirm"));
+    let wt = checkout(&ws, &repo, "ws-restore-confirm", "restoreconfirm").await;
+    let dir = &wt.worktree_path;
+    repo.write_at(dir, "ignored.log", "ignored baseline\n");
+    repo.write_at(dir, "vendor/nested/.git/config", "[core]\n");
+    repo.write_at(dir, "target/artifact.bin", "build baseline\n");
+
+    let snapshot = ws
+        .create_checkpoint(checkpoint_request(
+            dir,
+            "thread-restore-confirm",
+            "cp-confirm",
+        ))
+        .await
+        .expect("turn one checkpoint");
+
+    let oversized = "x".repeat(64);
+    repo.write_at(dir, "oversized-new.bin", &oversized);
+    repo.write_at(dir, "growing.txt", &oversized);
+    repo.write_at(dir, "f.txt", "working-edit\n");
+    repo.write_at(dir, "added/regular.txt", "regular after turn one\n");
+    repo.git_at(dir, &["add", "added/regular.txt"]);
+    repo.write_at(dir, "added/untracked.txt", "untracked after turn one\n");
+    repo.write_at(dir, "ignored.log", "ignored after turn one\n");
+    repo.write_at(dir, "vendor/nested/.git/config", "[core]\nafter\n");
+    repo.write_at(dir, "target/artifact.bin", "build after\n");
+    let index_before = index_bytes(&repo, dir);
+    let skipped_files = vec![
+        "oversized-new.bin".to_owned(),
+        "growing.txt".to_owned(),
+        "ignored.log".to_owned(),
+        "target/artifact.bin".to_owned(),
+        "vendor/nested/.git/config".to_owned(),
+    ];
     let request = |confirm: bool| CheckpointRestoreRequest {
-        project_id: "project-ws-restore".to_owned(),
+        project_id: "project-ws-restore-confirm".to_owned(),
         worktree_path: dir.clone(),
         commit_sha: snapshot.commit_sha.clone(),
         confirm_skipped_files: confirm,
+        skipped_files: skipped_files.clone(),
+        max_file_bytes: 32,
     };
-
-    repo.write_at(dir, "f.txt", "modified\n");
-    std::fs::remove_file(dir.join("captured.txt")).expect("delete a snapshotted file");
-    repo.write_at(dir, "extra.txt", "never snapshotted\n");
-    repo.write_at(dir, "ignored.log", "ignored after snapshot\n");
 
     let unconfirmed = ws
         .restore_checkpoint(request(false))
@@ -885,28 +1161,26 @@ async fn restore_requires_confirmation_then_aligns_files_and_spares_ignored_path
         .expect("preflight succeeds");
     assert!(
         unconfirmed.requires_confirmation,
-        "skipped paths require confirmation"
-    );
-    assert!(
-        unconfirmed
-            .affected_skipped_files
-            .iter()
-            .any(|path| path.ends_with("extra.txt")),
-        "the untracked extra path is reported: {:?}",
-        unconfirmed.affected_skipped_files
+        "affected oversized paths must require confirmation"
     );
     assert_eq!(
-        std::fs::read_to_string(dir.join("f.txt")).expect("read tracked file"),
-        "modified\n",
-        "no write before confirmation"
+        unconfirmed.affected_skipped_files,
+        vec!["growing.txt".to_owned(), "oversized-new.bin".to_owned()],
+        "only real affected paths are listed, sorted, without protected paths"
     );
-    assert!(
-        dir.join("extra.txt").exists(),
-        "no deletion before confirmation"
+    assert_eq!(
+        std::fs::read_to_string(dir.join("f.txt")).expect("sentinel"),
+        "working-edit\n",
+        "nothing is written before confirmation"
     );
-    assert!(
-        !dir.join("captured.txt").exists(),
-        "no restore before confirmation"
+    assert_eq!(
+        std::fs::read_to_string(dir.join("growing.txt")).expect("oversized captured file"),
+        oversized
+    );
+    assert_eq!(
+        index_bytes(&repo, dir),
+        index_before,
+        "real index is untouched before confirmation"
     );
 
     let confirmed = ws
@@ -914,37 +1188,43 @@ async fn restore_requires_confirmation_then_aligns_files_and_spares_ignored_path
         .await
         .expect("confirmed restore succeeds");
     assert!(!confirmed.requires_confirmation);
-    assert!(
-        confirmed
-            .affected_skipped_files
-            .iter()
-            .any(|p| p.ends_with("extra.txt"))
+    assert_eq!(
+        confirmed.affected_skipped_files,
+        unconfirmed.affected_skipped_files
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("growing.txt")).expect("restored captured file"),
+        "small\n",
+        "a captured path that later grew is restored from the target tree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("oversized-new.bin")).expect("uncaptured skipped file"),
+        oversized,
+        "an uncaptured skipped path is never deleted or rewritten"
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("f.txt")).expect("restored tracked file"),
-        "base\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join("captured.txt")).expect("restored untracked file"),
-        "baseline\n",
-        "a snapshotted untracked file is aligned"
+        "turn-one\n"
     );
     assert!(
-        !dir.join("extra.txt").exists(),
-        "a path absent from the snapshot is deleted"
+        !dir.join("added").exists(),
+        "ordinary added files and their directory are pruned"
     );
+    for (relative, expected) in [
+        ("ignored.log", "ignored after turn one\n"),
+        ("vendor/nested/.git/config", "[core]\nafter\n"),
+        ("target/artifact.bin", "build after\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(relative)).expect("protected path"),
+            expected,
+            "{relative} is statically protected"
+        );
+    }
     assert_eq!(
-        std::fs::read_to_string(dir.join("ignored.log")).expect("ignored file"),
-        "ignored after snapshot\n",
-        "a .gitignore-matched path is untouched"
-    );
-    assert_port_error(
-        ws.restore_checkpoint(CheckpointRestoreRequest {
-            commit_sha: "absent".to_owned(),
-            ..request(true)
-        })
-        .await,
-        ErrorCode::NotFound,
+        index_bytes(&repo, dir),
+        index_before,
+        "real .git/index is never written"
     );
 }
 

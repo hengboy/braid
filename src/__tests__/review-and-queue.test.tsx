@@ -6,16 +6,26 @@ import {
 } from "@braid/client-runtime";
 import type {
   ActionApproval,
+  ActionApprovalRespondResult,
+  Activity,
   AttachmentInfo,
+  CheckpointRecord,
+  CheckpointRestoreResult,
+  CheckpointUndoResult,
   EventEnvelope,
   HostDescriptor,
   PaginatedDiffResponse,
   Project,
+  PromoteToSteerResult,
   PtySessionInfo,
+  QueueReorderResult,
+  QuickActionRunResult,
   QuickActionsResponse,
   Thread,
   Turn,
   Workspace,
+  WorkspaceCleanResult,
+  WorkspaceMergeResult,
 } from "@braid/protocol-ts";
 import {
   act,
@@ -23,9 +33,11 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ComponentType } from "react";
+import { Terminal } from "@xterm/xterm";
+import { type ComponentType, useState } from "react";
 import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
@@ -42,6 +54,7 @@ type MockCall<A extends unknown[], R> = Mock<(...args: A) => R>;
 type FakeClient = {
   hostId: string;
   wsUrl?: string;
+  ptyToken?: string;
   store: BraidStoreApi;
   submit: MockCall<[AnyRecord], Promise<AnyRecord>>;
   emit: (envelope: EventEnvelope) => void;
@@ -52,7 +65,11 @@ type FakeClient = {
     createProject: MockCall<[AnyRecord], Promise<Project>>;
     updateProject: MockCall<[string, AnyRecord], Promise<Project>>;
     listThreads: MockCall<[], Promise<Thread[]>>;
+    listWorkspaces: MockCall<[string], Promise<Workspace[]>>;
     listTurns: MockCall<[], Promise<Turn[]>>;
+    listCheckpoints: MockCall<[string], Promise<CheckpointRecord[]>>;
+    listPtySessions: MockCall<[string], Promise<PtySessionInfo[]>>;
+    closePtySession: MockCall<[string], Promise<void>>;
     getBlob: MockCall<[string], Promise<Blob>>;
     pair: MockCall<[AnyRecord], Promise<AnyRecord>>;
     getDiff: MockCall<[string, AnyRecord?], Promise<PaginatedDiffResponse>>;
@@ -68,6 +85,93 @@ type FakeClient = {
 };
 
 const HOST = "local-host";
+
+/** The nine host methods whose success payload is a bare domain DTO. */
+const RESULT_DTO_METHODS = [
+  "queued_turn_edit",
+  "queued_turn_reorder",
+  "queued_turn_promote_to_steer",
+  "workspace_merge",
+  "workspace_clean",
+  "checkpoint_restore",
+  "checkpoint_undo_restore",
+  "quick_action_run",
+  "action_approval_respond",
+] as const;
+
+function bareResult(method: string, command: AnyRecord): AnyRecord {
+  const threadId = String(command.thread_id ?? "thread-1");
+  const workspaceId = String(command.workspace_id ?? "ws-1");
+  switch (method) {
+    case "queued_turn_edit":
+    case "queued_turn_reorder": {
+      const result: QueueReorderResult = {
+        thread_id: threadId,
+        queued_turns: [],
+      };
+      return result;
+    }
+    case "queued_turn_promote_to_steer": {
+      const result: PromoteToSteerResult = {
+        turn: turnFixture({ thread_id: threadId, status: "running" }),
+        dispatch: "steer_active",
+        queue_held: false,
+      };
+      return result as unknown as AnyRecord;
+    }
+    case "workspace_merge": {
+      const result: WorkspaceMergeResult = {
+        workspace: workspaceFixture("worktree", "active"),
+        target_branch: "main",
+        merged_commit_sha: "f".repeat(40),
+      };
+      return result as unknown as AnyRecord;
+    }
+    case "workspace_clean": {
+      const result: WorkspaceCleanResult = {
+        workspace: workspaceFixture("worktree", "cleaned"),
+        cancelled_approval_ids: [],
+      };
+      return result as unknown as AnyRecord;
+    }
+    case "checkpoint_restore": {
+      const result: CheckpointRestoreResult = {
+        confirmation_required: false,
+        affected_skipped_files: [],
+        pre_rollback_checkpoint_id: null,
+        rolled_back_turn_ids: [],
+      };
+      return result;
+    }
+    case "checkpoint_undo_restore": {
+      const result: CheckpointUndoResult = {
+        thread_id: threadId,
+        restored_pre_rollback_checkpoint_id: "cp-undo",
+        restored_turn_ids: [],
+      };
+      return result;
+    }
+    case "quick_action_run": {
+      const result: QuickActionRunResult = {
+        outcome: "started",
+        workspace_id: workspaceId,
+        action_id: String(command.action_id ?? "act-trusted"),
+        pty_session_id: "pty-1",
+      };
+      return result;
+    }
+    case "action_approval_respond": {
+      const result: ActionApprovalRespondResult = {
+        approval: pendingApproval(),
+        workspace_id: workspaceId,
+        pty_session_id: "pty-1",
+      };
+      return result as unknown as AnyRecord;
+    }
+    default:
+      return {};
+  }
+}
 
 function descriptor(): HostDescriptor {
   return {
@@ -246,15 +350,23 @@ function quickActions(): QuickActionsResponse {
 
 function createFakeClient(store = createBraidStore()): FakeClient {
   const listeners = new Set<(envelope: EventEnvelope) => void>();
-  const submit = vi.fn(async (command: AnyRecord) => ({
-    command_id: String(command.command_id ?? "cmd-1"),
-    status: "accepted",
-    data: null,
-    error: null,
-  }));
+  const submit = vi.fn(async (command: AnyRecord) => {
+    const method = String(command.method ?? "");
+    if ((RESULT_DTO_METHODS as readonly string[]).includes(method)) {
+      return bareResult(method, command);
+    }
+    return {
+      command_id: String(command.command_id ?? "cmd-1"),
+      status: "accepted",
+      data: null,
+      error: null,
+    };
+  });
   const ptySession: PtySessionInfo = { session_id: "pty-1", status: "running" };
   return {
     hostId: HOST,
+    wsUrl: "ws://127.0.0.1:1/ws/rpc",
+    ptyToken: "session-token",
     store,
     submit,
     emit: (envelope) => {
@@ -281,7 +393,22 @@ function createFakeClient(store = createBraidStore()): FakeClient {
         ...patch,
       })),
       listThreads: vi.fn(async () => [threadFixture()]),
+      listWorkspaces: vi.fn(async (_projectId: string) => [workspaceFixture()]),
       listTurns: vi.fn(async () => []),
+      listCheckpoints: vi.fn(async (_threadId: string) => [
+        {
+          checkpoint_id: "cp-42",
+          thread_id: _threadId,
+          turn_id: "turn-1",
+          kind: "turn",
+          created_at: 4,
+          skipped_files: [],
+        } satisfies CheckpointRecord,
+      ]),
+      listPtySessions: vi.fn(
+        async (_workspaceId: string) => [] as PtySessionInfo[],
+      ),
+      closePtySession: vi.fn(async (_sessionId: string) => undefined),
       getBlob: vi.fn(async (_sha: string) => new Blob(["spilled output"])),
       pair: vi.fn(async (_request: AnyRecord) => ({
         token: "secret-token",
@@ -342,6 +469,9 @@ type TimelineProps = {
   hot?: unknown;
   onCommand?: (command: AnyRecord) => void;
   onGetBlob?: (sha: string) => Promise<Blob>;
+  activities?: Activity[];
+  workspace?: Workspace | null;
+  workspaceExclusive?: boolean;
 };
 type QueueProps = {
   thread: Thread;
@@ -362,6 +492,8 @@ type DrawerProps = {
   workspace: Workspace;
   tab: "diff" | "terminal" | "quick-actions";
   checkpointId?: string | null;
+  workspaceExclusive?: boolean;
+  checkpoints?: CheckpointRecord[];
   makeSocket?: (url: string, protocols: string[]) => PtySocket;
   onTabChange?: (tab: string) => void;
   onCommand?: (command: AnyRecord) => void;
@@ -388,16 +520,18 @@ function renderDrawer(
   overrides: Partial<DrawerProps> = {},
 ) {
   return render(
-    <Drawer
-      open
-      client={client}
-      projectId="proj-1"
-      threadId="thread-1"
-      workspace={workspaceFixture()}
-      tab="diff"
-      onCommand={(command) => void client.submit(command)}
-      {...overrides}
-    />,
+    <AppProviders>
+      <Drawer
+        open
+        client={client}
+        projectId="proj-1"
+        threadId="thread-1"
+        workspace={workspaceFixture()}
+        tab="diff"
+        onCommand={(command) => client.submit(command)}
+        {...overrides}
+      />
+    </AppProviders>,
   );
 }
 
@@ -553,7 +687,9 @@ describe("review workbench, queue and attachments", () => {
       screen.getAllByRole("button", { name: /^cancel$/i })[0] ?? q1,
     );
     await user.click(screen.getByRole("button", { name: /move down/i }));
-    await user.click(screen.getByRole("button", { name: /promote to steer/i }));
+    await user.click(
+      screen.getAllByRole("button", { name: /promote to steer/i })[0] ?? q1,
+    );
     await user.click(screen.getByRole("button", { name: /resume queue/i }));
 
     expect(dispatched(client, "queued_turn_cancel")[0]).toEqual(
@@ -687,14 +823,16 @@ describe("review workbench, queue and attachments", () => {
     expect(dispatched(client, "checkpoint_undo_restore")).toHaveLength(1);
 
     rerender(
-      <Drawer
-        open
-        client={client}
-        projectId="proj-1"
-        threadId="thread-1"
-        workspace={workspaceFixture("main", "active")}
-        tab="diff"
-      />,
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          threadId="thread-1"
+          workspace={workspaceFixture("main", "active")}
+          tab="diff"
+        />
+      </AppProviders>,
     );
     expect(
       screen.getByRole("button", { name: /restore files/i }),
@@ -709,15 +847,17 @@ describe("review workbench, queue and attachments", () => {
     ).toBeEnabled();
 
     rerender(
-      <Drawer
-        open
-        client={client}
-        projectId="proj-1"
-        threadId="thread-1"
-        workspace={workspaceFixture("worktree", "cleaned")}
-        tab="diff"
-        checkpointId="cp-1"
-      />,
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          threadId="thread-1"
+          workspace={workspaceFixture("worktree", "cleaned")}
+          tab="diff"
+          checkpointId="cp-1"
+        />
+      </AppProviders>,
     );
     expect(
       screen.getByText(/read.only|cleaned workspace/i),
@@ -734,16 +874,29 @@ describe("review workbench, queue and attachments", () => {
   it("diff and worktree controls dispatch the exact command payloads", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
+    let cleanAttempts = 0;
+    const onCommand = vi.fn(async (command: AnyRecord) => {
+      if (command.method === "workspace_clean") {
+        cleanAttempts += 1;
+        if (cleanAttempts === 2) {
+          return {
+            ok: false,
+            error: {
+              code: "DirtyWorktree",
+              message: "worktree has local changes",
+            },
+          };
+        }
+      }
+      return client.submit(command);
+    });
     renderDrawer(client, {
       workspace: { ...workspaceFixture(), base_branch: "main" },
+      onCommand,
     });
 
+    // Merge and Clean dispatch immediately; there is no generic Confirm step.
     await user.click(screen.getByRole("button", { name: /^merge$/i }));
-    await user.click(screen.getByRole("button", { name: /^confirm$/i }));
-    await user.click(screen.getByRole("button", { name: /^clean$/i }));
-    await user.click(screen.getByRole("button", { name: /^confirm$/i }));
-    await user.click(screen.getByRole("button", { name: /^restore$/i }));
-
     expect(dispatched(client, "workspace_merge")).toEqual([
       {
         method: "workspace_merge",
@@ -752,6 +905,7 @@ describe("review workbench, queue and attachments", () => {
         merge_target_branch: "main",
       },
     ]);
+    await user.click(screen.getByRole("button", { name: /^clean$/i }));
     expect(dispatched(client, "workspace_clean")).toEqual([
       {
         method: "workspace_clean",
@@ -760,6 +914,7 @@ describe("review workbench, queue and attachments", () => {
         force: false,
       },
     ]);
+    await user.click(screen.getByRole("button", { name: /^restore$/i }));
     expect(dispatched(client, "checkpoint_restore")).toEqual([
       {
         method: "checkpoint_restore",
@@ -770,6 +925,29 @@ describe("review workbench, queue and attachments", () => {
         confirm_skipped_files: false,
       },
     ]);
+
+    // Only a DirtyWorktree response opens a dialog; force:true follows its confirmation.
+    await user.click(screen.getByRole("button", { name: /^clean$/i }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(
+      within(dialog).getByRole("button", { name: /force clean/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "workspace_clean")).toEqual([
+        {
+          method: "workspace_clean",
+          project_id: "proj-1",
+          workspace_id: "ws-1",
+          force: false,
+        },
+        {
+          method: "workspace_clean",
+          project_id: "proj-1",
+          workspace_id: "ws-1",
+          force: true,
+        },
+      ]),
+    );
   });
 
   it("terminal attaches the pty session and handles resize, exit and error", async () => {
@@ -874,6 +1052,1215 @@ describe("review workbench, queue and attachments", () => {
     await http.listQuickActions("proj-1", "ws-1");
     expect(fetchImpl.mock.calls[0]?.[0]).toBe(
       "http://127.0.0.1:1/api/projects/proj-1/quick-actions?workspace_id=ws-1",
+    );
+  });
+
+  it("virtual timeline renders warning activities and excludes queued turns", async () => {
+    const activities: Activity[] = [
+      {
+        activity_id: "act-skip",
+        thread_id: "thread-1",
+        turn_id: "turn-1",
+        kind: "checkpoint_skipped_files_warning",
+        summary: "skipped paths retained",
+        payload: {},
+        created_at: 2,
+      },
+      {
+        activity_id: "act-system",
+        thread_id: "thread-1",
+        turn_id: "turn-1",
+        kind: "system",
+        summary: "system notice",
+        payload: {},
+        created_at: 3,
+      },
+    ];
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            turn_id: "kept",
+            user_message: { text: "kept prompt", attachments: [] },
+          }),
+          turnFixture({
+            turn_id: "q1",
+            status: "queued",
+            queue_position: 1,
+            user_message: { text: "queued prompt", attachments: [] },
+          }),
+        ]}
+        activities={activities}
+        workspace={workspaceFixture()}
+        workspaceExclusive
+      />,
+    );
+
+    expect(await screen.findByText("kept prompt")).toBeInTheDocument();
+    expect(screen.queryByText("queued prompt")).not.toBeInTheDocument();
+    expect(screen.getByText("skipped paths retained")).toBeInTheDocument();
+    expect(screen.getByText("system notice")).toBeInTheDocument();
+  });
+
+  it("conversation restore stays available without a checkpoint id in every workspace state", async () => {
+    const states: Array<[Workspace["kind"], Workspace["status"]]> = [
+      ["main", "active"],
+      ["worktree", "cleaned"],
+      ["worktree", "archived"],
+      ["unknown", "active"],
+      ["worktree", "active"],
+    ];
+    for (const [kind, status] of states) {
+      const mounted = render(
+        <Timeline
+          turns={[
+            turnFixture({
+              status: "completed",
+              checkpoint_id: null,
+              user_message: { text: "terminal prompt", attachments: [] },
+            }),
+          ]}
+          workspace={workspaceFixture(kind, status)}
+          workspaceExclusive={false}
+        />,
+      );
+      expect(
+        await screen.findByRole("button", {
+          name: /restore conversation to this turn/i,
+        }),
+      ).toBeEnabled();
+      mounted.unmount();
+    }
+  });
+
+  it("file restore requires an exclusive active worktree", async () => {
+    const client = createFakeClient();
+    const mounted = renderDrawer(client, {
+      workspace: workspaceFixture("worktree", "active"),
+      workspaceExclusive: true,
+    });
+    expect(
+      await screen.findByRole("button", { name: /^restore$/i }),
+    ).toBeEnabled();
+
+    mounted.rerender(
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          threadId="thread-1"
+          workspace={workspaceFixture("worktree", "active")}
+          tab="diff"
+          workspaceExclusive={false}
+        />
+      </AppProviders>,
+    );
+    expect(
+      screen.getByRole("button", { name: /restore files/i }),
+    ).toBeDisabled();
+    expect(
+      screen.getByText(/not available|exclusive|disabled/i),
+    ).toBeInTheDocument();
+  });
+
+  it("every queued turn offers promote to steer, including later positions", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const queued = [1, 2, 3].map((position) =>
+      turnFixture({
+        turn_id: `q${position}`,
+        status: "queued",
+        queue_position: position,
+        user_message: { text: `queued ${position}`, attachments: [] },
+      }),
+    );
+    render(
+      <Queue
+        thread={threadFixture({ queue_held: true })}
+        queuedTurns={queued}
+        onCommand={(command) => void client.submit(command)}
+      />,
+    );
+
+    const promote = screen.getAllByRole("button", {
+      name: /promote to steer/i,
+    });
+    expect(promote).toHaveLength(3);
+    await user.click(promote[2] ?? queued[0]);
+    expect(dispatched(client, "queued_turn_promote_to_steer")[0]).toEqual(
+      expect.objectContaining({ turn_id: "q3" }),
+    );
+  });
+
+  it("drag reorder submits the reordered queue ids", async () => {
+    const client = createFakeClient();
+    const queued = [1, 2, 3].map((position) =>
+      turnFixture({
+        turn_id: `q${position}`,
+        status: "queued",
+        queue_position: position,
+        user_message: { text: `drag ${position}`, attachments: [] },
+      }),
+    );
+    render(
+      <Queue
+        thread={threadFixture()}
+        queuedTurns={queued}
+        onCommand={(command) => void client.submit(command)}
+      />,
+    );
+
+    const items = screen.getAllByRole("listitem");
+    const dataTransfer = {
+      getData: () => "q3",
+      setData: vi.fn(),
+      clearData: vi.fn(),
+      effectAllowed: "move",
+      dropEffect: "move",
+      types: ["text/plain"],
+      files: [],
+      items: [],
+    } as unknown as DataTransfer;
+    fireEvent.dragStart(items[2], { dataTransfer });
+    fireEvent.dragOver(items[0], { dataTransfer });
+    fireEvent.drop(items[0], { dataTransfer });
+
+    await waitFor(() =>
+      expect(dispatched(client, "queued_turn_reorder")[0]).toEqual(
+        expect.objectContaining({ ordered_turn_ids: ["q3", "q1", "q2"] }),
+      ),
+    );
+  });
+
+  it("add context aggregates changed files, workspace and checkpoints with the drawer closed", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seed(client);
+    client.http.getDiff.mockResolvedValue(diffPage(null));
+
+    renderApp(client);
+    const composer = await screen.findByPlaceholderText("Message the agent");
+    const insert = async (pattern: RegExp) => {
+      await user.click(screen.getByRole("button", { name: /add context/i }));
+      const option = (await screen.findAllByRole("option")).find((candidate) =>
+        pattern.test(candidate.textContent ?? ""),
+      );
+      expect(option).toBeDefined();
+      await user.click(option as HTMLElement);
+    };
+    await insert(/src\/a\.ts/);
+    await insert(/ws-1|braid\/review/);
+    await insert(/cp-42/);
+
+    const value = (composer as HTMLTextAreaElement).value;
+    expect(value).toContain("braid-ctx://v1/file/src/a.ts");
+    expect(value).toContain("braid-ctx://v1/workspace/ws-1");
+    expect(value).toContain("braid-ctx://v1/checkpoint/cp-42");
+    expect(
+      client.http.getDiff.mock.calls.some(
+        ([, params]) => String(params?.workspace_id ?? "") === "ws-1",
+      ),
+    ).toBe(true);
+  });
+
+  it("add context validates manual paths and disables on inactive workspaces", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seed(client);
+    client.http.getDiff.mockResolvedValue(diffPage(null));
+
+    const mounted = renderApp(client);
+    await screen.findByPlaceholderText("Message the agent");
+    await user.click(
+      await screen.findByRole("button", { name: /add context/i }),
+    );
+    const pathInput = await screen.findByLabelText(
+      /relative path|context path|manual path/i,
+    );
+    for (const invalid of ["", "/etc/passwd", "../secret.txt"]) {
+      await user.clear(pathInput);
+      if (invalid) {
+        await user.type(pathInput, invalid);
+      }
+      fireEvent.keyDown(pathInput, { key: "Enter" });
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        /relative|invalid|absolute/i,
+      );
+    }
+
+    await user.clear(pathInput);
+    await user.type(pathInput, "src/custom.ts");
+    fireEvent.keyDown(pathInput, { key: "Enter" });
+    expect(
+      (screen.getByPlaceholderText("Message the agent") as HTMLTextAreaElement)
+        .value,
+    ).toContain("[src/custom.ts](braid-ctx://v1/file/src/custom.ts)");
+
+    mounted.unmount();
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture("worktree", "cleaned"),
+    ]);
+    renderApp(client);
+    expect(
+      await screen.findByRole("button", { name: /add context/i }),
+    ).toBeDisabled();
+  });
+
+  it("attachment chip downloads directly and previews by media type", async () => {
+    const user = userEvent.setup();
+    const create = vi
+      .mocked(URL.createObjectURL)
+      .mockReturnValue("blob:preview-1");
+    const revoke = vi.mocked(URL.revokeObjectURL);
+    const getBlob = vi.fn(
+      async () => new Blob(["preview body"], { type: "text/plain" }),
+    );
+
+    const mounted = render(
+      <Chip attachment={attachmentFixture()} getBlob={getBlob} />,
+    );
+    const download = screen.getByRole("link", { name: /download/i });
+    expect(download).toHaveAttribute("download", "notes.txt");
+    await user.click(download);
+    expect(getBlob).toHaveBeenCalledWith("att-1");
+    expect(create).toHaveBeenCalled();
+    mounted.unmount();
+    expect(revoke).toHaveBeenCalledWith("blob:preview-1");
+
+    const image = render(
+      <Chip
+        attachment={{
+          ...attachmentFixture("att-img"),
+          name: "shot.png",
+          mime_type: "image/png",
+        }}
+        getBlob={getBlob}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /preview/i }));
+    expect(
+      await screen.findByRole("img", { name: "shot.png" }),
+    ).toHaveAttribute("src", "blob:preview-1");
+    image.unmount();
+
+    render(
+      <Chip
+        attachment={{
+          ...attachmentFixture("att-bin"),
+          name: "blob.bin",
+          mime_type: "application/octet-stream",
+        }}
+        getBlob={getBlob}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /preview/i }));
+    expect(
+      await screen.findByText(/cannot preview|not previewable/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("preview body")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /download/i })).toBeInTheDocument();
+  });
+
+  it("attachment upload gates on capabilities and the byte ceiling", async () => {
+    const user = userEvent.setup();
+    const onUpload = vi.fn(async () => attachmentFixture());
+    const base = {
+      thread: threadFixture(),
+      running: false,
+      followUpBehavior: "steer" as const,
+      onFollowUpChange: () => {},
+      onSubmit: () => {},
+      onUploadAttachment: onUpload,
+    };
+    const withoutAttachments = descriptor();
+    withoutAttachments.capabilities.supports_attachments = false;
+    const unsupported = render(
+      <ComposerWithContext {...base} descriptor={withoutAttachments} />,
+    );
+    expect(screen.queryByLabelText(/attach file/i)).toBeNull();
+    unsupported.unmount();
+
+    const limited = descriptor();
+    limited.capabilities.max_attachment_bytes = 4;
+    render(<ComposerWithContext {...base} descriptor={limited} />);
+    await user.upload(
+      screen.getByLabelText(/attach file/i),
+      new File(["0123456789"], "big.txt", { type: "text/plain" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /4 bytes|limit|too large/i,
+    );
+    expect(onUpload).not.toHaveBeenCalled();
+  });
+});
+
+type SocketRecord = { url: string; protocols: string[] };
+
+function socketHarness(records: SocketRecord[]) {
+  const sockets: PtySocket[] = [];
+  const makeSocket = vi.fn((url: string, protocols: string[]): PtySocket => {
+    records.push({ url, protocols });
+    const socket: PtySocket = {
+      readyState: 1,
+      send: () => {},
+      close: () => {},
+    };
+    sockets.push(socket);
+    return socket;
+  });
+  return { makeSocket, sockets };
+}
+
+/** Dropdowns may be native selects or buttons opening an option list. */
+async function chooseDropdownValue(
+  user: ReturnType<typeof userEvent.setup>,
+  name: RegExp,
+  value: string,
+): Promise<void> {
+  const control =
+    screen.queryByRole("combobox", { name }) ??
+    screen.queryByRole("button", { name });
+  expect(control).not.toBeNull();
+  if ((control as HTMLElement).tagName === "SELECT") {
+    await user.selectOptions(control as HTMLElement, value);
+    return;
+  }
+  await user.click(control as HTMLElement);
+  await user.click(
+    await screen.findByRole("option", { name: new RegExp(value, "i") }),
+  );
+}
+
+/** Keeps the controlled review tab in sync with drawer navigation callbacks. */
+function DrawerHarness(props: DrawerProps) {
+  const [tab, setTab] = useState<string>(props.tab);
+  return (
+    <Drawer
+      {...props}
+      tab={tab as DrawerProps["tab"]}
+      onTabChange={(next) => {
+        setTab(next);
+        props.onTabChange?.(next);
+      }}
+    />
+  );
+}
+
+function harnessElement(
+  client: FakeClient,
+  overrides: Partial<DrawerProps> = {},
+) {
+  return (
+    <AppProviders>
+      <DrawerHarness
+        open
+        client={client}
+        projectId="proj-1"
+        threadId="thread-1"
+        workspace={workspaceFixture()}
+        tab="diff"
+        onCommand={(command) => client.submit(command)}
+        {...overrides}
+      />
+    </AppProviders>
+  );
+}
+
+function renderHarness(
+  client: FakeClient,
+  overrides: Partial<DrawerProps> = {},
+) {
+  return render(harnessElement(client, overrides));
+}
+
+function checkpointList(): CheckpointRecord[] {
+  return [
+    {
+      checkpoint_id: "cp-old",
+      thread_id: "thread-1",
+      turn_id: "turn-1",
+      kind: "turn",
+      created_at: 3,
+      skipped_files: [],
+    },
+    {
+      checkpoint_id: "cp-latest",
+      thread_id: "thread-1",
+      turn_id: "turn-2",
+      kind: "turn",
+      created_at: 5,
+      skipped_files: [],
+    },
+  ];
+}
+
+describe("review drawer terminal, quick action and diff behavior", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("terminal forwards the pty token and reuses a running session without creating one", async () => {
+    const client = createFakeClient();
+    client.http.listPtySessions.mockResolvedValue([
+      { session_id: "pty-retained", status: "running" },
+    ]);
+    const records: SocketRecord[] = [];
+    renderHarness(client, {
+      tab: "terminal",
+      makeSocket: socketHarness(records).makeSocket,
+    });
+
+    await waitFor(() =>
+      expect(client.http.listPtySessions).toHaveBeenCalledWith("ws-1"),
+    );
+    expect(client.http.createPtySession).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        records.some((record) => record.url.endsWith("/ws/pty/pty-retained")),
+      ).toBe(true),
+    );
+    const retained = records.find((record) =>
+      record.url.endsWith("pty-retained"),
+    );
+    expect(retained?.protocols).toEqual(
+      expect.arrayContaining(["braid.v1", "auth.session-token"]),
+    );
+  });
+
+  it("terminal session switcher attaches a chosen retained session including a quick action session", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.http.listPtySessions.mockResolvedValue([
+      { session_id: "pty-shell", status: "running" },
+      { session_id: "pty-action", status: "running" },
+    ]);
+    const records: SocketRecord[] = [];
+    renderHarness(client, {
+      tab: "terminal",
+      makeSocket: socketHarness(records).makeSocket,
+    });
+
+    await waitFor(() =>
+      expect(records.some((record) => record.url.endsWith("pty-shell"))).toBe(
+        true,
+      ),
+    );
+    await chooseDropdownValue(user, /session/i, "pty-action");
+    await waitFor(() =>
+      expect(records.some((record) => record.url.endsWith("pty-action"))).toBe(
+        true,
+      ),
+    );
+  });
+
+  it("New terminal opens and attaches a fresh interactive shell", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.http.listPtySessions.mockResolvedValue([
+      { session_id: "pty-old", status: "running" },
+    ]);
+    client.http.createPtySession.mockResolvedValue({
+      session_id: "pty-fresh",
+      status: "running",
+    });
+    const records: SocketRecord[] = [];
+    renderHarness(client, {
+      tab: "terminal",
+      makeSocket: socketHarness(records).makeSocket,
+    });
+
+    await waitFor(() =>
+      expect(records.some((record) => record.url.endsWith("pty-old"))).toBe(
+        true,
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: /new terminal/i }));
+    await waitFor(() =>
+      expect(client.http.createPtySession).toHaveBeenCalledWith("ws-1"),
+    );
+    await waitFor(() =>
+      expect(records.some((record) => record.url.endsWith("pty-fresh"))).toBe(
+        true,
+      ),
+    );
+  });
+
+  it("Close terminal closes the attached pty session through the host", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.http.listPtySessions.mockResolvedValue([
+      { session_id: "pty-close", status: "running" },
+    ]);
+    const records: SocketRecord[] = [];
+    renderHarness(client, {
+      tab: "terminal",
+      makeSocket: socketHarness(records).makeSocket,
+    });
+
+    await waitFor(() =>
+      expect(records.some((record) => record.url.endsWith("pty-close"))).toBe(
+        true,
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: /close terminal/i }));
+    await waitFor(() =>
+      expect(client.http.closePtySession).toHaveBeenCalledWith("pty-close"),
+    );
+  });
+
+  it("changing workspace and thread clears a stale quick action terminal session", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    const records: SocketRecord[] = [];
+    const mounted = renderHarness(client, {
+      tab: "quick-actions",
+      makeSocket: socketHarness(records).makeSocket,
+    });
+
+    await user.click(
+      await screen.findByRole("button", { name: /^run tests$/i }),
+    );
+    await waitFor(() =>
+      expect(records.some((record) => record.url.endsWith("pty-1"))).toBe(true),
+    );
+
+    client.http.listPtySessions.mockResolvedValue([
+      { session_id: "pty-next", status: "running" },
+    ]);
+    mounted.rerender(
+      harnessElement(client, {
+        tab: "terminal",
+        threadId: "thread-2",
+        workspace: { ...workspaceFixture(), workspace_id: "ws-2" },
+        makeSocket: socketHarness(records).makeSocket,
+      }),
+    );
+
+    const before = records.length;
+    await waitFor(() =>
+      expect(client.http.listPtySessions).toHaveBeenCalledWith("ws-2"),
+    );
+    await waitFor(() =>
+      expect(
+        records.slice(before).some((record) => record.url.endsWith("pty-next")),
+      ).toBe(true),
+    );
+    expect(
+      records.slice(before).some((record) => record.url.endsWith("pty-1")),
+    ).toBe(false);
+  });
+
+  it("terminal stays read-only without creating a pty on gated workspaces", async () => {
+    const cleanedClient = createFakeClient();
+    const cleaned = renderHarness(cleanedClient, {
+      tab: "terminal",
+      workspace: workspaceFixture("worktree", "cleaned"),
+      makeSocket: socketHarness([]).makeSocket,
+    });
+    expect(
+      (await screen.findAllByText(/read.only|unavailable|disabled/i)).length,
+    ).toBeGreaterThan(0);
+    expect(cleanedClient.http.createPtySession).not.toHaveBeenCalled();
+    cleaned.unmount();
+
+    const noPtyClient = createFakeClient();
+    const gated = descriptor();
+    gated.capabilities.supports_pty = false;
+    noPtyClient.store.setHostDescriptor(HOST, gated);
+    renderHarness(noPtyClient, {
+      tab: "terminal",
+      makeSocket: socketHarness([]).makeSocket,
+    });
+    expect(
+      (await screen.findAllByText(/pty|terminal/i)).length,
+    ).toBeGreaterThan(0);
+    expect(screen.getAllByText(/unavailable|disabled/i).length).toBeGreaterThan(
+      0,
+    );
+    expect(noPtyClient.http.createPtySession).not.toHaveBeenCalled();
+  });
+
+  it("an approval-required action keeps Quick actions open with its pending card", async () => {
+    const client = createFakeClient();
+    client.http.listQuickActions.mockResolvedValue({
+      ...quickActions(),
+      pending_approvals: [],
+    });
+    client.submit.mockImplementationOnce(async (command) =>
+      command.method === "quick_action_run"
+        ? ({
+            outcome: "approval_required",
+            workspace_id: "ws-1",
+            approval: pendingApproval(),
+          } as unknown as AnyRecord)
+        : bareResult(String(command.method), command),
+    );
+    const user = userEvent.setup();
+    renderHarness(client, { tab: "quick-actions" });
+
+    await user.click(
+      await screen.findByRole("button", { name: /^run deploy$/i }),
+    );
+    expect(await screen.findByText("npm run test")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /quick actions/i })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("Deny submits denied, drops the card on a store event and never opens Terminal", async () => {
+    const client = createFakeClient();
+    client.submit.mockImplementationOnce(async () => ({
+      approval: { ...pendingApproval(), status: "denied" },
+      workspace_id: "ws-1",
+      pty_session_id: null,
+    }));
+    const onTabChange = vi.fn();
+    const user = userEvent.setup();
+    renderHarness(client, { tab: "quick-actions", onTabChange });
+
+    await user.click(await screen.findByRole("button", { name: /^deny$/i }));
+    await waitFor(() =>
+      expect(dispatched(client, "action_approval_respond")[0]).toEqual(
+        expect.objectContaining({ outcome: "denied" }),
+      ),
+    );
+    act(() => {
+      client.emit({
+        seq: 3,
+        stream_id: HOST,
+        event: {
+          type: "action_approval_resolved",
+          approval: { ...pendingApproval(), status: "denied" },
+          workspace_id: "ws-1",
+          pty_session_id: null,
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByText("npm run test")).not.toBeInTheDocument(),
+    );
+    expect(onTabChange).not.toHaveBeenCalledWith("terminal");
+  });
+
+  it("approval responses attach the returned pty session and show its output", async () => {
+    for (const [button, outcome] of [
+      [/run once/i, "allow_once"],
+      [/always trust/i, "trust_always"],
+    ] as const) {
+      const client = createFakeClient();
+      const user = userEvent.setup();
+      const records: SocketRecord[] = [];
+      const sockets = socketHarness(records);
+      const write = vi.spyOn(Terminal.prototype, "write");
+      client.http.createPtySession.mockResolvedValue({
+        session_id: "pty-fallback",
+        status: "running",
+      });
+      client.submit.mockImplementationOnce(async () => ({
+        approval: {
+          ...pendingApproval(),
+          status:
+            outcome === "trust_always" ? "trusted_always" : "allowed_once",
+        },
+        workspace_id: "ws-1",
+        pty_session_id: "pty-action-output",
+      }));
+      renderHarness(client, {
+        tab: "quick-actions",
+        makeSocket: sockets.makeSocket,
+      });
+
+      await user.click(await screen.findByRole("button", { name: button }));
+      await waitFor(() =>
+        expect(dispatched(client, "action_approval_respond")[0]).toEqual(
+          expect.objectContaining({ outcome }),
+        ),
+      );
+      await waitFor(() =>
+        expect(
+          records.some((record) => record.url.endsWith("pty-action-output")),
+        ).toBe(true),
+      );
+      expect(client.http.createPtySession).not.toHaveBeenCalled();
+      expect(
+        records.some((record) => record.url.endsWith("pty-fallback")),
+      ).toBe(false);
+      act(() => {
+        sockets.sockets.at(-1)?.onmessage?.({
+          data: new Uint8Array(new TextEncoder().encode("action output\r\n")),
+        });
+      });
+      await waitFor(() =>
+        expect(
+          write.mock.calls.some(([data]) =>
+            new TextDecoder()
+              .decode(data as Uint8Array)
+              .includes("action output"),
+          ),
+        ).toBe(true),
+      );
+      write.mockRestore();
+    }
+  });
+
+  it("an approval response without a pty session id stays on Quick actions", async () => {
+    const client = createFakeClient();
+    client.submit.mockImplementationOnce(async () => ({
+      approval: { ...pendingApproval(), status: "allowed_once" },
+      workspace_id: "ws-1",
+      pty_session_id: null,
+    }));
+    const onTabChange = vi.fn();
+    const user = userEvent.setup();
+    renderHarness(client, { tab: "quick-actions", onTabChange });
+
+    await user.click(await screen.findByRole("button", { name: /run once/i }));
+    await waitFor(() =>
+      expect(dispatched(client, "action_approval_respond")).toHaveLength(1),
+    );
+    expect(onTabChange).not.toHaveBeenCalledWith("terminal");
+    expect(screen.getByRole("tab", { name: /quick actions/i })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("quick action trust badges refresh from store version updates without reload", async () => {
+    const client = createFakeClient();
+    renderHarness(client, { tab: "quick-actions" });
+    expect(await screen.findByText(/hash changed/i)).toBeInTheDocument();
+
+    const updated = quickActions();
+    updated.actions = updated.actions.map((action) =>
+      action.action_id === "act-changed"
+        ? { ...action, trust: "trusted" }
+        : action,
+    );
+    client.http.listQuickActions.mockResolvedValue(updated);
+    act(() => {
+      client.emit({
+        seq: 4,
+        stream_id: HOST,
+        event: { type: "quick_actions_updated", workspace_id: "ws-1" },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByText(/hash changed/i)).not.toBeInTheDocument(),
+    );
+    expect(screen.getAllByText(/trusted/i).length).toBeGreaterThan(0);
+  });
+
+  it("a cleaned workspace waits for checkpoints and views history without live diff requests", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    seed(client);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture("worktree", "cleaned"),
+    ]);
+    client.http.listCheckpoints.mockResolvedValue(checkpointList());
+    client.http.getDiff.mockResolvedValue(diffPage(null));
+    renderApp(client);
+
+    await waitFor(() =>
+      expect(client.http.listCheckpoints).toHaveBeenCalledWith("thread-1"),
+    );
+    await user.click(await screen.findByRole("button", { name: /review/i }));
+    await waitFor(() => expect(client.http.getDiff).toHaveBeenCalled());
+    expect(
+      client.http.getDiff.mock.calls.every(([, params]) =>
+        Boolean(params?.checkpoint_id),
+      ),
+    ).toBe(true);
+    expect(client.http.getDiff.mock.calls.at(-1)?.[1]).toEqual(
+      expect.objectContaining({
+        workspace_id: "ws-1",
+        checkpoint_id: "cp-latest",
+      }),
+    );
+
+    await chooseDropdownValue(user, /checkpoint/i, "cp-old");
+    await waitFor(() =>
+      expect(client.http.getDiff.mock.calls.at(-1)?.[1]).toEqual(
+        expect.objectContaining({ checkpoint_id: "cp-old" }),
+      ),
+    );
+    expect(
+      client.http.getDiff.mock.calls.some(
+        ([, params]) => !params?.checkpoint_id,
+      ),
+    ).toBe(false);
+  });
+
+  it("inactive workspaces with no checkpoints show a read-only notice and issue no diff calls", async () => {
+    for (const status of ["cleaned", "archived"] as const) {
+      const client = createFakeClient();
+      const mounted = renderHarness(client, {
+        tab: "diff",
+        workspace: workspaceFixture("worktree", status),
+        checkpoints: [],
+      });
+      expect(
+        (await screen.findAllByText(/no checkpoints|no historical|read.only/i))
+          .length,
+      ).toBeGreaterThan(0);
+      expect(client.http.getDiff).not.toHaveBeenCalled();
+      mounted.unmount();
+    }
+  });
+
+  it("conversation-only restore stays enabled on inactive, main and non-Git workspaces", async () => {
+    for (const workspace of [
+      workspaceFixture("worktree", "cleaned"),
+      workspaceFixture("worktree", "archived"),
+      workspaceFixture("main", "active"),
+      workspaceFixture("unknown", "active"),
+    ]) {
+      const client = createFakeClient();
+      const mounted = renderHarness(client, {
+        tab: "diff",
+        workspace,
+        checkpoints: [],
+      });
+      expect(
+        await screen.findByRole("button", { name: /conversation.only/i }),
+      ).toBeEnabled();
+      mounted.unmount();
+    }
+  });
+
+  it("switching checkpoint resets paging state and starts from the first page", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.http.getDiff
+      .mockResolvedValueOnce(diffPage(null))
+      .mockResolvedValueOnce(diffPage("2"));
+    const mounted = renderHarness(client, {
+      tab: "diff",
+      checkpoints: checkpointList(),
+    });
+
+    expect(await screen.findByText("src/a.ts")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /next page/i }));
+    await waitFor(() =>
+      expect(client.http.getDiff.mock.calls.at(-1)?.[1]).toEqual(
+        expect.objectContaining({ cursor: "2" }),
+      ),
+    );
+    act(() => {
+      client.emit({
+        seq: 2,
+        stream_id: HOST,
+        event: { type: "workspace_files_changed", workspace_id: "ws-1" },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByText(/diff was refreshed/i)).toBeInTheDocument(),
+    );
+
+    mounted.rerender(
+      harnessElement(client, {
+        tab: "diff",
+        checkpoints: checkpointList(),
+        checkpointId: "cp-latest",
+      }),
+    );
+    await waitFor(() =>
+      expect(client.http.getDiff.mock.calls.at(-1)?.[1]).toEqual(
+        expect.objectContaining({ checkpoint_id: "cp-latest" }),
+      ),
+    );
+    expect(client.http.getDiff.mock.calls.at(-1)?.[1]).not.toHaveProperty(
+      "cursor",
+    );
+    expect(screen.queryByText(/diff was refreshed/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /previous page/i }),
+    ).toBeDisabled();
+  });
+
+  it("the diff drawer confirms affected skipped files and repeats the restore", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.submit.mockImplementationOnce(async () => ({
+      confirmation_required: true,
+      affected_skipped_files: ["assets/big.bin", "notes/draft.txt"],
+      pre_rollback_checkpoint_id: null,
+      rolled_back_turn_ids: [],
+    }));
+    renderHarness(client, {
+      tab: "diff",
+      workspaceExclusive: true,
+      checkpoints: checkpointList(),
+    });
+
+    await user.click(screen.getByRole("button", { name: /^restore$/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("assets/big.bin");
+    expect(dialog).toHaveTextContent("notes/draft.txt");
+    expect(dialog).toHaveTextContent(/untouched|overwrite|undone/i);
+    await user.click(within(dialog).getByRole("button", { name: /confirm/i }));
+    await waitFor(() =>
+      expect(
+        dispatched(client, "checkpoint_restore").map(
+          (command) => command.confirm_skipped_files,
+        ),
+      ).toEqual([false, true]),
+    );
+  });
+
+  it("the timeline restore trigger confirms affected skipped files and repeats the restore", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.submit.mockImplementationOnce(async () => ({
+      confirmation_required: true,
+      affected_skipped_files: ["assets/big.bin"],
+      pre_rollback_checkpoint_id: null,
+      rolled_back_turn_ids: [],
+    }));
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            checkpoint_id: "cp-1",
+            user_message: { text: "restore prompt", attachments: [] },
+          }),
+        ]}
+        workspace={workspaceFixture()}
+        workspaceExclusive
+        onCommand={(command) => client.submit(command)}
+      />,
+    );
+
+    await user.click(
+      await screen.findByRole("button", { name: /restore checkpoint/i }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("assets/big.bin");
+    expect(dialog).toHaveTextContent(/untouched|overwrite|undone/i);
+    await user.click(
+      within(dialog).getByRole("button", { name: /confirm restore/i }),
+    );
+    await waitFor(() =>
+      expect(
+        dispatched(client, "checkpoint_restore").map(
+          (command) => command.confirm_skipped_files,
+        ),
+      ).toEqual([false, true]),
+    );
+  });
+
+  it("diff loading is deduplicated by the shared query cache", async () => {
+    const client = createFakeClient();
+    render(
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          threadId="thread-1"
+          workspace={workspaceFixture()}
+          tab="diff"
+          onCommand={(command) => client.submit(command)}
+        />
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          threadId="thread-1"
+          workspace={workspaceFixture()}
+          tab="diff"
+          onCommand={(command) => client.submit(command)}
+        />
+      </AppProviders>,
+    );
+    expect((await screen.findAllByText("src/a.ts")).length).toBeGreaterThan(1);
+    expect(client.http.getDiff).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed diff request renders a dismissible alert", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.http.getDiff.mockRejectedValue(new Error("diff RPC failed"));
+    renderHarness(client, { tab: "diff" });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/diff/i);
+    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("cleaning a dirty worktree offers Force clean and submits force true", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    let cleanAttempts = 0;
+    const onCommand = vi.fn(async (command: AnyRecord) => {
+      if (command.method === "workspace_clean") {
+        cleanAttempts += 1;
+        if (cleanAttempts === 1) {
+          return {
+            ok: false,
+            error: {
+              code: "DirtyWorktree",
+              message: "worktree has local changes",
+            },
+          };
+        }
+      }
+      return client.submit(command);
+    });
+    renderHarness(client, { tab: "diff", onCommand });
+
+    await user.click(screen.getByRole("button", { name: /^clean$/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(/force clean/i);
+    await user.click(
+      within(dialog).getByRole("button", { name: /force clean/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "workspace_clean")).toEqual([
+        expect.objectContaining({ force: true }),
+      ]),
+    );
+    expect(onCommand.mock.calls.map(([command]) => command.force)).toEqual([
+      false,
+      true,
+    ]);
+  });
+
+  it("diff file navigation shows recognizable filenames with full-path tooltips", async () => {
+    const client = createFakeClient();
+    renderHarness(client, { tab: "diff" });
+
+    const nav = await screen.findByRole("navigation", {
+      name: /changed files/i,
+    });
+    const entry = within(nav).getByRole("button", { name: /src\/a\.ts/i });
+    expect(entry).toHaveTextContent(/a\.ts/i);
+    expect(entry).toHaveAttribute("title", "src/a.ts");
+  });
+
+  it("patch lines live in a horizontally scrollable container", async () => {
+    const client = createFakeClient();
+    renderHarness(client, { tab: "diff" });
+
+    const line = await screen.findByText("new-a");
+    expect(line.closest(".overflow-x-auto")).not.toBeNull();
+  });
+
+  it("Merge and Clean are enabled only on an active isolated worktree", async () => {
+    const client = createFakeClient();
+    const mounted = renderHarness(client, { tab: "diff" });
+    expect(screen.getByRole("button", { name: /^merge$/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^clean$/i })).toBeEnabled();
+
+    mounted.rerender(
+      harnessElement(client, {
+        tab: "diff",
+        workspace: workspaceFixture("main", "active"),
+      }),
+    );
+    expect(screen.getByRole("button", { name: /^merge$/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^clean$/i })).toBeDisabled();
+
+    mounted.rerender(
+      harnessElement(client, {
+        tab: "diff",
+        workspace: workspaceFixture("unknown", "active"),
+      }),
+    );
+    expect(screen.getByRole("button", { name: /^merge$/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^clean$/i })).toBeDisabled();
+    expect(
+      (await screen.findAllByText(/not a git|git unavailable|non.git|no git/i))
+        .length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("file restoration requires an exclusive active worktree while conversation restore stays available", async () => {
+    const client = createFakeClient();
+    const mounted = renderHarness(client, {
+      tab: "diff",
+      workspaceExclusive: false,
+    });
+    expect(
+      screen.getByRole("button", { name: /restore files/i }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: /conversation.only/i }),
+    ).toBeEnabled();
+
+    mounted.rerender(
+      harnessElement(client, { tab: "diff", workspaceExclusive: true }),
+    );
+    expect(screen.getByRole("button", { name: /^restore$/i })).toBeEnabled();
+  });
+
+  it("unsupported paginated diffs and non-Git responses show explicit notices", async () => {
+    const gatedClient = createFakeClient();
+    const gated = descriptor();
+    gated.capabilities.supports_paginated_diff = false;
+    gatedClient.store.setHostDescriptor(HOST, gated);
+    const mounted = renderHarness(gatedClient, { tab: "diff" });
+    expect(
+      (
+        await screen.findAllByText(
+          /paginated diff|diff.*(unavailable|not supported)|cannot.*diff/i,
+        )
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(gatedClient.http.getDiff).not.toHaveBeenCalled();
+    mounted.unmount();
+
+    const noGit = createFakeClient();
+    noGit.http.getDiff.mockRejectedValue({
+      error: { code: "GitUnavailable", message: "git unavailable" },
+    });
+    renderHarness(noGit, { tab: "diff" });
+    expect(
+      (await screen.findAllByText(/git.*unavailable|not a git|non.git/i))
+        .length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("a failed quick action command surfaces a dismissible alert", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    client.submit.mockImplementationOnce(async () => {
+      throw new Error("quick action RPC failed");
+    });
+    renderHarness(client, { tab: "quick-actions" });
+
+    await user.click(
+      await screen.findByRole("button", { name: /^run tests$/i }),
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/quick action RPC failed/i);
+    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("a failed diff command surfaces a dismissible alert", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    renderHarness(client, {
+      tab: "diff",
+      onCommand: async () => {
+        throw new Error("workspace merge RPC failed");
+      },
+    });
+
+    await user.click(screen.getByRole("button", { name: /^merge$/i }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/workspace merge RPC failed/i);
+    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
     );
   });
 });

@@ -8,6 +8,7 @@ import type {
   Project,
   ServerEvent,
   Thread,
+  ThreadStatus,
   ThreadSubscribeResult,
   ToolCallProgress,
   Turn,
@@ -16,7 +17,8 @@ import type {
 } from "@braid/protocol-ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpClient } from "../src/http-client";
-import { projectKeys, threadKeys, turnKeys } from "../src/queries";
+import { PtyClient } from "../src/pty-client";
+import { diffKeys, projectKeys, threadKeys, turnKeys } from "../src/queries";
 import {
   RpcClient,
   type RpcClientOptions,
@@ -2064,5 +2066,262 @@ describe("client runtime extension", () => {
     } finally {
       globals.WebSocket = original;
     }
+  });
+
+  // AC-001: terminal keyboard input leaves the socket as a single binary frame.
+  type FrameKind = "string" | "uint8array" | "arraybuffer" | "blob" | "other";
+
+  async function describeFrame(
+    value: unknown,
+  ): Promise<{ kind: FrameKind; bytes: number[] }> {
+    if (typeof value === "string") {
+      return { kind: "string", bytes: [] };
+    }
+    if (value instanceof Uint8Array) {
+      return { kind: "uint8array", bytes: Array.from(value) };
+    }
+    if (value instanceof ArrayBuffer) {
+      return {
+        kind: "arraybuffer",
+        bytes: Array.from(new Uint8Array(value)),
+      };
+    }
+    if (typeof Blob !== "undefined" && value instanceof Blob) {
+      return {
+        kind: "blob",
+        bytes: Array.from(new Uint8Array(await value.arrayBuffer())),
+      };
+    }
+    return { kind: "other", bytes: [] };
+  }
+
+  it("pty_send_input_encodes_text_as_one_binary_frame", async () => {
+    const globals = globalThis as unknown as { WebSocket?: unknown };
+    const original = globals.WebSocket;
+    FakePtyWebSocket.instances.length = 0;
+    globals.WebSocket = FakePtyWebSocket;
+    try {
+      const client = new PtyClient({
+        url: "wss://host.example/ws/pty/s1",
+        sessionId: "s1",
+      });
+      const socket = FakePtyWebSocket.instances[0];
+      const text = "echo hello";
+      client.sendInput(text);
+
+      expect(socket?.sent).toHaveLength(1);
+      const frame = await describeFrame(socket?.sent[0]);
+      expect(
+        frame.kind,
+        "input frame must be binary, never a text frame",
+      ).not.toBe("string");
+      expect(frame.kind, "input frame must carry bytes").not.toBe("other");
+      expect(frame.bytes).toEqual(Array.from(new TextEncoder().encode(text)));
+    } finally {
+      globals.WebSocket = original;
+    }
+  });
+
+  it("pty_send_input_ignores_empty_string_and_empty_typed_array", () => {
+    const globals = globalThis as unknown as { WebSocket?: unknown };
+    const original = globals.WebSocket;
+    FakePtyWebSocket.instances.length = 0;
+    globals.WebSocket = FakePtyWebSocket;
+    try {
+      const client = new PtyClient({
+        url: "wss://host.example/ws/pty/s1",
+        sessionId: "s1",
+      });
+      const socket = FakePtyWebSocket.instances[0];
+      client.sendInput("");
+      client.sendInput(new Uint8Array(0));
+      client.sendInput(new ArrayBuffer(0));
+      expect(socket?.sent ?? []).toHaveLength(0);
+    } finally {
+      globals.WebSocket = original;
+    }
+  });
+
+  it("pty_send_input_forwards_binary_payloads_as_binary_frames", async () => {
+    const globals = globalThis as unknown as { WebSocket?: unknown };
+    const original = globals.WebSocket;
+    FakePtyWebSocket.instances.length = 0;
+    globals.WebSocket = FakePtyWebSocket;
+    try {
+      const client = new PtyClient({
+        url: "wss://host.example/ws/pty/s1",
+        sessionId: "s1",
+      });
+      const socket = FakePtyWebSocket.instances[0];
+      const view = new Uint8Array([0x00, 0xff, 0x41]);
+      const buffer = new Uint8Array([1, 2, 3]).buffer;
+      client.sendInput(view);
+      client.sendInput(buffer);
+
+      expect(socket?.sent).toHaveLength(2);
+      const first = await describeFrame(socket?.sent[0]);
+      expect(first.kind).not.toBe("string");
+      expect(first.bytes).toEqual([0, 255, 65]);
+      const second = await describeFrame(socket?.sent[1]);
+      expect(second.kind).not.toBe("string");
+      expect(second.bytes).toEqual([1, 2, 3]);
+    } finally {
+      globals.WebSocket = original;
+    }
+  });
+
+  // AC-006: an uploaded attachment is visible in the thread slice immediately.
+  it("store_add_attachment_is_immediate_and_host_thread_scoped", () => {
+    const store = createBraidStore();
+    const extended = store as BraidStoreApi & {
+      addAttachment?: (
+        hostId: string,
+        threadId: string,
+        attachment: AttachmentInfo,
+      ) => void;
+    };
+    if (typeof extended.addAttachment !== "function") {
+      throw new Error("store.addAttachment is not implemented");
+    }
+    const notifications: number[] = [];
+    const unsubscribe = store.subscribe(() => {
+      notifications.push(1);
+    });
+    const attachment = attachmentFixture("att-1", "t1");
+    extended.addAttachment("hostA", "t1", attachment);
+
+    expect(notifications.length).toBeGreaterThan(0);
+    expect(hostState(store, "hostA")?.attachmentsByThread.t1).toEqual([
+      attachment,
+    ]);
+    expect(hostState(store, "hostA")?.attachmentsByThread.t2 ?? []).toEqual([]);
+    expect(hostState(store, "hostB")?.attachmentsByThread.t1 ?? []).toEqual([]);
+    unsubscribe();
+  });
+
+  // AC-006: checkpoint_created backfills the matching turn without losing fields.
+  it("store_checkpoint_created_backfills_matching_turn", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "turn_started",
+        turn: {
+          ...turn("turn-1", "t1", 1, "running"),
+          user_message: { text: "keep me", attachments: [] },
+        },
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", {
+        type: "checkpoint_created",
+        checkpoint: checkpointFixture("cp-1", "t1"),
+      }),
+    );
+
+    const saved = hostState(store)?.turnsByThread.t1?.[0];
+    expect(saved?.checkpoint_id).toBe("cp-1");
+    expect(saved?.user_message.text).toBe("keep me");
+    expect(saved?.ordinal).toBe(1);
+    expect(saved?.turn_id).toBe("turn-1");
+    expect(
+      hostState(store)?.checkpointsByThread.t1?.checkpoints.map(
+        (item) => item.checkpoint_id,
+      ),
+    ).toContain("cp-1");
+  });
+
+  // AC-006: terminal turn events return the thread badge to idle without seq loss.
+  it("store_terminal_turn_events_sync_thread_status_and_keep_watermark", () => {
+    const cases: Array<{
+      label: string;
+      status: TurnStatus;
+      allowed: ThreadStatus[];
+    }> = [
+      { label: "completed", status: "completed", allowed: ["idle"] },
+      { label: "failed", status: "failed", allowed: ["idle", "error"] },
+      {
+        label: "cancelled",
+        status: "cancelled",
+        allowed: ["idle", "interrupted"],
+      },
+    ];
+    for (const { label, status, allowed } of cases) {
+      const store = createBraidStore();
+      store.applyEvent(
+        "hostA",
+        envelope(1, "t1", {
+          type: "thread_created",
+          thread: { ...thread("t1"), status: "working" },
+        }),
+      );
+      store.applyEvent(
+        "hostA",
+        envelope(2, "t1", {
+          type: "thread_updated",
+          thread: { ...thread("t1"), status: "waiting_approval" },
+        }),
+      );
+      expect(
+        hostState(store)?.threads.find((item) => item.thread_id === "t1")
+          ?.status,
+        label,
+      ).toBe("waiting_approval");
+
+      store.applyEvent(
+        "hostA",
+        envelope(3, "t1", {
+          type: status === "completed" ? "turn_completed" : "turn_updated",
+          turn: turn("turn-1", "t1", 1, status),
+        }),
+      );
+      const current = hostState(store)?.threads.find(
+        (item) => item.thread_id === "t1",
+      )?.status;
+      expect(allowed, label).toContain(current);
+      expect(hostState(store)?.lastSeqByThread.t1, label).toBe(3);
+    }
+  });
+
+  // AC-010: diff keys encode every query parameter behind a stable prefix.
+  it("diff_keys_list_separates_parameters_and_preserves_prefix", () => {
+    const keyOf = (
+      params: Parameters<typeof diffKeys.list>[3] = {},
+    ): unknown[] =>
+      (
+        diffKeys.list("hostA", "p1", "ws1", params) as {
+          queryKey: unknown[];
+        }
+      ).queryKey;
+
+    const base = keyOf();
+    expect(base.slice(0, 5)).toEqual(["hostA", "diff", "list", "p1", "ws1"]);
+    const prefix = diffKeys.all("hostA", "p1", "ws1") as unknown[];
+    expect(base.slice(0, prefix.length)).toEqual(prefix);
+
+    const variants = [
+      keyOf({ checkpoint_id: "cp1" }),
+      keyOf({ base_ref: "HEAD~1" }),
+      keyOf({ file_path: "src/a.ts" }),
+      keyOf({ limit: 20 }),
+      keyOf({ cursor: "5" }),
+      keyOf({ checkpoint_id: "cp1", limit: 20 }),
+    ];
+    for (const [index, variant] of variants.entries()) {
+      expect(variant.slice(0, 5), `variant ${index} keeps the prefix`).toEqual(
+        base.slice(0, 5),
+      );
+    }
+    const all = [base, ...variants];
+    for (let i = 0; i < all.length; i++) {
+      for (let j = i + 1; j < all.length; j++) {
+        expect(all[j], `keys ${i} and ${j} must differ`).not.toEqual(all[i]);
+      }
+    }
+    expect(
+      keyOf({ limit: undefined }),
+      "explicitly omitted limit must not equal a real limit",
+    ).not.toEqual(keyOf({ limit: 20 }));
   });
 });

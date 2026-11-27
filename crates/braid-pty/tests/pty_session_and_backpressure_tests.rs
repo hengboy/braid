@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use braid_core::ports::{PortError, QuickActionRunnerPort, QuickActionSpawnRequest};
@@ -649,4 +651,79 @@ async fn spawn_action_returns_a_listed_session_that_frees_its_slot_on_exit() {
         }
         sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+// AC-001: terminating a Unix session must kill the whole child process group, not just the shell.
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_a_session_terminates_its_background_grandchild() {
+    let root = temp_root("process-group");
+    let workspace = "ws-process-group";
+    let manager = PtyManager::new(config(8, long_retention(), 32));
+    let created = manager
+        .create_session(workspace, &root, 80, 24)
+        .await
+        .expect("create session with a background grandchild");
+    let pid_file = root.join("grandchild.pid");
+    manager
+        .write_input(
+            &created.session_id,
+            format!("(sleep 45 & echo $! > '{}')\n", pid_file.display()).as_bytes(),
+        )
+        .await
+        .expect("start the background grandchild");
+
+    let pid_deadline = Instant::now() + Duration::from_secs(5);
+    let pid: i32 = loop {
+        if let Ok(contents) = std::fs::read_to_string(&pid_file)
+            && let Ok(candidate) = contents.trim().parse::<i32>()
+            && candidate > 0
+        {
+            break candidate;
+        }
+        assert!(
+            Instant::now() < pid_deadline,
+            "the shell must publish its grandchild pid within 5s"
+        );
+        sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        process_alive(pid),
+        "grandchild {pid} must be alive before the session is closed"
+    );
+
+    manager
+        .close_session(&created.session_id)
+        .await
+        .expect("close session");
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while process_alive(pid) {
+        if Instant::now() >= exit_deadline {
+            let _ = Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            panic!("grandchild {pid} survived session close beyond the bounded wait");
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        pty_code(manager.close_session(&created.session_id).await),
+        ErrorCode::NotFound,
+        "closing an already closed session stays idempotent"
+    );
 }

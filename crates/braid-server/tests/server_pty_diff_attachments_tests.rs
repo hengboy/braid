@@ -1918,16 +1918,23 @@ cwd = "."
     );
 
     let (status, sessions) = pty_sessions(&rig, &quota_workspace).await;
-    assert_eq!(status, StatusCode::OK);
-    let running = sessions["sessions"].as_array().map(Vec::len).unwrap_or(0);
-    for index in running..MAX_PTY_SESSIONS {
+    assert_eq!(status, StatusCode::OK, "{sessions}");
+    // Fill the running quota through the public endpoint. The workspace listing also retains
+    // Quick Action replays, so probe the endpoint instead of counting the listing.
+    let mut created = 0;
+    loop {
         let (status, body) = create_pty(
             &rig,
             &quota_workspace,
             json!({ "workspace_id": quota_workspace }),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "fill quota {index}: {body}");
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            break;
+        }
+        assert_eq!(status, StatusCode::OK, "fill quota {created}: {body}");
+        created += 1;
+        assert!(created <= MAX_PTY_SESSIONS, "quota must be enforced");
     }
     let over_quota = rpc
         .call_frame(
@@ -1951,6 +1958,129 @@ cwd = "."
             .contains("quick_actions_updated"))
             .await,
         "a failed run must not broadcast QuickActionsUpdated"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-001: every retained terminal bound to a workspace is listed, including Quick Action
+// sessions, while another workspace's terminal and an explicitly closed session stay hidden.
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_pty_listing_includes_quick_actions_and_excludes_foreign_and_closed() {
+    let repo = GitRepo::init("pty-listing");
+    repo.write(
+        ".braid/config.toml",
+        r#"
+[[quick_actions]]
+action_id = "lingerer"
+command = "sleep"
+args = ["30"]
+cwd = "."
+"#,
+    );
+    repo.commit("declare quick action");
+    let rig = new_rig(&repo.root, MockTurnScript::default()).await;
+    patch_auto_worktree(&rig, true).await;
+    let (thread_id, workspace_id) = create_thread(
+        &rig.storage,
+        &rig.runtime,
+        &rig.project_id,
+        "listing-owner",
+        Some(WorkspaceMode::Worktree),
+    )
+    .await;
+    let (_, foreign_workspace) = create_thread(
+        &rig.storage,
+        &rig.runtime,
+        &rig.project_id,
+        "listing-foreign",
+        Some(WorkspaceMode::Worktree),
+    )
+    .await;
+
+    let mut rpc = rpc_connect(&rig).await;
+    let pending = rpc
+        .call_frame(
+            1,
+            "quick_action_run",
+            json!({
+                "project_id": rig.project_id,
+                "workspace_id": workspace_id,
+                "thread_id": thread_id,
+                "action_id": "lingerer",
+            }),
+        )
+        .await;
+    assert!(
+        pending.to_string().contains("approval_required"),
+        "an untrusted action needs approval: {pending}"
+    );
+    let approval_id = pending["result"]["approval"]["approval_id"]
+        .as_str()
+        .or_else(|| pending["result"]["approval_id"].as_str())
+        .expect("approval id")
+        .to_owned();
+    let approved = rpc
+        .call_frame(
+            2,
+            "action_approval_respond",
+            json!({ "approval_id": approval_id, "outcome": "allow_once" }),
+        )
+        .await;
+    assert!(approved.get("error").is_none(), "{approved}");
+    let quick_action_id = approved["result"]["pty_session_id"]
+        .as_str()
+        .expect("quick action pty session id")
+        .to_owned();
+
+    let (status, body) =
+        create_pty(&rig, &workspace_id, json!({ "workspace_id": workspace_id })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let interactive_id = body["session_id"].as_str().expect("session id").to_owned();
+    let (status, foreign) = create_pty(
+        &rig,
+        &foreign_workspace,
+        json!({ "workspace_id": foreign_workspace }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{foreign}");
+    let foreign_id = foreign["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let (status, listing) = pty_sessions(&rig, &workspace_id).await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    let ids: Vec<&str> = listing["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .filter_map(|session| session["session_id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&quick_action_id.as_str()),
+        "a Quick Action terminal must appear in the workspace PTY listing: {listing}"
+    );
+    assert!(
+        ids.contains(&interactive_id.as_str()),
+        "the interactive terminal must appear too: {listing}"
+    );
+    assert!(
+        !ids.contains(&foreign_id.as_str()),
+        "another workspace's terminal must not leak into the listing: {listing}"
+    );
+
+    assert_eq!(delete_pty(&rig, &quick_action_id).await, StatusCode::OK);
+    let (_, after_close) = pty_sessions(&rig, &workspace_id).await;
+    let remaining: Vec<&str> = after_close["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .filter_map(|session| session["session_id"].as_str())
+        .collect();
+    assert!(
+        !remaining.contains(&quick_action_id.as_str()),
+        "a closed Quick Action session must leave the listing: {after_close}"
     );
     rig.handle.shutdown().await;
 }

@@ -119,6 +119,12 @@ export type BraidStoreApi = StoreApi<BraidState> & {
    * in this session or they already carry a committed sequence watermark.
    */
   setThreads(hostId: HostId, projectId: string, threads: Thread[]): void;
+  /** Appends or replaces one uploaded attachment in its thread slice. */
+  addAttachment(
+    hostId: HostId,
+    threadId: string,
+    attachment: AttachmentInfo,
+  ): void;
   applyEvent(hostId: HostId, envelope: EventEnvelope): void;
   applySnapshot(
     hostId: HostId,
@@ -377,6 +383,43 @@ function withThread(host: HostState, thread: Thread): HostState {
   };
 }
 
+/**
+ * Updates only the thread row's status, leaving its committed sequence
+ * watermark and every other field intact.
+ */
+function withThreadStatus(
+  host: HostState,
+  threadId: string,
+  status: Thread["status"],
+): HostState {
+  if (!host.threads.some((thread) => thread.thread_id === threadId)) {
+    return host;
+  }
+  return {
+    ...host,
+    threads: host.threads.map((thread) =>
+      thread.thread_id === threadId ? { ...thread, status } : thread,
+    ),
+  };
+}
+
+/** Thread status a finished turn leaves behind, or `null` while it still runs. */
+function threadStatusForTurn(
+  turnStatus: Turn["status"],
+): Thread["status"] | null {
+  switch (turnStatus) {
+    case "completed":
+      return "idle";
+    case "failed":
+      return "error";
+    case "cancelled":
+    case "interrupted":
+      return "interrupted";
+    default:
+      return null;
+  }
+}
+
 /** Picks the surviving row for a thread id present in the store and a snapshot. */
 function preferNewerThread(current: Thread, incoming: Thread): Thread {
   if (incoming.last_event_seq !== current.last_event_seq) {
@@ -624,8 +667,22 @@ function withCheckpoint(
 ): HostState {
   const threadId = normalizeThreadKey(checkpoint.thread_id);
   const current = host.checkpointsByThread[threadId];
+  const turns = host.turnsByThread[threadId] ?? [];
+  const turnsByThread = turns.some(
+    (turn) => turn.turn_id === checkpoint.turn_id,
+  )
+    ? {
+        ...host.turnsByThread,
+        [threadId]: turns.map((turn) =>
+          turn.turn_id === checkpoint.turn_id
+            ? { ...turn, checkpoint_id: checkpoint.checkpoint_id }
+            : turn,
+        ),
+      }
+    : host.turnsByThread;
   return {
     ...host,
+    turnsByThread,
     checkpointsByThread: {
       ...host.checkpointsByThread,
       [threadId]: {
@@ -823,9 +880,13 @@ function reduceEvent(
     case "turn_completed": {
       const threadId = normalizeThreadKey(event.turn.thread_id);
       const next = syncTurnCollections(applied, threadId, event.turn);
-      return TERMINAL_TURN_STATUSES.has(event.turn.status)
-        ? withoutHotSnapshot(next, threadId)
+      const terminalStatus = threadStatusForTurn(event.turn.status);
+      const synced = terminalStatus
+        ? withThreadStatus(next, threadId, terminalStatus)
         : next;
+      return TERMINAL_TURN_STATUSES.has(event.turn.status)
+        ? withoutHotSnapshot(synced, threadId)
+        : synced;
     }
     case "turn_interrupted": {
       const threadId = normalizeThreadKey(event.thread_id);
@@ -836,7 +897,10 @@ function reduceEvent(
             status: "interrupted",
           })
         : applied;
-      return withoutHotSnapshot(next, threadId);
+      return withoutHotSnapshot(
+        withThreadStatus(next, threadId, "interrupted"),
+        threadId,
+      );
     }
     case "turn_hot_snapshot":
       return {
@@ -1067,6 +1131,20 @@ export function createBraidStore(): BraidStoreApi {
           (threadId) => created?.has(threadId) ?? false,
         ),
       );
+    },
+    addAttachment(hostId, threadId, attachment) {
+      const key = normalizeThreadKey(threadId);
+      updateHost(hostId, (host) => ({
+        ...host,
+        attachmentsByThread: {
+          ...host.attachmentsByThread,
+          [key]: upsertById(
+            host.attachmentsByThread[key] ?? [],
+            attachment,
+            (item) => item.attachment_id,
+          ),
+        },
+      }));
     },
     applyEvent(hostId, envelope) {
       const changed = updateHost(hostId, (host) => reduceEvent(host, envelope));

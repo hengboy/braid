@@ -15,7 +15,7 @@ use braid_protocol::domain::{
     ServerEvent, Thread, Turn,
 };
 use braid_protocol::rpc::EventEnvelope;
-use sqlx::{Row, Sqlite};
+use sqlx::{AssertSqlSafe, Row, Sqlite};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
 
@@ -29,7 +29,7 @@ use crate::runtime::RuntimeSink;
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
-use crate::storage::Storage;
+use crate::storage::{Storage, THREAD_COLUMNS, thread_from_row};
 
 /// Depth of the channel between an adapter and its forwarding task.
 const EVENT_CHANNEL_DEPTH: usize = 1024;
@@ -354,16 +354,17 @@ impl ActiveRunSupervisor {
                 now,
             )
             .await?;
-            mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
+            let update = mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
             let stream_id = thread_stream_id(&thread_id);
             published.push((
-                thread_id,
+                thread_id.clone(),
                 EventEnvelope {
                     seq,
-                    stream_id,
+                    stream_id: stream_id.clone(),
                     event,
                 },
             ));
+            published.push((thread_id, update));
             turns_interrupted += 1;
         }
 
@@ -419,16 +420,17 @@ impl ActiveRunSupervisor {
                 now,
             )
             .await?;
-            mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
+            let update = mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
             let stream_id = thread_stream_id(&thread_id);
             published.push((
-                thread_id,
+                thread_id.clone(),
                 EventEnvelope {
                     seq,
-                    stream_id,
+                    stream_id: stream_id.clone(),
                     event,
                 },
             ));
+            published.push((thread_id, update));
             approvals_cancelled += 1;
         }
 
@@ -493,12 +495,13 @@ async fn insert_event(
     Ok(result.last_insert_rowid())
 }
 
+/// Mark a thread interrupted and return the committed status event for the same transaction.
 async fn mark_thread_interrupted(
     transaction: &mut sqlx::Transaction<'_, Sqlite>,
     thread_id: &str,
     seq: i64,
     now: i64,
-) -> Result<(), CoreError> {
+) -> Result<EventEnvelope, CoreError> {
     sqlx::query(
         "UPDATE proj_threads SET status = 'interrupted', queue_held = 1, \
          last_event_seq = ?, updated_at = ? WHERE thread_id = ?",
@@ -508,7 +511,28 @@ async fn mark_thread_interrupted(
     .bind(thread_id)
     .execute(&mut **transaction)
     .await?;
-    Ok(())
+    // The interrupted row travels with the same transaction as the turn that ended, so a client
+    // subscribing from its committed sequence observes the new status without a refetch.
+    let sql = format!("SELECT {THREAD_COLUMNS} FROM proj_threads WHERE thread_id = ?");
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .bind(thread_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .ok_or(CoreError::NotFound)?;
+    let event = ServerEvent::ThreadUpdated {
+        thread: thread_from_row(&row)?,
+    };
+    let update_seq = insert_event(transaction, thread_id, "thread_updated", &event, now).await?;
+    sqlx::query("UPDATE proj_threads SET last_event_seq = ? WHERE thread_id = ?")
+        .bind(update_seq)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(EventEnvelope {
+        seq: update_seq,
+        stream_id: thread_stream_id(thread_id),
+        event,
+    })
 }
 
 fn decode_wire<T: serde::de::DeserializeOwned>(raw: String) -> Result<T, CoreError> {

@@ -187,16 +187,17 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             .max(1),
         ..PtyManagerConfig::default()
     }));
+    let watcher = Arc::new(WorkspaceWatcher::new(WorkspaceWatcherConfig {
+        max_watchers: usize::try_from(config.max_watchers)
+            .unwrap_or(usize::MAX)
+            .max(1),
+    }));
     let ports = RuntimePorts {
         git: Arc::new(GitWorkspace::new(GitWorkspaceConfig {
             worktrees_root: config.worktrees_directory.clone(),
             previous_worktrees_roots: config.previous_worktrees_directories.clone(),
         })),
-        watcher: Arc::new(WorkspaceWatcher::new(WorkspaceWatcherConfig {
-            max_watchers: usize::try_from(config.max_watchers)
-                .unwrap_or(usize::MAX)
-                .max(1),
-        })),
+        watcher: watcher.clone(),
         quick_action: pty.clone(),
     };
 
@@ -225,6 +226,38 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         .await
         .context("reconcile turns that survived a crash")?;
 
+    // A disk edit reaches the workbench as a transient workspace event on every thread bound to
+    // the changed workspace. The bridge stops with the host, before the runtime it publishes to.
+    let bridge = {
+        let storage = storage.clone();
+        let bus = runtime.bus();
+        let mut changes = watcher.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match changes.recv().await {
+                    Ok(change) => {
+                        match storage
+                            .list_thread_ids_by_workspace(&change.workspace_id)
+                            .await
+                        {
+                            Ok(thread_ids) => bus
+                                .publish_workspace_files_changed(&change.workspace_id, &thread_ids),
+                            Err(error) => tracing::debug!(
+                                %error,
+                                workspace_id = %change.workspace_id,
+                                "resolving the threads bound to a changed workspace failed"
+                            ),
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "workspace change notifications lagged");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+    };
+
     let state = ServerState::with_collaborators(
         storage,
         tokens,
@@ -235,7 +268,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         identity,
         listener,
         ServerCollaborators {
-            pty,
+            pty: pty.clone(),
             diff: GitDiffService::new(),
             ports,
             trust_store_path,
@@ -253,7 +286,9 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     }
 
     wait_for_shutdown().await;
+    bridge.abort();
     server.shutdown().await;
+    pty.shutdown().await;
     runtime.shutdown().await;
     Ok(())
 }

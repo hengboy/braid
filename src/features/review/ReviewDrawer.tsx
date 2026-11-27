@@ -1,6 +1,7 @@
 import type { MakePtySocket } from "@braid/client-runtime";
-import type { Workspace } from "@braid/protocol-ts";
-import { useState } from "react";
+import type { CheckpointRecord, Workspace } from "@braid/protocol-ts";
+import { useCallback, useState } from "react";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
   DiffViewer,
@@ -20,6 +21,10 @@ export type ReviewDrawerProps = {
   workspace: Workspace;
   tab: ReviewTab | string;
   checkpointId?: string | null;
+  /** Whether this thread solely owns an active isolated worktree. */
+  workspaceExclusive?: boolean;
+  /** Thread checkpoints, newest last, shared by the diff and restore tabs. */
+  checkpoints?: CheckpointRecord[];
   makeSocket?: MakePtySocket;
   onTabChange?: (tab: ReviewTab) => void;
   onCommand?: (command: Record<string, unknown>) => unknown;
@@ -56,6 +61,8 @@ export function ReviewDrawer({
   workspace,
   tab,
   checkpointId = null,
+  workspaceExclusive = true,
+  checkpoints = [],
   makeSocket,
   onTabChange,
   onCommand,
@@ -63,8 +70,23 @@ export function ReviewDrawer({
   const [view, setView] = useState<DiffViewSettings>(() =>
     readDiffView(client),
   );
-  const [terminalSessionId, setTerminalSessionId] = useState<string | null>(
-    null,
+  // A session belongs to one workspace and thread, so a switch must not carry
+  // the previous target id into the new pane.
+  const sessionScope = `${threadId}|${workspace.workspace_id}`;
+  const [terminalSelection, setTerminalSelection] = useState<{
+    scope: string;
+    id: string | null;
+  }>({ scope: sessionScope, id: null });
+  const terminalSessionId =
+    terminalSelection.scope === sessionScope ? terminalSelection.id : null;
+  const [banner, setBanner] = useState<{
+    scope: string;
+    message: string | null;
+  }>({ scope: sessionScope, message: null });
+  const bannerMessage = banner.scope === sessionScope ? banner.message : null;
+  const reportError = useCallback(
+    (message: string) => setBanner({ scope: sessionScope, message }),
+    [sessionScope],
   );
   const activeTab = normalizeTab(tab);
 
@@ -79,16 +101,35 @@ export function ReviewDrawer({
 
   const openTerminal = (sessionId?: string | null) => {
     if (sessionId) {
-      setTerminalSessionId(sessionId);
+      setTerminalSelection({ scope: sessionScope, id: sessionId });
     }
     onTabChange?.("terminal");
   };
+
+  // A fresh interactive terminal must not inherit a Quick Action's session.
+  const clearTerminalSession = () =>
+    setTerminalSelection({ scope: sessionScope, id: null });
 
   return (
     <section
       aria-label="Review drawer"
       className="flex h-full min-h-0 flex-col border-l border-border bg-surface/60"
     >
+      {bannerMessage ? (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 border-b border-danger/60 bg-danger-surface px-2 py-1 text-xs text-danger"
+        >
+          <span className="min-w-0 truncate">{bannerMessage}</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setBanner({ scope: sessionScope, message: null })}
+          >
+            Dismiss
+          </Button>
+        </div>
+      ) : null}
       <div
         role="tablist"
         aria-label="Review tabs"
@@ -124,6 +165,9 @@ export function ReviewDrawer({
           view={view}
           onViewChange={changeView}
           onCommand={onCommand}
+          checkpoints={checkpoints}
+          workspaceExclusive={workspaceExclusive}
+          onError={reportError}
         />
       ) : null}
 
@@ -134,6 +178,7 @@ export function ReviewDrawer({
           ptySessionId={terminalSessionId}
           makeSocket={makeSocket}
           active
+          onClearSession={clearTerminalSession}
         />
       ) : null}
 
@@ -144,6 +189,7 @@ export function ReviewDrawer({
           workspace={workspace}
           onCommand={onCommand}
           onOpenTerminal={openTerminal}
+          onError={reportError}
         />
       ) : null}
     </section>

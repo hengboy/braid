@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use braid_core::HostConfig;
 use braid_core::ports::SecretStore;
@@ -11,9 +11,10 @@ use braid_desktop_lib::{
     secret, start_local_host, start_local_host_with_secret_store,
 };
 use braid_protocol::host::HostKind;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header;
@@ -600,5 +601,198 @@ async fn desktop_l4_wiring_and_pty_aware_exit_guard() {
     assert!(
         tokio::net::TcpStream::connect(addr.as_str()).await.is_err(),
         "confirmed shutdown must release the listener and all watchers"
+    );
+}
+
+type DesktopWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn rpc_call(
+    stream: &mut DesktopWs,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    stream
+        .send(WsMessage::Text(request.to_string().into()))
+        .await
+        .expect("send rpc frame");
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("rpc response")
+            .expect("socket open")
+            .expect("frame ok");
+        let text = match frame {
+            WsMessage::Text(text) => text.to_string(),
+            WsMessage::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            _ => continue,
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json frame");
+        if value.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+            assert!(value.get("error").is_none(), "rpc error: {value}");
+            return value
+                .get("result")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+        }
+    }
+}
+
+// AC-011: the descriptor captured by embedded startup advertises the configured attachment
+// ceiling rather than the hardcoded default.
+#[tokio::test]
+async fn configured_attachment_ceiling_reaches_desktop_descriptor() {
+    let home = isolated_braid_home();
+    std::fs::write(
+        HostConfig::path_in(home.path()),
+        "display_name = \"Ceiling Host\"\nmax_attachment_bytes = 2097152\n",
+    )
+    .expect("write config");
+    let handle = start_local_host(home.path().to_path_buf()).expect("embedded host starts");
+    let descriptor = handle.descriptor();
+    assert_eq!(
+        descriptor.capabilities.max_attachment_bytes,
+        2 * 1024 * 1024,
+        "the captured startup descriptor must carry the configured ceiling: {descriptor:?}"
+    );
+    handle.shutdown().await;
+}
+
+// AC-005: a disk edit in a watched workspace reaches a subscribed desktop thread, and shutdown
+// stops the bridge so later edits publish nothing more.
+#[tokio::test]
+async fn embedded_host_bridges_watcher_to_thread_stream_and_stops_on_shutdown() {
+    let repo = tempfile::tempdir().expect("temp git repo");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main", "."])
+        .current_dir(repo.path())
+        .output()
+        .expect("git init");
+    assert!(
+        init.status.success(),
+        "git init must succeed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let home = isolated_braid_home();
+    let store: Arc<dyn SecretStore> = Arc::new(secret::mock_store().expect("mock store"));
+    let handle = start_local_host_with_secret_store(home.path().to_path_buf(), store)
+        .expect("embedded host starts");
+    let endpoint = handle.endpoint();
+
+    let (status, body) = desktop_http(
+        &endpoint,
+        "POST",
+        "/api/projects",
+        Some(
+            serde_json::json!({
+                "name": "desktop-watcher",
+                "root_path": repo.path().to_string_lossy(),
+                "default_branch": "main",
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert!(status.contains("200 OK"), "create project: {status} {body}");
+    let project: serde_json::Value = serde_json::from_str(body.trim()).expect("project json");
+    let project_id = project["project_id"].as_str().expect("project id");
+
+    let (mut stream, _) = connect_ws(&endpoint, "tauri://localhost")
+        .await
+        .expect("rpc upgrade");
+    let thread = rpc_call(
+        &mut stream,
+        1,
+        "thread.create",
+        serde_json::json!({
+            "project_id": project_id,
+            "title": "desktop-watcher",
+            "provider": "codex",
+            "model": "model-a",
+            "reasoning_effort": null,
+            "permission_mode": "supervised",
+            "interaction_mode": "normal",
+        }),
+    )
+    .await;
+    let thread_id = thread["data"]["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let snapshot = rpc_call(
+        &mut stream,
+        2,
+        "thread.subscribe",
+        serde_json::json!({ "thread_id": thread_id, "last_seq": 0 }),
+    )
+    .await;
+    let workspace_id = snapshot["thread"]["workspace_id"]
+        .as_str()
+        .expect("workspace id")
+        .to_owned();
+
+    std::fs::write(repo.path().join("watched.txt"), "changed\n").expect("write watched file");
+
+    let mut saw_change = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let frame = match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => text.to_string(),
+            Ok(Some(Ok(WsMessage::Binary(bytes)))) => String::from_utf8_lossy(&bytes).into_owned(),
+            _ => continue,
+        };
+        let value: serde_json::Value = serde_json::from_str(&frame).expect("json frame");
+        if value.get("method").and_then(serde_json::Value::as_str) == Some("braid.event")
+            && value["event"]["type"] == serde_json::json!("workspace_files_changed")
+            && value["event"]["workspace_id"] == serde_json::json!(workspace_id)
+            && value["stream_id"]
+                .as_str()
+                .is_some_and(|id| id.contains(&thread_id))
+        {
+            saw_change = true;
+            break;
+        }
+    }
+    assert!(
+        saw_change,
+        "a disk edit must publish workspace_files_changed on the subscribed desktop thread"
+    );
+
+    handle.shutdown().await;
+    assert!(handle.runtime_is_shutdown());
+    std::fs::write(repo.path().join("after-shutdown.txt"), "late\n").expect("write after shutdown");
+
+    let mut late_events = 0;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                    && value["event"]["type"] == serde_json::json!("workspace_files_changed")
+                {
+                    late_events += 1;
+                }
+            }
+            Ok(Some(Ok(WsMessage::Binary(bytes)))) => {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && value["event"]["type"] == serde_json::json!("workspace_files_changed")
+                {
+                    late_events += 1;
+                }
+            }
+            _ => continue,
+        }
+    }
+    assert_eq!(
+        late_events, 0,
+        "host shutdown must abort the watcher bridge so no later events arrive"
     );
 }

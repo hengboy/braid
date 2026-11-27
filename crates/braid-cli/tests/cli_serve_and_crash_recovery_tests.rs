@@ -527,9 +527,14 @@ fn process_alive(pid: u32) -> bool {
 
 #[cfg(unix)]
 async fn ws_connect(address: &str, token: &str) -> TcpStream {
+    ws_connect_path(address, token, "/ws/rpc").await
+}
+
+#[cfg(unix)]
+async fn ws_connect_path(address: &str, token: &str, path: &str) -> TcpStream {
     let mut stream = TcpStream::connect(address).await.expect("ws connect");
     let request = format!(
-        "GET /ws/rpc HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: braid.v1, auth.{token}\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: braid.v1, auth.{token}\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -562,8 +567,13 @@ async fn ws_connect(address: &str, token: &str) -> TcpStream {
 #[cfg(unix)]
 async fn ws_send(stream: &mut TcpStream, value: &Value) {
     let payload = serde_json::to_vec(value).expect("rpc encode");
+    ws_send_opcode(stream, 0x1, &payload).await;
+}
+
+#[cfg(unix)]
+async fn ws_send_opcode(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
     let mut frame = Vec::with_capacity(payload.len() + 10);
-    frame.push(0x81);
+    frame.push(0x80 | opcode);
     match payload.len() {
         0..=125 => frame.push(0x80 | payload.len() as u8),
         126..=65535 => {
@@ -576,7 +586,7 @@ async fn ws_send(stream: &mut TcpStream, value: &Value) {
         }
     }
     frame.extend_from_slice(&[0u8; 4]);
-    frame.extend_from_slice(&payload);
+    frame.extend_from_slice(payload);
     stream.write_all(&frame).await.expect("ws frame write");
 }
 
@@ -1368,4 +1378,200 @@ async fn headless_host_advertises_l4_capabilities_and_workspace_listing() {
         "the headless host must expose the workspace listing: {workspaces}"
     );
     child.kill().await.ok();
+}
+
+/// AC-005: a disk edit inside a watched workspace reaches a subscribed thread as a transient
+/// `workspace_files_changed` frame through the real bridge the headless host starts at boot.
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_watcher_bridge_publishes_workspace_files_changed() {
+    let repo = tempfile::tempdir().expect("temp git repo");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main", "."])
+        .current_dir(repo.path())
+        .output()
+        .expect("git init");
+    assert!(
+        init.status.success(),
+        "git init must succeed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let home = tempfile::tempdir().expect("temp HOME");
+    let (mut child, address, code) =
+        spawn_serve(home.path(), &["--bind", "127.0.0.1:0", "--pair"]).await;
+    let client = reqwest::Client::new();
+    let token = redeem(&client, &address, &code).await;
+
+    let project: Value = client
+        .post(format!("http://{address}/api/projects"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "watcher-bridge",
+            "root_path": repo.path().to_string_lossy(),
+            "default_branch": "main",
+        }))
+        .send()
+        .await
+        .expect("create project")
+        .json()
+        .await
+        .expect("project json");
+    let project_id = project["project_id"].as_str().expect("project id");
+
+    let mut ws = ws_connect(&address, &token).await;
+    let thread = ws_call(
+        &mut ws,
+        1,
+        "thread.create",
+        json!({
+            "project_id": project_id,
+            "title": "watcher-bridge",
+            "provider": "codex",
+            "model": "model-a",
+            "reasoning_effort": null,
+            "permission_mode": "supervised",
+            "interaction_mode": "normal",
+        }),
+    )
+    .await;
+    let thread_id = thread["data"]["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let snapshot = ws_call(
+        &mut ws,
+        2,
+        "thread.subscribe",
+        json!({ "thread_id": thread_id, "last_seq": 0 }),
+    )
+    .await;
+    let workspace_id = snapshot["thread"]["workspace_id"]
+        .as_str()
+        .expect("workspace id")
+        .to_owned();
+
+    std::fs::write(repo.path().join("watched.txt"), "changed\n").expect("write watched file");
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_change = false;
+    while Instant::now() < deadline {
+        let frame = match timeout(Duration::from_millis(500), ws_read(&mut ws)).await {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if frame.get("method").and_then(Value::as_str) == Some("braid.event")
+            && frame["event"]["type"] == json!("workspace_files_changed")
+            && frame["event"]["workspace_id"] == json!(workspace_id)
+            && frame["stream_id"]
+                .as_str()
+                .is_some_and(|stream| stream.contains(&thread_id))
+        {
+            saw_change = true;
+            break;
+        }
+    }
+    assert!(
+        saw_change,
+        "a disk edit must publish workspace_files_changed on the subscribed thread stream"
+    );
+    child.kill().await.ok();
+}
+
+/// AC-001: SIGTERM shutdown terminates an active PTY's Unix child tree, including a grandchild
+/// that ignores SIGHUP and therefore would survive the terminal master closing on its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_terminates_active_pty_process_group() {
+    let home = tempfile::tempdir().expect("temp HOME");
+    let pid_file = home.path().join("pty-grandchild.pid");
+    let pid_arg = pid_file.to_string_lossy().into_owned();
+    let (mut child, address, code) = spawn_serve_env(
+        home.path(),
+        &["--bind", "127.0.0.1:0", "--pair"],
+        &[("BRAID_TEST_PTY_PID", pid_arg.as_str())],
+    )
+    .await;
+    let server_pid = child.id().expect("server pid");
+    let client = reqwest::Client::new();
+    let token = redeem(&client, &address, &code).await;
+
+    let project: Value = client
+        .post(format!("http://{address}/api/projects"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "pty-shutdown",
+            "root_path": home.path().to_string_lossy(),
+            "default_branch": "main",
+        }))
+        .send()
+        .await
+        .expect("create project")
+        .json()
+        .await
+        .expect("project json");
+    let project_id = project["project_id"].as_str().expect("project id");
+    let workspaces: Value = client
+        .get(format!(
+            "http://{address}/api/projects/{project_id}/workspaces"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("list workspaces")
+        .json()
+        .await
+        .expect("workspaces json");
+    let workspace_id = workspaces["workspaces"][0]["workspace_id"]
+        .as_str()
+        .expect("workspace id");
+
+    let session: Value = client
+        .post(format!(
+            "http://{address}/api/workspaces/{workspace_id}/pty"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "workspace_id": workspace_id }))
+        .send()
+        .await
+        .expect("create pty")
+        .json()
+        .await
+        .expect("pty json");
+    let session_id = session["session_id"].as_str().expect("session id");
+
+    let mut pty = ws_connect_path(&address, &token, &format!("/ws/pty/{session_id}")).await;
+    let command = "( sh -c 'trap \"\" HUP; echo $$ > \"$BRAID_TEST_PTY_PID\"; while :; do sleep 1; done' ) &\n";
+    ws_send_opcode(&mut pty, 0x2, command.as_bytes()).await;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pid_file.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pid_file.exists(), "the PTY grandchild must record its pid");
+    let grandchild: u32 = std::fs::read_to_string(&pid_file)
+        .expect("read pid")
+        .trim()
+        .parse()
+        .expect("numeric pid");
+    assert!(
+        process_alive(grandchild),
+        "the PTY grandchild must be alive before shutdown"
+    );
+    kill(server_pid, libc::SIGTERM);
+    let reaper = tokio::spawn(async move { child.wait().await });
+    let _ = timeout(Duration::from_secs(5), reaper).await;
+    assert!(
+        !process_alive(server_pid),
+        "the host must exit after SIGTERM"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_alive(grandchild) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !process_alive(grandchild),
+        "host shutdown must terminate the active PTY child process group"
+    );
 }
