@@ -117,6 +117,32 @@ export const workspaceKeys = {
     ),
 };
 
+/**
+ * Parameters that narrow one paginated diff page, appended after the workspace
+ * scope in a stable order. Each segment is tagged with its field so two fields
+ * holding the same text still produce distinct keys, and an absent parameter
+ * contributes no segment.
+ */
+function diffParamSegments(params: DiffQueryParams): string[] {
+  const segments: string[] = [];
+  if (params.checkpoint_id !== undefined) {
+    segments.push(`checkpoint:${params.checkpoint_id}`);
+  }
+  if (params.base_ref !== undefined) {
+    segments.push(`base:${params.base_ref}`);
+  }
+  if (params.file_path !== undefined) {
+    segments.push(`file:${params.file_path}`);
+  }
+  if (params.limit !== undefined) {
+    segments.push(`limit:${params.limit}`);
+  }
+  if (params.cursor !== undefined) {
+    segments.push(`cursor:${params.cursor}`);
+  }
+  return segments;
+}
+
 /** Paginated diff queries keyed by `(hostId, projectId, workspaceId)`. */
 export const diffKeys = {
   all: (
@@ -132,7 +158,10 @@ export const diffKeys = {
     client?: HttpClient,
   ): QueryDescriptor<PaginatedDiffResponse> =>
     descriptor(
-      scoped([hostId, "diff", "list", projectId], [workspaceId]),
+      scoped(
+        [hostId, "diff", "list", projectId],
+        [workspaceId, ...diffParamSegments(params)],
+      ),
       async () =>
         requireClient(client).getDiff(projectId, {
           ...params,

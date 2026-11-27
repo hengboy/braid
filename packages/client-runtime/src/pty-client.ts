@@ -167,8 +167,25 @@ export class PtyClient {
     return this.status;
   }
 
-  /** Writes terminal input to the child process. */
+  /**
+   * Writes terminal input to the child process. Text is encoded to UTF-8 bytes
+   * so every keystroke leaves as one Binary frame; empty payloads are dropped
+   * because an empty frame carries no keystroke.
+   */
   sendInput(data: string | ArrayBufferLike | ArrayBufferView): void {
+    if (typeof data === "string") {
+      // Copy through this realm's Uint8Array so an encoder supplied by another
+      // realm still yields bytes this environment recognizes.
+      const bytes = new Uint8Array(new TextEncoder().encode(data));
+      if (bytes.byteLength === 0) {
+        return;
+      }
+      this.socket.send(bytes);
+      return;
+    }
+    if (data.byteLength === 0) {
+      return;
+    }
     this.socket.send(data);
   }
 
