@@ -4,16 +4,17 @@
  * Collects `#[tauri::command]` functions, `tauri::generate_handler![...]`
  * entries and literal `invoke` call sites, then reports a call whose name has
  * no command, a command missing from the handler and a handler entry with no
- * command. Dynamic invocation names are reported as blind spots rather than
- * findings because their target cannot be resolved statically.
+ * command. Dynamic invocation names and alias bindings are reported as blind
+ * spots rather than findings because their target cannot be resolved statically.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 
 const COMMAND_ATTRIBUTE =
-  /#\[tauri::command[^\]]*\](?:(?:\s|\/\/[^\n]*|#\[[^\]]*\])*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+  /#\[tauri::command[^\]]*\](?:(?:\s|#\[[^\]]*\])*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
 const HANDLER_MACRO = /tauri\s*::\s*generate_handler\s*!\s*\[/g;
+const FRONTEND_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx"];
 
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error);
@@ -31,8 +32,13 @@ function isIdentifierStart(character) {
   return /[A-Za-z_$]/.test(character);
 }
 
+function isRustIdentifierPart(character) {
+  return /[A-Za-z0-9_]/.test(character);
+}
+
 /** List regular files below `directory`, sorted by name; a missing root is empty. */
-function listFiles(directory, extension, missingIsEmpty) {
+function listFiles(directory, extensions, missingIsEmpty) {
+  const suffixes = Array.isArray(extensions) ? extensions : [extensions];
   let entries;
   try {
     entries = fs.readdirSync(directory, { withFileTypes: true });
@@ -46,8 +52,11 @@ function listFiles(directory, extension, missingIsEmpty) {
   )) {
     const target = path.join(directory, entry.name);
     if (entry.isDirectory()) {
-      files.push(...listFiles(target, extension, false));
-    } else if (entry.isFile() && entry.name.endsWith(extension)) {
+      files.push(...listFiles(target, suffixes, false));
+    } else if (
+      entry.isFile() &&
+      suffixes.some((suffix) => entry.name.endsWith(suffix))
+    ) {
       files.push(target);
     }
   }
@@ -79,6 +88,126 @@ function lineIndex(text) {
   };
 }
 
+/**
+ * Match a Rust raw string starting at `start` (`r"..."`, `r#"..."#`,
+ * `br#"..."#`, `cr#"..."#`) and return the index after its closing delimiter,
+ * or `-1` when `start` does not begin a raw string.
+ */
+function matchRustRawString(text, start) {
+  if (start > 0 && isRustIdentifierPart(text[start - 1])) return -1;
+  let index = start;
+  if (text[index] === "b" || text[index] === "c") {
+    if (text[index + 1] !== "r") return -1;
+    index += 2;
+  } else if (text[index] === "r") {
+    index += 1;
+  } else {
+    return -1;
+  }
+  let hashes = 0;
+  while (text[index] === "#") {
+    hashes += 1;
+    index += 1;
+  }
+  if (text[index] !== '"') return -1;
+  index += 1;
+  const terminator = `"${"#".repeat(hashes)}`;
+  const close = text.indexOf(terminator, index);
+  return close === -1 ? text.length : close + terminator.length;
+}
+
+/**
+ * Match a Rust char literal starting at `start` without consuming lifetimes
+ * like `'a` or `'static`. Returns the index after the closing quote or `-1`.
+ */
+function matchRustCharLiteral(text, start) {
+  if (text[start] !== "'") return -1;
+  const next = text[start + 1];
+  if (next === undefined || next === "\n") return -1;
+  if (next === "\\") {
+    let index = start + 2;
+    if (index >= text.length || text[index] === "\n") return -1;
+    index += 1;
+    while (index < text.length && text[index] !== "\n") {
+      if (text[index] === "'") return index + 1;
+      index += 1;
+    }
+    return -1;
+  }
+  if (next !== "'" && text[start + 2] === "'") {
+    return start + 3;
+  }
+  return -1;
+}
+
+/**
+ * Replace Rust `//` line comments and nested block comments with spaces while
+ * preserving newlines and string/char literals so character offsets and line
+ * numbers stay identical to the original source.
+ */
+function stripRustComments(text) {
+  const out = [];
+  let index = 0;
+  while (index < text.length) {
+    const character = text[index];
+    if (character === "r" || character === "b" || character === "c") {
+      const rawEnd = matchRustRawString(text, index);
+      if (rawEnd !== -1) {
+        out.push(text.slice(index, rawEnd));
+        index = rawEnd;
+        continue;
+      }
+    }
+    if (character === '"') {
+      const stringEnd = skipString(text, index);
+      out.push(text.slice(index, stringEnd));
+      index = stringEnd;
+      continue;
+    }
+    if (character === "'") {
+      const charEnd = matchRustCharLiteral(text, index);
+      if (charEnd !== -1) {
+        out.push(text.slice(index, charEnd));
+        index = charEnd;
+        continue;
+      }
+    }
+    if (character === "/" && text[index + 1] === "/") {
+      const lineEnd = text.indexOf("\n", index);
+      const stop = lineEnd === -1 ? text.length : lineEnd;
+      out.push(" ".repeat(stop - index));
+      index = stop;
+      continue;
+    }
+    if (character === "/" && text[index + 1] === "*") {
+      let depth = 1;
+      out.push("  ");
+      index += 2;
+      while (index < text.length && depth > 0) {
+        if (text[index] === "/" && text[index + 1] === "*") {
+          depth += 1;
+          out.push("  ");
+          index += 2;
+        } else if (text[index] === "*" && text[index + 1] === "/") {
+          depth -= 1;
+          out.push("  ");
+          index += 2;
+        } else if (text[index] === "\n") {
+          out.push("\n");
+          index += 1;
+        } else {
+          out.push(" ");
+          index += 1;
+        }
+      }
+      continue;
+    }
+    out.push(character);
+    index += 1;
+  }
+  return out.join("");
+}
+
 /** Skip a quoted string starting at `start`; returns the index after its terminator. */
 function skipString(text, start) {
   const quote = text[start];
@@ -95,10 +224,101 @@ function skipString(text, start) {
   return text.length;
 }
 
+/**
+ * Scan the literal portion of a template string starting at `start` (right
+ * after an opening backtick or an interpolation closing brace).
+ */
+function scanTemplateSegment(text, start) {
+  let index = start;
+  while (index < text.length) {
+    const character = text[index];
+    if (character === "\\") {
+      index += 2;
+      continue;
+    }
+    if (character === "`") return { index: index + 1, ended: true };
+    if (character === "$" && text[index + 1] === "{") {
+      return { index: index + 2, ended: false };
+    }
+    index += 1;
+  }
+  return { index: text.length, ended: true };
+}
+
 function skipWhitespace(text, start) {
   let index = start;
   while (index < text.length && /\s/.test(text[index])) index += 1;
   return index;
+}
+
+function previousNonWhitespace(text, before) {
+  let index = before - 1;
+  while (index >= 0 && /\s/.test(text[index])) index -= 1;
+  return index;
+}
+
+function readIdentifierEndingAt(text, endInclusive) {
+  if (endInclusive < 0 || !isIdentifierPart(text[endInclusive])) {
+    return null;
+  }
+  let start = endInclusive;
+  while (start > 0 && isIdentifierPart(text[start - 1])) start -= 1;
+  return { name: text.slice(start, endInclusive + 1), start };
+}
+
+/**
+ * Walk backwards across a simple member-access chain (e.g.
+ * `window.__TAURI_INTERNALS__`) ending at `endInclusive` and return its start
+ * offset.
+ */
+function memberChainStart(text, endInclusive) {
+  let cursor = endInclusive;
+  while (cursor >= 0) {
+    const ident = readIdentifierEndingAt(text, cursor);
+    if (ident === null) break;
+    const prev = previousNonWhitespace(text, ident.start);
+    if (prev >= 0 && text[prev] === ".") {
+      let beforeDot = prev - 1;
+      if (beforeDot >= 0 && text[beforeDot] === "?") beforeDot -= 1;
+      const prevOwner = previousNonWhitespace(text, beforeDot + 1);
+      if (prevOwner >= 0 && isIdentifierPart(text[prevOwner])) {
+        cursor = prevOwner;
+        continue;
+      }
+    }
+    return ident.start;
+  }
+  return endInclusive;
+}
+
+function isAssignmentRightHandSide(text, exprStart) {
+  const prev = previousNonWhitespace(text, exprStart);
+  if (prev < 0 || text[prev] !== "=") return false;
+  const beforeEq = prev > 0 ? text[prev - 1] : "";
+  const afterEq = text[prev + 1] ?? "";
+  if (
+    beforeEq === "=" ||
+    beforeEq === "!" ||
+    beforeEq === "<" ||
+    beforeEq === ">" ||
+    afterEq === "=" ||
+    afterEq === ">"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function hasAsAlias(text, afterWord) {
+  const keywordStart = skipWhitespace(text, afterWord);
+  if (
+    text.slice(keywordStart, keywordStart + 2) !== "as" ||
+    isIdentifierPart(text[keywordStart + 2] ?? "")
+  ) {
+    return false;
+  }
+  const aliasStart = skipWhitespace(text, keywordStart + 2);
+  return aliasStart < text.length && isIdentifierStart(text[aliasStart]);
 }
 
 /**
@@ -127,7 +347,8 @@ function skipTypeArguments(text, start) {
  * Classify a call at the identifier ending at `afterWord`.
  *
  * Returns `null` when the identifier is not called, `{ name }` for a call whose
- * first argument is a plain string literal and `{ dynamic: true }` otherwise.
+ * first argument is a plain string or interpolation-free template literal, and
+ * `{ dynamic: true }` otherwise.
  */
 function classifyInvokeCall(text, afterWord) {
   let index = skipWhitespace(text, afterWord);
@@ -139,12 +360,17 @@ function classifyInvokeCall(text, afterWord) {
   if (text[index] !== "(") return null;
   index = skipWhitespace(text, index + 1);
   const quote = text[index];
-  if (quote !== '"' && quote !== "'") return { dynamic: true };
+  if (quote !== '"' && quote !== "'" && quote !== "`") {
+    return { dynamic: true };
+  }
   let name = "";
   index += 1;
   while (index < text.length) {
     const character = text[index];
     if (character === "\\") return { dynamic: true };
+    if (quote === "`" && character === "$" && text[index + 1] === "{") {
+      return { dynamic: true };
+    }
     if (character === quote) break;
     name += character;
     index += 1;
@@ -162,8 +388,9 @@ function collectCommandFunctions(root) {
   const files = listFiles(sourceDirectory, ".rs", true);
   const commands = [];
   for (const file of files) {
-    const text = readText(file);
-    const lineOf = lineIndex(text);
+    const rawText = readText(file);
+    const text = stripRustComments(rawText);
+    const lineOf = lineIndex(rawText);
     const relative = toPosix(path.relative(root, file));
     for (const match of text.matchAll(COMMAND_ATTRIBUTE)) {
       const name = match[1];
@@ -176,8 +403,9 @@ function collectCommandFunctions(root) {
 
 function collectHandlerEntries(root) {
   const file = path.join(root, "src-tauri", "src", "lib.rs");
-  const text = readText(file);
-  const lineOf = lineIndex(text);
+  const rawText = readText(file);
+  const text = stripRustComments(rawText);
+  const lineOf = lineIndex(rawText);
   const entries = [];
   for (const match of text.matchAll(HANDLER_MACRO)) {
     const open = match.index + match[0].length - 1;
@@ -244,18 +472,31 @@ function collectHandlerEntries(root) {
   return entries;
 }
 
+function resolveInvokeTarget(text, index) {
+  const prev = previousNonWhitespace(text, index);
+  if (prev < 0 || text[prev] !== ".") {
+    const prevIdent = readIdentifierEndingAt(text, prev);
+    if (prevIdent !== null && prevIdent.name === "function") return null;
+    return { exprStart: index, isMember: false };
+  }
+  let beforeDot = prev - 1;
+  if (beforeDot >= 0 && text[beforeDot] === "?") beforeDot -= 1;
+  const ownerEnd = previousNonWhitespace(text, beforeDot + 1);
+  const owner = readIdentifierEndingAt(text, ownerEnd);
+  if (owner === null || owner.name !== "__TAURI_INTERNALS__") return null;
+  return { exprStart: memberChainStart(text, ownerEnd), isMember: true };
+}
+
 function collectInvokeSites(root) {
   const sourceDirectory = path.join(root, "src");
-  const files = [
-    ...listFiles(sourceDirectory, ".ts", true),
-    ...listFiles(sourceDirectory, ".tsx", true),
-  ].sort();
+  const files = listFiles(sourceDirectory, FRONTEND_EXTENSIONS, true).sort();
   const sites = [];
   const blindSpots = [];
   for (const file of files) {
     const text = readText(file);
     const lineOf = lineIndex(text);
     const relative = toPosix(path.relative(root, file));
+    const templateBraceDepths = [];
     let index = 0;
     while (index < text.length) {
       const character = text[index];
@@ -269,8 +510,32 @@ function collectInvokeSites(root) {
         index = end === -1 ? text.length : end + 2;
         continue;
       }
-      if (character === '"' || character === "'" || character === "`") {
+      if (character === '"' || character === "'") {
         index = skipString(text, index);
+        continue;
+      }
+      if (character === "`") {
+        const segment = scanTemplateSegment(text, index + 1);
+        if (!segment.ended) templateBraceDepths.push(0);
+        index = segment.index;
+        continue;
+      }
+      if (character === "{" && templateBraceDepths.length > 0) {
+        templateBraceDepths[templateBraceDepths.length - 1] += 1;
+        index += 1;
+        continue;
+      }
+      if (character === "}" && templateBraceDepths.length > 0) {
+        const depth = templateBraceDepths[templateBraceDepths.length - 1];
+        if (depth > 0) {
+          templateBraceDepths[templateBraceDepths.length - 1] = depth - 1;
+          index += 1;
+        } else {
+          templateBraceDepths.pop();
+          const segment = scanTemplateSegment(text, index + 1);
+          if (!segment.ended) templateBraceDepths.push(0);
+          index = segment.index;
+        }
         continue;
       }
       if (
@@ -280,18 +545,31 @@ function collectInvokeSites(root) {
         let end = index + 1;
         while (end < text.length && isIdentifierPart(text[end])) end += 1;
         const word = text.slice(index, end);
-        if (word === "invoke" && text[index - 1] !== ".") {
-          const call = classifyInvokeCall(text, end);
-          if (call !== null) {
+        if (word === "invoke") {
+          const target = resolveInvokeTarget(text, index);
+          if (target !== null) {
+            const call = classifyInvokeCall(text, end);
             const line = lineOf(index);
-            if (typeof call.name === "string") {
-              sites.push({ name: call.name, path: relative, line });
-            } else {
+            if (call !== null) {
+              if (typeof call.name === "string") {
+                sites.push({ name: call.name, path: relative, line });
+              } else {
+                blindSpots.push({
+                  path: relative,
+                  line,
+                  message:
+                    "invoke call has a command name that cannot be proven to be a string literal",
+                });
+              }
+            } else if (
+              isAssignmentRightHandSide(text, target.exprStart) ||
+              (!target.isMember && hasAsAlias(text, end))
+            ) {
               blindSpots.push({
                 path: relative,
                 line,
                 message:
-                  "invoke call has a command name that cannot be proven to be a string literal",
+                  "invoke alias binding prevents static command resolution",
               });
             }
           }
@@ -340,6 +618,7 @@ export default async function run({ root, changedFiles }) {
         path: command.path,
         line: command.line,
         message: `command "${command.name}" is missing from tauri::generate_handler!`,
+        commandName: command.name,
       });
     }
   }
@@ -355,12 +634,33 @@ export default async function run({ root, changedFiles }) {
   }
 
   const scope = Array.isArray(changedFiles) ? new Set(changedFiles) : null;
-  const scoped =
-    scope === null ? findings : findings.filter((item) => scope.has(item.path));
+  let scopedFindings = findings;
+  let scopedBlindSpots = blindSpots;
+  if (scope !== null) {
+    const invokedInScope = new Set(
+      sites.filter((site) => scope.has(site.path)).map((site) => site.name),
+    );
+    scopedFindings = findings.filter(
+      (item) =>
+        scope.has(item.path) ||
+        (item.code === "unregistered-command" &&
+          invokedInScope.has(item.commandName)),
+    );
+    scopedBlindSpots = blindSpots.filter((item) => scope.has(item.path));
+  }
+
+  const normalizedFindings = scopedFindings
+    .map(({ code, path: filePath, line, message }) => ({
+      code,
+      path: filePath,
+      line,
+      message,
+    }))
+    .sort(compareFindings);
 
   return {
-    ok: scoped.length === 0,
-    findings: scoped.sort(compareFindings),
-    blindSpots: blindSpots.sort(compareFindings),
+    ok: normalizedFindings.length === 0,
+    findings: normalizedFindings,
+    blindSpots: scopedBlindSpots.sort(compareFindings),
   };
 }

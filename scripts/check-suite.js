@@ -109,7 +109,7 @@ function validateStringArray(value, field, problems, allowEmpty = false) {
   }
 }
 
-function validateCaseShape(entry) {
+export function validateCaseShape(entry) {
   const problems = [];
   if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
     return ["case must be a JSON object"];
@@ -141,7 +141,7 @@ function validateCaseShape(entry) {
   return problems;
 }
 
-function validateIncidentShape(entry) {
+export function validateIncidentShape(entry) {
   const problems = [];
   if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
     return ["case.json must be a JSON object"];
@@ -159,19 +159,22 @@ function validateIncidentShape(entry) {
   if (entry.argv !== undefined) {
     validateStringArray(entry.argv, "argv", problems);
   }
-  if (
-    entry.expect === null ||
-    typeof entry.expect !== "object" ||
-    Array.isArray(entry.expect)
-  ) {
+  const expect = entry.expect;
+  if (expect === null || typeof expect !== "object" || Array.isArray(expect)) {
     problems.push("expect must be an object");
-  } else {
-    validateStringArray(
-      entry.expect.findings,
-      "expect.findings",
-      problems,
-      false,
-    );
+    return problems;
+  }
+  if (expect.exit === undefined && expect.findings === undefined) {
+    problems.push("expect must declare exit and/or findings");
+  }
+  if (
+    expect.exit !== undefined &&
+    (!Number.isInteger(expect.exit) || expect.exit === 0)
+  ) {
+    problems.push("expect.exit must be a non-zero integer");
+  }
+  if (expect.findings !== undefined) {
+    validateStringArray(expect.findings, "expect.findings", problems, false);
   }
   return problems;
 }
@@ -374,7 +377,25 @@ async function runIncident(check, incident) {
     caseDir = materialize(incident.files, `incident ${incident.name}`);
     const actual = await executeCheck(check, incident, caseDir);
     if (actual.error !== null) return [actual.error];
-    return missingFindingCodes(incident.expect.findings, actual.findings);
+    const problems = [];
+    if (
+      incident.expect.exit !== undefined &&
+      actual.exit !== incident.expect.exit
+    ) {
+      problems.push(
+        `exit ${actual.exit === null ? "unavailable" : actual.exit} != expected ${incident.expect.exit}`,
+      );
+    }
+    if (incident.expect.findings !== undefined) {
+      const missing = missingFindingCodes(
+        incident.expect.findings,
+        actual.findings,
+      );
+      if (missing.length > 0) {
+        problems.push(`missing finding(s) ${missing.join(", ")}`);
+      }
+    }
+    return problems;
   } catch (error) {
     return [messageOf(error)];
   } finally {
@@ -384,7 +405,7 @@ async function runIncident(check, incident) {
   }
 }
 
-async function main() {
+export async function runSuite() {
   const { checks, byId } = loadRegistry();
   const today = utcToday();
   const failures = [];
@@ -509,11 +530,11 @@ async function main() {
     }
 
     counts.incidents += 1;
-    const missing = await runIncident(check, incident);
-    if (missing.length > 0) {
+    const incidentProblems = await runIncident(check, incident);
+    if (incidentProblems.length > 0) {
       counts.failed += 1;
       failures.push(
-        `${check.id} / incident ${incident.name}: missing finding(s) ${missing.join(", ")}`,
+        `${check.id} / incident ${incident.name}: ${incidentProblems.join("; ")}`,
       );
     } else {
       counts.incidentsPassed += 1;
@@ -536,9 +557,14 @@ async function main() {
   return 0;
 }
 
-try {
-  process.exitCode = await main();
-} catch (error) {
-  console.error(`check-suite: ${messageOf(error)}`);
-  process.exitCode = 1;
+if (
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === import.meta.filename
+) {
+  try {
+    process.exitCode = await runSuite();
+  } catch (error) {
+    console.error(`check-suite: ${messageOf(error)}`);
+    process.exitCode = 1;
+  }
 }
