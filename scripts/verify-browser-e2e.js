@@ -2,7 +2,7 @@
 // Real browser E2E verification: pairs against a live braid serve (built dist), exercises
 // the web workbench with a local Chrome via playwright-core, and captures screenshots.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -166,6 +166,78 @@ function isOpaqueColor(value) {
     return true;
   }
   return false;
+}
+
+function runGit(args, cwd) {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  if (result.status !== 0) {
+    fail(
+      `git ${args.join(" ")} failed in ${cwd}: ${result.stderr || result.stdout}`,
+    );
+  }
+  return result.stdout.trim();
+}
+
+/** A throwaway Git repository whose many files force a second diff page. */
+function createE2eGitRepo() {
+  const parent = mkdtempSync(path.join(tmpdir(), "braid-e2e-git-"));
+  const root = path.join(parent, "repo");
+  mkdirSync(root);
+  runGit(["init", "-b", "main"], root);
+  runGit(["config", "user.email", "e2e@example.test"], root);
+  runGit(["config", "user.name", "Braid E2E"], root);
+  writeFileSync(path.join(root, "README.md"), "baseline\n");
+  for (let i = 0; i < 30; i += 1) {
+    writeFileSync(path.join(root, `page-${i}.txt`), `line ${i}\n`);
+  }
+  runGit(["add", "."], root);
+  runGit(["commit", "-m", "baseline"], root);
+  return root;
+}
+
+function createE2ePlainDir() {
+  const root = mkdtempSync(path.join(tmpdir(), "braid-e2e-plain-"));
+  writeFileSync(path.join(root, "notes.txt"), "plain directory\n");
+  return root;
+}
+
+async function createProjectThroughUi(page, name, rootPath) {
+  await page.locator("#project-name").fill(name);
+  await page.locator("#root-path").fill(rootPath);
+  await page.getByRole("button", { name: "Create Project" }).click();
+  await page
+    .getByRole("button", { name })
+    .waitFor({ state: "visible", timeout: 30_000 });
+}
+
+async function createThreadThroughUi(page, workspaceMode) {
+  const selector = page.getByLabel("Workspace mode");
+  if ((await selector.count()) > 0) {
+    await selector.selectOption(workspaceMode);
+  }
+  await page.getByRole("button", { name: "New Thread" }).click();
+  const textbox = page.getByRole("textbox", { name: "Message" });
+  await textbox.waitFor({ state: "visible", timeout: 60_000 });
+  return textbox;
+}
+
+async function selectFirstThread(page) {
+  const candidates = [
+    'aside[aria-label="Threads"] ul li button',
+    '[aria-label="Thread list"] ul li button',
+    '[data-testid="thread-list"] li button',
+  ];
+  for (const selector of candidates) {
+    const buttons = page.locator(selector);
+    try {
+      await buttons.first().waitFor({ state: "visible", timeout: 15_000 });
+    } catch (_error) {
+      continue;
+    }
+    await buttons.first().click();
+    return;
+  }
+  fail("No thread button found in the thread list pane after reload.");
 }
 
 async function main() {
@@ -570,6 +642,173 @@ async function main() {
     );
     await page.screenshot({
       path: path.join(screenshotDir, "04-after-reload.png"),
+      fullPage: true,
+    });
+
+    // --- Extended workbench coverage (isolated worktree, diff, terminal, queue, non-Git) ---
+    const gitRoot = createE2eGitRepo();
+    // Same basename as gitRoot under a different parent: equal-basename worktree
+    // isolation is still exercised, without sharing a registered root path.
+    const worktreeGitRoot = createE2eGitRepo();
+    for (let i = 0; i < 30; i += 1) {
+      writeFileSync(path.join(gitRoot, `page-${i}.txt`), `changed ${i}\n`);
+    }
+
+    await createProjectThroughUi(page, "Worktree Project", worktreeGitRoot);
+    const autoWorktree = page.getByRole("checkbox", {
+      name: "Auto worktree for Worktree Project",
+      exact: true,
+    });
+    if ((await autoWorktree.count()) > 0) {
+      if (!(await autoWorktree.isChecked())) await autoWorktree.click();
+      await page.reload({ waitUntil: "networkidle" });
+      await page
+        .getByRole("button", { name: "Worktree Project" })
+        .waitFor({ state: "visible", timeout: 30_000 });
+      const persistedToggle = page.getByRole("checkbox", {
+        name: "Auto worktree for Worktree Project",
+        exact: true,
+      });
+      if (!(await persistedToggle.isChecked())) {
+        fail("Expected auto_worktree to stay enabled after reload.");
+      }
+    }
+
+    // Project selection is component state, so the auto-worktree reload reset it
+    // to the first project. Re-select before creating this project's thread.
+    await page.getByRole("button", { name: "Worktree Project" }).click();
+    await page.waitForFunction(
+      () =>
+        Array.from(document.querySelectorAll("button")).some(
+          (button) =>
+            button.textContent?.trim() === "Worktree Project" &&
+            button.getAttribute("aria-current") === "true",
+        ),
+      { timeout: 15_000 },
+    );
+
+    const worktreeTextbox = await createThreadThroughUi(page, "worktree");
+    await worktreeTextbox.fill("worktree round trip");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await page.waitForFunction(
+      () => document.body?.textContent.includes("hello from fake"),
+      { timeout: 60_000 },
+    );
+    await page.screenshot({
+      path: path.join(screenshotDir, "05-worktree-roundtrip.png"),
+      fullPage: true,
+    });
+    await page.reload({ waitUntil: "networkidle" });
+    await page.getByRole("button", { name: "Worktree Project" }).click();
+    await selectFirstThread(page);
+    await page.waitForFunction(
+      () => document.body?.textContent.includes("worktree round trip"),
+      { timeout: 30_000 },
+    );
+    const hasBranchBadge = await page.evaluate(() =>
+      /braid\/[a-z0-9-]+/.test(document.body?.textContent ?? ""),
+    );
+    if (!hasBranchBadge) {
+      fail("Expected an isolated worktree branch badge to survive reload.");
+    }
+
+    // A main-workspace project with many dirty files exercises diff pagination.
+    await createProjectThroughUi(page, "Diff Project", gitRoot);
+    const diffTextbox = await createThreadThroughUi(page, "main");
+    await diffTextbox.fill("show paginated diff");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await page.waitForFunction(
+      () => document.body?.textContent.includes("hello from fake"),
+      { timeout: 60_000 },
+    );
+    await page.getByRole("button", { name: /review/i }).click();
+    await page.getByRole("tab", { name: /diff/i }).click();
+    await page
+      .getByText("page-0.txt")
+      .first()
+      .waitFor({ state: "visible", timeout: 30_000 });
+    await page.getByRole("button", { name: /next page/i }).click();
+    await page.waitForFunction(
+      () => document.body?.textContent.includes("page-29.txt"),
+      { timeout: 30_000 },
+    );
+    const splitButton = page.getByRole("button", { name: /split/i });
+    if ((await splitButton.count()) > 0) await splitButton.click();
+    await page.screenshot({
+      path: path.join(screenshotDir, "06-paginated-diff.png"),
+      fullPage: true,
+    });
+
+    await page.getByRole("tab", { name: /terminal/i }).click();
+    const startTerminal = page.getByRole("button", {
+      name: /start terminal|new terminal/i,
+    });
+    if ((await startTerminal.count()) > 0) await startTerminal.click();
+    await page.waitForFunction(
+      () =>
+        Boolean(document.querySelector(".xterm")) ||
+        /terminal (unavailable|fallback)/i.test(
+          document.body?.textContent ?? "",
+        ),
+      { timeout: 30_000 },
+    );
+    await page.screenshot({
+      path: path.join(screenshotDir, "07-terminal.png"),
+      fullPage: true,
+    });
+
+    // Queue position and attachment chip must survive a browser reload.
+    const queueToggle = page.getByRole("button", { name: /^queue$/i });
+    if ((await queueToggle.count()) > 0) await queueToggle.click();
+    const fileInput = page.locator('input[type="file"]');
+    if ((await fileInput.count()) === 0) {
+      fail("Expected an attachment file input in the composer.");
+    }
+    await fileInput.setInputFiles({
+      name: "e2e-note.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("persisted attachment"),
+    });
+    await page
+      .getByText("e2e-note.txt")
+      .first()
+      .waitFor({ state: "visible", timeout: 30_000 });
+    await page
+      .getByRole("textbox", { name: "Message" })
+      .fill("/queue verify queue persistence");
+    await page
+      .locator("form:has(textarea[aria-label='Message']) button[type='submit']")
+      .click();
+    await page.waitForFunction(
+      () => document.body?.textContent.includes("verify queue persistence"),
+      { timeout: 30_000 },
+    );
+    await page.reload({ waitUntil: "networkidle" });
+    await page.getByRole("button", { name: "Diff Project" }).click();
+    await selectFirstThread(page);
+    await page.waitForFunction(
+      () =>
+        document.body?.textContent.includes("verify queue persistence") &&
+        document.body?.textContent.includes("e2e-note.txt"),
+      { timeout: 30_000 },
+    );
+    await page.screenshot({
+      path: path.join(screenshotDir, "08-queue-after-reload.png"),
+      fullPage: true,
+    });
+
+    // Non-Git directories keep the original main-workspace flow working.
+    const plainRoot = createE2ePlainDir();
+    await createProjectThroughUi(page, "Plain Project", plainRoot);
+    const plainTextbox = await createThreadThroughUi(page, "main");
+    await plainTextbox.fill("non-git backward compatibility");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await page.waitForFunction(
+      () => document.body?.textContent.includes("hello from fake"),
+      { timeout: 60_000 },
+    );
+    await page.screenshot({
+      path: path.join(screenshotDir, "09-nongit-flow.png"),
       fullPage: true,
     });
 

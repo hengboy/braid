@@ -1,17 +1,23 @@
 import type { FollowUpBehavior } from "@braid/client-runtime";
 import type {
+  AttachmentInfo,
   DeliveryIntent,
   DispatchMode,
   HostDescriptor,
   InteractionMode,
   PermissionMode,
   Thread,
+  Workspace,
 } from "@braid/protocol-ts";
 import { useState } from "react";
+import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Select } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+
+/** A `[label](braid-ctx://v1/...)` reference offered by the host or a plugin. */
+export type ContextChip = { label: string; uri: string };
 
 export type ComposerDraft = {
   text: string;
@@ -22,6 +28,8 @@ export type ComposerDraft = {
   permissionMode: PermissionMode;
   dispatchMode: DispatchMode;
   deliveryIntent: DeliveryIntent;
+  /** Persisted attachment ids carried by this submission. */
+  attachments: string[];
 };
 
 export type ComposerProps = {
@@ -31,6 +39,12 @@ export type ComposerProps = {
   followUpBehavior: FollowUpBehavior;
   onFollowUpChange: (behavior: FollowUpBehavior) => void;
   onSubmit: (draft: ComposerDraft) => void;
+  /** Workspace of the thread; a cleaned workspace disables sending. */
+  workspace?: Workspace | null;
+  onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
+  onGetAttachment?: (attachmentId: string) => Promise<Blob>;
+  /** Candidate context references that can be inserted into the message. */
+  contextChips?: ContextChip[];
 };
 
 type Option = { value: string; label: string };
@@ -95,8 +109,9 @@ function canSteer(
 }
 
 /**
- * Composer for a thread: provider, model, effort, orthogonal modes and the
- * follow-up behavior used while a turn is running.
+ * Composer for a thread: provider, model, effort, orthogonal modes, attachments
+ * and context references. A workspace that is not active turns the composer
+ * read-only instead of silently accepting a message the host would reject.
  */
 export function Composer({
   thread,
@@ -105,6 +120,10 @@ export function Composer({
   followUpBehavior,
   onFollowUpChange,
   onSubmit,
+  workspace,
+  onUploadAttachment,
+  onGetAttachment,
+  contextChips = [],
 }: ComposerProps) {
   const providers = providerOptions(thread, descriptor);
   const [providerId, setProviderId] = useState(thread.provider);
@@ -117,11 +136,18 @@ export function Composer({
     thread.permission_mode === "full_access" ? "full_access" : "supervised",
   );
   const [text, setText] = useState("");
+  const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const models = modelOptions(thread, descriptor, providerId);
   const efforts = reasoningOptions(thread, descriptor, providerId, modelId);
   const plan = interactionMode === "plan";
   const fullAccess = permissionMode === "full_access";
+  const readOnly =
+    workspace !== undefined &&
+    workspace !== null &&
+    workspace.status !== "active";
 
   const changeProvider = (nextProvider: string) => {
     setProviderId(nextProvider);
@@ -132,9 +158,33 @@ export function Composer({
     setReasoning("");
   };
 
+  const upload = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file || !onUploadAttachment) {
+      return;
+    }
+    setUploadError(null);
+    try {
+      const uploaded = await onUploadAttachment(file);
+      setAttachments((current) => [...current, uploaded]);
+    } catch {
+      setUploadError("Could not upload the attachment.");
+    }
+  };
+
+  const addContext = (chip: ContextChip) => {
+    const reference = `[${chip.label}](${chip.uri})`;
+    setText((current) =>
+      current.trim().length === 0
+        ? reference
+        : `${current.trimEnd()} ${reference}`,
+    );
+    setContextOpen(false);
+  };
+
   const send = (shortcut: boolean) => {
     const message = text.trim();
-    if (!message) {
+    if (!message || readOnly) {
       return;
     }
     // The shortcut inverts the configured behavior for this one submission,
@@ -162,8 +212,10 @@ export function Composer({
       permissionMode,
       dispatchMode,
       deliveryIntent,
+      attachments: attachments.map((attachment) => attachment.attachment_id),
     });
     setText("");
+    setAttachments([]);
   };
 
   const submitLabel = running
@@ -180,6 +232,14 @@ export function Composer({
         send(false);
       }}
     >
+      {readOnly ? (
+        <p
+          role="status"
+          className="rounded-md border border-warning/60 bg-warning-surface px-2 py-1 text-xs text-warning"
+        >
+          This workspace is read-only, so new messages are disabled.
+        </p>
+      ) : null}
       <div className="flex flex-wrap items-center gap-2">
         <label className="sr-only" htmlFor="composer-provider">
           Provider
@@ -234,6 +294,7 @@ export function Composer({
           <Checkbox
             aria-label="Plan mode"
             checked={plan}
+            disabled={readOnly}
             onCheckedChange={(checked) =>
               setInteractionMode(checked ? "plan" : "normal")
             }
@@ -244,6 +305,7 @@ export function Composer({
           <Checkbox
             aria-label="Full access"
             checked={fullAccess}
+            disabled={readOnly}
             onCheckedChange={(checked) =>
               setPermissionMode(checked ? "full_access" : "supervised")
             }
@@ -267,6 +329,48 @@ export function Composer({
         </div>
       </div>
 
+      {attachments.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {attachments.map((attachment) => (
+            <span
+              key={attachment.attachment_id}
+              className="flex items-center gap-1"
+            >
+              {onGetAttachment ? (
+                <AttachmentChip
+                  attachment={attachment}
+                  getBlob={onGetAttachment}
+                />
+              ) : (
+                <span className="text-xs text-foreground">
+                  {attachment.name}
+                </span>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={`Remove ${attachment.name}`}
+                onClick={() =>
+                  setAttachments((current) =>
+                    current.filter(
+                      (candidate) =>
+                        candidate.attachment_id !== attachment.attachment_id,
+                    ),
+                  )
+                }
+              >
+                Remove
+              </Button>
+            </span>
+          ))}
+        </div>
+      ) : null}
+      {uploadError ? (
+        <p className="text-xs text-danger" role="alert">
+          {uploadError}
+        </p>
+      ) : null}
+
       <div className="flex items-end gap-2">
         <textarea
           className={cn(
@@ -277,6 +381,7 @@ export function Composer({
           placeholder="Message the agent"
           value={text}
           aria-label="Message"
+          disabled={readOnly}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
             if (event.key !== "Enter") {
@@ -293,7 +398,64 @@ export function Composer({
             }
           }}
         />
-        <Button type="submit">{submitLabel}</Button>
+        <Button type="submit" disabled={readOnly}>
+          {submitLabel}
+        </Button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        {onUploadAttachment ? (
+          <input
+            type="file"
+            aria-label="Attach file to message"
+            className="text-xs text-muted-foreground"
+            disabled={readOnly}
+            onChange={(event) => {
+              void upload(event.target.files);
+              event.target.value = "";
+            }}
+          />
+        ) : null}
+        {contextChips.length > 0 ? (
+          <div className="relative">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={readOnly}
+              aria-haspopup="listbox"
+              aria-expanded={contextOpen}
+              onClick={() => setContextOpen((current) => !current)}
+            >
+              Add context
+            </Button>
+            {contextOpen ? (
+              <div
+                role="listbox"
+                aria-label="Context references"
+                className="absolute bottom-full left-0 z-20 mb-1 min-w-48 rounded-md border border-border bg-surface-raised p-1 shadow-lg"
+              >
+                {contextChips.map((chip) => (
+                  <div
+                    key={chip.uri}
+                    role="option"
+                    aria-selected={false}
+                    tabIndex={0}
+                    className="cursor-pointer rounded-sm px-2 py-1 text-xs text-foreground hover:bg-surface-muted"
+                    onClick={() => addContext(chip)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        addContext(chip);
+                      }
+                    }}
+                  >
+                    {chip.label}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </form>
   );

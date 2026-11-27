@@ -63,6 +63,8 @@ async function bootstrap(): Promise<void> {
       store.setProjects(hostId, await http.listProjects());
     },
     http,
+    wsUrl: endpoint.ws_url,
+    baseUrl: endpoint.base_url,
     onEvent: (listener) =>
       rpc.onEvent((frame) => {
         const envelope: EventEnvelope = {

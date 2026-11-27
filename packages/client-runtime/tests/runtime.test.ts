@@ -1622,11 +1622,7 @@ describe("client runtime extension", () => {
       method: string,
       result: unknown,
     ) => void;
-    applyRpcResult?: (
-      hostId: string,
-      method: string,
-      result: unknown,
-    ) => void;
+    applyRpcResult?: (hostId: string, method: string, result: unknown) => void;
     applyResult?: (hostId: string, method: string, result: unknown) => void;
     setQuickActions?: (
       hostId: string,
@@ -1729,9 +1725,9 @@ describe("client runtime extension", () => {
         checkpoint: checkpointFixture("cp1", "t1"),
       }),
     );
-    expect(JSON.stringify(hostSlice(store, "checkpointsByThread").t1)).toContain(
-      "cp1",
-    );
+    expect(
+      JSON.stringify(hostSlice(store, "checkpointsByThread").t1),
+    ).toContain("cp1");
     store.applyEvent(
       "hostA",
       envelope(2, "t1", {
@@ -2025,11 +2021,7 @@ describe("client runtime extension", () => {
         // Implementations may prefer a single size object; retried below.
       }
       let frame = lastFrame(socket);
-      if (
-        frame?.type !== "resize" ||
-        frame.cols !== 100 ||
-        frame.rows !== 40
-      ) {
+      if (frame?.type !== "resize" || frame.cols !== 100 || frame.rows !== 40) {
         resize?.call(client, { cols: 100, rows: 40 });
         frame = lastFrame(socket);
       }

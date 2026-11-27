@@ -275,6 +275,8 @@ function seedThread(
     turns: extra.turns ?? [],
     queued_turns: extra.queued ?? [],
     approvals: extra.approvals ?? [],
+    action_approvals: [],
+    attachments: [],
     committed_seq: 1,
     hot: extra.hot ?? null,
   });
@@ -340,6 +342,8 @@ function snapshotFor(
     turns: extra.turns ?? [],
     queued_turns: [],
     approvals: [],
+    action_approvals: [],
+    attachments: [],
     committed_seq: extra.committedSeq ?? 2,
     hot: extra.hot ?? null,
   };
@@ -369,6 +373,25 @@ describe("Braid workbench app flow", () => {
     expect(await screen.findByText("Ready")).toBeInTheDocument();
     expect(screen.getAllByText("codex").length).toBeGreaterThan(0);
     expect(screen.getAllByText("claude").length).toBeGreaterThan(0);
+  });
+
+  it("renders the three resizable panes with the thread list separated from the workspace", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client);
+
+    renderApp(client);
+
+    expect(
+      await screen.findByRole("complementary", { name: /projects/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("complementary", { name: /threads/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: /thread workspace/i }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("separator").length).toBeGreaterThanOrEqual(2);
   });
 
   it("creates_project_and_thread", async () => {
