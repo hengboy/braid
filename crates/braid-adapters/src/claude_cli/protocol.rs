@@ -3,16 +3,69 @@
 //! A turn is a pair of newline-delimited JSON streams: user and control-response frames on stdin,
 //! system/assistant/user/result/control-request frames on stdout.
 
+use braid_core::ports::{AdapterError, ResolvedAttachment};
 use braid_protocol::domain::TurnUsage;
 use serde_json::{Value, json};
 
+/// Whether an attachment media type can be inlined as an Anthropic base64 image block.
+pub(crate) fn is_inline_image(mime_type: &str) -> bool {
+    matches!(
+        mime_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+/// Builds the Anthropic content blocks of one user turn.
+///
+/// The user text comes first. Images are inlined as base64 `image` blocks carrying their exact
+/// media type, while every other attachment becomes path metadata: a labelled text block followed
+/// by the blob path in its own block, so the model receives an exact path it can open instead of
+/// file bytes.
+pub(crate) fn user_content(
+    text: &str,
+    attachments: &[ResolvedAttachment],
+) -> Result<Vec<Value>, AdapterError> {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    for attachment in attachments {
+        if is_inline_image(&attachment.mime_type) {
+            let data = attachment.encode_base64()?;
+            content.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": attachment.mime_type,
+                    "data": data,
+                },
+            }));
+        } else {
+            content.push(json!({
+                "type": "text",
+                "text": format!(
+                    "Attachment {} ({}) on disk:",
+                    attachment.filename, attachment.mime_type
+                ),
+            }));
+            content.push(json!({
+                "type": "text",
+                "text": attachment.path.to_string_lossy(),
+            }));
+        }
+    }
+    Ok(content)
+}
+
 /// Builds the first or a steering user frame.
 pub(crate) fn user_frame(text: &str, session: Option<&str>) -> Value {
+    user_frame_with_content(vec![json!({ "type": "text", "text": text })], session)
+}
+
+/// Builds a user frame from already assembled Anthropic content blocks.
+pub(crate) fn user_frame_with_content(content: Vec<Value>, session: Option<&str>) -> Value {
     let mut frame = json!({
         "type": "user",
         "message": {
             "role": "user",
-            "content": [{ "type": "text", "text": text }],
+            "content": content,
         },
     });
     if let Some(session) = session {

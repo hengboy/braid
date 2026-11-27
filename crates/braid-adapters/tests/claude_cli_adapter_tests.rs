@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use braid_adapters::claude_cli::ClaudeCliAdapter;
 use braid_core::ports::{
-    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, SteerInput,
+    TurnContext,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
@@ -45,6 +46,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         interaction_mode: InteractionMode::Normal,
         cwd: dir.to_path_buf(),
         env: Vec::new(),
+        resolved_attachments: vec![],
     }
 }
 
@@ -64,6 +66,63 @@ fn log_lines(path: &Path) -> Vec<Value> {
                 .unwrap_or_else(|error| panic!("bad log line {line}: {error}"))
         })
         .collect()
+}
+
+/// The standard base64 encoding of the eight-byte PNG signature below.
+const PNG_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+const PNG_BASE64: &str = "iVBORw0KGgo=";
+
+/// Writes one PNG and one text blob and resolves them through the public port type.
+fn resolved_attachments(dir: &Path) -> (Vec<ResolvedAttachment>, PathBuf, PathBuf) {
+    let png_path = dir.join("screenshot.png");
+    let text_path = dir.join("notes.txt");
+    std::fs::write(&png_path, PNG_BYTES).expect("png blob should be written");
+    std::fs::write(&text_path, b"token=abc\n").expect("text blob should be written");
+    (
+        vec![
+            ResolvedAttachment {
+                attachment_id: "att-png".into(),
+                filename: "screenshot.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: PNG_BYTES.len() as i64,
+                sha256: "0".repeat(64),
+                path: png_path.clone(),
+            },
+            ResolvedAttachment {
+                attachment_id: "att-text".into(),
+                filename: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                size_bytes: 10,
+                sha256: "1".repeat(64),
+                path: text_path.clone(),
+            },
+        ],
+        png_path,
+        text_path,
+    )
+}
+
+fn has_string_value(value: &Value, expected: &str) -> bool {
+    match value {
+        Value::String(text) => text == expected,
+        Value::Array(items) => items.iter().any(|item| has_string_value(item, expected)),
+        Value::Object(map) => map.values().any(|child| has_string_value(child, expected)),
+        _ => false,
+    }
+}
+
+fn first_input_content(lines: &[Value]) -> Vec<Value> {
+    lines
+        .iter()
+        .find_map(|entry| {
+            entry
+                .get("input_frame")
+                .and_then(|frame| frame.get("message"))
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_array)
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no stream-json user input was recorded: {lines:?}"))
 }
 
 fn argv_of(lines: &[Value]) -> Vec<String> {
@@ -204,6 +263,67 @@ async fn start_turn_spawns_stream_json_with_required_flags_and_isolated_config_d
         std::env::var("CLAUDE_CONFIG_DIR").ok(),
         host_config_before,
         "host process env was mutated"
+    );
+}
+
+// AC-014: PNG bytes are inlined as a base64 Anthropic image block and the text file travels as
+// local-path metadata in the stream-json user input.
+#[tokio::test]
+async fn start_turn_inlines_png_as_base64_and_forwards_text_path_metadata() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("attachments.log");
+    let (attachments, _png_path, text_path) = resolved_attachments(dir.path());
+    let mut turn_ctx = ctx(dir.path(), None);
+    turn_ctx.resolved_attachments = attachments;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter(&log)
+        .start_turn(turn_ctx, tx)
+        .await
+        .expect("start_turn with attachments should succeed");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn should complete: {events:?}"
+    );
+
+    let content = first_input_content(&log_lines(&log));
+    let images: Vec<&Value> = content
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
+        .collect();
+    assert_eq!(images.len(), 1, "one image block expected: {content:?}");
+    assert_eq!(
+        images[0].pointer("/source/type").and_then(Value::as_str),
+        Some("base64"),
+        "image source must be base64: {}",
+        images[0]
+    );
+    assert_eq!(
+        images[0]
+            .pointer("/source/media_type")
+            .and_then(Value::as_str),
+        Some("image/png"),
+        "image media type must be preserved: {}",
+        images[0]
+    );
+    assert_eq!(
+        images[0].pointer("/source/data").and_then(Value::as_str),
+        Some(PNG_BASE64),
+        "image data must be the standard base64 of the file bytes: {}",
+        images[0]
+    );
+
+    let text_parts: Vec<&Value> = content
+        .iter()
+        .filter(|part| has_string_value(part, &text_path.to_string_lossy()))
+        .collect();
+    assert_eq!(
+        text_parts.len(),
+        1,
+        "the text file must appear once as path metadata: {content:?}"
     );
 }
 
@@ -911,10 +1031,28 @@ async fn fork_and_rewind_report_unsupported() {
     );
     assert!(
         matches!(
-            cli.rewind("session-fake-claude", "checkpoint-1").await,
+            cli.rewind("session-fake-claude", 2).await,
             Err(AdapterError::Unsupported(_))
         ),
         "rewind must report Unsupported"
+    );
+}
+
+// AC-006: an unsupported rewind rejects locally without spawning the CLI subprocess.
+#[tokio::test]
+async fn rewind_reports_unsupported_without_spawning_the_cli() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("rewind-no-spawn.log");
+    let cli = adapter(&log);
+
+    let result = cli.rewind("session-fake-claude", 3).await;
+    assert!(
+        matches!(result, Err(AdapterError::Unsupported(_))),
+        "rewind must be Unsupported: {result:?}"
+    );
+    assert!(
+        !log.exists(),
+        "an unsupported rewind must not spawn the CLI (no fixture log expected)"
     );
 }
 

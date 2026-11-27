@@ -11,13 +11,14 @@ use std::time::Duration;
 
 use braid_adapters::codex::CodexAdapter;
 use braid_core::ports::{
-    NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext, TurnHandle,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, SteerInput,
+    TurnContext, TurnHandle,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::{Instant, timeout};
 
@@ -56,6 +57,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         interaction_mode: InteractionMode::Normal,
         cwd: dir.to_path_buf(),
         env: vec![],
+        resolved_attachments: vec![],
     }
 }
 
@@ -144,6 +146,72 @@ fn has_string_field(value: &Value, key: &str, expected: &str) -> bool {
             .any(|child| has_string_field(child, key, expected)),
         _ => false,
     }
+}
+
+/// PNG signature bytes; their standard base64 form must never appear on the provider wire.
+const PNG_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+const PNG_BASE64: &str = "iVBORw0KGgo=";
+
+/// Writes one image and one text blob and resolves them through the public port type.
+fn resolved_attachments(dir: &Path) -> (Vec<ResolvedAttachment>, PathBuf, PathBuf) {
+    let png_path = dir.join("screenshot.png");
+    let text_path = dir.join("notes.txt");
+    std::fs::write(&png_path, PNG_BYTES).expect("png blob should be written");
+    std::fs::write(&text_path, b"token=abc\n").expect("text blob should be written");
+    (
+        vec![
+            ResolvedAttachment {
+                attachment_id: "att-png".into(),
+                filename: "screenshot.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: PNG_BYTES.len() as i64,
+                sha256: "0".repeat(64),
+                path: png_path.clone(),
+            },
+            ResolvedAttachment {
+                attachment_id: "att-text".into(),
+                filename: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                size_bytes: 10,
+                sha256: "1".repeat(64),
+                path: text_path.clone(),
+            },
+        ],
+        png_path,
+        text_path,
+    )
+}
+
+fn has_string_value(value: &Value, expected: &str) -> bool {
+    match value {
+        Value::String(text) => text == expected,
+        Value::Array(items) => items.iter().any(|item| has_string_value(item, expected)),
+        Value::Object(map) => map.values().any(|child| has_string_value(child, expected)),
+        _ => false,
+    }
+}
+
+fn input_frames(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn params_for<'a>(frames: &'a [Value], method: &str) -> &'a Value {
+    frames
+        .iter()
+        .find(|frame| frame.get("method").and_then(Value::as_str) == Some(method))
+        .unwrap_or_else(|| panic!("{method} input should be recorded: {frames:?}"))
+        .get("params")
+        .unwrap_or_else(|| panic!("{method} should carry params"))
+}
+
+fn input_for<'a>(frames: &'a [Value], method: &str) -> &'a Value {
+    params_for(frames, method)
+        .get("input")
+        .unwrap_or_else(|| panic!("{method} should carry an input array"))
 }
 
 #[tokio::test]
@@ -624,6 +692,7 @@ async fn steer_turn_forwards_text_to_the_provider() {
             SteerInput {
                 text: "adjust".into(),
                 attachments: vec![],
+                resolved_attachments: vec![],
             },
         )
         .await
@@ -643,6 +712,147 @@ async fn steer_turn_forwards_text_to_the_provider() {
     assert!(
         steer.to_string().contains("adjust"),
         "turn/steer must carry the steered text: {steer}"
+    );
+}
+
+// AC-014: on turn/start a PNG travels as a localImage path and a text file as path metadata;
+// the image bytes must never be inlined into the text input.
+#[tokio::test]
+async fn start_turn_forwards_image_and_text_attachments_on_turn_start() {
+    let dir = temp_dir("start-attachments");
+    let log = dir.join("frames.log");
+    let input_log = dir.join("input.log");
+    let adapter = adapter(&log).with_env(
+        "FAKE_CODEX_INPUT_LOG",
+        input_log.to_string_lossy().into_owned(),
+    );
+    let (attachments, png_path, text_path) = resolved_attachments(&dir);
+    let mut turn_ctx = ctx(&dir, None);
+    turn_ctx.resolved_attachments = attachments;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    adapter
+        .start_turn(turn_ctx, tx)
+        .await
+        .expect("start_turn with attachments should succeed");
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| matches!(
+            event,
+            NormalizedAgentEvent::TurnCompleted { .. }
+        ))
+        .await
+        .is_some(),
+        "turn should complete"
+    );
+
+    let frames = input_frames(&input_log);
+    let start = input_for(&frames, "turn/start");
+    let input = start.as_array().expect("turn/start input should be an array");
+    let images: Vec<&Value> = input
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("localImage"))
+        .collect();
+    assert_eq!(images.len(), 1, "exactly one localImage item expected: {input:?}");
+    let png = png_path.to_string_lossy();
+    assert!(
+        has_string_value(images[0], &png),
+        "localImage must point at the PNG blob path: {}",
+        images[0]
+    );
+    assert!(
+        has_string_value(images[0], "image/png"),
+        "localImage must carry the image media type: {}",
+        images[0]
+    );
+
+    let text_items: Vec<&Value> = input
+        .iter()
+        .filter(|item| has_string_value(item, &text_path.to_string_lossy()))
+        .collect();
+    assert_eq!(
+        text_items.len(),
+        1,
+        "the text file must appear once as local-path metadata: {input:?}"
+    );
+
+    let wire = start.to_string();
+    assert!(
+        !wire.contains(PNG_BASE64),
+        "PNG bytes must not be inlined as base64 text: {wire}"
+    );
+    assert!(
+        !input.iter().any(|item| {
+            item.get("type").and_then(Value::as_str) == Some("text")
+                && item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains("PNG"))
+        }),
+        "PNG bytes must not be inlined as a text item: {input:?}"
+    );
+}
+
+// AC-014: steering a running turn forwards the same resolved image and text metadata.
+#[tokio::test]
+async fn steer_turn_forwards_resolved_attachments_on_turn_steer() {
+    let dir = temp_dir("steer-attachments");
+    let log = dir.join("frames.log");
+    let input_log = dir.join("input.log");
+    let adapter = adapter(&log).with_env(
+        "FAKE_CODEX_INPUT_LOG",
+        input_log.to_string_lossy().into_owned(),
+    );
+    let (attachments, png_path, text_path) = resolved_attachments(&dir);
+
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| matches!(
+            event,
+            NormalizedAgentEvent::TurnStarted { .. }
+        ))
+        .await
+        .is_some(),
+        "turn should start before steering"
+    );
+    adapter
+        .steer_turn(
+            &handle,
+            SteerInput {
+                text: "adjust".into(),
+                attachments: vec![],
+                resolved_attachments: attachments,
+            },
+        )
+        .await
+        .expect("steer_turn with attachments should succeed");
+
+    let frames = input_frames(&input_log);
+    let steer = input_for(&frames, "turn/steer");
+    let input = steer.as_array().expect("turn/steer input should be an array");
+    let images: Vec<&Value> = input
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("localImage"))
+        .collect();
+    assert_eq!(images.len(), 1, "steer must carry one localImage item: {input:?}");
+    assert!(
+        has_string_value(images[0], &png_path.to_string_lossy()),
+        "steer localImage must point at the PNG blob: {}",
+        images[0]
+    );
+    assert!(
+        has_string_value(images[0], "image/png"),
+        "steer localImage must carry the media type: {}",
+        images[0]
+    );
+    assert!(
+        input
+            .iter()
+            .any(|item| has_string_value(item, &text_path.to_string_lossy())),
+        "steer must carry the text file as local-path metadata: {input:?}"
+    );
+    assert!(
+        !steer.to_string().contains(PNG_BASE64),
+        "steer must not inline the PNG bytes: {steer}"
     );
 }
 
@@ -770,32 +980,47 @@ async fn fork_session_issues_thread_fork_and_returns_provider_thread_id() {
     );
 }
 
+// AC-006: rewind sends the exact turn count for the session and surfaces provider errors as
+// AdapterError rather than Ok(()).
 #[tokio::test]
 async fn rewind_issues_thread_rollback_with_session_and_turn_count() {
     let dir = temp_dir("rewind");
     let log = dir.join("frames.log");
-    let adapter = adapter(&log);
+    let input_log = dir.join("input.log");
+    let adapter = adapter(&log).with_env(
+        "FAKE_CODEX_INPUT_LOG",
+        input_log.to_string_lossy().into_owned(),
+    );
 
     adapter
-        .rewind("session-source", "2")
+        .rewind("session-source", 2)
         .await
         .expect("rewind should succeed on provider acknowledgement");
 
-    let frames = log_frames(&log);
-    let rollback =
-        frame_for(&frames, "thread/rollback").expect("thread/rollback frame should be logged");
+    let frames = input_frames(&input_log);
+    let rollback = params_for(&frames, "thread/rollback");
     assert_eq!(
-        rollback.pointer("/params/threadId").and_then(Value::as_str),
+        rollback.pointer("/threadId").and_then(Value::as_str),
         Some("session-source"),
         "thread/rollback must carry the session: {rollback}"
     );
-    let turns = rollback
-        .pointer("/params/numTurns")
-        .cloned()
-        .expect("thread/rollback must carry the turn count");
+    assert_eq!(
+        rollback.pointer("/numTurns").and_then(Value::as_u64),
+        Some(2),
+        "thread/rollback must carry the exact numeric turn count: {rollback}"
+    );
+}
+
+#[tokio::test]
+async fn rewind_maps_provider_protocol_error_to_adapter_error() {
+    let dir = temp_dir("rewind-error");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log).with_env("FAKE_CODEX_REWIND_ERROR", "1");
+
+    let result = adapter.rewind("session-source", 3).await;
     assert!(
-        turns == json!("2") || turns.as_u64() == Some(2),
-        "thread/rollback must carry the requested turn count: {rollback}"
+        matches!(result, Err(AdapterError::Protocol(_))),
+        "a provider rewind error must map to AdapterError::Protocol: {result:?}"
     );
 }
 

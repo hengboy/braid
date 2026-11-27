@@ -25,7 +25,7 @@ use braid_protocol::host::{
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use crate::executable;
 use crate::process::{
@@ -40,12 +40,17 @@ const INIT_REQUEST_ID: u64 = 1;
 /// Request id used for the one-shot request that follows an `initialize` handshake.
 const ONESHOT_REQUEST_ID: u64 = 2;
 
+/// How long a request the adapter awaits a reply for may stay unanswered.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Per-turn state shared by the reader, watchdog and public adapter calls.
 struct TurnRuntime {
     thread_id: String,
     process: Arc<ManagedProcess>,
     stdin: AsyncMutex<ChildStdin>,
     pending: Mutex<HashMap<String, Value>>,
+    /// Replies awaited by adapter-initiated requests, keyed by JSON-RPC id.
+    awaited: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>,
     monitor: Arc<ActivityMonitor>,
     next_id: AtomicU64,
 }
@@ -58,6 +63,37 @@ impl TurnRuntime {
 
     fn next_request_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Registers the reply slot of request `id` before the request is written.
+    fn await_reply(&self, id: u64) -> oneshot::Receiver<Result<Value, AdapterError>> {
+        let (sender, receiver) = oneshot::channel();
+        self.awaited
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(id, sender);
+        receiver
+    }
+
+    /// Forgets a reply slot whose request could not be written.
+    fn abandon_reply(&self, id: u64) {
+        self.awaited
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&id);
+    }
+
+    /// Delivers the reply of request `id` to its awaiting caller, if any.
+    fn complete_reply(&self, id: u64, result: Result<Value, AdapterError>) {
+        let Some(sender) = self
+            .awaited
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&id)
+        else {
+            return;
+        };
+        let _ = sender.send(result);
     }
 }
 
@@ -457,6 +493,7 @@ impl ProviderAdapter for CodexAdapter {
             process: process.clone(),
             stdin: AsyncMutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
+            awaited: Mutex::new(HashMap::new()),
             monitor: monitor.clone(),
             next_id: AtomicU64::new(3),
         });
@@ -468,7 +505,10 @@ impl ProviderAdapter for CodexAdapter {
                 "turn/start",
                 json!({
                     "threadId": runtime.thread_id,
-                    "input": [{ "type": "text", "text": ctx.user_message.text }],
+                    "input": protocol::turn_input(
+                        &ctx.user_message.text,
+                        &ctx.resolved_attachments,
+                    ),
                     "effort": ctx.reasoning_effort,
                 }),
             ))
@@ -526,14 +566,30 @@ impl ProviderAdapter for CodexAdapter {
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
         runtime.monitor.touch();
         let id = runtime.next_request_id();
-        runtime
-            .write(&protocol::request(
-                id,
-                "turn/steer",
-                json!({ "threadId": runtime.thread_id, "text": input.text }),
-            ))
-            .await?;
-        Ok(SteerAck { accepted: true })
+        let reply = runtime.await_reply(id);
+        let request = protocol::request(
+            id,
+            "turn/steer",
+            json!({
+                "threadId": runtime.thread_id,
+                "text": input.text,
+                "input": protocol::turn_input(&input.text, &input.resolved_attachments),
+            }),
+        );
+        if let Err(error) = runtime.write(&request).await {
+            runtime.abandon_reply(id);
+            return Err(error);
+        }
+        match tokio::time::timeout(REPLY_TIMEOUT, reply).await {
+            Ok(Ok(Ok(_))) => Ok(SteerAck { accepted: true }),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(_)) => Err(AdapterError::Protocol(
+                "turn/steer reply channel closed".to_owned(),
+            )),
+            Err(_) => Err(AdapterError::Protocol(
+                "turn/steer was not acknowledged by the provider".to_owned(),
+            )),
+        }
     }
 
     async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
@@ -585,10 +641,7 @@ impl ProviderAdapter for CodexAdapter {
             })
     }
 
-    async fn rewind(&self, session_id: &str, checkpoint_id: &str) -> Result<(), AdapterError> {
-        let num_turns: u64 = checkpoint_id.trim().parse().map_err(|_| {
-            AdapterError::Protocol(format!("checkpoint `{checkpoint_id}` is not a turn count"))
-        })?;
+    async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
         let cwd = std::env::current_dir().map_err(|error| AdapterError::Io(error.to_string()))?;
         let AppServer {
             process,
@@ -676,6 +729,15 @@ async fn handle_frame(
     tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) -> bool {
     let Some(method) = frame.get("method").and_then(Value::as_str) else {
+        // A reply to an adapter-initiated request ("id" and either "result" or "error") is routed
+        // to the caller awaiting it; anything else without a method is not meaningful here.
+        if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+            let result = match frame.get("error") {
+                Some(error) => Err(AdapterError::Protocol(error.to_string())),
+                None => Ok(frame.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            runtime.complete_reply(id, result);
+        }
         return false;
     };
     let params = frame.get("params").cloned().unwrap_or(Value::Null);

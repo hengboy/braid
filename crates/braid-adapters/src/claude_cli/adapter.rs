@@ -455,6 +455,8 @@ impl ProviderAdapter for ClaudeCliAdapter {
 
         let program = self.program()?;
         let args = self.turn_args(&ctx);
+        // Encode attachments before spawning so an unreadable blob never leaves an orphan child.
+        let content = protocol::user_content(&ctx.user_message.text, &ctx.resolved_attachments)?;
         // Session-scoped variables are merged over the adapter defaults and applied to the child
         // only, so two sessions can hold distinct provider state without touching the host env.
         let mut env = self.env.clone();
@@ -476,7 +478,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
         let session = ctx.provider_session_id.clone();
         process::write_frame(
             &mut stdin,
-            &protocol::user_frame(&ctx.user_message.text, session.as_deref()),
+            &protocol::user_frame_with_content(content, session.as_deref()),
         )
         .await?;
 

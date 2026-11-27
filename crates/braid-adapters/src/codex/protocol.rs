@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use braid_core::ports::AdapterError;
+use braid_core::ports::{AdapterError, ResolvedAttachment};
 use braid_protocol::domain::{ApprovalRequest, ToolCallStatus, TurnUsage};
 use serde_json::{Value, json};
 use tokio::io::BufReader;
@@ -61,6 +61,41 @@ pub(crate) async fn await_response(
     })
     .await
     .map_err(|_| AdapterError::Io("timed out waiting for the provider handshake".to_owned()))?
+}
+
+/// Whether an attachment media type can travel as a `localImage` item.
+pub(crate) fn is_inline_image(mime_type: &str) -> bool {
+    matches!(
+        mime_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+/// Builds the `input` array of a `turn/start` or `turn/steer` request.
+///
+/// The user text comes first, then one item per resolved attachment: images reference their blob
+/// path as `localImage`, and every other type travels as local-file path metadata. Attachment bytes
+/// are never inlined into the text input.
+pub(crate) fn turn_input(text: &str, attachments: &[ResolvedAttachment]) -> Value {
+    let mut input = vec![json!({ "type": "text", "text": text })];
+    for attachment in attachments {
+        let path = attachment.path.to_string_lossy();
+        if is_inline_image(&attachment.mime_type) {
+            input.push(json!({
+                "type": "localImage",
+                "path": path,
+                "mimeType": attachment.mime_type,
+            }));
+        } else {
+            input.push(json!({
+                "type": "localFile",
+                "path": path,
+                "filename": attachment.filename,
+                "mimeType": attachment.mime_type,
+            }));
+        }
+    }
+    Value::Array(input)
 }
 
 /// Whether `method` is a server-initiated approval request.
