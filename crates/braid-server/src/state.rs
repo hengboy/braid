@@ -1,6 +1,6 @@
 //! Shared server state assembled by a host entry point.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -84,8 +84,6 @@ pub struct ServerState {
     sessions: AtomicU64,
     /// Digests of pairing codes this listener already burned, newest last.
     recently_redeemed: Mutex<VecDeque<[u8; 32]>>,
-    /// Terminal sessions this listener opened through its HTTP terminal endpoint, by workspace.
-    terminal_sessions: Mutex<HashMap<String, String>>,
 }
 
 impl ServerState {
@@ -147,7 +145,6 @@ impl ServerState {
             max_attachment_bytes: collaborators.max_attachment_bytes,
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
-            terminal_sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -183,43 +180,5 @@ impl ServerState {
     pub(crate) fn next_session_id(&self) -> String {
         let ordinal = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
         format!("{}-{ordinal}", self.identity.host_id)
-    }
-
-    /// Remember a terminal this listener opened through the HTTP terminal endpoint.
-    ///
-    /// The endpoint lists the shells a client can open, attach to and close directly. A Quick
-    /// Action terminal is announced by its run result and resolved by identifier instead, so it is
-    /// not part of that management listing.
-    pub(crate) fn remember_terminal_session(&self, session_id: &str, workspace_id: &str) {
-        self.terminal_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(session_id.to_owned(), workspace_id.to_owned());
-    }
-
-    /// Forget a terminal this listener no longer retains.
-    pub(crate) fn forget_terminal_session(&self, session_id: &str) {
-        self.terminal_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
-    }
-
-    /// Drop remembered terminals of `workspace_id` that the adapter no longer retains.
-    pub(crate) fn retain_terminal_sessions(&self, workspace_id: &str, retained: &[String]) {
-        self.terminal_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .retain(|session_id, owner| {
-                owner != workspace_id || retained.iter().any(|id| id == session_id)
-            });
-    }
-
-    /// Whether this listener opened the terminal through its HTTP terminal endpoint.
-    pub(crate) fn is_terminal_session(&self, session_id: &str) -> bool {
-        self.terminal_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .contains_key(session_id)
     }
 }

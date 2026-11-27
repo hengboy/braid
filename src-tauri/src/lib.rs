@@ -323,7 +323,7 @@ pub fn start_local_host_with_secret_store(
                 .build()
                 .context("build the embedded host runtime")?;
             runtime.block_on(async move {
-                let (started, server, runtime_handle, pty, watcher) =
+                let (started, server, runtime_handle, pty, watcher, bridge) =
                     match start_host(data_dir).await {
                         Ok(parts) => parts,
                         Err(error) => {
@@ -335,6 +335,7 @@ pub fn start_local_host_with_secret_store(
                     return Ok(());
                 }
                 let _ = shutdown_rx.await;
+                bridge.abort();
                 server.shutdown().await;
                 runtime_handle.shutdown().await;
                 pty.shutdown().await;
@@ -380,6 +381,7 @@ async fn start_host(
     RuntimeHandle,
     Arc<PtyManager>,
     Arc<WorkspaceWatcher>,
+    tokio::task::JoinHandle<()>,
 )> {
     let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
         .context("load the host configuration")?;
@@ -466,8 +468,40 @@ async fn start_host(
         .await
         .context("reconcile turns that survived a crash")?;
 
+    // The embedded host mirrors disk changes onto every thread bound to the changed workspace.
+    // Shutdown aborts the bridge before the runtime it publishes to stops.
+    let bridge = {
+        let storage = storage.clone();
+        let bus = runtime_handle.bus();
+        let mut changes = watcher.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match changes.recv().await {
+                    Ok(change) => {
+                        match storage
+                            .list_thread_ids_by_workspace(&change.workspace_id)
+                            .await
+                        {
+                            Ok(thread_ids) => bus
+                                .publish_workspace_files_changed(&change.workspace_id, &thread_ids),
+                            Err(error) => tracing::debug!(
+                                %error,
+                                workspace_id = %change.workspace_id,
+                                "resolving the threads bound to a changed workspace failed"
+                            ),
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "workspace change notifications lagged");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+    };
+
     let origins = merge_origins(&config.allowed_origins);
-    let descriptor = host_descriptor(&identity, providers.as_ref());
+    let descriptor = host_descriptor(&identity, providers.as_ref(), max_attachment_bytes);
     let config = ServerConfig {
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         web_dist: None,
@@ -512,11 +546,15 @@ async fn start_host(
         storage,
         pty: pty.clone(),
     };
-    Ok((started, server, runtime_handle, pty, watcher))
+    Ok((started, server, runtime_handle, pty, watcher, bridge))
 }
 
 /// Describe the embedded host the same way the WebSocket handshake does.
-fn host_descriptor(identity: &HostIdentity, providers: &dyn ProviderRegistry) -> HostDescriptor {
+fn host_descriptor(
+    identity: &HostIdentity,
+    providers: &dyn ProviderRegistry,
+    max_attachment_bytes: u64,
+) -> HostDescriptor {
     HostDescriptor {
         host_id: identity.host_id.clone(),
         display_name: identity.display_name.clone(),
@@ -533,7 +571,7 @@ fn host_descriptor(identity: &HostIdentity, providers: &dyn ProviderRegistry) ->
             supports_queued_messages: true,
             supports_paginated_diff: true,
             supports_attachments: true,
-            max_attachment_bytes: braid_server::config::DEFAULT_MAX_ATTACHMENT_BYTES,
+            max_attachment_bytes,
             supports_sdk_bridge: false,
         },
     }

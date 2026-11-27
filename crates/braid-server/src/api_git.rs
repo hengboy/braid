@@ -294,15 +294,6 @@ pub(crate) async fn list_pty_sessions(
         .list_sessions(&workspace.workspace_id)
         .await
         .sessions;
-    let retained: Vec<String> = sessions
-        .iter()
-        .map(|session| session.session_id.clone())
-        .collect();
-    state.retain_terminal_sessions(&workspace.workspace_id, &retained);
-    let sessions = sessions
-        .into_iter()
-        .filter(|session| state.is_terminal_session(&session.session_id))
-        .collect();
     Ok(Json(PtySessionsResponse { sessions }))
 }
 
@@ -356,7 +347,6 @@ pub(crate) async fn create_pty_session(
         .create_session(&workspace.workspace_id, worktree, cols, rows)
         .await
         .map_err(pty_error)?;
-    state.remember_terminal_session(&session.session_id, &workspace.workspace_id);
     Ok(Json(session))
 }
 
@@ -370,7 +360,6 @@ pub(crate) async fn close_pty_session(
         .close_session(&session_id)
         .await
         .map_err(pty_error)?;
-    state.forget_terminal_session(&session_id);
     Ok(StatusCode::OK)
 }
 
