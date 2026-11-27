@@ -8514,3 +8514,525 @@ mod slice_b1 {
         handle.shutdown().await;
     }
 }
+
+// AC-006: committed thread status changes must carry the current thread row in thread_updated.
+#[derive(Debug)]
+struct ThreadUpdateEvent {
+    seq: i64,
+    created_at: i64,
+    thread: braid_protocol::domain::Thread,
+}
+
+async fn max_event_seq(storage: &Storage) -> i64 {
+    storage
+        .read_scalar_i64("SELECT COALESCE(MAX(seq), 0) FROM events")
+        .await
+        .expect("max committed seq")
+}
+
+async fn committed_thread_updates(storage: &Storage, thread_id: &str) -> Vec<ThreadUpdateEvent> {
+    let rows = sqlx::query(
+        "SELECT seq, created_at, payload_json FROM events \
+         WHERE stream_id = ? AND event_type = 'thread_updated' ORDER BY seq",
+    )
+    .bind(format!("thread:{thread_id}"))
+    .fetch_all(storage.read_pool())
+    .await
+    .expect("committed thread_updated events");
+    rows.iter()
+        .map(|row| {
+            let seq: i64 = row.try_get("seq").expect("seq");
+            let created_at: i64 = row.try_get("created_at").expect("created_at");
+            let raw: String = row.try_get("payload_json").expect("payload");
+            let event: ServerEvent = serde_json::from_str(&raw).expect("event payload");
+            let ServerEvent::ThreadUpdated { thread } = event else {
+                panic!("thread_updated payload carried a different event");
+            };
+            ThreadUpdateEvent {
+                seq,
+                created_at,
+                thread,
+            }
+        })
+        .collect()
+}
+
+async fn first_event_after(
+    storage: &Storage,
+    thread_id: &str,
+    event_type: &str,
+    after_seq: i64,
+) -> (i64, i64) {
+    let rows = sqlx::query(
+        "SELECT seq, created_at FROM events \
+         WHERE stream_id = ? AND event_type = ? AND seq > ? ORDER BY seq LIMIT 1",
+    )
+    .bind(format!("thread:{thread_id}"))
+    .bind(event_type)
+    .bind(after_seq)
+    .fetch_all(storage.read_pool())
+    .await
+    .expect("trigger event lookup");
+    let row = rows.first().unwrap_or_else(|| {
+        panic!("no {event_type} committed after seq {after_seq} on thread {thread_id}")
+    });
+    (
+        row.try_get("seq").expect("trigger seq"),
+        row.try_get("created_at").expect("trigger created_at"),
+    )
+}
+
+async fn event_for_turn(
+    storage: &Storage,
+    thread_id: &str,
+    event_type: &str,
+    turn_id: &str,
+) -> (i64, i64) {
+    let rows = sqlx::query(
+        "SELECT seq, created_at, payload_json FROM events \
+         WHERE stream_id = ? AND event_type = ? ORDER BY seq",
+    )
+    .bind(format!("thread:{thread_id}"))
+    .bind(event_type)
+    .fetch_all(storage.read_pool())
+    .await
+    .expect("turn event lookup");
+    for row in &rows {
+        let raw: String = row.try_get("payload_json").expect("payload");
+        let payload: Value = serde_json::from_str(&raw).expect("event json");
+        if payload["turn"]["turn_id"].as_str() == Some(turn_id) {
+            return (
+                row.try_get("seq").expect("seq"),
+                row.try_get("created_at").expect("created_at"),
+            );
+        }
+    }
+    panic!("no {event_type} committed for turn {turn_id}");
+}
+
+async fn assert_status_thread_update_at(
+    storage: &Storage,
+    thread_id: &str,
+    expected_status: ThreadStatus,
+    trigger_created_at: i64,
+    cursor: i64,
+) -> i64 {
+    let stored = storage
+        .get_thread(thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        stored.status, expected_status,
+        "the persisted status must be {expected_status:?} before the event check"
+    );
+    let updates = committed_thread_updates(storage, thread_id).await;
+    let seqs: Vec<i64> = updates.iter().map(|update| update.seq).collect();
+    assert!(
+        seqs.windows(2).all(|pair| pair[0] < pair[1]),
+        "committed event seq must stay strictly monotonic: {seqs:?}"
+    );
+    let matches: Vec<&ThreadUpdateEvent> = updates
+        .iter()
+        .filter(|update| {
+            update.seq > cursor
+                && update.created_at == trigger_created_at
+                && update.thread.status == expected_status
+                && update.thread.thread_id == stored.thread_id
+                && update.thread.project_id == stored.project_id
+                && update.thread.workspace_id == stored.workspace_id
+                && update.thread.title == stored.title
+                && update.thread.provider == stored.provider
+                && update.thread.queue_held == stored.queue_held
+        })
+        .collect();
+    assert!(
+        !matches.is_empty(),
+        "expected a thread_updated carrying the current {expected_status:?} thread row in the \
+         transition transaction, but the committed updates were: {updates:?}"
+    );
+    matches[0].seq
+}
+
+async fn assert_status_thread_update(
+    storage: &Storage,
+    thread_id: &str,
+    expected_status: ThreadStatus,
+    trigger_type: &str,
+    cursor: i64,
+) -> i64 {
+    let (_, created_at) = first_event_after(storage, thread_id, trigger_type, cursor).await;
+    assert_status_thread_update_at(storage, thread_id, expected_status, created_at, cursor).await
+}
+
+// A queued turn can dispatch and finish before a live-row re-read observes the intermediate
+// status, so assert the committed envelope captured by the status write instead. The live row is
+// read only for fields that are stable across these transitions, never for `status`.
+async fn committed_status_update_seq(
+    storage: &Storage,
+    thread_id: &str,
+    expected_status: ThreadStatus,
+    trigger_created_at: i64,
+    cursor: i64,
+) -> i64 {
+    let stored = storage
+        .get_thread(thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    let updates = committed_thread_updates(storage, thread_id).await;
+    let seqs: Vec<i64> = updates.iter().map(|update| update.seq).collect();
+    assert!(
+        seqs.windows(2).all(|pair| pair[0] < pair[1]),
+        "committed event seq must stay strictly monotonic: {seqs:?}"
+    );
+    let matches: Vec<&ThreadUpdateEvent> = updates
+        .iter()
+        .filter(|update| {
+            update.seq > cursor
+                && update.created_at == trigger_created_at
+                && update.thread.status == expected_status
+                && update.thread.thread_id == stored.thread_id
+                && update.thread.project_id == stored.project_id
+                && update.thread.workspace_id == stored.workspace_id
+                && update.thread.title == stored.title
+                && update.thread.provider == stored.provider
+                && update.thread.queue_held == stored.queue_held
+        })
+        .collect();
+    assert!(
+        !matches.is_empty(),
+        "expected a committed thread_updated at created_at {trigger_created_at} after seq \
+         {cursor} carrying {expected_status:?}, but the committed updates were: {updates:?}"
+    );
+    matches[0].seq
+}
+
+async fn committed_status_update(
+    storage: &Storage,
+    thread_id: &str,
+    expected_status: ThreadStatus,
+    trigger_type: &str,
+    cursor: i64,
+) -> i64 {
+    let (_, created_at) = first_event_after(storage, thread_id, trigger_type, cursor).await;
+    committed_status_update_seq(storage, thread_id, expected_status, created_at, cursor).await
+}
+
+#[tokio::test]
+async fn dispatch_and_completion_commit_thread_updated_for_preparing_and_idle() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let created = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("thread events");
+    assert!(
+        created
+            .iter()
+            .any(|entry| matches!(&entry.event, ServerEvent::ThreadCreated { thread } if thread.thread_id == rig.tid)),
+        "thread creation must commit a ThreadCreated carrying the thread row"
+    );
+
+    let cursor = max_event_seq(&rig.storage).await;
+    let first = rig.send("status-first", "first turn").await;
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let tid = rig.tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::Preparing)
+            }
+        })
+        .await,
+        "the gated turn must leave the thread preparing"
+    );
+    let preparing_dispatch_seq = committed_status_update(
+        &rig.storage,
+        &rig.tid,
+        ThreadStatus::Preparing,
+        "turn_started",
+        cursor,
+    )
+    .await;
+
+    let queued = rig.queue("status-queued", "queued turn").await;
+    let queued_id = queued.data["queued_turn_id"]
+        .as_str()
+        .expect("queued turn id")
+        .to_owned();
+    assert_eq!(
+        turn_status(&rig.storage, &queued_id).await,
+        Some(TurnStatus::Queued)
+    );
+    rig.provider.release_start();
+    assert!(
+        rig.status(&first_id, TurnStatus::Completed).await,
+        "the first turn must complete"
+    );
+    let (_, first_completed_created_at) =
+        event_for_turn(&rig.storage, &rig.tid, "turn_completed", &first_id).await;
+    let preparing_queued_seq = committed_status_update_seq(
+        &rig.storage,
+        &rig.tid,
+        ThreadStatus::Preparing,
+        first_completed_created_at,
+        cursor,
+    )
+    .await;
+
+    assert!(
+        rig.status(&queued_id, TurnStatus::Completed).await,
+        "the queued turn must be dispatched and complete"
+    );
+    let (_, queued_completed_created_at) =
+        event_for_turn(&rig.storage, &rig.tid, "turn_completed", &queued_id).await;
+    let idle_seq = committed_status_update_seq(
+        &rig.storage,
+        &rig.tid,
+        ThreadStatus::Idle,
+        queued_completed_created_at,
+        cursor,
+    )
+    .await;
+    assert!(
+        preparing_dispatch_seq < preparing_queued_seq && preparing_queued_seq < idle_seq,
+        "thread_updated transitions must commit in preparing -> preparing -> idle order: \
+         {preparing_dispatch_seq}, {preparing_queued_seq}, {idle_seq}"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn approval_waiting_and_working_commit_thread_updated_for_each_transition() {
+    let rig = Rig::new(
+        supervised_caps(),
+        Some(MockTurnScript {
+            events: vec![NormalizedAgentEvent::ApprovalRequested {
+                request_id: "status-req".to_owned(),
+                kind: ApprovalKind::ToolApproval,
+                request: ApprovalRequest {
+                    tool_name: Some("Bash".to_owned()),
+                    command: Some("ls".to_owned()),
+                    payload: json!({}),
+                },
+            }],
+            await_approval: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let cursor = max_event_seq(&rig.storage).await;
+    let submitted = rig.send("status-approval", "ask for approval").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = wait_for_pending(&rig.storage, &rig.tid).await;
+    assert_status_thread_update(
+        &rig.storage,
+        &rig.tid,
+        ThreadStatus::WaitingApproval,
+        "approval_requested",
+        cursor,
+    )
+    .await;
+
+    let cursor = max_event_seq(&rig.storage).await;
+    let response = rig
+        .submit(
+            "status-approve",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id,
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: Some("status-test".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let tid = rig.tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::Working)
+            }
+        })
+        .await,
+        "an approved turn must put the thread back to working"
+    );
+    assert_status_thread_update(
+        &rig.storage,
+        &rig.tid,
+        ThreadStatus::Working,
+        "approval_resolved",
+        cursor,
+    )
+    .await;
+
+    let cursor = max_event_seq(&rig.storage).await;
+    let cancelled = rig
+        .submit(
+            "status-cancel",
+            Command::TurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id,
+                hold_queue: true,
+            },
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let tid = rig.tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::Idle)
+            }
+        })
+        .await,
+        "cancelling the last turn must return the thread to idle"
+    );
+    assert_status_thread_update(
+        &rig.storage,
+        &rig.tid,
+        ThreadStatus::Idle,
+        "thread_updated",
+        cursor,
+    )
+    .await;
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn error_and_auth_required_terminal_states_commit_thread_updated() {
+    let failing = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            fail: Some(("provider_error".to_owned(), "boom".to_owned())),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let cursor = max_event_seq(&failing.storage).await;
+    failing.send("status-error", "fail this turn").await;
+    assert!(
+        wait_until(|| {
+            let storage = failing.storage.clone();
+            let tid = failing.tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::Error)
+            }
+        })
+        .await,
+        "a failed turn must leave the thread in error"
+    );
+    assert_status_thread_update(
+        &failing.storage,
+        &failing.tid,
+        ThreadStatus::Error,
+        "turn_updated",
+        cursor,
+    )
+    .await;
+    failing.handle.shutdown().await;
+
+    let auth = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            events: vec![NormalizedAgentEvent::AuthRequired {
+                message: "login expired".to_owned(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await;
+    let cursor = max_event_seq(&auth.storage).await;
+    auth.send("status-auth", "needs credentials").await;
+    assert!(
+        wait_until(|| {
+            let storage = auth.storage.clone();
+            let tid = auth.tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::AuthRequired)
+            }
+        })
+        .await,
+        "an auth abort must leave the thread in auth_required"
+    );
+    assert_status_thread_update(
+        &auth.storage,
+        &auth.tid,
+        ThreadStatus::AuthRequired,
+        "auth_required",
+        cursor,
+    )
+    .await;
+    auth.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconciliation_commits_thread_updated_for_interrupted_status() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let cursor = max_event_seq(&rig.storage).await;
+    let now = now_ms();
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at) \
+             VALUES ('status-crashed', '{}', 1, 'running', 'codex', 'model-a', \
+             '{{\"text\":\"x\",\"attachments\":[]}}', {now})",
+            rig.tid
+        ))
+        .await
+        .expect("seed interrupted turn");
+    let bus = EventBus::new();
+    let report = ActiveRunSupervisor::reconcile_startup(&rig.storage, &bus)
+        .await
+        .expect("reconciliation");
+    assert_eq!(report.turns_interrupted, 1);
+    assert_status_thread_update(
+        &rig.storage,
+        &rig.tid,
+        ThreadStatus::Interrupted,
+        "turn_interrupted",
+        cursor,
+    )
+    .await;
+    rig.handle.shutdown().await;
+}

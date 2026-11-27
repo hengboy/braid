@@ -454,6 +454,12 @@ pub struct CheckpointRestoreRequest {
     pub commit_sha: String,
     /// Whether paths missing from the snapshot may be deleted as well.
     pub confirm_skipped_files: bool,
+    /// Paths a checkpoint circuit breaker left out, so the implementation can tell which ones the
+    /// restore would actually have to change before it writes anything.
+    pub skipped_files: Vec<String>,
+    /// Largest single file a checkpoint captured; used to detect files that grew past the snapshot
+    /// limit since the checkpoint was taken.
+    pub max_file_bytes: u64,
 }
 
 /// Outcome of aligning a worktree with a snapshot.
@@ -472,6 +478,11 @@ pub struct CheckpointDeletion {
     pub project_id: String,
     /// Fully qualified reference to delete.
     pub git_ref: String,
+    /// Repository the reference lives in.
+    ///
+    /// A process that restarted has no in-memory project-to-repository map, so a caller that knows
+    /// the project root supplies it here and the deletion no longer depends on earlier calls.
+    pub repository_root: PathBuf,
 }
 
 /// A request to merge an isolated worktree into a target branch.

@@ -1551,6 +1551,12 @@ impl Actor {
                     "turn_started",
                     ServerEvent::TurnStarted { turn: turn.clone() },
                 ));
+                outcome.events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after.clone(),
+                    },
+                ));
                 outcome.actions.push(Action::Dispatch {
                     thread: thread_after.clone(),
                     turn: Box::new(turn.clone()),
@@ -1747,6 +1753,12 @@ impl Actor {
                 outcome.events.push((
                     "turn_started",
                     ServerEvent::TurnStarted { turn: turn.clone() },
+                ));
+                outcome.events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after.clone(),
+                    },
                 ));
                 outcome.actions.push(Action::Cancel {
                     turn_id: cancelled.turn_id,
@@ -2040,6 +2052,12 @@ impl Actor {
                 "turn_started",
                 ServerEvent::TurnStarted { turn: next.clone() },
             ));
+            outcome.events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after.clone(),
+                },
+            ));
             outcome.actions.push(Action::Dispatch {
                 thread: thread_after,
                 turn: Box::new(next),
@@ -2120,10 +2138,19 @@ impl Actor {
             ApprovalStatus::Answered => "answered",
             _ => "approved",
         };
+        let thread_after = load_thread(transaction, &approval.thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(approval.thread_id.clone());
         outcome.events.push((
             "approval_resolved",
             ServerEvent::ApprovalResolved { approval },
+        ));
+        outcome.events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread_after,
+            },
         ));
         outcome.actions.push(Action::ResolveApproval {
             request_id,
@@ -2511,6 +2538,12 @@ impl Actor {
                         turn: promoted.clone(),
                     },
                 ));
+                outcome.events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after.clone(),
+                    },
+                ));
                 outcome
                     .events
                     .push(queue_changed_event(transaction, thread_id, thread.queue_held).await?);
@@ -2563,6 +2596,12 @@ impl Actor {
                     "turn_started",
                     ServerEvent::TurnStarted {
                         turn: promoted.clone(),
+                    },
+                ));
+                outcome.events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after.clone(),
                     },
                 ));
                 outcome
@@ -2978,6 +3017,7 @@ impl Actor {
             }
 
             let pre_id = uuid::Uuid::now_v7().to_string();
+            let repository_root = project_root(transaction, &thread.project_id).await?;
             let snapshot = match self
                 .ports
                 .git
@@ -3003,6 +3043,8 @@ impl Actor {
                     worktree_path: workspace.worktree_path.clone().into(),
                     commit_sha: resolved.commit_sha.clone(),
                     confirm_skipped_files,
+                    skipped_files: affected.clone(),
+                    max_file_bytes: self.checkpoint_max_file_bytes,
                 })
                 .await;
             let restore = match restore {
@@ -3014,6 +3056,7 @@ impl Actor {
                         .delete_checkpoint(CheckpointDeletion {
                             project_id: thread.project_id.clone(),
                             git_ref: snapshot.git_ref.clone(),
+                            repository_root: repository_root.clone(),
                         })
                         .await;
                     return Ok(port_rejection(thread_id, error));
@@ -3026,6 +3069,7 @@ impl Actor {
                     .delete_checkpoint(CheckpointDeletion {
                         project_id: thread.project_id.clone(),
                         git_ref: snapshot.git_ref.clone(),
+                        repository_root,
                     })
                     .await;
                 return confirmation_outcome(thread_id, restore.affected_skipped_files);
@@ -3272,6 +3316,9 @@ impl Actor {
             ));
         }
 
+        let repository_root = project_root(transaction, &thread.project_id).await?;
+        let pre_rollback_skipped: Vec<String> =
+            serde_json::from_str(&pre_rollback.skipped_files_json).unwrap_or_default();
         if let Err(error) = self
             .ports
             .git
@@ -3280,6 +3327,8 @@ impl Actor {
                 worktree_path: workspace.worktree_path.clone().into(),
                 commit_sha: pre_rollback.commit_sha.clone(),
                 confirm_skipped_files: true,
+                skipped_files: pre_rollback_skipped,
+                max_file_bytes: self.checkpoint_max_file_bytes,
             })
             .await
         {
@@ -3329,6 +3378,7 @@ impl Actor {
             .delete_checkpoint(CheckpointDeletion {
                 project_id: thread.project_id.clone(),
                 git_ref: pre_rollback.git_ref.clone(),
+                repository_root,
             })
             .await
         {
@@ -3896,6 +3946,12 @@ impl Actor {
         for turn in demoted {
             events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
         }
+        events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: current_thread.clone(),
+            },
+        ));
         if !actions.is_empty() {
             let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
             events.push((
@@ -4115,15 +4171,26 @@ impl Actor {
         .bind(thread_id)
         .execute(&mut *transaction)
         .await?;
+        let thread_after = load_thread(&mut transaction, thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
         self.finalize(
             transaction,
             thread_id,
-            &[(
-                "approval_requested",
-                ServerEvent::ApprovalRequested {
-                    approval: approval.clone(),
-                },
-            )],
+            &[
+                (
+                    "approval_requested",
+                    ServerEvent::ApprovalRequested {
+                        approval: approval.clone(),
+                    },
+                ),
+                (
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after,
+                    },
+                ),
+            ],
             None,
             now,
         )
@@ -4237,6 +4304,12 @@ impl Actor {
                     turn: promoted.clone(),
                 },
             ));
+            events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after.clone(),
+                },
+            ));
             for turn in demoted {
                 events.push(("turn_updated", ServerEvent::TurnUpdated { turn }));
             }
@@ -4265,6 +4338,12 @@ impl Actor {
                     "turn_started",
                     ServerEvent::TurnStarted { turn: next.clone() },
                 ));
+                events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after.clone(),
+                    },
+                ));
                 actions.push(Action::Dispatch {
                     thread: thread_after,
                     turn: Box::new(next),
@@ -4278,6 +4357,15 @@ impl Actor {
                 .bind(&thread_id)
                 .execute(&mut *transaction)
                 .await?;
+                let thread_after = load_thread(&mut transaction, &thread_id)
+                    .await?
+                    .ok_or(CoreError::NotFound)?;
+                events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after,
+                    },
+                ));
             }
         } else {
             sqlx::query(
@@ -4287,6 +4375,15 @@ impl Actor {
             .bind(&thread_id)
             .execute(&mut *transaction)
             .await?;
+            let thread_after = load_thread(&mut transaction, &thread_id)
+                .await?
+                .ok_or(CoreError::NotFound)?;
+            events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after,
+                },
+            ));
         }
 
         self.finalize(transaction, &thread_id, &events, None, now)
@@ -5341,6 +5438,22 @@ async fn thread_cwd(
         .unwrap_or_else(|| PathBuf::from(".")))
 }
 
+/// Repository root a project's Git operations run in, read from its persisted row.
+///
+/// Git-side cleanup can run in a process that never created the worktree, so the path comes from the
+/// same transaction that owns the checkpoint row rather than an in-memory registry.
+async fn project_root(
+    transaction: &mut Transaction<'_, Sqlite>,
+    project_id: &str,
+) -> Result<PathBuf, CoreError> {
+    let root: Option<String> =
+        sqlx::query_scalar("SELECT root_path FROM proj_projects WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    Ok(root.map(PathBuf::from).unwrap_or_default())
+}
+
 /// Derives a thread title from the first line of its first message.
 fn derive_title(text: &str) -> String {
     let first = text.lines().next().unwrap_or("").trim();
@@ -5517,10 +5630,17 @@ impl EffectHandler for GcCheckpointsHandler {
                 .await
                 .map_err(|error| error.to_string())?;
             for checkpoint in collectable {
+                let repository_root = storage
+                    .get_project(&checkpoint.project_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map(|project| PathBuf::from(project.root_path))
+                    .unwrap_or_default();
                 match git
                     .delete_checkpoint(CheckpointDeletion {
                         project_id: checkpoint.project_id,
                         git_ref: checkpoint.git_ref,
+                        repository_root,
                     })
                     .await
                 {

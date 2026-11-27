@@ -145,10 +145,7 @@ impl GitWorkspace {
             short_id(&request.thread_id)
         );
         let hash = hash16(&common_dir, &branch_name);
-        let directory_prefix = truncate_edge(&truncate_utf8(
-            &sanitize_slug(&request.branch_prefix).replace('/', "-"),
-            23,
-        ));
+        let directory_prefix = directory_prefix(&branch_name);
         let parent = self.config.worktrees_root.join(&repo_name);
         std::fs::create_dir_all(&parent)?;
 
@@ -458,20 +455,22 @@ fn looks_like_conflict(message: &str) -> bool {
         || message.contains("would be overwritten")
 }
 
-fn short_id(workspace_id: &str) -> String {
-    let mut id: String = workspace_id
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|character| character.to_ascii_lowercase())
-        .take(8)
-        .collect();
-    if id.len() < 8 {
-        let digest = Sha256::digest(workspace_id.as_bytes());
-        let hex = hex_lower(&digest);
-        let padding: String = hex.chars().take(8 - id.len()).collect();
-        id.push_str(&padding);
-    }
-    id
+/// Short, collision-resistant suffix that binds a branch to one full thread identifier.
+///
+/// A UUIDv7 minted in the same instant shares a long prefix with its siblings, so a prefix-based
+/// identifier would collapse concurrent threads onto the same branch. The digest depends on the
+/// whole identifier and keeps the suffix lowercase hex.
+fn short_id(thread_id: &str) -> String {
+    let digest = Sha256::digest(thread_id.as_bytes());
+    hex_lower(&digest).chars().take(8).collect()
+}
+
+/// Managed directory prefix derived from the branch name it belongs to.
+///
+/// The branch namespace survives because the `braid-` prefix is disclosed by the replacement, and
+/// truncation is applied on a UTF-8 boundary so a multi-byte title never yields an invalid name.
+fn directory_prefix(branch_name: &str) -> String {
+    truncate_edge(&truncate_utf8(&branch_name.replace('/', "-"), 23))
 }
 
 fn hash16(common_dir: &Path, branch_name: &str) -> String {

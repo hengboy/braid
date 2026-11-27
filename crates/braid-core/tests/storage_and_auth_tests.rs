@@ -2229,3 +2229,123 @@ async fn checkpoint_gc_prunes_only_old_low_rank_turns_and_stale_pre_rollbacks() 
         "pruning must null the referencing turn's checkpoint_id"
     );
 }
+
+// REQ-006 / AC-002: direct project lookup returns the exact stored row and an absent id returns None.
+#[tokio::test]
+async fn get_project_returns_the_stored_row_or_none() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "lookup-project", "Lookup", base).await;
+    insert_project_row(&storage, "other-project", "Other", base + 10).await;
+
+    let found = storage
+        .get_project("lookup-project")
+        .await
+        .expect("get project")
+        .expect("stored project must be returned");
+    assert_eq!(found.project_id, "lookup-project");
+    assert_eq!(found.name, "Lookup");
+    assert_eq!(found.root_path, "/repos/lookup-project");
+    assert_eq!(found.default_branch, "main");
+    assert_eq!(found.created_at, base);
+    assert_eq!(found.updated_at, base);
+
+    assert!(
+        storage
+            .get_project("missing-project")
+            .await
+            .expect("missing project lookup")
+            .is_none(),
+        "an unknown project id must return None"
+    );
+}
+
+// REQ-006 / AC-002: workspace-scoped thread ids are exact, stable and never leak a sibling workspace.
+#[tokio::test]
+async fn list_thread_ids_by_workspace_is_exact_and_stable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "bridge-project", "Bridge", base).await;
+    insert_workspace_row(&storage, "bridge-ws-a", "bridge-project", base).await;
+    insert_workspace_row(&storage, "bridge-ws-b", "bridge-project", base).await;
+    insert_workspace_row(&storage, "bridge-ws-empty", "bridge-project", base).await;
+
+    insert_thread_row(
+        &storage,
+        "bridge-thread-z",
+        "bridge-project",
+        "bridge-ws-a",
+        "Z",
+        "idle",
+        base + 1,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "bridge-thread-a",
+        "bridge-project",
+        "bridge-ws-a",
+        "A",
+        "working",
+        base + 3,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "bridge-thread-other",
+        "bridge-project",
+        "bridge-ws-b",
+        "Other",
+        "idle",
+        base + 2,
+    )
+    .await;
+
+    let ids = storage
+        .list_thread_ids_by_workspace("bridge-ws-a")
+        .await
+        .expect("list workspace thread ids");
+    let expected: Vec<String> = storage
+        .list_threads("bridge-project")
+        .await
+        .expect("list project threads")
+        .into_iter()
+        .filter(|thread| thread.workspace_id == "bridge-ws-a")
+        .map(|thread| thread.thread_id)
+        .collect();
+    assert_eq!(
+        ids, expected,
+        "ids and order must match the durable thread list"
+    );
+    assert_eq!(
+        ids,
+        vec!["bridge-thread-a".to_string(), "bridge-thread-z".to_string()],
+        "exactly the two bound ids are returned"
+    );
+    assert_eq!(
+        storage
+            .list_thread_ids_by_workspace("bridge-ws-a")
+            .await
+            .expect("repeat list"),
+        ids,
+        "ordering must be deterministic across calls"
+    );
+    assert_eq!(
+        storage
+            .list_thread_ids_by_workspace("bridge-ws-b")
+            .await
+            .expect("sibling workspace"),
+        vec!["bridge-thread-other".to_string()],
+        "a sibling workspace's threads must not leak"
+    );
+    assert!(
+        storage
+            .list_thread_ids_by_workspace("bridge-ws-empty")
+            .await
+            .expect("empty workspace")
+            .is_empty(),
+        "a workspace without threads returns an empty list"
+    );
+}

@@ -671,6 +671,7 @@ dependencies = [
  "async-trait",
  "braid-core",
  "braid-protocol",
+ "libc",
  "portable-pty",
  "thiserror 2.0.21",
  "tokio",

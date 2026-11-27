@@ -37,6 +37,13 @@ const DEFAULT_ROWS: u16 = 24;
 /// Chunk size a session reader pulls from the terminal.
 const READ_CHUNK: usize = 8 * 1024;
 
+/// Time a terminated process group gets to exit after `SIGTERM` before `SIGKILL` follows.
+#[cfg(unix)]
+const TERMINATION_GRACE: Duration = Duration::from_millis(250);
+/// Polling interval while waiting for a signaled process group to disappear.
+#[cfg(unix)]
+const TERMINATION_POLL: Duration = Duration::from_millis(10);
+
 /// Retention policy for a [`PtyManager`].
 #[derive(Clone, Debug)]
 pub struct PtyManagerConfig {
@@ -82,6 +89,8 @@ struct PtySession {
     id: String,
     workspace_id: String,
     seq: u64,
+    /// Process id of the spawned child, recorded so termination can signal its whole group.
+    pid: Option<i32>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
@@ -129,8 +138,18 @@ impl PtySession {
         }
     }
 
-    /// Kill the child, close both terminal handles and mark the session exited.
+    /// Kill the child's process tree, close both terminal handles and mark the session exited.
+    ///
+    /// A terminal shell often starts background jobs; killing only the shell would orphan them.
+    /// An interactive shell enables job control, so a background job may leave the shell's process
+    /// group while staying in the session `setsid` gave the shell. The group and the session are
+    /// therefore signalled together, given a short grace window and only then killed forcefully,
+    /// while a child that never became its own group or session falls back to `killer.kill()`.
     fn terminate(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            terminate_child_tree(pid);
+        }
         if let Some(killer) = lock(&self.killer).as_mut()
             && let Err(error) = killer.kill()
         {
@@ -340,6 +359,7 @@ impl PtyManager {
             id: uuid_like_id(seq),
             workspace_id: workspace_id.to_owned(),
             seq,
+            pid: child.process_id().map(|pid| pid as i32),
             master: Mutex::new(Some(pair.master)),
             writer: Mutex::new(Some(writer)),
             killer: Mutex::new(Some(child.clone_killer())),
@@ -511,6 +531,133 @@ fn shell_program() -> String {
 /// A session identifier that is stable for the manager and unique per process run.
 fn uuid_like_id(seq: u64) -> String {
     format!("pty-{:x}-{seq:x}", std::process::id())
+}
+
+/// The child's process group, but only when it is a real group other than this host's own.
+///
+/// Signalling the host's group would kill the process running the host, so an ungrouped child falls
+/// back to the single-process killer.
+#[cfg(unix)]
+fn own_process_group(pid: i32) -> Option<i32> {
+    // SAFETY: `getpgid` and `getpgrp` only read process metadata.
+    let pgid = unsafe { libc::getpgid(pid) };
+    let self_pgid = unsafe { libc::getpgrp() };
+    (pgid > 0 && pgid != self_pgid).then_some(pgid)
+}
+
+/// Terminate a child and every process left in the terminal session it leads.
+#[cfg(unix)]
+fn terminate_child_tree(pid: i32) {
+    // SAFETY: `getsid` only reads process metadata; session 0 would mean this host's own session.
+    let session = unsafe { libc::getsid(pid) };
+    let self_session = unsafe { libc::getsid(0) };
+    let members = if session == pid && session != self_session {
+        session_members(session)
+    } else {
+        Vec::new()
+    };
+    let group = own_process_group(pid);
+
+    if let Some(pgid) = group {
+        signal_group(pgid, libc::SIGTERM);
+    }
+    for member in &members {
+        signal_process(*member, libc::SIGTERM);
+    }
+
+    // The grace window is bounded so a stubborn child cannot delay a close indefinitely.
+    let deadline = Instant::now() + TERMINATION_GRACE;
+    loop {
+        let group_alive = group.is_some_and(process_group_exists);
+        let members_alive = members.iter().any(|member| process_exists(*member));
+        if (!group_alive && !members_alive) || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(TERMINATION_POLL);
+    }
+
+    if let Some(pgid) = group {
+        signal_group(pgid, libc::SIGKILL);
+    }
+    for member in members {
+        if process_exists(member) {
+            signal_process(member, libc::SIGKILL);
+        }
+    }
+}
+
+/// Processes that still belong to the given session.
+#[cfg(unix)]
+fn session_members(session: i32) -> Vec<i32> {
+    all_process_ids()
+        .into_iter()
+        // SAFETY: `getsid` only reads process metadata for the given pid.
+        .filter(|pid| *pid > 0 && unsafe { libc::getsid(*pid) } == session)
+        .collect()
+}
+
+/// Every process id visible on this host.
+#[cfg(target_os = "macos")]
+fn all_process_ids() -> Vec<i32> {
+    let mut pids = vec![0i32; 4096];
+    // SAFETY: the buffer is valid for its declared length and the call only writes into it.
+    let written = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<i32>()) as libc::c_int,
+        )
+    };
+    if written <= 0 {
+        return Vec::new();
+    }
+    pids.truncate(written as usize / std::mem::size_of::<i32>());
+    pids
+}
+
+/// Every process id visible on this host.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn all_process_ids() -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+/// Send one signal to a whole process group.
+#[cfg(unix)]
+fn signal_group(pgid: i32, signal: i32) {
+    // SAFETY: a negative pid addresses the group; the call writes only an errno on failure.
+    unsafe {
+        libc::kill(-pgid, signal);
+    }
+}
+
+/// Send one signal to a single process.
+#[cfg(unix)]
+fn signal_process(pid: i32, signal: i32) {
+    // SAFETY: the call writes only an errno on failure.
+    unsafe {
+        libc::kill(pid, signal);
+    }
+}
+
+/// Whether a process group still has a member, treating a permission error as alive.
+#[cfg(unix)]
+fn process_group_exists(pgid: i32) -> bool {
+    // SAFETY: signal 0 performs only the permission and existence check.
+    let signalled = unsafe { libc::kill(-pgid, 0) };
+    signalled == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Whether a process still exists, treating a permission error as alive.
+#[cfg(unix)]
+fn process_exists(pid: i32) -> bool {
+    // SAFETY: signal 0 performs only the permission and existence check.
+    let signalled = unsafe { libc::kill(pid, 0) };
+    signalled == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// Pump terminal output into the coalescer until the child closes the terminal.
