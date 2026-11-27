@@ -7,15 +7,17 @@
 //! work. Provider events return through the same channel, which keeps persisted transitions and the
 //! in-memory supervision of live turns on one ordered path.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
     Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome,
-    ApprovalRequest, ApprovalStatus, ServerEvent, Thread, ThreadStatus, ToolCallProgress,
-    ToolCallStatus, Turn, TurnStatus, UserMessage,
+    ApprovalRequest, ApprovalStatus, CheckpointRestoreResult, PromoteDispatchOutcome,
+    PromoteToSteerResult, QueueReorderResult, RestoreMode, ServerEvent, Thread, ThreadStatus,
+    ToolCallProgress, ToolCallStatus, Turn, TurnStatus, UserMessage, Workspace,
+    WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::ErrorBody;
@@ -35,10 +37,11 @@ use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::supervisor::ActiveRunSupervisor;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
-use crate::runtime::{RuntimeConfig, RuntimeSink};
+use crate::runtime::{RuntimeConfig, RuntimePorts, RuntimeSink};
 use crate::storage::{
-    APPROVAL_COLUMNS, Storage, THREAD_COLUMNS, TURN_COLUMNS, approval_from_row, thread_from_row,
-    turn_from_row,
+    ACTION_APPROVAL_COLUMNS, APPROVAL_COLUMNS, Storage, THREAD_COLUMNS, TURN_COLUMNS,
+    WORKSPACE_COLUMNS, action_approval_from_row, action_approval_to_wire, approval_from_row,
+    thread_from_row, turn_from_row, workspace_from_row,
 };
 
 /// Lease held by the runtime's own outbox worker.
@@ -62,6 +65,20 @@ impl Runtime {
         providers: Arc<dyn ProviderRegistry>,
         blobs: BlobStore,
         config: RuntimeConfig,
+    ) -> Result<RuntimeHandle, CoreError> {
+        Self::spawn_with_ports(storage, providers, blobs, config, RuntimePorts::default()).await
+    }
+
+    /// Build a runtime around caller-supplied workspace, watcher and terminal ports.
+    ///
+    /// A host that owns real Git and terminal engines injects them here; [`Runtime::spawn`] keeps
+    /// the same lifecycle with ports that report unavailability for Git operations.
+    pub async fn spawn_with_ports(
+        storage: Storage,
+        providers: Arc<dyn ProviderRegistry>,
+        blobs: BlobStore,
+        config: RuntimeConfig,
+        ports: RuntimePorts,
     ) -> Result<RuntimeHandle, CoreError> {
         let bus = Arc::new(EventBus::with_capacity(config.event_bus_capacity));
         let router = ApprovalRouter::new();
@@ -98,6 +115,7 @@ impl Runtime {
             supervisor: supervisor.clone(),
             outbox: outbox.clone(),
             blobs,
+            ports: Arc::new(ports),
         };
         tokio::spawn(async move { actor.run(rx).await });
 
@@ -376,12 +394,31 @@ enum Action {
         provider: String,
         session_id: String,
     },
+    /// Stop watching a workspace whose checkout the committed command released.
+    UnwatchWorkspace {
+        workspace_id: String,
+    },
+    /// Drop the exited terminal replay buffers of a released workspace.
+    PurgeExitedSessions {
+        workspace_id: String,
+    },
+}
+
+/// A workspace-scoped event published after its command committed.
+///
+/// Workspace lifecycle changes are addressed to every thread of the workspace rather than to one
+/// thread stream, so they carry the workspace they belong to instead of a persisted event row.
+struct WorkspaceNotice {
+    workspace_id: String,
+    event: ServerEvent,
 }
 
 /// Everything one transaction produced for a command.
 struct Outcome {
     thread_id: String,
     events: Vec<(&'static str, ServerEvent)>,
+    /// Workspace-scoped frames to publish once the transaction commits.
+    notices: Vec<WorkspaceNotice>,
     data: Value,
     actions: Vec<Action>,
     status: CommandStatus,
@@ -405,6 +442,7 @@ impl Outcome {
         Self {
             thread_id: thread_id.into(),
             events: Vec::new(),
+            notices: Vec::new(),
             data: Value::Null,
             actions: Vec::new(),
             status: CommandStatus::Accepted,
@@ -418,6 +456,7 @@ impl Outcome {
         Self {
             thread_id: thread_id.into(),
             events: Vec::new(),
+            notices: Vec::new(),
             data: json!({}),
             actions: Vec::new(),
             status: CommandStatus::Rejected,
@@ -428,6 +467,19 @@ impl Outcome {
             }),
             terminal_cleanup: None,
         }
+    }
+
+    /// A command rejected with the wire code that describes why.
+    fn rejected_with(
+        thread_id: impl Into<String>,
+        code: ErrorCode,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut outcome = Self::rejected(thread_id, message);
+        if let Some(error) = outcome.error.as_mut() {
+            error.code = code;
+        }
+        outcome
     }
 }
 
@@ -440,6 +492,7 @@ struct Actor {
     supervisor: Arc<ActiveRunSupervisor>,
     outbox: OutboxWorker,
     blobs: BlobStore,
+    ports: Arc<RuntimePorts>,
 }
 
 impl Actor {
@@ -538,18 +591,77 @@ impl Actor {
             Command::SessionHello(_) | Command::ThreadSubscribe(_) | Command::Unknown => {
                 not_handled_by_runtime()
             }
-            // Workspace, checkpoint and Quick Action commands are owned by the runtime slice that
-            // implements their lifecycle; until then they are rejected explicitly rather than
-            // silently succeeding or being swallowed by a wildcard.
-            Command::QueuedTurnEdit { .. }
-            | Command::QueuedTurnReorder { .. }
-            | Command::QueuedTurnPromoteToSteer { .. }
-            | Command::WorkspaceMerge { .. }
-            | Command::WorkspaceClean { .. }
-            | Command::CheckpointRestore { .. }
-            | Command::CheckpointUndoRestore { .. }
-            | Command::QuickActionRun { .. }
-            | Command::ActionApprovalRespond { .. } => not_handled_by_runtime(),
+            Command::QueuedTurnEdit {
+                thread_id,
+                turn_id,
+                message,
+            } => {
+                self.plan_queued_turn_edit(&mut transaction, &thread_id, &turn_id, message, now)
+                    .await?
+            }
+            Command::QueuedTurnReorder {
+                thread_id,
+                ordered_turn_ids,
+            } => {
+                self.plan_queued_turn_reorder(&mut transaction, &thread_id, ordered_turn_ids, now)
+                    .await?
+            }
+            Command::QueuedTurnPromoteToSteer { thread_id, turn_id } => {
+                self.plan_queued_turn_promote(&mut transaction, &thread_id, &turn_id, now)
+                    .await?
+            }
+            Command::WorkspaceMerge {
+                project_id,
+                workspace_id,
+                merge_target_branch,
+            } => {
+                self.plan_workspace_merge(
+                    &mut transaction,
+                    &project_id,
+                    &workspace_id,
+                    merge_target_branch,
+                    now,
+                )
+                .await?
+            }
+            Command::WorkspaceClean {
+                project_id,
+                workspace_id,
+                force,
+            } => {
+                self.plan_workspace_clean(&mut transaction, &project_id, &workspace_id, force, now)
+                    .await?
+            }
+            Command::CheckpointRestore {
+                thread_id,
+                target_turn_id,
+                restore_mode,
+                checkpoint_id,
+                confirm_skipped_files,
+            } => {
+                self.plan_checkpoint_restore(
+                    &mut transaction,
+                    &thread_id,
+                    &target_turn_id,
+                    restore_mode,
+                    checkpoint_id,
+                    confirm_skipped_files,
+                    now,
+                )
+                .await?
+            }
+            Command::QuickActionRun {
+                project_id,
+                workspace_id,
+                action_id,
+                ..
+            } => {
+                self.plan_quick_action_run(&mut transaction, &project_id, &workspace_id, &action_id)
+                    .await?
+            }
+            Command::CheckpointUndoRestore { .. } | Command::ActionApprovalRespond { .. } => {
+                not_handled_by_runtime()
+            }
         };
 
         let receipt = serde_json::to_string(&outcome.data)?;
@@ -568,6 +680,8 @@ impl Actor {
             self.bus
                 .remove_pending_approvals(&outcome.thread_id, &[approval_id]);
         }
+        let notices = std::mem::take(&mut outcome.notices);
+        self.publish_notices(notices).await;
         let actions = std::mem::take(&mut outcome.actions);
         self.execute(actions).await;
 
@@ -625,6 +739,34 @@ impl Actor {
             self.bus.broadcast(envelope);
         }
         Ok(())
+    }
+
+    /// Publish committed workspace-scoped changes to the threads that live in each workspace.
+    ///
+    /// The read happens after the command transaction committed, so a subscriber can only be told
+    /// about a workspace state that is already durable.
+    async fn publish_notices(&self, notices: Vec<WorkspaceNotice>) {
+        for notice in notices {
+            let thread_ids: Vec<String> = match sqlx::query_scalar(
+                "SELECT thread_id FROM proj_threads WHERE workspace_id = ? ORDER BY updated_at",
+            )
+            .bind(&notice.workspace_id)
+            .fetch_all(self.storage.read_pool())
+            .await
+            {
+                Ok(thread_ids) => thread_ids,
+                Err(error) => {
+                    tracing::warn!(
+                        workspace_id = %notice.workspace_id,
+                        %error,
+                        "workspace-scoped event could not resolve its subscribers"
+                    );
+                    Vec::new()
+                }
+            };
+            self.bus
+                .publish_workspace_event(&notice.workspace_id, &thread_ids, notice.event);
+        }
     }
 
     /// Persist a derived title as the thread projection, commit one update event and publish it.
@@ -712,6 +854,25 @@ impl Actor {
                         ),
                     }
                 }
+                Action::UnwatchWorkspace { workspace_id } => {
+                    if let Err(error) = self.ports.watcher.unwatch(&workspace_id).await {
+                        tracing::warn!(%workspace_id, %error, "stopping a workspace watcher failed");
+                    }
+                }
+                Action::PurgeExitedSessions { workspace_id } => {
+                    if let Err(error) = self
+                        .ports
+                        .quick_action
+                        .purge_exited_for_workspace(&workspace_id)
+                        .await
+                    {
+                        tracing::warn!(
+                            %workspace_id,
+                            %error,
+                            "purging exited terminal replay buffers failed"
+                        );
+                    }
+                }
             }
         }
     }
@@ -783,6 +944,7 @@ impl Actor {
             return Ok(Outcome {
                 thread_id: params.thread_id,
                 events: Vec::new(),
+                notices: Vec::new(),
                 data: json!({}),
                 actions: Vec::new(),
                 status: CommandStatus::Rejected,
@@ -797,6 +959,13 @@ impl Actor {
         let thread = load_thread(transaction, &params.thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        if !workspace_is_active(transaction, &thread.workspace_id).await? {
+            return Ok(Outcome::rejected_with(
+                thread.thread_id,
+                ErrorCode::InvalidState,
+                "a message cannot be submitted to a workspace that is no longer active",
+            ));
+        }
         let mut thread_after = thread.clone();
         // Each override touches only its own column, so a client that changes one axis never
         // silently rewrites the other one from a stale view.
@@ -1378,9 +1547,16 @@ impl Actor {
         thread_id: &str,
         now: i64,
     ) -> Result<Outcome, CoreError> {
-        load_thread(transaction, thread_id)
+        let thread = load_thread(transaction, thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        if !workspace_is_active(transaction, &thread.workspace_id).await? {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "a queue cannot be resumed on a workspace that is no longer active",
+            ));
+        }
         sqlx::query("UPDATE proj_threads SET queue_held = 0, updated_at = ? WHERE thread_id = ?")
             .bind(now)
             .bind(thread_id)
@@ -1506,6 +1682,831 @@ impl Actor {
             "already_resolved": false,
         });
         Ok(outcome)
+    }
+
+    /// Edit the text and attachments of one ordinary queued turn.
+    async fn plan_queued_turn_edit(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        turn_id: &str,
+        message: UserMessage,
+        _now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("thread `{thread_id}` does not exist"),
+            ));
+        };
+        if !workspace_is_active(transaction, &thread.workspace_id).await? {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "queued turns cannot change on a workspace that is no longer active",
+            ));
+        }
+        if message.text.trim().is_empty() {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                "message text must not be empty",
+            ));
+        }
+        let Some(mut turn) = load_turn(transaction, turn_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("turn `{turn_id}` does not exist"),
+            ));
+        };
+        if turn.thread_id != thread_id {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                format!("turn `{turn_id}` does not belong to thread `{thread_id}`"),
+            ));
+        }
+        if turn.steer_when_ready_turn_id.is_some() {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "a staged turn cannot be edited before it is steered",
+            ));
+        }
+        if turn.status != TurnStatus::Queued {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "only a queued turn can be edited",
+            ));
+        }
+        if !attachments_belong_to_thread(&self.storage, thread_id, &message.attachments).await? {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                "every attachment must exist and belong to this thread",
+            ));
+        }
+
+        sqlx::query("UPDATE proj_turns SET user_message_json = ? WHERE turn_id = ?")
+            .bind(serde_json::to_string(&message)?)
+            .bind(turn_id)
+            .execute(&mut **transaction)
+            .await?;
+        turn.user_message = message;
+
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events.push((
+            "turn_updated",
+            ServerEvent::TurnUpdated { turn: turn.clone() },
+        ));
+        outcome
+            .events
+            .push(queue_changed_event(transaction, thread_id, thread.queue_held).await?);
+        outcome.data = serde_json::to_value(&turn)?;
+        Ok(outcome)
+    }
+
+    /// Rewrite the dense positions of the thread's ordinary queued turns.
+    async fn plan_queued_turn_reorder(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        ordered_turn_ids: Vec<String>,
+        _now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("thread `{thread_id}` does not exist"),
+            ));
+        };
+        if !workspace_is_active(transaction, &thread.workspace_id).await? {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "a queue cannot be reordered on a workspace that is no longer active",
+            ));
+        }
+        let all_turns = list_turns(transaction, thread_id).await?;
+        let ordinary = ordinary_queued_in_order(transaction, thread_id).await?;
+        let expected: Vec<String> = ordered_turn_ids.clone();
+        let mut seen = std::collections::HashSet::new();
+        for turn_id in &ordered_turn_ids {
+            if !seen.insert(turn_id.clone()) {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::ValidationFailed,
+                    "a reordered queue may not repeat a turn",
+                ));
+            }
+            let Some(turn) = all_turns.iter().find(|turn| &turn.turn_id == turn_id) else {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::ValidationFailed,
+                    format!("turn `{turn_id}` does not belong to this queue"),
+                ));
+            };
+            if turn.status != TurnStatus::Queued {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::InvalidState,
+                    "only queued turns can be reordered",
+                ));
+            }
+            if turn.steer_when_ready_turn_id.is_some() {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::InvalidState,
+                    "a staged turn is not part of the ordinary queue",
+                ));
+            }
+        }
+        if expected.len() != ordinary.len() || seen.len() != ordinary.len() {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                "a reorder must list every ordinary queued turn exactly once",
+            ));
+        }
+
+        let mut queued_turns = Vec::with_capacity(ordered_turn_ids.len());
+        for (index, turn_id) in ordered_turn_ids.iter().enumerate() {
+            let position = index as u32 + 1;
+            sqlx::query("UPDATE proj_turns SET queue_position = ? WHERE turn_id = ?")
+                .bind(i64::from(position))
+                .bind(turn_id)
+                .execute(&mut **transaction)
+                .await?;
+            let mut turn = ordinary
+                .iter()
+                .find(|turn| &turn.turn_id == turn_id)
+                .cloned()
+                .ok_or_else(|| {
+                    CoreError::InvalidState("queue changed while reordering".to_owned())
+                })?;
+            turn.queue_position = Some(position);
+            queued_turns.push(turn);
+        }
+
+        let mut outcome = Outcome::accepted(thread_id);
+        for turn in &queued_turns {
+            outcome.events.push((
+                "turn_updated",
+                ServerEvent::TurnUpdated { turn: turn.clone() },
+            ));
+        }
+        outcome
+            .events
+            .push(queue_changed_event(transaction, thread_id, thread.queue_held).await?);
+        outcome.data = serde_json::to_value(QueueReorderResult {
+            thread_id: thread_id.to_owned(),
+            queued_turns,
+        })?;
+        Ok(outcome)
+    }
+
+    /// Promote one ordinary queued turn into the thread's dispatch flow.
+    async fn plan_queued_turn_promote(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        turn_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("thread `{thread_id}` does not exist"),
+            ));
+        };
+        if !workspace_is_active(transaction, &thread.workspace_id).await? {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "a queued turn cannot be promoted on a workspace that is no longer active",
+            ));
+        }
+        let Some(turn) = load_turn(transaction, turn_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("turn `{turn_id}` does not exist"),
+            ));
+        };
+        if turn.thread_id != thread_id {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                format!("turn `{turn_id}` does not belong to thread `{thread_id}`"),
+            ));
+        }
+        if turn.steer_when_ready_turn_id.is_some() || turn.status != TurnStatus::Queued {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "only an ordinary queued turn can be promoted",
+            ));
+        }
+
+        let turns = list_turns(transaction, thread_id).await?;
+        let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
+        let caps = self
+            .providers
+            .get(&turn.provider)
+            .map(|adapter| adapter.capabilities())
+            .unwrap_or_default();
+        let request = DispatchRequest {
+            requested: braid_protocol::domain::DispatchMode::SteerActive,
+            intent: braid_protocol::domain::DeliveryIntent::Explicit,
+            provider: Some(turn.provider.clone()),
+            text: turn.user_message.text.clone(),
+        };
+        let decision = dispatch_policy::decide(active.as_ref(), &caps, &request, &thread.provider);
+
+        let mut outcome = Outcome::accepted(thread_id);
+        match decision {
+            dispatch_policy::DispatchDecision::SteerActive { target_turn_id } => {
+                sqlx::query(
+                    "UPDATE proj_turns SET status = 'completed', queue_position = NULL, \
+                     finished_at = ? WHERE turn_id = ?",
+                )
+                .bind(now)
+                .bind(turn_id)
+                .execute(&mut **transaction)
+                .await?;
+                compact_ordinary_queue(transaction, thread_id).await?;
+                let promoted = load_turn(transaction, turn_id)
+                    .await?
+                    .ok_or_else(|| CoreError::InvalidState("promoted turn vanished".to_owned()))?;
+                outcome.events.push((
+                    "turn_updated",
+                    ServerEvent::TurnUpdated {
+                        turn: promoted.clone(),
+                    },
+                ));
+                outcome
+                    .events
+                    .push(queue_changed_event(transaction, thread_id, thread.queue_held).await?);
+                outcome.actions.push(Action::Steer {
+                    turn_id: target_turn_id,
+                    input: SteerInput {
+                        text: turn.user_message.text.clone(),
+                        attachments: turn.user_message.attachments.clone(),
+                        resolved_attachments: Vec::new(),
+                    },
+                });
+                outcome.data = serde_json::to_value(PromoteToSteerResult {
+                    turn: promoted,
+                    dispatch: PromoteDispatchOutcome::SteerActive,
+                    queue_held: thread.queue_held,
+                })?;
+            }
+            dispatch_policy::DispatchDecision::StageForReady { target_turn_id } => {
+                sqlx::query(
+                    "UPDATE proj_turns SET queue_position = NULL, steer_when_ready_turn_id = ? \
+                     WHERE turn_id = ?",
+                )
+                .bind(&target_turn_id)
+                .bind(turn_id)
+                .execute(&mut **transaction)
+                .await?;
+                compact_ordinary_queue(transaction, thread_id).await?;
+                let promoted = load_turn(transaction, turn_id)
+                    .await?
+                    .ok_or_else(|| CoreError::InvalidState("promoted turn vanished".to_owned()))?;
+                outcome.events.push((
+                    "turn_updated",
+                    ServerEvent::TurnUpdated {
+                        turn: promoted.clone(),
+                    },
+                ));
+                outcome
+                    .events
+                    .push(queue_changed_event(transaction, thread_id, thread.queue_held).await?);
+                outcome.data = serde_json::to_value(PromoteToSteerResult {
+                    turn: promoted,
+                    dispatch: PromoteDispatchOutcome::StageForReady,
+                    queue_held: thread.queue_held,
+                })?;
+            }
+            dispatch_policy::DispatchDecision::RestartActive { target_turn_id } => {
+                sqlx::query(
+                    "UPDATE proj_turns SET status = 'cancelled', finished_at = ? \
+                     WHERE turn_id = ? AND status IN ('preparing', 'running', 'waiting_approval')",
+                )
+                .bind(now)
+                .bind(&target_turn_id)
+                .execute(&mut **transaction)
+                .await?;
+                if let Some(cancelled) = load_turn(transaction, &target_turn_id).await? {
+                    outcome
+                        .events
+                        .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
+                }
+                sqlx::query(
+                    "UPDATE proj_turns SET status = 'preparing', queue_position = NULL, \
+                     steer_when_ready_turn_id = NULL WHERE turn_id = ?",
+                )
+                .bind(turn_id)
+                .execute(&mut **transaction)
+                .await?;
+                sqlx::query(
+                    "UPDATE proj_threads SET status = 'preparing', provider = ?, model = ?, \
+                     reasoning_effort = ?, updated_at = ? WHERE thread_id = ?",
+                )
+                .bind(&turn.provider)
+                .bind(&turn.model)
+                .bind(&turn.reasoning_effort)
+                .bind(now)
+                .bind(thread_id)
+                .execute(&mut **transaction)
+                .await?;
+                compact_ordinary_queue(transaction, thread_id).await?;
+                let promoted = load_turn(transaction, turn_id)
+                    .await?
+                    .ok_or_else(|| CoreError::InvalidState("promoted turn vanished".to_owned()))?;
+                let mut thread_after = thread.clone();
+                thread_after.status = ThreadStatus::Preparing;
+                thread_after.provider = turn.provider.clone();
+                thread_after.model = turn.model.clone();
+                thread_after.reasoning_effort = turn.reasoning_effort.clone();
+                thread_after.updated_at = now;
+                let cwd = thread_cwd(transaction, &thread_after).await?;
+                outcome.events.push((
+                    "turn_started",
+                    ServerEvent::TurnStarted {
+                        turn: promoted.clone(),
+                    },
+                ));
+                outcome
+                    .events
+                    .push(queue_changed_event(transaction, thread_id, thread.queue_held).await?);
+                outcome.actions.push(Action::Cancel {
+                    turn_id: target_turn_id,
+                });
+                outcome.actions.push(Action::Dispatch {
+                    thread: thread_after,
+                    turn: Box::new(promoted.clone()),
+                    cwd,
+                });
+                outcome.data = serde_json::to_value(PromoteToSteerResult {
+                    turn: promoted,
+                    dispatch: PromoteDispatchOutcome::RestartActive,
+                    queue_held: thread.queue_held,
+                })?;
+            }
+            dispatch_policy::DispatchDecision::StartImmediately => {
+                sqlx::query(
+                    "UPDATE proj_turns SET status = 'preparing', queue_position = NULL, \
+                     steer_when_ready_turn_id = NULL WHERE turn_id = ?",
+                )
+                .bind(turn_id)
+                .execute(&mut **transaction)
+                .await?;
+                sqlx::query(
+                    "UPDATE proj_threads SET status = 'preparing', queue_held = 0, provider = ?, \
+                     model = ?, reasoning_effort = ?, updated_at = ? WHERE thread_id = ?",
+                )
+                .bind(&turn.provider)
+                .bind(&turn.model)
+                .bind(&turn.reasoning_effort)
+                .bind(now)
+                .bind(thread_id)
+                .execute(&mut **transaction)
+                .await?;
+                compact_ordinary_queue(transaction, thread_id).await?;
+                let promoted = load_turn(transaction, turn_id)
+                    .await?
+                    .ok_or_else(|| CoreError::InvalidState("promoted turn vanished".to_owned()))?;
+                let mut thread_after = thread.clone();
+                thread_after.status = ThreadStatus::Preparing;
+                thread_after.queue_held = false;
+                thread_after.provider = turn.provider.clone();
+                thread_after.model = turn.model.clone();
+                thread_after.reasoning_effort = turn.reasoning_effort.clone();
+                thread_after.updated_at = now;
+                let cwd = thread_cwd(transaction, &thread_after).await?;
+                outcome.events.push((
+                    "turn_started",
+                    ServerEvent::TurnStarted {
+                        turn: promoted.clone(),
+                    },
+                ));
+                outcome
+                    .events
+                    .push(queue_changed_event(transaction, thread_id, false).await?);
+                outcome.actions.push(Action::Dispatch {
+                    thread: thread_after,
+                    turn: Box::new(promoted.clone()),
+                    cwd,
+                });
+                outcome.data = serde_json::to_value(PromoteToSteerResult {
+                    turn: promoted,
+                    dispatch: PromoteDispatchOutcome::StartImmediately,
+                    queue_held: false,
+                })?;
+            }
+            dispatch_policy::DispatchDecision::QueueAfterActive => {
+                compact_ordinary_queue(transaction, thread_id).await?;
+                let promoted = load_turn(transaction, turn_id)
+                    .await?
+                    .ok_or_else(|| CoreError::InvalidState("promoted turn vanished".to_owned()))?;
+                outcome.events.push((
+                    "turn_updated",
+                    ServerEvent::TurnUpdated {
+                        turn: promoted.clone(),
+                    },
+                ));
+                outcome
+                    .events
+                    .push(queue_changed_event(transaction, thread_id, thread.queue_held).await?);
+                outcome.data = serde_json::to_value(PromoteToSteerResult {
+                    turn: promoted,
+                    dispatch: PromoteDispatchOutcome::QueueAfterActive,
+                    queue_held: thread.queue_held,
+                })?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Merge an isolated worktree into a target branch after every lifecycle guard passed.
+    async fn plan_workspace_merge(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        merge_target_branch: Option<String>,
+        _now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            ));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            ));
+        }
+        if workspace.kind != WorkspaceKind::Worktree || workspace.status != WorkspaceStatus::Active
+        {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "only an active isolated worktree can be merged",
+            ));
+        }
+        let Some(main_workspace_id) = main_workspace_id(transaction, project_id).await? else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "the project has no main workspace to validate",
+            ));
+        };
+        if turns_busy(transaction, &[workspace_id, &main_workspace_id]).await? {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "a merge requires the source and main workspaces to have no active or queued turns",
+            ));
+        }
+        let target_branch = merge_target_branch
+            .or_else(|| workspace.base_branch.clone())
+            .ok_or_else(|| CoreError::InvalidState("merge target branch is missing".to_owned()));
+        let target_branch = match target_branch {
+            Ok(branch) => branch,
+            Err(_) => {
+                return Ok(Outcome::rejected_with(
+                    workspace_id,
+                    ErrorCode::NotFound,
+                    "the workspace has no base branch to merge into",
+                ));
+            }
+        };
+        if !valid_branch_name(&target_branch) {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                format!("`{target_branch}` is not a valid branch name"),
+            ));
+        }
+
+        let outcome = self
+            .ports
+            .git
+            .merge_worktree(crate::ports::WorktreeMergeRequest {
+                project_id: project_id.to_owned(),
+                worktree_path: PathBuf::from(&workspace.worktree_path),
+                merge_target_branch: target_branch.clone(),
+            })
+            .await;
+        let merged = match outcome {
+            Ok(merged) => merged,
+            Err(error) => {
+                return Ok(Outcome::rejected_with(
+                    workspace_id,
+                    error.code,
+                    error.message,
+                ));
+            }
+        };
+        let result = WorkspaceMergeResult {
+            workspace: workspace.clone(),
+            target_branch,
+            merged_commit_sha: merged.merged_commit_sha,
+        };
+        let mut outcome = Outcome::accepted(workspace_id);
+        outcome.notices.push(WorkspaceNotice {
+            workspace_id: workspace_id.to_owned(),
+            event: ServerEvent::WorkspaceUpdated {
+                workspace: workspace.clone(),
+            },
+        });
+        outcome.data = serde_json::to_value(result)?;
+        Ok(outcome)
+    }
+
+    /// Release an isolated worktree after it has no live work.
+    async fn plan_workspace_clean(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        force: bool,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            ));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            ));
+        }
+        if workspace.kind != WorkspaceKind::Worktree || workspace.status != WorkspaceStatus::Active
+        {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "only an active isolated worktree can be cleaned",
+            ));
+        }
+        if turns_busy(transaction, &[workspace_id]).await? {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "a workspace with active or queued turns cannot be cleaned",
+            ));
+        }
+        match self.ports.quick_action.has_running_pty(workspace_id).await {
+            Ok(true) => {
+                return Ok(Outcome::rejected_with(
+                    workspace_id,
+                    ErrorCode::InvalidState,
+                    "a workspace with a running terminal session cannot be cleaned",
+                ));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                return Ok(Outcome::rejected_with(
+                    workspace_id,
+                    error.code,
+                    error.message,
+                ));
+            }
+        }
+
+        if let Err(error) = self
+            .ports
+            .git
+            .remove_worktree(project_id, Path::new(&workspace.worktree_path), force)
+            .await
+        {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                error.code,
+                error.message,
+            ));
+        }
+
+        sqlx::query(
+            "UPDATE proj_workspaces SET status = 'cleaned', updated_at = ? \
+                     WHERE workspace_id = ?",
+        )
+        .bind(now)
+        .bind(workspace_id)
+        .execute(&mut **transaction)
+        .await?;
+        let mut cleaned = workspace.clone();
+        cleaned.status = WorkspaceStatus::Cleaned;
+        cleaned.updated_at = now;
+
+        let sql = format!(
+            "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals \
+             WHERE workspace_id = ? AND status = 'pending' ORDER BY created_at, approval_id"
+        );
+        let rows = sqlx::query(AssertSqlSafe(sql))
+            .bind(workspace_id)
+            .fetch_all(&mut **transaction)
+            .await?;
+        let mut cancelled_approval_ids = Vec::with_capacity(rows.len());
+        let mut cancelled_events = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut approval = action_approval_from_row(row)?;
+            sqlx::query(
+                "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
+                 WHERE approval_id = ? AND status = 'pending'",
+            )
+            .bind(now)
+            .bind(&approval.approval_id)
+            .execute(&mut **transaction)
+            .await?;
+            approval.status = braid_protocol::domain::ActionApprovalStatus::Cancelled;
+            approval.resolved_at = Some(now);
+            cancelled_approval_ids.push(approval.approval_id.clone());
+            cancelled_events.push(action_approval_to_wire(&approval)?);
+        }
+
+        let mut outcome = Outcome::accepted(workspace_id);
+        outcome.notices.push(WorkspaceNotice {
+            workspace_id: workspace_id.to_owned(),
+            event: ServerEvent::WorkspaceUpdated {
+                workspace: cleaned.clone(),
+            },
+        });
+        for approval in cancelled_events {
+            outcome.notices.push(WorkspaceNotice {
+                workspace_id: workspace_id.to_owned(),
+                event: ServerEvent::ActionApprovalResolved {
+                    approval,
+                    workspace_id: workspace_id.to_owned(),
+                    pty_session_id: None,
+                },
+            });
+        }
+        outcome.actions.push(Action::UnwatchWorkspace {
+            workspace_id: workspace_id.to_owned(),
+        });
+        outcome.actions.push(Action::PurgeExitedSessions {
+            workspace_id: workspace_id.to_owned(),
+        });
+        outcome.data = serde_json::to_value(WorkspaceCleanResult {
+            workspace: cleaned,
+            cancelled_approval_ids,
+        })?;
+        Ok(outcome)
+    }
+
+    /// Guard a restore, then apply the conversation-only soft rollback.
+    ///
+    /// File restoration stays outside this slice; a workspace that is no longer active must never
+    /// reach it, so the guard answers with the dedicated blocked classification first.
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_checkpoint_restore(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        target_turn_id: &str,
+        restore_mode: RestoreMode,
+        checkpoint_id: Option<String>,
+        _confirm_skipped_files: bool,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("thread `{thread_id}` does not exist"),
+            ));
+        };
+        let workspace = load_workspace(transaction, &thread.workspace_id).await?;
+        if restore_mode == RestoreMode::FilesAndConversation {
+            if workspace
+                .as_ref()
+                .is_none_or(|workspace| workspace.status != WorkspaceStatus::Active)
+            {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::RestoreBlocked,
+                    "file restoration requires an active workspace",
+                ));
+            }
+            return Ok(not_handled_by_runtime());
+        }
+        if checkpoint_id.is_some() {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                "a conversation-only restore may not name a checkpoint",
+            ));
+        }
+        let Some(target) = load_turn(transaction, target_turn_id).await? else {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("turn `{target_turn_id}` does not exist"),
+            ));
+        };
+        if target.thread_id != thread_id {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::NotFound,
+                format!("turn `{target_turn_id}` does not belong to thread `{thread_id}`"),
+            ));
+        }
+        if !is_terminal(target.status) || target.rolled_back_at.is_some() {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "only a terminal turn that was not rolled back can be restored",
+            ));
+        }
+
+        let turns = list_turns(transaction, thread_id).await?;
+        let mut rolled_back_turn_ids = Vec::new();
+        for turn in &turns {
+            if turn.ordinal <= target.ordinal
+                || turn.rolled_back_at.is_some()
+                || !is_terminal(turn.status)
+            {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE proj_turns SET rolled_back_at = ?, rolled_back_by_checkpoint_id = NULL \
+                 WHERE turn_id = ?",
+            )
+            .bind(now)
+            .bind(&turn.turn_id)
+            .execute(&mut **transaction)
+            .await?;
+            rolled_back_turn_ids.push(turn.turn_id.clone());
+        }
+
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events.push((
+            "checkpoint_restored",
+            ServerEvent::CheckpointRestored {
+                thread_id: thread_id.to_owned(),
+                restore_mode,
+                rolled_back_turn_ids: rolled_back_turn_ids.clone(),
+                restored_turn_ids: Vec::new(),
+            },
+        ));
+        outcome.data = serde_json::to_value(CheckpointRestoreResult {
+            confirmation_required: false,
+            affected_skipped_files: Vec::new(),
+            pre_rollback_checkpoint_id: None,
+            rolled_back_turn_ids,
+        })?;
+        Ok(outcome)
+    }
+
+    /// Validate a Quick Action request against its workspace before the terminal slice runs it.
+    async fn plan_quick_action_run(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        _action_id: &str,
+    ) -> Result<Outcome, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            ));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            ));
+        }
+        if workspace.status != WorkspaceStatus::Active {
+            return Ok(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "Quick Actions can only run on an active workspace",
+            ));
+        }
+        Ok(not_handled_by_runtime())
     }
 
     async fn handle_agent(
@@ -2369,6 +3370,176 @@ async fn cancel_pending_approvals(
     Ok(cancelled)
 }
 
+async fn load_workspace(
+    transaction: &mut Transaction<'_, Sqlite>,
+    workspace_id: &str,
+) -> Result<Option<Workspace>, CoreError> {
+    let sql = format!("SELECT {WORKSPACE_COLUMNS} FROM proj_workspaces WHERE workspace_id = ?");
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .bind(workspace_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    row.as_ref().map(workspace_from_row).transpose()
+}
+
+/// Whether a workspace still accepts mutations.
+async fn workspace_is_active(
+    transaction: &mut Transaction<'_, Sqlite>,
+    workspace_id: &str,
+) -> Result<bool, CoreError> {
+    Ok(load_workspace(transaction, workspace_id)
+        .await?
+        .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active))
+}
+
+/// Identifier of a project's main workspace.
+async fn main_workspace_id(
+    transaction: &mut Transaction<'_, Sqlite>,
+    project_id: &str,
+) -> Result<Option<String>, CoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT workspace_id FROM proj_workspaces \
+         WHERE project_id = ? AND kind = 'main' ORDER BY created_at LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **transaction)
+    .await?)
+}
+
+/// Whether any thread of the named workspaces still has an active or queued turn.
+async fn turns_busy(
+    transaction: &mut Transaction<'_, Sqlite>,
+    workspace_ids: &[&str],
+) -> Result<bool, CoreError> {
+    let mut busy = false;
+    for workspace_id in workspace_ids {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proj_turns t JOIN proj_threads th ON t.thread_id = th.thread_id \
+             WHERE th.workspace_id = ? AND t.status IN \
+             ('preparing', 'running', 'waiting_approval', 'queued')",
+        )
+        .bind(workspace_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+        busy |= count > 0;
+    }
+    Ok(busy)
+}
+
+/// Whether a branch name is a safe, well-formed short branch reference.
+fn valid_branch_name(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.starts_with('.')
+        || branch.ends_with('.')
+        || branch.ends_with('/')
+        || branch.ends_with(".lock")
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains("//")
+    {
+        return false;
+    }
+    !branch.chars().any(|character| {
+        character.is_control()
+            || character.is_whitespace()
+            || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\0')
+    })
+}
+
+/// The thread's ordinary queued turns in queue order.
+async fn ordinary_queued_in_order(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<Vec<Turn>, CoreError> {
+    Ok(list_staged_or_queue(transaction, thread_id)
+        .await?
+        .into_iter()
+        .filter(|turn| turn.steer_when_ready_turn_id.is_none())
+        .collect())
+}
+
+/// Renumber the ordinary queued turns to dense positions `1..=N` in their current order.
+async fn compact_ordinary_queue(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<Vec<Turn>, CoreError> {
+    let queued = ordinary_queued_in_order(transaction, thread_id).await?;
+    let mut compacted = Vec::with_capacity(queued.len());
+    for (index, mut turn) in queued.into_iter().enumerate() {
+        let position = index as u32 + 1;
+        if turn.queue_position != Some(position) {
+            sqlx::query("UPDATE proj_turns SET queue_position = ? WHERE turn_id = ?")
+                .bind(i64::from(position))
+                .bind(&turn.turn_id)
+                .execute(&mut **transaction)
+                .await?;
+            turn.queue_position = Some(position);
+        }
+        compacted.push(turn);
+    }
+    Ok(compacted)
+}
+
+/// Committed queue projection of a thread.
+async fn queue_changed_event(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    queue_held: bool,
+) -> Result<(&'static str, ServerEvent), CoreError> {
+    Ok((
+        "queue_changed",
+        ServerEvent::QueueChanged {
+            thread_id: thread_id.to_owned(),
+            queue_held,
+            queued_turn_ids: queued_ids(transaction, thread_id).await?,
+        },
+    ))
+}
+
+/// Whether every attachment exists and was uploaded for this thread.
+async fn attachments_belong_to_thread(
+    storage: &Storage,
+    thread_id: &str,
+    attachment_ids: &[String],
+) -> Result<bool, CoreError> {
+    for attachment_id in attachment_ids {
+        let Some(record) = storage.get_attachment(attachment_id).await? else {
+            return Ok(false);
+        };
+        if record.thread_id.as_deref() != Some(thread_id) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The oldest active turn of a thread, or a terminal turn whose provider run is still supervised.
+fn active_turn(turns: &[Turn], is_supervised: impl Fn(&str) -> bool) -> Option<ActiveTurn> {
+    turns
+        .iter()
+        .filter(|turn| is_active(turn.status))
+        .min_by_key(|turn| turn.ordinal)
+        .map(|turn| ActiveTurn {
+            turn_id: turn.turn_id.clone(),
+            status: turn.status,
+            provider: turn.provider.clone(),
+            stopping: false,
+        })
+        .or_else(|| {
+            turns
+                .iter()
+                .filter(|turn| is_terminal(turn.status) && is_supervised(&turn.turn_id))
+                .min_by_key(|turn| turn.ordinal)
+                .map(|turn| ActiveTurn {
+                    turn_id: turn.turn_id.clone(),
+                    status: turn.status,
+                    provider: turn.provider.clone(),
+                    stopping: true,
+                })
+        })
+}
+
 fn is_active(status: TurnStatus) -> bool {
     matches!(
         status,
@@ -2405,6 +3576,7 @@ fn not_handled_by_runtime() -> Outcome {
     Outcome {
         thread_id: String::new(),
         events: Vec::new(),
+        notices: Vec::new(),
         data: json!({}),
         actions: Vec::new(),
         status: CommandStatus::Rejected,

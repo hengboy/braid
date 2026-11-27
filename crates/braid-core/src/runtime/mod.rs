@@ -22,11 +22,142 @@ pub use orchestrator::{Runtime, RuntimeHandle};
 pub use supervisor::{ActiveRunSupervisor, ReconcileReport};
 pub use worker::{EffectHandler, Heartbeat, OutboxWorker};
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use braid_protocol::error::ErrorCode;
 
-use crate::ports::NormalizedAgentEvent;
+use crate::ports::{
+    CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
+    GitWorkspacePort, NormalizedAgentEvent, PortError, QuickActionRunnerPort,
+    QuickActionSpawnRequest, WorkspaceWatcherPort, WorktreeCheckout, WorktreeMergeOutcome,
+    WorktreeMergeRequest, WorktreeRequest,
+};
+
+/// Externally owned capabilities the runtime invokes on behalf of a command.
+///
+/// Git worktree operations, workspace watching and Quick Action terminals live outside the core
+/// crate, so the host injects them once at startup. A host without those capabilities uses
+/// [`RuntimePorts::default`], whose Git operations report unavailability and whose watcher is a
+/// no-op.
+#[derive(Clone)]
+pub struct RuntimePorts {
+    /// Isolated worktrees and checkpoint snapshots.
+    pub git: Arc<dyn GitWorkspacePort>,
+    /// File watching for active workspaces.
+    pub watcher: Arc<dyn WorkspaceWatcherPort>,
+    /// Terminal sessions backing repository Quick Actions.
+    pub quick_action: Arc<dyn QuickActionRunnerPort>,
+}
+
+impl Default for RuntimePorts {
+    fn default() -> Self {
+        let ports = Arc::new(UnavailablePorts);
+        Self {
+            git: ports.clone(),
+            watcher: ports.clone(),
+            quick_action: ports,
+        }
+    }
+}
+
+/// Stand-in ports for a host that cannot reach Git, the filesystem watcher or a terminal engine.
+///
+/// Watching is harmless to skip, while a Git or Quick Action request fails with the wire code a
+/// client already understands instead of silently pretending to succeed.
+struct UnavailablePorts;
+
+impl UnavailablePorts {
+    fn git_unavailable() -> PortError {
+        PortError::new(
+            ErrorCode::GitUnavailable,
+            "this host does not provide Git workspace operations",
+        )
+    }
+}
+
+#[async_trait]
+impl GitWorkspacePort for UnavailablePorts {
+    async fn create_worktree(
+        &self,
+        _request: WorktreeRequest,
+    ) -> Result<WorktreeCheckout, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn remove_worktree(
+        &self,
+        _project_id: &str,
+        _worktree_path: &Path,
+        _force: bool,
+    ) -> Result<(), PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn merge_worktree(
+        &self,
+        _request: WorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn create_checkpoint(
+        &self,
+        _request: CheckpointRequest,
+    ) -> Result<crate::ports::CheckpointSnapshot, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn restore_checkpoint(
+        &self,
+        _request: CheckpointRestoreRequest,
+    ) -> Result<CheckpointRestoreOutcome, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn delete_checkpoint(&self, _request: CheckpointDeletion) -> Result<(), PortError> {
+        Err(Self::git_unavailable())
+    }
+}
+
+#[async_trait]
+impl WorkspaceWatcherPort for UnavailablePorts {
+    async fn watch(&self, _workspace_id: &str, _path: &Path) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn unwatch(&self, _workspace_id: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn touch(&self, _workspace_id: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl QuickActionRunnerPort for UnavailablePorts {
+    async fn spawn_action(&self, _request: QuickActionSpawnRequest) -> Result<String, PortError> {
+        Err(PortError::new(
+            ErrorCode::Unsupported,
+            "this host does not provide a Quick Action terminal engine",
+        ))
+    }
+
+    async fn close_session(&self, _session_id: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn has_running_pty(&self, _workspace_id: &str) -> Result<bool, PortError> {
+        Ok(false)
+    }
+
+    async fn purge_exited_for_workspace(&self, _workspace_id: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+}
 
 /// Receives normalised agent events for persistence and fan-out.
 ///

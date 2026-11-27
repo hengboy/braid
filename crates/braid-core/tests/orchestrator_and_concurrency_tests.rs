@@ -3401,3 +3401,1356 @@ async fn completed_overflow_turn_persists_trailing_window_and_full_blob() {
     );
     rig.handle.shutdown().await;
 }
+
+// Slice B1: workspace lifecycle, non-active guardrails, filtered watcher fan-out and queue
+// manipulation, exercised through the public command/result surface and event bus.
+mod slice_b1 {
+    use super::*;
+    use async_trait::async_trait;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    use braid_core::ports::{
+        CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
+        GitWorkspacePort, PortError, QuickActionRunnerPort, QuickActionSpawnRequest,
+        WorktreeCheckout, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRequest,
+        WorkspaceWatcherPort,
+    };
+    use braid_core::runtime::event_bus::thread_stream_id;
+    use braid_core::runtime::RuntimePorts;
+    use braid_core::storage::ActionApprovalRecord;
+    use braid_protocol::domain::{
+        ActionApprovalStatus, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
+        RestoreMode, Turn, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceStatus,
+    };
+    use braid_protocol::error::ErrorCode;
+    use braid_protocol::rpc::EventEnvelope;
+    use tokio::sync::broadcast;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum MergeBehavior {
+        #[default]
+        Success,
+        Dirty,
+        Conflict,
+        Validation,
+        NotFound,
+        InvalidState,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum RemoveBehavior {
+        #[default]
+        Success,
+        Dirty,
+    }
+
+    #[derive(Clone, Default)]
+    struct PortCalls {
+        watched: Vec<(String, PathBuf)>,
+        unwatched: Vec<String>,
+        touched: Vec<String>,
+        merged: Vec<WorktreeMergeRequest>,
+        removed: Vec<(String, PathBuf, bool)>,
+        spawned: Vec<QuickActionSpawnRequest>,
+        closed: Vec<String>,
+        purged: Vec<String>,
+        running: HashSet<String>,
+        exited: HashSet<String>,
+    }
+
+    #[derive(Default)]
+    struct FakePorts {
+        calls: Arc<Mutex<PortCalls>>,
+        merge_behavior: Arc<Mutex<MergeBehavior>>,
+        remove_behavior: Arc<Mutex<RemoveBehavior>>,
+    }
+
+    impl FakePorts {
+        fn set_merge(&self, behavior: MergeBehavior) {
+            *self.merge_behavior.lock().unwrap() = behavior;
+        }
+        fn set_remove(&self, behavior: RemoveBehavior) {
+            *self.remove_behavior.lock().unwrap() = behavior;
+        }
+        fn set_running(&self, workspace_id: &str) {
+            self.calls.lock().unwrap().running.insert(workspace_id.to_owned());
+        }
+        fn set_exited(&self, workspace_id: &str) {
+            self.calls.lock().unwrap().exited.insert(workspace_id.to_owned());
+        }
+        fn calls(&self) -> PortCalls {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl GitWorkspacePort for FakePorts {
+        async fn create_worktree(
+            &self,
+            request: WorktreeRequest,
+        ) -> Result<WorktreeCheckout, PortError> {
+            Ok(WorktreeCheckout {
+                branch_name: request.branch_prefix,
+                worktree_path: request.repository_root.join("worktree"),
+            })
+        }
+
+        async fn remove_worktree(
+            &self,
+            project_id: &str,
+            worktree_path: &Path,
+            force: bool,
+        ) -> Result<(), PortError> {
+            self.calls.lock().unwrap().removed.push((
+                project_id.to_owned(),
+                worktree_path.to_path_buf(),
+                force,
+            ));
+            if *self.remove_behavior.lock().unwrap() == RemoveBehavior::Dirty {
+                return Err(PortError::new(ErrorCode::DirtyWorktree, "dirty source"));
+            }
+            Ok(())
+        }
+
+        async fn merge_worktree(
+            &self,
+            request: WorktreeMergeRequest,
+        ) -> Result<WorktreeMergeOutcome, PortError> {
+            self.calls.lock().unwrap().merged.push(request);
+            match *self.merge_behavior.lock().unwrap() {
+                MergeBehavior::Success => Ok(WorktreeMergeOutcome {
+                    merged_commit_sha: "merge-sha".to_owned(),
+                }),
+                MergeBehavior::Dirty => {
+                    Err(PortError::new(ErrorCode::DirtyWorktree, "dirty source"))
+                }
+                MergeBehavior::Conflict => {
+                    Err(PortError::new(ErrorCode::WorktreeConflict, "merge conflict"))
+                }
+                MergeBehavior::Validation => {
+                    Err(PortError::validation_failed("invalid branch"))
+                }
+                MergeBehavior::NotFound => Err(PortError::not_found("missing branch")),
+                MergeBehavior::InvalidState => {
+                    Err(PortError::invalid_state("wrong main checkout"))
+                }
+            }
+        }
+
+        async fn create_checkpoint(
+            &self,
+            _request: CheckpointRequest,
+        ) -> Result<braid_core::ports::CheckpointSnapshot, PortError> {
+            Ok(braid_core::ports::CheckpointSnapshot {
+                git_ref: "refs/braid/checkpoints/test".to_owned(),
+                commit_sha: "checkpoint-sha".to_owned(),
+                skipped_files: vec![],
+            })
+        }
+
+        async fn restore_checkpoint(
+            &self,
+            _request: CheckpointRestoreRequest,
+        ) -> Result<CheckpointRestoreOutcome, PortError> {
+            Ok(CheckpointRestoreOutcome::default())
+        }
+
+        async fn delete_checkpoint(&self, _request: CheckpointDeletion) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceWatcherPort for FakePorts {
+        async fn watch(&self, workspace_id: &str, path: &Path) -> Result<(), PortError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .watched
+                .push((workspace_id.to_owned(), path.to_path_buf()));
+            Ok(())
+        }
+
+        async fn unwatch(&self, workspace_id: &str) -> Result<(), PortError> {
+            self.calls.lock().unwrap().unwatched.push(workspace_id.to_owned());
+            Ok(())
+        }
+
+        async fn touch(&self, workspace_id: &str) -> Result<(), PortError> {
+            self.calls.lock().unwrap().touched.push(workspace_id.to_owned());
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl QuickActionRunnerPort for FakePorts {
+        async fn spawn_action(
+            &self,
+            request: QuickActionSpawnRequest,
+        ) -> Result<String, PortError> {
+            self.calls.lock().unwrap().spawned.push(request);
+            Ok("pty-session-1".to_owned())
+        }
+
+        async fn close_session(&self, session_id: &str) -> Result<(), PortError> {
+            self.calls.lock().unwrap().closed.push(session_id.to_owned());
+            Ok(())
+        }
+
+        async fn has_running_pty(&self, workspace_id: &str) -> Result<bool, PortError> {
+            Ok(self.calls.lock().unwrap().running.contains(workspace_id))
+        }
+
+        async fn purge_exited_for_workspace(&self, workspace_id: &str) -> Result<(), PortError> {
+            self.calls.lock().unwrap().purged.push(workspace_id.to_owned());
+            Ok(())
+        }
+    }
+
+    struct PortsRig {
+        _dir: tempfile::TempDir,
+        storage: Storage,
+        blobs: BlobStore,
+        handle: RuntimeHandle,
+        provider: Arc<MockProvider>,
+        ports: Arc<FakePorts>,
+        pid: String,
+        main_ws: String,
+        wt_ws: String,
+        tid: String,
+    }
+
+    impl PortsRig {
+        async fn new(capabilities: ProviderCapabilities, script: Option<MockTurnScript>) -> Self {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let storage = open_storage(dir.path()).await;
+            let blobs = BlobStore::new(dir.path().join("blobs"));
+            let provider = Arc::new(MockProvider::new("codex", capabilities));
+            if let Some(script) = script {
+                provider.queue_turn(script);
+            }
+            let registry: Arc<dyn ProviderRegistry> =
+                Arc::new(MockRegistry::new(vec![provider.clone()]));
+            let ports = Arc::new(FakePorts::default());
+            let handle = Runtime::spawn_with_ports(
+                storage.clone(),
+                registry,
+                blobs.clone(),
+                RuntimeConfig::default(),
+                RuntimePorts {
+                    git: ports.clone() as Arc<dyn GitWorkspacePort>,
+                    watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+                    quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+                },
+            )
+            .await
+            .expect("runtime should spawn with injected ports");
+            let pid = project(&storage).await;
+            let main_ws = storage
+                .list_workspaces(&pid)
+                .await
+                .expect("workspaces")
+                .into_iter()
+                .find(|workspace| workspace.kind == WorkspaceKind::Main)
+                .expect("main workspace")
+                .workspace_id;
+            let wt_ws = "ws-worktree".to_owned();
+            storage
+                .execute_write(&format!(
+                    "INSERT INTO proj_workspaces \
+                     (workspace_id, project_id, kind, status, branch_name, worktree_path, \
+                      created_at, updated_at, base_branch) VALUES \
+                     ('{wt_ws}', '{pid}', 'worktree', 'active', 'braid/demo-12345678', '{}', {}, {}, 'main')",
+                    dir.path().join("worktree").to_string_lossy(),
+                    now_ms(),
+                    now_ms()
+                ))
+                .await
+                .expect("insert worktree workspace");
+            let tid = create_thread(
+                &handle,
+                "thread-create-main",
+                &pid,
+                "codex",
+                PermissionMode::Supervised,
+                InteractionMode::Normal,
+            )
+            .await;
+            Self {
+                _dir: dir,
+                storage,
+                blobs,
+                handle,
+                provider,
+                ports,
+                pid,
+                main_ws,
+                wt_ws,
+                tid,
+            }
+        }
+
+        async fn submit(&self, id: &str, command: Command) -> CommandResponse {
+            self.handle
+                .submit(envelope(id, command))
+                .await
+                .expect("submit")
+        }
+
+        fn merge(&self, branch: Option<&str>) -> Command {
+            Command::WorkspaceMerge {
+                project_id: self.pid.clone(),
+                workspace_id: self.wt_ws.clone(),
+                merge_target_branch: branch.map(str::to_owned),
+            }
+        }
+
+        fn clean(&self, force: bool) -> Command {
+            Command::WorkspaceClean {
+                project_id: self.pid.clone(),
+                workspace_id: self.wt_ws.clone(),
+                force,
+            }
+        }
+
+        async fn edit(
+            &self,
+            id: &str,
+            turn_id: &str,
+            text: &str,
+            attachments: Vec<String>,
+        ) -> CommandResponse {
+            self.submit(
+                id,
+                Command::QueuedTurnEdit {
+                    thread_id: self.tid.clone(),
+                    turn_id: turn_id.to_owned(),
+                    message: UserMessage {
+                        text: text.to_owned(),
+                        attachments,
+                    },
+                },
+            )
+            .await
+        }
+
+        async fn reorder(&self, id: &str, ids: Vec<String>) -> CommandResponse {
+            self.submit(
+                id,
+                Command::QueuedTurnReorder {
+                    thread_id: self.tid.clone(),
+                    ordered_turn_ids: ids,
+                },
+            )
+            .await
+        }
+    }
+
+    fn gated_hold() -> MockTurnScript {
+        MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }
+    }
+
+    fn assert_code(response: &CommandResponse, expected: ErrorCode) {
+        assert_eq!(
+            response.status,
+            CommandStatus::Rejected,
+            "unexpected response: {response:?}"
+        );
+        assert_eq!(
+            response.error.as_ref().expect("structured error").code,
+            expected
+        );
+    }
+
+    async fn add_thread(storage: &Storage, project_id: &str, workspace_id: &str, thread_id: &str) {
+        sqlx::query(
+            "INSERT INTO proj_threads \
+             (thread_id, project_id, workspace_id, title, status, provider, model, \
+              permission_mode, interaction_mode, queue_held, last_event_seq, updated_at) \
+             VALUES (?, ?, ?, 'Thread', 'idle', 'codex', 'model-a', 'supervised', 'normal', 0, 0, ?)",
+        )
+        .bind(thread_id)
+        .bind(project_id)
+        .bind(workspace_id)
+        .bind(now_ms())
+        .execute(storage.write_pool())
+        .await
+        .expect("insert thread");
+    }
+
+    async fn set_workspace_status(storage: &Storage, workspace_id: &str, status: WorkspaceStatus) {
+        sqlx::query("UPDATE proj_workspaces SET status = ? WHERE workspace_id = ?")
+            .bind(status.as_str())
+            .bind(workspace_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("set workspace status");
+    }
+
+    async fn insert_turn(
+        storage: &Storage,
+        thread_id: &str,
+        turn_id: &str,
+        ordinal: i64,
+        status: TurnStatus,
+        queue_position: Option<u32>,
+        staged: Option<&str>,
+        text: &str,
+        attachments: &[String],
+    ) {
+        let message = serde_json::to_string(&UserMessage {
+            text: text.to_owned(),
+            attachments: attachments.to_vec(),
+        })
+        .expect("message json");
+        sqlx::query(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, queue_position, steer_when_ready_turn_id, \
+              provider, model, user_message_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(turn_id)
+        .bind(thread_id)
+        .bind(ordinal)
+        .bind(status.as_str())
+        .bind(queue_position.map(i64::from))
+        .bind(staged)
+        .bind("codex")
+        .bind("model-a")
+        .bind(message)
+        .bind(now_ms())
+        .execute(storage.write_pool())
+        .await
+        .expect("insert turn");
+    }
+
+    async fn set_turn_status(storage: &Storage, turn_id: &str, status: TurnStatus) {
+        sqlx::query("UPDATE proj_turns SET status = ? WHERE turn_id = ?")
+            .bind(status.as_str())
+            .bind(turn_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("set turn status");
+    }
+
+    async fn set_queue_held(storage: &Storage, thread_id: &str, held: bool) {
+        sqlx::query("UPDATE proj_threads SET queue_held = ? WHERE thread_id = ?")
+            .bind(i64::from(held))
+            .bind(thread_id)
+            .execute(storage.write_pool())
+            .await
+            .expect("set queue_held");
+    }
+
+    async fn add_approval(storage: &Storage, id: &str, project_id: &str, workspace_id: &str) {
+        let record = ActionApprovalRecord {
+            approval_id: id.to_owned(),
+            project_id: project_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            thread_id: None,
+            action_id: "fmt".to_owned(),
+            canonical_commands_json: "[]".to_owned(),
+            command_sha256: format!("sha-{id}"),
+            status: ActionApprovalStatus::Pending,
+            outcome: None,
+            created_at: now_ms(),
+            resolved_at: None,
+        };
+        storage
+            .insert_action_approval(&record)
+            .await
+            .expect("insert approval");
+    }
+
+    async fn add_attachment(rig: &PortsRig, thread_id: &str, id: &str) {
+        let sha = rig.blobs.put(b"attachment bytes").await.expect("blob");
+        rig.storage
+            .insert_attachment(id, Some(thread_id), &sha, "note.txt", "text/plain", 15, now_ms())
+            .await
+            .expect("insert attachment");
+    }
+
+    async fn wait_status(storage: &Storage, turn_id: &str, expected: TurnStatus) -> bool {
+        let storage = storage.clone();
+        let turn_id = turn_id.to_owned();
+        wait_until(move || {
+            let storage = storage.clone();
+            let id = turn_id.clone();
+            async move { turn_status(&storage, &id).await == Some(expected) }
+        })
+        .await
+    }
+
+    async fn recv_event(
+        rx: &mut broadcast::Receiver<EventEnvelope>,
+        matches: impl Fn(&EventEnvelope) -> bool,
+    ) -> EventEnvelope {
+        for _ in 0..200 {
+            if let Ok(Ok(envelope)) =
+                tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
+                && matches(&envelope)
+            {
+                return envelope;
+            }
+        }
+        panic!("expected event was not broadcast");
+    }
+
+    // REQ-001 / AC-002: merge rejects missing, foreign and non-active/non-worktree workspaces.
+    #[tokio::test]
+    async fn b1_merge_rejects_missing_foreign_and_inactive_workspaces() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        assert_code(
+            &rig.submit(
+                "merge-missing",
+                Command::WorkspaceMerge {
+                    project_id: rig.pid.clone(),
+                    workspace_id: "ws-missing".to_owned(),
+                    merge_target_branch: None,
+                },
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        assert_code(
+            &rig.submit(
+                "merge-foreign",
+                Command::WorkspaceMerge {
+                    project_id: "foreign-project".to_owned(),
+                    workspace_id: rig.wt_ws.clone(),
+                    merge_target_branch: None,
+                },
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        assert_code(
+            &rig.submit(
+                "merge-main",
+                Command::WorkspaceMerge {
+                    project_id: rig.pid.clone(),
+                    workspace_id: rig.main_ws.clone(),
+                    merge_target_branch: None,
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Cleaned).await;
+        assert_code(
+            &rig.submit("merge-cleaned", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
+        assert!(rig.ports.calls().merged.is_empty(), "no Git merge may run for rejected requests");
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: active or queued turns on either source worktree or main block a merge.
+    #[tokio::test]
+    async fn b1_merge_rejects_active_and_queued_turns_on_source_and_main() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let wt_tid = "thread-worktree";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
+        insert_turn(
+            &rig.storage, wt_tid, "turn-source-active", 1, TurnStatus::Preparing,
+            None, None, "source", &[],
+        )
+        .await;
+        assert_code(&rig.submit("m-source-active", rig.merge(None)).await, ErrorCode::InvalidState);
+
+        set_turn_status(&rig.storage, "turn-source-active", TurnStatus::Completed).await;
+        insert_turn(
+            &rig.storage, &rig.tid, "turn-main-active", 1, TurnStatus::Running,
+            None, None, "main", &[],
+        )
+        .await;
+        assert_code(&rig.submit("m-main-active", rig.merge(None)).await, ErrorCode::InvalidState);
+
+        set_turn_status(&rig.storage, "turn-main-active", TurnStatus::Completed).await;
+        insert_turn(
+            &rig.storage, &rig.tid, "turn-main-queued", 2, TurnStatus::Queued,
+            Some(1), None, "main queued", &[],
+        )
+        .await;
+        assert_code(&rig.submit("m-main-queued", rig.merge(None)).await, ErrorCode::InvalidState);
+
+        set_turn_status(&rig.storage, "turn-main-queued", TurnStatus::Completed).await;
+        insert_turn(
+            &rig.storage, wt_tid, "turn-source-queued", 2, TurnStatus::Queued,
+            Some(1), None, "source queued", &[],
+        )
+        .await;
+        assert_code(&rig.submit("m-source-queued", rig.merge(None)).await, ErrorCode::InvalidState);
+        assert!(rig.ports.calls().merged.is_empty());
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: a dirty source and anti-injection target branch names are rejected.
+    #[tokio::test]
+    async fn b1_merge_rejects_dirty_source_and_invalid_target_branch_names() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.set_merge(MergeBehavior::Dirty);
+        assert_code(&rig.submit("m-dirty", rig.merge(Some("main"))).await, ErrorCode::DirtyWorktree);
+        let merge_calls_after_dirty = rig.ports.calls().merged.len();
+        assert_eq!(merge_calls_after_dirty, 1, "dirty source must reach the Git merge port");
+        rig.ports.set_merge(MergeBehavior::Success);
+
+        for (index, branch) in ["", "-bad", "bad\nname", "a..b", "a\0b"].into_iter().enumerate() {
+            let response = rig.submit(&format!("m-bad-{index}"), rig.merge(Some(branch))).await;
+            assert_code(&response, ErrorCode::ValidationFailed);
+        }
+        assert_eq!(
+            rig.ports.calls().merged.len(), merge_calls_after_dirty,
+            "invalid branch names must never reach the Git merge port",
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: Git-side target failures keep their wire error classification.
+    #[tokio::test]
+    async fn b1_merge_propagates_target_branch_and_conflict_failures() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        for (behavior, code) in [
+            (MergeBehavior::NotFound, ErrorCode::NotFound),
+            (MergeBehavior::InvalidState, ErrorCode::InvalidState),
+            (MergeBehavior::Dirty, ErrorCode::DirtyWorktree),
+            (MergeBehavior::Conflict, ErrorCode::WorktreeConflict),
+        ] {
+            rig.ports.set_merge(behavior);
+            let response = rig
+                .submit(&format!("m-{behavior:?}"), rig.merge(Some("release")))
+                .await;
+            assert_code(&response, code);
+        }
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: a successful merge returns the DTO, broadcasts and keeps the source active.
+    #[tokio::test]
+    async fn b1_merge_success_returns_result_broadcasts_and_keeps_source_active() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let mut events = rig.handle.events();
+        let response = rig.submit("m-ok", rig.merge(Some("release"))).await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: WorkspaceMergeResult =
+            serde_json::from_value(response.data).expect("merge result DTO");
+        assert_eq!(result.workspace.workspace_id, rig.wt_ws);
+        assert_eq!(result.target_branch, "release");
+        assert_eq!(result.merged_commit_sha, "merge-sha");
+        assert_eq!(result.workspace.status, WorkspaceStatus::Active);
+        assert!(
+            rig.ports.calls().merged.iter().any(|request| request.merge_target_branch == "release")
+        );
+        let stored = rig.storage.list_workspaces(&rig.pid).await.expect("workspaces");
+        assert_eq!(
+            stored.iter().find(|ws| ws.workspace_id == rig.wt_ws).expect("source").status,
+            WorkspaceStatus::Active
+        );
+        let envelope = recv_event(&mut events, |event| {
+            matches!(event.event, ServerEvent::WorkspaceUpdated { .. })
+        })
+        .await;
+        assert!(matches!(envelope.event, ServerEvent::WorkspaceUpdated { workspace } if workspace.workspace_id == rig.wt_ws));
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: clean rejects missing, foreign, main, inactive and busy workspaces.
+    #[tokio::test]
+    async fn b1_clean_rejects_missing_foreign_main_inactive_and_busy_workspaces() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        assert_code(
+            &rig.submit(
+                "c-missing",
+                Command::WorkspaceClean {
+                    project_id: rig.pid.clone(),
+                    workspace_id: "ws-missing".to_owned(),
+                    force: false,
+                },
+            )
+            .await,
+            ErrorCode::NotFound,
+        );
+        assert_code(
+            &rig.submit(
+                "c-foreign",
+                Command::WorkspaceClean {
+                    project_id: "foreign-project".to_owned(),
+                    workspace_id: rig.wt_ws.clone(),
+                    force: false,
+                },
+            )
+            .await,
+            ErrorCode::ValidationFailed,
+        );
+        assert_code(
+            &rig.submit(
+                "c-main",
+                Command::WorkspaceClean {
+                    project_id: rig.pid.clone(),
+                    workspace_id: rig.main_ws.clone(),
+                    force: false,
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Cleaned).await;
+        assert_code(&rig.submit("c-cleaned", rig.clean(false)).await, ErrorCode::InvalidState);
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Active).await;
+
+        let wt_tid = "thread-worktree";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
+        insert_turn(
+            &rig.storage, wt_tid, "c-active", 1, TurnStatus::WaitingApproval,
+            None, None, "active", &[],
+        )
+        .await;
+        assert_code(&rig.submit("c-active-turn", rig.clean(false)).await, ErrorCode::InvalidState);
+        set_turn_status(&rig.storage, "c-active", TurnStatus::Completed).await;
+        insert_turn(
+            &rig.storage, wt_tid, "c-queued", 2, TurnStatus::Queued,
+            Some(1), None, "queued", &[],
+        )
+        .await;
+        assert_code(&rig.submit("c-queued-turn", rig.clean(false)).await, ErrorCode::InvalidState);
+        set_turn_status(&rig.storage, "c-queued", TurnStatus::Completed).await;
+
+        rig.ports.set_running(&rig.wt_ws);
+        assert_code(&rig.submit("c-running-pty", rig.clean(false)).await, ErrorCode::InvalidState);
+        assert!(rig.ports.calls().removed.is_empty());
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: dirty trees need force, while an exited replay buffer never blocks clean.
+    #[tokio::test]
+    async fn b1_clean_requires_force_and_exited_pty_does_not_block() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        rig.ports.set_remove(RemoveBehavior::Dirty);
+        assert_code(&rig.submit("c-dirty", rig.clean(false)).await, ErrorCode::DirtyWorktree);
+        let stored = rig.storage.list_workspaces(&rig.pid).await.expect("workspaces");
+        assert_eq!(
+            stored.iter().find(|ws| ws.workspace_id == rig.wt_ws).expect("worktree").status,
+            WorkspaceStatus::Active,
+            "rejected dirty clean must leave the workspace active"
+        );
+
+        rig.ports.set_remove(RemoveBehavior::Success);
+        rig.ports.set_exited(&rig.wt_ws);
+        let response = rig.submit("c-force", rig.clean(true)).await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: WorkspaceCleanResult =
+            serde_json::from_value(response.data).expect("clean result DTO");
+        assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
+        assert!(rig.ports.calls().removed.iter().any(|(_, _, force)| *force));
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: clean unwatches, purges, removes, cancels approvals and preserves history.
+    #[tokio::test]
+    async fn b1_clean_unwatches_purges_removes_cancels_and_preserves_threads() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let mut events = rig.handle.events();
+        let wt_tid = "thread-worktree";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
+        insert_turn(
+            &rig.storage, wt_tid, "c-history", 1, TurnStatus::Completed,
+            None, None, "history", &[],
+        )
+        .await;
+        add_approval(&rig.storage, "approval-a", &rig.pid, &rig.wt_ws).await;
+        add_approval(&rig.storage, "approval-b", &rig.pid, &rig.wt_ws).await;
+        add_approval(&rig.storage, "approval-other", &rig.pid, &rig.main_ws).await;
+        rig.ports.set_exited(&rig.wt_ws);
+
+        let response = rig.submit("c-success", rig.clean(false)).await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: WorkspaceCleanResult =
+            serde_json::from_value(response.data).expect("clean result DTO");
+        assert_eq!(result.workspace.workspace_id, rig.wt_ws);
+        assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
+        assert_eq!(result.cancelled_approval_ids.len(), 2);
+        assert!(result.cancelled_approval_ids.contains(&"approval-a".to_owned()));
+        assert!(result.cancelled_approval_ids.contains(&"approval-b".to_owned()));
+
+        let calls = rig.ports.calls();
+        assert!(calls.unwatched.contains(&rig.wt_ws));
+        assert!(calls.purged.contains(&rig.wt_ws));
+        assert!(calls.removed.iter().any(|(project, _, force)| project == &rig.pid && !force));
+        assert!(calls.spawned.is_empty() && calls.closed.is_empty());
+        assert!(
+            rig.storage.get_action_approval("approval-a").await.expect("approval").expect("exists").status
+                == ActionApprovalStatus::Cancelled
+        );
+        assert!(
+            rig.storage.get_action_approval("approval-other").await.expect("approval").expect("exists").status
+                == ActionApprovalStatus::Pending
+        );
+        assert!(rig.storage.get_thread(wt_tid).await.expect("thread").is_some());
+        assert!(rig.storage.get_turn("c-history").await.expect("turn").is_some());
+
+        let updated = recv_event(&mut events, |event| {
+            matches!(event.event, ServerEvent::WorkspaceUpdated { .. })
+        })
+        .await;
+        assert!(matches!(updated.event, ServerEvent::WorkspaceUpdated { workspace } if workspace.status == WorkspaceStatus::Cleaned));
+        let mut cancelled = 0;
+        while cancelled < 2 {
+            let event = recv_event(&mut events, |event| {
+                matches!(event.event, ServerEvent::ActionApprovalResolved { .. })
+            })
+            .await;
+            let value = serde_json::to_value(&event.event).expect("event json");
+            assert_eq!(value["approval"]["status"], "cancelled");
+            assert_eq!(value["workspace_id"], rig.wt_ws);
+            cancelled += 1;
+        }
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-001 / AC-002: non-active workspaces reject mutations but keep reads and conversation-only restore.
+    #[tokio::test]
+    async fn b1_non_active_workspace_guardrails_keep_read_and_conversation_paths() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let wt_tid = "thread-worktree";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
+        insert_turn(
+            &rig.storage, wt_tid, "g-queued", 1, TurnStatus::Queued,
+            Some(1), None, "queued", &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage, wt_tid, "g-done", 2, TurnStatus::Completed,
+            None, None, "done", &[],
+        )
+        .await;
+        set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Archived).await;
+
+        let submit = |id: &'static str, command: Command| rig.submit(id, command);
+        assert_code(
+            &submit(
+                "g-message",
+                Command::MessageSubmit(MessageSubmitParams {
+                    thread_id: wt_tid.to_owned(),
+                    message: UserMessage { text: "blocked".to_owned(), attachments: vec![] },
+                    dispatch_mode: DispatchMode::StartImmediately,
+                    delivery_intent: DeliveryIntent::Explicit,
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                    interaction_mode: None,
+                }),
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit("g-resume", Command::QueueResume { thread_id: wt_tid.to_owned() }).await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit(
+                "g-edit",
+                Command::QueuedTurnEdit {
+                    thread_id: wt_tid.to_owned(),
+                    turn_id: "g-queued".to_owned(),
+                    message: UserMessage { text: "blocked".to_owned(), attachments: vec![] },
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit(
+                "g-reorder",
+                Command::QueuedTurnReorder {
+                    thread_id: wt_tid.to_owned(),
+                    ordered_turn_ids: vec!["g-queued".to_owned()],
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit(
+                "g-promote",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: wt_tid.to_owned(),
+                    turn_id: "g-queued".to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &submit(
+                "g-quick",
+                Command::QuickActionRun {
+                    project_id: rig.pid.clone(),
+                    workspace_id: rig.wt_ws.clone(),
+                    thread_id: Some(wt_tid.to_owned()),
+                    action_id: "fmt".to_owned(),
+                },
+            )
+            .await,
+            ErrorCode::InvalidState,
+        );
+        assert!(rig.ports.calls().spawned.is_empty(), "guardrail must run before any PTY spawn");
+        assert_code(
+            &submit(
+                "g-files",
+                Command::CheckpointRestore {
+                    thread_id: wt_tid.to_owned(),
+                    target_turn_id: "g-done".to_owned(),
+                    restore_mode: RestoreMode::FilesAndConversation,
+                    checkpoint_id: None,
+                    confirm_skipped_files: false,
+                },
+            )
+            .await,
+            ErrorCode::RestoreBlocked,
+        );
+
+        assert!(
+            rig.handle.subscribe_thread(wt_tid, 0).await.is_ok(),
+            "history subscription must stay available"
+        );
+        let conversation = submit(
+            "g-conversation",
+            Command::CheckpointRestore {
+                thread_id: wt_tid.to_owned(),
+                target_turn_id: "g-done".to_owned(),
+                restore_mode: RestoreMode::ConversationOnly,
+                checkpoint_id: None,
+                confirm_skipped_files: false,
+            },
+        )
+        .await;
+        assert_eq!(conversation.status, CommandStatus::Accepted);
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-004 / AC-007: a workspace file change is transient, seq 0 and thread-scoped.
+    #[tokio::test]
+    async fn b1_workspace_files_changed_is_transient_and_thread_scoped() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let thread_a = "thread-ws-a";
+        let thread_b = "thread-ws-b";
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, thread_a).await;
+        add_thread(&rig.storage, &rig.pid, &rig.main_ws, thread_b).await;
+        let mut subscription_a = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread_a, 0)
+            .await
+            .expect("subscribe a");
+        let mut subscription_b = rig
+            .handle
+            .bus()
+            .open_subscription(&rig.storage, thread_b, 0)
+            .await
+            .expect("subscribe b");
+        let before = rig.storage.read_scalar_i64("SELECT COUNT(*) FROM events").await.expect("count");
+
+        rig.handle
+            .bus()
+            .publish_workspace_files_changed(&rig.wt_ws, &[thread_a.to_owned()]);
+
+        let envelope = recv_event(&mut subscription_a.rx, |event| {
+            matches!(event.event, ServerEvent::WorkspaceFilesChanged { .. })
+        })
+        .await;
+        assert_eq!(envelope.seq, 0);
+        assert_eq!(envelope.stream_id, thread_stream_id(thread_a));
+        assert!(matches!(&envelope.event, ServerEvent::WorkspaceFilesChanged { workspace_id } if workspace_id == &rig.wt_ws));
+        assert!(subscription_a.should_deliver(&envelope));
+        if let Ok(frame) = subscription_b.rx.try_recv() {
+            assert!(!subscription_b.should_deliver(&frame), "unrelated thread must reject the shared frame");
+            if matches!(&frame.event, ServerEvent::WorkspaceFilesChanged { .. }) {
+                assert_eq!(frame.stream_id, thread_stream_id(thread_a), "shared frame belongs to A");
+            }
+        }
+        let after = rig.storage.read_scalar_i64("SELECT COUNT(*) FROM events").await.expect("count");
+        assert_eq!(after, before, "transient event must not be persisted");
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-015: queued edits update text and validated attachments with strict guards.
+    #[tokio::test]
+    async fn b1_queued_turn_edit_updates_text_and_attachments_and_rejects_invalid() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let other_tid = "thread-other";
+        add_thread(&rig.storage, &rig.pid, &rig.main_ws, other_tid).await;
+        insert_turn(
+            &rig.storage, &rig.tid, "e-queued", 1, TurnStatus::Queued,
+            Some(1), None, "old", &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage, &rig.tid, "e-staged", 2, TurnStatus::Queued,
+            Some(2), Some("e-queued"), "staged", &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage, &rig.tid, "e-done", 3, TurnStatus::Completed,
+            None, None, "done", &[],
+        )
+        .await;
+        add_attachment(&rig, &rig.tid, "att-own").await;
+        add_attachment(&rig, other_tid, "att-foreign").await;
+
+        let response = rig.edit("e-ok", "e-queued", "new text", vec!["att-own".to_owned()]).await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let turn: Turn = serde_json::from_value(response.data).expect("turn DTO");
+        assert_eq!(turn.user_message.text, "new text");
+        assert_eq!(turn.user_message.attachments, vec!["att-own".to_owned()]);
+        assert_eq!(turn.status, TurnStatus::Queued);
+        assert_code(&rig.edit("e-empty", "e-queued", "   ", vec![]).await, ErrorCode::ValidationFailed);
+        assert_eq!(
+            rig.edit("e-non-queued", "e-done", "text", vec![]).await.status,
+            CommandStatus::Rejected
+        );
+        assert_code(&rig.edit("e-staged", "e-staged", "text", vec![]).await, ErrorCode::InvalidState);
+        assert_code(
+            &rig.edit("e-foreign", "e-queued", "text", vec!["att-foreign".to_owned()]).await,
+            ErrorCode::ValidationFailed,
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-015: reorder accepts exact permutations, rewrites dense positions, rejects bad sets.
+    #[tokio::test]
+    async fn b1_queued_turn_reorder_permutes_and_rejects_bad_sets() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        for (index, name) in ["r-1", "r-2", "r-3"].iter().enumerate() {
+            insert_turn(
+                &rig.storage, &rig.tid, name, index as i64 + 1, TurnStatus::Queued,
+                Some(index as u32 + 1), None, name, &[],
+            )
+            .await;
+        }
+        insert_turn(
+            &rig.storage, &rig.tid, "r-staged", 4, TurnStatus::Queued,
+            Some(4), Some("r-1"), "staged", &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage, &rig.tid, "r-done", 5, TurnStatus::Completed,
+            None, None, "done", &[],
+        )
+        .await;
+        let response = rig.reorder(
+            "r-ok",
+            vec!["r-3".to_owned(), "r-1".to_owned(), "r-2".to_owned()],
+        )
+        .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: QueueReorderResult =
+            serde_json::from_value(response.data).expect("reorder result DTO");
+        assert_eq!(result.thread_id, rig.tid);
+        assert_eq!(
+            result.queued_turns.iter().map(|turn| turn.turn_id.as_str()).collect::<Vec<_>>(),
+            vec!["r-3", "r-1", "r-2"]
+        );
+        assert_eq!(
+            result.queued_turns.iter().map(|turn| turn.queue_position).collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(3)]
+        );
+        for (index, ids) in [
+            vec!["r-1", "r-1", "r-2"],
+            vec!["r-1", "r-2"],
+            vec!["r-1", "r-2", "missing"],
+            vec!["r-1", "r-2", "r-staged"],
+            vec!["r-1", "r-2", "r-done"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = rig.reorder(
+                &format!("r-bad-{index}"),
+                ids.into_iter().map(str::to_owned).collect(),
+            )
+            .await;
+            assert_eq!(response.status, CommandStatus::Rejected, "bad set: {response:?}");
+        }
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: promotion rejects non-queued and staged turns before dispatch.
+    #[tokio::test]
+    async fn b1_promote_rejects_non_queued_and_staged_turns() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        insert_turn(
+            &rig.storage, &rig.tid, "p-staged", 1, TurnStatus::Queued,
+            Some(1), Some("anchor"), "staged", &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage, &rig.tid, "p-done", 2, TurnStatus::Completed,
+            None, None, "done", &[],
+        )
+        .await;
+        for (id, turn_id) in [("p-staged-id", "p-staged"), ("p-done-id", "p-done")] {
+            let response = rig
+                .submit(
+                    id,
+                    Command::QueuedTurnPromoteToSteer {
+                        thread_id: rig.tid.clone(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                )
+                .await;
+            assert_code(&response, ErrorCode::InvalidState);
+        }
+        assert_eq!(rig.provider.start_calls(), 0);
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: steering a running turn forwards attachments, leaves the queue and compacts.
+    #[tokio::test]
+    async fn b1_promote_steer_active_forwards_attachments_and_compacts_queue() {
+        let rig = PortsRig::new(caps(true, true, true), Some(gated_hold())).await;
+        let first = rig
+            .submit(
+                "p-first",
+                message(
+                    &rig.tid,
+                    "first",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        rig.provider.release_start();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
+        for (index, name) in ["p-q1", "p-q2", "p-q3"].iter().enumerate() {
+            insert_turn(
+                &rig.storage, &rig.tid, name, index as i64 + 2, TurnStatus::Queued,
+                Some(index as u32 + 1), None, name, &[],
+            )
+            .await;
+        }
+        add_attachment(&rig, &rig.tid, "p-att").await;
+        sqlx::query("UPDATE proj_turns SET user_message_json = ? WHERE turn_id = 'p-q2'")
+            .bind(serde_json::to_string(&UserMessage {
+                text: "p-q2".to_owned(),
+                attachments: vec!["p-att".to_owned()],
+            }).expect("json"))
+            .execute(rig.storage.write_pool())
+            .await
+            .expect("attach to queued turn");
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-steer",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "p-q2".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::SteerActive);
+        assert!(result.queue_held);
+        assert_eq!(result.turn.status, TurnStatus::Completed);
+        assert_eq!(result.turn.queue_position, None);
+        let steer = rig.provider.steer_inputs().into_iter()
+            .find(|input| input.text == "p-q2").expect("steered text");
+        assert!(steer.attachments.contains(&"p-att".to_owned()));
+        assert_eq!(rig.storage.get_turn("p-q1").await.expect("turn").expect("exists").queue_position, Some(1));
+        assert_eq!(rig.storage.get_turn("p-q3").await.expect("turn").expect("exists").queue_position, Some(2));
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: preparing active turns stage the promoted turn until the turn is ready.
+    #[tokio::test]
+    async fn b1_promote_stage_for_ready_leaves_queue_and_compacts() {
+        let rig = PortsRig::new(caps(true, true, true), Some(gated())).await;
+        let first = rig
+            .submit(
+                "p-preparing",
+                message(
+                    &rig.tid, "first", DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto, None, None, None,
+                ),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Preparing).await);
+        insert_turn(
+            &rig.storage, &rig.tid, "s-q1", 2, TurnStatus::Queued,
+            Some(1), None, "s-q1", &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage, &rig.tid, "s-q2", 3, TurnStatus::Queued,
+            Some(2), None, "s-q2", &[],
+        )
+        .await;
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-stage",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "s-q1".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::StageForReady);
+        assert!(result.queue_held);
+        let staged = rig.storage.get_turn("s-q1").await.expect("turn").expect("exists");
+        assert_eq!(staged.queue_position, None);
+        assert_eq!(staged.steer_when_ready_turn_id.as_deref(), Some(first_id.as_str()));
+        assert_eq!(rig.storage.get_turn("s-q2").await.expect("turn").expect("exists").queue_position, Some(1));
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: restartable providers cancel the active turn and start the promoted one.
+    #[tokio::test]
+    async fn b1_promote_restart_active_preserves_queue_held() {
+        let rig = PortsRig::new(caps(false, true, true), Some(gated_hold())).await;
+        let first = rig
+            .submit(
+                "p-restart-first",
+                message(
+                    &rig.tid, "first", DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto, None, None, None,
+                ),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        rig.provider.release_start();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
+        insert_turn(
+            &rig.storage, &rig.tid, "r-q1", 2, TurnStatus::Queued,
+            Some(1), None, "r-q1", &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage, &rig.tid, "r-q2", 3, TurnStatus::Queued,
+            Some(2), None, "r-q2", &[],
+        )
+        .await;
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-restart",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "r-q1".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::RestartActive);
+        assert!(result.queue_held);
+        assert!(rig.provider.cancel_calls() >= 1);
+        assert_eq!(rig.storage.get_turn("r-q1").await.expect("turn").expect("exists").status, TurnStatus::Preparing);
+        assert_eq!(rig.storage.get_turn("r-q2").await.expect("turn").expect("exists").queue_position, Some(1));
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: idle promotion starts immediately and clears a held queue.
+    #[tokio::test]
+    async fn b1_promote_start_immediately_clears_queue_held() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        insert_turn(
+            &rig.storage, &rig.tid, "i-q1", 1, TurnStatus::Queued,
+            Some(1), None, "i-q1", &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage, &rig.tid, "i-q2", 2, TurnStatus::Queued,
+            Some(2), None, "i-q2", &[],
+        )
+        .await;
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-idle",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "i-q1".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::StartImmediately);
+        assert!(!result.queue_held);
+        assert_eq!(result.turn.status, TurnStatus::Preparing);
+        assert_eq!(result.turn.queue_position, None);
+        assert!(!rig.storage.get_thread(&rig.tid).await.expect("thread").expect("exists").queue_held);
+        assert_eq!(rig.storage.get_turn("i-q2").await.expect("turn").expect("exists").queue_position, Some(1));
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-009 / AC-016: an unsupported steer keeps the promoted turn queued at a dense position.
+    #[tokio::test]
+    async fn b1_promote_queue_after_active_stays_queued() {
+        let rig = PortsRig::new(caps(false, false, false), Some(gated_hold())).await;
+        let first = rig
+            .submit(
+                "p-queue-first",
+                message(
+                    &rig.tid, "first", DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto, None, None, None,
+                ),
+            )
+            .await;
+        let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+        rig.provider.release_start();
+        assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
+        insert_turn(
+            &rig.storage, &rig.tid, "q-q1", 2, TurnStatus::Queued,
+            Some(1), None, "q-q1", &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage, &rig.tid, "q-q2", 3, TurnStatus::Queued,
+            Some(2), None, "q-q2", &[],
+        )
+        .await;
+        set_queue_held(&rig.storage, &rig.tid, true).await;
+
+        let response = rig
+            .submit(
+                "p-queue-after",
+                Command::QueuedTurnPromoteToSteer {
+                    thread_id: rig.tid.clone(),
+                    turn_id: "q-q1".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let result: PromoteToSteerResult =
+            serde_json::from_value(response.data).expect("promote result DTO");
+        assert_eq!(result.dispatch, PromoteDispatchOutcome::QueueAfterActive);
+        assert!(result.queue_held);
+        assert_eq!(result.turn.status, TurnStatus::Queued);
+        assert_eq!(result.turn.queue_position, Some(1));
+        assert_eq!(rig.storage.get_turn("q-q2").await.expect("turn").expect("exists").queue_position, Some(2));
+        rig.handle.shutdown().await;
+    }
+}
