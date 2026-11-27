@@ -145,9 +145,14 @@ impl PtySession {
     /// group while staying in the session `setsid` gave the shell. The group and the session are
     /// therefore signalled together, given a short grace window and only then killed forcefully,
     /// while a child that never became its own group or session falls back to `killer.kill()`.
+    ///
+    /// The tree sweep only runs while the session is still running: an exited child has already been
+    /// reaped, so its recorded pid may since have been reused by an unrelated group or session.
     fn terminate(&self) {
         #[cfg(unix)]
-        if let Some(pid) = self.pid {
+        if self.is_running()
+            && let Some(pid) = self.pid
+        {
             terminate_child_tree(pid);
         }
         if let Some(killer) = lock(&self.killer).as_mut()
@@ -596,10 +601,20 @@ fn session_members(session: i32) -> Vec<i32> {
         .collect()
 }
 
+/// Pids requested beyond the enumerated count so a process started between the two calls fits.
+#[cfg(target_os = "macos")]
+const PID_LIST_MARGIN: usize = 128;
+
 /// Every process id visible on this host.
 #[cfg(target_os = "macos")]
 fn all_process_ids() -> Vec<i32> {
-    let mut pids = vec![0i32; 4096];
+    // `proc_listallpids` reports a pid count while sizing its buffer in bytes. The first call with
+    // no buffer returns that count, which sizes the real call; the margin absorbs processes that
+    // start in between, and the result is still bounded by the buffer actually filled.
+    // SAFETY: a null buffer with a zero size only asks how many pids exist.
+    let hint = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let capacity = if hint > 0 { hint as usize } else { 0 };
+    let mut pids = vec![0i32; capacity + PID_LIST_MARGIN];
     // SAFETY: the buffer is valid for its declared length and the call only writes into it.
     let written = unsafe {
         libc::proc_listallpids(
@@ -610,7 +625,7 @@ fn all_process_ids() -> Vec<i32> {
     if written <= 0 {
         return Vec::new();
     }
-    pids.truncate(written as usize / std::mem::size_of::<i32>());
+    pids.truncate((written as usize).min(pids.len()));
     pids
 }
 
