@@ -10,7 +10,6 @@ use std::process::{Command as Process, Output};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
@@ -43,10 +42,10 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::http::{
     HeaderMap as WsHeaderMap, Request as WsRequest, StatusCode as WsStatus,
 };
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tower::ServiceExt;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -250,16 +249,17 @@ async fn http(state: &Arc<ServerState>, request: Request<Body>) -> axum::respons
     let mut request = request;
     request
         .extensions_mut()
-        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from(([127, 0, 0, 1], 51_515))));
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
     build_router(state.clone())
         .oneshot(request)
         .await
         .expect("router responds")
 }
 
-async fn response_json(
-    response: axum::response::Response<Body>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn response_json(response: axum::response::Response<Body>) -> (StatusCode, HeaderMap, Value) {
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = to_bytes(response.into_body(), usize::MAX)
@@ -470,10 +470,7 @@ async fn pty_sessions(rig: &Rig, workspace_id: &str) -> (StatusCode, Value) {
         http(
             &rig.state,
             bearer(
-                req(
-                    "GET",
-                    &format!("/api/workspaces/{workspace_id}/pty"),
-                ),
+                req("GET", &format!("/api/workspaces/{workspace_id}/pty")),
                 TOKEN,
             ),
         )
@@ -494,24 +491,17 @@ async fn create_pty(rig: &Rig, workspace_id: &str, body: Value) -> (StatusCode, 
     (status, body)
 }
 
-async fn wait_pty_status(
-    rig: &Rig,
-    workspace_id: &str,
-    session_id: &str,
-    expected: &str,
-) -> bool {
+async fn wait_pty_status(rig: &Rig, workspace_id: &str, session_id: &str, expected: &str) -> bool {
     wait_for(
         || async {
             let (status, body) = pty_sessions(rig, workspace_id).await;
             status == StatusCode::OK
-                && body["sessions"]
-                    .as_array()
-                    .is_some_and(|sessions| {
-                        sessions.iter().any(|session| {
-                            session["session_id"] == json!(session_id)
-                                && session["status"] == json!(expected)
-                        })
+                && body["sessions"].as_array().is_some_and(|sessions| {
+                    sessions.iter().any(|session| {
+                        session["session_id"] == json!(session_id)
+                            && session["status"] == json!(expected)
                     })
+                })
         },
         Duration::from_secs(8),
     )
@@ -534,7 +524,7 @@ struct GitRepo {
 }
 
 impl GitRepo {
-    fn init(tag: &str) -> Self {
+    fn init(_tag: &str) -> Self {
         let dir = TempDir::new().expect("temp git fixture");
         let root = dir.path().join("repo");
         let home = dir.path().join("home");
@@ -677,16 +667,22 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
         wire.len()
     );
 
-    let (_, _, first) = response_json(http(&rig.state, bearer(req("GET", &base), TOKEN)).await).await;
+    let (_, _, first) =
+        response_json(http(&rig.state, bearer(req("GET", &base), TOKEN)).await).await;
     assert_eq!(first["files"].as_array().map(Vec::len), Some(3));
     let first_patches = first["patches"].as_array().expect("first patch page");
     assert!(
-        first_patches.iter().any(|patch| patch["path"] == json!("f0.txt")
-            && patch["patch"].as_str().is_some_and(|text| text.contains("+added 0 0"))),
+        first_patches
+            .iter()
+            .any(|patch| patch["path"] == json!("f0.txt")
+                && patch["patch"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("+added 0 0"))),
         "the first page must carry accurate added lines: {first}"
     );
     assert_eq!(
-        first["has_more"], json!(false),
+        first["has_more"],
+        json!(false),
         "three changed files fit in one 100-file page"
     );
     assert!(
@@ -716,13 +712,18 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
     )
     .await;
     assert_eq!(second["files"].as_array().map(Vec::len), Some(1));
-    assert!(second["next_cursor"].is_null(), "the last page ends pagination");
+    assert!(
+        second["next_cursor"].is_null(),
+        "the last page ends pagination"
+    );
     assert!(
         second["patches"]
             .as_array()
             .expect("second patch page")
             .iter()
-            .any(|patch| patch["patch"].as_str().is_some_and(|text| text.contains("+added"))),
+            .any(|patch| patch["patch"]
+                .as_str()
+                .is_some_and(|text| text.contains("+added"))),
         "later pages must remain accurate"
     );
 
@@ -760,10 +761,7 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
         let (status, _, body) = response_json(
             http(
                 &rig.state,
-                bearer(
-                    req("GET", &format!("{base}&{key}={value}")),
-                    TOKEN,
-                ),
+                bearer(req("GET", &format!("{base}&{key}={value}")), TOKEN),
             )
             .await,
         )
@@ -785,12 +783,20 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
         .await,
     )
     .await;
-    assert_error(status, &body, "validation_failed", "base_ref + checkpoint_id");
+    assert_error(
+        status,
+        &body,
+        "validation_failed",
+        "base_ref + checkpoint_id",
+    );
 
     let (status, _, body) = response_json(
         http(
             &rig.state,
-            bearer(req("GET", &format!("{base}&checkpoint_id=foreign-checkpoint")), TOKEN),
+            bearer(
+                req("GET", &format!("{base}&checkpoint_id=foreign-checkpoint")),
+                TOKEN,
+            ),
         )
         .await,
     )
@@ -842,25 +848,21 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
                 http(
                     &rig.state,
                     bearer(
-                        req(
-                            "GET",
-                            &format!("/api/threads/{thread_id}/checkpoints"),
-                        ),
+                        req("GET", &format!("/api/threads/{thread_id}/checkpoints")),
                         TOKEN,
                     ),
                 )
                 .await,
             )
             .await;
-            if status == StatusCode::OK {
-                if let Some(id) = body["checkpoints"]
+            if status == StatusCode::OK
+                && let Some(id) = body["checkpoints"]
                     .as_array()
                     .and_then(|list| list.first())
                     .and_then(|item| item["checkpoint_id"].as_str())
-                {
-                    found = Some(id.to_owned());
-                    break;
-                }
+            {
+                found = Some(id.to_owned());
+                break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -879,24 +881,28 @@ async fn diff_is_compressed_paginated_and_validates_every_parameter() {
         )
         .await;
     assert!(
-        cleaned["status"] == json!("accepted") || cleaned["workspace"]["status"] == json!("cleaned"),
+        cleaned["status"] == json!("accepted")
+            || cleaned["workspace"]["status"] == json!("cleaned"),
         "workspace clean must succeed: {cleaned}"
     );
-    assert!(!worktree.exists(), "clean must remove the worktree directory");
+    assert!(
+        !worktree.exists(),
+        "clean must remove the worktree directory"
+    );
 
-    let (status, _, body) = response_json(
-        http(&rig.state, bearer(req("GET", &base), TOKEN)).await,
-    )
-    .await;
-    assert_error(status, &body, "invalid_state", "live diff on cleaned workspace");
+    let (status, _, body) =
+        response_json(http(&rig.state, bearer(req("GET", &base), TOKEN)).await).await;
+    assert_error(
+        status,
+        &body,
+        "invalid_state",
+        "live diff on cleaned workspace",
+    );
     let (status, _, body) = response_json(
         http(
             &rig.state,
             bearer(
-                req(
-                    "GET",
-                    &format!("{base}&checkpoint_id={checkpoint_id}"),
-                ),
+                req("GET", &format!("{base}&checkpoint_id={checkpoint_id}")),
                 TOKEN,
             ),
         )
@@ -958,7 +964,12 @@ async fn pty_rest_ws_auth_replay_and_control_frames() {
     let workspace = rig.main_workspace_id.clone();
 
     let (status, body) = pty_sessions(&rig, "unknown-workspace").await;
-    assert_error(status, &body, "not_found", "list PTYs for missing workspace");
+    assert_error(
+        status,
+        &body,
+        "not_found",
+        "list PTYs for missing workspace",
+    );
     let (status, body) = pty_sessions(&rig, &workspace).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["sessions"].is_array());
@@ -967,22 +978,43 @@ async fn pty_rest_ws_auth_replay_and_control_frames() {
         .method("POST")
         .uri("/api/workspaces/unknown-workspace/pty")
         .header("content-type", "application/json")
-        .body(Body::from(json!({ "workspace_id": "unknown-workspace" }).to_string()))
+        .body(Body::from(
+            json!({ "workspace_id": "unknown-workspace" }).to_string(),
+        ))
         .expect("create request");
     let (status, _, body) = response_json(http(&rig.state, bearer(request, TOKEN)).await).await;
-    assert_error(status, &body, "not_found", "create PTY on missing workspace");
+    assert_error(
+        status,
+        &body,
+        "not_found",
+        "create PTY on missing workspace",
+    );
 
     for cols in [0u16, 501] {
-        let (status, body) = create_pty(&rig, &workspace, json!({ "workspace_id": workspace, "cols": cols })).await;
+        let (status, body) = create_pty(
+            &rig,
+            &workspace,
+            json!({ "workspace_id": workspace, "cols": cols }),
+        )
+        .await;
         assert_error(status, &body, "validation_failed", &format!("cols={cols}"));
     }
     for rows in [0u16, 201] {
-        let (status, body) = create_pty(&rig, &workspace, json!({ "workspace_id": workspace, "rows": rows })).await;
+        let (status, body) = create_pty(
+            &rig,
+            &workspace,
+            json!({ "workspace_id": workspace, "rows": rows }),
+        )
+        .await;
         assert_error(status, &body, "validation_failed", &format!("rows={rows}"));
     }
 
     let (status, body) = create_pty(&rig, &workspace, json!({ "workspace_id": workspace })).await;
-    assert_eq!(status, StatusCode::OK, "omitted dimensions use host defaults: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "omitted dimensions use host defaults: {body}"
+    );
     let session_id = body["session_id"].as_str().expect("session id").to_owned();
     assert!(
         wait_pty_status(&rig, &workspace, &session_id, "running").await,
@@ -1004,7 +1036,9 @@ async fn pty_rest_ws_auth_replay_and_control_frames() {
     let _ = ws.next().await;
 
     ws.send(WsMessage::Text(
-        json!({ "type": "resize", "cols": 120, "rows": 40 }).to_string().into(),
+        json!({ "type": "resize", "cols": 120, "rows": 40 })
+            .to_string()
+            .into(),
     ))
     .await
     .expect("valid resize");
@@ -1048,7 +1082,10 @@ async fn pty_rest_ws_auth_replay_and_control_frames() {
 
     let (status, body) = create_pty(&rig, &workspace, json!({ "workspace_id": workspace })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let short_id = body["session_id"].as_str().expect("short session id").to_owned();
+    let short_id = body["session_id"]
+        .as_str()
+        .expect("short session id")
+        .to_owned();
     let (mut writer, _) = ws_try(
         rig.handle.addr(),
         &format!("/ws/pty/{short_id}"),
@@ -1162,7 +1199,8 @@ async fn pty_quota_counts_running_sessions_only() {
     let workspace = rig.main_workspace_id.clone();
     let mut sessions = Vec::new();
     for _ in 0..MAX_PTY_SESSIONS {
-        let (status, body) = create_pty(&rig, &workspace, json!({ "workspace_id": workspace })).await;
+        let (status, body) =
+            create_pty(&rig, &workspace, json!({ "workspace_id": workspace })).await;
         assert_eq!(status, StatusCode::OK, "running session spawn: {body}");
         sessions.push(body["session_id"].as_str().expect("session id").to_owned());
     }
@@ -1198,7 +1236,10 @@ async fn pty_quota_counts_running_sessions_only() {
         StatusCode::OK,
         "an exited replay buffer must not hold a quota slot: {body}"
     );
-    let replacement = body["session_id"].as_str().expect("replacement id").to_owned();
+    let replacement = body["session_id"]
+        .as_str()
+        .expect("replacement id")
+        .to_owned();
     assert!(wait_pty_status(&rig, &workspace, &replacement, "running").await);
 
     assert_eq!(delete_pty(&rig, &sessions[0]).await, StatusCode::OK);
@@ -1260,13 +1301,15 @@ async fn pty_flood_does_not_block_rpc_control_channel() {
         .await,
         "an approval must become pending"
     );
-    let approval_id = rig.storage
+    let approval_id = rig
+        .storage
         .list_pending_approvals(&rig.main_thread_id)
         .await
         .expect("pending approvals")[0]
         .approval_id
         .clone();
-    let turn_id = rig.storage
+    let turn_id = rig
+        .storage
         .list_turns(&rig.main_thread_id)
         .await
         .expect("turns")[0]
@@ -1356,7 +1399,10 @@ async fn pty_flood_does_not_block_rpc_control_channel() {
         }
     }
     assert!(frames > 0, "the flooded PTY must produce binary frames");
-    assert!(largest <= 64 * 1024, "a coalesced frame may not exceed 64 KiB");
+    assert!(
+        largest <= 64 * 1024,
+        "a coalesced frame may not exceed 64 KiB"
+    );
     assert!(total < 8 * MIB, "backlog must stay bounded: {total} bytes");
     rig.handle.shutdown().await;
 }
@@ -1378,8 +1424,13 @@ async fn attachments_limits_dedup_headers_ownership_and_cleaned_guard() {
     .await;
 
     let png = png_bytes(3 * MIB);
-    let (status, uploaded) = upload(&rig, &thread_a, "image.png", "image/png", png.clone(), 0).await;
-    assert_eq!(status, StatusCode::OK, "3 MiB PNG upload must succeed: {uploaded}");
+    let (status, uploaded) =
+        upload(&rig, &thread_a, "image.png", "image/png", png.clone(), 0).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "3 MiB PNG upload must succeed: {uploaded}"
+    );
     let sha = uploaded["sha256"].as_str().expect("sha256").to_owned();
     assert_eq!(sha.len(), 64, "blob address must be a SHA-256 digest");
     assert_eq!(uploaded["size_bytes"], json!(3 * MIB));
@@ -1391,7 +1442,8 @@ async fn attachments_limits_dedup_headers_ownership_and_cleaned_guard() {
     let (status, duplicate) = upload(&rig, &thread_a, "copy.png", "image/png", png, 0).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        duplicate["sha256"], json!(sha),
+        duplicate["sha256"],
+        json!(sha),
         "identical bytes must share one content-addressed blob"
     );
 
@@ -1424,10 +1476,7 @@ async fn attachments_limits_dedup_headers_ownership_and_cleaned_guard() {
         http(
             &rig.state,
             bearer(
-                req(
-                    "GET",
-                    &format!("/api/threads/{thread_a}/attachments"),
-                ),
+                req("GET", &format!("/api/threads/{thread_a}/attachments")),
                 TOKEN,
             ),
         )
@@ -1498,8 +1547,7 @@ async fn attachments_limits_dedup_headers_ownership_and_cleaned_guard() {
         )
         .await;
     assert!(
-        foreign.get("error").is_some()
-            || foreign["result"]["status"] == json!("rejected"),
+        foreign.get("error").is_some() || foreign["result"]["status"] == json!("rejected"),
         "a foreign thread must not reference another thread's attachment: {foreign}"
     );
 
@@ -1510,7 +1558,9 @@ async fn attachments_limits_dedup_headers_ownership_and_cleaned_guard() {
         .body(Body::from(vec![b'x'; 17 * MIB]))
         .expect("oversized non-upload request");
     assert_eq!(
-        http(&rig.state, bearer(oversized_request, TOKEN)).await.status(),
+        http(&rig.state, bearer(oversized_request, TOKEN))
+            .await
+            .status(),
         StatusCode::PAYLOAD_TOO_LARGE,
         "non-upload endpoints keep the global 16 MiB cap"
     );
@@ -1565,7 +1615,12 @@ async fn attachments_limits_dedup_headers_ownership_and_cleaned_guard() {
         0,
     )
     .await;
-    assert_error(status, &body, "invalid_state", "upload on cleaned workspace");
+    assert_error(
+        status,
+        &body,
+        "invalid_state",
+        "upload on cleaned workspace",
+    );
     let historical_download = http(
         &git_rig.state,
         bearer(
@@ -1638,9 +1693,9 @@ cwd = "."
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["workspace_id"], json!(workspace_id));
     assert!(
-        body["actions"]
-            .as_array()
-            .is_some_and(|actions| actions.iter().any(|action| action["action_id"] == json!("echo"))),
+        body["actions"].as_array().is_some_and(|actions| actions
+            .iter()
+            .any(|action| action["action_id"] == json!("echo"))),
         "the declared action must be advertised: {body}"
     );
     assert!(body["warnings"].is_array() && body["pending_approvals"].is_array());
@@ -1651,7 +1706,10 @@ cwd = "."
             bearer(
                 req(
                     "GET",
-                    &format!("/api/projects/{}/quick-actions?workspace_id=missing", rig.project_id),
+                    &format!(
+                        "/api/projects/{}/quick-actions?workspace_id=missing",
+                        rig.project_id
+                    ),
                 ),
                 TOKEN,
             ),
@@ -1677,7 +1735,8 @@ cwd = "."
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body["workspace_id"], json!(rig.main_workspace_id),
+        body["workspace_id"],
+        json!(rig.main_workspace_id),
         "omitting workspace_id must default to main"
     );
 
@@ -1716,7 +1775,8 @@ cwd = "."
         )
         .await;
     assert!(
-        cleaned["status"] == json!("accepted") || cleaned["workspace"]["status"] == json!("cleaned"),
+        cleaned["status"] == json!("accepted")
+            || cleaned["workspace"]["status"] == json!("cleaned"),
         "clean must succeed: {cleaned}"
     );
     let (status, _, body) = response_json(
@@ -1736,12 +1796,19 @@ cwd = "."
         .await,
     )
     .await;
-    assert_error(status, &body, "invalid_state", "quick actions on cleaned workspace");
+    assert_error(
+        status,
+        &body,
+        "invalid_state",
+        "quick actions on cleaned workspace",
+    );
     let request = Request::builder()
         .method("POST")
         .uri(format!("/api/workspaces/{workspace_id}/pty"))
         .header("content-type", "application/json")
-        .body(Body::from(json!({ "workspace_id": workspace_id }).to_string()))
+        .body(Body::from(
+            json!({ "workspace_id": workspace_id }).to_string(),
+        ))
         .expect("pty on cleaned workspace");
     let (status, _, body) = response_json(http(&rig.state, bearer(request, TOKEN)).await).await;
     assert_error(status, &body, "invalid_state", "PTY on cleaned workspace");
@@ -1782,7 +1849,10 @@ cwd = "."
             }),
         )
         .await;
-    assert!(pending.to_string().contains("approval_required"), "{pending}");
+    assert!(
+        pending.to_string().contains("approval_required"),
+        "{pending}"
+    );
     let pending_id = pending["result"]["approval"]["approval_id"]
         .as_str()
         .or_else(|| pending["result"]["approval_id"].as_str())
@@ -1832,7 +1902,7 @@ cwd = "."
         !rpc.wait_event(Duration::from_millis(800), |frame| frame
             .to_string()
             .contains("quick_actions_updated"))
-        .await,
+            .await,
         "a failed run must not broadcast QuickActionsUpdated"
     );
     rig.handle.shutdown().await;

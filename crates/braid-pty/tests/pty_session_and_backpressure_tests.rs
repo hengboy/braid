@@ -33,10 +33,7 @@ fn temp_root(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "braid-pty-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let root = std::env::temp_dir().join(format!("braid-pty-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&root).expect("create temporary workspace");
     root
 }
@@ -128,8 +125,12 @@ async fn create_write_attach_close_roundtrip() {
     assert_eq!(created.status, PtySessionStatus::Running);
     assert!(!created.session_id.is_empty());
     let listed = manager.list_sessions(workspace).await;
-    assert!(listed.sessions.iter().any(|s| s.session_id == created.session_id
-        && s.status == PtySessionStatus::Running));
+    assert!(
+        listed
+            .sessions
+            .iter()
+            .any(|s| s.session_id == created.session_id && s.status == PtySessionStatus::Running)
+    );
 
     let attachment: PtyAttachment = manager
         .attach(&created.session_id)
@@ -146,19 +147,29 @@ async fn create_write_attach_close_roundtrip() {
     })
     .await;
     assert!(!frames.is_empty(), "no PTY frames arrived");
-    assert!(contains(&bytes, b"hello-pty"), "output missed marker: {bytes:?}");
+    assert!(
+        contains(&bytes, b"hello-pty"),
+        "output missed marker: {bytes:?}"
+    );
 
     manager
         .close_session(&created.session_id)
         .await
         .expect("close session");
-    assert!(manager
-        .list_sessions(workspace)
-        .await
-        .sessions
-        .iter()
-        .all(|s| s.session_id != created.session_id));
-    assert!(!manager.has_running_pty(workspace).await.expect("has running pty"));
+    assert!(
+        manager
+            .list_sessions(workspace)
+            .await
+            .sessions
+            .iter()
+            .all(|s| s.session_id != created.session_id)
+    );
+    assert!(
+        !manager
+            .has_running_pty(workspace)
+            .await
+            .expect("has running pty")
+    );
     assert_eq!(
         pty_code(manager.close_session(&created.session_id).await),
         ErrorCode::NotFound,
@@ -178,14 +189,17 @@ async fn short_command_exit_is_replayed_to_a_late_attach() {
         .expect("create session");
     sleep(Duration::from_millis(100)).await;
     manager
-        .write_input(
-            &created.session_id,
-            b"printf 'replay-marker\n'\nexit 3\n",
-        )
+        .write_input(&created.session_id, b"printf 'replay-marker\n'\nexit 3\n")
         .await
         .expect("write short command");
 
-    let exited = wait_exited(&manager, workspace, &created.session_id, Duration::from_secs(10)).await;
+    let exited = wait_exited(
+        &manager,
+        workspace,
+        &created.session_id,
+        Duration::from_secs(10),
+    )
+    .await;
     assert_eq!(exited.exit_code, Some(3));
 
     let attachment = manager
@@ -225,15 +239,31 @@ async fn quota_counts_only_running_sessions() {
         .write_input(&first.session_id, b"exit 0\n")
         .await
         .expect("exit first shell");
-    wait_exited(&manager, workspace, &first.session_id, Duration::from_secs(10)).await;
-    assert!(!manager.has_running_pty(workspace).await.expect("has running pty"));
+    wait_exited(
+        &manager,
+        workspace,
+        &first.session_id,
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        !manager
+            .has_running_pty(workspace)
+            .await
+            .expect("has running pty")
+    );
 
     let second = manager
         .create_session(workspace, &root, 80, 24)
         .await
         .expect("exited session must not consume quota");
     assert_eq!(second.status, PtySessionStatus::Running);
-    assert!(manager.has_running_pty(workspace).await.expect("has running pty"));
+    assert!(
+        manager
+            .has_running_pty(workspace)
+            .await
+            .expect("has running pty")
+    );
 }
 
 #[tokio::test]
@@ -250,15 +280,23 @@ async fn exited_replay_expires_after_ttl() {
         .write_input(&created.session_id, b"exit 0\n")
         .await
         .expect("exit shell");
-    wait_exited(&manager, workspace, &created.session_id, Duration::from_secs(10)).await;
+    wait_exited(
+        &manager,
+        workspace,
+        &created.session_id,
+        Duration::from_secs(10),
+    )
+    .await;
     sleep(Duration::from_millis(900)).await;
 
-    assert!(manager
-        .list_sessions(workspace)
-        .await
-        .sessions
-        .iter()
-        .all(|s| s.session_id != created.session_id));
+    assert!(
+        manager
+            .list_sessions(workspace)
+            .await
+            .sessions
+            .iter()
+            .all(|s| s.session_id != created.session_id)
+    );
     assert_eq!(
         pty_code(manager.attach(&created.session_id).await),
         ErrorCode::NotFound,
@@ -280,7 +318,13 @@ async fn exited_capacity_evicts_oldest_replay_buffer_first() {
         .write_input(&oldest.session_id, b"exit 0\n")
         .await
         .expect("exit first");
-    wait_exited(&manager, workspace, &oldest.session_id, Duration::from_secs(10)).await;
+    wait_exited(
+        &manager,
+        workspace,
+        &oldest.session_id,
+        Duration::from_secs(10),
+    )
+    .await;
 
     let newest = manager
         .create_session(workspace, &root, 80, 24)
@@ -290,7 +334,13 @@ async fn exited_capacity_evicts_oldest_replay_buffer_first() {
         .write_input(&newest.session_id, b"exit 0\n")
         .await
         .expect("exit second");
-    wait_exited(&manager, workspace, &newest.session_id, Duration::from_secs(10)).await;
+    wait_exited(
+        &manager,
+        workspace,
+        &newest.session_id,
+        Duration::from_secs(10),
+    )
+    .await;
 
     assert_eq!(
         pty_code(manager.attach(&oldest.session_id).await),
@@ -338,18 +388,26 @@ async fn purge_drops_one_workspace_and_keeps_another_workspace_running() {
         pty_code(manager.attach(&exited.session_id).await),
         ErrorCode::NotFound
     );
-    assert!(manager
-        .list_sessions("ws-purge-exited")
-        .await
-        .sessions
-        .is_empty());
+    assert!(
+        manager
+            .list_sessions("ws-purge-exited")
+            .await
+            .sessions
+            .is_empty()
+    );
     let listed = manager.list_sessions("ws-purge-running").await;
-    assert!(listed.sessions.iter().any(|s| s.session_id == running.session_id
-        && s.status == PtySessionStatus::Running));
-    assert!(manager
-        .has_running_pty("ws-purge-running")
-        .await
-        .expect("has running pty"));
+    assert!(
+        listed
+            .sessions
+            .iter()
+            .any(|s| s.session_id == running.session_id && s.status == PtySessionStatus::Running)
+    );
+    assert!(
+        manager
+            .has_running_pty("ws-purge-running")
+            .await
+            .expect("has running pty")
+    );
 
     manager
         .close_session(&running.session_id)
@@ -382,7 +440,11 @@ async fn create_resize_and_dead_session_bounds_are_enforced() {
         .expect("valid resize");
     for (cols, rows) in out_of_range {
         assert_eq!(
-            pty_code(manager.resize_session(&session.session_id, cols, rows).await),
+            pty_code(
+                manager
+                    .resize_session(&session.session_id, cols, rows)
+                    .await
+            ),
             ErrorCode::ValidationFailed,
             "resize {cols}x{rows} must be rejected"
         );
@@ -392,9 +454,19 @@ async fn create_resize_and_dead_session_bounds_are_enforced() {
         .write_input(&session.session_id, b"exit 4\n")
         .await
         .expect("exit shell");
-    wait_exited(&manager, workspace, &session.session_id, Duration::from_secs(10)).await;
+    wait_exited(
+        &manager,
+        workspace,
+        &session.session_id,
+        Duration::from_secs(10),
+    )
+    .await;
     assert!(matches!(
-        pty_code(manager.write_input(&session.session_id, b"echo after\n").await),
+        pty_code(
+            manager
+                .write_input(&session.session_id, b"echo after\n")
+                .await
+        ),
         ErrorCode::NotFound | ErrorCode::InvalidState
     ));
     assert!(matches!(
@@ -438,33 +510,53 @@ async fn close_and_shutdown_terminate_long_running_children() {
         .close_session(&first.session_id)
         .await
         .expect("close first child tree");
-    assert!(manager
-        .list_sessions("ws-teardown-a")
-        .await
-        .sessions
-        .is_empty());
-    assert!(!manager
-        .has_running_pty("ws-teardown-a")
-        .await
-        .expect("has running pty"));
+    assert!(
+        manager
+            .list_sessions("ws-teardown-a")
+            .await
+            .sessions
+            .is_empty()
+    );
+    assert!(
+        !manager
+            .has_running_pty("ws-teardown-a")
+            .await
+            .expect("has running pty")
+    );
     assert_eq!(
         pty_code(manager.attach(&first.session_id).await),
         ErrorCode::NotFound
     );
-    assert!(manager
-        .list_sessions("ws-teardown-b")
-        .await
-        .sessions
-        .iter()
-        .any(|s| s.session_id == second.session_id));
+    assert!(
+        manager
+            .list_sessions("ws-teardown-b")
+            .await
+            .sessions
+            .iter()
+            .any(|s| s.session_id == second.session_id)
+    );
 
     manager.shutdown().await;
-    assert!(manager.list_sessions("ws-teardown-a").await.sessions.is_empty());
-    assert!(manager.list_sessions("ws-teardown-b").await.sessions.is_empty());
-    assert!(!manager
-        .has_running_pty("ws-teardown-b")
-        .await
-        .expect("has running pty"));
+    assert!(
+        manager
+            .list_sessions("ws-teardown-a")
+            .await
+            .sessions
+            .is_empty()
+    );
+    assert!(
+        manager
+            .list_sessions("ws-teardown-b")
+            .await
+            .sessions
+            .is_empty()
+    );
+    assert!(
+        !manager
+            .has_running_pty("ws-teardown-b")
+            .await
+            .expect("has running pty")
+    );
     assert_eq!(
         pty_code(manager.attach(&second.session_id).await),
         ErrorCode::NotFound
@@ -499,7 +591,10 @@ async fn high_rate_output_arrives_in_bounded_frames() {
     .await;
 
     assert!(contains(&bytes, b"line-1"), "flood output never arrived");
-    assert!(frames.len() > 1, "high-rate output must arrive in multiple frames");
+    assert!(
+        frames.len() > 1,
+        "high-rate output must arrive in multiple frames"
+    );
     assert!(
         frames.iter().all(|frame| frame.len() <= MAX_FRAME),
         "a coalesced frame exceeded {MAX_FRAME} bytes"
@@ -540,7 +635,10 @@ async fn spawn_action_returns_a_listed_session_that_frees_its_slot_on_exit() {
             .await
             .expect("has running pty");
         if info.is_some_and(|s| s.status == PtySessionStatus::Running) {
-            assert!(has_running, "a running quick action must block workspace clean");
+            assert!(
+                has_running,
+                "a running quick action must block workspace clean"
+            );
         }
         if info.is_some_and(|s| s.status == PtySessionStatus::Exited) {
             assert!(!has_running, "an exited quick action must release its slot");

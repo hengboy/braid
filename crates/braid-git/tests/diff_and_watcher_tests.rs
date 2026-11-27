@@ -122,7 +122,12 @@ async fn checkout(repo: &Repo, id: &str, prefix: &str) -> PathBuf {
     .worktree_path
 }
 
-fn diff_request(project_root: &Path, worktree_path: Option<&Path>, limit: u32, cursor: u64) -> DiffRequest {
+fn diff_request(
+    project_root: &Path,
+    worktree_path: Option<&Path>,
+    limit: u32,
+    cursor: u64,
+) -> DiffRequest {
     DiffRequest {
         project_root: project_root.to_path_buf(),
         worktree_path: worktree_path.map(Path::to_path_buf),
@@ -134,7 +139,10 @@ fn diff_request(project_root: &Path, worktree_path: Option<&Path>, limit: u32, c
     }
 }
 
-fn assert_diff_error(result: Result<braid_protocol::http::PaginatedDiffResponse, GitError>, expected: ErrorCode) {
+fn assert_diff_error(
+    result: Result<braid_protocol::http::PaginatedDiffResponse, GitError>,
+    expected: ErrorCode,
+) {
     let err = result.unwrap_err();
     assert_eq!(err.code(), expected);
 }
@@ -142,9 +150,7 @@ fn assert_diff_error(result: Result<braid_protocol::http::PaginatedDiffResponse,
 fn large_repo(tag: &str, file_count: usize, lines: usize) -> Repo {
     let repo = Repo::init(tag);
     for i in 0..file_count {
-        let base: String = (0..lines)
-            .map(|n| format!("line {n}\n"))
-            .collect();
+        let base: String = (0..lines).map(|n| format!("line {n}\n")).collect();
         repo.write_at(&repo.root, &format!("f{i:02}.txt"), &base);
     }
     repo.commit("base");
@@ -153,9 +159,7 @@ fn large_repo(tag: &str, file_count: usize, lines: usize) -> Repo {
 
 fn append_lines(dir: &Path, file_count: usize, lines: usize) {
     for i in 0..file_count {
-        let extra: String = (0..lines)
-            .map(|n| format!("added {n}\n"))
-            .collect();
+        let extra: String = (0..lines).map(|n| format!("added {n}\n")).collect();
         let path = dir.join(format!("f{i:02}.txt"));
         let mut content = std::fs::read_to_string(&path).expect("read baseline");
         content.push_str(&extra);
@@ -332,7 +336,10 @@ async fn expect_change(rx: &mut Receiver<WorkspaceFileChange>, workspace_id: &st
         .await
         .expect("timely file change")
         .expect("watcher channel stays open");
-    assert_eq!(event.workspace_id, workspace_id, "event names the workspace");
+    assert_eq!(
+        event.workspace_id, workspace_id,
+        "event names the workspace"
+    );
 }
 
 async fn expect_silence(rx: &mut Receiver<WorkspaceFileChange>) {
@@ -356,7 +363,10 @@ async fn watcher_evicts_lru_protects_touched_and_stops_on_unwatch() {
     watcher.watch("ws-1", &first.root).await.expect("watch 1");
     watcher.watch("ws-2", &second.root).await.expect("watch 2");
     watcher.touch("ws-1").await.expect("touch protects 1");
-    watcher.watch("ws-3", &third.root).await.expect("watch 3 evicts 2");
+    watcher
+        .watch("ws-3", &third.root)
+        .await
+        .expect("watch 3 evicts 2");
 
     touch_src(&first, "a");
     expect_change(&mut rx, "ws-1").await;
@@ -369,7 +379,10 @@ async fn watcher_evicts_lru_protects_touched_and_stops_on_unwatch() {
     touch_src(&first, "b");
     expect_silence(&mut rx).await;
 
-    watcher.watch("ws-2", &second.root).await.expect("re-watch 2");
+    watcher
+        .watch("ws-2", &second.root)
+        .await
+        .expect("re-watch 2");
     touch_src(&second, "b");
     expect_change(&mut rx, "ws-2").await;
 }

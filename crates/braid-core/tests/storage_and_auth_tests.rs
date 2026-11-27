@@ -1375,9 +1375,7 @@ fn every_zero_interval_fails_closed() {
 
 // Phase 2 persistence and configuration boundaries appended below. Existing tests above stay intact.
 
-use braid_core::storage::{
-    ActionApprovalRecord, AttachmentRecord, CheckpointInfo,
-};
+use braid_core::storage::ActionApprovalRecord;
 use braid_protocol::domain::{ActionApprovalStatus, CheckpointKind};
 
 async fn columns_of(storage: &Storage, table: &str) -> Vec<String> {
@@ -1423,8 +1421,14 @@ fn host_config_defaults_worktree_root_and_phase2_quotas() {
 
     let root = &loaded.worktrees_directory;
     assert!(root.is_absolute(), "worktree root must be absolute");
-    assert!(root.parent().is_some(), "worktree root must not be a filesystem root");
-    assert_eq!(root.file_name().and_then(|value| value.to_str()), Some("worktrees"));
+    assert!(
+        root.parent().is_some(),
+        "worktree root must not be a filesystem root"
+    );
+    assert_eq!(
+        root.file_name().and_then(|value| value.to_str()),
+        Some("worktrees")
+    );
     assert!(loaded.previous_worktrees_directories.is_empty());
     assert_eq!(loaded.checkpoint_max_file_bytes, 10 * 1024 * 1024);
     assert_eq!(loaded.checkpoint_max_untracked, 5_000);
@@ -1449,7 +1453,10 @@ fn root_or_relative_worktree_paths_fail_closed() {
         write_config(home.path(), contents);
         let error = HostConfig::load_from(&isolated_config_path(home.path()))
             .expect_err("an unsafe worktree root must fail closed");
-        assert!(!error.to_string().is_empty(), "unsafe path must report a reason");
+        assert!(
+            !error.to_string().is_empty(),
+            "unsafe path must report a reason"
+        );
     }
 }
 
@@ -1502,7 +1509,9 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
         ("checkpoints", "captured_max_turn_ordinal"),
     ] {
         assert!(
-            columns_of(&storage, table).await.contains(&expected.to_string()),
+            columns_of(&storage, table)
+                .await
+                .contains(&expected.to_string()),
             "{table} must expose {expected}"
         );
     }
@@ -1530,7 +1539,11 @@ async fn project_auto_worktree_defaults_false_and_updates_survive_reopen() {
         .create_project("Auto", "/tmp/braid-auto", "main")
         .await
         .expect("create project");
-    assert_eq!(project.auto_worktree, Some(false), "new projects stay on main");
+    assert_eq!(
+        project.auto_worktree,
+        Some(false),
+        "new projects stay on main"
+    );
 
     let updated = storage
         .set_project_auto_worktree(&project.project_id, true)
@@ -1541,7 +1554,11 @@ async fn project_auto_worktree_defaults_false_and_updates_survive_reopen() {
 
     let reopened = Storage::open(config(dir.path())).await.expect("reopen");
     let projects = reopened.list_projects().await.expect("list projects");
-    assert_eq!(projects[0].auto_worktree, Some(true), "the update must persist");
+    assert_eq!(
+        projects[0].auto_worktree,
+        Some(true),
+        "the update must persist"
+    );
 }
 
 // REQ-001 / AC-001
@@ -1582,20 +1599,43 @@ async fn turn_rollback_markers_persist() {
     let base = now_ms();
     insert_project_row(&storage, "rb-project", "Rollback", base).await;
     insert_workspace_row(&storage, "rb-ws", "rb-project", base).await;
-    insert_thread_row(&storage, "rb-thread", "rb-project", "rb-ws", "RB", "idle", base).await;
+    insert_thread_row(
+        &storage,
+        "rb-thread",
+        "rb-project",
+        "rb-ws",
+        "RB",
+        "idle",
+        base,
+    )
+    .await;
     insert_turn_row(&storage, "rb-turn", "rb-thread", 0, "completed", base, None).await;
 
-    assert_eq!(storage.get_turn("rb-turn").await.unwrap().unwrap().rolled_back_at, None);
+    assert_eq!(
+        storage
+            .get_turn("rb-turn")
+            .await
+            .unwrap()
+            .unwrap()
+            .rolled_back_at,
+        None
+    );
     let marker = storage
         .mark_turn_rolled_back("rb-turn", base + 99, "cp-pre-1")
         .await
         .expect("mark rolled back");
     assert_eq!(marker.rolled_back_at, Some(base + 99));
-    assert_eq!(marker.rolled_back_by_checkpoint_id.as_deref(), Some("cp-pre-1"));
+    assert_eq!(
+        marker.rolled_back_by_checkpoint_id.as_deref(),
+        Some("cp-pre-1")
+    );
 
     let listed = storage.list_turns("rb-thread").await.expect("list turns");
     assert_eq!(listed[0].rolled_back_at, Some(base + 99));
-    assert_eq!(listed[0].rolled_back_by_checkpoint_id.as_deref(), Some("cp-pre-1"));
+    assert_eq!(
+        listed[0].rolled_back_by_checkpoint_id.as_deref(),
+        Some("cp-pre-1")
+    );
 }
 
 // REQ-002 / AC-003, AC-004
@@ -1606,14 +1646,49 @@ async fn checkpoint_kind_and_captured_ordinal_persist() {
     let base = now_ms();
     insert_project_row(&storage, "cp-project", "Checkpoints", base).await;
     insert_workspace_row(&storage, "cp-ws", "cp-project", base).await;
-    insert_thread_row(&storage, "cp-thread", "cp-project", "cp-ws", "CP", "idle", base).await;
-    seed_checkpoint(&storage, "cp-turn", "cp-thread", "cp-turn-1", "turn", None, base).await;
-    seed_checkpoint(&storage, "cp-pre", "cp-thread", "cp-turn-1", "pre_rollback", Some(7), base).await;
+    insert_thread_row(
+        &storage,
+        "cp-thread",
+        "cp-project",
+        "cp-ws",
+        "CP",
+        "idle",
+        base,
+    )
+    .await;
+    seed_checkpoint(
+        &storage,
+        "cp-turn",
+        "cp-thread",
+        "cp-turn-1",
+        "turn",
+        None,
+        base,
+    )
+    .await;
+    seed_checkpoint(
+        &storage,
+        "cp-pre",
+        "cp-thread",
+        "cp-turn-1",
+        "pre_rollback",
+        Some(7),
+        base,
+    )
+    .await;
 
-    let turn = storage.get_checkpoint("cp-turn").await.expect("get turn checkpoint").expect("exists");
+    let turn = storage
+        .get_checkpoint("cp-turn")
+        .await
+        .expect("get turn checkpoint")
+        .expect("exists");
     assert_eq!(turn.kind, CheckpointKind::Turn);
     assert_eq!(turn.captured_max_turn_ordinal, None);
-    let pre = storage.get_checkpoint("cp-pre").await.expect("get pre-rollback").expect("exists");
+    let pre = storage
+        .get_checkpoint("cp-pre")
+        .await
+        .expect("get pre-rollback")
+        .expect("exists");
     assert_eq!(pre.kind, CheckpointKind::PreRollback);
     assert_eq!(pre.captured_max_turn_ordinal, Some(7));
     assert_eq!(pre.thread_id, "cp-thread");
@@ -1642,7 +1717,10 @@ async fn action_approvals_round_trip_and_are_pending_strictly_per_workspace() {
         created_at: base,
         resolved_at: None,
     };
-    storage.insert_action_approval(&pending).await.expect("insert approval");
+    storage
+        .insert_action_approval(&pending)
+        .await
+        .expect("insert approval");
     let got = storage
         .get_action_approval("ap-1")
         .await
@@ -1652,30 +1730,48 @@ async fn action_approvals_round_trip_and_are_pending_strictly_per_workspace() {
     assert_eq!(got.workspace_id, "ap-ws-a");
     assert_eq!(got.thread_id, None);
     assert_eq!(got.action_id, "build");
-    assert_eq!(got.canonical_commands_json.as_str(), pending.canonical_commands_json.as_str());
+    assert_eq!(
+        got.canonical_commands_json.as_str(),
+        pending.canonical_commands_json.as_str()
+    );
     assert_eq!(got.command_sha256, "a".repeat(64));
     assert_eq!(got.status, ActionApprovalStatus::Pending);
 
     let mut other = pending.clone();
     other.approval_id = "ap-2".to_string();
     other.created_at = base + 1;
-    storage.insert_action_approval(&other).await.expect("second approval");
+    storage
+        .insert_action_approval(&other)
+        .await
+        .expect("second approval");
     let mut foreign = other.clone();
     foreign.approval_id = "ap-3".to_string();
     foreign.workspace_id = "ap-ws-b".to_string();
-    storage.insert_action_approval(&foreign).await.expect("foreign approval");
+    storage
+        .insert_action_approval(&foreign)
+        .await
+        .expect("foreign approval");
     let mut resolved = other.clone();
     resolved.approval_id = "ap-4".to_string();
     resolved.status = ActionApprovalStatus::AllowedOnce;
-    storage.insert_action_approval(&resolved).await.expect("resolved approval");
+    storage
+        .insert_action_approval(&resolved)
+        .await
+        .expect("resolved approval");
 
     let ids = |rows: Vec<ActionApprovalRecord>| -> Vec<String> {
         rows.iter().map(|row| row.approval_id.clone()).collect()
     };
-    let mut ws_a = ids(storage.list_pending_action_approvals("ap-ws-a").await.expect("list ws-a"));
+    let mut ws_a = ids(storage
+        .list_pending_action_approvals("ap-ws-a")
+        .await
+        .expect("list ws-a"));
     ws_a.sort();
     assert_eq!(ws_a, vec!["ap-1".to_string(), "ap-2".to_string()]);
-    assert!(!ws_a.contains(&"ap-4".to_string()), "resolved approvals are not pending");
+    assert!(
+        !ws_a.contains(&"ap-4".to_string()),
+        "resolved approvals are not pending"
+    );
 
     let mut cancelled = storage
         .cancel_pending_action_approvals("ap-ws-a")
@@ -1684,14 +1780,26 @@ async fn action_approvals_round_trip_and_are_pending_strictly_per_workspace() {
     cancelled.sort();
     assert_eq!(cancelled, vec!["ap-1".to_string(), "ap-2".to_string()]);
     assert!(
-        storage.list_pending_action_approvals("ap-ws-a").await.expect("list after cancel").is_empty()
+        storage
+            .list_pending_action_approvals("ap-ws-a")
+            .await
+            .expect("list after cancel")
+            .is_empty()
     );
     assert_eq!(
-        storage.get_action_approval("ap-1").await.unwrap().unwrap().status,
+        storage
+            .get_action_approval("ap-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         ActionApprovalStatus::Cancelled
     );
     assert_eq!(
-        ids(storage.list_pending_action_approvals("ap-ws-b").await.expect("list ws-b")),
+        ids(storage
+            .list_pending_action_approvals("ap-ws-b")
+            .await
+            .expect("list ws-b")),
         vec!["ap-3".to_string()],
         "bulk cancel must be strictly scoped to one workspace"
     );
@@ -1705,19 +1813,43 @@ async fn attachments_insert_list_fetch_and_sha_deduplicate() {
     let base = now_ms();
     insert_project_row(&storage, "at-project", "Attachments", base).await;
     insert_workspace_row(&storage, "at-ws", "at-project", base).await;
-    insert_thread_row(&storage, "at-thread", "at-project", "at-ws", "AT", "idle", base).await;
+    insert_thread_row(
+        &storage,
+        "at-thread",
+        "at-project",
+        "at-ws",
+        "AT",
+        "idle",
+        base,
+    )
+    .await;
 
-    let sha = storage.blob_store().put(b"identical screenshot bytes").await.expect("put");
+    let sha = storage
+        .blob_store()
+        .put(b"identical screenshot bytes")
+        .await
+        .expect("put");
     assert_eq!(
-        storage.blob_store().put(b"identical screenshot bytes").await.expect("dedup put"),
+        storage
+            .blob_store()
+            .put(b"identical screenshot bytes")
+            .await
+            .expect("dedup put"),
         sha,
         "identical bytes must reuse one blob"
     );
-    let file_count = std::fs::read_dir(storage.blob_store().path_for(&sha).expect("blob path").parent().expect("blob parent"))
-        .expect("blob dir")
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy() == sha)
-        .count();
+    let file_count = std::fs::read_dir(
+        storage
+            .blob_store()
+            .path_for(&sha)
+            .expect("blob path")
+            .parent()
+            .expect("blob parent"),
+    )
+    .expect("blob dir")
+    .filter_map(Result::ok)
+    .filter(|entry| entry.file_name().to_string_lossy() == sha)
+    .count();
     assert_eq!(file_count, 1, "one blob file per digest");
 
     for (id, filename) in [("at-1", "shot.png"), ("at-2", "shot-copy.png")] {
@@ -1726,9 +1858,16 @@ async fn attachments_insert_list_fetch_and_sha_deduplicate() {
             .await
             .expect("insert attachment");
     }
-    let listed = storage.list_attachments("at-thread").await.expect("list attachments");
+    let listed = storage
+        .list_attachments("at-thread")
+        .await
+        .expect("list attachments");
     assert_eq!(listed.len(), 2);
-    let got = storage.get_attachment("at-1").await.expect("get").expect("exists");
+    let got = storage
+        .get_attachment("at-1")
+        .await
+        .expect("get")
+        .expect("exists");
     assert_eq!(got.attachment_id, "at-1");
     assert_eq!(got.thread_id.as_deref(), Some("at-thread"));
     assert_eq!(got.sha256, sha);
@@ -1748,39 +1887,124 @@ async fn maintenance_prunes_orphan_attachments_and_only_unreferenced_blobs() {
     insert_workspace_row(&storage, "m-ws", "m-project", base).await;
     insert_thread_row(&storage, "m-thread", "m-project", "m-ws", "M", "idle", base).await;
 
-    let keep_sha = storage.blob_store().put(b"kept by an attachment").await.expect("put keep");
-    let null_sha = storage.blob_store().put(b"owned by a null-thread row").await.expect("put null");
-    let old_sha = storage.blob_store().put(b"owned by an old unreferenced row").await.expect("put old");
-    let turn_sha = storage.blob_store().put(b"kept by a turn").await.expect("put turn blob");
-    let free_sha = storage.blob_store().put(b"no references at all").await.expect("put free");
+    let keep_sha = storage
+        .blob_store()
+        .put(b"kept by an attachment")
+        .await
+        .expect("put keep");
+    let null_sha = storage
+        .blob_store()
+        .put(b"owned by a null-thread row")
+        .await
+        .expect("put null");
+    let old_sha = storage
+        .blob_store()
+        .put(b"owned by an old unreferenced row")
+        .await
+        .expect("put old");
+    let turn_sha = storage
+        .blob_store()
+        .put(b"kept by a turn")
+        .await
+        .expect("put turn blob");
+    let free_sha = storage
+        .blob_store()
+        .put(b"no references at all")
+        .await
+        .expect("put free");
 
-    storage.insert_attachment("m-keep", Some("m-thread"), &keep_sha, "keep.png", "image/png", 21, base).await.expect("keep");
-    storage.insert_attachment("m-null", None, &null_sha, "orphan.png", "image/png", 26, base).await.expect("null");
-    storage.insert_attachment("m-old-free", Some("m-thread"), &old_sha, "old.png", "image/png", 31, old).await.expect("old free");
-    storage.insert_attachment("m-old-ref", Some("m-thread"), &keep_sha, "old-ref.png", "image/png", 8, old).await.expect("old referenced");
+    storage
+        .insert_attachment(
+            "m-keep",
+            Some("m-thread"),
+            &keep_sha,
+            "keep.png",
+            "image/png",
+            21,
+            base,
+        )
+        .await
+        .expect("keep");
+    storage
+        .insert_attachment(
+            "m-null",
+            None,
+            &null_sha,
+            "orphan.png",
+            "image/png",
+            26,
+            base,
+        )
+        .await
+        .expect("null");
+    storage
+        .insert_attachment(
+            "m-old-free",
+            Some("m-thread"),
+            &old_sha,
+            "old.png",
+            "image/png",
+            31,
+            old,
+        )
+        .await
+        .expect("old free");
+    storage
+        .insert_attachment(
+            "m-old-ref",
+            Some("m-thread"),
+            &keep_sha,
+            "old-ref.png",
+            "image/png",
+            8,
+            old,
+        )
+        .await
+        .expect("old referenced");
 
-    storage.execute_write(&format!(
-        "INSERT INTO proj_turns \
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
          (turn_id, thread_id, ordinal, status, provider, model, user_message_json, \
           assistant_blob_sha256, created_at) \
          VALUES ('m-turn', 'm-thread', 0, 'completed', 'codex', 'gpt-5', {}, {}, {base})",
-        sql_text(r#"{"text":"see m-old-ref","attachments":["m-old-ref"]}"#),
-        sql_text(&turn_sha),
-    )).await.expect("seed referencing turn");
+            sql_text(r#"{"text":"see m-old-ref","attachments":["m-old-ref"]}"#),
+            sql_text(&turn_sha),
+        ))
+        .await
+        .expect("seed referencing turn");
 
     let report = storage.maintenance().await.expect("maintenance");
-    assert_eq!(report.attachments_purged, 2, "null-thread and stale unreferenced rows only");
-    assert_eq!(report.blobs_purged, 3, "null, old-free and fully unreferenced blobs only");
+    assert_eq!(
+        report.attachments_purged, 2,
+        "null-thread and stale unreferenced rows only"
+    );
+    assert_eq!(
+        report.blobs_purged, 3,
+        "null, old-free and fully unreferenced blobs only"
+    );
 
     assert!(storage.get_attachment("m-keep").await.unwrap().is_some());
     assert!(storage.get_attachment("m-old-ref").await.unwrap().is_some());
     assert!(storage.get_attachment("m-null").await.unwrap().is_none());
-    assert!(storage.get_attachment("m-old-free").await.unwrap().is_none());
+    assert!(
+        storage
+            .get_attachment("m-old-free")
+            .await
+            .unwrap()
+            .is_none()
+    );
     for sha in [&keep_sha, &turn_sha] {
-        assert!(storage.blob_store().path_for(sha).expect("path").exists(), "referenced blob {sha} must remain");
+        assert!(
+            storage.blob_store().path_for(sha).expect("path").exists(),
+            "referenced blob {sha} must remain"
+        );
     }
     for sha in [&null_sha, &old_sha, &free_sha] {
-        assert!(!storage.blob_store().path_for(sha).expect("path").exists(), "unreferenced blob {sha} must be deleted");
+        assert!(
+            !storage.blob_store().path_for(sha).expect("path").exists(),
+            "unreferenced blob {sha} must be deleted"
+        );
     }
 }
 
@@ -1793,10 +2017,37 @@ async fn checkpoint_gc_prunes_only_old_low_rank_turns_and_stale_pre_rollbacks() 
     let day = 86_400_000i64;
     insert_project_row(&storage, "gc-project", "GC", base).await;
     insert_workspace_row(&storage, "gc-ws", "gc-project", base).await;
-    insert_thread_row(&storage, "gc-thread", "gc-project", "gc-ws", "GC", "idle", base).await;
-    insert_thread_row(&storage, "gc-active", "gc-project", "gc-ws", "Active", "working", base).await;
+    insert_thread_row(
+        &storage,
+        "gc-thread",
+        "gc-project",
+        "gc-ws",
+        "GC",
+        "idle",
+        base,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "gc-active",
+        "gc-project",
+        "gc-ws",
+        "Active",
+        "working",
+        base,
+    )
+    .await;
     insert_turn_row(&storage, "gc-turn", "gc-thread", 0, "completed", base, None).await;
-    insert_turn_row(&storage, "gc-active-turn", "gc-active", 0, "running", base, None).await;
+    insert_turn_row(
+        &storage,
+        "gc-active-turn",
+        "gc-active",
+        0,
+        "running",
+        base,
+        None,
+    )
+    .await;
 
     for i in 1..=55i64 {
         let created = match i {
@@ -1807,22 +2058,74 @@ async fn checkpoint_gc_prunes_only_old_low_rank_turns_and_stale_pre_rollbacks() 
             5 => base - 500,
             _ => base + i,
         };
-        seed_checkpoint(&storage, &format!("cp-t-{i:02}"), "gc-thread", "gc-turn", "turn", None, created).await;
+        seed_checkpoint(
+            &storage,
+            &format!("cp-t-{i:02}"),
+            "gc-thread",
+            "gc-turn",
+            "turn",
+            None,
+            created,
+        )
+        .await;
     }
-    seed_checkpoint(&storage, "cp-pb-old", "gc-thread", "gc-turn", "pre_rollback", Some(3), base).await;
-    seed_checkpoint(&storage, "cp-pb-new", "gc-thread", "gc-turn", "pre_rollback", Some(3), base).await;
-    seed_checkpoint(&storage, "cp-active-old", "gc-active", "gc-active-turn", "turn", None, base - 9 * day).await;
-    storage.execute_write("UPDATE proj_turns SET checkpoint_id = 'cp-t-01' WHERE turn_id = 'gc-turn'").await.expect("link checkpoint");
+    seed_checkpoint(
+        &storage,
+        "cp-pb-old",
+        "gc-thread",
+        "gc-turn",
+        "pre_rollback",
+        Some(3),
+        base,
+    )
+    .await;
+    seed_checkpoint(
+        &storage,
+        "cp-pb-new",
+        "gc-thread",
+        "gc-turn",
+        "pre_rollback",
+        Some(3),
+        base,
+    )
+    .await;
+    seed_checkpoint(
+        &storage,
+        "cp-active-old",
+        "gc-active",
+        "gc-active-turn",
+        "turn",
+        None,
+        base - 9 * day,
+    )
+    .await;
+    storage
+        .execute_write("UPDATE proj_turns SET checkpoint_id = 'cp-t-01' WHERE turn_id = 'gc-turn'")
+        .await
+        .expect("link checkpoint");
 
-    let mut pruned = storage.prune_checkpoints(50, 7).await.expect("gc checkpoints");
+    let mut pruned = storage
+        .prune_checkpoints(50, 7)
+        .await
+        .expect("gc checkpoints");
     pruned.sort();
     assert_eq!(
         pruned,
-        vec!["cp-pb-old".to_string(), "cp-t-01".to_string(), "cp-t-02".to_string(), "cp-t-03".to_string()],
+        vec![
+            "cp-pb-old".to_string(),
+            "cp-t-01".to_string(),
+            "cp-t-02".to_string(),
+            "cp-t-03".to_string()
+        ],
         "only rank > 50 AND age >= 7d turns plus the stale pre_rollback are pruned"
     );
     assert_eq!(
-        storage.read_scalar_i64("SELECT COUNT(*) FROM checkpoints WHERE thread_id = 'gc-thread' AND kind = 'turn'").await.expect("remaining turns"),
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM checkpoints WHERE thread_id = 'gc-thread' AND kind = 'turn'"
+            )
+            .await
+            .expect("remaining turns"),
         52
     );
     assert_eq!(
@@ -1831,12 +2134,20 @@ async fn checkpoint_gc_prunes_only_old_low_rank_turns_and_stale_pre_rollbacks() 
         "the latest pre_rollback by rowid must be retained"
     );
     assert_eq!(
-        storage.read_scalar_i64("SELECT COUNT(*) FROM checkpoints WHERE thread_id = 'gc-active'").await.expect("active thread checkpoints"),
+        storage
+            .read_scalar_i64("SELECT COUNT(*) FROM checkpoints WHERE thread_id = 'gc-active'")
+            .await
+            .expect("active thread checkpoints"),
         1,
         "a thread with an active turn must be skipped"
     );
     assert_eq!(
-        storage.get_turn("gc-turn").await.unwrap().unwrap().checkpoint_id,
+        storage
+            .get_turn("gc-turn")
+            .await
+            .unwrap()
+            .unwrap()
+            .checkpoint_id,
         None,
         "pruning must null the referencing turn's checkpoint_id"
     );

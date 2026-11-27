@@ -150,9 +150,12 @@ async fn checkout(ws: &GitWorkspace, repo: &Repo, id: &str, prefix: &str) -> Wor
 fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, prefix: &str) {
     assert!(wt.branch_name.starts_with("braid/"), "branch is namespaced");
     assert!(
-        repo.git_result_at(&repo.root, &["check-ref-format", "--branch", &wt.branch_name])
-            .status
-            .success(),
+        repo.git_result_at(
+            &repo.root,
+            &["check-ref-format", "--branch", &wt.branch_name]
+        )
+        .status
+        .success(),
         "branch is a valid Git ref"
     );
     let tail = wt.branch_name.trim_start_matches("braid/");
@@ -160,7 +163,10 @@ fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, prefix: &str) 
     assert_eq!(short_id.chars().count(), 8, "short id has 8 characters");
 
     let path = &wt.worktree_path;
-    assert!(path.starts_with(root), "worktree lives under configured root");
+    assert!(
+        path.starts_with(root),
+        "worktree lives under configured root"
+    );
     assert_eq!(
         path.parent().and_then(Path::file_name),
         repo.root.file_name(),
@@ -204,7 +210,10 @@ async fn worktree_is_external_named_and_leaves_main_clean() {
 
     let wt = checkout(&ws, &repo, "ws-1", "feature").await;
     assert_layout(&repo, &root, &wt, "feature");
-    assert!(wt.worktree_path.join("f.txt").exists(), "worktree has files");
+    assert!(
+        wt.worktree_path.join("f.txt").exists(),
+        "worktree has files"
+    );
     assert!(repo.is_clean(), "main working tree stays clean");
 }
 
@@ -241,14 +250,20 @@ async fn directory_collision_appends_numeric_suffixes() {
     let ws = git_workspace(&root);
     let req = request(&repo, "ws-dup", "dup");
 
-    let first = ws.create_worktree(req.clone()).await.expect("first worktree");
+    let first = ws
+        .create_worktree(req.clone())
+        .await
+        .expect("first worktree");
     let base = first.worktree_path.clone();
     ws.remove_worktree(&req.project_id, &base, false)
         .await
         .expect("remove first worktree");
     std::fs::create_dir_all(&base).expect("blocker at first path");
 
-    let second = ws.create_worktree(req.clone()).await.expect("second worktree");
+    let second = ws
+        .create_worktree(req.clone())
+        .await
+        .expect("second worktree");
     assert!(second.worktree_path.to_string_lossy().ends_with("-2"));
     ws.remove_worktree(&req.project_id, &second.worktree_path, false)
         .await
@@ -273,9 +288,12 @@ async fn multibyte_prefix_truncates_on_a_character_boundary() {
     let wt = checkout(&ws, &repo, "ws-utf8", &title).await;
     assert!(wt.branch_name.starts_with("braid/"), "branch is namespaced");
     assert!(
-        repo.git_result_at(&repo.root, &["check-ref-format", "--branch", &wt.branch_name])
-            .status
-            .success(),
+        repo.git_result_at(
+            &repo.root,
+            &["check-ref-format", "--branch", &wt.branch_name]
+        )
+        .status
+        .success(),
         "branch is a valid Git ref"
     );
     let tail = wt.branch_name.trim_start_matches("braid/");
@@ -346,7 +364,10 @@ async fn symlink_escape_is_forbidden_and_link_target_survives_removal() {
     let ws = git_workspace(&root);
     let req = request(&repo, "ws-link", "linked");
 
-    let wt = ws.create_worktree(req.clone()).await.expect("first worktree");
+    let wt = ws
+        .create_worktree(req.clone())
+        .await
+        .expect("first worktree");
     let victim = root.join("victim");
     std::fs::create_dir_all(&victim).expect("create victim dir");
     let sentinel = victim.join("keep-me.txt");
@@ -356,10 +377,7 @@ async fn symlink_escape_is_forbidden_and_link_target_survives_removal() {
         .expect("remove clean worktree");
     std::os::unix::fs::symlink(&victim, &wt.worktree_path).expect("plant escaping symlink");
 
-    assert_port_error(
-        ws.create_worktree(req.clone()).await,
-        ErrorCode::Forbidden,
-    );
+    assert_port_error(ws.create_worktree(req.clone()).await, ErrorCode::Forbidden);
     let _ = ws
         .remove_worktree(&req.project_id, &wt.worktree_path, true)
         .await;
@@ -489,7 +507,8 @@ async fn conflicting_merge_aborts_cleanly_without_touching_target() {
         "target content is unchanged"
     );
     assert!(
-        !repo.git_result_at(&repo.root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        !repo
+            .git_result_at(&repo.root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
             .status
             .success(),
         "no merge is left in progress"
@@ -550,7 +569,11 @@ async fn forced_removal_drops_the_directory_but_keeps_the_branch() {
     assert!(
         repo.git_result_at(
             &repo.root,
-            &["show-ref", "--verify", &format!("refs/heads/{}", wt.branch_name)]
+            &[
+                "show-ref",
+                "--verify",
+                &format!("refs/heads/{}", wt.branch_name)
+            ]
         )
         .status
         .success(),
@@ -575,8 +598,7 @@ async fn checkpoint_leaves_the_real_index_and_temporary_index_intact() {
         .await
         .expect("checkpoint succeeds");
     assert_eq!(
-        snapshot.git_ref,
-        "refs/braid/checkpoints/thread-1/cp-1",
+        snapshot.git_ref, "refs/braid/checkpoints/thread-1/cp-1",
         "ref is namespaced"
     );
     assert!(
@@ -585,20 +607,30 @@ async fn checkpoint_leaves_the_real_index_and_temporary_index_intact() {
             .success(),
         "snapshot ref exists in the shared repository"
     );
-    assert_eq!(snapshot.commit_sha.len(), 40, "snapshot resolves to a commit");
+    assert_eq!(
+        snapshot.commit_sha.len(),
+        40,
+        "snapshot resolves to a commit"
+    );
     assert_eq!(
         repo.stdout_at(&wt.worktree_path, &["diff", "--cached", "--name-only"]),
         before,
         "real index still shows the user's staged entries"
     );
-    assert!(!wt.worktree_path.join("tmp_idx").exists(), "no stray temp index");
+    assert!(
+        !wt.worktree_path.join("tmp_idx").exists(),
+        "no stray temp index"
+    );
     let git_dir = PathBuf::from(repo.stdout_at(&wt.worktree_path, &["rev-parse", "--git-dir"]));
     let git_dir = if git_dir.is_absolute() {
         git_dir
     } else {
         wt.worktree_path.join(git_dir)
     };
-    assert!(!git_dir.join("tmp_idx").exists(), "git-dir temp index removed");
+    assert!(
+        !git_dir.join("tmp_idx").exists(),
+        "git-dir temp index removed"
+    );
 }
 
 #[tokio::test]
@@ -620,7 +652,10 @@ async fn checkpoint_captures_files_on_an_unborn_head() {
         .await
         .expect("unborn checkpoint succeeds");
     let tree = repo.stdout(&["ls-tree", "-r", "--name-only", &snapshot.commit_sha]);
-    assert!(tree.lines().any(|p| p == "a.txt"), "working file is captured");
+    assert!(
+        tree.lines().any(|p| p == "a.txt"),
+        "working file is captured"
+    );
     assert_eq!(
         repo.stdout(&["show", &format!("{}:a.txt", snapshot.commit_sha)]),
         "working file"
@@ -644,10 +679,16 @@ async fn circuit_breakers_skip_oversized_excess_and_nested_git_paths() {
     let mut req = checkpoint_request(dir, "thread-b", "cp-b");
     req.max_file_bytes = 64;
     req.max_untracked = 2;
-    let snapshot = ws.create_checkpoint(req).await.expect("checkpoint succeeds");
+    let snapshot = ws
+        .create_checkpoint(req)
+        .await
+        .expect("checkpoint succeeds");
 
     assert!(
-        snapshot.skipped_files.iter().any(|p| p.ends_with("big.bin")),
+        snapshot
+            .skipped_files
+            .iter()
+            .any(|p| p.ends_with("big.bin")),
         "oversized file is skipped"
     );
     assert!(
@@ -666,9 +707,18 @@ async fn circuit_breakers_skip_oversized_excess_and_nested_git_paths() {
     );
     let tree = repo.stdout_at(dir, &["ls-tree", "-r", "--name-only", &snapshot.commit_sha]);
     let tree_files: Vec<&str> = tree.lines().collect();
-    assert!(!tree_files.iter().any(|p| p.ends_with("big.bin")), "excluded from snapshot");
-    assert!(!tree_files.iter().any(|p| p.starts_with("extra-")), "excess excluded");
-    assert!(!tree_files.iter().any(|p| p.contains("/.git/")), "nested git excluded");
+    assert!(
+        !tree_files.iter().any(|p| p.ends_with("big.bin")),
+        "excluded from snapshot"
+    );
+    assert!(
+        !tree_files.iter().any(|p| p.starts_with("extra-")),
+        "excess excluded"
+    );
+    assert!(
+        !tree_files.iter().any(|p| p.contains("/.git/")),
+        "nested git excluded"
+    );
 }
 
 #[tokio::test]
@@ -690,10 +740,7 @@ async fn concurrent_checkpoint_and_merge_leave_no_index_lock() {
         worktree_path: merge_wt.worktree_path.clone(),
         merge_target_branch: "main".to_owned(),
     };
-    let (cp, merge) = tokio::join!(
-        ws.create_checkpoint(cp_req),
-        ws.merge_worktree(merge_req)
-    );
+    let (cp, merge) = tokio::join!(ws.create_checkpoint(cp_req), ws.merge_worktree(merge_req));
     assert!(cp.is_ok(), "checkpoint completed without lock failure");
     assert!(merge.is_ok(), "merge completed without lock failure");
 

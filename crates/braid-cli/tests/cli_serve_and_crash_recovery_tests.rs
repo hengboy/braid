@@ -1332,7 +1332,10 @@ async fn headless_host_advertises_l4_capabilities_and_workspace_listing() {
         "{capabilities}"
     );
     assert_eq!(capabilities["supports_attachments"], json!(true));
-    assert_eq!(capabilities["max_attachment_bytes"], json!(10 * 1024 * 1024));
+    assert_eq!(
+        capabilities["max_attachment_bytes"],
+        json!(10 * 1024 * 1024)
+    );
 
     let project: Value = client
         .post(format!("http://{address}/api/projects"))

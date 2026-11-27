@@ -974,7 +974,9 @@ impl From<KnownServerEvent> for ServerEvent {
                 checkpoint_id,
                 progress_summary,
             },
-            KnownServerEvent::WorkspaceUpdated { workspace } => Self::WorkspaceUpdated { workspace },
+            KnownServerEvent::WorkspaceUpdated { workspace } => {
+                Self::WorkspaceUpdated { workspace }
+            }
             KnownServerEvent::WorkspaceFilesChanged { workspace_id } => {
                 Self::WorkspaceFilesChanged { workspace_id }
             }

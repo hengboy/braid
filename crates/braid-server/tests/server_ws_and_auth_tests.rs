@@ -1606,7 +1606,11 @@ async fn patch_project_updates_auto_worktree_and_rejects_invalid_requests() {
     assert_eq!(updated["auto_worktree"], json!(true));
 
     let noop = http(router.clone(), patch("{}", path.clone())).await;
-    assert_eq!(noop.status(), StatusCode::OK, "an empty patch is idempotent");
+    assert_eq!(
+        noop.status(),
+        StatusCode::OK,
+        "an empty patch is idempotent"
+    );
     let noop: Value = serde_json::from_slice(
         &to_bytes(noop.into_body(), usize::MAX)
             .await
@@ -1631,7 +1635,11 @@ async fn patch_project_updates_auto_worktree_and_rejects_invalid_requests() {
         assert_eq!(bad["code"], json!("validation_failed"));
     }
 
-    let missing = http(router, patch("{}", "/api/projects/not-a-project".to_owned())).await;
+    let missing = http(
+        router,
+        patch("{}", "/api/projects/not-a-project".to_owned()),
+    )
+    .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     let missing: Value = serde_json::from_slice(
         &to_bytes(missing.into_body(), usize::MAX)

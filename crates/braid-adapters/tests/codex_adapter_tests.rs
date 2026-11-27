@@ -747,12 +747,18 @@ async fn start_turn_forwards_image_and_text_attachments_on_turn_start() {
 
     let frames = input_frames(&input_log);
     let start = input_for(&frames, "turn/start");
-    let input = start.as_array().expect("turn/start input should be an array");
+    let input = start
+        .as_array()
+        .expect("turn/start input should be an array");
     let images: Vec<&Value> = input
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("localImage"))
         .collect();
-    assert_eq!(images.len(), 1, "exactly one localImage item expected: {input:?}");
+    assert_eq!(
+        images.len(),
+        1,
+        "exactly one localImage item expected: {input:?}"
+    );
     let png = png_path.to_string_lossy();
     assert!(
         has_string_value(images[0], &png),
@@ -828,12 +834,18 @@ async fn steer_turn_forwards_resolved_attachments_on_turn_steer() {
 
     let frames = input_frames(&input_log);
     let steer = input_for(&frames, "turn/steer");
-    let input = steer.as_array().expect("turn/steer input should be an array");
+    let input = steer
+        .as_array()
+        .expect("turn/steer input should be an array");
     let images: Vec<&Value> = input
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("localImage"))
         .collect();
-    assert_eq!(images.len(), 1, "steer must carry one localImage item: {input:?}");
+    assert_eq!(
+        images.len(),
+        1,
+        "steer must carry one localImage item: {input:?}"
+    );
     assert!(
         has_string_value(images[0], &png_path.to_string_lossy()),
         "steer localImage must point at the PNG blob: {}",

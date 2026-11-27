@@ -3414,15 +3414,16 @@ mod slice_b1 {
     use braid_core::ports::{
         CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
         GitWorkspacePort, PortError, QuickActionRunnerPort, QuickActionSpawnRequest,
-        WorktreeCheckout, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRequest,
-        WorkspaceWatcherPort,
+        WorkspaceWatcherPort, WorktreeCheckout, WorktreeMergeOutcome, WorktreeMergeRequest,
+        WorktreeRequest,
     };
-    use braid_core::runtime::event_bus::thread_stream_id;
     use braid_core::runtime::RuntimePorts;
+    use braid_core::runtime::event_bus::thread_stream_id;
     use braid_core::storage::ActionApprovalRecord;
     use braid_protocol::domain::{
         ActionApprovalStatus, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
-        RestoreMode, Turn, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceStatus,
+        RestoreMode, Turn, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
+        WorkspaceStatus,
     };
     use braid_protocol::error::ErrorCode;
     use braid_protocol::rpc::EventEnvelope;
@@ -3434,7 +3435,6 @@ mod slice_b1 {
         Success,
         Dirty,
         Conflict,
-        Validation,
         NotFound,
         InvalidState,
     }
@@ -3478,10 +3478,18 @@ mod slice_b1 {
             *self.remove_behavior.lock().unwrap() = behavior;
         }
         fn set_running(&self, workspace_id: &str) {
-            self.calls.lock().unwrap().running.insert(workspace_id.to_owned());
+            self.calls
+                .lock()
+                .unwrap()
+                .running
+                .insert(workspace_id.to_owned());
         }
         fn set_exited(&self, workspace_id: &str) {
-            self.calls.lock().unwrap().exited.insert(workspace_id.to_owned());
+            self.calls
+                .lock()
+                .unwrap()
+                .exited
+                .insert(workspace_id.to_owned());
         }
         fn calls(&self) -> PortCalls {
             self.calls.lock().unwrap().clone()
@@ -3529,16 +3537,12 @@ mod slice_b1 {
                 MergeBehavior::Dirty => {
                     Err(PortError::new(ErrorCode::DirtyWorktree, "dirty source"))
                 }
-                MergeBehavior::Conflict => {
-                    Err(PortError::new(ErrorCode::WorktreeConflict, "merge conflict"))
-                }
-                MergeBehavior::Validation => {
-                    Err(PortError::validation_failed("invalid branch"))
-                }
+                MergeBehavior::Conflict => Err(PortError::new(
+                    ErrorCode::WorktreeConflict,
+                    "merge conflict",
+                )),
                 MergeBehavior::NotFound => Err(PortError::not_found("missing branch")),
-                MergeBehavior::InvalidState => {
-                    Err(PortError::invalid_state("wrong main checkout"))
-                }
+                MergeBehavior::InvalidState => Err(PortError::invalid_state("wrong main checkout")),
             }
         }
 
@@ -3602,12 +3606,20 @@ mod slice_b1 {
         }
 
         async fn unwatch(&self, workspace_id: &str) -> Result<(), PortError> {
-            self.calls.lock().unwrap().unwatched.push(workspace_id.to_owned());
+            self.calls
+                .lock()
+                .unwrap()
+                .unwatched
+                .push(workspace_id.to_owned());
             Ok(())
         }
 
         async fn touch(&self, workspace_id: &str) -> Result<(), PortError> {
-            self.calls.lock().unwrap().touched.push(workspace_id.to_owned());
+            self.calls
+                .lock()
+                .unwrap()
+                .touched
+                .push(workspace_id.to_owned());
             Ok(())
         }
     }
@@ -3623,7 +3635,11 @@ mod slice_b1 {
         }
 
         async fn close_session(&self, session_id: &str) -> Result<(), PortError> {
-            self.calls.lock().unwrap().closed.push(session_id.to_owned());
+            self.calls
+                .lock()
+                .unwrap()
+                .closed
+                .push(session_id.to_owned());
             Ok(())
         }
 
@@ -3632,7 +3648,11 @@ mod slice_b1 {
         }
 
         async fn purge_exited_for_workspace(&self, workspace_id: &str) -> Result<(), PortError> {
-            self.calls.lock().unwrap().purged.push(workspace_id.to_owned());
+            self.calls
+                .lock()
+                .unwrap()
+                .purged
+                .push(workspace_id.to_owned());
             Ok(())
         }
     }
@@ -3821,6 +3841,8 @@ mod slice_b1 {
             .expect("set workspace status");
     }
 
+    // Test fixture mirrors the persisted turn-row columns; bundling them would churn dozens of call sites.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_turn(
         storage: &Storage,
         thread_id: &str,
@@ -3898,7 +3920,15 @@ mod slice_b1 {
     async fn add_attachment(rig: &PortsRig, thread_id: &str, id: &str) {
         let sha = rig.blobs.put(b"attachment bytes").await.expect("blob");
         rig.storage
-            .insert_attachment(id, Some(thread_id), &sha, "note.txt", "text/plain", 15, now_ms())
+            .insert_attachment(
+                id,
+                Some(thread_id),
+                &sha,
+                "note.txt",
+                "text/plain",
+                15,
+                now_ms(),
+            )
             .await
             .expect("insert attachment");
     }
@@ -3974,7 +4004,10 @@ mod slice_b1 {
             &rig.submit("merge-cleaned", rig.merge(None)).await,
             ErrorCode::InvalidState,
         );
-        assert!(rig.ports.calls().merged.is_empty(), "no Git merge may run for rejected requests");
+        assert!(
+            rig.ports.calls().merged.is_empty(),
+            "no Git merge may run for rejected requests"
+        );
         rig.handle.shutdown().await;
     }
 
@@ -3985,35 +4018,75 @@ mod slice_b1 {
         let wt_tid = "thread-worktree";
         add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
         insert_turn(
-            &rig.storage, wt_tid, "turn-source-active", 1, TurnStatus::Preparing,
-            None, None, "source", &[],
+            &rig.storage,
+            wt_tid,
+            "turn-source-active",
+            1,
+            TurnStatus::Preparing,
+            None,
+            None,
+            "source",
+            &[],
         )
         .await;
-        assert_code(&rig.submit("m-source-active", rig.merge(None)).await, ErrorCode::InvalidState);
+        assert_code(
+            &rig.submit("m-source-active", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
 
         set_turn_status(&rig.storage, "turn-source-active", TurnStatus::Completed).await;
         insert_turn(
-            &rig.storage, &rig.tid, "turn-main-active", 1, TurnStatus::Running,
-            None, None, "main", &[],
+            &rig.storage,
+            &rig.tid,
+            "turn-main-active",
+            1,
+            TurnStatus::Running,
+            None,
+            None,
+            "main",
+            &[],
         )
         .await;
-        assert_code(&rig.submit("m-main-active", rig.merge(None)).await, ErrorCode::InvalidState);
+        assert_code(
+            &rig.submit("m-main-active", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
 
         set_turn_status(&rig.storage, "turn-main-active", TurnStatus::Completed).await;
         insert_turn(
-            &rig.storage, &rig.tid, "turn-main-queued", 2, TurnStatus::Queued,
-            Some(1), None, "main queued", &[],
+            &rig.storage,
+            &rig.tid,
+            "turn-main-queued",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "main queued",
+            &[],
         )
         .await;
-        assert_code(&rig.submit("m-main-queued", rig.merge(None)).await, ErrorCode::InvalidState);
+        assert_code(
+            &rig.submit("m-main-queued", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
 
         set_turn_status(&rig.storage, "turn-main-queued", TurnStatus::Completed).await;
         insert_turn(
-            &rig.storage, wt_tid, "turn-source-queued", 2, TurnStatus::Queued,
-            Some(1), None, "source queued", &[],
+            &rig.storage,
+            wt_tid,
+            "turn-source-queued",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "source queued",
+            &[],
         )
         .await;
-        assert_code(&rig.submit("m-source-queued", rig.merge(None)).await, ErrorCode::InvalidState);
+        assert_code(
+            &rig.submit("m-source-queued", rig.merge(None)).await,
+            ErrorCode::InvalidState,
+        );
         assert!(rig.ports.calls().merged.is_empty());
         rig.handle.shutdown().await;
     }
@@ -4023,17 +4096,29 @@ mod slice_b1 {
     async fn b1_merge_rejects_dirty_source_and_invalid_target_branch_names() {
         let rig = PortsRig::new(caps(true, true, true), None).await;
         rig.ports.set_merge(MergeBehavior::Dirty);
-        assert_code(&rig.submit("m-dirty", rig.merge(Some("main"))).await, ErrorCode::DirtyWorktree);
+        assert_code(
+            &rig.submit("m-dirty", rig.merge(Some("main"))).await,
+            ErrorCode::DirtyWorktree,
+        );
         let merge_calls_after_dirty = rig.ports.calls().merged.len();
-        assert_eq!(merge_calls_after_dirty, 1, "dirty source must reach the Git merge port");
+        assert_eq!(
+            merge_calls_after_dirty, 1,
+            "dirty source must reach the Git merge port"
+        );
         rig.ports.set_merge(MergeBehavior::Success);
 
-        for (index, branch) in ["", "-bad", "bad\nname", "a..b", "a\0b"].into_iter().enumerate() {
-            let response = rig.submit(&format!("m-bad-{index}"), rig.merge(Some(branch))).await;
+        for (index, branch) in ["", "-bad", "bad\nname", "a..b", "a\0b"]
+            .into_iter()
+            .enumerate()
+        {
+            let response = rig
+                .submit(&format!("m-bad-{index}"), rig.merge(Some(branch)))
+                .await;
             assert_code(&response, ErrorCode::ValidationFailed);
         }
         assert_eq!(
-            rig.ports.calls().merged.len(), merge_calls_after_dirty,
+            rig.ports.calls().merged.len(),
+            merge_calls_after_dirty,
             "invalid branch names must never reach the Git merge port",
         );
         rig.handle.shutdown().await;
@@ -4072,18 +4157,32 @@ mod slice_b1 {
         assert_eq!(result.merged_commit_sha, "merge-sha");
         assert_eq!(result.workspace.status, WorkspaceStatus::Active);
         assert!(
-            rig.ports.calls().merged.iter().any(|request| request.merge_target_branch == "release")
+            rig.ports
+                .calls()
+                .merged
+                .iter()
+                .any(|request| request.merge_target_branch == "release")
         );
-        let stored = rig.storage.list_workspaces(&rig.pid).await.expect("workspaces");
+        let stored = rig
+            .storage
+            .list_workspaces(&rig.pid)
+            .await
+            .expect("workspaces");
         assert_eq!(
-            stored.iter().find(|ws| ws.workspace_id == rig.wt_ws).expect("source").status,
+            stored
+                .iter()
+                .find(|ws| ws.workspace_id == rig.wt_ws)
+                .expect("source")
+                .status,
             WorkspaceStatus::Active
         );
         let envelope = recv_event(&mut events, |event| {
             matches!(event.event, ServerEvent::WorkspaceUpdated { .. })
         })
         .await;
-        assert!(matches!(envelope.event, ServerEvent::WorkspaceUpdated { workspace } if workspace.workspace_id == rig.wt_ws));
+        assert!(
+            matches!(envelope.event, ServerEvent::WorkspaceUpdated { workspace } if workspace.workspace_id == rig.wt_ws)
+        );
         rig.handle.shutdown().await;
     }
 
@@ -4128,28 +4227,54 @@ mod slice_b1 {
             ErrorCode::InvalidState,
         );
         set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Cleaned).await;
-        assert_code(&rig.submit("c-cleaned", rig.clean(false)).await, ErrorCode::InvalidState);
+        assert_code(
+            &rig.submit("c-cleaned", rig.clean(false)).await,
+            ErrorCode::InvalidState,
+        );
         set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Active).await;
 
         let wt_tid = "thread-worktree";
         add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
         insert_turn(
-            &rig.storage, wt_tid, "c-active", 1, TurnStatus::WaitingApproval,
-            None, None, "active", &[],
+            &rig.storage,
+            wt_tid,
+            "c-active",
+            1,
+            TurnStatus::WaitingApproval,
+            None,
+            None,
+            "active",
+            &[],
         )
         .await;
-        assert_code(&rig.submit("c-active-turn", rig.clean(false)).await, ErrorCode::InvalidState);
+        assert_code(
+            &rig.submit("c-active-turn", rig.clean(false)).await,
+            ErrorCode::InvalidState,
+        );
         set_turn_status(&rig.storage, "c-active", TurnStatus::Completed).await;
         insert_turn(
-            &rig.storage, wt_tid, "c-queued", 2, TurnStatus::Queued,
-            Some(1), None, "queued", &[],
+            &rig.storage,
+            wt_tid,
+            "c-queued",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "queued",
+            &[],
         )
         .await;
-        assert_code(&rig.submit("c-queued-turn", rig.clean(false)).await, ErrorCode::InvalidState);
+        assert_code(
+            &rig.submit("c-queued-turn", rig.clean(false)).await,
+            ErrorCode::InvalidState,
+        );
         set_turn_status(&rig.storage, "c-queued", TurnStatus::Completed).await;
 
         rig.ports.set_running(&rig.wt_ws);
-        assert_code(&rig.submit("c-running-pty", rig.clean(false)).await, ErrorCode::InvalidState);
+        assert_code(
+            &rig.submit("c-running-pty", rig.clean(false)).await,
+            ErrorCode::InvalidState,
+        );
         assert!(rig.ports.calls().removed.is_empty());
         rig.handle.shutdown().await;
     }
@@ -4159,10 +4284,21 @@ mod slice_b1 {
     async fn b1_clean_requires_force_and_exited_pty_does_not_block() {
         let rig = PortsRig::new(caps(true, true, true), None).await;
         rig.ports.set_remove(RemoveBehavior::Dirty);
-        assert_code(&rig.submit("c-dirty", rig.clean(false)).await, ErrorCode::DirtyWorktree);
-        let stored = rig.storage.list_workspaces(&rig.pid).await.expect("workspaces");
+        assert_code(
+            &rig.submit("c-dirty", rig.clean(false)).await,
+            ErrorCode::DirtyWorktree,
+        );
+        let stored = rig
+            .storage
+            .list_workspaces(&rig.pid)
+            .await
+            .expect("workspaces");
         assert_eq!(
-            stored.iter().find(|ws| ws.workspace_id == rig.wt_ws).expect("worktree").status,
+            stored
+                .iter()
+                .find(|ws| ws.workspace_id == rig.wt_ws)
+                .expect("worktree")
+                .status,
             WorkspaceStatus::Active,
             "rejected dirty clean must leave the workspace active"
         );
@@ -4186,8 +4322,15 @@ mod slice_b1 {
         let wt_tid = "thread-worktree";
         add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
         insert_turn(
-            &rig.storage, wt_tid, "c-history", 1, TurnStatus::Completed,
-            None, None, "history", &[],
+            &rig.storage,
+            wt_tid,
+            "c-history",
+            1,
+            TurnStatus::Completed,
+            None,
+            None,
+            "history",
+            &[],
         )
         .await;
         add_approval(&rig.storage, "approval-a", &rig.pid, &rig.wt_ws).await;
@@ -4202,30 +4345,67 @@ mod slice_b1 {
         assert_eq!(result.workspace.workspace_id, rig.wt_ws);
         assert_eq!(result.workspace.status, WorkspaceStatus::Cleaned);
         assert_eq!(result.cancelled_approval_ids.len(), 2);
-        assert!(result.cancelled_approval_ids.contains(&"approval-a".to_owned()));
-        assert!(result.cancelled_approval_ids.contains(&"approval-b".to_owned()));
+        assert!(
+            result
+                .cancelled_approval_ids
+                .contains(&"approval-a".to_owned())
+        );
+        assert!(
+            result
+                .cancelled_approval_ids
+                .contains(&"approval-b".to_owned())
+        );
 
         let calls = rig.ports.calls();
         assert!(calls.unwatched.contains(&rig.wt_ws));
         assert!(calls.purged.contains(&rig.wt_ws));
-        assert!(calls.removed.iter().any(|(project, _, force)| project == &rig.pid && !force));
+        assert!(
+            calls
+                .removed
+                .iter()
+                .any(|(project, _, force)| project == &rig.pid && !force)
+        );
         assert!(calls.spawned.is_empty() && calls.closed.is_empty());
         assert!(
-            rig.storage.get_action_approval("approval-a").await.expect("approval").expect("exists").status
+            rig.storage
+                .get_action_approval("approval-a")
+                .await
+                .expect("approval")
+                .expect("exists")
+                .status
                 == ActionApprovalStatus::Cancelled
         );
         assert!(
-            rig.storage.get_action_approval("approval-other").await.expect("approval").expect("exists").status
+            rig.storage
+                .get_action_approval("approval-other")
+                .await
+                .expect("approval")
+                .expect("exists")
+                .status
                 == ActionApprovalStatus::Pending
         );
-        assert!(rig.storage.get_thread(wt_tid).await.expect("thread").is_some());
-        assert!(rig.storage.get_turn("c-history").await.expect("turn").is_some());
+        assert!(
+            rig.storage
+                .get_thread(wt_tid)
+                .await
+                .expect("thread")
+                .is_some()
+        );
+        assert!(
+            rig.storage
+                .get_turn("c-history")
+                .await
+                .expect("turn")
+                .is_some()
+        );
 
         let updated = recv_event(&mut events, |event| {
             matches!(event.event, ServerEvent::WorkspaceUpdated { .. })
         })
         .await;
-        assert!(matches!(updated.event, ServerEvent::WorkspaceUpdated { workspace } if workspace.status == WorkspaceStatus::Cleaned));
+        assert!(
+            matches!(updated.event, ServerEvent::WorkspaceUpdated { workspace } if workspace.status == WorkspaceStatus::Cleaned)
+        );
         let mut cancelled = 0;
         while cancelled < 2 {
             let event = recv_event(&mut events, |event| {
@@ -4247,13 +4427,27 @@ mod slice_b1 {
         let wt_tid = "thread-worktree";
         add_thread(&rig.storage, &rig.pid, &rig.wt_ws, wt_tid).await;
         insert_turn(
-            &rig.storage, wt_tid, "g-queued", 1, TurnStatus::Queued,
-            Some(1), None, "queued", &[],
+            &rig.storage,
+            wt_tid,
+            "g-queued",
+            1,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "queued",
+            &[],
         )
         .await;
         insert_turn(
-            &rig.storage, wt_tid, "g-done", 2, TurnStatus::Completed,
-            None, None, "done", &[],
+            &rig.storage,
+            wt_tid,
+            "g-done",
+            2,
+            TurnStatus::Completed,
+            None,
+            None,
+            "done",
+            &[],
         )
         .await;
         set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Archived).await;
@@ -4264,7 +4458,10 @@ mod slice_b1 {
                 "g-message",
                 Command::MessageSubmit(MessageSubmitParams {
                     thread_id: wt_tid.to_owned(),
-                    message: UserMessage { text: "blocked".to_owned(), attachments: vec![] },
+                    message: UserMessage {
+                        text: "blocked".to_owned(),
+                        attachments: vec![],
+                    },
                     dispatch_mode: DispatchMode::StartImmediately,
                     delivery_intent: DeliveryIntent::Explicit,
                     provider: None,
@@ -4278,7 +4475,13 @@ mod slice_b1 {
             ErrorCode::InvalidState,
         );
         assert_code(
-            &submit("g-resume", Command::QueueResume { thread_id: wt_tid.to_owned() }).await,
+            &submit(
+                "g-resume",
+                Command::QueueResume {
+                    thread_id: wt_tid.to_owned(),
+                },
+            )
+            .await,
             ErrorCode::InvalidState,
         );
         assert_code(
@@ -4287,7 +4490,10 @@ mod slice_b1 {
                 Command::QueuedTurnEdit {
                     thread_id: wt_tid.to_owned(),
                     turn_id: "g-queued".to_owned(),
-                    message: UserMessage { text: "blocked".to_owned(), attachments: vec![] },
+                    message: UserMessage {
+                        text: "blocked".to_owned(),
+                        attachments: vec![],
+                    },
                 },
             )
             .await,
@@ -4328,7 +4534,10 @@ mod slice_b1 {
             .await,
             ErrorCode::InvalidState,
         );
-        assert!(rig.ports.calls().spawned.is_empty(), "guardrail must run before any PTY spawn");
+        assert!(
+            rig.ports.calls().spawned.is_empty(),
+            "guardrail must run before any PTY spawn"
+        );
         assert_code(
             &submit(
                 "g-files",
@@ -4383,7 +4592,11 @@ mod slice_b1 {
             .open_subscription(&rig.storage, thread_b, 0)
             .await
             .expect("subscribe b");
-        let before = rig.storage.read_scalar_i64("SELECT COUNT(*) FROM events").await.expect("count");
+        let before = rig
+            .storage
+            .read_scalar_i64("SELECT COUNT(*) FROM events")
+            .await
+            .expect("count");
 
         rig.handle
             .bus()
@@ -4395,15 +4608,28 @@ mod slice_b1 {
         .await;
         assert_eq!(envelope.seq, 0);
         assert_eq!(envelope.stream_id, thread_stream_id(thread_a));
-        assert!(matches!(&envelope.event, ServerEvent::WorkspaceFilesChanged { workspace_id } if workspace_id == &rig.wt_ws));
+        assert!(
+            matches!(&envelope.event, ServerEvent::WorkspaceFilesChanged { workspace_id } if workspace_id == &rig.wt_ws)
+        );
         assert!(subscription_a.should_deliver(&envelope));
         if let Ok(frame) = subscription_b.rx.try_recv() {
-            assert!(!subscription_b.should_deliver(&frame), "unrelated thread must reject the shared frame");
+            assert!(
+                !subscription_b.should_deliver(&frame),
+                "unrelated thread must reject the shared frame"
+            );
             if matches!(&frame.event, ServerEvent::WorkspaceFilesChanged { .. }) {
-                assert_eq!(frame.stream_id, thread_stream_id(thread_a), "shared frame belongs to A");
+                assert_eq!(
+                    frame.stream_id,
+                    thread_stream_id(thread_a),
+                    "shared frame belongs to A"
+                );
             }
         }
-        let after = rig.storage.read_scalar_i64("SELECT COUNT(*) FROM events").await.expect("count");
+        let after = rig
+            .storage
+            .read_scalar_i64("SELECT COUNT(*) FROM events")
+            .await
+            .expect("count");
         assert_eq!(after, before, "transient event must not be persisted");
         rig.handle.shutdown().await;
     }
@@ -4415,37 +4641,74 @@ mod slice_b1 {
         let other_tid = "thread-other";
         add_thread(&rig.storage, &rig.pid, &rig.main_ws, other_tid).await;
         insert_turn(
-            &rig.storage, &rig.tid, "e-queued", 1, TurnStatus::Queued,
-            Some(1), None, "old", &[],
+            &rig.storage,
+            &rig.tid,
+            "e-queued",
+            1,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "old",
+            &[],
         )
         .await;
         insert_turn(
-            &rig.storage, &rig.tid, "e-staged", 2, TurnStatus::Queued,
-            Some(2), Some("e-queued"), "staged", &[],
+            &rig.storage,
+            &rig.tid,
+            "e-staged",
+            2,
+            TurnStatus::Queued,
+            Some(2),
+            Some("e-queued"),
+            "staged",
+            &[],
         )
         .await;
         insert_turn(
-            &rig.storage, &rig.tid, "e-done", 3, TurnStatus::Completed,
-            None, None, "done", &[],
+            &rig.storage,
+            &rig.tid,
+            "e-done",
+            3,
+            TurnStatus::Completed,
+            None,
+            None,
+            "done",
+            &[],
         )
         .await;
         add_attachment(&rig, &rig.tid, "att-own").await;
         add_attachment(&rig, other_tid, "att-foreign").await;
 
-        let response = rig.edit("e-ok", "e-queued", "new text", vec!["att-own".to_owned()]).await;
+        let response = rig
+            .edit("e-ok", "e-queued", "new text", vec!["att-own".to_owned()])
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted);
         let turn: Turn = serde_json::from_value(response.data).expect("turn DTO");
         assert_eq!(turn.user_message.text, "new text");
         assert_eq!(turn.user_message.attachments, vec!["att-own".to_owned()]);
         assert_eq!(turn.status, TurnStatus::Queued);
-        assert_code(&rig.edit("e-empty", "e-queued", "   ", vec![]).await, ErrorCode::ValidationFailed);
+        assert_code(
+            &rig.edit("e-empty", "e-queued", "   ", vec![]).await,
+            ErrorCode::ValidationFailed,
+        );
         assert_eq!(
-            rig.edit("e-non-queued", "e-done", "text", vec![]).await.status,
+            rig.edit("e-non-queued", "e-done", "text", vec![])
+                .await
+                .status,
             CommandStatus::Rejected
         );
-        assert_code(&rig.edit("e-staged", "e-staged", "text", vec![]).await, ErrorCode::InvalidState);
         assert_code(
-            &rig.edit("e-foreign", "e-queued", "text", vec!["att-foreign".to_owned()]).await,
+            &rig.edit("e-staged", "e-staged", "text", vec![]).await,
+            ErrorCode::InvalidState,
+        );
+        assert_code(
+            &rig.edit(
+                "e-foreign",
+                "e-queued",
+                "text",
+                vec!["att-foreign".to_owned()],
+            )
+            .await,
             ErrorCode::ValidationFailed,
         );
         rig.handle.shutdown().await;
@@ -4457,36 +4720,66 @@ mod slice_b1 {
         let rig = PortsRig::new(caps(true, true, true), None).await;
         for (index, name) in ["r-1", "r-2", "r-3"].iter().enumerate() {
             insert_turn(
-                &rig.storage, &rig.tid, name, index as i64 + 1, TurnStatus::Queued,
-                Some(index as u32 + 1), None, name, &[],
+                &rig.storage,
+                &rig.tid,
+                name,
+                index as i64 + 1,
+                TurnStatus::Queued,
+                Some(index as u32 + 1),
+                None,
+                name,
+                &[],
             )
             .await;
         }
         insert_turn(
-            &rig.storage, &rig.tid, "r-staged", 4, TurnStatus::Queued,
-            Some(4), Some("r-1"), "staged", &[],
+            &rig.storage,
+            &rig.tid,
+            "r-staged",
+            4,
+            TurnStatus::Queued,
+            Some(4),
+            Some("r-1"),
+            "staged",
+            &[],
         )
         .await;
         insert_turn(
-            &rig.storage, &rig.tid, "r-done", 5, TurnStatus::Completed,
-            None, None, "done", &[],
+            &rig.storage,
+            &rig.tid,
+            "r-done",
+            5,
+            TurnStatus::Completed,
+            None,
+            None,
+            "done",
+            &[],
         )
         .await;
-        let response = rig.reorder(
-            "r-ok",
-            vec!["r-3".to_owned(), "r-1".to_owned(), "r-2".to_owned()],
-        )
-        .await;
+        let response = rig
+            .reorder(
+                "r-ok",
+                vec!["r-3".to_owned(), "r-1".to_owned(), "r-2".to_owned()],
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted);
         let result: QueueReorderResult =
             serde_json::from_value(response.data).expect("reorder result DTO");
         assert_eq!(result.thread_id, rig.tid);
         assert_eq!(
-            result.queued_turns.iter().map(|turn| turn.turn_id.as_str()).collect::<Vec<_>>(),
+            result
+                .queued_turns
+                .iter()
+                .map(|turn| turn.turn_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["r-3", "r-1", "r-2"]
         );
         assert_eq!(
-            result.queued_turns.iter().map(|turn| turn.queue_position).collect::<Vec<_>>(),
+            result
+                .queued_turns
+                .iter()
+                .map(|turn| turn.queue_position)
+                .collect::<Vec<_>>(),
             vec![Some(1), Some(2), Some(3)]
         );
         for (index, ids) in [
@@ -4499,12 +4792,17 @@ mod slice_b1 {
         .into_iter()
         .enumerate()
         {
-            let response = rig.reorder(
-                &format!("r-bad-{index}"),
-                ids.into_iter().map(str::to_owned).collect(),
-            )
-            .await;
-            assert_eq!(response.status, CommandStatus::Rejected, "bad set: {response:?}");
+            let response = rig
+                .reorder(
+                    &format!("r-bad-{index}"),
+                    ids.into_iter().map(str::to_owned).collect(),
+                )
+                .await;
+            assert_eq!(
+                response.status,
+                CommandStatus::Rejected,
+                "bad set: {response:?}"
+            );
         }
         rig.handle.shutdown().await;
     }
@@ -4514,13 +4812,27 @@ mod slice_b1 {
     async fn b1_promote_rejects_non_queued_and_staged_turns() {
         let rig = PortsRig::new(caps(true, true, true), None).await;
         insert_turn(
-            &rig.storage, &rig.tid, "p-staged", 1, TurnStatus::Queued,
-            Some(1), Some("anchor"), "staged", &[],
+            &rig.storage,
+            &rig.tid,
+            "p-staged",
+            1,
+            TurnStatus::Queued,
+            Some(1),
+            Some("anchor"),
+            "staged",
+            &[],
         )
         .await;
         insert_turn(
-            &rig.storage, &rig.tid, "p-done", 2, TurnStatus::Completed,
-            None, None, "done", &[],
+            &rig.storage,
+            &rig.tid,
+            "p-done",
+            2,
+            TurnStatus::Completed,
+            None,
+            None,
+            "done",
+            &[],
         )
         .await;
         for (id, turn_id) in [("p-staged-id", "p-staged"), ("p-done-id", "p-done")] {
@@ -4562,17 +4874,27 @@ mod slice_b1 {
         assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
         for (index, name) in ["p-q1", "p-q2", "p-q3"].iter().enumerate() {
             insert_turn(
-                &rig.storage, &rig.tid, name, index as i64 + 2, TurnStatus::Queued,
-                Some(index as u32 + 1), None, name, &[],
+                &rig.storage,
+                &rig.tid,
+                name,
+                index as i64 + 2,
+                TurnStatus::Queued,
+                Some(index as u32 + 1),
+                None,
+                name,
+                &[],
             )
             .await;
         }
         add_attachment(&rig, &rig.tid, "p-att").await;
         sqlx::query("UPDATE proj_turns SET user_message_json = ? WHERE turn_id = 'p-q2'")
-            .bind(serde_json::to_string(&UserMessage {
-                text: "p-q2".to_owned(),
-                attachments: vec!["p-att".to_owned()],
-            }).expect("json"))
+            .bind(
+                serde_json::to_string(&UserMessage {
+                    text: "p-q2".to_owned(),
+                    attachments: vec!["p-att".to_owned()],
+                })
+                .expect("json"),
+            )
             .execute(rig.storage.write_pool())
             .await
             .expect("attach to queued turn");
@@ -4594,11 +4916,31 @@ mod slice_b1 {
         assert!(result.queue_held);
         assert_eq!(result.turn.status, TurnStatus::Completed);
         assert_eq!(result.turn.queue_position, None);
-        let steer = rig.provider.steer_inputs().into_iter()
-            .find(|input| input.text == "p-q2").expect("steered text");
+        let steer = rig
+            .provider
+            .steer_inputs()
+            .into_iter()
+            .find(|input| input.text == "p-q2")
+            .expect("steered text");
         assert!(steer.attachments.contains(&"p-att".to_owned()));
-        assert_eq!(rig.storage.get_turn("p-q1").await.expect("turn").expect("exists").queue_position, Some(1));
-        assert_eq!(rig.storage.get_turn("p-q3").await.expect("turn").expect("exists").queue_position, Some(2));
+        assert_eq!(
+            rig.storage
+                .get_turn("p-q1")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(1)
+        );
+        assert_eq!(
+            rig.storage
+                .get_turn("p-q3")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(2)
+        );
         rig.handle.shutdown().await;
     }
 
@@ -4610,21 +4952,40 @@ mod slice_b1 {
             .submit(
                 "p-preparing",
                 message(
-                    &rig.tid, "first", DispatchMode::StartImmediately,
-                    DeliveryIntent::Auto, None, None, None,
+                    &rig.tid,
+                    "first",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
                 ),
             )
             .await;
         let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
         assert!(wait_status(&rig.storage, &first_id, TurnStatus::Preparing).await);
         insert_turn(
-            &rig.storage, &rig.tid, "s-q1", 2, TurnStatus::Queued,
-            Some(1), None, "s-q1", &[],
+            &rig.storage,
+            &rig.tid,
+            "s-q1",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "s-q1",
+            &[],
         )
         .await;
         insert_turn(
-            &rig.storage, &rig.tid, "s-q2", 3, TurnStatus::Queued,
-            Some(2), None, "s-q2", &[],
+            &rig.storage,
+            &rig.tid,
+            "s-q2",
+            3,
+            TurnStatus::Queued,
+            Some(2),
+            None,
+            "s-q2",
+            &[],
         )
         .await;
         set_queue_held(&rig.storage, &rig.tid, true).await;
@@ -4643,10 +5004,26 @@ mod slice_b1 {
             serde_json::from_value(response.data).expect("promote result DTO");
         assert_eq!(result.dispatch, PromoteDispatchOutcome::StageForReady);
         assert!(result.queue_held);
-        let staged = rig.storage.get_turn("s-q1").await.expect("turn").expect("exists");
+        let staged = rig
+            .storage
+            .get_turn("s-q1")
+            .await
+            .expect("turn")
+            .expect("exists");
         assert_eq!(staged.queue_position, None);
-        assert_eq!(staged.steer_when_ready_turn_id.as_deref(), Some(first_id.as_str()));
-        assert_eq!(rig.storage.get_turn("s-q2").await.expect("turn").expect("exists").queue_position, Some(1));
+        assert_eq!(
+            staged.steer_when_ready_turn_id.as_deref(),
+            Some(first_id.as_str())
+        );
+        assert_eq!(
+            rig.storage
+                .get_turn("s-q2")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(1)
+        );
         rig.handle.shutdown().await;
     }
 
@@ -4658,8 +5035,13 @@ mod slice_b1 {
             .submit(
                 "p-restart-first",
                 message(
-                    &rig.tid, "first", DispatchMode::StartImmediately,
-                    DeliveryIntent::Auto, None, None, None,
+                    &rig.tid,
+                    "first",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
                 ),
             )
             .await;
@@ -4667,13 +5049,27 @@ mod slice_b1 {
         rig.provider.release_start();
         assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
         insert_turn(
-            &rig.storage, &rig.tid, "r-q1", 2, TurnStatus::Queued,
-            Some(1), None, "r-q1", &[],
+            &rig.storage,
+            &rig.tid,
+            "r-q1",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "r-q1",
+            &[],
         )
         .await;
         insert_turn(
-            &rig.storage, &rig.tid, "r-q2", 3, TurnStatus::Queued,
-            Some(2), None, "r-q2", &[],
+            &rig.storage,
+            &rig.tid,
+            "r-q2",
+            3,
+            TurnStatus::Queued,
+            Some(2),
+            None,
+            "r-q2",
+            &[],
         )
         .await;
         set_queue_held(&rig.storage, &rig.tid, true).await;
@@ -4693,8 +5089,24 @@ mod slice_b1 {
         assert_eq!(result.dispatch, PromoteDispatchOutcome::RestartActive);
         assert!(result.queue_held);
         assert!(rig.provider.cancel_calls() >= 1);
-        assert_eq!(rig.storage.get_turn("r-q1").await.expect("turn").expect("exists").status, TurnStatus::Preparing);
-        assert_eq!(rig.storage.get_turn("r-q2").await.expect("turn").expect("exists").queue_position, Some(1));
+        assert_eq!(
+            rig.storage
+                .get_turn("r-q1")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .status,
+            TurnStatus::Preparing
+        );
+        assert_eq!(
+            rig.storage
+                .get_turn("r-q2")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(1)
+        );
         rig.handle.shutdown().await;
     }
 
@@ -4703,13 +5115,27 @@ mod slice_b1 {
     async fn b1_promote_start_immediately_clears_queue_held() {
         let rig = PortsRig::new(caps(true, true, true), None).await;
         insert_turn(
-            &rig.storage, &rig.tid, "i-q1", 1, TurnStatus::Queued,
-            Some(1), None, "i-q1", &[],
+            &rig.storage,
+            &rig.tid,
+            "i-q1",
+            1,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "i-q1",
+            &[],
         )
         .await;
         insert_turn(
-            &rig.storage, &rig.tid, "i-q2", 2, TurnStatus::Queued,
-            Some(2), None, "i-q2", &[],
+            &rig.storage,
+            &rig.tid,
+            "i-q2",
+            2,
+            TurnStatus::Queued,
+            Some(2),
+            None,
+            "i-q2",
+            &[],
         )
         .await;
         set_queue_held(&rig.storage, &rig.tid, true).await;
@@ -4730,8 +5156,23 @@ mod slice_b1 {
         assert!(!result.queue_held);
         assert_eq!(result.turn.status, TurnStatus::Preparing);
         assert_eq!(result.turn.queue_position, None);
-        assert!(!rig.storage.get_thread(&rig.tid).await.expect("thread").expect("exists").queue_held);
-        assert_eq!(rig.storage.get_turn("i-q2").await.expect("turn").expect("exists").queue_position, Some(1));
+        assert!(
+            !rig.storage
+                .get_thread(&rig.tid)
+                .await
+                .expect("thread")
+                .expect("exists")
+                .queue_held
+        );
+        assert_eq!(
+            rig.storage
+                .get_turn("i-q2")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(1)
+        );
         rig.handle.shutdown().await;
     }
 
@@ -4743,8 +5184,13 @@ mod slice_b1 {
             .submit(
                 "p-queue-first",
                 message(
-                    &rig.tid, "first", DispatchMode::StartImmediately,
-                    DeliveryIntent::Auto, None, None, None,
+                    &rig.tid,
+                    "first",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
                 ),
             )
             .await;
@@ -4752,13 +5198,27 @@ mod slice_b1 {
         rig.provider.release_start();
         assert!(wait_status(&rig.storage, &first_id, TurnStatus::Running).await);
         insert_turn(
-            &rig.storage, &rig.tid, "q-q1", 2, TurnStatus::Queued,
-            Some(1), None, "q-q1", &[],
+            &rig.storage,
+            &rig.tid,
+            "q-q1",
+            2,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "q-q1",
+            &[],
         )
         .await;
         insert_turn(
-            &rig.storage, &rig.tid, "q-q2", 3, TurnStatus::Queued,
-            Some(2), None, "q-q2", &[],
+            &rig.storage,
+            &rig.tid,
+            "q-q2",
+            3,
+            TurnStatus::Queued,
+            Some(2),
+            None,
+            "q-q2",
+            &[],
         )
         .await;
         set_queue_held(&rig.storage, &rig.tid, true).await;
@@ -4779,7 +5239,15 @@ mod slice_b1 {
         assert!(result.queue_held);
         assert_eq!(result.turn.status, TurnStatus::Queued);
         assert_eq!(result.turn.queue_position, Some(1));
-        assert_eq!(rig.storage.get_turn("q-q2").await.expect("turn").expect("exists").queue_position, Some(2));
+        assert_eq!(
+            rig.storage
+                .get_turn("q-q2")
+                .await
+                .expect("turn")
+                .expect("exists")
+                .queue_position,
+            Some(2)
+        );
         rig.handle.shutdown().await;
     }
 
@@ -4852,7 +5320,9 @@ mod slice_b1 {
             request_id: &str,
             decision: ApprovalDecision,
         ) -> Result<(), AdapterError> {
-            self.inner.respond_approval(handle, request_id, decision).await
+            self.inner
+                .respond_approval(handle, request_id, decision)
+                .await
         }
         async fn respond_user_input(
             &self,
@@ -4860,14 +5330,18 @@ mod slice_b1 {
             request_id: &str,
             answers: UserInputAnswers,
         ) -> Result<(), AdapterError> {
-            self.inner.respond_user_input(handle, request_id, answers).await
+            self.inner
+                .respond_user_input(handle, request_id, answers)
+                .await
         }
         async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
             self.inner.fork_session(session_id).await
         }
         async fn rewind(&self, _session_id: &str, _num_turns: u64) -> Result<(), AdapterError> {
             match self.failure {
-                RewindFailure::Unsupported => Err(AdapterError::Unsupported("no rewind".to_owned())),
+                RewindFailure::Unsupported => {
+                    Err(AdapterError::Unsupported("no rewind".to_owned()))
+                }
                 RewindFailure::RuntimeError => Err(AdapterError::Io("rewind failed".to_owned())),
             }
         }
@@ -4970,6 +5444,8 @@ mod slice_b1 {
         }
     }
 
+    // Test fixture mirrors the persisted checkpoint columns; bundling them would churn many call sites.
+    #[allow(clippy::too_many_arguments)]
     async fn b2_seed_checkpoint(
         storage: &Storage,
         id: &str,
@@ -5053,13 +5529,12 @@ mod slice_b1 {
     }
 
     async fn b2_outbox_rows(storage: &Storage, effect_type: &str) -> Vec<(String, Option<String>)> {
-        let rows = sqlx::query(
-            "SELECT effect_id, dedupe_key FROM outbox_effects WHERE effect_type = ?",
-        )
-        .bind(effect_type)
-        .fetch_all(storage.write_pool())
-        .await
-        .expect("outbox rows");
+        let rows =
+            sqlx::query("SELECT effect_id, dedupe_key FROM outbox_effects WHERE effect_type = ?")
+                .bind(effect_type)
+                .fetch_all(storage.write_pool())
+                .await
+                .expect("outbox rows");
         rows.into_iter()
             .map(|row| {
                 (
@@ -5194,7 +5669,10 @@ mod slice_b1 {
             )
             .await;
         assert_eq!(response.status, CommandStatus::Accepted);
-        let turn_id = response.data["turn_id"].as_str().expect("turn id").to_owned();
+        let turn_id = response.data["turn_id"]
+            .as_str()
+            .expect("turn id")
+            .to_owned();
         assert!(wait_status(&rig.storage, &turn_id, TurnStatus::Completed).await);
         b2_drive_outbox(&rig.handle, 6).await;
 
@@ -5368,15 +5846,44 @@ mod slice_b1 {
             ]
         );
         for id in ["b2-gc-cp-52", "b2-gc-cp-53", "b2-gc-cp-54", "b2-gc-pr-old"] {
-            assert!(rig.storage.get_checkpoint(id).await.expect("lookup").is_none());
+            assert!(
+                rig.storage
+                    .get_checkpoint(id)
+                    .await
+                    .expect("lookup")
+                    .is_none()
+            );
         }
-        assert!(rig.storage.get_checkpoint("b2-gc-pr-new").await.expect("lookup").is_some());
-        assert!(rig.storage.get_checkpoint("b2-gc-busy-1").await.expect("lookup").is_some());
-        assert!(rig.storage.get_checkpoint("b2-gc-busy-2").await.expect("lookup").is_some());
+        assert!(
+            rig.storage
+                .get_checkpoint("b2-gc-pr-new")
+                .await
+                .expect("lookup")
+                .is_some()
+        );
+        assert!(
+            rig.storage
+                .get_checkpoint("b2-gc-busy-1")
+                .await
+                .expect("lookup")
+                .is_some()
+        );
+        assert!(
+            rig.storage
+                .get_checkpoint("b2-gc-busy-2")
+                .await
+                .expect("lookup")
+                .is_some()
+        );
         for index in 52..55 {
             let turn_id = format!("b2-gc-turn-{index}");
             assert_eq!(
-                rig.storage.get_turn(&turn_id).await.expect("turn").expect("exists").checkpoint_id,
+                rig.storage
+                    .get_turn(&turn_id)
+                    .await
+                    .expect("turn")
+                    .expect("exists")
+                    .checkpoint_id,
                 None
             );
         }
@@ -5611,7 +6118,10 @@ mod slice_b1 {
                 serde_json::from_value(response.data).expect("restore result");
             assert_eq!(result.rolled_back_turn_ids, vec![format!("{target}-later")]);
         }
-        assert!(rig.ports.b2_calls().restored.is_empty(), "conversation-only never touches disk");
+        assert!(
+            rig.ports.b2_calls().restored.is_empty(),
+            "conversation-only never touches disk"
+        );
         rig.handle.shutdown().await;
     }
 
@@ -5936,7 +6446,10 @@ mod slice_b1 {
         assert_eq!(pre.turn_id, "b2-restore-1");
         assert_eq!(pre.captured_max_turn_ordinal, Some(3));
         assert_eq!(rig.ports.b2_calls().restored.len(), 1);
-        assert_eq!(rig.provider.rewind_calls(), vec![("b2-session".to_owned(), 2)]);
+        assert_eq!(
+            rig.provider.rewind_calls(),
+            vec![("b2-session".to_owned(), 2)]
+        );
         let envelope = recv_event(&mut subscription.rx, |event| {
             matches!(&event.event, ServerEvent::CheckpointRestored { .. })
         })
@@ -6004,7 +6517,12 @@ mod slice_b1 {
                 .await;
             assert_eq!(response.status, CommandStatus::Accepted);
             assert_eq!(
-                rig.storage.get_thread(thread).await.expect("thread").expect("exists").provider_session_id,
+                rig.storage
+                    .get_thread(thread)
+                    .await
+                    .expect("thread")
+                    .expect("exists")
+                    .provider_session_id,
                 None
             );
             let saw_warning = {
@@ -6265,7 +6783,10 @@ mod slice_b1 {
         let result: CheckpointUndoResult =
             serde_json::from_value(response.data).expect("undo result");
         assert_eq!(result.thread_id, thread);
-        assert_eq!(result.restored_pre_rollback_checkpoint_id, "b2-undo-ok-pr-older");
+        assert_eq!(
+            result.restored_pre_rollback_checkpoint_id,
+            "b2-undo-ok-pr-older"
+        );
         assert_eq!(result.restored_turn_ids, vec!["b2-undo-ok-3".to_owned()]);
         assert!(
             rig.storage
@@ -6296,7 +6817,12 @@ mod slice_b1 {
         assert_eq!(third.rolled_back_at, None);
         assert_eq!(third.rolled_back_by_checkpoint_id, None);
         assert_eq!(
-            rig.storage.get_thread(thread).await.expect("thread").expect("exists").provider_session_id,
+            rig.storage
+                .get_thread(thread)
+                .await
+                .expect("thread")
+                .expect("exists")
+                .provider_session_id,
             None
         );
         let envelope = recv_event(&mut subscription.rx, |event| {
@@ -6376,9 +6902,7 @@ mod slice_b1 {
             self.calls.lock().unwrap().spawned.push(request);
             match *self.outcome.lock().unwrap() {
                 B3SpawnOutcome::Success => Ok(self.session.lock().unwrap().clone()),
-                B3SpawnOutcome::Quota => {
-                    Err(PortError::new(ErrorCode::QuotaExceeded, "b3 quota"))
-                }
+                B3SpawnOutcome::Quota => Err(PortError::new(ErrorCode::QuotaExceeded, "b3 quota")),
                 B3SpawnOutcome::System => {
                     Err(PortError::new(ErrorCode::Internal, "b3 spawn failure"))
                 }
@@ -6386,7 +6910,11 @@ mod slice_b1 {
         }
 
         async fn close_session(&self, session_id: &str) -> Result<(), PortError> {
-            self.calls.lock().unwrap().closed.push(session_id.to_owned());
+            self.calls
+                .lock()
+                .unwrap()
+                .closed
+                .push(session_id.to_owned());
             Ok(())
         }
 
@@ -6558,7 +7086,8 @@ mod slice_b1 {
         matches: impl Fn(&EventEnvelope) -> bool,
     ) {
         for _ in 0..20 {
-            if let Ok(Ok(envelope)) = tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
+            if let Ok(Ok(envelope)) =
+                tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
             {
                 assert!(!matches(&envelope), "unexpected b3 event: {envelope:?}");
             }
@@ -6576,14 +7105,24 @@ mod slice_b1 {
             .clone()
     }
 
-    async fn b3_pending_approval(rig: &B3Rig, ws: &str, action: &str, thread: Option<&str>) -> String {
+    async fn b3_pending_approval(
+        rig: &B3Rig,
+        ws: &str,
+        action: &str,
+        thread: Option<&str>,
+    ) -> String {
         let id = format!("b3-run-{}", b3_ws_id());
-        let response = rig.submit(&id, rig.quick_run(&id, ws, thread, action)).await;
+        let response = rig
+            .submit(&id, rig.quick_run(&id, ws, thread, action))
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
         let result: QuickActionRunResult =
             serde_json::from_value(response.data).expect("b3 run result");
         match result {
-            QuickActionRunResult::ApprovalRequired { workspace_id, approval } => {
+            QuickActionRunResult::ApprovalRequired {
+                workspace_id,
+                approval,
+            } => {
                 assert_eq!(workspace_id, ws);
                 approval.approval_id
             }
@@ -6614,14 +7153,19 @@ mod slice_b1 {
             &b3_toml("quick_actions", "fmt", "echo", &["ok"], "."),
         );
         assert_code(
-            &rig.submit("b3-q-missing", rig.quick_run("b3-q-missing", "ws-missing", None, "fmt")).await,
+            &rig.submit(
+                "b3-q-missing",
+                rig.quick_run("b3-q-missing", "ws-missing", None, "fmt"),
+            )
+            .await,
             ErrorCode::NotFound,
         );
         assert_code(
             &rig.submit(
                 "b3-q-foreign",
                 rig.quick_run("b3-q-foreign", &foreign_ws, None, "fmt"),
-            ).await,
+            )
+            .await,
             ErrorCode::ValidationFailed,
         );
         set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Archived).await;
@@ -6629,36 +7173,54 @@ mod slice_b1 {
             &rig.submit(
                 "b3-q-inactive",
                 rig.quick_run("b3-q-inactive", &rig.wt_ws, None, "fmt"),
-            ).await,
+            )
+            .await,
             ErrorCode::InvalidState,
         );
         set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Active).await;
         assert_code(
-            &rig.submit("b3-q-unknown", rig.quick_run("b3-q-unknown", &rig.wt_ws, None, "nope")).await,
+            &rig.submit(
+                "b3-q-unknown",
+                rig.quick_run("b3-q-unknown", &rig.wt_ws, None, "nope"),
+            )
+            .await,
             ErrorCode::NotFound,
         );
         assert_code(
             &rig.submit(
                 "b3-q-thread-missing",
-                rig.quick_run("b3-q-thread-missing", &rig.wt_ws, Some("thread-missing"), "fmt"),
-            ).await,
+                rig.quick_run(
+                    "b3-q-thread-missing",
+                    &rig.wt_ws,
+                    Some("thread-missing"),
+                    "fmt",
+                ),
+            )
+            .await,
             ErrorCode::NotFound,
         );
         add_thread(&rig.storage, &rig.pid, &rig.main_ws, "b3-foreign-thread").await;
         assert_code(
             &rig.submit(
                 "b3-q-thread-foreign",
-                rig.quick_run("b3-q-thread-foreign", &rig.wt_ws, Some("b3-foreign-thread"), "fmt"),
-            ).await,
+                rig.quick_run(
+                    "b3-q-thread-foreign",
+                    &rig.wt_ws,
+                    Some("b3-foreign-thread"),
+                    "fmt",
+                ),
+            )
+            .await,
             ErrorCode::ValidationFailed,
         );
         assert!(rig.quick.calls().spawned.is_empty());
-        assert!(rig
-            .storage
-            .list_pending_action_approvals(&rig.wt_ws)
-            .await
-            .expect("pending")
-            .is_empty());
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.wt_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
         rig.handle.shutdown().await;
     }
 
@@ -6671,7 +7233,8 @@ mod slice_b1 {
             &rig.submit(
                 "b3-q-bad-toml",
                 rig.quick_run("b3-q-bad-toml", &rig.wt_ws, Some(&rig.tid), "fmt"),
-            ).await,
+            )
+            .await,
             ErrorCode::ValidationFailed,
         );
         write_b3_config(
@@ -6682,7 +7245,8 @@ mod slice_b1 {
             &rig.submit(
                 "b3-q-bad-cwd",
                 rig.quick_run("b3-q-bad-cwd", &rig.wt_ws, Some(&rig.tid), "fmt"),
-            ).await,
+            )
+            .await,
             ErrorCode::ValidationFailed,
         );
         write_b3_config(
@@ -6693,16 +7257,18 @@ mod slice_b1 {
             &rig.submit(
                 "b3-q-abs-cwd",
                 rig.quick_run("b3-q-abs-cwd", &rig.wt_ws, Some(&rig.tid), "fmt"),
-            ).await,
+            )
+            .await,
             ErrorCode::ValidationFailed,
         );
         assert!(rig.quick.calls().spawned.is_empty());
-        assert!(rig
-            .storage
-            .list_pending_action_approvals(&rig.wt_ws)
-            .await
-            .expect("pending")
-            .is_empty());
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.wt_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
         rig.handle.shutdown().await;
     }
 
@@ -6723,10 +7289,12 @@ mod slice_b1 {
             .open_subscription(&rig.storage, &rig.tid, 0)
             .await
             .expect("b3 subscribe");
-        let response = rig.submit(
-            "b3-q-trusted",
-            rig.quick_run("b3-q-trusted", &rig.wt_ws, Some(&rig.tid), "fmt"),
-        ).await;
+        let response = rig
+            .submit(
+                "b3-q-trusted",
+                rig.quick_run("b3-q-trusted", &rig.wt_ws, Some(&rig.tid), "fmt"),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
         let result: QuickActionRunResult =
             serde_json::from_value(response.data).expect("b3 run result");
@@ -6742,14 +7310,17 @@ mod slice_b1 {
             matches!(&event.event, ServerEvent::QuickActionsUpdated { .. })
         })
         .await;
-        assert!(matches!(&envelope.event, ServerEvent::QuickActionsUpdated { workspace_id }
-            if workspace_id == &rig.wt_ws));
-        assert!(rig
-            .storage
-            .list_pending_action_approvals(&rig.wt_ws)
-            .await
-            .expect("pending")
-            .is_empty());
+        assert!(
+            matches!(&envelope.event, ServerEvent::QuickActionsUpdated { workspace_id }
+            if workspace_id == &rig.wt_ws)
+        );
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.wt_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
         rig.handle.shutdown().await;
     }
 
@@ -6775,7 +7346,8 @@ mod slice_b1 {
             &rig.submit(
                 "b3-q-quota",
                 rig.quick_run("b3-q-quota", &rig.wt_ws, Some(&rig.tid), "fmt"),
-            ).await,
+            )
+            .await,
             ErrorCode::QuotaExceeded,
         );
         b3_no_event(&mut subscription.rx, |event| {
@@ -6801,15 +7373,20 @@ mod slice_b1 {
             .open_subscription(&rig.storage, &rig.tid, 0)
             .await
             .expect("b3 subscribe");
-        let response = rig.submit(
-            "b3-q-untrusted",
-            rig.quick_run("b3-q-untrusted", &rig.wt_ws, Some(&rig.tid), "fmt"),
-        ).await;
+        let response = rig
+            .submit(
+                "b3-q-untrusted",
+                rig.quick_run("b3-q-untrusted", &rig.wt_ws, Some(&rig.tid), "fmt"),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
         let result: QuickActionRunResult =
             serde_json::from_value(response.data).expect("b3 run result");
         let approval_id = match result {
-            QuickActionRunResult::ApprovalRequired { workspace_id, approval } => {
+            QuickActionRunResult::ApprovalRequired {
+                workspace_id,
+                approval,
+            } => {
                 assert_eq!(workspace_id, rig.wt_ws);
                 assert_eq!(approval.thread_id.as_deref(), Some(rig.tid.as_str()));
                 assert_eq!(approval.status, ActionApprovalStatus::Pending);
@@ -6817,11 +7394,17 @@ mod slice_b1 {
             }
             other => panic!("expected approval_required, got {other:?}"),
         };
-        let row = rig.approval(&approval_id).await.expect("persisted approval");
+        let row = rig
+            .approval(&approval_id)
+            .await
+            .expect("persisted approval");
         assert_eq!(row.workspace_id, rig.wt_ws);
         assert_eq!(row.thread_id.as_deref(), Some(rig.tid.as_str()));
         assert_eq!(row.action_id, "fmt");
-        assert_eq!(row.command_sha256, canonical_sha256("fmt", std::slice::from_ref(&command)));
+        assert_eq!(
+            row.command_sha256,
+            canonical_sha256("fmt", std::slice::from_ref(&command))
+        );
         assert_eq!(
             serde_json::from_str::<Vec<QuickActionCommand>>(&row.canonical_commands_json)
                 .expect("snapshot json"),
@@ -6832,8 +7415,10 @@ mod slice_b1 {
             matches!(&event.event, ServerEvent::ActionApprovalRequested { .. })
         })
         .await;
-        assert!(matches!(&envelope.event, ServerEvent::ActionApprovalRequested { approval, .. }
-            if approval.approval_id == approval_id));
+        assert!(
+            matches!(&envelope.event, ServerEvent::ActionApprovalRequested { approval, .. }
+            if approval.approval_id == approval_id)
+        );
         rig.handle.shutdown().await;
     }
 
@@ -6847,36 +7432,58 @@ mod slice_b1 {
         );
         let approval_id = b3_pending_approval(&rig, &rig.wt_ws, "fmt", Some(&rig.tid)).await;
         assert_code(
-            &rig.submit("b3-r-missing", rig.respond("b3-r-missing", "no-such", ActionApprovalOutcome::AllowOnce)).await,
+            &rig.submit(
+                "b3-r-missing",
+                rig.respond("b3-r-missing", "no-such", ActionApprovalOutcome::AllowOnce),
+            )
+            .await,
             ErrorCode::NotFound,
         );
-        let first = rig.submit(
-            "b3-r-once",
-            rig.respond("b3-r-once", &approval_id, ActionApprovalOutcome::AllowOnce),
-        ).await;
+        let first = rig
+            .submit(
+                "b3-r-once",
+                rig.respond("b3-r-once", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await;
         assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
-        let again = rig.submit(
-            "b3-r-once",
-            rig.respond("b3-r-once", &approval_id, ActionApprovalOutcome::AllowOnce),
-        ).await;
+        let again = rig
+            .submit(
+                "b3-r-once",
+                rig.respond("b3-r-once", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await;
         assert_eq!(again.status, CommandStatus::AlreadyAccepted);
         assert_eq!(again.data, first.data);
         assert_code(
-            &rig.submit("b3-r-new", rig.respond("b3-r-new", &approval_id, ActionApprovalOutcome::AllowOnce)).await,
+            &rig.submit(
+                "b3-r-new",
+                rig.respond("b3-r-new", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await,
             ErrorCode::ApprovalAlreadyResolved,
         );
         add_approval(&rig.storage, "b3-cancelled", &rig.pid, &rig.wt_ws).await;
-        let clean = rig.submit(
-            "b3-clean",
-            Command::WorkspaceClean {
-                project_id: rig.pid.clone(),
-                workspace_id: rig.wt_ws.clone(),
-                force: true,
-            },
-        ).await;
+        let clean = rig
+            .submit(
+                "b3-clean",
+                Command::WorkspaceClean {
+                    project_id: rig.pid.clone(),
+                    workspace_id: rig.wt_ws.clone(),
+                    force: true,
+                },
+            )
+            .await;
         assert_eq!(clean.status, CommandStatus::Accepted, "{clean:?}");
         assert_code(
-            &rig.submit("b3-r-cancelled", rig.respond("b3-r-cancelled", "b3-cancelled", ActionApprovalOutcome::AllowOnce)).await,
+            &rig.submit(
+                "b3-r-cancelled",
+                rig.respond(
+                    "b3-r-cancelled",
+                    "b3-cancelled",
+                    ActionApprovalOutcome::AllowOnce,
+                ),
+            )
+            .await,
             ErrorCode::ApprovalAlreadyResolved,
         );
         assert_eq!(rig.quick.calls().spawned.len(), 1);
@@ -6898,23 +7505,30 @@ mod slice_b1 {
             .open_subscription(&rig.storage, &rig.tid, 0)
             .await
             .expect("b3 subscribe");
-        let response = rig.submit(
-            "b3-r-denied",
-            rig.respond("b3-r-denied", &approval_id, ActionApprovalOutcome::Denied),
-        ).await;
+        let response = rig
+            .submit(
+                "b3-r-denied",
+                rig.respond("b3-r-denied", &approval_id, ActionApprovalOutcome::Denied),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
         let result: ActionApprovalRespondResult =
             serde_json::from_value(response.data).expect("b3 respond result");
         assert_eq!(result.pty_session_id, None);
         assert_eq!(result.approval.status, ActionApprovalStatus::Denied);
-        assert_eq!(rig.approval(&approval_id).await.expect("row").status, ActionApprovalStatus::Denied);
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Denied
+        );
         assert!(rig.quick.calls().spawned.is_empty());
         let envelope = recv_event(&mut subscription.rx, |event| {
             matches!(&event.event, ServerEvent::ActionApprovalResolved { .. })
         })
         .await;
-        assert!(matches!(&envelope.event, ServerEvent::ActionApprovalResolved { pty_session_id, .. }
-            if pty_session_id.is_none()));
+        assert!(
+            matches!(&envelope.event, ServerEvent::ActionApprovalResolved { pty_session_id, .. }
+            if pty_session_id.is_none())
+        );
         rig.handle.shutdown().await;
     }
 
@@ -6935,10 +7549,21 @@ mod slice_b1 {
             .expect("b3 subscribe");
         set_workspace_status(&rig.storage, &rig.wt_ws, WorkspaceStatus::Archived).await;
         assert_code(
-            &rig.submit("b3-r-archived", rig.respond("b3-r-archived", &approval_id, ActionApprovalOutcome::AllowOnce)).await,
+            &rig.submit(
+                "b3-r-archived",
+                rig.respond(
+                    "b3-r-archived",
+                    &approval_id,
+                    ActionApprovalOutcome::AllowOnce,
+                ),
+            )
+            .await,
             ErrorCode::InvalidState,
         );
-        assert_eq!(rig.approval(&approval_id).await.expect("row").status, ActionApprovalStatus::Pending);
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Pending
+        );
         assert!(rig.quick.calls().spawned.is_empty());
         assert!(!rig.trust_path.exists());
         b3_no_event(&mut subscription.rx, |event| {
@@ -6974,10 +7599,21 @@ mod slice_b1 {
         std::fs::remove_file(&link).expect("remove symlink");
         symlink(&outside, &link).expect("escaped symlink");
         assert_code(
-            &rig.submit("b3-r-symlink", rig.respond("b3-r-symlink", &approval_id, ActionApprovalOutcome::TrustAlways)).await,
+            &rig.submit(
+                "b3-r-symlink",
+                rig.respond(
+                    "b3-r-symlink",
+                    &approval_id,
+                    ActionApprovalOutcome::TrustAlways,
+                ),
+            )
+            .await,
             ErrorCode::ValidationFailed,
         );
-        assert_eq!(rig.approval(&approval_id).await.expect("row").status, ActionApprovalStatus::Pending);
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Pending
+        );
         assert!(rig.quick.calls().spawned.is_empty());
         assert!(!rig.trust_path.exists());
         b3_no_event(&mut subscription.rx, |event| {
@@ -7004,10 +7640,17 @@ mod slice_b1 {
             .await
             .expect("b3 subscribe");
         assert_code(
-            &rig.submit("b3-r-quota", rig.respond("b3-r-quota", &approval_id, ActionApprovalOutcome::AllowOnce)).await,
+            &rig.submit(
+                "b3-r-quota",
+                rig.respond("b3-r-quota", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await,
             ErrorCode::QuotaExceeded,
         );
-        assert_eq!(rig.approval(&approval_id).await.expect("row").status, ActionApprovalStatus::Pending);
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Pending
+        );
         assert!(!rig.trust_path.exists());
         b3_no_event(&mut subscription.rx, |event| {
             matches!(&event.event, ServerEvent::ActionApprovalResolved { .. })
@@ -7015,10 +7658,17 @@ mod slice_b1 {
         .await;
         rig.quick.set_outcome(B3SpawnOutcome::System);
         assert_code(
-            &rig.submit("b3-r-os", rig.respond("b3-r-os", &approval_id, ActionApprovalOutcome::AllowOnce)).await,
+            &rig.submit(
+                "b3-r-os",
+                rig.respond("b3-r-os", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await,
             ErrorCode::Internal,
         );
-        assert_eq!(rig.approval(&approval_id).await.expect("row").status, ActionApprovalStatus::Pending);
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::Pending
+        );
         assert!(!rig.trust_path.exists());
         b3_no_event(&mut subscription.rx, |event| {
             matches!(&event.event, ServerEvent::ActionApprovalResolved { .. })
@@ -7041,15 +7691,20 @@ mod slice_b1 {
             &rig.worktree_root,
             &b3_toml("quick_actions", "fmt", "echo", &["TAMPERED"], "."),
         );
-        let response = rig.submit(
-            "b3-r-allow",
-            rig.respond("b3-r-allow", &approval_id, ActionApprovalOutcome::AllowOnce),
-        ).await;
+        let response = rig
+            .submit(
+                "b3-r-allow",
+                rig.respond("b3-r-allow", &approval_id, ActionApprovalOutcome::AllowOnce),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
         let result: ActionApprovalRespondResult =
             serde_json::from_value(response.data).expect("b3 respond result");
         assert_eq!(result.pty_session_id.as_deref(), Some("pty-b3-1"));
-        assert_eq!(rig.approval(&approval_id).await.expect("row").status, ActionApprovalStatus::AllowedOnce);
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::AllowedOnce
+        );
         let spawned = rig.quick.calls().spawned;
         assert_eq!(spawned.len(), 1);
         assert_eq!(spawned[0].commands, vec![command]);
@@ -7068,19 +7723,31 @@ mod slice_b1 {
         );
         rig.seed_trust(&rig.project_root, "fmt", "old-hash");
         let approval_id = b3_pending_approval(&rig, &rig.wt_ws, "fmt", Some(&rig.tid)).await;
-        let response = rig.submit(
-            "b3-r-trust",
-            rig.respond("b3-r-trust", &approval_id, ActionApprovalOutcome::TrustAlways),
-        ).await;
+        let response = rig
+            .submit(
+                "b3-r-trust",
+                rig.respond(
+                    "b3-r-trust",
+                    &approval_id,
+                    ActionApprovalOutcome::TrustAlways,
+                ),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
         let result: ActionApprovalRespondResult =
             serde_json::from_value(response.data).expect("b3 respond result");
         assert_eq!(result.pty_session_id.as_deref(), Some("pty-b3-1"));
-        assert_eq!(rig.approval(&approval_id).await.expect("row").status, ActionApprovalStatus::TrustedAlways);
+        assert_eq!(
+            rig.approval(&approval_id).await.expect("row").status,
+            ActionApprovalStatus::TrustedAlways
+        );
         let sha = canonical_sha256("fmt", std::slice::from_ref(&command));
         let contents = std::fs::read_to_string(&rig.trust_path).expect("trust file");
         assert!(contents.contains(&sha), "new digest persisted: {contents}");
-        assert!(!contents.contains("old-hash"), "old digest overwritten: {contents}");
+        assert!(
+            !contents.contains("old-hash"),
+            "old digest overwritten: {contents}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -7108,10 +7775,16 @@ mod slice_b1 {
             .open_subscription(&rig.storage, &rig.tid, 0)
             .await
             .expect("b3 subscribe");
-        let response = rig.submit(
-            "b3-r-trust-fail",
-            rig.respond("b3-r-trust-fail", "b3-trust-fail", ActionApprovalOutcome::TrustAlways),
-        ).await;
+        let response = rig
+            .submit(
+                "b3-r-trust-fail",
+                rig.respond(
+                    "b3-r-trust-fail",
+                    "b3-trust-fail",
+                    ActionApprovalOutcome::TrustAlways,
+                ),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Rejected, "{response:?}");
         assert_eq!(
             rig.approval("b3-trust-fail").await.expect("row").status,
@@ -7142,13 +7815,15 @@ mod slice_b1 {
             .expect("cancel approval");
 
         async fn ids(rig: &B3Rig, thread: &str) -> Vec<String> {
-            let response = rig.submit(
-                "b3-subscribe",
-                Command::ThreadSubscribe(ThreadSubscribeParams {
-                    thread_id: thread.to_owned(),
-                    last_seq: 0,
-                }),
-            ).await;
+            let response = rig
+                .submit(
+                    "b3-subscribe",
+                    Command::ThreadSubscribe(ThreadSubscribeParams {
+                        thread_id: thread.to_owned(),
+                        last_seq: 0,
+                    }),
+                )
+                .await;
             assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
             let result: ThreadSubscribeResult =
                 serde_json::from_value(response.data).expect("subscribe result");
@@ -7160,7 +7835,10 @@ mod slice_b1 {
         }
 
         assert_eq!(ids(&rig, &rig.tid).await, vec!["b3-wt-pending".to_owned()]);
-        assert_eq!(ids(&rig, main_thread).await, vec!["b3-main-pending".to_owned()]);
+        assert_eq!(
+            ids(&rig, main_thread).await,
+            vec!["b3-main-pending".to_owned()]
+        );
         rig.handle.shutdown().await;
     }
 
@@ -7183,7 +7861,9 @@ mod slice_b1 {
             .await
             .expect("workspaces")
             .into_iter()
-            .find(|workspace| workspace.kind == WorkspaceKind::Worktree && workspace.workspace_id != rig.wt_ws)
+            .find(|workspace| {
+                workspace.kind == WorkspaceKind::Worktree && workspace.workspace_id != rig.wt_ws
+            })
             .expect("newly created worktree workspace")
             .workspace_id
     }
@@ -7196,21 +7876,28 @@ mod slice_b1 {
             &rig.project_root,
             &b3_toml("setup_actions", "setup", "echo", &["setup"], "."),
         );
-        let response = rig.submit("b3-create-main", b3_thread_create("b3-create-main", &rig.pid, Some(WorkspaceMode::Main))).await;
+        let response = rig
+            .submit(
+                "b3-create-main",
+                b3_thread_create("b3-create-main", &rig.pid, Some(WorkspaceMode::Main)),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
         assert!(rig.quick.calls().spawned.is_empty());
-        assert!(rig
-            .storage
-            .list_pending_action_approvals(&rig.main_ws)
-            .await
-            .expect("pending")
-            .is_empty());
-        assert!(rig
-            .storage
-            .list_pending_action_approvals(&rig.wt_ws)
-            .await
-            .expect("pending")
-            .is_empty());
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.main_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&rig.wt_ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
         rig.handle.shutdown().await;
     }
 
@@ -7225,15 +7912,23 @@ mod slice_b1 {
         );
         let sha = canonical_sha256("setup", std::slice::from_ref(&command));
         rig.seed_trust(&rig.project_root, "setup", &sha);
-        let response = rig.submit("b3-create-wt", b3_thread_create("b3-create-wt", &rig.pid, Some(WorkspaceMode::Worktree))).await;
+        let response = rig
+            .submit(
+                "b3-create-wt",
+                b3_thread_create("b3-create-wt", &rig.pid, Some(WorkspaceMode::Worktree)),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
-        let thread_id = response.data["thread_id"].as_str().expect("thread id").to_owned();
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
         let ws = b3_new_worktree_ws(&rig).await;
         let spawned = rig.quick.calls().spawned;
         assert_eq!(spawned.len(), 1);
         assert_eq!(spawned[0].workspace_id, ws);
         assert_eq!(spawned[0].commands, vec![command]);
-        let mut subscription = rig
+        let subscription = rig
             .handle
             .bus()
             .open_subscription(&rig.storage, &thread_id, 0)
@@ -7242,8 +7937,10 @@ mod slice_b1 {
         let envelope = b3_replay_event(&subscription.replay, |event| {
             matches!(&event.event, ServerEvent::QuickActionsUpdated { .. })
         });
-        assert!(matches!(&envelope.event, ServerEvent::QuickActionsUpdated { workspace_id }
-            if workspace_id == &ws));
+        assert!(
+            matches!(&envelope.event, ServerEvent::QuickActionsUpdated { workspace_id }
+            if workspace_id == &ws)
+        );
         rig.handle.shutdown().await;
     }
 
@@ -7256,12 +7953,24 @@ mod slice_b1 {
             &rig.project_root.join("worktree"),
             &b3_toml("setup_actions", "setup", "echo", &["setup"], "."),
         );
-        rig.seed_trust(&rig.project_root, "setup", &canonical_sha256("setup", std::slice::from_ref(&command)));
+        rig.seed_trust(
+            &rig.project_root,
+            "setup",
+            &canonical_sha256("setup", std::slice::from_ref(&command)),
+        );
         rig.quick.set_outcome(B3SpawnOutcome::Quota);
-        let response = rig.submit("b3-create-fail", b3_thread_create("b3-create-fail", &rig.pid, Some(WorkspaceMode::Worktree))).await;
+        let response = rig
+            .submit(
+                "b3-create-fail",
+                b3_thread_create("b3-create-fail", &rig.pid, Some(WorkspaceMode::Worktree)),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
-        let thread_id = response.data["thread_id"].as_str().expect("thread id").to_owned();
-        let mut subscription = rig
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let subscription = rig
             .handle
             .bus()
             .open_subscription(&rig.storage, &thread_id, 0)
@@ -7287,15 +7996,31 @@ mod slice_b1 {
             &rig.project_root.join("worktree"),
             &b3_toml("setup_actions", "setup", "echo", &["setup"], "."),
         );
-        let response = rig.submit("b3-create-untrusted", b3_thread_create("b3-create-untrusted", &rig.pid, Some(WorkspaceMode::Worktree))).await;
+        let response = rig
+            .submit(
+                "b3-create-untrusted",
+                b3_thread_create(
+                    "b3-create-untrusted",
+                    &rig.pid,
+                    Some(WorkspaceMode::Worktree),
+                ),
+            )
+            .await;
         assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
-        let thread_id = response.data["thread_id"].as_str().expect("thread id").to_owned();
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
         let ws = b3_new_worktree_ws(&rig).await;
-        let pending = rig.storage.list_pending_action_approvals(&ws).await.expect("pending");
+        let pending = rig
+            .storage
+            .list_pending_action_approvals(&ws)
+            .await
+            .expect("pending");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].action_id, "setup");
         assert!(rig.quick.calls().spawned.is_empty());
-        let mut subscription = rig
+        let subscription = rig
             .handle
             .bus()
             .open_subscription(&rig.storage, &thread_id, 0)
@@ -7304,8 +8029,10 @@ mod slice_b1 {
         let envelope = b3_replay_event(&subscription.replay, |event| {
             matches!(&event.event, ServerEvent::ActionApprovalRequested { .. })
         });
-        assert!(matches!(&envelope.event, ServerEvent::ActionApprovalRequested { approval, .. }
-            if approval.approval_id == pending[0].approval_id));
+        assert!(
+            matches!(&envelope.event, ServerEvent::ActionApprovalRequested { approval, .. }
+            if approval.approval_id == pending[0].approval_id)
+        );
         rig.handle.shutdown().await;
     }
 
@@ -7314,11 +8041,23 @@ mod slice_b1 {
     async fn b3_thread_create_malformed_or_bad_cwd_setup_actions_skipped() {
         let rig = B3Rig::new(None).await;
         write_b3_config(&rig.project_root.join("worktree"), "not = [valid toml");
-        let first = rig.submit("b3-create-bad-toml", b3_thread_create("b3-create-bad-toml", &rig.pid, Some(WorkspaceMode::Worktree))).await;
+        let first = rig
+            .submit(
+                "b3-create-bad-toml",
+                b3_thread_create(
+                    "b3-create-bad-toml",
+                    &rig.pid,
+                    Some(WorkspaceMode::Worktree),
+                ),
+            )
+            .await;
         assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
-        let thread_id = first.data["thread_id"].as_str().expect("thread id").to_owned();
+        let thread_id = first.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
         let ws = b3_new_worktree_ws(&rig).await;
-        let mut subscription = rig
+        let subscription = rig
             .handle
             .bus()
             .open_subscription(&rig.storage, &thread_id, 0)
@@ -7329,7 +8068,13 @@ mod slice_b1 {
                 if activity.kind == ActivityKind::System || activity.kind == ActivityKind::Error)
         });
         assert!(matches!(&envelope.event, ServerEvent::Activity { .. }));
-        assert!(rig.storage.list_pending_action_approvals(&ws).await.expect("pending").is_empty());
+        assert!(
+            rig.storage
+                .list_pending_action_approvals(&ws)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
         assert!(rig.quick.calls().spawned.is_empty());
 
         let rig2 = B3Rig::new(None).await;
@@ -7337,10 +8082,25 @@ mod slice_b1 {
             &rig2.project_root.join("worktree"),
             &b3_toml("setup_actions", "setup", "echo", &["bad"], "../outside"),
         );
-        let second = rig2.submit("b3-create-bad-cwd", b3_thread_create("b3-create-bad-cwd", &rig2.pid, Some(WorkspaceMode::Worktree))).await;
+        let second = rig2
+            .submit(
+                "b3-create-bad-cwd",
+                b3_thread_create(
+                    "b3-create-bad-cwd",
+                    &rig2.pid,
+                    Some(WorkspaceMode::Worktree),
+                ),
+            )
+            .await;
         assert_eq!(second.status, CommandStatus::Accepted, "{second:?}");
         let ws2 = b3_new_worktree_ws(&rig2).await;
-        assert!(rig2.storage.list_pending_action_approvals(&ws2).await.expect("pending").is_empty());
+        assert!(
+            rig2.storage
+                .list_pending_action_approvals(&ws2)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
         assert!(rig2.quick.calls().spawned.is_empty());
         rig.handle.shutdown().await;
         rig2.handle.shutdown().await;
@@ -7368,7 +8128,12 @@ mod slice_b1 {
             .workspace_id;
         add_approval(&storage, "b3-startup-pending", &pid, &ws).await;
         assert_eq!(
-            storage.get_action_approval("b3-startup-pending").await.expect("row").expect("exists").status,
+            storage
+                .get_action_approval("b3-startup-pending")
+                .await
+                .expect("row")
+                .expect("exists")
+                .status,
             ActionApprovalStatus::Pending
         );
         let blobs = BlobStore::new(dir.path().join("blobs"));
@@ -7392,7 +8157,12 @@ mod slice_b1 {
         .await
         .expect("b3 runtime");
         assert_eq!(
-            storage.get_action_approval("b3-startup-pending").await.expect("row").expect("exists").status,
+            storage
+                .get_action_approval("b3-startup-pending")
+                .await
+                .expect("row")
+                .expect("exists")
+                .status,
             ActionApprovalStatus::Cancelled
         );
         handle.shutdown().await;

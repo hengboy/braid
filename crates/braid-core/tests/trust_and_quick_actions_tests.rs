@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use braid_core::trust::{canonical_sha256, parse_workspace_config, validate_action_cwd, TrustStore};
+use braid_core::trust::{
+    TrustStore, canonical_sha256, parse_workspace_config, validate_action_cwd,
+};
 use braid_protocol::domain::{PermissionMode, QuickActionCommand, QuickActionTrustStatus};
 
 fn write_braid_config(root: &Path, contents: &str) -> PathBuf {
@@ -17,7 +19,12 @@ fn write_braid_config(root: &Path, contents: &str) -> PathBuf {
     path
 }
 
-fn action(command: &str, args: &[&str], cwd: &str, env: BTreeMap<String, String>) -> QuickActionCommand {
+fn action(
+    command: &str,
+    args: &[&str],
+    cwd: &str,
+    env: BTreeMap<String, String>,
+) -> QuickActionCommand {
     QuickActionCommand {
         action_id: "build".to_string(),
         command: command.to_string(),
@@ -53,11 +60,18 @@ RUSTFLAGS = "-D warnings"
         PermissionMode::Supervised,
         "full_access must be clamped to supervised"
     );
-    assert_eq!(parsed.actions.len(), 1, "the declared action must still be read");
+    assert_eq!(
+        parsed.actions.len(),
+        1,
+        "the declared action must still be read"
+    );
     assert_eq!(parsed.actions[0].action_id, "build");
     assert_eq!(parsed.actions[0].command, "cargo");
     assert!(
-        parsed.warnings.iter().any(|warning| !warning.message.is_empty()),
+        parsed
+            .warnings
+            .iter()
+            .any(|warning| !warning.message.is_empty()),
         "a privilege clamp must surface a TrustWarning"
     );
 }
@@ -116,7 +130,10 @@ fn action_cwd_must_be_relative_and_resolve_inside_the_workspace_root() {
     #[cfg(unix)]
     {
         let outside = tempfile::tempdir().expect("outside temp dir");
-        let outside_root = outside.path().canonicalize().expect("canonical outside root");
+        let outside_root = outside
+            .path()
+            .canonicalize()
+            .expect("canonical outside root");
         std::fs::create_dir_all(outside_root.join("nested")).expect("escaping target dir");
         std::os::unix::fs::symlink(outside_root.join("nested"), root.join("escape"))
             .expect("symlink escaping the workspace");
@@ -161,17 +178,24 @@ fn canonical_hash_ignores_env_key_order_but_tracks_every_command_byte() {
     ];
     for changed in variants {
         assert_ne!(
-            canonical_sha256("build", &[changed.clone()]),
+            canonical_sha256("build", std::slice::from_ref(&changed)),
             base,
             "changing any command byte, args, cwd or env value must change the digest"
         );
     }
     assert_ne!(
-        canonical_sha256("other", &[action("cargo", &["build"], ".", BTreeMap::new())]),
+        canonical_sha256(
+            "other",
+            &[action("cargo", &["build"], ".", BTreeMap::new())]
+        ),
         base,
         "the action id participates in the digest"
     );
-    assert_eq!(base.len(), 64, "the digest must be a full SHA-256 hex string");
+    assert_eq!(
+        base.len(),
+        64,
+        "the digest must be a full SHA-256 hex string"
+    );
 }
 
 // REQ-005 / AC-009
@@ -192,26 +216,36 @@ fn trust_store_tracks_hash_changes_and_retrust_overwrites_prior_hash() {
     );
     store.trust(&root, "build", &first).expect("record trust");
     assert_eq!(
-        store.status(&root, "build", &first).expect("trusted lookup"),
+        store
+            .status(&root, "build", &first)
+            .expect("trusted lookup"),
         QuickActionTrustStatus::Trusted
     );
     assert_eq!(
-        store.status(&root, "build", &second).expect("changed command"),
+        store
+            .status(&root, "build", &second)
+            .expect("changed command"),
         QuickActionTrustStatus::HashChanged
     );
     assert_eq!(
-        store.status(&other_root, "build", &first).expect("other project"),
+        store
+            .status(&other_root, "build", &first)
+            .expect("other project"),
         QuickActionTrustStatus::Untrusted,
         "trust is keyed by canonical project root as well"
     );
 
     store.trust(&root, "build", &second).expect("re-trust");
     assert_eq!(
-        store.status(&root, "build", &second).expect("new hash trusted"),
+        store
+            .status(&root, "build", &second)
+            .expect("new hash trusted"),
         QuickActionTrustStatus::Trusted
     );
     assert_eq!(
-        store.status(&root, "build", &first).expect("old hash invalidated"),
+        store
+            .status(&root, "build", &first)
+            .expect("old hash invalidated"),
         QuickActionTrustStatus::HashChanged,
         "re-trusting must overwrite the prior hash for the same (root, action)"
     );
@@ -224,7 +258,9 @@ fn trust_store_file_is_private_on_unix() {
     let root = dir.path().canonicalize().expect("canonical project root");
     let path = dir.path().join("trusted_actions.json");
     let store = TrustStore::new(&path);
-    store.trust(&root, "build", &"c".repeat(64)).expect("persist trust");
+    store
+        .trust(&root, "build", &"c".repeat(64))
+        .expect("persist trust");
 
     #[cfg(unix)]
     {

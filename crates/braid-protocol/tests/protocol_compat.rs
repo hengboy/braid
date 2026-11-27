@@ -15,7 +15,7 @@ use braid_protocol::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus,
     ActivityKind, AttachmentInfo, AttachmentsResponse, CheckpointKind, CheckpointRecord,
     CheckpointRestoreResult, CheckpointUndoResult, CheckpointsResponse, DiffFilePatch,
-    DiffFileSummary, PaginatedDiffResponse, PromoteDispatchOutcome, PromoteToSteerResult, Project,
+    DiffFileSummary, PaginatedDiffResponse, Project, PromoteDispatchOutcome, PromoteToSteerResult,
     PtyClientMessage, PtyCreateRequest, PtyServerMessage, PtySessionInfo, PtySessionStatus,
     PtySessionsResponse, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
     QuickActionSummary, QuickActionTrustStatus, QuickActionsResponse, RestoreMode,
@@ -607,7 +607,10 @@ fn thread_create_defaults_workspace_mode_and_round_trips_explicit_mode() {
 
     let explicit: ThreadCreateParams =
         serde_json::from_value(json!({ "workspace_mode": "worktree" })).unwrap();
-    assert!(matches!(explicit.workspace_mode, Some(WorkspaceMode::Worktree)));
+    assert!(matches!(
+        explicit.workspace_mode,
+        Some(WorkspaceMode::Worktree)
+    ));
     assert_eq!(
         serde_json::to_value(explicit).unwrap()["workspace_mode"],
         json!("worktree")
@@ -749,7 +752,10 @@ fn checkpoint_undo_result_round_trips_thread_and_restored_ids() {
 
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(value["thread_id"], json!("t-1"));
-    assert_eq!(value["restored_pre_rollback_checkpoint_id"], json!("cp-pre"));
+    assert_eq!(
+        value["restored_pre_rollback_checkpoint_id"],
+        json!("cp-pre")
+    );
     assert_eq!(value["restored_turn_ids"], json!(["u-2"]));
 }
 
@@ -839,7 +845,10 @@ fn quick_action_trust_enums_round_trip_known_values_and_unknown() {
 
     let changed: QuickActionTrustStatus = serde_json::from_value(json!("hash_changed")).unwrap();
     assert!(matches!(changed, QuickActionTrustStatus::HashChanged));
-    assert_eq!(serde_json::to_value(changed).unwrap(), json!("hash_changed"));
+    assert_eq!(
+        serde_json::to_value(changed).unwrap(),
+        json!("hash_changed")
+    );
 
     let unknown: QuickActionTrustStatus = serde_json::from_value(json!("vetted")).unwrap();
     assert!(matches!(unknown, QuickActionTrustStatus::Unknown));
@@ -977,7 +986,10 @@ fn quick_action_run_result_tags_started_approval_required_and_unknown() {
         "approval": { "approval_id": "ap-1" }
     }))
     .unwrap();
-    assert!(matches!(approval, QuickActionRunResult::ApprovalRequired { .. }));
+    assert!(matches!(
+        approval,
+        QuickActionRunResult::ApprovalRequired { .. }
+    ));
     let value = serde_json::to_value(&approval).unwrap();
     assert_eq!(value["outcome"], json!("approval_required"));
     assert_eq!(value["approval"]["approval_id"], json!("ap-1"));
@@ -1145,8 +1157,7 @@ fn diff_dtos_tolerate_missing_fields_and_unknown_extras() {
     assert_eq!(value["path"], json!("src/main.rs"));
     assert!(value.get("future").is_none());
 
-    let page: PaginatedDiffResponse =
-        serde_json::from_value(json!({ "future": true })).unwrap();
+    let page: PaginatedDiffResponse = serde_json::from_value(json!({ "future": true })).unwrap();
     let value = serde_json::to_value(&page).unwrap();
     assert!(value.is_object());
     assert!(value.get("future").is_none());

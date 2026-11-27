@@ -559,7 +559,10 @@ async fn desktop_l4_wiring_and_pty_aware_exit_guard() {
         None,
     )
     .await;
-    assert!(status.contains("200 OK"), "workspace listing: {status} {body}");
+    assert!(
+        status.contains("200 OK"),
+        "workspace listing: {status} {body}"
+    );
     let workspaces: serde_json::Value = serde_json::from_str(body.trim()).expect("workspaces json");
     let workspace_id = workspaces["workspaces"][0]["workspace_id"]
         .as_str()
@@ -584,13 +587,8 @@ async fn desktop_l4_wiring_and_pty_aware_exit_guard() {
     );
     assert!(!handle.runtime_is_shutdown());
 
-    let (status, body) = desktop_http(
-        &endpoint,
-        "DELETE",
-        &format!("/api/pty/{session_id}"),
-        None,
-    )
-    .await;
+    let (status, body) =
+        desktop_http(&endpoint, "DELETE", &format!("/api/pty/{session_id}"), None).await;
     assert!(status.contains("200 OK"), "close PTY: {status} {body}");
     assert_eq!(
         handle_exit_request(&handle, false, true).await,
