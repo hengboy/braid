@@ -12,6 +12,7 @@ import {
 import type {
   Activity,
   AttachmentInfo,
+  AuthTokenInfo,
   CheckpointRecord,
   CreateProjectRequest,
   EventEnvelope,
@@ -41,7 +42,13 @@ import {
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { HostHeader } from "../features/host-status/HostHeader";
-import { HostSwitcher, type HostSwitcherHost } from "../features/hosts";
+import {
+  GlobalApprovalInbox,
+  type HostApprovalItem,
+  HostSettingsDialog,
+  HostSwitcher,
+  type HostSwitcherHost,
+} from "../features/hosts";
 import { PairDialog } from "../features/pairing/PairDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import { ReviewDrawer } from "../features/review";
@@ -79,6 +86,11 @@ export type AppHttp = {
   listCheckpoints?: (threadId: string) => Promise<CheckpointRecord[]>;
   listPtySessions?: (workspaceId: string) => Promise<PtySessionInfo[]>;
   closePtySession?: (sessionId: string) => Promise<void>;
+  /** Paired device tokens the host reports for device settings. */
+  listTokens?: () => Promise<AuthTokenInfo[]>;
+  revokeToken?: (tokenId: string) => Promise<void>;
+  /** Redacted diagnostics export served as a downloadable artifact. */
+  downloadDiagnostics?: () => Promise<{ blob: Blob; filename: string }>;
 };
 
 /** Structural client contract the workbench drives. */
@@ -113,6 +125,15 @@ export type AppHostManager = {
   editHost?: (hostId: string) => void;
   toggleHost?: (hostId: string, enabled: boolean) => void;
   removeHost?: (hostId: string) => void;
+  /** Pending approvals across every pooled host, with their origin host. */
+  pendingApprovals?: () => HostApprovalItem[];
+  /** Routes one approval decision back to the host that reported it. */
+  respondApproval?: (
+    hostId: string,
+    threadId: string,
+    approvalId: string,
+    decision: "approve" | "reject",
+  ) => unknown;
 };
 
 export type AppProps = {
@@ -199,6 +220,19 @@ function placeholderWorkspace(thread: Thread, projectId: string): Workspace {
   };
 }
 
+/** Saves a host-produced artifact through a temporary object URL. */
+function saveBlob(blob: Blob, filename: string): void {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
 /**
  * Root workbench. It subscribes to the shared client store through
  * `useSyncExternalStore`, loads the REST projections through TanStack Query,
@@ -234,6 +268,7 @@ export function App({ client, manager }: AppProps) {
   }, [manager]);
   const managedHosts = manager ? manager.hosts() : [];
   const totalPendingApprovals = manager ? manager.totalPendingApprovals() : 0;
+  const pendingApprovals = manager?.pendingApprovals?.() ?? [];
 
   // The tray badge mirrors the aggregated pending approval count and clears
   // when nothing waits. A browser build has no tray to update.
@@ -264,6 +299,9 @@ export function App({ client, manager }: AppProps) {
   );
   const [paired, setPaired] = useState(false);
   const [layoutMeasured, setLayoutMeasured] = useState(false);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tokens, setTokens] = useState<AuthTokenInfo[]>([]);
 
   const selectedProjectId =
     explicitProjectId &&
@@ -676,6 +714,59 @@ export function App({ client, manager }: AppProps) {
     });
   };
 
+  const reloadTokens = () => {
+    const list = client.http.listTokens?.bind(client.http);
+    if (!list) {
+      return;
+    }
+    void list()
+      .then(setTokens)
+      .catch(() => {
+        // The list stays as it was when the host rejects the read.
+      });
+  };
+
+  const openSettings = () => {
+    setSettingsOpen(true);
+    reloadTokens();
+  };
+
+  const revokeToken = (tokenId: string) => {
+    const revoke = client.http.revokeToken?.bind(client.http);
+    if (!revoke) {
+      return;
+    }
+    void revoke(tokenId)
+      .then(reloadTokens)
+      .catch(() => {
+        // A failed revocation leaves the device row visible.
+      });
+  };
+
+  const exportDiagnostics = () => {
+    const download = client.http.downloadDiagnostics?.bind(client.http);
+    if (!download) {
+      return;
+    }
+    void download()
+      .then(({ blob, filename }) => saveBlob(blob, filename))
+      .catch(() => {
+        // The host reports a failed export; nothing is saved.
+      });
+  };
+
+  const respondToApproval = (
+    item: HostApprovalItem,
+    decision: "approve" | "reject",
+  ) => {
+    void manager?.respondApproval?.(
+      item.hostId,
+      item.approval.thread_id,
+      item.approval.approval_id,
+      decision,
+    );
+  };
+
   const uploadAttachment = client.http.uploadAttachment
     ? async (file: File) => {
         const threadId = selectedThread?.thread_id ?? "";
@@ -722,7 +813,25 @@ export function App({ client, manager }: AppProps) {
 
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
-      <HostHeader descriptor={descriptor} />
+      <HostHeader
+        descriptor={descriptor}
+        pendingApprovals={totalPendingApprovals}
+        onOpenApprovals={() => setApprovalsOpen((open) => !open)}
+        onOpenSettings={openSettings}
+      />
+      {approvalsOpen ? (
+        <div className="border-b border-border bg-surface-muted px-4 py-2">
+          <GlobalApprovalInbox
+            approvals={pendingApprovals}
+            onApprove={(item) => respondToApproval(item, "approve")}
+            onReject={(item) => respondToApproval(item, "reject")}
+            onJump={(item) => {
+              manager?.selectHost?.(item.hostId);
+              setApprovalsOpen(false);
+            }}
+          />
+        </div>
+      ) : null}
       {commandError ? (
         <div
           role="alert"
@@ -868,6 +977,13 @@ export function App({ client, manager }: AppProps) {
           </>
         ) : null}
       </Group>
+      <HostSettingsDialog
+        open={settingsOpen}
+        tokens={tokens}
+        onRevoke={revokeToken}
+        onExportDiagnostics={exportDiagnostics}
+        onClose={() => setSettingsOpen(false)}
+      />
       <PairDialog
         open={platformMode === "web" && !descriptor && !paired}
         onPair={pair}

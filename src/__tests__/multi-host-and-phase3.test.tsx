@@ -386,6 +386,90 @@ describe("multi-host and phase 3 workbench", () => {
     );
     expect(screen.queryByTestId("host-switcher")).not.toBeInTheDocument();
   });
+
+  it("app_settings_button_revokes_devices_and_exports_diagnostics", async () => {
+    const base = createFakeClient();
+    const listTokens = vi.fn(async () => [
+      token("token-1", "MacBook Pro"),
+      token("token-2", "iPhone"),
+    ]);
+    const revokeToken = vi.fn(async () => undefined);
+    const downloadDiagnostics = vi.fn(async () => ({
+      blob: new Blob(["diagnostics"]),
+      filename: "diagnostics.json",
+    }));
+    const client = {
+      ...base,
+      http: { ...base.http, listTokens, revokeToken, downloadDiagnostics },
+    } as unknown as AppProps["client"];
+    const manager = {
+      hosts: () => [],
+      totalPendingApprovals: () => 0,
+      onUpdate: () => () => undefined,
+    };
+    const props = { client, manager } as unknown as AppProps;
+
+    render(
+      <AppProviders>
+        <App {...props} />
+      </AppProviders>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
+    expect(await screen.findByText("MacBook Pro")).toBeInTheDocument();
+    expect(screen.getByText("iPhone")).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("button", { name: /revoke/i })[1]);
+    await waitFor(() => expect(revokeToken).toHaveBeenCalledWith("token-2"));
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /export diagnostics/i }),
+    );
+    await waitFor(() => expect(downloadDiagnostics).toHaveBeenCalled());
+  });
+
+  it("app_approval_inbox_approves_a_remote_host_approval", async () => {
+    const client = createFakeClient();
+    const item = { hostId: "remote-1", approval: approval("approval-r1") };
+    const respondApproval = vi.fn(async () => undefined);
+    const manager = {
+      hosts: () => [
+        {
+          hostId: "remote-1",
+          displayName: "Remote One",
+          kind: "remote_headless",
+          status: "connected",
+          pendingApprovals: 1,
+          enabled: true,
+        },
+      ],
+      totalPendingApprovals: () => 1,
+      onUpdate: () => () => undefined,
+      pendingApprovals: () => [item],
+      respondApproval,
+      selectHost: vi.fn(),
+    };
+    const props = { client, manager } as unknown as AppProps;
+
+    render(
+      <AppProviders>
+        <App {...props} />
+      </AppProviders>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    expect(await screen.findByText(/remote-1/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /approve/i }));
+    await waitFor(() =>
+      expect(callIdentifies(respondApproval.mock.calls[0], "remote-1")).toBe(
+        true,
+      ),
+    );
+    expect(callIdentifies(respondApproval.mock.calls[0], "approval-r1")).toBe(
+      true,
+    );
+  });
 });
 
 type RemoteBrowserProps = {

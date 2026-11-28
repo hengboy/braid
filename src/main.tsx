@@ -240,6 +240,9 @@ async function bootstrap(): Promise<void> {
     selectHost: (hostId) => {
       manager.select(hostId);
     },
+    pendingApprovals: () => manager.pendingApprovals(),
+    respondApproval: (hostId, threadId, approvalId, decision) =>
+      manager.get(hostId)?.rpc.respondApproval(threadId, approvalId, decision),
   };
 
   await manager.start();

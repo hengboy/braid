@@ -435,6 +435,23 @@ export class RpcClient {
     });
   }
 
+  /** Answers a pending tool approval for a thread. */
+  respondApproval(
+    threadId: string,
+    approvalId: string,
+    decision: "approve" | "reject",
+  ): Promise<unknown> {
+    return this.request("approval_respond", {
+      thread_id: threadId,
+      approval_id: approvalId,
+      decision: {
+        outcome: decision === "approve" ? "approved" : "denied",
+        modified_input: null,
+        answer: null,
+      },
+    });
+  }
+
   /** Answers a persisted Quick Action approval request. */
   respondActionApproval(
     approvalId: string,
