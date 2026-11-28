@@ -1,10 +1,19 @@
-import type { CreateProjectRequest, Project } from "@braid/protocol-ts";
+import type {
+  CreateProjectRequest,
+  HostCapabilities,
+  HostKind,
+  Project,
+} from "@braid/protocol-ts";
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { getPlatform, type PlatformMode } from "@/platform";
+import {
+  RemoteDirectoryBrowser,
+  type RemoteFsListing,
+} from "./RemoteDirectoryBrowser";
 
 export type ProjectSidebarProps = {
   projects: Project[];
@@ -14,6 +23,13 @@ export type ProjectSidebarProps = {
   /** Persists the project's isolated-worktree default on the host. */
   onToggleAutoWorktree?: (projectId: string, enabled: boolean) => void;
   mode: PlatformMode;
+  /** Host the sidebar is acting on; an omitted kind is treated as local. */
+  hostKind?: HostKind;
+  /** Capabilities of the active host, which gate remote directory browsing. */
+  capabilities?: HostCapabilities;
+  /** Remote listing surface; present only when the host exposes `/api/fs/list`. */
+  remoteFs?: RemoteFsListing;
+  onSelectRemotePath?: (path: string) => void;
 };
 
 /** Project navigation plus registration of a local checkout. */
@@ -24,13 +40,30 @@ export function ProjectSidebar({
   onCreateProject,
   onToggleAutoWorktree,
   mode,
+  hostKind,
+  capabilities,
+  remoteFs,
+  onSelectRemotePath,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
+
+  // A remote headless host can only browse through its sandboxed listing
+  // endpoint; without that capability the manual path stays the only input.
+  const remoteBrowsing =
+    hostKind === "remote_headless" &&
+    capabilities?.supports_remote_fs === true &&
+    remoteFs !== undefined;
+  const nativeBrowsing = hostKind !== "remote_headless" && mode === "tauri";
 
   const browse = async () => {
+    if (remoteBrowsing) {
+      setBrowsing(true);
+      return;
+    }
     try {
       const platform = await getPlatform();
       const picked = await platform.pickDirectory();
@@ -40,6 +73,12 @@ export function ProjectSidebar({
     } catch {
       setError("Could not open the directory picker.");
     }
+  };
+
+  const selectRemotePath = (path: string) => {
+    setRootPath(path);
+    onSelectRemotePath?.(path);
+    setBrowsing(false);
   };
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -150,12 +189,19 @@ export function ProjectSidebar({
             placeholder="/path/to/project"
             autoComplete="off"
           />
-          {mode === "tauri" ? (
+          {remoteBrowsing || nativeBrowsing ? (
             <Button variant="outline" onClick={() => void browse()}>
               Browse
             </Button>
           ) : null}
         </div>
+        {browsing && remoteFs ? (
+          <RemoteDirectoryBrowser
+            http={remoteFs}
+            onSelect={selectRemotePath}
+            onClose={() => setBrowsing(false)}
+          />
+        ) : null}
         <Button type="submit" disabled={busy}>
           Create Project
         </Button>

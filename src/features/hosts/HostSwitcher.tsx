@@ -1,0 +1,163 @@
+import type { HostKind } from "@braid/protocol-ts";
+import { Badge, type BadgeTone } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
+
+/** Connection state the switcher reports for one host. */
+export type HostConnectionStatus =
+  | "connected"
+  | "connecting"
+  | "reconnecting"
+  | "incompatible"
+  | "offline";
+
+/** One host row the multi-host switcher renders. */
+export type HostSwitcherHost = {
+  hostId: string;
+  displayName: string;
+  kind: Exclude<HostKind, "unknown">;
+  status: HostConnectionStatus;
+  /** Latest round-trip latency in milliseconds, when measured. */
+  rttMs?: number;
+  pendingApprovals: number;
+  enabled: boolean;
+};
+
+export type HostSwitcherProps = {
+  hosts: HostSwitcherHost[];
+  activeHostId?: string;
+  onSelect?: (hostId: string) => void;
+  onAdd?: () => void;
+  onEdit?: (hostId: string) => void;
+  onToggle?: (hostId: string, enabled: boolean) => void;
+  onRemove?: (hostId: string) => void;
+};
+
+const STATUS_LABELS: Record<HostConnectionStatus, string> = {
+  connected: "Connected",
+  connecting: "Connecting",
+  reconnecting: "Reconnecting",
+  incompatible: "Incompatible",
+  offline: "Offline",
+};
+
+const STATUS_TONES: Record<HostConnectionStatus, BadgeTone> = {
+  connected: "success",
+  connecting: "warning",
+  reconnecting: "warning",
+  incompatible: "danger",
+  offline: "neutral",
+};
+
+/**
+ * Desktop-only left-bar switcher across the local embedded host and the
+ * remote hosts the shell registered. Remote rows carry edit, enable/disable
+ * and remove controls; the local host is fixed.
+ */
+export function HostSwitcher({
+  hosts,
+  activeHostId,
+  onSelect,
+  onAdd,
+  onEdit,
+  onToggle,
+  onRemove,
+}: HostSwitcherProps) {
+  return (
+    <section
+      data-testid="host-switcher"
+      aria-label="Hosts"
+      className="flex flex-col gap-2 border-b border-border p-3"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+          Hosts
+        </h2>
+        <Button size="sm" variant="outline" onClick={() => onAdd?.()}>
+          Add remote host
+        </Button>
+      </div>
+      <ul className="flex flex-col gap-1">
+        {hosts.map((host) => {
+          const remote = host.kind === "remote_headless";
+          const active = host.hostId === activeHostId;
+          return (
+            <li
+              key={host.hostId}
+              className={cn(
+                "flex flex-col gap-1 rounded-md border border-border p-2",
+                active ? "bg-accent/10" : "bg-transparent",
+                !host.enabled && "opacity-60",
+              )}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => onSelect?.(host.hostId)}
+                  aria-current={active ? "true" : undefined}
+                  className={cn(
+                    "flex min-w-0 flex-col gap-1 rounded-md px-1 py-0.5 text-left",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+                  )}
+                >
+                  <span className="truncate text-sm font-medium text-foreground">
+                    {host.displayName}
+                  </span>
+                  <span className="flex flex-wrap items-center gap-1">
+                    <Badge tone={remote ? "info" : "neutral"}>
+                      {remote ? "Remote" : "Local"}
+                    </Badge>
+                    <Badge tone={STATUS_TONES[host.status]}>
+                      {STATUS_LABELS[host.status]}
+                    </Badge>
+                    {host.rttMs !== undefined ? (
+                      <span className="text-xs text-muted-foreground">
+                        {host.rttMs} ms
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+                {host.pendingApprovals > 0 ? (
+                  <Badge tone="warning">{host.pendingApprovals} pending</Badge>
+                ) : null}
+              </div>
+              {host.status === "incompatible" ? (
+                <p className="text-xs text-warning">
+                  Upgrade this host to match the workbench version.
+                </p>
+              ) : null}
+              {remote ? (
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Edit ${host.displayName}`}
+                    onClick={() => onEdit?.(host.hostId)}
+                  >
+                    Edit
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`${host.enabled ? "Disable" : "Enable"} ${host.displayName}`}
+                    onClick={() => onToggle?.(host.hostId, !host.enabled)}
+                  >
+                    {host.enabled ? "Disable" : "Enable"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Remove ${host.displayName}`}
+                    onClick={() => onRemove?.(host.hostId)}
+                  >
+                    Remove
+                  </Button>
+                </div>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}

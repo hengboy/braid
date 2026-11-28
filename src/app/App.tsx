@@ -31,17 +31,24 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useMemo,
+  useReducer,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { HostHeader } from "../features/host-status/HostHeader";
+import { HostSwitcher, type HostSwitcherHost } from "../features/hosts";
 import { PairDialog } from "../features/pairing/PairDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadListColumn } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
-import { platformMode } from "../platform";
+import { getPlatform, platformMode } from "../platform";
 
 export type AppHttp = {
   health: () => Promise<HealthResponse>;
@@ -91,8 +98,27 @@ export type BraidClient = {
   onEvent?: (listener: (envelope: EventEnvelope) => void) => () => void;
 };
 
+/**
+ * Structural multi-host manager the desktop shell injects. The workbench only
+ * needs the host rows, the aggregated pending count and change notifications;
+ * the optional methods route switcher interactions back to the manager.
+ */
+export type AppHostManager = {
+  hosts: () => HostSwitcherHost[];
+  totalPendingApprovals: () => number;
+  onUpdate: (listener: () => void) => () => void;
+  activeHostId?: () => string | undefined;
+  selectHost?: (hostId: string) => void;
+  addHost?: () => void;
+  editHost?: (hostId: string) => void;
+  toggleHost?: (hostId: string, enabled: boolean) => void;
+  removeHost?: (hostId: string) => void;
+};
+
 export type AppProps = {
   client: BraidClient;
+  /** Present only when the desktop shell manages more than one host. */
+  manager?: AppHostManager;
 };
 
 let commandCounter = 0;
@@ -180,7 +206,7 @@ function placeholderWorkspace(thread: Thread, projectId: string): Workspace {
  * application. Query results are invalidated only after a mutation, never for
  * streaming deltas, which arrive over the event stream instead.
  */
-export function App({ client }: AppProps) {
+export function App({ client, manager }: AppProps) {
   const state = useSyncExternalStore(
     client.store.subscribe,
     client.store.getState,
@@ -193,6 +219,44 @@ export function App({ client }: AppProps) {
   const threads = host?.threads ?? [];
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
+
+  // The multi-host manager owns its rows outside the single-client store, so a
+  // version counter re-reads them whenever the manager reports a change.
+  const [, refreshManagedHosts] = useReducer(
+    (version: number) => version + 1,
+    0,
+  );
+  useEffect(() => {
+    if (!manager) {
+      return;
+    }
+    return manager.onUpdate(() => refreshManagedHosts());
+  }, [manager]);
+  const managedHosts = manager ? manager.hosts() : [];
+  const totalPendingApprovals = manager ? manager.totalPendingApprovals() : 0;
+
+  // The tray badge mirrors the aggregated pending approval count and clears
+  // when nothing waits. A browser build has no tray to update.
+  useEffect(() => {
+    if (!manager || platformMode !== "tauri") {
+      return;
+    }
+    let active = true;
+    void getPlatform()
+      .then((platform) => {
+        if (active) {
+          return platform.updateTrayBadge(
+            totalPendingApprovals > 0 ? totalPendingApprovals : null,
+          );
+        }
+      })
+      .catch(() => {
+        // A missing desktop bridge leaves the badge untouched.
+      });
+    return () => {
+      active = false;
+    };
+  }, [manager, totalPendingApprovals]);
 
   const [explicitThreadId, setExplicitThreadId] = useState<string | null>(null);
   const [explicitProjectId, setExplicitProjectId] = useState<string | null>(
@@ -708,14 +772,29 @@ export function App({ client }: AppProps) {
           maxSize="40%"
           defaultSize={`${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`}
         >
-          <ProjectSidebar
-            projects={projects}
-            selectedProjectId={selectedProjectId}
-            onSelectProject={setExplicitProjectId}
-            onCreateProject={createProject}
-            onToggleAutoWorktree={toggleAutoWorktree}
-            mode={platformMode}
-          />
+          <div className="flex h-full min-h-0 flex-col">
+            {platformMode === "tauri" && manager ? (
+              <HostSwitcher
+                hosts={managedHosts}
+                activeHostId={manager.activeHostId?.() ?? client.hostId}
+                onSelect={manager.selectHost}
+                onAdd={manager.addHost}
+                onEdit={manager.editHost}
+                onToggle={manager.toggleHost}
+                onRemove={manager.removeHost}
+              />
+            ) : null}
+            <div className="min-h-0 flex-1">
+              <ProjectSidebar
+                projects={projects}
+                selectedProjectId={selectedProjectId}
+                onSelectProject={setExplicitProjectId}
+                onCreateProject={createProject}
+                onToggleAutoWorktree={toggleAutoWorktree}
+                mode={platformMode}
+              />
+            </div>
+          </div>
         </Panel>
         <Separator className="w-px bg-border" />
         <Panel

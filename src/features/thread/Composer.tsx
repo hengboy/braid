@@ -108,6 +108,16 @@ function canSteer(
   return provider?.capabilities.supports_active_steering ?? true;
 }
 
+/** Capabilities of the selected provider, absent when the host did not probe. */
+function providerCapabilities(
+  descriptor: HostDescriptor | undefined,
+  providerId: string,
+) {
+  return descriptor?.available_providers.find(
+    (candidate) => candidate.provider_id === providerId,
+  )?.capabilities;
+}
+
 /**
  * Composer for a thread: provider, model, effort, orthogonal modes, attachments
  * and context references. A workspace that is not active turns the composer
@@ -144,6 +154,10 @@ export function Composer({
 
   const models = modelOptions(thread, descriptor, providerId);
   const efforts = reasoningOptions(thread, descriptor, providerId, modelId);
+  const capabilities = providerCapabilities(descriptor, providerId);
+  const steerable = canSteer(descriptor, providerId);
+  const reasoningSupported = capabilities?.supports_reasoning_effort !== false;
+  const planSupported = capabilities?.supports_plan_mode !== false;
   const plan = interactionMode === "plan";
   const fullAccess = permissionMode === "full_access";
   const readOnly =
@@ -258,8 +272,9 @@ export function Composer({
       text: message,
       provider: providerId,
       model: modelId,
-      reasoningEffort: reasoning === "" ? null : reasoning,
-      interactionMode,
+      reasoningEffort:
+        reasoningSupported && reasoning !== "" ? reasoning : null,
+      interactionMode: planSupported ? interactionMode : "normal",
       permissionMode,
       dispatchMode,
       deliveryIntent,
@@ -270,7 +285,7 @@ export function Composer({
   };
 
   const submitLabel = running
-    ? followUpBehavior === "queue"
+    ? followUpBehavior === "queue" || !steerable
       ? "Queue"
       : "Steer"
     : "Send";
@@ -325,33 +340,39 @@ export function Composer({
           ))}
         </Select>
 
-        <label className="sr-only" htmlFor="composer-reasoning">
-          Reasoning
-        </label>
-        <Select
-          id="composer-reasoning"
-          value={reasoning}
-          onChange={(event) => setReasoning(event.target.value)}
-        >
-          {efforts.length === 0 ? <option value="">Default</option> : null}
-          {efforts.map((effort) => (
-            <option key={effort} value={effort}>
-              {effort}
-            </option>
-          ))}
-        </Select>
+        {reasoningSupported ? (
+          <>
+            <label className="sr-only" htmlFor="composer-reasoning">
+              Reasoning
+            </label>
+            <Select
+              id="composer-reasoning"
+              value={reasoning}
+              onChange={(event) => setReasoning(event.target.value)}
+            >
+              {efforts.length === 0 ? <option value="">Default</option> : null}
+              {efforts.map((effort) => (
+                <option key={effort} value={effort}>
+                  {effort}
+                </option>
+              ))}
+            </Select>
+          </>
+        ) : null}
 
-        <div className="flex items-center gap-1 text-xs text-foreground">
-          <Checkbox
-            aria-label="Plan mode"
-            checked={plan}
-            disabled={readOnly}
-            onCheckedChange={(checked) =>
-              setInteractionMode(checked ? "plan" : "normal")
-            }
-          />
-          <span>Plan mode</span>
-        </div>
+        {planSupported ? (
+          <div className="flex items-center gap-1 text-xs text-foreground">
+            <Checkbox
+              aria-label="Plan mode"
+              checked={plan}
+              disabled={readOnly}
+              onCheckedChange={(checked) =>
+                setInteractionMode(checked ? "plan" : "normal")
+              }
+            />
+            <span>Plan mode</span>
+          </div>
+        ) : null}
         <div className="flex items-center gap-1 text-xs text-foreground">
           <Checkbox
             aria-label="Full access"
@@ -366,17 +387,31 @@ export function Composer({
 
         <div className="ml-auto flex items-center gap-1 text-xs text-muted-foreground">
           <span>Follow-up</span>
-          <Button
-            variant="outline"
-            size="sm"
-            aria-pressed={followUpBehavior === "queue"}
-            title="Toggle between steering a running turn and queuing the message. Ctrl/Cmd+Enter inverts for one submission."
-            onClick={() =>
-              onFollowUpChange(followUpBehavior === "steer" ? "queue" : "steer")
-            }
-          >
-            {followUpBehavior === "steer" ? "Steer" : "Queue"}
-          </Button>
+          {steerable ? (
+            <Button
+              variant="outline"
+              size="sm"
+              aria-pressed={followUpBehavior === "queue"}
+              title="Toggle between steering a running turn and queuing the message. Ctrl/Cmd+Enter inverts for one submission."
+              onClick={() =>
+                onFollowUpChange(
+                  followUpBehavior === "steer" ? "queue" : "steer",
+                )
+              }
+            >
+              {followUpBehavior === "steer" ? "Steer" : "Queue"}
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled
+              aria-pressed
+              title="This agent cannot steer a running turn, so follow-ups are queued."
+            >
+              Queue
+            </Button>
+          )}
         </div>
       </div>
 

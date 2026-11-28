@@ -40,6 +40,10 @@ export type HostConnection = {
   status: RpcConnectionStatus;
   http: HttpClient;
   rpc: RpcClient;
+  /** Websocket origin of the host; the PTY channel derives its URL from it. */
+  wsUrl: string;
+  /** Session or device token held in memory only, never persisted. */
+  token?: string;
   descriptor?: HostDescriptor;
   /** Last `session.ping` round trip, in milliseconds. */
   rttMs?: number;
@@ -129,6 +133,8 @@ export class HostManager {
       status: "idle",
       http: this.localHttp,
       rpc,
+      wsUrl: options.local.wsUrl,
+      token: options.local.token,
     };
     this.connections.set(local.hostId, local);
     this.globals.set(local.hostId, emptyGlobalState());
@@ -408,6 +414,8 @@ export class HostManager {
       status: "idle",
       http,
       rpc,
+      wsUrl,
+      token,
       summary,
     };
     this.connections.set(summary.host_id, connection);

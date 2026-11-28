@@ -13,6 +13,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/agentic/approval-card";
 import { MessageBubble } from "@/components/agentic/message-bubble";
 import { BlobOutput, ToolTrace } from "@/components/agentic/tool-trace";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
@@ -82,6 +83,41 @@ function isWarningActivity(activity: Activity): boolean {
   );
 }
 
+/**
+ * Activity kinds the timeline renders as their own row: the warning notices
+ * and the provider handoff card. Every other kind stays out of the timeline.
+ */
+function surfacesActivity(activity: Activity): boolean {
+  return activity.kind === "handoff" || isWarningActivity(activity);
+}
+
+/** Structured fields of a handoff activity payload. */
+type HandoffPayload = {
+  previousProvider: string | null;
+  nextProvider: string | null;
+  source: string | null;
+  summary: string | null;
+};
+
+/**
+ * Reads a handoff payload without trusting its shape: the host persists it as
+ * an opaque JSON value, so every field is optional and non-strings are ignored.
+ */
+function asHandoffPayload(payload: unknown): HandoffPayload {
+  const record =
+    typeof payload === "object" && payload !== null
+      ? (payload as Record<string, unknown>)
+      : {};
+  const text = (value: unknown): string | null =>
+    typeof value === "string" && value.trim() ? value : null;
+  return {
+    previousProvider: text(record.previous_provider),
+    nextProvider: text(record.next_provider),
+    source: text(record.source),
+    summary: text(record.summary),
+  };
+}
+
 /** Whether a persisted turn carries anything beyond the user prompt. */
 function hasAssistantOutput(turn: Turn): boolean {
   return Boolean(
@@ -146,7 +182,7 @@ function buildRows(
   }
   flush();
   for (const activity of activities) {
-    if (isWarningActivity(activity)) {
+    if (surfacesActivity(activity)) {
       rows.push({ type: "activity", activity });
     }
   }
@@ -157,6 +193,62 @@ function buildRows(
     rows.push({ type: "hot" });
   }
   return rows;
+}
+
+/**
+ * Provider handoff record. The providers and the generation source stay
+ * visible, while the payload summary stays collapsed behind its own control so
+ * a long prior-work summary never floods the timeline.
+ */
+function HandoffCard({
+  activity,
+  expanded,
+  onToggle,
+}: {
+  activity: Activity;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const handoff = asHandoffPayload(activity.payload);
+  const details = handoff.summary;
+  return (
+    <div className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-semibold text-foreground">Provider handoff</span>
+        <span className="flex items-center gap-1 text-muted-foreground">
+          <span>From</span>
+          <span className="font-mono text-foreground">
+            {handoff.previousProvider ?? "unknown"}
+          </span>
+          <span aria-hidden="true">→</span>
+          <span className="font-mono text-foreground">
+            {handoff.nextProvider ?? "unknown"}
+          </span>
+        </span>
+        {handoff.source ? (
+          <Badge
+            tone={handoff.source === "local_fallback" ? "warning" : "info"}
+          >
+            {handoff.source}
+          </Badge>
+        ) : null}
+        {details ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-expanded={expanded}
+            onClick={onToggle}
+          >
+            {expanded ? "Hide summary" : "Show summary"}
+          </Button>
+        ) : null}
+      </div>
+      <p className="mt-1 text-muted-foreground">{activity.summary}</p>
+      {expanded && details ? (
+        <p className="mt-1 whitespace-pre-wrap text-foreground">{details}</p>
+      ) : null}
+    </div>
+  );
 }
 
 /** Warning that a checkpoint left files out of its snapshot. */
@@ -216,6 +308,10 @@ export function VirtualTimeline({
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
     {},
   );
+  /** Handoff cards whose payload summary the reader opened. */
+  const [expandedHandoffs, setExpandedHandoffs] = useState<
+    Record<string, boolean>
+  >({});
   const [pendingRestore, setPendingRestore] = useState<{
     mode: RestoreMode;
     threadId: string;
@@ -374,6 +470,24 @@ export function VirtualTimeline({
       return renderTurn(row.turn);
     }
     if (row.type === "activity") {
+      if (row.activity.kind === "handoff") {
+        const key = turnKey(row);
+        const expanded = expandedHandoffs[key] ?? false;
+        return (
+          <div className="py-1">
+            <HandoffCard
+              activity={row.activity}
+              expanded={expanded}
+              onToggle={() =>
+                setExpandedHandoffs((current) => ({
+                  ...current,
+                  [key]: !expanded,
+                }))
+              }
+            />
+          </div>
+        );
+      }
       return (
         <div className="py-1">
           {row.activity.kind === "checkpoint_skipped_files_warning" ? (
