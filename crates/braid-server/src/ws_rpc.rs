@@ -497,6 +497,10 @@ fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_attachments: true,
             max_attachment_bytes: state.max_attachment_bytes,
             supports_sdk_bridge: false,
+            supports_remote_fs: false,
+            supports_diagnostics: false,
+            supports_pr_sync: false,
+            supports_handoff: false,
         },
     }
 }

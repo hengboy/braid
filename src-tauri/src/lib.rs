@@ -442,6 +442,7 @@ async fn start_host(
         })),
         watcher: watcher.clone(),
         quick_action: pty.clone(),
+        ..RuntimePorts::default()
     };
 
     let runtime_handle = Runtime::spawn_with_ports(
@@ -573,6 +574,10 @@ fn host_descriptor(
             supports_attachments: true,
             max_attachment_bytes,
             supports_sdk_bridge: false,
+            supports_remote_fs: false,
+            supports_diagnostics: false,
+            supports_pr_sync: false,
+            supports_handoff: false,
         },
     }
 }

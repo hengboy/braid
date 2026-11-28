@@ -3715,6 +3715,7 @@ mod slice_b1 {
                     git: ports.clone() as Arc<dyn GitWorkspacePort>,
                     watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
                     quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+                    ..RuntimePorts::default()
                 },
             )
             .await
@@ -4003,6 +4004,7 @@ mod slice_b1 {
                 git: ports.clone() as Arc<dyn GitWorkspacePort>,
                 watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
                 quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+                ..RuntimePorts::default()
             },
         )
         .await
@@ -5602,6 +5604,7 @@ mod slice_b1 {
                 git: ports.clone() as Arc<dyn GitWorkspacePort>,
                 watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
                 quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+                ..RuntimePorts::default()
             },
         )
         .await
@@ -7338,6 +7341,7 @@ mod slice_b1 {
                     git: ports.clone() as Arc<dyn GitWorkspacePort>,
                     watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
                     quick_action: quick.clone() as Arc<dyn QuickActionRunnerPort>,
+                    ..RuntimePorts::default()
                 },
             )
             .await
@@ -8520,6 +8524,7 @@ mod slice_b1 {
                 git: ports.clone() as Arc<dyn GitWorkspacePort>,
                 watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
                 quick_action: Arc::new(B3QuickPorts::default()) as Arc<dyn QuickActionRunnerPort>,
+                ..RuntimePorts::default()
             },
         )
         .await
@@ -9057,4 +9062,782 @@ async fn reconciliation_commits_thread_updated_for_interrupted_status() {
     )
     .await;
     rig.handle.shutdown().await;
+}
+
+// Portable Handoff, fast-model titles and commit-message generation (AC-016/AC-017).
+mod lightweight_and_handoff {
+    use super::*;
+    use braid_core::error::CoreError;
+    use braid_core::ports::{LightweightKind, LightweightRequest};
+    use braid_core::runtime::handoff::generate_commit_message;
+    use braid_protocol::domain::{Activity, ActivityKind};
+    use braid_protocol::http::TextGenerationSource;
+
+    async fn handoff_activities(storage: &Storage, thread_id: &str) -> Vec<Activity> {
+        let rows = storage
+            .read_string_column(&format!(
+                "SELECT payload_json FROM events WHERE stream_id = 'thread:{thread_id}' \
+                 AND event_type = 'activity' ORDER BY seq"
+            ))
+            .await
+            .expect("committed activity payloads");
+        rows.into_iter()
+            .filter_map(|raw| serde_json::from_str::<ServerEvent>(&raw).ok())
+            .filter_map(|event| match event {
+                ServerEvent::Activity { activity } if activity.kind == ActivityKind::Handoff => {
+                    Some(activity)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn title_locked(storage: &Storage, thread_id: &str) -> String {
+        storage
+            .read_string_column(&format!(
+                "SELECT CAST(title_locked AS TEXT) FROM proj_threads WHERE thread_id = '{thread_id}'"
+            ))
+            .await
+            .expect("title_locked column")
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    }
+
+    async fn first_claude_context(claude: &Arc<MockProvider>) -> TurnContext {
+        let provider = claude.clone();
+        assert!(
+            wait_until(move || {
+                let provider = provider.clone();
+                async move { !provider.contexts().is_empty() }
+            })
+            .await,
+            "the new provider must start a turn"
+        );
+        claude.contexts().into_iter().next().expect("first context")
+    }
+
+    struct HandoffRig {
+        _dir: tempfile::TempDir,
+        storage: Storage,
+        handle: RuntimeHandle,
+        codex: Arc<MockProvider>,
+        claude: Arc<MockProvider>,
+        tid: String,
+    }
+
+    impl HandoffRig {
+        async fn new(config: RuntimeConfig) -> Self {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let codex = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+            let claude = Arc::new(MockProvider::new("claude", caps(true, true, true)));
+            let (storage, handle) =
+                runtime_with_config(dir.path(), vec![codex.clone(), claude.clone()], config).await;
+            let pid = project(&storage).await;
+            let tid = create_thread(
+                &handle,
+                "handoff-thread-create",
+                &pid,
+                "codex",
+                PermissionMode::Supervised,
+                InteractionMode::Normal,
+            )
+            .await;
+            Self {
+                _dir: dir,
+                storage,
+                handle,
+                codex,
+                claude,
+                tid,
+            }
+        }
+
+        async fn send(&self, id: &str, text: &str, provider: Option<&str>) -> CommandResponse {
+            self.handle
+                .submit(envelope(
+                    id,
+                    message(
+                        &self.tid,
+                        text,
+                        DispatchMode::StartImmediately,
+                        DeliveryIntent::Auto,
+                        provider,
+                        None,
+                        None,
+                    ),
+                ))
+                .await
+                .expect("submit")
+        }
+
+        async fn complete_two_turns(&self) {
+            for (index, text) in ["first handoff turn", "second handoff turn"]
+                .into_iter()
+                .enumerate()
+            {
+                let response = self
+                    .send(&format!("handoff-turn-{index}"), text, None)
+                    .await;
+                assert_eq!(response.status, CommandStatus::Accepted);
+                let turn_id = response.data["turn_id"]
+                    .as_str()
+                    .expect("turn id")
+                    .to_owned();
+                let storage = self.storage.clone();
+                assert!(
+                    wait_until(move || {
+                        let storage = storage.clone();
+                        let turn_id = turn_id.clone();
+                        async move {
+                            turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed)
+                        }
+                    })
+                    .await,
+                    "prior turns must complete before a provider switch"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_switch_generates_and_injects_portable_handoff() {
+        let rig = HandoffRig::new(fast_runtime_config()).await;
+        rig.complete_two_turns().await;
+        rig.codex
+            .queue_lightweight(Ok("Portable handoff: prior work".to_owned()));
+        rig.claude
+            .queue_lightweight(Ok("Portable handoff: prior work".to_owned()));
+
+        let switched = rig
+            .send("handoff-switch", "continue on claude", Some("claude"))
+            .await;
+        assert_eq!(switched.status, CommandStatus::Accepted);
+        let context = first_claude_context(&rig.claude).await;
+        assert!(
+            context
+                .user_message
+                .text
+                .contains("Portable handoff: prior work"),
+            "the fast-model handoff must be injected into the new provider's first turn"
+        );
+        assert!(
+            !rig.codex.close_session_calls().is_empty(),
+            "the replaced provider session must be closed"
+        );
+
+        let storage = rig.storage.clone();
+        let tid = rig.tid.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                async move { !handoff_activities(&storage, &tid).await.is_empty() }
+            })
+            .await,
+            "a handoff activity card must be persisted"
+        );
+        let handoff = handoff_activities(&rig.storage, &rig.tid)
+            .await
+            .into_iter()
+            .next()
+            .expect("handoff card");
+        assert_eq!(handoff.payload["previous_provider"], "codex");
+        assert_eq!(handoff.payload["next_provider"], "claude");
+        assert_eq!(handoff.payload["source"], "provider_fast");
+        assert!(
+            serde_json::to_string(&handoff)
+                .expect("handoff json")
+                .contains("Portable handoff: prior work"),
+            "the activity must carry the generated summary text"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn empty_thread_provider_switch_skips_handoff() {
+        let rig = HandoffRig::new(fast_runtime_config()).await;
+        let response = rig
+            .send("empty-switch", "first message on claude", Some("claude"))
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted);
+        let context = first_claude_context(&rig.claude).await;
+        assert_eq!(context.user_message.text, "first message on claude");
+        assert!(
+            handoff_activities(&rig.storage, &rig.tid).await.is_empty(),
+            "a zero-turn thread must not create an empty handoff card"
+        );
+        for provider in [&rig.codex, &rig.claude] {
+            assert!(
+                !provider
+                    .lightweight_requests()
+                    .iter()
+                    .any(|request| request.kind == LightweightKind::HandoffSummary),
+                "no handoff summary may be requested on an empty thread"
+            );
+        }
+        rig.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handoff_falls_back_locally_on_error() {
+        let rig = HandoffRig::new(fast_runtime_config()).await;
+        rig.complete_two_turns().await;
+        rig.codex.queue_lightweight(Err("unavailable".to_owned()));
+        rig.claude.queue_lightweight(Err("unavailable".to_owned()));
+
+        let switched = rig
+            .send("handoff-error-switch", "continue on claude", Some("claude"))
+            .await;
+        assert_eq!(switched.status, CommandStatus::Accepted);
+        let context = first_claude_context(&rig.claude).await;
+        assert!(
+            context.user_message.text.contains("Portable handoff"),
+            "a deterministic local handoff section must be injected"
+        );
+        assert!(
+            context.user_message.text.contains("first handoff turn")
+                || context.user_message.text.contains("second handoff turn"),
+            "the local fallback must be derived from prior turns"
+        );
+        let storage = rig.storage.clone();
+        let tid = rig.tid.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                async move { !handoff_activities(&storage, &tid).await.is_empty() }
+            })
+            .await,
+            "the fallback handoff must still persist an activity"
+        );
+        let handoff = handoff_activities(&rig.storage, &rig.tid)
+            .await
+            .into_iter()
+            .next()
+            .expect("handoff card");
+        assert_eq!(handoff.payload["source"], "local_fallback");
+        rig.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handoff_falls_back_locally_on_timeout() {
+        let config = RuntimeConfig {
+            lightweight_generation_timeout: Duration::from_millis(20),
+            ..fast_runtime_config()
+        };
+        let rig = HandoffRig::new(config).await;
+        rig.complete_two_turns().await;
+        rig.codex.set_lightweight_delay(Duration::from_millis(200));
+        rig.claude.set_lightweight_delay(Duration::from_millis(200));
+
+        let switched = rig
+            .send(
+                "handoff-timeout-switch",
+                "continue on claude",
+                Some("claude"),
+            )
+            .await;
+        assert_eq!(switched.status, CommandStatus::Accepted);
+        let storage = rig.storage.clone();
+        let tid = rig.tid.clone();
+        let settled = tokio::time::timeout(Duration::from_secs(2), async {
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                async move { !handoff_activities(&storage, &tid).await.is_empty() }
+            })
+            .await
+        })
+        .await
+        .expect("timeout fallback must settle within a bounded wait");
+        assert!(settled, "a local_fallback activity must appear");
+        assert!(
+            !rig.claude.contexts().is_empty(),
+            "the turn must not be blocked"
+        );
+        let handoff = handoff_activities(&rig.storage, &rig.tid)
+            .await
+            .into_iter()
+            .next()
+            .expect("handoff card");
+        assert_eq!(handoff.payload["source"], "local_fallback");
+        rig.handle.shutdown().await;
+    }
+
+    async fn drive_title(
+        storage: &Storage,
+        handle: &RuntimeHandle,
+        tid: &str,
+        expected: &str,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let _ = handle.run_outbox_once().await.expect("outbox pass");
+            if storage
+                .get_thread(tid)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|thread| thread.title == expected)
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn gen_title_uses_fast_model_and_respects_manual_lock() {
+        let rig = HandoffRig::new(fast_runtime_config()).await;
+        rig.codex
+            .queue_lightweight(Ok("Fast model title".to_owned()));
+        let first = rig
+            .send("title-first", "Fix the flaky checkpoint tests please", None)
+            .await;
+        assert_eq!(first.status, CommandStatus::Accepted);
+        assert!(
+            drive_title(&rig.storage, &rig.handle, &rig.tid, "Fast model title").await,
+            "the fast model title must be persisted"
+        );
+        assert!(
+            rig.codex
+                .lightweight_requests()
+                .iter()
+                .any(|request| request.kind == LightweightKind::ThreadTitle),
+            "title generation must request the ThreadTitle lightweight kind"
+        );
+
+        let renamed = rig
+            .handle
+            .submit(envelope(
+                "manual-rename",
+                Command::ThreadRename {
+                    thread_id: rig.tid.clone(),
+                    title: "Manual title".to_owned(),
+                },
+            ))
+            .await
+            .expect("rename submit");
+        assert_eq!(renamed.status, CommandStatus::Accepted);
+        let thread = rig
+            .storage
+            .get_thread(&rig.tid)
+            .await
+            .expect("thread lookup")
+            .expect("thread exists");
+        assert_eq!(thread.title, "Manual title");
+        assert_eq!(title_locked(&rig.storage, &rig.tid).await, "1");
+        let events = rig
+            .storage
+            .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+            .await
+            .expect("events");
+        assert!(
+            events.iter().any(|entry| matches!(
+                &entry.event,
+                ServerEvent::ThreadRenamed { thread } if thread.title == "Manual title"
+            )),
+            "a thread_renamed event must be persisted"
+        );
+
+        rig.send("title-after-lock", "another turn after rename", None)
+            .await;
+        for _ in 0..20 {
+            let _ = rig.handle.run_outbox_once().await.expect("outbox pass");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            rig.storage
+                .get_thread(&rig.tid)
+                .await
+                .expect("thread lookup")
+                .expect("thread exists")
+                .title,
+            "Manual title",
+            "a manual title must survive later title generation"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gen_title_falls_back_to_first_message_on_provider_error() {
+        let rig = HandoffRig::new(fast_runtime_config()).await;
+        rig.codex.queue_lightweight(Err("down".to_owned()));
+        let first_line = "Fallback title from first line";
+        let first = rig
+            .send(
+                "title-error-first",
+                &format!("{first_line}\nsecond line"),
+                None,
+            )
+            .await;
+        assert_eq!(first.status, CommandStatus::Accepted);
+        let storage = rig.storage.clone();
+        let tid = rig.tid.clone();
+        let expected = first_line.to_owned();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                let expected = expected.clone();
+                async move {
+                    storage
+                        .get_thread(&tid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|thread| thread.title.contains(&expected))
+                }
+            })
+            .await,
+            "the derived first line must become the title when the fast model fails"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commit_message_uses_fast_model_and_rejects_clean_diff() {
+        let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+added line\n";
+        provider.queue_lightweight(Ok("feat(core): add fast commit suggestion".to_owned()));
+        let (message, source) =
+            generate_commit_message(provider.as_ref(), diff, Duration::from_secs(1))
+                .await
+                .expect("fast-model commit message");
+        assert_eq!(message, "feat(core): add fast commit suggestion");
+        assert!(matches!(source, TextGenerationSource::ProviderFast));
+        let requests: Vec<LightweightRequest> = provider.lightweight_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].kind, LightweightKind::CommitMessage);
+        assert!(requests[0].prompt.contains("+added line"));
+
+        provider.queue_lightweight(Err("down".to_owned()));
+        let (fallback, source) =
+            generate_commit_message(provider.as_ref(), diff, Duration::from_secs(1))
+                .await
+                .expect("local commit-message fallback");
+        assert!(
+            !fallback.trim().is_empty(),
+            "the fallback must be non-empty"
+        );
+        assert!(
+            fallback.contains(':'),
+            "the fallback must keep a Conventional Commit shape"
+        );
+        assert!(matches!(source, TextGenerationSource::LocalFallback));
+
+        let error = generate_commit_message(provider.as_ref(), "  \n\t", Duration::from_secs(1))
+            .await
+            .expect_err("a whitespace-only diff must be rejected");
+        assert!(matches!(error, CoreError::InvalidState(_)));
+    }
+}
+
+// AC-015: read-only PR Stack sync projects the port's records and persists one update event on the
+// thread stream without failing the turn that triggered the effect.
+mod pr_sync {
+    use super::*;
+
+    use braid_core::ports::{PortError, PullRequestPort, PullRequestSyncRequest};
+    use braid_core::runtime::RuntimePorts;
+    use braid_protocol::error::ErrorCode;
+    use braid_protocol::http::{PullRequestRecord, PullRequestState};
+
+    #[derive(Clone, Default)]
+    struct PrCalls {
+        thread_ids: Vec<String>,
+    }
+
+    #[derive(Clone)]
+    struct MockPullRequestPort {
+        calls: Arc<Mutex<PrCalls>>,
+        records: Vec<PullRequestRecord>,
+        fail: bool,
+    }
+
+    impl MockPullRequestPort {
+        fn success(records: Vec<PullRequestRecord>) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(PrCalls::default())),
+                records,
+                fail: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(PrCalls::default())),
+                records: Vec::new(),
+                fail: true,
+            }
+        }
+
+        fn thread_ids(&self) -> Vec<String> {
+            self.calls.lock().expect("PR calls lock").thread_ids.clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PullRequestPort for MockPullRequestPort {
+        async fn sync(
+            &self,
+            request: PullRequestSyncRequest,
+        ) -> Result<Vec<PullRequestRecord>, PortError> {
+            self.calls
+                .lock()
+                .expect("PR calls lock")
+                .thread_ids
+                .push(request.thread_id);
+            if self.fail {
+                Err(PortError::new(ErrorCode::Internal, "PR sync unavailable"))
+            } else {
+                Ok(self.records.clone())
+            }
+        }
+    }
+
+    fn pr_records() -> Vec<PullRequestRecord> {
+        let record = |number: i64, branch: &str, base: &str, stack_order: i64| PullRequestRecord {
+            number,
+            title: branch.to_owned(),
+            state: PullRequestState::Open,
+            head_branch: branch.to_owned(),
+            base_branch: base.to_owned(),
+            stack_order,
+            url: format!("https://github.com/o/r/pull/{number}"),
+        };
+        vec![
+            record(11, "feat/a", "main", 1),
+            record(12, "feat/b", "feat/a", 2),
+        ]
+    }
+
+    struct PrRig {
+        _dir: tempfile::TempDir,
+        storage: Storage,
+        handle: RuntimeHandle,
+        tid: String,
+    }
+
+    impl PrRig {
+        async fn new(port: Arc<MockPullRequestPort>) -> Self {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let storage = open_storage(dir.path()).await;
+            let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+            let registry: Arc<dyn ProviderRegistry> =
+                Arc::new(MockRegistry::new(vec![provider.clone()]));
+            let handle = Runtime::spawn_with_ports(
+                storage.clone(),
+                registry,
+                BlobStore::new(dir.path().join("blobs")),
+                fast_runtime_config(),
+                RuntimePorts {
+                    pull_request: port,
+                    ..RuntimePorts::default()
+                },
+            )
+            .await
+            .expect("runtime should spawn with an injected pull-request port");
+            let pid = project(&storage).await;
+            let tid = create_thread(
+                &handle,
+                "pr-thread-create",
+                &pid,
+                "codex",
+                PermissionMode::Supervised,
+                InteractionMode::Normal,
+            )
+            .await;
+            Self {
+                _dir: dir,
+                storage,
+                handle,
+                tid,
+            }
+        }
+
+        async fn send(&self, id: &str) -> String {
+            let response = self
+                .handle
+                .submit(envelope(
+                    id,
+                    message(
+                        &self.tid,
+                        "hello",
+                        DispatchMode::StartImmediately,
+                        DeliveryIntent::Auto,
+                        None,
+                        None,
+                        None,
+                    ),
+                ))
+                .await
+                .expect("submit");
+            assert_eq!(response.status, CommandStatus::Accepted);
+            response.data["turn_id"]
+                .as_str()
+                .expect("turn id")
+                .to_owned()
+        }
+
+        async fn status(&self, turn_id: &str, expected: TurnStatus) -> bool {
+            let storage = self.storage.clone();
+            let turn_id = turn_id.to_owned();
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { turn_status(&storage, &turn_id).await == Some(expected) }
+            })
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_turn_projects_pull_requests_and_persists_update_event() {
+        let port = Arc::new(MockPullRequestPort::success(pr_records()));
+        let rig = PrRig::new(port.clone()).await;
+        let turn_id = rig.send("pr-success").await;
+        assert!(
+            rig.status(&turn_id, TurnStatus::Completed).await,
+            "turn must complete while PR sync runs"
+        );
+
+        let storage = rig.storage.clone();
+        let tid = rig.tid.clone();
+        let projected = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                async move {
+                    storage
+                        .read_scalar_i64(&format!(
+                            "SELECT COUNT(*) FROM proj_pull_requests WHERE thread_id = '{tid}'"
+                        ))
+                        .await
+                        .is_ok_and(|count| count == 2)
+                }
+            }),
+        )
+        .await
+        .expect("PR projection must settle within the bounded wait");
+        assert!(
+            projected,
+            "both pull requests must be projected for the thread"
+        );
+
+        let rows = sqlx::query(
+            "SELECT number, stack_order, state, head_branch, base_branch, url \
+             FROM proj_pull_requests WHERE thread_id = ? ORDER BY stack_order",
+        )
+        .bind(&rig.tid)
+        .fetch_all(rig.storage.read_pool())
+        .await
+        .expect("persisted pull requests");
+        assert_eq!(rows.len(), 2);
+        let orders: Vec<i64> = rows
+            .iter()
+            .map(|row| row.try_get::<i64, _>("stack_order").expect("stack_order"))
+            .collect();
+        assert_eq!(orders, vec![1, 2]);
+        let numbers: Vec<i64> = rows
+            .iter()
+            .map(|row| row.try_get::<i64, _>("number").expect("number"))
+            .collect();
+        assert_eq!(numbers, vec![11, 12]);
+        let heads: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                row.try_get::<String, _>("head_branch")
+                    .expect("head_branch")
+            })
+            .collect();
+        assert_eq!(heads, vec!["feat/a", "feat/b"]);
+
+        let types = committed_event_types(&rig.storage, &rig.tid).await;
+        assert!(
+            types
+                .iter()
+                .any(|event_type| event_type == "pull_requests_updated"),
+            "a pull_requests_updated event must be persisted on the thread stream"
+        );
+        let payloads = committed_payloads(&rig.storage, &rig.tid, "pull_requests_updated").await;
+        assert_eq!(
+            payloads.len(),
+            1,
+            "exactly one update event must be persisted"
+        );
+        let records = payloads[0]["pull_requests"]
+            .as_array()
+            .expect("pull_requests array");
+        assert_eq!(records.len(), 2, "the event must carry both records");
+        assert!(
+            records
+                .iter()
+                .any(|record| record["number"].as_i64() == Some(11)
+                    && record["stack_order"].as_i64() == Some(1))
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record["number"].as_i64() == Some(12)
+                    && record["stack_order"].as_i64() == Some(2))
+        );
+        assert!(
+            port.thread_ids().contains(&rig.tid),
+            "the port must receive the persisted thread id"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failing_pull_request_sync_keeps_turn_completed_and_omits_projection() {
+        let port = Arc::new(MockPullRequestPort::failing());
+        let rig = PrRig::new(port.clone()).await;
+        let turn_id = rig.send("pr-failure").await;
+        assert!(
+            rig.status(&turn_id, TurnStatus::Completed).await,
+            "a PR sync error must not fail the turn"
+        );
+
+        let storage = rig.storage.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                async move {
+                    storage
+                        .read_scalar_i64(
+                            "SELECT COUNT(*) FROM outbox_effects WHERE effect_type = 'sync_pr' \
+                             AND (status IN ('done', 'dead_letter') OR retry_count >= 1)",
+                        )
+                        .await
+                        .is_ok_and(|count| count >= 1)
+                }
+            })
+            .await,
+            "the sync_pr effect must have finished its attempt"
+        );
+        assert_eq!(
+            rig.storage
+                .read_scalar_i64(&format!(
+                    "SELECT COUNT(*) FROM proj_pull_requests WHERE thread_id = '{}'",
+                    rig.tid
+                ))
+                .await
+                .expect("projection count"),
+            0,
+            "a failed sync must leave no projected rows"
+        );
+        let types = committed_event_types(&rig.storage, &rig.tid).await;
+        assert!(
+            !types
+                .iter()
+                .any(|event_type| event_type == "pull_requests_updated"),
+            "a failed sync must not persist an update event"
+        );
+        assert!(port.thread_ids().contains(&rig.tid));
+        rig.handle.shutdown().await;
+    }
 }

@@ -9,6 +9,7 @@
 pub mod approval_router;
 pub mod dispatch_policy;
 pub mod event_bus;
+pub mod handoff;
 pub mod hot_buffer;
 pub mod orchestrator;
 pub mod supervisor;
@@ -31,17 +32,17 @@ use braid_protocol::error::ErrorCode;
 
 use crate::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
-    GitWorkspacePort, NormalizedAgentEvent, PortError, QuickActionRunnerPort,
+    GitWorkspacePort, NormalizedAgentEvent, PortError, PullRequestPort, QuickActionRunnerPort,
     QuickActionSpawnRequest, WorkspaceWatcherPort, WorktreeCheckout, WorktreeMergeOutcome,
     WorktreeMergeRequest, WorktreeRequest,
 };
 
 /// Externally owned capabilities the runtime invokes on behalf of a command.
 ///
-/// Git worktree operations, workspace watching and Quick Action terminals live outside the core
-/// crate, so the host injects them once at startup. A host without those capabilities uses
-/// [`RuntimePorts::default`], whose Git operations report unavailability and whose watcher is a
-/// no-op.
+/// Git worktree operations, workspace watching, Quick Action terminals and pull request discovery
+/// live outside the core crate, so the host injects them once at startup. A host without those
+/// capabilities uses [`RuntimePorts::default`], whose Git operations report unavailability, whose
+/// watcher is a no-op and whose pull request sync returns an empty stack.
 #[derive(Clone)]
 pub struct RuntimePorts {
     /// Isolated worktrees and checkpoint snapshots.
@@ -50,6 +51,8 @@ pub struct RuntimePorts {
     pub watcher: Arc<dyn WorkspaceWatcherPort>,
     /// Terminal sessions backing repository Quick Actions.
     pub quick_action: Arc<dyn QuickActionRunnerPort>,
+    /// Read-only pull request stacks above a thread's branch.
+    pub pull_request: Arc<dyn PullRequestPort>,
 }
 
 impl Default for RuntimePorts {
@@ -58,15 +61,17 @@ impl Default for RuntimePorts {
         Self {
             git: ports.clone(),
             watcher: ports.clone(),
-            quick_action: ports,
+            quick_action: ports.clone(),
+            pull_request: ports,
         }
     }
 }
 
 /// Stand-in ports for a host that cannot reach Git, the filesystem watcher or a terminal engine.
 ///
-/// Watching is harmless to skip, while a Git or Quick Action request fails with the wire code a
-/// client already understands instead of silently pretending to succeed.
+/// Watching and pull request discovery are harmless to skip, while a Git or Quick Action request
+/// fails with the wire code a client already understands instead of silently pretending to
+/// succeed.
 struct UnavailablePorts;
 
 impl UnavailablePorts {
@@ -159,6 +164,9 @@ impl QuickActionRunnerPort for UnavailablePorts {
     }
 }
 
+/// A host without forge support reports an empty stack instead of an error.
+impl PullRequestPort for UnavailablePorts {}
+
 /// Receives normalised agent events for persistence and fan-out.
 ///
 /// The runtime never decides what an event means for persisted state; it hands the event to this
@@ -192,6 +200,8 @@ pub struct RuntimeConfig {
     pub checkpoint_max_age_days: u64,
     /// File holding the operator's trusted Quick Action digests.
     pub trust_store_path: PathBuf,
+    /// Upper bound on one fast-model short-text generation call.
+    pub lightweight_generation_timeout: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -212,6 +222,9 @@ impl Default for RuntimeConfig {
             // Trust records live beside the rest of the host state, so a host that never supplies a
             // path still keeps them under the data directory.
             trust_store_path: crate::storage::default_data_dir().join("trusted_actions.json"),
+            // Short generated text must never hold a command or effect open indefinitely, so the
+            // default budget falls back to local text after fifteen seconds.
+            lightweight_generation_timeout: Duration::from_secs(15),
         }
     }
 }

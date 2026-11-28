@@ -661,6 +661,63 @@ impl Storage {
         rows.first().map(turn_from_row).transpose()
     }
 
+    /// Whether the operator fixed a thread's title against automatic renames.
+    pub async fn thread_title_locked(&self, thread_id: &str) -> Result<bool, CoreError> {
+        let rows = self
+            .fetch_all_read(
+                sqlx::query("SELECT title_locked FROM proj_threads WHERE thread_id = ?")
+                    .bind(thread_id),
+            )
+            .await?;
+        rows.first()
+            .map(|row| {
+                row.try_get::<i64, _>(0)
+                    .map(|value| value != 0)
+                    .map_err(CoreError::from)
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Number of turns of the thread that finished successfully.
+    pub async fn count_completed_turns(&self, thread_id: &str) -> Result<u64, CoreError> {
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT COUNT(*) FROM proj_turns WHERE thread_id = ? AND status = 'completed'",
+                )
+                .bind(thread_id),
+            )
+            .await?;
+        rows.first()
+            .map(|row| row.try_get::<i64, _>(0).map_err(CoreError::from))
+            .transpose()
+            .map(|count| count.unwrap_or_default().max(0) as u64)
+    }
+
+    /// The most recent completed turns of a thread, oldest first, capped at `limit`.
+    pub async fn list_completed_turns(
+        &self,
+        thread_id: &str,
+        limit: u32,
+    ) -> Result<Vec<Turn>, CoreError> {
+        let sql = format!(
+            "SELECT {TURN_COLUMNS} FROM proj_turns \
+             WHERE thread_id = ? AND status = 'completed' \
+             ORDER BY ordinal DESC, created_at DESC LIMIT ?"
+        );
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(thread_id)
+                    .bind(i64::from(limit)),
+            )
+            .await?;
+        let mut turns: Vec<Turn> = rows.iter().map(turn_from_row).collect::<Result<_, _>>()?;
+        turns.reverse();
+        Ok(turns)
+    }
+
     /// Look up one approval by identifier.
     pub async fn get_approval(&self, approval_id: &str) -> Result<Option<Approval>, CoreError> {
         let sql = format!("SELECT {APPROVAL_COLUMNS} FROM proj_approvals WHERE approval_id = ?");
@@ -1100,6 +1157,37 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(workspace_id))
             .await?;
         rows.iter().map(action_approval_from_row).collect()
+    }
+
+    /// Pending Quick Action approvals of every workspace as wire values, oldest first.
+    ///
+    /// A host-wide subscriber renders one overview across workspaces, so it needs the same ordered
+    /// projection the per-workspace listing produces, already decoded into the wire shape.
+    pub async fn list_all_pending_action_approvals(
+        &self,
+    ) -> Result<Vec<ActionApproval>, CoreError> {
+        let sql = format!(
+            "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals \
+             WHERE status = 'pending' ORDER BY created_at, approval_id"
+        );
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
+        rows.iter()
+            .map(action_approval_from_row)
+            .map(|record| record.and_then(|record| action_approval_to_wire(&record)))
+            .collect()
+    }
+
+    /// Thread identifiers currently waiting on provider authentication, ordered by identifier.
+    pub async fn list_auth_required_thread_ids(&self) -> Result<Vec<String>, CoreError> {
+        let rows = self
+            .fetch_all_read(sqlx::query(
+                "SELECT thread_id FROM proj_threads WHERE status = 'auth_required' \
+                 ORDER BY thread_id",
+            ))
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get("thread_id").map_err(CoreError::from))
+            .collect()
     }
 
     /// Cancel every pending Quick Action approval of one workspace, returning their identifiers.

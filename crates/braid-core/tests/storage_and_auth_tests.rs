@@ -1087,15 +1087,23 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
         .await
         .expect("applied migration count");
-    assert_eq!(applied, 3, "every additive migration must be recorded once");
+    assert_eq!(
+        applied, 4,
+        "all four additive migrations must be recorded once"
+    );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
         .await
         .expect("migration versions");
     assert_eq!(
         versions,
-        vec!["1".to_string(), "2".to_string(), "3".to_string()],
-        "every additive migration must be recorded once"
+        vec![
+            "1".to_string(),
+            "2".to_string(),
+            "3".to_string(),
+            "4".to_string()
+        ],
+        "all four additive migrations must be recorded once"
     );
 
     let decoded = second
@@ -1525,8 +1533,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        3,
-        "all three additive migrations must be recorded"
+        4,
+        "all four additive migrations must be recorded"
     );
 }
 
@@ -2348,4 +2356,162 @@ async fn list_thread_ids_by_workspace_is_exact_and_stable() {
             .is_empty(),
         "a workspace without threads returns an empty list"
     );
+}
+
+// REQ-009 / AC-018: shared redaction and bounded diagnostics export.
+use braid_core::diagnostics;
+use braid_core::redaction::redact;
+use braid_protocol::host::{HostDescriptor, HostKind};
+use braid_protocol::http::DiagnosticsBundle;
+
+#[test]
+fn redaction_masks_credentials_and_preserves_wire_identifiers() {
+    let hex_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let opaque_secret = "AbCdEf0123456789AbCdEf0123456789AbCdEf01";
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let input = format!(
+        "opaque {opaque_secret}\n\
+         token={hex_secret}\n\
+         Authorization: Bearer {opaque_secret}\n\
+         Cookie: braid_session={hex_secret}\n\
+         Basic {opaque_secret}\n\
+         auth.{opaque_secret}\n\
+         server password {opaque_secret}\n\
+         wire {uuid} braid.v1\n\
+         final line\n"
+    );
+
+    let redacted = redact(&input);
+    assert!(redacted.contains("[redacted]"), "secrets are masked");
+    assert!(!redacted.contains(hex_secret), "64-hex token is masked");
+    assert!(
+        !redacted.contains(opaque_secret),
+        "base64url token is masked"
+    );
+    for label in [
+        "Authorization: Bearer",
+        "Cookie: braid_session=",
+        "Basic",
+        "auth.",
+        "server password",
+    ] {
+        assert!(redacted.contains(label), "label {label} survives redaction");
+    }
+    assert!(redacted.contains(uuid), "standard UUID stays readable");
+    assert!(redacted.contains("braid.v1"), "subprotocol stays readable");
+    assert_eq!(
+        redacted.lines().count(),
+        input.lines().count(),
+        "line breaks survive redaction"
+    );
+    assert!(redacted.lines().any(|line| line == "final line"));
+}
+
+#[tokio::test]
+async fn diagnostics_collect_returns_bounded_redacted_bundle() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config_secret = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let bearer_secret = "AbCdEf0123456789AbCdEf0123456789AbCdEf01";
+    let log_hex_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let marker = "DIAGNOSTICS_TAIL_MARKER_9F2C71";
+
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!("display_name = \"Brave {config_secret}\"\n"),
+    )
+    .expect("write config");
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).expect("create logs dir");
+    let log = format!(
+        "{filler}Authorization: Bearer {bearer_secret}\ntoken={log_hex_secret}\n{marker}\n",
+        filler = "filler filler filler\n".repeat(30_000)
+    );
+    assert!(log.len() > 512 * 1024, "log fixture exceeds 512 KiB");
+    std::fs::write(logs.join("braid.log.2026-01-01"), log).expect("write log");
+
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "diag-project", "Diagnostics", base).await;
+    insert_workspace_row(&storage, "diag-ws", "diag-project", base).await;
+    insert_thread_row(
+        &storage,
+        "diag-thread",
+        "diag-project",
+        "diag-ws",
+        "Diagnostics",
+        "idle",
+        base,
+    )
+    .await;
+    insert_turn_row(
+        &storage,
+        "diag-turn",
+        "diag-thread",
+        0,
+        "completed",
+        base,
+        None,
+    )
+    .await;
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+             VALUES ('diag-approval', 'diag-thread', 'diag-turn', 'tool', 'pending', '{{}}', {base})"
+        ))
+        .await
+        .expect("insert pending approval");
+    let service = TokenService::new(storage.clone());
+    let _issued = service
+        .issue_device_token("diagnostics-device")
+        .await
+        .expect("issue device token");
+
+    let host = HostDescriptor {
+        host_id: "diagnostics-host".to_string(),
+        display_name: "Diagnostics Host".to_string(),
+        kind: HostKind::RemoteHeadless,
+        ..HostDescriptor::default()
+    };
+    let started_at_ms = now_ms() - 5_000;
+    let bundle: DiagnosticsBundle =
+        diagnostics::collect(dir.path(), host.clone(), &storage, started_at_ms)
+            .await
+            .expect("collect diagnostics");
+
+    assert_eq!(bundle.host, host, "supplied descriptor is echoed");
+    assert!(bundle.config_toml.contains("[redacted]"));
+    assert!(!bundle.config_toml.contains(config_secret));
+    assert!(bundle.log_tail.len() <= 256 * 1024, "log tail is bounded");
+    assert!(bundle.log_tail.contains(marker), "tail end is retained");
+    assert!(
+        bundle.log_tail.contains("[redacted]"),
+        "tail is re-redacted"
+    );
+    assert!(!bundle.log_tail.contains(log_hex_secret));
+    assert!(!bundle.log_tail.contains(bearer_secret));
+    assert!(bundle.runtime.thread_count >= 1);
+    assert!(bundle.runtime.turn_count >= 1);
+    assert!(bundle.runtime.pending_approval_count >= 1);
+    assert!(bundle.runtime.device_token_count >= 1);
+    assert!(bundle.runtime.uptime_ms >= 5_000);
+    assert!(bundle.runtime.uptime_ms < 60_000);
+    assert!(bundle.generated_at > 0);
+}
+
+#[tokio::test]
+async fn diagnostics_collect_succeeds_without_config_or_log_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let started_at_ms = now_ms();
+    let bundle: DiagnosticsBundle = diagnostics::collect(
+        dir.path(),
+        HostDescriptor::default(),
+        &storage,
+        started_at_ms,
+    )
+    .await
+    .expect("collect diagnostics without config or logs");
+    assert!(bundle.config_toml.is_empty());
+    assert!(bundle.log_tail.is_empty());
+    assert!(bundle.generated_at > 0);
 }

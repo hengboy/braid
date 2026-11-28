@@ -23,7 +23,7 @@ use braid_protocol::domain::{
     WorkspaceMode, WorkspaceStatus,
 };
 use braid_protocol::error::ErrorCode;
-use braid_protocol::http::ErrorBody;
+use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, MessageSubmitParams,
     ThreadCreateParams, ThreadSubscribeResult,
@@ -36,12 +36,13 @@ use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
-    CheckpointSnapshot, NormalizedAgentEvent, ProviderRegistry, QuickActionSpawnRequest,
-    SteerInput, WorktreeRequest,
+    CheckpointSnapshot, NormalizedAgentEvent, ProviderRegistry, PullRequestPort,
+    PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput, WorktreeRequest,
 };
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
+use crate::runtime::handoff;
 use crate::runtime::supervisor::ActiveRunSupervisor;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
 use crate::runtime::{RuntimeConfig, RuntimePorts, RuntimeSink};
@@ -57,10 +58,12 @@ use crate::trust::{
 
 /// Lease held by the runtime's own outbox worker.
 const OUTBOX_LEASE: Duration = Duration::from_secs(30);
-/// Characters kept from a thread's first message when deriving its title.
-const TITLE_CHARS: usize = 60;
 /// Retry budget of a title derivation.
 const TITLE_RETRIES: u32 = 3;
+/// Retry budget of one pull request stack refresh.
+const PR_SYNC_RETRIES: u32 = 3;
+/// Completed turns of prior context a portable handoff carries.
+const HANDOFF_CONTEXT_TURNS: u32 = 6;
 
 /// Entry point that assembles a host runtime.
 pub struct Runtime;
@@ -113,7 +116,10 @@ impl Runtime {
             "gen_title",
             Arc::new(GenTitleHandler {
                 handle: tokio::runtime::Handle::current(),
+                storage: storage.clone(),
+                providers: providers.clone(),
                 requests: tx.clone(),
+                timeout: config.lightweight_generation_timeout,
             }),
         );
         let ports = Arc::new(ports);
@@ -138,6 +144,15 @@ impl Runtime {
                 max_age_days: config.checkpoint_max_age_days,
             }),
         );
+        outbox.register(
+            "sync_pr",
+            Arc::new(SyncPullRequestsHandler {
+                handle: tokio::runtime::Handle::current(),
+                storage: storage.clone(),
+                pull_requests: ports.pull_request.clone(),
+                requests: tx.clone(),
+            }),
+        );
 
         // Adapter-owned background loops release completed provider subprocesses once their idle
         // budget elapses, so a finished session does not keep a child alive for the host lifetime.
@@ -155,6 +170,7 @@ impl Runtime {
             trust: crate::trust::TrustStore::new(config.trust_store_path.clone()),
             checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
             checkpoint_max_untracked: config.checkpoint_max_untracked,
+            lightweight_generation_timeout: config.lightweight_generation_timeout,
         };
         tokio::spawn(async move { actor.run(rx).await });
 
@@ -402,6 +418,8 @@ enum RuntimeRequest {
     RenameThread {
         thread_id: String,
         title: String,
+        /// Automatic renames honour a locked title; an explicit rename always applies.
+        auto: bool,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     /// Persist one captured turn checkpoint, link its turn and publish the result.
@@ -410,6 +428,12 @@ enum RuntimeRequest {
         turn_id: String,
         checkpoint_id: String,
         snapshot: CheckpointSnapshot,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    /// Replace one thread's pull request stack projection and publish the update.
+    PersistPullRequests {
+        thread_id: String,
+        pull_requests: Vec<PullRequestRecord>,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     /// Stop the actor after the current request.
@@ -434,6 +458,8 @@ enum Action {
         thread: Thread,
         turn: Box<Turn>,
         cwd: PathBuf,
+        /// Portable handoff summary prefixed to the provider context only.
+        handoff: Option<String>,
     },
     Steer {
         turn_id: String,
@@ -541,6 +567,14 @@ impl Outcome {
     }
 }
 
+/// A handoff summary generated before a cross-provider message commits.
+struct PreparedHandoff {
+    previous_provider: String,
+    next_provider: String,
+    summary: String,
+    source: TextGenerationSource,
+}
+
 /// The one loop that applies commands and provider events in arrival order.
 struct Actor {
     storage: Storage,
@@ -554,6 +588,7 @@ struct Actor {
     trust: crate::trust::TrustStore,
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
+    lightweight_generation_timeout: Duration,
 }
 
 impl Actor {
@@ -572,9 +607,10 @@ impl Actor {
                 RuntimeRequest::RenameThread {
                     thread_id,
                     title,
+                    auto,
                     reply,
                 } => {
-                    let result = self.rename_thread(thread_id, title).await;
+                    let result = self.rename_thread(thread_id, title, auto).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::PersistCheckpoint {
@@ -587,6 +623,14 @@ impl Actor {
                     let result = self
                         .persist_checkpoint(thread_id, turn_id, checkpoint_id, snapshot)
                         .await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::PersistPullRequests {
+                    thread_id,
+                    pull_requests,
+                    reply,
+                } => {
+                    let result = self.persist_pull_requests(thread_id, pull_requests).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::Shutdown { reply } => {
@@ -626,6 +670,12 @@ impl Actor {
         }
 
         let now = crate::now_ms();
+        // A cross-provider handoff is generated before the write transaction opens: the fast model
+        // reads persisted state only, and a slow model must never hold the single writer open.
+        let prepared_handoff = match &envelope.command {
+            Command::MessageSubmit(params) => self.prepare_handoff(params).await?,
+            _ => None,
+        };
         let mut transaction = self.storage.write_pool().begin().await?;
         let mut responded_approval: Option<String> = None;
         let mut outcome = match envelope.command {
@@ -634,7 +684,7 @@ impl Actor {
                     .await?
             }
             Command::MessageSubmit(params) => {
-                self.plan_message_submit(&mut transaction, params, now)
+                self.plan_message_submit(&mut transaction, params, now, prepared_handoff)
                     .await?
             }
             Command::TurnCancel {
@@ -675,8 +725,14 @@ impl Actor {
                 resolved
             }
             // These commands are served by the transport that owns the connection.
-            Command::SessionHello(_) | Command::ThreadSubscribe(_) | Command::Unknown => {
-                not_handled_by_runtime()
+            Command::SessionHello(_)
+            | Command::ThreadSubscribe(_)
+            | Command::GlobalSubscribe
+            | Command::SessionPing
+            | Command::Unknown => not_handled_by_runtime(),
+            Command::ThreadRename { thread_id, title } => {
+                self.plan_thread_rename(&mut transaction, &thread_id, title, now)
+                    .await?
             }
             Command::QueuedTurnEdit {
                 thread_id,
@@ -918,16 +974,113 @@ impl Actor {
         }
     }
 
+    /// Generate the portable handoff for a cross-provider message before its transaction opens.
+    ///
+    /// Generation reads only committed state, so a slow fast-model call happens outside the single
+    /// writer. A thread that never completed a turn has nothing to summarise and is skipped
+    /// entirely, and an unavailable or failing provider is summarised locally.
+    async fn prepare_handoff(
+        &self,
+        params: &MessageSubmitParams,
+    ) -> Result<Option<PreparedHandoff>, CoreError> {
+        let Some(thread) = self.storage.get_thread(&params.thread_id).await? else {
+            return Ok(None);
+        };
+        let next_provider = params
+            .provider
+            .clone()
+            .unwrap_or_else(|| thread.provider.clone());
+        if next_provider == thread.provider {
+            return Ok(None);
+        }
+        if self
+            .storage
+            .count_completed_turns(&thread.thread_id)
+            .await?
+            == 0
+        {
+            return Ok(None);
+        }
+        let turns = self
+            .storage
+            .list_completed_turns(&thread.thread_id, HANDOFF_CONTEXT_TURNS)
+            .await?;
+        let adapter = self.providers.get(&next_provider);
+        let (summary, source) = handoff::generate_handoff(
+            adapter.as_deref(),
+            &thread.provider,
+            &next_provider,
+            &turns,
+            self.lightweight_generation_timeout,
+        )
+        .await;
+        Ok(Some(PreparedHandoff {
+            previous_provider: thread.provider,
+            next_provider,
+            summary,
+            source,
+        }))
+    }
+
+    /// Apply an explicit operator rename and lock the title against automatic renames.
+    async fn plan_thread_rename(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        title: String,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::ValidationFailed,
+                "thread title must not be empty",
+            ));
+        }
+        let mut thread = load_thread(transaction, thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        sqlx::query(
+            "UPDATE proj_threads SET title = ?, title_locked = 1, updated_at = ? \
+             WHERE thread_id = ?",
+        )
+        .bind(&title)
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        thread.title = title.clone();
+        thread.updated_at = now;
+
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome
+            .events
+            .push(("thread_renamed", ServerEvent::ThreadRenamed { thread }));
+        outcome.data = json!({ "thread_id": thread_id, "title": title });
+        Ok(outcome)
+    }
+
     /// Persist a derived title as the thread projection, commit one update event and publish it.
     ///
     /// The reply is sent by the caller only after this returns, so a title change reaches the event
-    /// stream before the effect that produced it is marked done.
-    async fn rename_thread(&self, thread_id: String, title: String) -> Result<(), CoreError> {
+    /// stream before the effect that produced it is marked done. An automatic rename leaves a
+    /// locked title untouched: the lock is checked inside the same transaction that would rewrite
+    /// it, so a manual rename that commits first always wins.
+    async fn rename_thread(
+        &self,
+        thread_id: String,
+        title: String,
+        auto: bool,
+    ) -> Result<(), CoreError> {
         let now = crate::now_ms();
         let mut transaction = self.storage.write_pool().begin().await?;
         let mut thread = load_thread(&mut transaction, &thread_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        if auto && title_is_locked(&mut transaction, &thread_id).await? {
+            return Ok(());
+        }
         sqlx::query("UPDATE proj_threads SET title = ?, updated_at = ? WHERE thread_id = ?")
             .bind(&title)
             .bind(now)
@@ -1030,12 +1183,73 @@ impl Actor {
             .await
     }
 
+    /// Replace a thread's pull request stack and publish the committed update.
+    ///
+    /// The whole stack is rewritten so a pull request that was merged, closed or dropped from the
+    /// forge disappears from the projection instead of lingering with a stale state. An empty
+    /// stack is a valid answer and clears the thread's rows.
+    async fn persist_pull_requests(
+        &self,
+        thread_id: String,
+        pull_requests: Vec<PullRequestRecord>,
+    ) -> Result<(), CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.write_pool().begin().await?;
+        if load_thread(&mut transaction, &thread_id).await?.is_none() {
+            return Ok(());
+        }
+        sqlx::query("DELETE FROM proj_pull_requests WHERE thread_id = ?")
+            .bind(&thread_id)
+            .execute(&mut *transaction)
+            .await?;
+        for record in &pull_requests {
+            sqlx::query(
+                "INSERT INTO proj_pull_requests \
+                 (pr_id, thread_id, number, url, state, base_branch, head_branch, stack_order, \
+                  synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(format!("{thread_id}:{}", record.number))
+            .bind(&thread_id)
+            .bind(record.number)
+            .bind(&record.url)
+            .bind(record.state.as_str())
+            .bind(&record.base_branch)
+            .bind(&record.head_branch)
+            .bind(record.stack_order)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        let events = vec![(
+            "pull_requests_updated",
+            ServerEvent::PullRequestsUpdated {
+                thread_id: thread_id.clone(),
+                pull_requests,
+            },
+        )];
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await
+    }
+
     async fn execute(&self, actions: Vec<Action>) {
         for action in actions {
             match action {
-                Action::Dispatch { thread, turn, cwd } => {
-                    if let Err(error) = self.supervisor.dispatch(&thread, &turn, cwd).await {
-                        tracing::warn!(turn_id = %turn.turn_id, %error, "turn dispatch failed");
+                Action::Dispatch {
+                    thread,
+                    turn,
+                    cwd,
+                    handoff: summary,
+                } => {
+                    // The persisted turn keeps the operator's message; only the provider context
+                    // carries the handoff, so a later read of the turn never shows injected text.
+                    let mut dispatch_turn = turn;
+                    if let Some(summary) = summary {
+                        dispatch_turn.user_message.text =
+                            format!("{summary}\n\n{}", dispatch_turn.user_message.text);
+                    }
+                    if let Err(error) = self.supervisor.dispatch(&thread, &dispatch_turn, cwd).await
+                    {
+                        tracing::warn!(turn_id = %dispatch_turn.turn_id, %error, "turn dispatch failed");
                     }
                 }
                 Action::Steer { turn_id, input } => {
@@ -1254,6 +1468,17 @@ impl Actor {
                 now,
             )
             .await?;
+            // A fresh checkout starts with no pull request stack of its own, so the first read is
+            // scheduled with the checkout instead of waiting for the first completed turn.
+            self.outbox
+                .enqueue_in_tx(
+                    transaction,
+                    "sync_pr",
+                    Some(&format!("thread:{}", thread.thread_id)),
+                    json!({ "thread_id": &thread.thread_id }),
+                    PR_SYNC_RETRIES,
+                )
+                .await?;
         }
         Ok(outcome)
     }
@@ -1364,6 +1589,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: MessageSubmitParams,
         now: i64,
+        handoff: Option<PreparedHandoff>,
     ) -> Result<Outcome, CoreError> {
         if params.message.text.trim().is_empty() {
             return Ok(Outcome {
@@ -1557,10 +1783,24 @@ impl Actor {
                         thread: thread_after.clone(),
                     },
                 ));
+                if let Some(handoff) = &handoff {
+                    outcome.events.push((
+                        "activity",
+                        ServerEvent::Activity {
+                            activity: handoff_activity(
+                                &thread.thread_id,
+                                &turn.turn_id,
+                                handoff,
+                                now,
+                            ),
+                        },
+                    ));
+                }
                 outcome.actions.push(Action::Dispatch {
                     thread: thread_after.clone(),
                     turn: Box::new(turn.clone()),
                     cwd,
+                    handoff: handoff.as_ref().map(|handoff| handoff.summary.clone()),
                 });
                 if first_turn {
                     // The follow-up work commits with the turn that schedules it, so a crash cannot
@@ -1760,6 +2000,19 @@ impl Actor {
                         thread: thread_after.clone(),
                     },
                 ));
+                if let Some(handoff) = &handoff {
+                    outcome.events.push((
+                        "activity",
+                        ServerEvent::Activity {
+                            activity: handoff_activity(
+                                &thread.thread_id,
+                                &turn.turn_id,
+                                handoff,
+                                now,
+                            ),
+                        },
+                    ));
+                }
                 outcome.actions.push(Action::Cancel {
                     turn_id: cancelled.turn_id,
                 });
@@ -1767,6 +2020,7 @@ impl Actor {
                     thread: thread_after.clone(),
                     turn: Box::new(turn.clone()),
                     cwd,
+                    handoff: handoff.as_ref().map(|handoff| handoff.summary.clone()),
                 });
                 outcome.data = json!({
                     "dispatch": "restart_active",
@@ -1891,6 +2145,7 @@ impl Actor {
                     thread: thread_after,
                     turn: Box::new(next),
                     cwd,
+                    handoff: None,
                 });
             }
 
@@ -2062,6 +2317,7 @@ impl Actor {
                 thread: thread_after,
                 turn: Box::new(next),
                 cwd,
+                handoff: None,
             });
         }
         outcome.data = json!({ "queue_held": false });
@@ -2554,6 +2810,7 @@ impl Actor {
                     thread: thread_after,
                     turn: Box::new(promoted.clone()),
                     cwd,
+                    handoff: None,
                 });
                 outcome.data = serde_json::to_value(PromoteToSteerResult {
                     turn: promoted,
@@ -2611,6 +2868,7 @@ impl Actor {
                     thread: thread_after,
                     turn: Box::new(promoted.clone()),
                     cwd,
+                    handoff: None,
                 });
                 outcome.data = serde_json::to_value(PromoteToSteerResult {
                     turn: promoted,
@@ -2740,6 +2998,26 @@ impl Actor {
             },
         });
         outcome.data = serde_json::to_value(result)?;
+        // Merging moves the branch a pull request tracks, so the transaction that records the merge
+        // also refreshes the stack of the thread that owns the source checkout.
+        let owner_thread: Option<String> = sqlx::query_scalar(
+            "SELECT thread_id FROM proj_threads WHERE workspace_id = ? \
+             ORDER BY updated_at, thread_id LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        if let Some(thread_id) = owner_thread {
+            self.outbox
+                .enqueue_in_tx(
+                    transaction,
+                    "sync_pr",
+                    Some(&format!("thread:{thread_id}")),
+                    json!({ "thread_id": thread_id }),
+                    PR_SYNC_RETRIES,
+                )
+                .await?;
+        }
         Ok(outcome)
     }
 
@@ -4245,6 +4523,17 @@ impl Actor {
                 3,
             )
             .await?;
+        // The stack above the thread's branch may have changed while the turn ran, so the same
+        // transaction schedules a read-only refresh that can never fail the completed turn.
+        self.outbox
+            .enqueue_in_tx(
+                &mut transaction,
+                "sync_pr",
+                Some(&format!("thread:{thread_id}")),
+                json!({ "thread_id": &thread_id }),
+                PR_SYNC_RETRIES,
+            )
+            .await?;
         let completed = Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,
@@ -4325,6 +4614,7 @@ impl Actor {
                 thread: thread_after,
                 turn: Box::new(promoted),
                 cwd,
+                handoff: None,
             });
         } else if current_thread.status == ThreadStatus::AuthRequired {
             // A missing credential outlives the turn, so the thread stays actionable instead of
@@ -4348,6 +4638,7 @@ impl Actor {
                     thread: thread_after,
                     turn: Box::new(next),
                     cwd,
+                    handoff: None,
                 });
             } else {
                 sqlx::query(
@@ -5149,6 +5440,19 @@ async fn load_thread(
     row.as_ref().map(thread_from_row).transpose()
 }
 
+/// Whether an operator locked the thread's title while the command transaction is open.
+async fn title_is_locked(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<bool, CoreError> {
+    let locked: Option<i64> =
+        sqlx::query_scalar("SELECT title_locked FROM proj_threads WHERE thread_id = ?")
+            .bind(thread_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    Ok(locked.unwrap_or(0) != 0)
+}
+
 async fn load_turn(
     transaction: &mut Transaction<'_, Sqlite>,
     turn_id: &str,
@@ -5454,21 +5758,43 @@ async fn project_root(
     Ok(root.map(PathBuf::from).unwrap_or_default())
 }
 
-/// Derives a thread title from the first line of its first message.
-fn derive_title(text: &str) -> String {
-    let first = text.lines().next().unwrap_or("").trim();
-    let title: String = first.chars().take(TITLE_CHARS).collect();
-    if title.is_empty() {
-        "New thread".to_owned()
-    } else {
-        title
+/// Build the timeline card describing one cross-provider handoff.
+fn handoff_activity(
+    thread_id: &str,
+    turn_id: &str,
+    handoff: &PreparedHandoff,
+    now: i64,
+) -> Activity {
+    Activity {
+        activity_id: uuid::Uuid::now_v7().to_string(),
+        thread_id: thread_id.to_owned(),
+        turn_id: Some(turn_id.to_owned()),
+        kind: ActivityKind::Handoff,
+        summary: format!(
+            "portable handoff from `{}` to `{}`",
+            handoff.previous_provider, handoff.next_provider
+        ),
+        payload: json!({
+            "previous_provider": handoff.previous_provider,
+            "next_provider": handoff.next_provider,
+            "source": handoff.source.as_str(),
+            "summary": handoff.summary,
+        }),
+        created_at: now,
     }
 }
 
-/// Outbox effect that turns a thread's first message into its title.
+/// Outbox effect that derives a thread's title from its first message.
+///
+/// The thread's own provider is asked for a title with its fast model, bounded by the configured
+/// generation timeout. A locked title skips the model entirely, and an unavailable or failing model
+/// falls back to the derived first line.
 struct GenTitleHandler {
     handle: tokio::runtime::Handle,
+    storage: Storage,
+    providers: Arc<dyn ProviderRegistry>,
     requests: mpsc::Sender<RuntimeRequest>,
+    timeout: Duration,
 }
 
 impl EffectHandler for GenTitleHandler {
@@ -5481,17 +5807,38 @@ impl EffectHandler for GenTitleHandler {
         let text = payload
             .get("text")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        let title = derive_title(text);
+            .unwrap_or_default()
+            .to_owned();
+        let storage = self.storage.clone();
+        let providers = self.providers.clone();
         let requests = self.requests.clone();
+        let timeout = self.timeout;
         // The actor owns the projection write, the committed event and its broadcast, so the
         // handler only asks for the rename and waits for that transaction to finish.
         self.handle.block_on(async move {
+            let Some(thread) = storage
+                .get_thread(&thread_id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            if storage
+                .thread_title_locked(&thread_id)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(());
+            }
+            let adapter = providers.get(&thread.provider);
+            let (title, _source) =
+                handoff::generate_title(adapter.as_deref(), &text, timeout).await;
             let (reply, response) = oneshot::channel();
             requests
                 .send(RuntimeRequest::RenameThread {
                     thread_id,
                     title,
+                    auto: true,
                     reply,
                 })
                 .await
@@ -5660,6 +6007,76 @@ impl EffectHandler for GcCheckpointsHandler {
                 }
             }
             Ok(())
+        })
+    }
+}
+
+/// Outbox effect that refreshes one thread's read-only pull request stack.
+///
+/// The effect resolves the thread's repository from persisted state without opening a write
+/// transaction, asks the port for the current stack and hands the records to the serial actor for
+/// persistence and publication. A host without a forge client, an unauthenticated client or a
+/// non-GitHub remote answers with an empty stack, so a failed sync only logs and never propagates
+/// to the turn or merge that scheduled it.
+struct SyncPullRequestsHandler {
+    handle: tokio::runtime::Handle,
+    storage: Storage,
+    pull_requests: Arc<dyn PullRequestPort>,
+    requests: mpsc::Sender<RuntimeRequest>,
+}
+
+impl EffectHandler for SyncPullRequestsHandler {
+    fn handle(&self, payload: &Value, _heartbeat: &Heartbeat) -> Result<(), String> {
+        let thread_id = payload
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "sync_pr payload has no thread_id".to_owned())?
+            .to_owned();
+        let storage = self.storage.clone();
+        let pull_requests = self.pull_requests.clone();
+        let requests = self.requests.clone();
+        self.handle.block_on(async move {
+            let Some(thread) = storage
+                .get_thread(&thread_id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            let Some(project) = storage
+                .get_project(&thread.project_id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            let records = match pull_requests
+                .sync(PullRequestSyncRequest {
+                    project_id: thread.project_id.clone(),
+                    thread_id: thread_id.clone(),
+                    repository_root: PathBuf::from(project.root_path),
+                })
+                .await
+            {
+                Ok(records) => records,
+                Err(error) => {
+                    tracing::warn!(%thread_id, %error, "pull request stack could not be read");
+                    return Ok(());
+                }
+            };
+            let (reply, response) = oneshot::channel();
+            requests
+                .send(RuntimeRequest::PersistPullRequests {
+                    thread_id,
+                    pull_requests: records,
+                    reply,
+                })
+                .await
+                .map_err(|_| "runtime is not accepting pull request updates".to_owned())?;
+            response
+                .await
+                .map_err(|_| "runtime stopped before persisting pull requests".to_owned())?
+                .map_err(|error| error.to_string())
         })
     }
 }

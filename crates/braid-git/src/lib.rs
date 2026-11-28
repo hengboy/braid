@@ -12,11 +12,13 @@ mod checkpoint;
 mod diff;
 mod error;
 mod lock;
+mod pr_sync;
 mod watcher;
 mod worktree;
 
 pub use diff::{DiffRequest, GitDiffService};
 pub use error::GitError;
+pub use pr_sync::GitPullRequestService;
 pub use watcher::{WorkspaceFileChange, WorkspaceWatcher, WorkspaceWatcherConfig};
 pub use worktree::{GitWorkspace, GitWorkspaceConfig};
 

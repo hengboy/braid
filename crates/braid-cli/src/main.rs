@@ -199,6 +199,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         })),
         watcher: watcher.clone(),
         quick_action: pty.clone(),
+        ..RuntimePorts::default()
     };
 
     let runtime = Runtime::spawn_with_ports(
