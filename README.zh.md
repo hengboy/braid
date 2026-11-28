@@ -11,7 +11,14 @@ Braid 是一个本地多智能体工作台。一个 Rust 宿主进程驱动你�
 工作台界面。
 
 - **一套宿主，两个入口。** 无界面的 `braid` 二进制与 Tauri 桌面外壳装配同一份核心运行时和同一个
-  HTTP/WebSocket 路由。两者都不重写持久化、调度或线协议。
+  HTTP/WebSocket 路由。两者都不重写持久化、调度或线协议，而且无界面二进制可以把工作台内嵌进自身，
+  因此单个文件在没有 `dist/`、Node 或 Bun 的机器上也能运行。
+- **联邦对等宿主。** 桌面外壳可把其他 Braid 宿主注册为对等宿主，在它们之间切换、聚合待决审批，并把
+  总数同步到托盘角标。对等宿主令牌只存在于系统钥匙串或宿主密钥文件中，绝不进入浏览器存储；浏览器
+  构建仍然只与自身同源宿主通信。
+- **多种 provider 路径，一个接口。** Codex `app-server`、Claude Code `stream-json`、原生 OpenCode v2
+  服务端客户端、任意通用 Agent Client Protocol v1 智能体，以及可选的 Claude Agent SDK 桥接，都归一化
+  为同一套事件。注册表工具只有在其 SHA-256 摘要匹配后才会安装。
 - **可恢复的轮次。** 每一轮对话都是至多执行一次的受监督任务。文本和工具输出经过有上限的热缓冲区
   流出；已提交事件写入只追加日志，因此重连时只补发缺失的那一段。
 - **原生 provider 协议。** Codex 以 `codex app-server` 走 JSON-RPC，Claude Code 以
@@ -22,9 +29,10 @@ Braid 是一个本地多智能体工作台。一个 Rust 宿主进程驱动你�
 
 ## 当前状态
 
-第一阶段已构成可用的最小闭环：注册项目、创建线程、提交消息、观察轮次流式输出、应答审批、取消或
-排队轮次、断线重连并恢复。worktree、检查点、diff 审阅、终端面板与多宿主联邦尚未实现；数据库已预留
-相应表，后续可在不重建 schema 的前提下扩展。
+Braid 已跑通完整的本地闭环：注册项目、创建线程、提交消息、观察轮次流式输出、应答审批、取消或排队
+轮次、断线重连并恢复、评审隔离 worktree、还原检查点、在终端中运行 Quick Action、浏览对等宿主的目录、
+读取 pull request 栈、导出脱敏诊断信息，并在联邦宿主之间切换。数据库 schema 保持追加式，因此旧构建
+仍能读取自己的行。
 
 ## 仓库结构
 
@@ -33,25 +41,30 @@ Braid 是一个本地多智能体工作台。一个 Rust 宿主进程驱动你�
 | 层 | 路径 | 职责 |
 | --- | --- | --- |
 | L1 线协议 | `crates/braid-protocol` | `braid.v1` 的领域、RPC、HTTP、宿主与错误类型；TypeScript 导出的唯一来源 |
-| L2 宿主核心 | `crates/braid-core` | SQLite schema 与连接池、宿主身份、凭据、blob 存储、轮次运行时 |
-| L3 适配器 | `crates/braid-adapters` | Codex `app-server` 与 Claude Code `stream-json` 驱动、provider 注册表 |
+| L2 宿主核心 | `crates/braid-core` | SQLite schema 与连接池、宿主身份、凭据、对等宿主注册表、blob 存储、目录沙箱、诊断、轮次运行时 |
+| L3 适配器 | `crates/braid-adapters` | Codex、Claude Code、OpenCode v2 与 ACP v1 驱动、可选 `claude_sdk` 桥接、provider 注册表、工具安装器 |
+| L3b Git workspace | `crates/braid-git` | 隔离 worktree、检查点、diff、pull request 栈读取、文件监视 |
+| L3c 终端 | `crates/braid-pty` | 有界的交互式与 Quick Action 终端会话 |
 | L4 服务端 | `crates/braid-server` | `axum` 路由、`/ws/rpc`、`/api`、静态托管、Origin 与配对校验 |
-| L5 入口 | `crates/braid-cli` | 无界面 `serve`、`pair`、`auth` 命令 |
-| L5b 桌面外壳 | `src-tauri` | Tauri 2 窗口、内嵌宿主进程、原生 IPC、系统钥匙串凭据 |
+| L5 入口 | `crates/braid-cli` | 无界面 `serve`、`pair`、`auth`、`tools` 命令，内嵌 Web 客户端 |
+| L5b 桌面外壳 | `src-tauri` | Tauri 2 窗口、内嵌宿主、对等宿主管理、原生 IPC、系统钥匙串凭据 |
+| S1 可选 sidecar | `sidecars/sdk-bridge` | 基于 Claude Agent SDK 的 Bun/TypeScript 桥接，仅在启用时构建 |
 | F1 绑定 | `packages/protocol-ts` | 生成的 TypeScript 声明 |
-| F2 客户端运行时 | `packages/client-runtime` | 按宿主隔离的状态存储、JSON-RPC 客户端、HTTP 客户端、查询键 |
+| F2 客户端运行时 | `packages/client-runtime` | 按宿主隔离的状态存储、多宿主连接池、JSON-RPC、HTTP 与 PTY 客户端、查询键 |
 | F3 平台边界 | `src/platform` | 环境边界：浏览器适配器、Tauri 适配器、端点契约 |
-| F4 工作台 | `src/` | React 应用、功能视图、共享组件 |
+| F4 工作台 | `src/` | React 应用、功能视图、宿主切换器与审批收件箱、共享组件 |
 
 `braid-protocol` 不声明任何 `braid-*` 依赖。`crates/*` 不得声明 `tauri`、`tauri-build` 或
 `tauri-plugin-*`，桌面外壳是唯一的 Tauri 使用方。`packages/client-runtime` 不得声明 `react`、
 `react-dom` 或 `@tauri-apps/*`，且 `@tauri-apps/*` 只允许在 `src/platform/tauri-adapter.ts`
-中导入。
+中导入。无界面宿主在运行时不需要 Node、Bun 或 `dist/` 目录：只有可选的 SDK 桥接子进程使用
+JavaScript 运行时，而桌面外壳仍然加载其打包的客户端。
 
 ## 整体架构设计
 
-Braid 以「一台机器一个宿主」为单位。单个 Rust 进程持有数据库、智能体子进程与调度权；浏览器或
-WebView 只能经由 HTTP 与 WebSocket 接口访问它。这一形态由五条约束推出：
+Braid 以「一台机器一个宿主」为单位，而桌面工作台可以联邦若干这样的宿主，同时不合并它们的状态。
+单个 Rust 进程持有数据库、智能体子进程与调度权；浏览器或 WebView 只能经由 HTTP 与 WebSocket 接口
+访问它。这一形态由五条约束推出：
 
 | 约束 | 落点 |
 | --- | --- |
@@ -109,7 +122,11 @@ WebView 只能经由 HTTP 与 WebSocket 接口访问它。这一形态由五条�
 | 命令与事件日志 | `command_receipts`、`events`、`outbox_effects` | 幂等回执、有序历史、带租约的副作用 |
 | 领域投影 | `proj_projects`、`proj_workspaces`、`proj_threads`、`proj_turns`、`proj_approvals` | 每个接口读取的读模型 |
 | 访问控制 | `auth_tokens` | 已配对设备令牌的 SHA-256 摘要 |
-| 预留 | `proj_pull_requests`、`checkpoints`、`attachments` | 已定义形态，先于使用它们的功能存在 |
+| 联邦 | `remote_hosts` | 对等宿主的公开连接元数据；设备令牌留在密钥后端 |
+| 交付状态 | `proj_pull_requests`、`checkpoints`、`attachments`、`proj_action_approvals` | PR 栈、撤销点、上传附件、三选一 action 审批 |
+
+四个追加式迁移构成该 schema：初始表、持久化轮次输出、worktree 回滚与 action 审批，最后是对等宿主表
+与线程标题锁定。已应用的迁移绝不修改，新增列全部可空或有默认值。
 
 WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，使追加写入在各表间保持顺序可
 比。读取走只读连接池；一旦读路径试图写入，SQLite 层直接失败而不是静默成功。
@@ -120,8 +137,26 @@ WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，�
 - `braid-adapters` 可以调用 `braid-core` 的 Ports，但从不打开数据库。
 - `braid-server` 可以读取核心 API，但不持有自己的持久状态。
 - `src-tauri` 只保留四组 IPC（端点、目录与编辑器、窗口控制、托盘徽标）；业务逻辑留在 HTTP 与
-  WebSocket 接口之后。
-- `packages/client-runtime` 一次只认识一个宿主，且不导入 React 与任何 Tauri 包。
+  WebSocket 接口之后，因此对等宿主管理不增加原生命令。
+- `packages/client-runtime` 按宿主 id 保持互相隔离的状态，不导入 React 与任何 Tauri 包，也绝不把
+  宿主令牌写入浏览器存储。
+
+### 联邦、适配器与生成文本
+
+桌面外壳启动一个拥有对等宿主注册表的本地内嵌宿主；普通无界面宿主拒绝对等宿主管理。注册的对等宿主
+就是通过自身回环 URL 访问的普通 Braid 宿主，本地宿主在服务端用一次性配对码换取设备令牌。SQLite 只
+保存公开连接元数据；令牌存放在系统钥匙串或 `0600` 密钥文件中，每次读取都重新检查启用标志，并以仅存
+于内存的运行时令牌交给工作台。
+
+目录浏览是只读的，且被限制在 `allowed_project_roots` 内；该列表默认是规范化后的家目录，并在每次请求
+时重新规范化，因此 `..`、逃逸的符号链接与消失的根目录都会被拒绝而不是被跟随。诊断导出脱敏后的配置、
+有上限的最新日志尾部与不含行内容的计数，全部经过与日志文件相同的脱敏策略。
+
+智能体覆盖范围留在适配器接口之后。OpenCode 通过其 v2 HTTP 与 server-sent-event 接口驱动，既可挂接
+到已运行的服务端，也可自行持有回环子进程；通用 Agent Client Protocol v1 适配器服务任何讲该 stdio
+协议的智能体；可选的 Claude Agent SDK 桥接是一个 Bun sidecar，与原生 `claude` provider 并存而非取代
+它。标题、可移植交接与提交消息由 provider 的快速模型在有界超时内生成，失败时回落到确定性的本地文本，
+因此缓慢的模型永不阻塞轮次。pull request 栈通过运维方已登录的 `gh` CLI 读取，无法读取时退化为空列表。
 
 ## 通信架构设计
 
@@ -130,9 +165,9 @@ Braid 按载荷形态而不是按方便程度划分通道。控制流量小、�
 
 | 通道 | 协议 | 方向 | 承载 |
 | --- | --- | --- | --- |
-| `/ws/rpc` | WebSocket 上的 JSON-RPC 2.0 | 双向 | 命令、订阅、已提交与瞬时事件 |
-| `/api/*` | HTTP/JSON | 请求/响应 | 身份、配对、设备管理、读投影、blob 字节 |
-| 静态资源 | HTTP | 请求/响应 | 构建产物工作台（`dist/`） |
+| `/ws/rpc` | WebSocket 上的 JSON-RPC 2.0 | 双向 | 命令、线程与宿主级订阅、已提交与瞬时事件 |
+| `/api/*` | HTTP/JSON | 请求/响应 | 身份、配对、设备管理、读投影、对等宿主注册表、目录列举、诊断、pull request、提交消息、blob 字节 |
+| 静态资源 | HTTP | 请求/响应 | 构建产物工作台（`dist/`）或编译进二进制的副本 |
 | Tauri IPC | `invoke` | WebView → 外壳 | 端点、目录与编辑器、窗口控制、托盘徽标 |
 
 只有 `/api/health` 与 `/api/auth/pair` 不需要认证；其余 `/api` 路由与 `/ws/rpc` 都需要有效凭据：
@@ -237,6 +272,9 @@ Braid 按载荷形态而不是按方便程度划分通道。控制流量小、�
 | --- | --- | --- | --- |
 | Codex | `codex app-server` | stdio | JSON-RPC 2.0，握手含 `initialize`、`thread/start`、`turn/start` |
 | Claude Code | `claude -p --output-format stream-json --input-format stream-json --verbose` | stdio | NDJSON，审批走 `control_request`/`control_response` |
+| OpenCode | 挂接 `OPENCODE_SERVER_URL` 或启动 `opencode serve --hostname 127.0.0.1 --port 0` | 回环 HTTP + server-sent events | v2 的 session、prompt、permission 与 interrupt 端点 |
+| ACP 智能体 | 配置项 `acp_agents` 中的命令 | stdio | 来自固定 Agent Client Protocol v1 schema 的换行分隔 JSON-RPC |
+| Claude Agent SDK 桥接 | 已启用的 `sdk-bridge` 可执行文件 | stdio | 按 turn id 标记的 NDJSON `turn.start`/`turn.cancel` 帧 |
 
 每个轮次持有独立的长生命周期子进程。在 Unix 上子进程自成进程组，因此取消能覆盖整棵进程树；
 所有平台上终止都是分阶段的：先优雅停止，再等待有限宽限期，最后强制杀死，因此不会留下孤儿进程。
@@ -272,6 +310,8 @@ Braid 按载荷形态而不是按方便程度划分通道。控制流量小、�
 | Node.js | 26 | 与 CI 一致 |
 | pnpm | 12.23.0 | `packageManager` 字段与 workspace catalog |
 | `codex`、`claude` | 任意已登录版本 | 运行时可选，实时验收套件必需 |
+| `gh` | 任意已登录版本 | 可选；未安装时 pull request 栈保持为空 |
+| Bun | 1.x | 仅构建或测试可选的 `sidecars/sdk-bridge` 时需要 |
 | Tauri CLI | 2.x | 仅构建或打包桌面外壳时需要 |
 
 只运行宿主所需的是 Rust crate。前端产物是一个静态目录，由宿主直接托管。
@@ -307,12 +347,24 @@ braid auth revoke <token_id>             # 吊销设备
 界面无法建立 `/ws/rpc` 连接；要跑通端到端闭环，请用 `pnpm build` 配合
 `braid serve --web-dist dist`。
 
+要把工作台装进二进制，请构建两者并强制内嵌：
+
+```bash
+pnpm build
+BRAID_REQUIRE_EMBEDDED_WEB_DIST=1 cargo build --release -p braid-cli --locked
+```
+
+复制出来的 `braid` 之后无需旁边的 `dist/` 即可托管工作台，`--web-dist` 仍然可以覆盖它。
+`braid tools list|install|remove` 管理 `~/.braid/tools` 下的注册表工具，`braid serve --local-embedded`
+则启动唯一可以管理对等宿主的回环宿主。
+
 ### 桌面外壳
 
 桌面外壳通过 `src-tauri/tauri.conf.json` 加载 `../dist`，因此必须先构建前端。它会在随机的回环
-端口上启动同一套内嵌服务端，生成仅存在于本进程内存、从不落盘的令牌，并注册基于系统钥匙串的密钥
-存储（`keyring-core`：Apple Keychain、Windows Credential Manager、Linux keyutils）。自动化
-测试使用内存 mock 存储，因此不会触发钥匙串授权弹窗。
+端口上启动同一套内嵌服务端，生成仅存在于本进程内存、从不落盘的令牌，注册基于系统钥匙串的密钥
+存储（`keyring-core`：Apple Keychain、Windows Credential Manager、Linux keyutils），拥有对等宿主
+注册表，并把聚合后的待决审批数量同步到托盘角标。自动化测试使用内存 mock 存储，因此不会触发钥匙串
+授权弹窗。
 
 ```bash
 pnpm build
@@ -326,14 +378,20 @@ cargo tauri build                                # 打包（需要 Tauri CLI）
 
 | 路径 | 内容 |
 | --- | --- |
-| `braid.db` | SQLite 数据库：命令回执、事件日志、投影、设备令牌、outbox |
+| `braid.db` | SQLite 数据库：命令回执、事件日志、投影、设备令牌、对等宿主元数据、outbox |
 | `host.json` | 稳定的宿主身份（`host_id`、显示名） |
 | `pairing_codes.json` | 只存哈希、带有效期的配对码及咨询锁文件 |
 | `blobs/` | 内容寻址的附件与被溢出的轮次输出，首次写入时创建 |
-| `secret` | 可选的运维侧密钥文档，权限 `0600`，作为凭据回退来读取 |
+| `secret` | 可选的运维侧密钥文档，权限 `0600`，保存认证密钥与对等宿主令牌 |
+| `config.toml` | 可选的宿主配置覆盖 |
+| `logs/` | 脱敏的轮转日志与有上限的诊断尾部 |
+| `worktrees/` | 默认的隔离 worktree 根目录 |
+| `tools/` | 已安装的注册表工具，每个都经校验并原子解包 |
+| `trusted_actions.json` | `0600` 的 action 摘要，加锁并原子替换 |
 
 运行时状态永不进入 Git。无界面宿主优先从环境变量 `BRAID_AUTH_TOKEN` 读取本次运行的凭据，其次
-回退到 `secret` 文档；桌面外壳把令牌保留在进程内存中，provider 凭据存入系统钥匙串。
+回退到 `secret` 文档；桌面外壳把会话令牌保留在进程内存中，把对等宿主设备令牌与 provider 凭据存入
+系统钥匙串。
 
 ## 开发命令
 
@@ -351,11 +409,17 @@ cargo tauri build                                # 打包（需要 Tauri CLI）
 | 协议漂移检查 | `bash scripts/verify-protocol-ts.sh` |
 | 分层检查 | `bash scripts/verify-arch-boundaries.sh` |
 | 分层加最终产物检查 | `bash scripts/verify-arch-boundaries.sh --strict-final` |
+| 工具管理 | `braid tools list` 与 `braid tools install <id> --file <path> --sha256 <hex>` |
+| 可选 SDK 桥接 | `pnpm --filter @braid/sdk-bridge typecheck` 与 `build`（Bun） |
+| 浏览器 E2E | `pnpm build && BRAID_REQUIRE_EMBEDDED_WEB_DIST=1 cargo build -p braid-cli --locked && pnpm test:e2e` |
 | 真实 CLI 验收 | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-adapters --test live_cli_smoke -- --ignored --nocapture` |
 
-`--strict-final` 还会要求每个层入口文件与已构建的 `dist/`，因此请先执行 `pnpm build`。实时套件
-需要已登录的 `codex` 与 `claude`；缺失或未登录的 CLI 视为失败，绝不跳过。CI 只运行单一的
-`pnpm verify` 门禁，浏览器 E2E 检查仍是本地真实 Chrome 检查。
+`--strict-final` 还会要求每个层入口文件与已构建的 `dist/`，因此请先执行 `pnpm build`。浏览器 E2E
+检查用本地二进制运行两个真实 Chrome 场景：一个在没有 `dist/` 的目录中以纯浏览器方式托管内嵌客户端，
+另一个通过桌面桥接驱动一个回环本地宿主与两个对等宿主，切换宿主、断开其中一个并聚合另一个的审批。
+实时套件需要已登录的 `codex` 与 `claude`；缺失或未登录的 CLI 视为失败，绝不跳过。CI 只运行单一的
+`pnpm verify` 门禁，另有独立的 Linux 工作流证明复制出的单二进制不需要 Node 或 Bun，浏览器 E2E 检查
+仍是本地真实 Chrome 检查。
 
 ### 校验
 
@@ -382,6 +446,10 @@ Lint 抑制、忽略/跳过测试与 `biome.json` 排除项实行带过期日的
 下记录的逃逸缺陷验证检查本身。差异感知检查通过 `BRAID_VERIFY_CHANGED_FILES` 获得来自 `HEAD`（或
 `--diff-base <ref>`）的变更集，其中包含未跟踪文件，而全仓库运行完全不传集合。`rust-toolchain.toml`
 固定 Rust 1.94 并带 `clippy` 与 `rustfmt`，使本地与 CI 的结论一致。钩子需要显式安装，CI 仍是权威。
+`checks/test-manifest.json` 固定 Rust、桌面、根 Vitest 与客户端运行时的最少测试数，以及 ignored 与
+pending 上限，因此新增套件必须在同一次改动中抬高下限。独立的
+`.github/workflows/release-linux-binary.yml` 构建内嵌二进制、单独暂存并托管它，过程中不需要 Node、
+Bun 或 `dist/`，同时保持 `ci.yml` 中单步骤 `pnpm verify` 契约不变。
 
 ## 维持分层的硬性规则
 
@@ -412,16 +480,21 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 | 目标 | 需要改动 |
 | --- | --- |
 | 新增 provider | 在 `crates/braid-adapters` 实现 `ProviderAdapter` 并在 `AdapterRegistry` 注册；核心、传输与线协议不变 |
+| 新增 ACP 智能体 | 在 `~/.braid/config.toml` 的 `acp_agents` 中增加条目；通用适配器无需改代码 |
+| 安装注册表工具 | 加入 manifest 并运行 `braid tools install <id> --manifest <url>`；归档必须匹配其 SHA-256 |
 | 新增线协议类型或字段 | 修改 `crates/braid-protocol`，重新生成 TypeScript 绑定，保持增量式 |
 | 新增命令 | 在 `crates/braid-protocol/src/rpc.rs` 的 `Command` 中增加变体，在 `crates/braid-server/src/ws_rpc.rs` 处理，并在核心运行时 actor 中应用 |
 | 新增读接口 | 在 `crates/braid-protocol/src/http.rs` 增加 DTO，在 `crates/braid-server/src/api_*.rs` 实现处理器，再挂到受保护路由 |
 | 新增界面功能 | 在 `src/features/` 下新增目录；跨功能只能通过 `../<feature>` 或其 `index` 桶文件导入；环境差异留在 `src/platform` |
 | 修改持久化 | 在 `crates/braid-core/migrations/` 增加迁移；绝不修改已应用的迁移 |
 
-## 第一阶段的已知边界
+## 已知边界
 
-- `supports_pty`、`supports_paginated_diff`、`supports_attachments` 与 `supports_sdk_bridge`
-  均报告为 `false`；对应表与 DTO 已先于功能存在。
+- 能力位按宿主上报：`supports_remote_fs` 取决于已配置的项目根目录，`supports_sdk_bridge` 同时要求
+  设置项与已安装的可执行文件，而 `supports_pty`、`supports_paginated_diff`、`supports_attachments`、
+  `supports_diagnostics`、`supports_pr_sync` 与 `supports_handoff` 决定工作台中对应界面的可用性。
+- 对等宿主管理与多宿主切换器只存在于桌面外壳；浏览器构建只与一个同源宿主通信。
+- pull request 栈需要已登录的 `gh` 与 GitHub 远端；其他情况退化为空列表，而不是让轮次失败。
 - provider 探测有 4 秒启动预算；超时的探测转入后台继续，宿主描述会在之后刷新。
 - 崩溃恢复对未完成轮次有意采取有损策略：它们变为 `interrupted`，只能由用户显式恢复。
 - `src-tauri/gen/` 在构建期生成，不纳入版本控制。

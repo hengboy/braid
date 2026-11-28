@@ -12,7 +12,16 @@ React workbench over a loopback HTTP and WebSocket surface.
 
 - **One host, two entries.** The headless `braid` binary and the Tauri desktop shell assemble the
   same core runtime and the same HTTP/WebSocket router. Neither reimplements persistence,
-  scheduling or the wire protocol.
+  scheduling or the wire protocol, and the headless binary can embed the workbench so one file
+  runs with no `dist/`, Node or Bun beside it.
+- **Federated peers.** The desktop shell registers other Braid hosts as peers, switches between
+  them, aggregates their pending approvals and mirrors the total onto the tray badge. Peer tokens
+  live in the OS keychain or the host secret file, never in browser storage, and a browser build
+  still talks only to its own same-origin host.
+- **Several provider paths, one interface.** Codex `app-server`, Claude Code `stream-json`, a native
+  OpenCode v2 server client, any generic Agent Client Protocol v1 agent, and an optional Claude
+  Agent SDK bridge all normalise into the same events. Registry tools install only after their
+  SHA-256 digest matches.
 - **Durable turns.** A turn is an at-most-once supervised actor. Text and tool output stream
   through a bounded hot buffer; committed events land in an append-only log so a reconnect replays
   exactly the gap.
@@ -26,10 +35,11 @@ React workbench over a loopback HTTP and WebSocket surface.
 
 ## Status
 
-Phase one is a working minimum closed loop: register a project, create a thread, submit a message,
-watch the turn stream, answer approvals, cancel or queue turns, reconnect and recover. Worktrees,
-checkpoints, diff review, terminal panes and multi-host federation are not implemented yet; the
-database already reserves their tables so they can be added without a schema rebuild.
+Braid runs the complete local loop: register a project, create a thread, submit a message, watch
+the turn stream, answer approvals, cancel or queue turns, reconnect and recover, review the
+isolated worktree, restore a checkpoint, run a Quick Action in a terminal, browse a peer's
+directories, read pull-request stacks, export redacted diagnostics and switch between federated
+hosts. The database schema stays additive, so an older build keeps reading its own rows.
 
 ## Repository layout
 
@@ -39,26 +49,32 @@ frontend stacks the same way.
 | Layer | Path | Owns |
 | --- | --- | --- |
 | L1 wire schema | `crates/braid-protocol` | `braid.v1` domain, RPC, HTTP, host and error types; the TypeScript export source |
-| L2 host core | `crates/braid-core` | SQLite schema and pools, host identity, credentials, blob store, turn runtime |
-| L3 adapters | `crates/braid-adapters` | Codex `app-server` and Claude Code `stream-json` drivers, provider registry |
+| L2 host core | `crates/braid-core` | SQLite schema and pools, host identity, credentials, peer registry, blob store, directory sandbox, diagnostics, turn runtime |
+| L3 adapters | `crates/braid-adapters` | Codex, Claude Code, OpenCode v2 and ACP v1 drivers, optional `claude_sdk` bridge, provider registry, tool installer |
+| L3b git workspace | `crates/braid-git` | isolated worktrees, checkpoints, diff, pull-request stack reads, file watching |
+| L3c terminal | `crates/braid-pty` | bounded interactive and Quick Action terminal sessions |
 | L4 server | `crates/braid-server` | `axum` router, `/ws/rpc`, `/api`, static hosting, Origin and pairing enforcement |
-| L5 entry | `crates/braid-cli` | headless `serve`, `pair` and `auth` commands |
-| L5b desktop shell | `src-tauri` | Tauri 2 window, embedded host process, native IPC, OS keyring credentials |
+| L5 entry | `crates/braid-cli` | headless `serve`, `pair`, `auth` and `tools` commands, embedded web client |
+| L5b desktop shell | `src-tauri` | Tauri 2 window, embedded host, peer administration, native IPC, OS keyring credentials |
+| S1 optional sidecar | `sidecars/sdk-bridge` | Bun/TypeScript bridge over the Claude Agent SDK, only when enabled |
 | F1 bindings | `packages/protocol-ts` | generated TypeScript declarations |
-| F2 client runtime | `packages/client-runtime` | per-host state store, JSON-RPC client, HTTP client, query keys |
+| F2 client runtime | `packages/client-runtime` | per-host state store, multi-host pool, JSON-RPC, HTTP and PTY clients, query keys |
 | F3 platform | `src/platform` | environment boundary: browser adapter, Tauri adapter, endpoint contracts |
-| F4 workbench | `src/` | React app, feature views, shared components |
+| F4 workbench | `src/` | React app, feature views, host switcher and approval inbox, shared components |
 
 `braid-protocol` declares zero `braid-*` dependencies. `crates/*` must not declare `tauri`,
 `tauri-build` or `tauri-plugin-*`; the desktop shell is the only Tauri consumer.
 `packages/client-runtime` must not declare `react`, `react-dom` or `@tauri-apps/*`, and
-`@tauri-apps/*` imports are allowed only in `src/platform/tauri-adapter.ts`.
+`@tauri-apps/*` imports are allowed only in `src/platform/tauri-adapter.ts`. A headless host needs
+no Node, Bun or `dist/` directory at runtime: only the optional SDK bridge child uses a JavaScript
+runtime, and the desktop shell still loads its bundled client.
 
 ## Overall architecture design
 
-Braid is one host per machine. A single Rust process owns the database, the agent subprocesses and
-the schedule; a browser or a webview only ever reaches it through the HTTP and WebSocket surfaces.
-That shape follows from five constraints:
+Braid is one host per machine, and a desktop workbench can federate several of those hosts without
+merging their state. A single Rust process owns the database, the agent subprocesses and the
+schedule; a browser or a webview only ever reaches it through the HTTP and WebSocket surfaces. That
+shape follows from five constraints:
 
 | Constraint | Where it lands |
 | --- | --- |
@@ -118,7 +134,12 @@ One database holds all of it. Groups below follow the migration that creates the
 | Command and event log | `command_receipts`, `events`, `outbox_effects` | idempotency, ordered history, leased side effects |
 | Domain projections | `proj_projects`, `proj_workspaces`, `proj_threads`, `proj_turns`, `proj_approvals` | the read model every endpoint serves |
 | Access | `auth_tokens` | SHA-256 digests of paired device tokens |
-| Reserved | `proj_pull_requests`, `checkpoints`, `attachments` | shaped ahead of the features that will use them |
+| Federation | `remote_hosts` | public peer connection metadata; the device token stays in the secret backend |
+| Delivery state | `proj_pull_requests`, `checkpoints`, `attachments`, `proj_action_approvals` | PR stacks, undo points, uploads, three-way action approvals |
+
+Four additive migrations build that schema: the initial tables, persisted turn outputs, worktree
+rollback and action approvals, then peer hosts plus the thread title lock. No applied migration is
+ever edited, and every added column is nullable or defaulted.
 
 WAL mode, epoch-millisecond timestamps from `braid_core::now_ms` and UUIDv7 identifiers keep
 appends sequential and comparable across tables. A read goes to the read-only pool, which fails at
@@ -130,8 +151,34 @@ the SQLite level if a read path ever tries to write.
 - `braid-adapters` may call `braid-core` ports but never opens the database.
 - `braid-server` may read core APIs but holds no durable state of its own.
 - `src-tauri` keeps four IPC groups (endpoint, directory and editor, window control, tray badge);
-  business logic stays behind the HTTP and WebSocket surfaces.
-- `packages/client-runtime` knows one host at a time and imports no React and no Tauri package.
+  business logic stays behind the HTTP and WebSocket surfaces, so peer administration adds no
+  native command.
+- `packages/client-runtime` keeps one isolated store per host id, imports no React and no Tauri
+  package, and never writes a host token to browser storage.
+
+### Federation, adapters and generated text
+
+The desktop shell boots a local embedded host that owns the peer registry; an ordinary headless
+host refuses peer administration. A registered peer is an ordinary Braid host reached over its own
+loopback URL, and the local host exchanges its one-time pairing code server-side for a device
+token. Only public connection metadata is stored in SQLite; the token lives in the OS keychain or
+the `0600` secret file, is re-checked against the enabled flag on every read, and is handed to the
+workbench as an in-memory runtime token.
+
+Directory browsing is read-only and confined to `allowed_project_roots`, which default to the
+canonical home directory and are re-canonicalized on every request, so `..`, an escaping symlink and
+a vanished root are refused rather than followed. Diagnostics export the redacted configuration, a
+bounded tail of the newest logs and row-free counters, all through the same redaction policy as the
+log files.
+
+Agent coverage stays behind the adapter interface. OpenCode is driven through its v2 HTTP and
+server-sent-event surface, either attached to a running server or by owning a loopback child; a
+generic Agent Client Protocol v1 adapter serves any agent that speaks that stdio protocol; and the
+optional Claude Agent SDK bridge is a Bun sidecar that coexists with the native `claude` provider
+instead of replacing it. Titles, portable handoffs and commit messages come from a provider's fast
+model under a bounded timeout and fall back to deterministic local text, so a slow model never
+blocks a turn. Pull-request stacks are read through the operator's logged-in `gh` CLI and degrade
+to an empty list.
 
 ## Communication architecture design
 
@@ -141,9 +188,9 @@ them apart is what stops a 4 MiB tool output from delaying an approval decision.
 
 | Channel | Protocol | Direction | Owns |
 | --- | --- | --- | --- |
-| `/ws/rpc` | JSON-RPC 2.0 over WebSocket | bidirectional | commands, subscriptions, committed and transient events |
-| `/api/*` | HTTP/JSON | request/response | identity, pairing, device administration, read projections, blob bytes |
-| static | HTTP | request/response | the built workbench (`dist/`) |
+| `/ws/rpc` | JSON-RPC 2.0 over WebSocket | bidirectional | commands, thread and host-wide subscriptions, committed and transient events |
+| `/api/*` | HTTP/JSON | request/response | identity, pairing, device administration, read projections, peer registry, directory listing, diagnostics, pull requests, commit messages, blob bytes |
+| static | HTTP | request/response | the built workbench (`dist/`) or the copy compiled into the binary |
 | Tauri IPC | `invoke` | webview → shell | endpoint, directory and editor, window control, tray badge |
 
 Only `/api/health` and `/api/auth/pair` are unauthenticated; every other `/api` route and `/ws/rpc`
@@ -261,6 +308,9 @@ on the same ordered path as commands.
 | --- | --- | --- | --- |
 | Codex | `codex app-server` | stdio | JSON-RPC 2.0 with `initialize`, `thread/start`, `turn/start` |
 | Claude Code | `claude -p --output-format stream-json --input-format stream-json --verbose` | stdio | NDJSON, with `control_request`/`control_response` for approvals |
+| OpenCode | attached `OPENCODE_SERVER_URL` or `opencode serve --hostname 127.0.0.1 --port 0` | loopback HTTP + server-sent events | v2 session, prompt, permission and interrupt endpoints |
+| ACP agent | the configured `acp_agents` command | stdio | newline-delimited JSON-RPC from the pinned Agent Client Protocol v1 schema |
+| Claude Agent SDK bridge | enabled `sdk-bridge` executable | stdio | NDJSON `turn.start`/`turn.cancel` frames tagged by turn id |
 
 Each turn owns one long-lived child process. On Unix the child leads its own process group, so
 cancellation signals the whole tree; on every platform termination is staged as a graceful stop, a
@@ -301,6 +351,8 @@ speaks and stops retrying that host, while additive fields and unknown enum stri
 | Node.js | 26 | matches CI |
 | pnpm | 12.23.0 | `packageManager` field; workspace catalog |
 | `codex`, `claude` | any authenticated build | optional at runtime, required by the live suite |
+| `gh` | any authenticated build | optional; pull-request stacks stay empty without it |
+| Bun | 1.x | only to build or test the optional `sidecars/sdk-bridge` |
 | Tauri CLI | 2.x | only for building or bundling the desktop shell |
 
 The Rust crates are the only thing you need to run the host. The frontend bundle is a static
@@ -337,12 +389,24 @@ braid auth revoke <token_id>             # revoke a device
 allow-listed origins, so the UI served that way cannot open `/ws/rpc`; use `pnpm build` plus
 `braid serve --web-dist dist` for a working end-to-end loop.
 
+To ship the workbench inside the binary, build both and enforce the embed:
+
+```bash
+pnpm build
+BRAID_REQUIRE_EMBEDDED_WEB_DIST=1 cargo build --release -p braid-cli --locked
+```
+
+The copied `braid` then serves the workbench with no `dist/` beside it, and `--web-dist` still
+overrides it. `braid tools list|install|remove` manages registry tools under `~/.braid/tools`, and
+`braid serve --local-embedded` boots the loopback-only host that administers peer hosts.
+
 ### Desktop shell
 
 The desktop shell loads `../dist` through `src-tauri/tauri.conf.json`, so build the workbench first.
 It starts the same embedded server on an ephemeral loopback port, generates a per-process token
-that never touches disk, and registers an OS-keyring-backed secret store (`keyring-core`: Apple
-Keychain, Windows Credential Manager, Linux keyutils). Automated tests use the in-memory mock store
+that never touches disk, registers an OS-keyring-backed secret store (`keyring-core`: Apple
+Keychain, Windows Credential Manager, Linux keyutils), owns the peer registry and mirrors the
+aggregated pending-approval count onto the tray badge. Automated tests use the in-memory mock store
 so they never trigger a keychain prompt.
 
 ```bash
@@ -357,15 +421,20 @@ Everything a host persists lives under `~/.braid` (created with owner-only permi
 
 | Path | Contents |
 | --- | --- |
-| `braid.db` | SQLite database: receipts, event log, projections, device tokens, outbox |
+| `braid.db` | SQLite database: receipts, event log, projections, device tokens, peer metadata, outbox |
 | `host.json` | stable host identity (`host_id`, display name) |
 | `pairing_codes.json` | hashed, expiring pairing codes plus the advisory lock file |
 | `blobs/` | content-addressed attachments and spilled turn output, created on first write |
-| `secret` | optional operator-supplied secret document, `0600`, read as a credential fallback |
+| `secret` | optional operator-supplied secret document, `0600`, holding the auth secret and peer tokens |
+| `config.toml` | optional host configuration override |
+| `logs/` | redacted rotating logs and the bounded diagnostics tail |
+| `worktrees/` | default isolated worktree root |
+| `tools/` | installed registry tools, each verified and extracted atomically |
+| `trusted_actions.json` | `0600` action digests, locked and replaced atomically |
 
 Runtime state never enters Git. The headless host reads its credential from `BRAID_AUTH_TOKEN` for
-a single run, falling back to the `secret` document; the desktop shell keeps its token in process
-memory and provider credentials in the OS keyring.
+a single run, falling back to the `secret` document; the desktop shell keeps its session token in
+process memory, stores peer device tokens in the OS keychain and provider credentials there too.
 
 ## Development commands
 
@@ -383,12 +452,19 @@ memory and provider credentials in the OS keyring.
 | Protocol drift | `bash scripts/verify-protocol-ts.sh` |
 | Layering | `bash scripts/verify-arch-boundaries.sh` |
 | Layering plus final target | `bash scripts/verify-arch-boundaries.sh --strict-final` |
+| Tool administration | `braid tools list` and `braid tools install <id> --file <path> --sha256 <hex>` |
+| Optional SDK bridge | `pnpm --filter @braid/sdk-bridge typecheck` and `build` (Bun) |
+| Browser E2E | `pnpm build && BRAID_REQUIRE_EMBEDDED_WEB_DIST=1 cargo build -p braid-cli --locked && pnpm test:e2e` |
 | Live CLI acceptance | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-adapters --test live_cli_smoke -- --ignored --nocapture` |
 
 `--strict-final` additionally requires every layer entry file and a built `dist/`, so run
-`pnpm build` first. The live suite requires authenticated `codex` and `claude` binaries; a missing
-or unauthenticated CLI is a failure, never a skip. CI runs the single `pnpm verify` gate, and the
-browser E2E check stays a local real-Chrome check.
+`pnpm build` first. The browser E2E check runs two real-Chrome profiles against a local binary:
+a pure-browser host serving the embedded client from a directory with no `dist/`, and a desktop
+bridge that drives one loopback local host plus two peers, switching hosts, disconnecting one peer
+and aggregating another peer's approval. The live suite requires authenticated `codex` and `claude`
+binaries; a missing or unauthenticated CLI is a failure, never a skip. CI runs the single
+`pnpm verify` gate, a separate Linux workflow proves the copied single binary needs no Node or Bun,
+and the browser E2E check stays a local real-Chrome check.
 
 ### Verification
 
@@ -419,7 +495,12 @@ proves the checks themselves against declarative fixtures under `checks/fixtures
 under `checks/incidents/`. Diff-aware checks receive the changed set from `HEAD` (or `--diff-base <ref>`)
 through `BRAID_VERIFY_CHANGED_FILES`, untracked files included, while a whole-repository run passes no
 set at all. `rust-toolchain.toml` pins Rust 1.94 with `clippy` and `rustfmt` so local and CI verdicts
-match. Installation of the hook is explicit, and CI remains authoritative.
+match. Installation of the hook is explicit, and CI remains authoritative. `checks/test-manifest.json`
+pins the minimum Rust, desktop, root Vitest and client-runtime totals with ignored and pending
+ceilings, so a new suite raises the floor in the same change. The separate
+`.github/workflows/release-linux-binary.yml` builds the embedded binary, stages it alone and serves
+it with no Node, Bun or `dist/`, keeping the single-step `pnpm verify` contract in `ci.yml`
+untouched.
 
 ## Rules that keep the layers sound
 
@@ -451,16 +532,24 @@ The same boundary keeps business logic out of the four desktop IPC commands.
 | Goal | Touch |
 | --- | --- |
 | Add a provider | implement `ProviderAdapter` in `crates/braid-adapters`, register it in `AdapterRegistry`; core, transports and wire types stay unchanged |
+| Add an ACP agent | add it to `acp_agents` in `~/.braid/config.toml`; the generic adapter needs no code change |
+| Install a registry tool | add it to a manifest and run `braid tools install <id> --manifest <url>`; the archive must match its SHA-256 |
 | Add a wire type or field | edit `crates/braid-protocol`, regenerate the TypeScript bindings, keep the change additive |
 | Add a command | add it to `Command` in `crates/braid-protocol/src/rpc.rs`, handle it in `crates/braid-server/src/ws_rpc.rs`, apply it in the core runtime actor |
 | Add a read endpoint | add the DTO to `crates/braid-protocol/src/http.rs` and the handler in `crates/braid-server/src/api_*.rs`, then wire it into the protected router |
 | Add a UI feature | add a directory under `src/features/`; import another feature only through `../<feature>` or its `index` barrel, and keep environment behavior in `src/platform` |
 | Change persistence | add a migration under `crates/braid-core/migrations/`; never edit an applied migration |
 
-## Known phase-one boundaries
+## Known boundaries
 
-- `supports_pty`, `supports_paginated_diff`, `supports_attachments` and `supports_sdk_bridge` are
-  reported `false`; the corresponding tables and DTOs exist ahead of the features.
+- Capability flags are advertised per host: `supports_remote_fs` follows the configured project
+  roots, `supports_sdk_bridge` requires both the setting and an installed executable, and
+  `supports_pty`, `supports_paginated_diff`, `supports_attachments`, `supports_diagnostics`,
+  `supports_pr_sync` and `supports_handoff` gate their surfaces in the workbench.
+- Peer administration and the multi-host switcher exist only in the desktop shell; a browser build
+  stays on one same-origin host.
+- Pull-request stacks need an authenticated `gh` and a GitHub remote; anything else degrades to an
+  empty list instead of failing the turn.
 - Provider probes have a startup budget of four seconds; a slow probe continues in the background
   and the descriptor refreshes later.
 - Crash recovery is deliberately lossy for in-flight turns: they become `interrupted` and resume
