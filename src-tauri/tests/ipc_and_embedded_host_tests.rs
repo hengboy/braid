@@ -401,9 +401,12 @@ fn rotating_logs_are_created_and_redact_credentials_but_keep_uuids() {
     let authorization = "Bearer SENSITIVE_AUTHORIZATION_VALUE";
     let cookie = "braid_session=SENSITIVE_COOKIE_VALUE";
     let subprotocol = "auth.SENSITIVE_SUBPROTOCOL_TOKEN";
+    let server_password = "SENSITIVE_PASSWORD";
+    let basic_secret = "SENSITIVE_BASIC";
     let probe = format!(
         "correlation_id={uuid} token={hex} b64={base64url} Authorization: {authorization} \
-         Cookie: {cookie} Sec-WebSocket-Protocol: braid.v1, {subprotocol}"
+         Cookie: {cookie} Sec-WebSocket-Protocol: braid.v1, {subprotocol} \
+         server password {server_password} Basic {basic_secret}"
     );
 
     let redacted = logging::redact(&probe);
@@ -430,6 +433,22 @@ fn rotating_logs_are_created_and_redact_credentials_but_keep_uuids() {
     assert!(
         !redacted.contains("SENSITIVE_SUBPROTOCOL_TOKEN"),
         "auth. subprotocol must be masked: {redacted}"
+    );
+    assert!(
+        !redacted.contains(server_password),
+        "server password value must be masked: {redacted}"
+    );
+    assert!(
+        !redacted.contains(basic_secret),
+        "Basic scheme value must be masked: {redacted}"
+    );
+    assert!(
+        redacted.contains("server password"),
+        "the password label must stay readable: {redacted}"
+    );
+    assert!(
+        redacted.contains("Basic"),
+        "the Basic scheme label must stay readable: {redacted}"
     );
     assert!(redacted.contains("braid.v1"), "protocol name must survive");
 }
@@ -515,6 +534,253 @@ async fn desktop_http(
         .map(|(_, body)| body.to_owned())
         .unwrap_or_default();
     (status, body)
+}
+
+/// Same request as `desktop_http`, retaining the full response so header checks are possible.
+async fn desktop_http_raw(
+    endpoint: &LocalHostEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+) -> String {
+    let addr = endpoint.http_url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to embedded host");
+    let payload = body.unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        endpoint.session_token,
+        payload.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write embedded host request");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("embedded host responds promptly")
+        .expect("read response");
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+/// AC-012/AC-018: the embedded host wires the federation registry, sandbox and diagnostics export
+/// into its authenticated surfaces and advertises the matching capabilities over `session.hello`.
+#[tokio::test]
+async fn embedded_host_wires_federation_sandbox_diagnostics_and_capabilities() {
+    fn record(gaps: &mut Vec<String>, ok: bool, label: String) {
+        if !ok {
+            gaps.push(label);
+        }
+    }
+
+    let home = isolated_braid_home();
+    let home_root = std::fs::canonicalize(home.path())
+        .expect("canonical home")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::write(
+        HostConfig::path_in(home.path()),
+        format!(
+            "allowed_project_roots = [\"{home_root}\"]\n\
+             # server password SENSITIVE_CONFIG_PASSWORD\n"
+        ),
+    )
+    .expect("write isolated home config");
+    let log_dir = home.path().join("logs");
+    std::fs::create_dir_all(&log_dir).expect("create isolated log directory");
+    std::fs::write(
+        log_dir.join("braid.log"),
+        "server password SENSITIVE_LOG_PASSWORD\n",
+    )
+    .expect("write isolated log file");
+
+    let store: Arc<dyn SecretStore> = Arc::new(secret::mock_store().expect("mock store"));
+    let handle = start_local_host_with_secret_store(home.path().to_path_buf(), Arc::clone(&store))
+        .expect("embedded host starts");
+    let endpoint = handle.endpoint();
+    let mut gaps: Vec<String> = Vec::new();
+
+    let (status, body) = desktop_http(&endpoint, "GET", "/api/hosts", None).await;
+    record(
+        &mut gaps,
+        status.contains("200 OK"),
+        format!("GET /api/hosts status: {status} {body}"),
+    );
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        let empty = value
+            .get("hosts")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|hosts| hosts.is_empty());
+        record(
+            &mut gaps,
+            empty,
+            format!("GET /api/hosts must start with an empty hosts array: {body}"),
+        );
+    } else {
+        record(
+            &mut gaps,
+            false,
+            format!("GET /api/hosts must return JSON: {body}"),
+        );
+    }
+
+    let create = serde_json::json!({
+        "display_name": "Remote Fixture",
+        "base_url": "http://127.0.0.1:7420",
+        "token": "secret-token",
+    })
+    .to_string();
+    let (status, body) = desktop_http(&endpoint, "POST", "/api/hosts", Some(create)).await;
+    record(
+        &mut gaps,
+        status.contains("200 OK"),
+        format!("POST /api/hosts status: {status} {body}"),
+    );
+    let mut host_id = None;
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        host_id = value
+            .get("host_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        record(
+            &mut gaps,
+            host_id.is_some(),
+            format!("POST /api/hosts must return host_id: {body}"),
+        );
+    } else {
+        record(
+            &mut gaps,
+            false,
+            format!("POST /api/hosts must return JSON: {body}"),
+        );
+    }
+    if let Some(id) = host_id {
+        let secret = store
+            .get(&format!("remote_host:{id}"))
+            .await
+            .expect("read injected secret store");
+        record(
+            &mut gaps,
+            secret.as_deref() == Some("secret-token"),
+            format!("remote_host:{id} must hold the token, got {secret:?}"),
+        );
+    }
+
+    let (status, body) = desktop_http(&endpoint, "GET", "/api/fs/list", None).await;
+    record(
+        &mut gaps,
+        status.contains("200 OK"),
+        format!("GET /api/fs/list status: {status} {body}"),
+    );
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        let has_root = value
+            .get("roots")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|roots| {
+                roots
+                    .iter()
+                    .any(|root| root.as_str() == Some(home_root.as_str()))
+            });
+        record(
+            &mut gaps,
+            has_root,
+            format!("GET /api/fs/list roots must include the canonical home: {body}"),
+        );
+    } else {
+        record(
+            &mut gaps,
+            false,
+            format!("GET /api/fs/list must return JSON: {body}"),
+        );
+    }
+
+    let raw = desktop_http_raw(&endpoint, "GET", "/api/diagnostics", None).await;
+    let status_line = raw.lines().next().unwrap_or_default();
+    record(
+        &mut gaps,
+        status_line.contains("200 OK"),
+        format!("GET /api/diagnostics status: {status_line}"),
+    );
+    let attachment = raw.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("content-disposition:") && lower.contains("attachment")
+    });
+    record(
+        &mut gaps,
+        attachment,
+        "GET /api/diagnostics must carry Content-Disposition: attachment".to_owned(),
+    );
+    let diagnostics = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or("");
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(diagnostics.trim()) {
+        let config = value["config_toml"].as_str().unwrap_or_default();
+        let tail = value["log_tail"].as_str().unwrap_or_default();
+        record(
+            &mut gaps,
+            !config.is_empty() && !config.contains("SENSITIVE_CONFIG_PASSWORD"),
+            format!("diagnostics config_toml must be redacted: {config}"),
+        );
+        record(
+            &mut gaps,
+            !tail.is_empty() && !tail.contains("SENSITIVE_LOG_PASSWORD"),
+            format!("diagnostics log_tail must be redacted: {tail}"),
+        );
+    } else {
+        record(
+            &mut gaps,
+            false,
+            format!("diagnostics must return a JSON bundle: {diagnostics}"),
+        );
+    }
+
+    let (mut stream, _) = connect_ws(&endpoint, "tauri://localhost")
+        .await
+        .expect("rpc upgrade");
+    let hello = rpc_call(
+        &mut stream,
+        1,
+        "session.hello",
+        serde_json::json!({
+            "client_name": "desktop-federated-wiring",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    record(
+        &mut gaps,
+        hello["host"]["kind"] == serde_json::json!("local_embedded"),
+        format!("session.hello must report the embedded kind: {hello}"),
+    );
+    let capabilities = &hello["host"]["capabilities"];
+    for flag in [
+        "supports_remote_fs",
+        "supports_diagnostics",
+        "supports_pr_sync",
+        "supports_handoff",
+    ] {
+        record(
+            &mut gaps,
+            capabilities[flag] == serde_json::json!(true),
+            format!("{flag} must be enabled: {capabilities}"),
+        );
+    }
+    record(
+        &mut gaps,
+        capabilities["supports_sdk_bridge"] == serde_json::json!(false),
+        format!("supports_sdk_bridge must stay disabled: {capabilities}"),
+    );
+
+    handle.shutdown().await;
+    assert!(
+        gaps.is_empty(),
+        "desktop federation wiring gaps: {}",
+        gaps.join(" | ")
+    );
 }
 
 /// AC-012/AC-013: the embedded host advertises the same channels and its exit guard observes

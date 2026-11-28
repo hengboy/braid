@@ -4,8 +4,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post};
@@ -238,6 +238,18 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             .with_state(state.clone())
             .fallback_service(ServeDir::new(web_dist).fallback(ServeFile::new(index)));
         router = router.fallback_service(static_router);
+    } else if state.embedded_web.is_some() {
+        // Without a `web_dist` override the compiled-in bundle answers every path; an exact asset
+        // is served from the table and any unknown client route falls back to its SPA entry point.
+        let static_router = Router::new()
+            // An unmatched API or WebSocket path is a client error, never a client-side route.
+            .route("/api", any(unmatched_api))
+            .route("/api/{*rest}", any(unmatched_api))
+            .route("/ws", any(unmatched_api))
+            .route("/ws/{*rest}", any(unmatched_api))
+            .fallback(embedded_asset)
+            .with_state(state.clone());
+        router = router.fallback_service(static_router);
     }
 
     router
@@ -249,6 +261,29 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 /// Terminal handler for an unmatched API or WebSocket path under the static fallback router.
 async fn unmatched_api() -> StatusCode {
     StatusCode::NOT_FOUND
+}
+
+/// Serve the compiled-in web client: an exact embedded asset, otherwise the SPA index.
+///
+/// The index answers `/` and every client-side route so a deep link survives a reload, while an
+/// unmatched API or WebSocket path stays a plain `404` instead of being rewritten to HTML.
+async fn embedded_asset(State(state): State<Arc<ServerState>>, uri: Uri) -> Response {
+    let Some(assets) = state.embedded_web.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some((body, mime)) = assets.get(uri.path().trim_start_matches('/')) {
+        return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], body).into_response();
+    }
+    let path = uri.path();
+    if path == "/api" || path.starts_with("/api/") || path == "/ws" || path.starts_with("/ws/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match assets.get("index.html") {
+        Some((body, mime)) => {
+            (StatusCode::OK, [(header::CONTENT_TYPE, mime)], body).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// A running listener that can be addressed and shut down.

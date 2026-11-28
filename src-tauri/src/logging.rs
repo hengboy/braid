@@ -2,9 +2,9 @@
 //!
 //! The desktop host writes provider traffic, request metadata and URLs, so a credential can end
 //! up inside an otherwise harmless line. Every complete line therefore passes through
-//! [`redact`] before the rolling appender stores it: raw 256-bit hex tokens, long Base64URL
-//! tokens, `Authorization` headers, `Cookie` headers and `auth.` subprotocols are masked while
-//! standard hyphenated UUIDs and the `braid.v1` protocol name stay readable.
+//! [`redact`] before the rolling appender stores it. That policy is re-exported from
+//! `braid_core::redaction`, so the desktop shell masks exactly what the headless CLI, the outbox
+//! and the diagnostics bundle mask instead of carrying a near-duplicate copy of the rules.
 
 use std::fs;
 use std::io::{self, Write};
@@ -16,8 +16,9 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
-/// Placeholder substituted for any value that looks like a credential.
-const REDACTED: &str = "[redacted]";
+/// Credential masking policy shared with every other host output surface.
+pub use braid_core::redaction::redact;
+
 /// Directory created under the data directory to hold rotating log files.
 const LOG_DIR: &str = "logs";
 
@@ -52,124 +53,6 @@ pub fn init_for_data_dir(data_dir: &Path) -> io::Result<PathBuf> {
     // it is reported to the caller.
     tracing::info!(target: "braid", "desktop file logging initialized");
     newest_log_file(&log_dir)
-}
-
-/// Mask credentials in one line while preserving ordinary identifiers and layout.
-///
-/// Values following an `Authorization:` or `Cookie:` label are masked even when their shape
-/// alone is inconclusive, which covers opaque bearer tokens. A standard hyphenated
-/// `8-4-4-4-12` UUID is explicitly exempt from the length heuristic so correlation identifiers
-/// remain usable in logs and traces.
-pub fn redact(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut mask_next = 0_u8;
-
-    for (index, word) in text.split(' ').enumerate() {
-        if index > 0 {
-            output.push(' ');
-        }
-        if mask_next > 0 {
-            output.push_str(REDACTED);
-            mask_next -= 1;
-            if is_authorization_scheme(word) {
-                mask_next = 1;
-            }
-            continue;
-        }
-        if is_header_label(word) {
-            output.push_str(word);
-            mask_next = 1;
-            continue;
-        }
-        output.push_str(&mask_word(word));
-    }
-
-    output
-}
-
-/// Whether `word` introduces a header whose value is a credential.
-fn is_header_label(word: &str) -> bool {
-    let (_, core, suffix) = split_edges(word);
-    suffix.contains(':')
-        && (core.eq_ignore_ascii_case("authorization") || core.eq_ignore_ascii_case("cookie"))
-}
-
-/// Whether `word` is an HTTP authorization scheme introducing a second credential word.
-fn is_authorization_scheme(word: &str) -> bool {
-    let (_, core, _) = split_edges(word);
-    core.eq_ignore_ascii_case("bearer")
-        || core.eq_ignore_ascii_case("basic")
-        || core.eq_ignore_ascii_case("token")
-}
-
-/// Replace the credential portion of one whitespace-delimited word.
-fn mask_word(word: &str) -> String {
-    let (prefix, core, suffix) = split_edges(word);
-    if core.is_empty() {
-        return word.to_owned();
-    }
-
-    if let Some(rest) = core.strip_prefix("auth.")
-        && !rest.is_empty()
-    {
-        return format!("{prefix}auth.{REDACTED}{suffix}");
-    }
-
-    if let Some((name, value)) = core.split_once('=') {
-        if is_sensitive_value(value) {
-            return format!("{prefix}{name}={REDACTED}{suffix}");
-        }
-        return word.to_owned();
-    }
-
-    if is_sensitive_value(core) {
-        return format!("{prefix}{REDACTED}{suffix}");
-    }
-    word.to_owned()
-}
-
-/// Whether `value` is a raw token the redaction policy must not leave in a log file.
-fn is_sensitive_value(value: &str) -> bool {
-    is_hex_token(value) || (value.len() >= 32 && is_base64url(value) && !is_uuid(value))
-}
-
-/// Whether `value` is a 256-bit token encoded as lowercase or uppercase hexadecimal.
-fn is_hex_token(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// Whether every byte of `value` belongs to the Base64URL alphabet.
-fn is_base64url(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-/// Whether `value` is a standard hyphenated `8-4-4-4-12` UUID.
-fn is_uuid(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    bytes.iter().enumerate().all(|(index, byte)| {
-        if matches!(index, 8 | 13 | 18 | 23) {
-            *byte == b'-'
-        } else {
-            byte.is_ascii_hexdigit()
-        }
-    })
-}
-
-/// Split punctuation on both sides of a word from its token characters.
-fn split_edges(word: &str) -> (&str, &str, &str) {
-    let start = word.find(is_token_char).unwrap_or(word.len());
-    let end = word.rfind(is_token_char).map_or(start, |index| index + 1);
-    (&word[..start], &word[start..end], &word[end..])
-}
-
-/// Characters that may appear inside a credential or a field label.
-fn is_token_char(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '=' | '+' | '/')
 }
 
 /// Create the log directory with owner-only permissions.

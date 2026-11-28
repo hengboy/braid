@@ -18,6 +18,18 @@ use braid_pty::{PtyManager, PtyManagerConfig};
 
 use crate::config::{DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MAX_PTY_SESSIONS, ServerConfig};
 
+/// Static web assets compiled into the host binary.
+///
+/// A host that embeds its built workbench supplies this so the listener can serve the SPA with no
+/// `dist/` directory on disk; an entry point that only hosts an external bundle leaves
+/// [`ServerCollaborators::embedded_web`] at its `None` default.
+pub trait StaticAssets: Send + Sync {
+    /// Look up one asset by its web-root-relative path without a leading slash.
+    ///
+    /// Returns the exact file bytes and the MIME type to announce for them.
+    fn get(&self, path: &str) -> Option<(&'static [u8], &'static str)>;
+}
+
 /// Redeemed code digests remembered for fast replay rejection.
 const REDEEMED_CODE_CAPACITY: usize = 64;
 
@@ -52,6 +64,8 @@ pub struct ServerCollaborators {
     pub started_at_ms: i64,
     /// Budget one short text generation may spend before local text is used.
     pub lightweight_generation_timeout: Duration,
+    /// Web client assets compiled into the binary, served when no `web_dist` is configured.
+    pub embedded_web: Option<Arc<dyn StaticAssets>>,
 }
 
 impl Default for ServerCollaborators {
@@ -71,6 +85,7 @@ impl Default for ServerCollaborators {
             supports_sdk_bridge: false,
             started_at_ms: braid_core::now_ms(),
             lightweight_generation_timeout: DEFAULT_LIGHTWEIGHT_GENERATION_TIMEOUT,
+            embedded_web: None,
         }
     }
 }
@@ -115,6 +130,8 @@ pub struct ServerState {
     pub started_at_ms: i64,
     /// Budget one short text generation may spend before local text is used.
     pub lightweight_generation_timeout: Duration,
+    /// Web client assets compiled into the binary, served when no `web_dist` is configured.
+    pub embedded_web: Option<Arc<dyn StaticAssets>>,
     /// Monotonic counter used to label WebSocket sessions.
     sessions: AtomicU64,
     /// Digests of pairing codes this listener already burned, newest last.
@@ -184,6 +201,7 @@ impl ServerState {
             supports_sdk_bridge: collaborators.supports_sdk_bridge,
             started_at_ms: collaborators.started_at_ms,
             lightweight_generation_timeout: collaborators.lightweight_generation_timeout,
+            embedded_web: collaborators.embedded_web,
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
         })

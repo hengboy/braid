@@ -16,19 +16,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use braid_adapters::acp::AcpAdapter;
+use braid_adapters::opencode::OpenCodeAdapter;
 use braid_adapters::process::WatchdogTimeouts;
 use braid_adapters::registry::{AdapterRegistry, RuntimeLimits as AdapterRuntimeLimits};
 use braid_core::HostConfig;
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
-use braid_core::ports::{ProviderRegistry, QuickActionRunnerPort, SecretStore};
+use braid_core::host_registry::HostRegistry;
+use braid_core::ports::{ProviderAdapter, ProviderRegistry, QuickActionRunnerPort, SecretStore};
 use braid_core::runtime::{
     ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts,
 };
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
 use braid_git::{
-    GitDiffService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher, WorkspaceWatcherConfig,
+    GitDiffService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
+    WorkspaceWatcherConfig,
 };
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind};
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION};
@@ -43,6 +47,8 @@ const PROBE_BUDGET: Duration = Duration::from_secs(4);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Browser origins the desktop webview may present to the control channel.
 const TAURI_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
+/// Installed location of the optional Claude Agent SDK bridge relative to the data directory.
+const SDK_BRIDGE_RELATIVE_PATH: &str = "tools/sdk-bridge/braid-sdk-bridge";
 
 /// Everything a webview needs to reach the embedded host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +321,7 @@ pub fn start_local_host_with_secret_store(
         std::sync::mpsc::sync_channel::<std::result::Result<StartedHost, String>>(1);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
+    let host_secrets = Arc::clone(&secret_store);
     let thread = std::thread::Builder::new()
         .name("braid-local-host".to_owned())
         .spawn(move || -> Result<()> {
@@ -324,7 +331,7 @@ pub fn start_local_host_with_secret_store(
                 .context("build the embedded host runtime")?;
             runtime.block_on(async move {
                 let (started, server, runtime_handle, pty, watcher, bridge) =
-                    match start_host(data_dir).await {
+                    match start_host(data_dir, host_secrets).await {
                         Ok(parts) => parts,
                         Err(error) => {
                             let _ = ready_tx.send(Err(format!("{error:#}")));
@@ -375,6 +382,7 @@ pub fn start_local_host_with_secret_store(
 /// Assemble and bind the embedded host on the calling runtime.
 async fn start_host(
     data_dir: PathBuf,
+    secret_store: Arc<dyn SecretStore>,
 ) -> Result<(
     StartedHost,
     ServerHandle,
@@ -387,6 +395,17 @@ async fn start_host(
         .context("load the host configuration")?;
     let limits = RuntimeLimits::from_config(&config);
     let max_attachment_bytes = config.max_attachment_bytes;
+    // The bridge is optional: an enabled setting without an installed executable keeps the
+    // adapter unregistered, and the advertised capability follows the same condition so the
+    // descriptor never claims a provider the registry does not own.
+    let sdk_bridge_path = config
+        .sdk_bridge_path
+        .clone()
+        .unwrap_or_else(|| data_dir.join(SDK_BRIDGE_RELATIVE_PATH));
+    let supports_sdk_bridge = config.sdk_bridge_enabled && sdk_bridge_path.is_file();
+    let allowed_project_roots = config.allowed_project_roots.clone();
+    let lightweight_generation_timeout =
+        Duration::from_secs(config.lightweight_generation_timeout_secs);
 
     let storage = Storage::open(StorageConfig {
         data_dir: data_dir.clone(),
@@ -407,8 +426,25 @@ async fn start_host(
     let session_token = TokenService::generate_token();
     let tokens = TokenService::with_memory_token(storage.clone(), &session_token);
 
-    let registry =
-        Arc::new(AdapterRegistry::default().with_runtime_limits(limits.adapter_limits()));
+    let registry = {
+        // A configured server URL attaches OpenCode to a running server; without one the adapter
+        // launches its own CLI and probes it like any other provider.
+        let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![match &config.opencode_server_url {
+            Some(url) => Arc::new(OpenCodeAdapter::new().with_server_url(url.clone())),
+            None => Arc::new(OpenCodeAdapter::new()),
+        }];
+        for agent in &config.acp_agents {
+            // The registry keys a provider by a `'static` id, so each configured agent id is
+            // interned once for the lifetime of the host instead of being rebuilt per turn.
+            let provider_id: &'static str = Box::leak(agent.agent_id.clone().into_boxed_str());
+            adapters.push(Arc::new(AcpAdapter::new(provider_id, agent.clone())));
+        }
+        Arc::new(
+            AdapterRegistry::with_providers(adapters)
+                .with_sdk_bridge(config.sdk_bridge_enabled, Some(sdk_bridge_path.clone()))
+                .with_runtime_limits(limits.adapter_limits()),
+        )
+    };
     if tokio::time::timeout(PROBE_BUDGET, registry.discover())
         .await
         .is_err()
@@ -442,7 +478,7 @@ async fn start_host(
         })),
         watcher: watcher.clone(),
         quick_action: pty.clone(),
-        ..RuntimePorts::default()
+        pull_request: Arc::new(GitPullRequestService::new()),
     };
 
     let runtime_handle = Runtime::spawn_with_ports(
@@ -457,6 +493,7 @@ async fn start_host(
             checkpoint_max_count: config.checkpoint_max_count,
             checkpoint_max_age_days: config.checkpoint_max_age_days,
             trust_store_path: trust_store_path.clone(),
+            lightweight_generation_timeout,
             ..RuntimeConfig::default()
         },
         ports.clone(),
@@ -502,7 +539,13 @@ async fn start_host(
     };
 
     let origins = merge_origins(&config.allowed_origins);
-    let descriptor = host_descriptor(&identity, providers.as_ref(), max_attachment_bytes);
+    let descriptor = host_descriptor(
+        &identity,
+        providers.as_ref(),
+        max_attachment_bytes,
+        supports_sdk_bridge,
+        !allowed_project_roots.is_empty(),
+    );
     let config = ServerConfig {
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         web_dist: None,
@@ -512,6 +555,12 @@ async fn start_host(
         host_kind: HostKind::LocalEmbedded,
     };
     let host_id = identity.host_id.clone();
+    // Only the embedded desktop host administers the federation, so its peer registry is always
+    // present and keeps tokens in the same keyring store as the rest of the shell.
+    let host_registry = Arc::new(HostRegistry::new(
+        storage.clone(),
+        Arc::clone(&secret_store),
+    ));
     let state = ServerState::with_collaborators(
         storage.clone(),
         tokens,
@@ -527,6 +576,11 @@ async fn start_host(
             ports,
             trust_store_path,
             max_attachment_bytes,
+            host_registry: Some(host_registry),
+            allowed_project_roots,
+            data_dir: data_dir.clone(),
+            supports_sdk_bridge,
+            lightweight_generation_timeout,
             ..ServerCollaborators::default()
         },
     );
@@ -556,6 +610,8 @@ fn host_descriptor(
     identity: &HostIdentity,
     providers: &dyn ProviderRegistry,
     max_attachment_bytes: u64,
+    supports_sdk_bridge: bool,
+    supports_remote_fs: bool,
 ) -> HostDescriptor {
     HostDescriptor {
         host_id: identity.host_id.clone(),
@@ -574,11 +630,11 @@ fn host_descriptor(
             supports_paginated_diff: true,
             supports_attachments: true,
             max_attachment_bytes,
-            supports_sdk_bridge: false,
-            supports_remote_fs: false,
-            supports_diagnostics: false,
-            supports_pr_sync: false,
-            supports_handoff: false,
+            supports_sdk_bridge,
+            supports_remote_fs,
+            supports_diagnostics: true,
+            supports_pr_sync: true,
+            supports_handoff: true,
         },
     }
 }
@@ -596,6 +652,14 @@ pub fn run() {
             let store = handle.secret_store();
             app.manage(handle);
             app.manage(store);
+            // The tray is presentation only: it announces the pending-approval count the badge
+            // command pushes, while providers, credentials and persistence stay in the host.
+            let mut tray = tauri::tray::TrayIconBuilder::with_id("braid")
+                .tooltip(commands::tray_badge(None).1);
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray = tray.icon(icon);
+            }
+            tray.build(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

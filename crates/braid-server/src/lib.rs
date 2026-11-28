@@ -22,4 +22,4 @@ pub mod ws_rpc;
 
 pub use config::ServerConfig;
 pub use router::{ServerHandle, build_router, serve};
-pub use state::{ServerCollaborators, ServerState};
+pub use state::{ServerCollaborators, ServerState, StaticAssets};

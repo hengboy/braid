@@ -5,8 +5,10 @@
 //! binds a listener that prints one operator banner. The remaining commands mint pairing codes and
 //! administer paired devices against that same data directory.
 
+mod embedded_web;
 mod logging;
 mod secret_file;
+mod tools;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -14,21 +16,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use braid_adapters::acp::AcpAdapter;
+use braid_adapters::opencode::OpenCodeAdapter;
 use braid_adapters::process::WatchdogTimeouts;
 use braid_adapters::registry::{AdapterRegistry, RuntimeLimits};
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::config::HostConfig;
 use braid_core::host_identity::HostIdentity;
-use braid_core::ports::{ProviderRegistry, SecretStore};
+use braid_core::host_registry::HostRegistry;
+use braid_core::ports::{ProviderAdapter, ProviderRegistry, SecretStore};
 use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
 use braid_git::{
-    GitDiffService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher, WorkspaceWatcherConfig,
+    GitDiffService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
+    WorkspaceWatcherConfig,
 };
 use braid_protocol::host::HostKind;
 use braid_pty::{PtyManager, PtyManagerConfig};
-use braid_server::{ServerCollaborators, ServerConfig, ServerState, serve as serve_host};
+use braid_server::{
+    ServerCollaborators, ServerConfig, ServerState, StaticAssets, serve as serve_host,
+};
 use clap::{Parser, Subcommand};
 
 use crate::secret_file::FileSecretStore;
@@ -38,6 +46,9 @@ use crate::secret_file::FileSecretStore;
 /// A provider probe runs an installed CLI, which can be arbitrarily slow; the host must still
 /// become reachable, so a probe that overruns this budget continues in the background instead.
 const PROBE_BUDGET: Duration = Duration::from_secs(4);
+
+/// Location of the optional SDK bridge executable inside the host data directory.
+const SDK_BRIDGE_RELATIVE_PATH: &str = "tools/sdk-bridge/braid-sdk-bridge";
 
 /// Command-line surface of the host.
 #[derive(Debug, Parser)]
@@ -61,6 +72,12 @@ enum Command {
         #[command(subcommand)]
         action: AuthAction,
     },
+    /// Install, list or remove registry tools.
+    Tools {
+        /// Tool administration action.
+        #[command(subcommand)]
+        action: tools::ToolsAction,
+    },
 }
 
 /// Options of `braid serve`.
@@ -75,6 +92,9 @@ struct ServeArgs {
     /// Mint a pairing code at startup and permit a non-loopback bind.
     #[arg(long)]
     pair: bool,
+    /// Boot the loopback-only embedded host that may administer federated peers.
+    #[arg(long)]
+    local_embedded: bool,
 }
 
 /// Device administration actions.
@@ -100,6 +120,7 @@ async fn main() -> Result<()> {
         Command::Serve(args) => run_serve(args, data_dir).await,
         Command::Pair => run_pair(&data_dir).await,
         Command::Auth { action } => run_auth(action, &data_dir).await,
+        Command::Tools { action } => tools::run_tools(action, &data_dir).await,
     };
     log_handle.flush();
     result
@@ -107,6 +128,16 @@ async fn main() -> Result<()> {
 
 /// Serve the local host until the process is asked to stop.
 async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
+    // The embedded host owns the federation registry and the local credentials, so it must never be
+    // reachable from another machine; the check runs before any state is opened or listener bound.
+    if args.local_embedded && !args.bind.ip().is_loopback() {
+        bail!(
+            "`braid serve --local-embedded` requires a loopback bind address, but the requested \
+             address {} is not loopback",
+            args.bind
+        );
+    }
+
     // The configuration is resolved before any state is opened: a malformed document or a zero
     // interval must stop startup rather than leave a half-configured host running.
     let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
@@ -146,25 +177,58 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         .await
         .context("refusing to bind")?;
 
+    // Only the embedded host administers peers; a remote headless host leaves the registry absent
+    // so its `/api/hosts` routes stay refused. Peer tokens share the host-local secret document.
+    let host_registry = args.local_embedded.then(|| {
+        let secrets: Arc<dyn SecretStore> = Arc::new(FileSecretStore::new(data_dir.join("secret")));
+        Arc::new(HostRegistry::new(storage.clone(), secrets))
+    });
+
     let listener = ServerConfig {
         bind: args.bind,
         web_dist: args.web_dist.clone(),
         allowed_origins: config.allowed_origins.clone(),
         allow_non_loopback: !args.bind.ip().is_loopback(),
         pairing_required: args.pair,
-        host_kind: HostKind::RemoteHeadless,
+        host_kind: if args.local_embedded {
+            HostKind::LocalEmbedded
+        } else {
+            HostKind::RemoteHeadless
+        },
     };
     listener.validate().context("refusing to bind")?;
 
+    // Optional providers are registered only when they are configured, so a host without OpenCode,
+    // ACP agents or the SDK bridge still reports exactly the built-in Codex and Claude providers.
+    let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![match &config.opencode_server_url {
+        Some(url) => Arc::new(OpenCodeAdapter::new().with_server_url(url.clone())),
+        None => Arc::new(OpenCodeAdapter::new()),
+    }];
+    for agent in &config.acp_agents {
+        // The registry keys a provider by a `'static` id, so each configured agent id is interned
+        // once for the lifetime of the host instead of being rebuilt per registration.
+        let provider_id: &'static str = Box::leak(agent.agent_id.clone().into_boxed_str());
+        adapters.push(Arc::new(AcpAdapter::new(provider_id, agent.clone())));
+    }
+    let sdk_bridge_path = config
+        .sdk_bridge_path
+        .clone()
+        .unwrap_or_else(|| data_dir.join(SDK_BRIDGE_RELATIVE_PATH));
+    // An enabled bridge that is not installed stays absent, and the advertised capability follows
+    // the same condition so it never claims a provider the registry did not register.
+    let supports_sdk_bridge = config.sdk_bridge_enabled && sdk_bridge_path.is_file();
+
     let registry = Arc::new(
-        AdapterRegistry::default().with_runtime_limits(RuntimeLimits {
-            watchdog: WatchdogTimeouts {
-                streaming: Duration::from_secs(config.watchdog_streaming_timeout_secs),
-                reasoning: Duration::from_secs(config.watchdog_reasoning_timeout_secs),
-                tool_running: Duration::from_secs(config.watchdog_tool_timeout_secs),
-            },
-            idle_reap: Duration::from_secs(config.idle_process_reap_secs),
-        }),
+        AdapterRegistry::with_providers(adapters)
+            .with_sdk_bridge(config.sdk_bridge_enabled, Some(sdk_bridge_path))
+            .with_runtime_limits(RuntimeLimits {
+                watchdog: WatchdogTimeouts {
+                    streaming: Duration::from_secs(config.watchdog_streaming_timeout_secs),
+                    reasoning: Duration::from_secs(config.watchdog_reasoning_timeout_secs),
+                    tool_running: Duration::from_secs(config.watchdog_tool_timeout_secs),
+                },
+                idle_reap: Duration::from_secs(config.idle_process_reap_secs),
+            }),
     );
     match tokio::time::timeout(PROBE_BUDGET, registry.discover()).await {
         Ok(_) => {}
@@ -199,7 +263,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         })),
         watcher: watcher.clone(),
         quick_action: pty.clone(),
-        ..RuntimePorts::default()
+        pull_request: Arc::new(GitPullRequestService::new()),
     };
 
     let runtime = Runtime::spawn_with_ports(
@@ -214,6 +278,9 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             checkpoint_max_count: config.checkpoint_max_count,
             checkpoint_max_age_days: config.checkpoint_max_age_days,
             trust_store_path: trust_store_path.clone(),
+            lightweight_generation_timeout: Duration::from_secs(
+                config.lightweight_generation_timeout_secs,
+            ),
             ..RuntimeConfig::default()
         },
         ports.clone(),
@@ -259,6 +326,13 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         })
     };
 
+    // Without an explicit directory the compiled-in client is served, so a standalone binary needs
+    // no `dist/` on disk; an explicit `--web-dist` keeps its override priority in the router.
+    let embedded_web = args
+        .web_dist
+        .is_none()
+        .then(|| Arc::new(embedded_web::EmbeddedWeb) as Arc<dyn StaticAssets>);
+
     let state = ServerState::with_collaborators(
         storage,
         tokens,
@@ -274,6 +348,14 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             ports,
             trust_store_path,
             max_attachment_bytes: config.max_attachment_bytes,
+            host_registry,
+            allowed_project_roots: config.allowed_project_roots.clone(),
+            data_dir: data_dir.clone(),
+            supports_sdk_bridge,
+            lightweight_generation_timeout: Duration::from_secs(
+                config.lightweight_generation_timeout_secs,
+            ),
+            embedded_web,
             ..ServerCollaborators::default()
         },
     );
