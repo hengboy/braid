@@ -274,6 +274,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             ports,
             trust_store_path,
             max_attachment_bytes: config.max_attachment_bytes,
+            ..ServerCollaborators::default()
         },
     );
     let server = serve_host(state).await.context("bind the host listener")?;

@@ -746,6 +746,7 @@ dependencies = [
  "braid-protocol",
  "braid-pty",
  "futures-util",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -13,6 +13,7 @@ braid-protocol.workspace = true
 braid-pty.workspace = true
 axum.workspace = true
 futures-util.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

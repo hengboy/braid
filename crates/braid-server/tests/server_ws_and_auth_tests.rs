@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -174,9 +175,11 @@ where
 }
 
 async fn create_thread(runtime: &RuntimeHandle, project_id: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let command_id = format!("thread-create-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let response = runtime
         .submit(envelope(
-            "thread-create".to_owned(),
+            command_id,
             Command::ThreadCreate(ThreadCreateParams {
                 project_id: project_id.to_owned(),
                 title: "Draft".to_owned(),
@@ -1759,4 +1762,416 @@ async fn workspaces_and_checkpoints_endpoints_serve_metadata_and_reject_unknown_
         .expect("unknown json");
         assert_eq!(unknown["code"], json!("not_found"));
     }
+}
+
+fn ws_event_type(frame: &Value) -> Option<&str> {
+    frame.get("event")?.get("type")?.as_str()
+}
+
+fn ws_stream_id(frame: &Value) -> Option<&str> {
+    frame.get("stream_id").and_then(Value::as_str)
+}
+
+fn state_with(
+    rig: &Rig,
+    config: ServerConfig,
+    collaborators: braid_server::ServerCollaborators,
+) -> Arc<ServerState> {
+    ServerState::with_collaborators(
+        rig.state.storage.clone(),
+        rig.state.tokens.clone(),
+        rig.state.pairing.clone(),
+        rig.state.blobs.clone(),
+        rig.state.runtime.clone(),
+        rig.state.providers.clone(),
+        rig.state.identity.clone(),
+        config,
+        collaborators,
+    )
+}
+
+// A host-wide subscription returns a pending snapshot and keeps delivering summary frames while
+// the same socket switches its thread subscription.
+#[tokio::test]
+async fn global_subscribe_returns_snapshot_and_survives_thread_switches() {
+    let r = rig_with(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript {
+            events: vec![NormalizedAgentEvent::ApprovalRequested {
+                request_id: "req-global".to_owned(),
+                kind: ApprovalKind::ToolApproval,
+                request: ApprovalRequest {
+                    tool_name: Some("Bash".to_owned()),
+                    command: Some("echo hi".to_owned()),
+                    payload: json!({}),
+                },
+            }],
+            await_approval: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let hello = rpc(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "global-test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    assert!(
+        hello["session_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+
+    let snapshot = rpc(&mut ws, 2, "global_subscribe", json!({})).await;
+    for field in [
+        "pending_approvals",
+        "pending_action_approvals",
+        "auth_required_threads",
+    ] {
+        assert!(
+            snapshot[field].is_array(),
+            "global snapshot must carry {field}: {snapshot}"
+        );
+    }
+
+    let subscribed = rpc(
+        &mut ws,
+        3,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    assert_eq!(subscribed["thread"]["thread_id"], json!(r.thread_id));
+    submit_message(&r.runtime, &r.thread_id, "please run").await;
+    assert!(
+        wait_until(|| async {
+            !r.storage
+                .list_pending_approvals(&r.thread_id)
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        })
+        .await,
+        "the supervised script should raise an approval"
+    );
+    let approval_id = r
+        .storage
+        .list_pending_approvals(&r.thread_id)
+        .await
+        .expect("pending approvals")[0]
+        .approval_id
+        .clone();
+    let first_stream = thread_stream_id(&r.thread_id);
+    assert!(
+        ws.wait_for_event(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("approval_requested")
+                && ws_stream_id(frame) == Some(first_stream.as_str())
+        })
+        .await,
+        "approval_requested must reach the thread stream"
+    );
+    assert!(
+        ws.wait_for_event(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("approval_requested")
+                && ws_stream_id(frame) != Some(first_stream.as_str())
+        })
+        .await,
+        "approval_requested must reach the global stream too"
+    );
+    let reply = rpc(
+        &mut ws,
+        4,
+        "approval.respond",
+        json!({
+            "thread_id": r.thread_id,
+            "approval_id": approval_id,
+            "decision": decision(ApprovalOutcome::Approved),
+        }),
+    )
+    .await;
+    assert_eq!(reply["status"], json!("accepted"), "{reply}");
+    assert!(
+        ws.wait_for_event(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("approval_resolved")
+                && ws_stream_id(frame) != Some(first_stream.as_str())
+        })
+        .await,
+        "approval_resolved must reach the global stream"
+    );
+
+    let project_id = r
+        .storage
+        .get_thread(&r.thread_id)
+        .await
+        .expect("read thread")
+        .expect("thread exists")
+        .project_id;
+    let second = create_thread(&r.runtime, &project_id).await;
+    assert_ne!(second, r.thread_id);
+    let second_sub = rpc(
+        &mut ws,
+        5,
+        "thread.subscribe",
+        json!({ "thread_id": second, "last_seq": 0 }),
+    )
+    .await;
+    assert_eq!(second_sub["thread"]["thread_id"], json!(second));
+    submit_message(&r.runtime, &second, "another turn").await;
+    let second_stream = thread_stream_id(&second);
+    assert!(
+        ws.wait_for_event(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("thread_updated")
+                && frame["event"]["thread"]["thread_id"].as_str() == Some(second.as_str())
+                && ws_stream_id(frame) != Some(second_stream.as_str())
+        })
+        .await,
+        "the global subscription must survive the thread switch"
+    );
+    handle.shutdown().await;
+}
+
+// A heartbeat reply carries a positive host clock value.
+#[tokio::test]
+async fn session_ping_returns_server_time() {
+    let r = rig().await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    rpc(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "ping-test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    let pong = rpc(&mut ws, 2, "session.ping", json!({})).await;
+    assert!(
+        pong["server_time"].as_i64().is_some_and(|time| time > 0),
+        "session.ping must return a positive server time: {pong}"
+    );
+    handle.shutdown().await;
+}
+
+// An explicit rename persists a locked title and publishes one event on both streams.
+#[tokio::test]
+async fn thread_rename_sets_title_and_emits_global_event() {
+    let r = rig().await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    rpc(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "rename-test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    let global = rpc(&mut ws, 2, "global_subscribe", json!({})).await;
+    assert!(global["pending_approvals"].is_array(), "{global}");
+    let subscribed = rpc(
+        &mut ws,
+        3,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    assert_eq!(subscribed["thread"]["thread_id"], json!(r.thread_id));
+    let reply = rpc(
+        &mut ws,
+        4,
+        "thread.rename",
+        json!({ "thread_id": r.thread_id, "title": "Manual title" }),
+    )
+    .await;
+    assert_eq!(reply["status"], json!("accepted"), "{reply}");
+    let thread = r
+        .storage
+        .get_thread(&r.thread_id)
+        .await
+        .expect("read thread")
+        .expect("thread exists");
+    assert_eq!(thread.title, "Manual title");
+    assert!(
+        r.storage
+            .thread_title_locked(&r.thread_id)
+            .await
+            .expect("title lock"),
+        "a manual rename must lock the title"
+    );
+    let stream = thread_stream_id(&r.thread_id);
+    assert!(
+        ws.wait_for_event(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("thread_renamed")
+                && frame["event"]["thread"]["thread_id"].as_str() == Some(r.thread_id.as_str())
+                && ws_stream_id(frame) == Some(stream.as_str())
+        })
+        .await,
+        "thread_renamed must reach the thread stream"
+    );
+    assert!(
+        ws.wait_for_event(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("thread_renamed")
+                && frame["event"]["thread"]["thread_id"].as_str() == Some(r.thread_id.as_str())
+                && ws_stream_id(frame) != Some(stream.as_str())
+        })
+        .await,
+        "thread_renamed must reach the global stream"
+    );
+    handle.shutdown().await;
+}
+
+// Hello advertises installed/gated and configured host features, not just the legacy bits.
+#[tokio::test]
+async fn hello_capabilities_advertise_new_host_features() {
+    for (sdk, remote_fs) in [(true, true), (false, false)] {
+        let r = rig().await;
+        let roots = if remote_fs {
+            vec![r.dir.path().to_path_buf()]
+        } else {
+            Vec::new()
+        };
+        let state = state_with(
+            &r,
+            r.state.config.clone(),
+            braid_server::ServerCollaborators {
+                allowed_project_roots: roots,
+                supports_sdk_bridge: sdk,
+                ..Default::default()
+            },
+        );
+        let handle = serve(state).await.expect("serve");
+        let auth = auth_protocol(MEMORY_TOKEN);
+        let mut ws = ws_connect(
+            handle.addr(),
+            &r.origin,
+            &[PROTOCOL_V1, auth.as_str()],
+            None,
+        )
+        .await;
+        let result = rpc(
+            &mut ws,
+            1,
+            "session.hello",
+            json!({
+                "client_name": "capabilities-test",
+                "protocol_version": 1,
+                "min_compatible_protocol": 1,
+            }),
+        )
+        .await;
+        let capabilities = &result["host"]["capabilities"];
+        assert_eq!(
+            capabilities["supports_sdk_bridge"],
+            json!(sdk),
+            "{capabilities}"
+        );
+        assert_eq!(
+            capabilities["supports_remote_fs"],
+            json!(remote_fs),
+            "{capabilities}"
+        );
+        for flag in [
+            "supports_diagnostics",
+            "supports_pr_sync",
+            "supports_handoff",
+        ] {
+            assert_eq!(capabilities[flag], json!(true), "{capabilities}");
+        }
+        handle.shutdown().await;
+    }
+}
+
+// A configured web_dist hosts the SPA with accurate MIME types without swallowing unknown APIs.
+#[tokio::test]
+async fn static_web_dist_serves_spa_and_keeps_api_404() {
+    let r = rig().await;
+    let dist = TempDir::new().expect("dist dir");
+    let index = "<!doctype html><title>braid</title>";
+    std::fs::create_dir_all(dist.path().join("assets")).expect("assets dir");
+    std::fs::write(dist.path().join("index.html"), index).expect("index");
+    std::fs::write(dist.path().join("assets/app.js"), "console.log('braid');").expect("app js");
+    let config = ServerConfig {
+        web_dist: Some(dist.path().to_path_buf()),
+        ..r.state.config.clone()
+    };
+    let router = build_router(state_with(
+        &r,
+        config,
+        braid_server::ServerCollaborators::default(),
+    ));
+    for path in ["/", "/projects/demo"] {
+        let response = http(router.clone(), request("GET", path)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let mime = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(mime.starts_with("text/html"), "{path}: {mime}");
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("static body");
+        assert_eq!(
+            String::from_utf8(body.to_vec()).expect("utf8"),
+            index,
+            "{path}"
+        );
+    }
+    let asset = http(router.clone(), request("GET", "/assets/app.js")).await;
+    assert_eq!(asset.status(), StatusCode::OK);
+    let mime = asset
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(mime.contains("javascript"), "asset MIME type: {mime}");
+    let unknown = http(router, request("GET", "/api/unknown")).await;
+    assert_eq!(
+        unknown.status(),
+        StatusCode::NOT_FOUND,
+        "unknown /api routes must not fall back to the SPA"
+    );
+    let bare = build_router(r.state.clone());
+    assert_eq!(
+        http(bare, request("GET", "/")).await.status(),
+        StatusCode::NOT_FOUND,
+        "without web_dist there is no static route"
+    );
 }

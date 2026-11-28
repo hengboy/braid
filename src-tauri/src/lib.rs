@@ -527,6 +527,7 @@ async fn start_host(
             ports,
             trust_store_path,
             max_attachment_bytes,
+            ..ServerCollaborators::default()
         },
     );
     let server = serve(state)

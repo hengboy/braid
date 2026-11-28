@@ -14,13 +14,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::Response;
 use braid_core::error::CoreError;
 use braid_core::now_ms;
-use braid_core::runtime::event_bus::{Subscription, thread_stream_id};
+use braid_core::runtime::event_bus::{GlobalSubscription, Subscription, thread_stream_id};
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::host::{HostCapabilities, HostDescriptor};
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, CommandStatus, EventEnvelope, HelloParams, HelloResult,
-    RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, ThreadSubscribeParams,
-    ThreadSubscribeResult,
+    Command, CommandEnvelope, CommandStatus, EventEnvelope, GlobalSubscribeResult, HelloParams,
+    HelloResult, PongResult, RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess,
+    ThreadSubscribeParams, ThreadSubscribeResult,
 };
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
 use futures_util::{SinkExt, StreamExt};
@@ -144,15 +144,24 @@ async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
     let gate = Arc::new(AsyncMutex::new(()));
     let ready = ready_frame(&host_descriptor(&state), &session_id);
     let _ = out.send(ready).await;
-    let mut subscription: Option<JoinHandle<()>> = None;
+    // The thread forwarder is replaced on every `thread.subscribe`; the global forwarder is opened
+    // once and keeps running beside it until the socket closes.
+    let mut subscriptions = ConnectionSubscriptions::default();
 
     while let Some(message) = stream.next().await {
         let Ok(message) = message else { break };
         match message {
             Message::Text(text) => {
                 if let Ok(request) = serde_json::from_str::<RpcRequest>(text.as_str()) {
-                    handle_request(&state, &session_id, request, &out, &mut subscription, &gate)
-                        .await;
+                    handle_request(
+                        &state,
+                        &session_id,
+                        request,
+                        &out,
+                        &mut subscriptions,
+                        &gate,
+                    )
+                    .await;
                 }
             }
             Message::Close(_) => break,
@@ -160,11 +169,27 @@ async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
         }
     }
 
-    if let Some(task) = subscription {
-        task.abort();
-    }
+    subscriptions.abort_all();
     drop(out);
     let _ = writer.await;
+}
+
+/// Forwarder tasks owned by one accepted control socket.
+#[derive(Default)]
+struct ConnectionSubscriptions {
+    thread: Option<JoinHandle<()>>,
+    global: Option<JoinHandle<()>>,
+}
+
+impl ConnectionSubscriptions {
+    fn abort_all(&mut self) {
+        if let Some(task) = self.thread.take() {
+            task.abort();
+        }
+        if let Some(task) = self.global.take() {
+            task.abort();
+        }
+    }
 }
 
 async fn handle_request(
@@ -172,7 +197,7 @@ async fn handle_request(
     session_id: &str,
     request: RpcRequest,
     out: &mpsc::Sender<String>,
-    subscription: &mut Option<JoinHandle<()>>,
+    subscriptions: &mut ConnectionSubscriptions,
     gate: &Arc<AsyncMutex<()>>,
 ) {
     let RpcRequest {
@@ -224,7 +249,7 @@ async fn handle_request(
                         thread_id,
                     } = opened;
                     let _guard = gate.lock().await;
-                    if let Some(previous) = subscription.take() {
+                    if let Some(previous) = subscriptions.thread.take() {
                         previous.abort();
                     }
                     send(out, success(id, json!(result))).await;
@@ -247,11 +272,47 @@ async fn handle_request(
                         };
                         send(out, event_frame(0, &thread_stream_id(&thread_id), &event)).await;
                     }
-                    *subscription =
+                    subscriptions.thread =
                         Some(spawn_forwarder(out.clone(), live, thread_id, gate.clone()));
                 }
                 Err(error) => send(out, error_frame(id, -32000, error.to_string())).await,
             }
+        }
+        "global.subscribe" | "global_subscribe" => {
+            match state
+                .runtime
+                .bus()
+                .open_global_subscription(&state.storage)
+                .await
+            {
+                Ok(global) => {
+                    let result = GlobalSubscribeResult {
+                        pending_approvals: global.pending_approvals.clone(),
+                        pending_action_approvals: global.pending_action_approvals.clone(),
+                        auth_required_threads: global.auth_required_threads.clone(),
+                    };
+                    let _guard = gate.lock().await;
+                    if let Some(previous) = subscriptions.global.take() {
+                        previous.abort();
+                    }
+                    send(out, success(id, json!(result))).await;
+                    // Summary events keep arriving on their own forwarder, so a later
+                    // `thread.subscribe` only replaces the thread forwarder.
+                    subscriptions.global = Some(spawn_global_forwarder(
+                        out.clone(),
+                        global,
+                        host_stream_id(&state.identity.host_id),
+                        gate.clone(),
+                    ));
+                }
+                Err(error) => send(out, error_frame(id, -32000, error.to_string())).await,
+            }
+        }
+        "session.ping" | "session_ping" => {
+            let result = PongResult {
+                server_time: now_ms(),
+            };
+            send(out, success(id, json!(result))).await;
         }
         _ => {
             // A retry must be recognisable as the same command, so a client-supplied id wins over
@@ -439,6 +500,71 @@ fn spawn_forwarder(
     })
 }
 
+/// Stream carrying host-wide frames such as registry changes.
+fn host_stream_id(host_id: &str) -> String {
+    format!("host:{host_id}")
+}
+
+/// Forward the host-wide summary stream until the socket or the subscription closes.
+///
+/// The receiver is drained in short bursts like the thread forwarder, and each delivered frame is
+/// gated so a command response always precedes the events it caused.
+fn spawn_global_forwarder(
+    out: mpsc::Sender<String>,
+    mut subscription: GlobalSubscription,
+    host_stream: String,
+    gate: Arc<AsyncMutex<()>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let first = match subscription.rx.recv().await {
+                Ok(envelope) => Some(envelope),
+                Err(broadcast::error::RecvError::Lagged(_)) => None,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            let mut pending: Vec<EventEnvelope> = first.into_iter().collect();
+            tokio::time::sleep(LIVE_COALESCE).await;
+            loop {
+                match subscription.rx.try_recv() {
+                    Ok(envelope) => pending.push(envelope),
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(broadcast::error::TryRecvError::Closed) => break,
+                }
+            }
+            let mut failed = false;
+            for envelope in pending {
+                if !subscription.should_deliver(&envelope) {
+                    continue;
+                }
+                if send_gated(&gate, &out, global_frame(&envelope, &host_stream))
+                    .await
+                    .is_err()
+                {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+    })
+}
+
+/// Render one host-wide summary frame.
+///
+/// A committed summary keeps its sequence but is published on the host stream, so a client can
+/// distinguish a global delivery from the thread stream it may also be subscribed to. A transient
+/// frame keeps the stream it was published on and carries no sequence.
+fn global_frame(envelope: &EventEnvelope, host_stream: &str) -> String {
+    if envelope.seq > 0 {
+        event_frame(envelope.seq, host_stream, &envelope.event)
+    } else {
+        event_frame(0, &envelope.stream_id, &envelope.event)
+    }
+}
+
 /// Enqueue one frame while no command response is being produced on this connection.
 ///
 /// A command's response must reach the client before the events that command caused, so the
@@ -478,7 +604,8 @@ async fn attachments_belong_to_thread(
     true
 }
 
-fn host_descriptor(state: &ServerState) -> HostDescriptor {
+/// Describe this host for `session.hello`, the readiness frame and the diagnostics bundle.
+pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
     HostDescriptor {
         host_id: state.identity.host_id.clone(),
         display_name: state.identity.display_name.clone(),
@@ -496,11 +623,12 @@ fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_paginated_diff: true,
             supports_attachments: true,
             max_attachment_bytes: state.max_attachment_bytes,
-            supports_sdk_bridge: false,
-            supports_remote_fs: false,
-            supports_diagnostics: false,
-            supports_pr_sync: false,
-            supports_handoff: false,
+            supports_sdk_bridge: state.supports_sdk_bridge,
+            // Remote browsing is offered only when the host actually has roots to sandbox against.
+            supports_remote_fs: !state.allowed_project_roots.is_empty(),
+            supports_diagnostics: true,
+            supports_pr_sync: true,
+            supports_handoff: true,
         },
     }
 }

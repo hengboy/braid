@@ -174,6 +174,7 @@ async fn new_rig_with_origin(root: &Path, script: MockTurnScript, origin: String
             max_watchers: 8,
         })),
         quick_action: pty.clone(),
+        ..RuntimePorts::default()
     };
     let runtime = Runtime::spawn_with_ports(
         storage.clone(),

@@ -8,7 +8,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{any, delete, get, patch, post};
 use braid_core::error::CoreError;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::ErrorBody;
@@ -22,8 +22,11 @@ use tower_http::trace::TraceLayer;
 use crate::api_attachments;
 use crate::api_auth;
 use crate::api_blobs;
+use crate::api_diagnostics;
+use crate::api_fs;
 use crate::api_git;
 use crate::api_health;
+use crate::api_hosts;
 use crate::api_projects;
 use crate::config::memory_credential_present;
 use crate::state::ServerState;
@@ -138,12 +141,24 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         )
         .route("/projects/{project_id}/diff", get(api_git::diff))
         .route(
+            "/projects/{project_id}/commit-message",
+            post(api_git::commit_message),
+        )
+        .route(
             "/projects/{project_id}/quick-actions",
             get(api_git::quick_actions),
         )
         .route(
             "/threads/{thread_id}/checkpoints",
             get(api_git::list_checkpoints),
+        )
+        .route(
+            "/threads/{thread_id}/pull-requests",
+            get(api_git::list_pull_requests),
+        )
+        .route(
+            "/threads/{thread_id}/pull-requests/sync",
+            post(api_git::sync_pull_requests),
         )
         .route("/threads/{thread_id}/turns", get(api_projects::list_turns))
         .route(
@@ -160,6 +175,20 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         )
         .route("/pty/{session_id}", delete(api_git::close_pty_session))
         .route("/blobs/{sha256}", get(api_blobs::get_blob))
+        .route(
+            "/hosts",
+            get(api_hosts::list_hosts).post(api_hosts::create_host),
+        )
+        .route(
+            "/hosts/{host_id}",
+            patch(api_hosts::update_host).delete(api_hosts::delete_host),
+        )
+        .route(
+            "/hosts/{host_id}/credentials",
+            get(api_hosts::host_credentials).post(api_hosts::host_credentials),
+        )
+        .route("/fs/list", get(api_fs::list))
+        .route("/diagnostics", get(api_diagnostics::export))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             api_auth::require_auth,
@@ -197,14 +226,29 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 
     if let Some(web_dist) = &state.config.web_dist {
         let index = web_dist.join("index.html");
-        router = router
-            .fallback_service(ServeDir::new(web_dist).not_found_service(ServeFile::new(index)));
+        // Missing files fall back to the SPA entry point with the fallback service's own status, so
+        // a client-side route answers `200` instead of a `404` that carries the same body.
+        let static_router = Router::new()
+            // An unmatched API or WebSocket path is a client error, never a client-side route, so
+            // the SPA fallback must not swallow it.
+            .route("/api", any(unmatched_api))
+            .route("/api/{*rest}", any(unmatched_api))
+            .route("/ws", any(unmatched_api))
+            .route("/ws/{*rest}", any(unmatched_api))
+            .with_state(state.clone())
+            .fallback_service(ServeDir::new(web_dist).fallback(ServeFile::new(index)));
+        router = router.fallback_service(static_router);
     }
 
     router
         .layer(CompressionLayer::new())
         .layer(cors_layer(&state.config.allowed_origins))
         .layer(TraceLayer::new_for_http())
+}
+
+/// Terminal handler for an unmatched API or WebSocket path under the static fallback router.
+async fn unmatched_api() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 /// A running listener that can be addressed and shut down.
