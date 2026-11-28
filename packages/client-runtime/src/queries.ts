@@ -1,9 +1,13 @@
 import type {
   AttachmentInfo,
+  AuthTokenInfo,
   CheckpointRecord,
+  FsListResponse,
   PaginatedDiffResponse,
   Project,
+  PullRequestRecord,
   QuickActionsResponse,
+  RemoteHostSummary,
   Thread,
   Turn,
   Workspace,
@@ -215,5 +219,57 @@ export const attachmentKeys = {
   ): QueryDescriptor<AttachmentInfo[]> =>
     descriptor([hostId, "attachment", "list", threadId], async () =>
       requireClient(client).listAttachments(threadId),
+    ),
+};
+
+/** Remote host registry queries served by the local host. */
+export const hostKeys = {
+  all: (hostId: HostId): BraidQueryKey => [hostId, "host"],
+  list: (
+    hostId: HostId,
+    client?: HttpClient,
+  ): QueryDescriptor<RemoteHostSummary[]> =>
+    descriptor([hostId, "host", "list"], async () =>
+      requireClient(client).listHosts(),
+    ),
+};
+
+/** Sandboxed directory listings of one host, scoped by path. */
+export const fsKeys = {
+  all: (hostId: HostId, path?: string): BraidQueryKey =>
+    listPrefix(hostId, "fs", path),
+  list: (
+    hostId: HostId,
+    path?: string,
+    client?: HttpClient,
+  ): QueryDescriptor<FsListResponse> =>
+    descriptor(scoped([hostId, "fs", "list"], [path]), async () =>
+      requireClient(client).listFs(path),
+    ),
+};
+
+/** Pull request list queries of one thread. */
+export const pullRequestKeys = {
+  all: (hostId: HostId, threadId?: string): BraidQueryKey =>
+    listPrefix(hostId, "pull_request", threadId),
+  list: (
+    hostId: HostId,
+    threadId: string,
+    client?: HttpClient,
+  ): QueryDescriptor<PullRequestRecord[]> =>
+    descriptor([hostId, "pull_request", "list", threadId], async () =>
+      requireClient(client).listThreadPullRequests(threadId),
+    ),
+};
+
+/** Device token list queries of one host. */
+export const authTokenKeys = {
+  all: (hostId: HostId): BraidQueryKey => [hostId, "auth_token"],
+  list: (
+    hostId: HostId,
+    client?: HttpClient,
+  ): QueryDescriptor<AuthTokenInfo[]> =>
+    descriptor([hostId, "auth_token", "list"], async () =>
+      requireClient(client).listTokens(),
     ),
 };

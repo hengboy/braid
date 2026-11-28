@@ -3,9 +3,11 @@ import type {
   ActionApprovalRespondResult,
   CheckpointRestoreResult,
   CheckpointUndoResult,
+  GlobalSubscribeResult,
   HelloParams,
   HelloResult,
   HostDescriptor,
+  PongResult,
   PromoteToSteerResult,
   QueueReorderResult,
   QuickActionRunResult,
@@ -13,11 +15,21 @@ import type {
   RpcErrorObject,
   RpcId,
   ServerEvent,
+  Thread,
   Turn,
   UserMessage,
   WorkspaceCleanResult,
   WorkspaceMergeResult,
 } from "@braid/protocol-ts";
+
+/** Explicit lifecycle state of one host connection. */
+export type RpcConnectionStatus =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "incompatible"
+  | "closed";
 
 /** Protocol version this client speaks. */
 const PROTOCOL_VERSION = 1;
@@ -59,6 +71,8 @@ export type RpcClientOptions = {
    * can re-subscribe threads. Never invoked for the initial `connect()`.
    */
   onReconnect?: () => void;
+  /** Optional listener receiving every connection status transition. */
+  onStatus?: (status: RpcConnectionStatus) => void;
 };
 
 /** A committed server event frame; the envelope fields are flat on the frame. */
@@ -173,6 +187,9 @@ export class RpcClient {
   private readonly pending = new Map<number, PendingRequest>();
   private readonly eventListeners = new Set<(frame: BraidEventFrame) => void>();
   private readonly resyncListeners = new Set<(threadId: string) => void>();
+  private readonly statusListeners = new Set<
+    (status: RpcConnectionStatus) => void
+  >();
 
   private socket?: RpcSocket;
   private handshake?: Handshake;
@@ -183,6 +200,7 @@ export class RpcClient {
   private closed = false;
   private suppressReconnect = false;
   private reconnecting = false;
+  private connectionStatus: RpcConnectionStatus = "idle";
 
   constructor(options: RpcClientOptions) {
     this.hostId = options.hostId;
@@ -194,6 +212,22 @@ export class RpcClient {
     this.maxReconnectDelayMs =
       options.maxReconnectDelayMs ?? MAX_RECONNECT_DELAY_MS;
     this.onReconnectCallback = options.onReconnect;
+    if (options.onStatus) {
+      this.statusListeners.add(options.onStatus);
+    }
+  }
+
+  /** Current lifecycle state of this connection. */
+  get status(): RpcConnectionStatus {
+    return this.connectionStatus;
+  }
+
+  /** Subscribes to connection status transitions; returns an unsubscribe. */
+  onStatus(listener: (status: RpcConnectionStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
   }
 
   /** Connects and resolves with the host descriptor from `session.hello`. */
@@ -209,6 +243,7 @@ export class RpcClient {
     this.suppressReconnect = false;
     this.reconnecting = false;
     this.reconnectAttempt = 0;
+    this.setStatus("connecting");
     return this.open();
   }
 
@@ -219,6 +254,7 @@ export class RpcClient {
     this.rejectHandshake(new Error("rpc client closed"));
     this.rejectPending(new Error("rpc client closed"));
     this.closeSocket();
+    this.setStatus("closed");
   }
 
   onEvent(listener: (frame: BraidEventFrame) => void): () => void {
@@ -275,6 +311,27 @@ export class RpcClient {
     return this.request("thread_subscribe", {
       thread_id: threadId,
       last_seq: lastSeq,
+    });
+  }
+
+  /**
+   * Subscribes to the host-wide global summary stream and returns the pending
+   * snapshot, independently of any thread subscription on the same socket.
+   */
+  globalSubscribe(): Promise<GlobalSubscribeResult> {
+    return this.request<GlobalSubscribeResult>("global_subscribe");
+  }
+
+  /** Sends a `session.ping` heartbeat and resolves with the host clock. */
+  ping(): Promise<PongResult> {
+    return this.request<PongResult>("session_ping");
+  }
+
+  /** Renames a thread and locks the new title against automatic generation. */
+  renameThread(threadId: string, title: string): Promise<Thread> {
+    return this.request<Thread>("thread_rename", {
+      thread_id: threadId,
+      title,
     });
   }
 
@@ -555,6 +612,7 @@ export class RpcClient {
     ) {
       // Version skew is fatal for this host: block the connection, do not retry.
       this.suppressReconnect = true;
+      this.setStatus("incompatible");
       this.failHandshake(
         new Error(
           `host ${hello.host.host_id} speaks protocol ${hello.host.protocol_version} (minimum ${hello.host.min_compatible_protocol}); client speaks protocol ${PROTOCOL_VERSION} (minimum ${MIN_COMPATIBLE_PROTOCOL})`,
@@ -568,6 +626,7 @@ export class RpcClient {
     this.helloId = undefined;
     this.descriptor = hello.host;
     this.sessionId = hello.session_id;
+    this.setStatus("connected");
     handshake.resolve(hello.host);
     if (reconnected) {
       try {
@@ -582,6 +641,7 @@ export class RpcClient {
     this.rejectHandshake(error);
     this.closeSocket();
     if (!this.closed && !this.suppressReconnect) {
+      this.setStatus("reconnecting");
       this.scheduleReconnect();
     }
   }
@@ -600,9 +660,14 @@ export class RpcClient {
     this.socket = undefined;
     this.rejectHandshake(new Error("connection closed during session.hello"));
     this.rejectPending(new Error("connection closed"));
-    if (this.closed || this.suppressReconnect) {
+    if (this.closed) {
+      this.setStatus("closed");
       return;
     }
+    if (this.suppressReconnect) {
+      return;
+    }
+    this.setStatus("reconnecting");
     this.scheduleReconnect();
   }
 
@@ -634,6 +699,20 @@ export class RpcClient {
     if (this.reconnectTimer !== undefined) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
+    }
+  }
+
+  private setStatus(status: RpcConnectionStatus): void {
+    if (this.connectionStatus === status) {
+      return;
+    }
+    this.connectionStatus = status;
+    for (const listener of this.statusListeners) {
+      try {
+        listener(status);
+      } catch {
+        // A failing listener must not break the socket loop.
+      }
     }
   }
 
