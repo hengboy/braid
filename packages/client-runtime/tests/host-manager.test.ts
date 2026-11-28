@@ -416,3 +416,57 @@ describe("HostManager connection pool", () => {
     }
   });
 });
+
+describe("HostManager reconnect global subscription", () => {
+  it("fresh_global_subscribe_after_reconnect_restores_pending_approval", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = createHarness({ platformMode: "desktop" });
+      await h.start();
+      const subscribeCount = (hostId: string): number =>
+        h.sockets
+          .filter((socket) => socket.url.includes(hostId))
+          .reduce(
+            (total, socket) =>
+              total +
+              socket.sent.filter((frame) => frame.method === "global_subscribe")
+                .length,
+            0,
+          );
+      expect(subscribeCount("remote-1")).toBe(1);
+
+      const first = h.socketFor("remote-1");
+      expect(first).toBeDefined();
+      first?.drop();
+      await flush();
+      expect(h.manager.get("remote-1")?.status).toBe("reconnecting");
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flush();
+      expect(h.manager.get("remote-1")?.status).toBe("connected");
+      const remoteSockets = h.sockets.filter((socket) =>
+        socket.url.includes("remote-1"),
+      );
+      expect(remoteSockets.length).toBeGreaterThan(1);
+      const reconnected = remoteSockets[remoteSockets.length - 1];
+      expect(
+        reconnected?.sent.some((frame) => frame.method === "session.hello"),
+      ).toBe(true);
+      // A reconnecting host must re-subscribe the host-wide summary stream.
+      expect(subscribeCount("remote-1")).toBe(2);
+
+      const approval = pendingApproval("ap-reconnect", "t-reconnect");
+      reconnected?.deliverEvent(1, "global", {
+        type: "approval_requested",
+        approval,
+      });
+      await flush();
+      expect(h.manager.totalPendingApprovals()).toBe(1);
+      expect(h.manager.pendingApprovals()).toEqual([
+        { hostId: "remote-1", approval },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

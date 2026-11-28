@@ -16,6 +16,7 @@ import type {
   CheckpointRecord,
   CreateProjectRequest,
   EventEnvelope,
+  FsListResponse,
   HealthResponse,
   HostDescriptor,
   PaginatedDiffResponse,
@@ -91,6 +92,8 @@ export type AppHttp = {
   revokeToken?: (tokenId: string) => Promise<void>;
   /** Redacted diagnostics export served as a downloadable artifact. */
   downloadDiagnostics?: () => Promise<{ blob: Blob; filename: string }>;
+  /** Sandboxed directory listing under the host's allowed project roots. */
+  listFs?: (path?: string) => Promise<FsListResponse>;
 };
 
 /** Structural client contract the workbench drives. */
@@ -135,6 +138,30 @@ export type AppHostManager = {
     decision: "approve" | "reject",
   ) => unknown;
 };
+
+/**
+ * Copies the multi-host manager's mutable rows into one snapshot. The version
+ * argument is a cache-busting dependency: reading the manager during render
+ * alone would let the compiler keep the first snapshot forever.
+ */
+function readHostSnapshot(
+  manager: AppHostManager | undefined,
+  version: number,
+): {
+  hosts: HostSwitcherHost[];
+  total: number;
+  pending: HostApprovalItem[];
+} {
+  void version;
+  if (!manager) {
+    return { hosts: [], total: 0, pending: [] };
+  }
+  return {
+    hosts: manager.hosts(),
+    total: manager.totalPendingApprovals(),
+    pending: manager.pendingApprovals?.() ?? [],
+  };
+}
 
 export type AppProps = {
   client: BraidClient;
@@ -256,19 +283,18 @@ export function App({ client, manager }: AppProps) {
 
   // The multi-host manager owns its rows outside the single-client store, so a
   // version counter re-reads them whenever the manager reports a change.
-  const [, refreshManagedHosts] = useReducer(
+  const [hostVersion, refreshManagedHosts] = useReducer(
     (version: number) => version + 1,
     0,
   );
   useEffect(() => {
-    if (!manager) {
-      return;
-    }
+    if (!manager) return;
     return manager.onUpdate(() => refreshManagedHosts());
   }, [manager]);
-  const managedHosts = manager ? manager.hosts() : [];
-  const totalPendingApprovals = manager ? manager.totalPendingApprovals() : 0;
-  const pendingApprovals = manager?.pendingApprovals?.() ?? [];
+  const hostSnapshot = readHostSnapshot(manager, hostVersion);
+  const managedHosts = hostSnapshot.hosts;
+  const totalPendingApprovals = hostSnapshot.total;
+  const pendingApprovals = hostSnapshot.pending;
 
   // The tray badge mirrors the aggregated pending approval count and clears
   // when nothing waits. A browser build has no tray to update.
@@ -901,6 +927,13 @@ export function App({ client, manager }: AppProps) {
                 onCreateProject={createProject}
                 onToggleAutoWorktree={toggleAutoWorktree}
                 mode={platformMode}
+                hostKind={descriptor?.kind}
+                capabilities={descriptor?.capabilities}
+                remoteFs={
+                  client.http.listFs
+                    ? { listFs: client.http.listFs.bind(client.http) }
+                    : undefined
+                }
               />
             </div>
           </div>

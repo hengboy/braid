@@ -1,0 +1,145 @@
+name: release-linux-binary
+
+# Standalone gate for the pure-Rust single binary: the embedded web client must be
+# served by a copied `braid` executable running in a directory without `dist/`,
+# Node or Bun. It stays separate from `ci.yml` so the verification-gate contract
+# there remains a single `pnpm verify` step.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: release-linux-binary-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-single-binary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # No `version` here: pnpm 12 comes from `packageManager` in package.json.
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the web client
+        run: pnpm build
+
+      - name: Build the embedded single binary
+        env:
+          BRAID_REQUIRE_EMBEDDED_WEB_DIST: "1"
+        run: cargo build --release -p braid-cli --locked
+
+      - name: Stage the binary without a dist directory
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/braid-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp target/release/braid "$stage/braid"
+          test -x "$stage/braid"
+          # The staging directory holds the executable and nothing else: no
+          # `dist/`, no `node_modules`, no runtime shim.
+          test "$(ls -A "$stage" | wc -l)" -eq 1
+
+      - name: Check the binary needs no Node or Bun runtime
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/braid-stage"
+          file "$stage/braid" | tee "$RUNNER_TEMP/file.txt"
+          grep -q "ELF 64-bit" "$RUNNER_TEMP/file.txt"
+          ldd "$stage/braid" | tee "$RUNNER_TEMP/ldd.txt"
+          if grep -Eiq 'libnode|libbun' "$RUNNER_TEMP/ldd.txt"; then
+            echo "binary links against a Node or Bun runtime" >&2
+            exit 1
+          fi
+
+      - name: Serve embedded client from the copied binary
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/braid-stage"
+          home="$RUNNER_TEMP/braid-home"
+          rm -rf "$home"
+          mkdir -p "$home"
+          cd "$stage"
+          HOME="$home" "$stage/braid" serve --bind 127.0.0.1:0 --pair \
+            > "$RUNNER_TEMP/serve.log" 2>&1 &
+          serve_pid=$!
+          trap 'kill "$serve_pid" 2>/dev/null || true' EXIT
+
+          base=""
+          for _ in $(seq 1 300); do
+            if ! kill -0 "$serve_pid" 2>/dev/null; then
+              echo "braid serve exited before listening" >&2
+              cat "$RUNNER_TEMP/serve.log" >&2
+              exit 1
+            fi
+            base=$(sed -n 's/^braid listening on \(http:\/\/[^ ]*\)$/\1/p' "$RUNNER_TEMP/serve.log" | tail -n 1)
+            code=$(sed -n 's/^pairing code: \(.*\)$/\1/p' "$RUNNER_TEMP/serve.log" | tail -n 1)
+            if [ -n "$base" ] && [ -n "$code" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          if [ -z "$base" ] || [ -z "$code" ]; then
+            echo "missing serve banner" >&2
+            cat "$RUNNER_TEMP/serve.log" >&2
+            exit 1
+          fi
+
+          check() {
+            local path="$1" expected_status="$2" expected_type="$3" out="$RUNNER_TEMP/body"
+            local status
+            status=$(curl -sS -o "$out" -w '%{http_code} %{content_type}' "$base$path")
+            echo "$path -> $status"
+            case "$status" in
+              "$expected_status $expected_type"*) ;;
+              *)
+                echo "unexpected response for $path: $status" >&2
+                exit 1
+                ;;
+            esac
+          }
+
+          check "/" 200 "text/html"
+          grep -qi '<div id="root"' "$RUNNER_TEMP/body"
+          check "/projects/demo" 200 "text/html"
+
+          js_asset=$(grep -oE '/assets/[^"]+\.js' "$RUNNER_TEMP/body" | head -n 1)
+          css_asset=$(grep -oE '/assets/[^"]+\.css' "$RUNNER_TEMP/body" | head -n 1)
+          test -n "$js_asset"
+          check "$js_asset" 200 "text/javascript; charset=utf-8"
+          if [ -n "$css_asset" ]; then
+            check "$css_asset" 200 "text/css; charset=utf-8"
+          fi
+
+          check "/api/definitely-not-a-route" 404 ""
+
+          test ! -e "$stage/dist"
+          echo "embedded single-binary smoke passed from $stage"
+
+      - name: Upload the Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: braid-linux-x86_64
+          path: ${{ runner.temp }}/braid-stage/braid
+          if-no-files-found: error
+          retention-days: 14

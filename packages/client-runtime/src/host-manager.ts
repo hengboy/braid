@@ -271,8 +271,21 @@ export class HostManager {
 
   private wire(connection: HostConnection): void {
     const offStatus = connection.rpc.onStatus((status) => {
+      const previous = connection.status;
       connection.status = status;
       this.notify();
+      if (
+        status === "connected" &&
+        previous !== "connected" &&
+        connection.descriptor !== undefined
+      ) {
+        // A reconnect replaces the socket, so the host-wide summary stream it
+        // carried is gone; re-subscribing makes approvals and auth prompts
+        // issued while this host was unreachable visible again. The first
+        // connection is subscribed by `connectHost` after its descriptor is
+        // known, which this listener observes too late to duplicate.
+        void this.subscribeGlobal(connection);
+      }
     });
     const offEvents = connection.rpc.onEvent((frame) => {
       this.handleEvent(connection.hostId, frame.event);
