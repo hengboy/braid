@@ -1,7 +1,7 @@
 {
   "rust_workspace": {
     "min_total": 232,
-    "max_ignored": 4
+    "max_ignored": 5
   },
   "rust_desktop": {
     "min_total": 11,

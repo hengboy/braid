@@ -19,12 +19,14 @@ braid-protocol = { path = "crates/braid-protocol" }
 braid-pty = { path = "crates/braid-pty" }
 braid-server = { path = "crates/braid-server" }
 
+agent-client-protocol = { version = "=5.4.0", features = ["process", "stdio", "schemars"] }
 async-trait = "0.1"
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws", "macros", "multipart"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+flate2 = "1"
 fs2 = "0.4"
 futures-util = "0.3"
 hex = "0.4"
@@ -41,6 +43,7 @@ serde_json = "1.0.154"
 sha2 = "0.10"
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "migrate", "json"] }
 subtle = "2.6"
+tar = "0.4"
 tauri = "2.12.7"
 tauri-build = "2.7.6"
 tempfile = "3"
@@ -79,6 +82,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 keyring-core = "1.0.1"
 apple-native-keyring-store = "1"

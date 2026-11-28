@@ -1,0 +1,876 @@
+//! Native adapter for the OpenCode v2 HTTP and server-sent-event protocol.
+//!
+//! OpenCode exposes a loopback HTTP server instead of a stdio conversation. The adapter attaches to
+//! an operator-provided server through `OPENCODE_SERVER_URL`, or starts and owns a child running
+//! `opencode serve --hostname 127.0.0.1 --port 0` and reads the announced URL and one-time
+//! password from that child's stdout. Every request carries HTTP Basic credentials for the fixed
+//! `opencode` user.
+//!
+//! A turn subscribes to `GET /api/event` and waits for `server.connected` before it creates a
+//! session and posts the prompt, so the server never publishes an event of the turn to a stream the
+//! adapter has not attached yet. A stream that ends before the execution finishes is reconciled
+//! against `GET /api/session/{id}/message`, which recovers the persisted answer and completes the
+//! turn instead of leaving it hanging. One managed child is shared by every turn of an adapter so a
+//! resumed session keeps its server; `close_session` terminates it.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
+    TurnHandle, UserInputAnswers,
+};
+use braid_protocol::domain::{ApprovalDecision, TurnUsage};
+use braid_protocol::host::{
+    ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
+};
+use futures_util::{Stream, StreamExt};
+use serde_json::{Value, json};
+use tokio::process::ChildStdin;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+
+use crate::executable;
+use crate::process::{self, ActivityMonitor, ManagedProcess};
+
+use super::protocol;
+
+/// HTTP Basic user every OpenCode request authenticates with.
+const BASIC_USER: &str = "opencode";
+
+/// Environment variable naming an already running server.
+const ATTACHED_URL_ENV: &str = "OPENCODE_SERVER_URL";
+
+/// Environment variable holding that server's password.
+const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
+
+/// Argument vector that starts a loopback server on an arbitrary port.
+const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
+
+/// Longest wait for the server announcement or the first stream frame.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Base URL and credentials of one OpenCode server.
+struct ServerEndpoint {
+    base_url: String,
+    password: Option<String>,
+}
+
+impl ServerEndpoint {
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+}
+
+/// A managed or attached server the adapter talks to.
+struct ManagedServer {
+    endpoint: Arc<ServerEndpoint>,
+    process: Arc<ManagedProcess>,
+    /// Held so the child keeps its piped stdin open for as long as the server runs.
+    _stdin: ChildStdin,
+}
+
+/// Per-turn state shared by the stream reader and the public adapter calls.
+struct TurnRuntime {
+    endpoint: Arc<ServerEndpoint>,
+    session: Option<String>,
+    monitor: Arc<ActivityMonitor>,
+    /// Assistant text already delivered as deltas, used to suppress the recovered prefix.
+    streamed_text: Mutex<String>,
+    /// Token accounting of the last completion frame seen on the stream.
+    last_usage: Mutex<Option<TurnUsage>>,
+    /// Handle that stops the stream reader once the turn is cancelled.
+    abort: Mutex<Option<AbortHandle>>,
+}
+
+impl TurnRuntime {
+    fn record_streamed(&self, text: &str) {
+        self.streamed_text
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push_str(text);
+    }
+
+    fn streamed(&self) -> String {
+        self.streamed_text
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    fn record_usage(&self, usage: &Option<TurnUsage>) {
+        *self
+            .last_usage
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = usage.clone();
+    }
+
+    fn last_usage(&self) -> Option<TurnUsage> {
+        self.last_usage
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+}
+
+/// Live turns of one adapter instance, keyed by Braid turn id.
+#[derive(Default)]
+struct TurnTable {
+    turns: Mutex<HashMap<String, Arc<TurnRuntime>>>,
+}
+
+impl TurnTable {
+    fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(turn_id, runtime);
+    }
+
+    fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(turn_id)
+            .cloned()
+    }
+
+    fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(turn_id)
+    }
+
+    /// Removes and returns the turns bound to one provider session.
+    fn take_session(&self, session: &str) -> Vec<Arc<TurnRuntime>> {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let ids: Vec<String> = turns
+            .iter()
+            .filter(|(_, runtime)| runtime.session.as_deref() == Some(session))
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|turn_id| turns.remove(&turn_id))
+            .collect()
+    }
+}
+
+/// Drives an OpenCode v2 server over its HTTP and server-sent-event surface.
+pub struct OpenCodeAdapter {
+    attached_url: Option<String>,
+    password: Option<String>,
+    executable_program: Option<PathBuf>,
+    client: reqwest::Client,
+    managed: AsyncMutex<Option<Arc<ManagedServer>>>,
+    turns: Arc<TurnTable>,
+}
+
+impl Default for OpenCodeAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenCodeAdapter {
+    /// Configures an adapter from `OPENCODE_SERVER_URL` and the `opencode` found on `PATH`.
+    pub fn new() -> Self {
+        Self {
+            attached_url: std::env::var(ATTACHED_URL_ENV)
+                .ok()
+                .map(|url| normalize_url(&url))
+                .filter(|url| !url.is_empty()),
+            password: std::env::var(PASSWORD_ENV)
+                .ok()
+                .filter(|password| !password.is_empty()),
+            executable_program: executable::find_executable("opencode"),
+            client: reqwest::Client::new(),
+            managed: AsyncMutex::new(None),
+            turns: Arc::new(TurnTable::default()),
+        }
+    }
+
+    /// Attaches to a server the operator already runs, keeping any configured password.
+    pub fn with_server_url(mut self, url: impl Into<String>) -> Self {
+        self.attached_url = Some(normalize_url(&url.into()));
+        self
+    }
+
+    /// Sets the Basic password of the server this adapter talks to.
+    pub fn with_password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Selects a managed server started from `program` instead of an attached one.
+    pub fn with_executable(mut self, program: impl Into<PathBuf>) -> Self {
+        self.executable_program = Some(program.into());
+        self.attached_url = None;
+        self
+    }
+
+    /// Resolves the server this turn talks to, starting the managed child at most once.
+    async fn endpoint(&self, ctx: &TurnContext) -> Result<Arc<ServerEndpoint>, AdapterError> {
+        if let Some(url) = &self.attached_url {
+            return Ok(Arc::new(ServerEndpoint {
+                base_url: url.clone(),
+                password: self.password.clone(),
+            }));
+        }
+        let mut managed = self.managed.lock().await;
+        if let Some(server) = managed.as_ref() {
+            return Ok(server.endpoint.clone());
+        }
+        let server = self.spawn_managed(ctx).await?;
+        let endpoint = server.endpoint.clone();
+        *managed = Some(server);
+        Ok(endpoint)
+    }
+
+    /// Resolves the endpoint of an already running server for calls without a turn context.
+    async fn active_endpoint(&self) -> Result<Arc<ServerEndpoint>, AdapterError> {
+        if let Some(url) = &self.attached_url {
+            return Ok(Arc::new(ServerEndpoint {
+                base_url: url.clone(),
+                password: self.password.clone(),
+            }));
+        }
+        let managed = self.managed.lock().await;
+        managed
+            .as_ref()
+            .map(|server| server.endpoint.clone())
+            .ok_or_else(|| AdapterError::Internal("opencode server is not running".to_owned()))
+    }
+
+    /// Starts `opencode serve` and waits until it announces its URL and password.
+    async fn spawn_managed(&self, ctx: &TurnContext) -> Result<Arc<ManagedServer>, AdapterError> {
+        let program = self
+            .executable_program
+            .as_ref()
+            .ok_or_else(|| AdapterError::Spawn("`opencode` was not found on PATH".to_owned()))?;
+        let program = program.to_string_lossy().into_owned();
+        let args: Vec<String> = MANAGED_ARGS.iter().map(|arg| (*arg).to_owned()).collect();
+        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &ctx.env)?;
+        process::spawn_stderr_drain(io.stderr, "opencode", None);
+        let mut stdout = io.stdout;
+        let mut url = None;
+        let mut password = None;
+        let announce = async {
+            while url.is_none() || password.is_none() {
+                let Some(line) = process::read_line(&mut stdout)
+                    .await
+                    .map_err(|error| AdapterError::Io(error.to_string()))?
+                else {
+                    return Err(AdapterError::Spawn(
+                        "`opencode serve` exited before announcing its endpoint".to_owned(),
+                    ));
+                };
+                if let Some(value) = line.strip_prefix("server listening on ") {
+                    url = Some(normalize_url(value));
+                }
+                if let Some(value) = line.strip_prefix("server password ") {
+                    password = Some(value.trim().to_owned());
+                }
+            }
+            Ok(())
+        };
+        match tokio::time::timeout(CONNECT_TIMEOUT, announce).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                process.terminate().await;
+                return Err(error);
+            }
+            Err(_) => {
+                process.terminate().await;
+                return Err(AdapterError::Spawn(
+                    "`opencode serve` did not announce its endpoint in time".to_owned(),
+                ));
+            }
+        }
+        // A long-running server keeps writing to its pipes; drain stdout so it can never block on a
+        // full pipe once the announcement has been read.
+        tokio::spawn(
+            async move { while let Ok(Some(_)) = process::read_line(&mut stdout).await {} },
+        );
+        let (Some(base_url), Some(password)) = (url, password) else {
+            process.terminate().await;
+            return Err(AdapterError::Spawn(
+                "`opencode serve` did not announce its endpoint".to_owned(),
+            ));
+        };
+        Ok(Arc::new(ManagedServer {
+            endpoint: Arc::new(ServerEndpoint {
+                base_url,
+                password: Some(password),
+            }),
+            process,
+            _stdin: io.stdin,
+        }))
+    }
+
+    /// Issues one authenticated request against the server.
+    fn request(
+        &self,
+        endpoint: &ServerEndpoint,
+        method: reqwest::Method,
+        path: &str,
+    ) -> reqwest::RequestBuilder {
+        authorized(&self.client, endpoint, method, path)
+    }
+
+    /// Sends one request and decodes its JSON answer, treating an empty body as absent.
+    async fn call(
+        &self,
+        endpoint: &ServerEndpoint,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        context: &str,
+    ) -> Result<Value, AdapterError> {
+        let mut request = self.request(endpoint, method, path);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| AdapterError::Io(format!("opencode {context}: {error}")))?;
+        let response = ensure_success(response, context).await?;
+        let text = response
+            .text()
+            .await
+            .map_err(|error| AdapterError::Io(format!("opencode {context}: {error}")))?;
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text)
+            .map_err(|error| AdapterError::Protocol(format!("opencode {context}: {error}")))
+    }
+
+    async fn create_session(&self, endpoint: &ServerEndpoint) -> Result<String, AdapterError> {
+        let response = self
+            .call(
+                endpoint,
+                reqwest::Method::POST,
+                "/api/session",
+                Some(&json!({})),
+                "create session",
+            )
+            .await?;
+        protocol::session_id_of(&response)
+            .ok_or_else(|| AdapterError::Protocol("opencode session response has no id".to_owned()))
+    }
+
+    async fn send_prompt(
+        &self,
+        endpoint: &ServerEndpoint,
+        session_id: &str,
+        ctx: &TurnContext,
+    ) -> Result<(), AdapterError> {
+        let mut body = json!({
+            "model": &ctx.model,
+            "text": &ctx.user_message.text,
+            "parts": [{ "type": "text", "text": &ctx.user_message.text }],
+        });
+        if let Some(effort) = ctx
+            .reasoning_effort
+            .as_deref()
+            .filter(|effort| !effort.is_empty())
+        {
+            body["reasoning_effort"] = json!(effort);
+        }
+        if !ctx.resolved_attachments.is_empty() {
+            body["attachments"] = Value::Array(
+                ctx.resolved_attachments
+                    .iter()
+                    .map(|attachment| {
+                        json!({
+                            "filename": attachment.filename,
+                            "mime_type": attachment.mime_type,
+                            "path": attachment.path.to_string_lossy(),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        let path = format!("/api/session/{session_id}/prompt");
+        self.call(
+            endpoint,
+            reqwest::Method::POST,
+            &path,
+            Some(&body),
+            "prompt",
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for OpenCodeAdapter {
+    fn provider_id(&self) -> &'static str {
+        "opencode"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_active_steering: false,
+            supports_queued_messages: true,
+            supports_interrupt_restart: true,
+            supports_active_approval: true,
+            supports_reasoning_effort: true,
+            supports_plan_mode: false,
+            supports_session_resume: true,
+        }
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        if let Some(url) = &self.attached_url {
+            return ProviderHealth {
+                status: ProviderHealthStatus::Ready,
+                detail: Some(format!("attached to {url}")),
+            };
+        }
+        match self.executable_program.as_deref() {
+            Some(program) if program.is_file() => ProviderHealth {
+                status: ProviderHealthStatus::Ready,
+                detail: Some(format!("{} (managed server)", program.display())),
+            },
+            Some(program) => ProviderHealth {
+                status: ProviderHealthStatus::NotInstalled,
+                detail: Some(format!("`{}` is not an executable file", program.display())),
+            },
+            None => ProviderHealth {
+                status: ProviderHealthStatus::NotInstalled,
+                detail: Some("`opencode` was not found on PATH".to_owned()),
+            },
+        }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        Ok(vec![ModelDescriptor {
+            // The server resolves a bare model name against its own configured provider list, so the
+            // adapter offers one neutral default instead of guessing what the operator installed.
+            model_id: "opencode/default".to_owned(),
+            display_name: "OpenCode default".to_owned(),
+            reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+            default_reasoning_effort: Some("medium".to_owned()),
+        }])
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        let endpoint = self.endpoint(&ctx).await?;
+        let response = self
+            .request(&endpoint, reqwest::Method::GET, "/api/event")
+            .send()
+            .await
+            .map_err(|error| AdapterError::Io(format!("opencode event stream: {error}")))?;
+        let response = ensure_success(response, "event stream").await?;
+        let mut stream = Box::pin(response.bytes_stream());
+
+        // The server only publishes to a stream that already reported `server.connected`, so the
+        // prompt is sent after that frame instead of before the subscription exists.
+        let mut decoder = protocol::SseDecoder::default();
+        let mut pending = Vec::new();
+        let connect = async {
+            loop {
+                let chunk = match stream.next().await {
+                    Some(Ok(chunk)) => chunk,
+                    Some(Err(error)) => {
+                        return Err(AdapterError::Io(format!("opencode event stream: {error}")));
+                    }
+                    None => {
+                        return Err(AdapterError::Io(
+                            "opencode event stream closed before `server.connected`".to_owned(),
+                        ));
+                    }
+                };
+                for payload in decoder.push(&String::from_utf8_lossy(&chunk)) {
+                    if protocol::is_connected(&payload) {
+                        return Ok(());
+                    }
+                    pending.push(payload);
+                }
+            }
+        };
+        match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(AdapterError::Io(
+                    "opencode event stream never reported `server.connected`".to_owned(),
+                ));
+            }
+        }
+
+        let session_id = match ctx.provider_session_id.clone() {
+            Some(session) => session,
+            None => self.create_session(&endpoint).await?,
+        };
+        let _ = tx
+            .send(NormalizedAgentEvent::TurnStarted {
+                provider_session_id: Some(session_id.clone()),
+            })
+            .await;
+        self.send_prompt(&endpoint, &session_id, &ctx).await?;
+
+        let runtime = Arc::new(TurnRuntime {
+            endpoint: endpoint.clone(),
+            session: Some(session_id.clone()),
+            monitor: Arc::new(ActivityMonitor::new()),
+            streamed_text: Mutex::new(String::new()),
+            last_usage: Mutex::new(None),
+            abort: Mutex::new(None),
+        });
+        self.turns.insert(ctx.turn_id.clone(), runtime.clone());
+
+        let reader = TurnReader {
+            client: self.client.clone(),
+            endpoint,
+            runtime: runtime.clone(),
+            session_id: session_id.clone(),
+            decoder,
+            pending,
+            tx,
+        };
+        let handle = tokio::spawn(reader.run(stream));
+        *runtime
+            .abort
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(handle.abort_handle());
+
+        Ok(TurnHandle {
+            thread_id: ctx.thread_id,
+            turn_id: ctx.turn_id,
+            provider_session_id: Some(session_id),
+        })
+    }
+
+    async fn steer_turn(
+        &self,
+        _handle: &TurnHandle,
+        _input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        Err(AdapterError::Unsupported(
+            "opencode sessions accept a new prompt instead of in-turn steering".to_owned(),
+        ))
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        let Some(runtime) = self.turns.remove(&handle.turn_id) else {
+            return Ok(());
+        };
+        runtime.monitor.cancel();
+        if let Some(abort) = runtime
+            .abort
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            abort.abort();
+        }
+        let Some(session) = handle
+            .provider_session_id
+            .clone()
+            .or_else(|| runtime.session.clone())
+        else {
+            return Ok(());
+        };
+        let path = format!("/api/session/{session}/interrupt");
+        self.call(
+            &runtime.endpoint,
+            reqwest::Method::POST,
+            &path,
+            None,
+            "interrupt",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let Some(session) = session_for(&runtime, handle) else {
+            return Err(AdapterError::Internal(
+                "approval reply needs a provider session".to_owned(),
+            ));
+        };
+        let path = format!("/api/session/{session}/permission/{request_id}/reply");
+        self.call(
+            &runtime.endpoint,
+            reqwest::Method::POST,
+            &path,
+            Some(&protocol::permission_reply(&decision)),
+            "permission reply",
+        )
+        .await?;
+        runtime.monitor.resume();
+        Ok(())
+    }
+
+    async fn respond_user_input(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let Some(session) = session_for(&runtime, handle) else {
+            return Err(AdapterError::Internal(
+                "form reply needs a provider session".to_owned(),
+            ));
+        };
+        let path = format!("/api/session/{session}/form/{request_id}/reply");
+        self.call(
+            &runtime.endpoint,
+            reqwest::Method::POST,
+            &path,
+            Some(&protocol::form_reply(&answers)),
+            "form reply",
+        )
+        .await?;
+        runtime.monitor.resume();
+        Ok(())
+    }
+
+    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+        let endpoint = self.active_endpoint().await?;
+        let path = format!("/api/session/{session_id}/fork");
+        let response = self
+            .call(
+                &endpoint,
+                reqwest::Method::POST,
+                &path,
+                None,
+                "fork session",
+            )
+            .await?;
+        protocol::session_id_of(&response).ok_or_else(|| {
+            AdapterError::Protocol("opencode fork response has no session id".to_owned())
+        })
+    }
+
+    async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        for runtime in self.turns.take_session(session_id) {
+            runtime.monitor.cancel();
+            if let Some(abort) = runtime
+                .abort
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+            {
+                abort.abort();
+            }
+        }
+        let mut managed = self.managed.lock().await;
+        if let Some(server) = managed.take() {
+            server.process.terminate().await;
+        }
+        Ok(())
+    }
+}
+
+/// Reads the event stream of one turn and publishes its normalised events.
+///
+/// The turn stays tracked after its terminal event so a permission or form reply that arrives later
+/// still resolves against the same server session; `close_session` and `cancel` release it.
+struct TurnReader {
+    client: reqwest::Client,
+    endpoint: Arc<ServerEndpoint>,
+    runtime: Arc<TurnRuntime>,
+    session_id: String,
+    decoder: protocol::SseDecoder,
+    pending: Vec<String>,
+    tx: mpsc::Sender<NormalizedAgentEvent>,
+}
+
+impl TurnReader {
+    async fn run<S, B>(self, mut stream: S)
+    where
+        S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
+        B: AsRef<[u8]>,
+    {
+        let mut terminal = false;
+        for payload in self.pending {
+            if self.runtime.monitor.is_cancelled() {
+                break;
+            }
+            terminal = ingest(&self.runtime, &self.session_id, &payload, &self.tx).await;
+            if terminal {
+                break;
+            }
+        }
+        let mut decoder = self.decoder;
+        while !terminal && !self.runtime.monitor.is_cancelled() {
+            let Some(next) = stream.next().await else {
+                break;
+            };
+            let Ok(chunk) = next else {
+                break;
+            };
+            for payload in decoder.push(&String::from_utf8_lossy(chunk.as_ref())) {
+                terminal = ingest(&self.runtime, &self.session_id, &payload, &self.tx).await;
+                if terminal || self.runtime.monitor.is_cancelled() {
+                    break;
+                }
+            }
+        }
+        if terminal || self.runtime.monitor.is_cancelled() {
+            return;
+        }
+        reconcile(
+            &self.client,
+            &self.endpoint,
+            &self.runtime,
+            &self.session_id,
+            &self.tx,
+        )
+        .await;
+    }
+}
+
+/// Normalises one payload and publishes it, reporting whether it ended the turn.
+async fn ingest(
+    runtime: &TurnRuntime,
+    session_id: &str,
+    payload: &str,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) -> bool {
+    let Ok(frame) = serde_json::from_str::<Value>(payload) else {
+        return false;
+    };
+    let Some(event) = protocol::translate(&frame, session_id) else {
+        return false;
+    };
+    runtime.monitor.touch();
+    let terminal = match &event {
+        NormalizedAgentEvent::TextDelta { text } => {
+            runtime.record_streamed(text);
+            false
+        }
+        NormalizedAgentEvent::TurnCompleted { usage } => {
+            runtime.record_usage(usage);
+            runtime.monitor.finish();
+            true
+        }
+        NormalizedAgentEvent::TurnFailed { .. } | NormalizedAgentEvent::AuthRequired { .. } => {
+            runtime.monitor.finish();
+            true
+        }
+        _ => false,
+    };
+    let _ = tx.send(event).await;
+    terminal
+}
+
+/// Completes a turn whose event stream ended before the provider reported a terminal event.
+///
+/// The persisted session history is authoritative: only its not-yet-streamed suffix is published,
+/// and the turn completes with the last token accounting seen on the stream.
+async fn reconcile(
+    client: &reqwest::Client,
+    endpoint: &ServerEndpoint,
+    runtime: &TurnRuntime,
+    session_id: &str,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    let path = format!("/api/session/{session_id}/message");
+    let request = authorized(client, endpoint, reqwest::Method::GET, &path);
+    let recovered = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let response = request.send().await.ok()?;
+        let response = response.error_for_status().ok()?;
+        let text = response.text().await.ok()?;
+        serde_json::from_str::<Value>(&text).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(response) = recovered
+        && let Some(final_text) = protocol::last_assistant_text(&response)
+        && let Some(suffix) = protocol::unstreamed_suffix(&runtime.streamed(), &final_text)
+    {
+        let _ = tx
+            .send(NormalizedAgentEvent::TextDelta { text: suffix })
+            .await;
+    }
+    runtime.monitor.finish();
+    let _ = tx
+        .send(NormalizedAgentEvent::TurnCompleted {
+            usage: runtime.last_usage(),
+        })
+        .await;
+}
+
+/// Builds one request with the server's Basic credentials.
+fn authorized(
+    client: &reqwest::Client,
+    endpoint: &ServerEndpoint,
+    method: reqwest::Method,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    let request = client.request(method, endpoint.url(path));
+    match endpoint.password.as_deref() {
+        Some(password) => request.basic_auth(BASIC_USER, Some(password)),
+        None => request,
+    }
+}
+
+/// Fails early with the matching adapter error when the server rejected the request.
+async fn ensure_success(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<reqwest::Response, AdapterError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(AdapterError::AuthRequired(format!(
+            "opencode {context} rejected the server password"
+        )));
+    }
+    let detail: String = response
+        .text()
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect();
+    Err(AdapterError::Protocol(format!(
+        "opencode {context} failed with {status}: {detail}"
+    )))
+}
+
+/// Resolves the provider session a reply belongs to, preferring the live turn's own session.
+fn session_for(runtime: &TurnRuntime, handle: &TurnHandle) -> Option<String> {
+    runtime
+        .session
+        .clone()
+        .or_else(|| handle.provider_session_id.clone())
+}
+
+fn normalize_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_owned()
+}
