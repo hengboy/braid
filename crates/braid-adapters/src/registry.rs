@@ -186,7 +186,13 @@ impl AdapterRegistry {
             && let Some(executable) = self.sdk_bridge.executable.as_ref()
             && executable.is_file()
         {
-            adapters.push(Arc::new(ClaudeSdkBridgeAdapter::new(executable.clone())));
+            adapters.push(Arc::new(
+                ClaudeSdkBridgeAdapter::new(executable.clone()).with_watchdog_timeouts(
+                    limits.watchdog.streaming,
+                    limits.watchdog.reasoning,
+                    limits.watchdog.tool_running,
+                ),
+            ));
         }
         adapters
     }

@@ -85,6 +85,7 @@ struct Recorded {
 struct MockState {
     expected_auth: String,
     connected: Arc<AtomicBool>,
+    fail_reply: Arc<AtomicBool>,
     events: broadcast::Sender<String>,
     requests: Arc<Mutex<Vec<Recorded>>>,
     script: Arc<Mutex<Vec<String>>>,
@@ -202,6 +203,9 @@ async fn permission_reply(
         body,
     )
     .await;
+    if state.fail_reply.load(Ordering::SeqCst) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     StatusCode::OK.into_response()
 }
 
@@ -302,6 +306,7 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
     let state = MockState {
         expected_auth: basic_header(password),
         connected: Arc::new(AtomicBool::new(false)),
+        fail_reply: Arc::new(AtomicBool::new(false)),
         events: broadcast::channel(256).0,
         requests: Arc::new(Mutex::new(Vec::new())),
         script: Arc::new(Mutex::new(script)),
@@ -885,5 +890,75 @@ async fn stalled_event_stream_fails_turn_without_terminating_the_shared_server()
             .iter()
             .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
         "second turn should complete on the shared server: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn failed_permission_reply_resumes_watchdog_and_fails_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", vec![permission("perm-1")], "recovered final").await;
+    server.state.fail_reply.store(true, Ordering::SeqCst);
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_watchdog_timeouts(
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start approval turn");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested { request_id, .. }) => {
+                    assert_eq!(request_id, "perm-1");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("stream closed before the approval request"),
+            }
+        }
+    })
+    .await
+    .expect("approval request should arrive");
+
+    let reply = adapter
+        .respond_approval(
+            &handle,
+            "perm-1",
+            ApprovalDecision {
+                outcome: ApprovalOutcome::Approved,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        reply.is_err(),
+        "HTTP 500 permission reply should surface an error"
+    );
+
+    let terminal = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TurnFailed { error_code, .. }) => break error_code,
+                Some(_) => {}
+                None => break "channel closed".to_owned(),
+            }
+        }
+    })
+    .await
+    .expect("a failed permission reply must end the turn instead of waiting forever");
+    assert!(
+        terminal == "streaming_timeout" || terminal == "channel closed",
+        "unexpected terminal outcome: {terminal}"
+    );
+    assert!(
+        !server.task.is_finished(),
+        "the watchdog must not stop the shared mock server"
     );
 }

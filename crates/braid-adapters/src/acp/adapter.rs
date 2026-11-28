@@ -149,6 +149,23 @@ impl AcpAdapter {
         }
     }
 
+    /// Overrides the per-turn staged silence budgets as `(streaming, reasoning, tool_running)`.
+    ///
+    /// The budgets guard one ACP child; expiry fails that turn and terminates its process group.
+    pub fn with_watchdog_timeouts(
+        mut self,
+        streaming: std::time::Duration,
+        reasoning: std::time::Duration,
+        tool_running: std::time::Duration,
+    ) -> Self {
+        self.watchdog = WatchdogTimeouts {
+            streaming,
+            reasoning,
+            tool_running,
+        };
+        self
+    }
+
     /// Reports whether the configured command resolves to a file this host can launch.
     fn command_available(&self) -> bool {
         let command = Path::new(&self.config.command);

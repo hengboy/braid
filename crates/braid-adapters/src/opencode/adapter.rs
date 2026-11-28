@@ -636,15 +636,19 @@ impl ProviderAdapter for OpenCodeAdapter {
             ));
         };
         let path = format!("/api/session/{session}/permission/{request_id}/reply");
-        self.call(
-            &runtime.endpoint,
-            reqwest::Method::POST,
-            &path,
-            Some(&protocol::permission_reply(&decision)),
-            "permission reply",
-        )
-        .await?;
+        let replied = self
+            .call(
+                &runtime.endpoint,
+                reqwest::Method::POST,
+                &path,
+                Some(&protocol::permission_reply(&decision)),
+                "permission reply",
+            )
+            .await;
+        // A rejected reply leaves the turn without an answer, so the silence budget is rearmed
+        // before the error propagates and the watchdog can fail the turn instead of it waiting.
         runtime.monitor.resume();
+        replied?;
         Ok(())
     }
 
@@ -664,15 +668,19 @@ impl ProviderAdapter for OpenCodeAdapter {
             ));
         };
         let path = format!("/api/session/{session}/form/{request_id}/reply");
-        self.call(
-            &runtime.endpoint,
-            reqwest::Method::POST,
-            &path,
-            Some(&protocol::form_reply(&answers)),
-            "form reply",
-        )
-        .await?;
+        let replied = self
+            .call(
+                &runtime.endpoint,
+                reqwest::Method::POST,
+                &path,
+                Some(&protocol::form_reply(&answers)),
+                "form reply",
+            )
+            .await;
+        // Same as an approval reply: a failed form answer must not keep the turn exempt from its
+        // staged silence budget.
         runtime.monitor.resume();
+        replied?;
         Ok(())
     }
 

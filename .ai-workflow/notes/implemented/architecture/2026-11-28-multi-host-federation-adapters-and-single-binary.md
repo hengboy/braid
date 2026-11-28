@@ -86,8 +86,12 @@ and only a fully verified archive is atomically renamed to its destination. `bra
 Short generated text is bounded and optional. Titles, portable handoff summaries and commit messages
 ask a provider's fast model under `lightweight_generation_timeout_secs` (15 seconds by default) and
 fall back to deterministic local text on a timeout, failure or empty answer. A cross-provider message
-on a thread with completed turns injects the handoff summary into that turn's provider context only
-and persists a handoff activity card; an explicit rename locks the title against automatic renaming.
+on a thread with completed turns always commits a handoff activity card, and where the summary travels
+follows the dispatch decision taken for that message: a turn dispatched immediately receives the
+summary in its provider dispatch context only, so the persisted user message stays unchanged, while a
+queued or staged turn carries the summary inside the persisted user message, so the timeline shows it
+in that message bubble and the activity card is committed with the queued turn; an explicit rename
+locks the title against automatic renaming.
 Pull-request stacks are read-only through the operator's logged-in `gh` CLI, ordered by stack position,
 and degrade to an empty list on a missing client, an unauthenticated session or a non-GitHub remote,
 because a forge read must never fail the turn that scheduled it. A manual re-read is answered

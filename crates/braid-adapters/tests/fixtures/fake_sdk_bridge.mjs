@@ -1,9 +1,10 @@
 // Deterministic NDJSON sidecar fixture for the Claude SDK bridge adapter.
 //
 // Logs each request and each `turn.start` parameter set to the configured log path. A turn id
-// containing `stall` stays silent until cancelled, one containing `perm` asks for a tool approval
-// and finishes after `permission.respond`, every other turn completes after a short delay. Signals
-// write an exit marker so a test can observe sidecar termination.
+// containing `stall` stays silent until cancelled; one containing `perm` asks for a tool approval
+// and finishes after `permission.respond` carries `params.behavior === "allow"`. Any other reply
+// value fails that turn. A turn id containing `perm-exit` leaves while the approval is still
+// pending. Signals write an exit marker so a test can observe sidecar termination.
 
 import { appendFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -21,19 +22,27 @@ function log(entry) {
   if (logPath) appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
 }
 
-function emit(frame) {
-  process.stdout.write(`${JSON.stringify(frame)}\n`);
+function emit(frame, flushed) {
+  const encoded = `${JSON.stringify(frame)}\n`;
+  if (flushed) {
+    process.stdout.write(encoded, flushed);
+  } else {
+    process.stdout.write(encoded);
+  }
 }
 
-function notification(method, turnId, extra = {}) {
-  emit({
-    jsonrpc: "2.0",
-    method,
-    type: method,
-    turn_id: turnId,
-    params: { turn_id: turnId, ...extra },
-    ...extra,
-  });
+function notification(method, turnId, extra = {}, flushed) {
+  emit(
+    {
+      jsonrpc: "2.0",
+      method,
+      type: method,
+      turn_id: turnId,
+      params: { turn_id: turnId, ...extra },
+      ...extra,
+    },
+    flushed,
+  );
 }
 
 log({ event: "sidecar_start", pid: process.pid, argv });
@@ -73,11 +82,19 @@ lines.on("line", (line) => {
     if (turnId.includes("stall")) {
       // Stalled turn: no further notification until the watchdog cancels it.
     } else if (turnId.includes("perm")) {
-      notification("permission.requested", turnId, {
-        request_id: "perm-1",
-        tool_name: "bash",
-        input: { command: "ls" },
-      });
+      const leavePending = turnId.includes("exit")
+        ? () => setTimeout(() => shutdown("PENDING_APPROVAL"), 10)
+        : undefined;
+      notification(
+        "permission.requested",
+        turnId,
+        {
+          request_id: "perm-1",
+          tool_name: "bash",
+          input: { command: "ls" },
+        },
+        leavePending,
+      );
     } else if (turnId.includes("a")) {
       notification("text.delta", turnId, { text: "A start" });
     } else {
@@ -95,10 +112,17 @@ lines.on("line", (line) => {
     log({ event: "permission.respond", params });
     const respondedTurn = String(params.turn_id ?? "");
     if (respondedTurn.includes("perm")) {
-      notification("text.delta", respondedTurn, { text: "done" });
-      notification("turn.completed", respondedTurn, {
-        usage: { input_tokens: 1, output_tokens: 1 },
-      });
+      if (params.behavior === "allow") {
+        notification("text.delta", respondedTurn, { text: "done" });
+        notification("turn.completed", respondedTurn, {
+          usage: { input_tokens: 1, output_tokens: 1 },
+        });
+      } else {
+        notification("turn.failed", respondedTurn, {
+          error_code: "permission_denied",
+          message: "permission.respond did not carry behavior=allow",
+        });
+      }
     }
     return;
   }

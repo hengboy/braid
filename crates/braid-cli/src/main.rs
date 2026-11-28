@@ -200,15 +200,39 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
 
     // Optional providers are registered only when they are configured, so a host without OpenCode,
     // ACP agents or the SDK bridge still reports exactly the built-in Codex and Claude providers.
+    // The explicitly built adapters get the same configured per-turn budgets as the registry's.
+    let watchdog = WatchdogTimeouts {
+        streaming: Duration::from_secs(config.watchdog_streaming_timeout_secs),
+        reasoning: Duration::from_secs(config.watchdog_reasoning_timeout_secs),
+        tool_running: Duration::from_secs(config.watchdog_tool_timeout_secs),
+    };
     let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![match &config.opencode_server_url {
-        Some(url) => Arc::new(OpenCodeAdapter::new().with_server_url(url.clone())),
-        None => Arc::new(OpenCodeAdapter::new()),
+        Some(url) => Arc::new(
+            OpenCodeAdapter::new()
+                .with_server_url(url.clone())
+                .with_watchdog_timeouts(
+                    watchdog.streaming,
+                    watchdog.reasoning,
+                    watchdog.tool_running,
+                ),
+        ),
+        None => Arc::new(OpenCodeAdapter::new().with_watchdog_timeouts(
+            watchdog.streaming,
+            watchdog.reasoning,
+            watchdog.tool_running,
+        )),
     }];
     for agent in &config.acp_agents {
         // The registry keys a provider by a `'static` id, so each configured agent id is interned
         // once for the lifetime of the host instead of being rebuilt per registration.
         let provider_id: &'static str = Box::leak(agent.agent_id.clone().into_boxed_str());
-        adapters.push(Arc::new(AcpAdapter::new(provider_id, agent.clone())));
+        adapters.push(Arc::new(
+            AcpAdapter::new(provider_id, agent.clone()).with_watchdog_timeouts(
+                watchdog.streaming,
+                watchdog.reasoning,
+                watchdog.tool_running,
+            ),
+        ));
     }
     let sdk_bridge_path = config
         .sdk_bridge_path
@@ -222,11 +246,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         AdapterRegistry::with_providers(adapters)
             .with_sdk_bridge(config.sdk_bridge_enabled, Some(sdk_bridge_path))
             .with_runtime_limits(RuntimeLimits {
-                watchdog: WatchdogTimeouts {
-                    streaming: Duration::from_secs(config.watchdog_streaming_timeout_secs),
-                    reasoning: Duration::from_secs(config.watchdog_reasoning_timeout_secs),
-                    tool_running: Duration::from_secs(config.watchdog_tool_timeout_secs),
-                },
+                watchdog,
                 idle_reap: Duration::from_secs(config.idle_process_reap_secs),
             }),
     );

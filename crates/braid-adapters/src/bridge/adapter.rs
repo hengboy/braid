@@ -197,12 +197,20 @@ impl ClaudeSdkBridgeAdapter {
                 };
                 dispatch(&reader_turns, &frame).await;
             }
-            // A closed stdout means no turn can finish, so every pending channel is released and
-            // the runtime reports the interrupted turns instead of waiting forever.
-            reader_turns
+            // A closed stdout means no turn can finish, so every registered monitor is finished and
+            // its watchdog woken before the sinks are dropped. The woken watchdog returns, releases
+            // its own sender and the interrupted turn observes a closed stream instead of waiting
+            // out a budget that no further output can satisfy.
+            let sinks: Vec<TurnSink> = reader_turns
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .clear();
+                .drain()
+                .map(|(_, sink)| sink)
+                .collect();
+            for sink in sinks {
+                sink.monitor.finish();
+                sink.wake.notify_one();
+            }
         });
 
         let sidecar = Arc::new(Sidecar {
@@ -546,22 +554,26 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
         };
         let allow = matches!(decision.outcome, ApprovalOutcome::Approved);
         let updated_input = decision.modified_input.unwrap_or(Value::Null);
-        sidecar
+        // The sidecar answers the SDK's `canUseTool` callback with `behavior`, not the host's
+        // `decision` vocabulary, so the reply carries the SDK shape instead.
+        let sent = sidecar
             .send(json!({
                 "jsonrpc": "2.0",
                 "method": "permission.respond",
                 "params": {
                     "turn_id": handle.turn_id,
                     "request_id": request_id,
-                    "decision": if allow { "allow" } else { "deny" },
+                    "behavior": if allow { "allow" } else { "deny" },
                     "updated_input": updated_input,
                 },
             }))
-            .await?;
+            .await;
+        // An unanswered approval must never leave the turn exempt from its silence budget, so the
+        // watchdog is resumed even when the frame could not be queued.
         if let Some(sink) = sidecar.sink(&handle.turn_id) {
             sink.monitor.resume();
         }
-        Ok(())
+        sent
     }
 
     async fn respond_user_input(

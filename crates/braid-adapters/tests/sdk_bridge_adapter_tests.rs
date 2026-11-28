@@ -152,6 +152,24 @@ async fn next_approval(
 }
 
 #[cfg(unix)]
+async fn next_failure(rx: &mut mpsc::Receiver<NormalizedAgentEvent>, label: &str) -> String {
+    match timeout(EVENT_TIMEOUT, async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TurnFailed { error_code, .. }) => break error_code,
+                Some(_) => {}
+                None => panic!("{label} stream ended before a failure was reported"),
+            }
+        }
+    })
+    .await
+    {
+        Ok(code) => code,
+        Err(_) => panic!("{label} timed out waiting for TurnFailed"),
+    }
+}
+
+#[cfg(unix)]
 async fn drain_to_completion(rx: &mut mpsc::Receiver<NormalizedAgentEvent>, label: &str) {
     let deadline = Instant::now() + EVENT_TIMEOUT;
     loop {
@@ -473,22 +491,37 @@ async fn bridge_permission_round_trip_logs_allow_and_deny() {
         )
         .await
         .expect("respond approval with deny");
-    drain_to_completion(&mut rx2, "deny").await;
+    assert_eq!(
+        next_failure(&mut rx2, "deny").await,
+        "permission_denied",
+        "a reply without behavior=allow must fail the turn"
+    );
 
     let lines = log_lines(&log);
-    let decision_for = |turn_id: &str| -> Option<&str> {
+    let behavior_for = |turn_id: &str| -> Option<&str> {
         lines.iter().find_map(|entry| {
             if entry.get("event").and_then(Value::as_str) == Some("permission.respond")
                 && entry.pointer("/params/turn_id").and_then(Value::as_str) == Some(turn_id)
             {
-                entry.pointer("/params/decision").and_then(Value::as_str)
+                entry.pointer("/params/behavior").and_then(Value::as_str)
             } else {
                 None
             }
         })
     };
-    assert_eq!(decision_for("turn-perm-allow"), Some("allow"));
-    assert_eq!(decision_for("turn-perm-deny"), Some("deny"));
+    let has_decision = |turn_id: &str| -> bool {
+        lines.iter().any(|entry| {
+            entry.get("event").and_then(Value::as_str) == Some("permission.respond")
+                && entry.pointer("/params/turn_id").and_then(Value::as_str) == Some(turn_id)
+                && entry.pointer("/params/decision").is_some()
+        })
+    };
+    assert_eq!(behavior_for("turn-perm-allow"), Some("allow"));
+    assert_eq!(behavior_for("turn-perm-deny"), Some("deny"));
+    assert!(
+        !has_decision("turn-perm-allow") && !has_decision("turn-perm-deny"),
+        "the permission seam must send behavior, not decision: {lines:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -555,4 +588,91 @@ async fn bridge_stalled_turn_fails_and_cancels_without_terminating_shared_sideca
         !marker.exists(),
         "second turn should not require a fresh sidecar"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_sidecar_exit_during_pending_approval_closes_turn_stream() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("exit-perm.log");
+    let marker = dir.path().join("exit-perm.exit");
+    let adapter = bridge_adapter(&log, &marker).with_watchdog_timeouts(
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let _handle = adapter
+        .start_turn(ctx(dir.path(), "turn-perm-exit", Vec::new()), tx)
+        .await
+        .expect("start turn whose sidecar exits during approval");
+    let (request_id, _, _) = next_approval(&mut rx, "exit during approval").await;
+    assert_eq!(request_id, "perm-1");
+
+    timeout(Duration::from_secs(3), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sidecar should exit while the approval is still pending");
+
+    timeout(Duration::from_secs(2), async {
+        while rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("turn stream must close when its sidecar exits during a pending approval");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_failed_approval_reply_resumes_watchdog_and_fails_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("failed-reply.log");
+    let marker = dir.path().join("failed-reply.exit");
+    let adapter = bridge_adapter(&log, &marker).with_watchdog_timeouts(
+        Duration::from_millis(200),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), "turn-perm-exit", Vec::new()), tx)
+        .await
+        .expect("start turn with a short watchdog");
+    let (request_id, _, _) = next_approval(&mut rx, "failed reply").await;
+    assert_eq!(request_id, "perm-1");
+    timeout(Duration::from_secs(3), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sidecar should have exited before the reply is sent");
+
+    // The sidecar is gone, so this reply cannot reach a waiting query and the stream stays silent.
+    let _reply = adapter
+        .respond_approval(
+            &handle,
+            "perm-1",
+            ApprovalDecision {
+                outcome: ApprovalOutcome::Approved,
+                ..Default::default()
+            },
+        )
+        .await;
+
+    let ended = timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TurnFailed { .. }) | None => break true,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("a failed approval reply must end the turn instead of waiting forever");
+    assert!(ended);
 }

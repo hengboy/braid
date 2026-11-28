@@ -428,21 +428,42 @@ async fn start_host(
 
     let registry = {
         // A configured server URL attaches OpenCode to a running server; without one the adapter
-        // launches its own CLI and probes it like any other provider.
+        // launches its own CLI and probes it like any other provider. The explicitly built adapters
+        // receive the same configured per-turn budgets as the registry's own defaults.
+        let adapter_limits = limits.adapter_limits();
+        let watchdog = adapter_limits.watchdog;
         let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![match &config.opencode_server_url {
-            Some(url) => Arc::new(OpenCodeAdapter::new().with_server_url(url.clone())),
-            None => Arc::new(OpenCodeAdapter::new()),
+            Some(url) => Arc::new(
+                OpenCodeAdapter::new()
+                    .with_server_url(url.clone())
+                    .with_watchdog_timeouts(
+                        watchdog.streaming,
+                        watchdog.reasoning,
+                        watchdog.tool_running,
+                    ),
+            ),
+            None => Arc::new(OpenCodeAdapter::new().with_watchdog_timeouts(
+                watchdog.streaming,
+                watchdog.reasoning,
+                watchdog.tool_running,
+            )),
         }];
         for agent in &config.acp_agents {
             // The registry keys a provider by a `'static` id, so each configured agent id is
             // interned once for the lifetime of the host instead of being rebuilt per turn.
             let provider_id: &'static str = Box::leak(agent.agent_id.clone().into_boxed_str());
-            adapters.push(Arc::new(AcpAdapter::new(provider_id, agent.clone())));
+            adapters.push(Arc::new(
+                AcpAdapter::new(provider_id, agent.clone()).with_watchdog_timeouts(
+                    watchdog.streaming,
+                    watchdog.reasoning,
+                    watchdog.tool_running,
+                ),
+            ));
         }
         Arc::new(
             AdapterRegistry::with_providers(adapters)
                 .with_sdk_bridge(config.sdk_bridge_enabled, Some(sdk_bridge_path.clone()))
-                .with_runtime_limits(limits.adapter_limits()),
+                .with_runtime_limits(adapter_limits),
         )
     };
     if tokio::time::timeout(PROBE_BUDGET, registry.discover())
