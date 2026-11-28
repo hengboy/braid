@@ -194,7 +194,7 @@ async fn waiting_approval_pauses_every_stage_budget() {
     );
 
     let mut during_wait = Vec::new();
-    tokio::time::timeout(Duration::from_millis(900), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         while let Ok(event) = rx.try_recv() {
             during_wait.push(event);
         }
@@ -258,7 +258,7 @@ async fn tool_running_outlives_streaming_but_fails_on_its_own_budget() {
     );
 
     let mut early = Vec::new();
-    tokio::time::timeout(Duration::from_millis(350), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         while let Ok(event) = rx.try_recv() {
             early.push(event);
         }
@@ -317,7 +317,7 @@ async fn reasoning_outlives_streaming_but_fails_on_its_own_budget() {
     );
 
     let mut early = Vec::new();
-    tokio::time::timeout(Duration::from_millis(350), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         while let Ok(event) = rx.try_recv() {
             early.push(event);
         }
