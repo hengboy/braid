@@ -1197,10 +1197,13 @@ async fn rotating_logs_redact_credentials_and_keep_uuid() {
     let authorization = "AuthSecretValue_9xY8zW7vU6tS5rQ4pO3nM2lK1jH0gF";
     let cookie = "CookieSecretValue_5aB4cD3eF2gH1iJ0kL9mN8oP7q";
     let subprotocol = "ProtocolSecretValue_1z2y3x4w5v6u7t8s9r0q";
+    let server_password = "SENSITIVE_PASSWORD";
+    let basic_secret = "SENSITIVE_BASIC";
     let correlation_id = "550e8400-e29b-41d4-a716-446655440000";
     let payload = format!(
         "probe token={hex_token} b64={base64url} Authorization: Bearer {authorization} \
          Cookie: braid_session={cookie} Sec-WebSocket-Protocol: braid.v1, auth.{subprotocol} \
+         server password {server_password} Basic {basic_secret} \
          correlation_id={correlation_id}"
     );
 
@@ -1238,12 +1241,26 @@ async fn rotating_logs_redact_credentials_and_keep_uuid() {
         authorization,
         cookie,
         subprotocol,
+        server_password,
+        basic_secret,
     ] {
         assert!(
             !combined.contains(secret),
             "credential must not reach the log file: {secret}"
         );
     }
+    assert!(
+        combined.contains("server password"),
+        "the password label must stay readable: {combined}"
+    );
+    assert!(
+        combined.contains("Basic"),
+        "the Basic scheme label must stay readable: {combined}"
+    );
+    assert!(
+        combined.contains("braid.v1"),
+        "the protocol name must survive redaction: {combined}"
+    );
     assert!(
         !combined.contains(&format!("auth.{subprotocol}")),
         "the auth. subprotocol must be redacted"

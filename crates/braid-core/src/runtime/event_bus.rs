@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use braid_protocol::domain::{Approval, ServerEvent};
+use braid_protocol::domain::{ActionApproval, Approval, ServerEvent};
 use braid_protocol::rpc::{EventEnvelope, TurnHotSnapshot};
 use sqlx::AssertSqlSafe;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
@@ -341,6 +341,40 @@ impl EventBus {
         })
     }
 
+    /// Open a host-wide subscription to the summary stream.
+    ///
+    /// The receiver attaches before any snapshot read, so a summary published during the reads
+    /// stays queued for the caller. The pending approvals come from the in-memory mirror, while
+    /// Quick Action approvals and auth-required threads are read from storage outside the bus lock.
+    pub async fn open_global_subscription(
+        &self,
+        storage: &Storage,
+    ) -> Result<GlobalSubscription, CoreError> {
+        let rx = self.subscribe_raw();
+        let mut pending_approvals: Vec<Approval> = {
+            let state = self.state();
+            state
+                .pending_approvals
+                .values()
+                .flatten()
+                .cloned()
+                .collect()
+        };
+        pending_approvals.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.approval_id.cmp(&right.approval_id))
+        });
+        let pending_action_approvals = storage.list_all_pending_action_approvals().await?;
+        let auth_required_threads = storage.list_auth_required_thread_ids().await?;
+        Ok(GlobalSubscription {
+            rx,
+            pending_approvals,
+            pending_action_approvals,
+            auth_required_threads,
+        })
+    }
+
     fn state(&self) -> MutexGuard<'_, BusState> {
         lock(&self.state)
     }
@@ -390,6 +424,43 @@ impl Subscription {
             } => !(turn_id == &hot.turn_id && *delta_seq <= hot.delta_seq),
             _ => true,
         }
+    }
+}
+
+/// Host-wide subscription carrying the summary of cross-thread state plus live host frames.
+///
+/// Unlike [`Subscription`], a global subscription is not bound to one stream: it selects frames by
+/// event kind so a client can keep a host-wide overview current, including host-scoped frames such
+/// as remote host changes that carry no thread.
+pub struct GlobalSubscription {
+    /// Live frames published after this subscription attached.
+    pub rx: broadcast::Receiver<EventEnvelope>,
+    /// Approvals still awaiting a decision across every thread, oldest first.
+    pub pending_approvals: Vec<Approval>,
+    /// Pending Quick Action approvals across every workspace, oldest first.
+    pub pending_action_approvals: Vec<ActionApproval>,
+    /// Threads currently blocked on provider authentication, ordered by identifier.
+    pub auth_required_threads: Vec<String>,
+}
+
+impl GlobalSubscription {
+    /// Whether a live frame belongs to the host-wide summary stream.
+    ///
+    /// Only host-summary events pass and the stream they were published on is irrelevant: the same
+    /// kind may arrive on a thread stream or on a host- or workspace-scoped stream.
+    pub fn should_deliver(&self, envelope: &EventEnvelope) -> bool {
+        matches!(
+            &envelope.event,
+            ServerEvent::ApprovalRequested { .. }
+                | ServerEvent::ApprovalResolved { .. }
+                | ServerEvent::ActionApprovalRequested { .. }
+                | ServerEvent::ActionApprovalResolved { .. }
+                | ServerEvent::AuthRequired { .. }
+                | ServerEvent::ThreadUpdated { .. }
+                | ServerEvent::ThreadRenamed { .. }
+                | ServerEvent::PullRequestsUpdated { .. }
+                | ServerEvent::RemoteHostsUpdated { .. }
+        )
     }
 }
 

@@ -27,6 +27,11 @@ export type TerminalPaneProps = {
   ptySessionId?: string | null;
   makeSocket?: MakePtySocket;
   active: boolean;
+  /**
+   * Host capability override. `false` renders the unavailable notice and no
+   * session controls even before a descriptor with `supports_pty` arrives.
+   */
+  supportsPty?: boolean;
   /** Lets the drawer forget a Quick Action session when a fresh one starts. */
   onClearSession?: () => void;
 };
@@ -66,8 +71,8 @@ function errorMessage(error: unknown, fallback: string): string {
  * Action already created, otherwise reuses a running session the host still
  * retains and only then opens a new one. A session switcher moves between
  * retained shells, `New terminal` starts a fresh interactive shell and `Close
- * terminal` asks the host to terminate the attached one. Read-only and
- * `supports_pty = false` workspaces never open a session.
+ * terminal` asks the host to terminate the attached one. Read-only workspaces
+ * and a host or caller reporting `supports_pty = false` never open a session.
  */
 export function TerminalPane({
   client,
@@ -75,6 +80,7 @@ export function TerminalPane({
   ptySessionId = null,
   makeSocket,
   active,
+  supportsPty = true,
   onClearSession,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -100,10 +106,11 @@ export function TerminalPane({
     () => store?.getState().hosts[hostId]?.descriptor,
     () => undefined,
   );
-  const supportsPty = descriptor?.capabilities.supports_pty !== false;
+  const hostSupportsPty = descriptor?.capabilities.supports_pty !== false;
+  const ptySupported = supportsPty && hostSupportsPty;
   const inactive =
     workspace.status === "cleaned" || workspace.status === "archived";
-  const gated = !supportsPty || inactive;
+  const gated = !ptySupported || inactive;
 
   const explicitRef = useRef(ptySessionId);
   explicitRef.current = ptySessionId;

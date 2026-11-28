@@ -7,6 +7,7 @@ import type {
   EventEnvelope,
   HostDescriptor,
   Project,
+  PullRequestRecord,
   QueueReorderResult,
   QuickActionsResponse,
   RestoreMode,
@@ -91,6 +92,8 @@ export type HostState = {
   workspacesByProject: Record<string, Workspace[]>;
   checkpointsByThread: Record<string, ThreadCheckpointList>;
   attachmentsByThread: Record<string, AttachmentInfo[]>;
+  /** Pull requests the host reported for a thread, in stack order. */
+  pullRequestsByThread: Record<string, PullRequestRecord[]>;
   quickActionsByWorkspace: Record<string, QuickActionsResponse>;
   /** Bumped whenever the host reports that a workspace's actions changed. */
   quickActionsVersionByWorkspace: Record<string, number>;
@@ -124,6 +127,12 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     hostId: HostId,
     threadId: string,
     attachment: AttachmentInfo,
+  ): void;
+  /** Replaces a thread's pull request stack with a freshly fetched list. */
+  setPullRequests(
+    hostId: HostId,
+    threadId: string,
+    pullRequests: PullRequestRecord[],
   ): void;
   applyEvent(hostId: HostId, envelope: EventEnvelope): void;
   applySnapshot(
@@ -336,6 +345,7 @@ function emptyHostState(): HostState {
     workspacesByProject: {},
     checkpointsByThread: {},
     attachmentsByThread: {},
+    pullRequestsByThread: {},
     quickActionsByWorkspace: {},
     quickActionsVersionByWorkspace: {},
     actionApprovalsByWorkspace: {},
@@ -872,6 +882,7 @@ function reduceEvent(
   switch (event.type) {
     case "thread_created":
     case "thread_updated":
+    case "thread_renamed":
       return withThread(applied, event.thread);
     case "turn_queued":
     case "turn_started":
@@ -943,6 +954,16 @@ function reduceEvent(
             event.activity,
             (item) => item.activity_id,
           ),
+        },
+      };
+    }
+    case "pull_requests_updated": {
+      const threadId = normalizeThreadKey(event.thread_id);
+      return {
+        ...applied,
+        pullRequestsByThread: {
+          ...applied.pullRequestsByThread,
+          [threadId]: event.pull_requests,
         },
       };
     }
@@ -1143,6 +1164,16 @@ export function createBraidStore(): BraidStoreApi {
             attachment,
             (item) => item.attachment_id,
           ),
+        },
+      }));
+    },
+    setPullRequests(hostId, threadId, pullRequests) {
+      const key = normalizeThreadKey(threadId);
+      updateHost(hostId, (host) => ({
+        ...host,
+        pullRequestsByThread: {
+          ...host.pullRequestsByThread,
+          [key]: pullRequests,
         },
       }));
     },

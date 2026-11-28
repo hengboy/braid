@@ -17,6 +17,7 @@ use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
 };
+use braid_protocol::http::PullRequestRecord;
 use serde::{Deserialize, Serialize};
 
 /// An agent event normalised from a provider-specific wire format.
@@ -154,6 +155,26 @@ pub struct SteerAck {
     pub accepted: bool,
 }
 
+/// Categories of short generated text a provider's fast model may produce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightweightKind {
+    /// A concise thread title derived from its first message.
+    ThreadTitle,
+    /// A portable summary handed to a replacement provider.
+    HandoffSummary,
+    /// A commit message derived from a working-tree diff.
+    CommitMessage,
+}
+
+/// One request for short generated text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LightweightRequest {
+    /// What the generated text is used for.
+    pub kind: LightweightKind,
+    /// Instruction and source material handed to the fast model.
+    pub prompt: String,
+}
+
 /// Answers to a provider's structured question.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserInputAnswers {
@@ -278,6 +299,21 @@ pub trait ProviderAdapter: Send + Sync {
     /// default does nothing for adapters whose sessions hold no process state.
     async fn close_session(&self, _session_id: &str) -> Result<(), AdapterError> {
         Ok(())
+    }
+
+    /// Produce short text such as a thread title with the provider's fastest model.
+    ///
+    /// Callers bound this call with their own timeout and fall back to deterministic local text,
+    /// so an adapter that cannot serve the request reports unavailability instead of returning
+    /// placeholder content.
+    async fn generate_lightweight(
+        &self,
+        _request: LightweightRequest,
+    ) -> Result<String, AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support lightweight text generation",
+            self.provider_id()
+        )))
     }
 
     /// Terminate completed children that stayed idle past this adapter's configured reap budget.
@@ -556,6 +592,33 @@ pub trait WorkspaceWatcherPort: Send + Sync {
 
     /// Refresh a workspace's recency so it survives the next eviction.
     async fn touch(&self, workspace_id: &str) -> Result<(), PortError>;
+}
+
+/// A read-only request to refresh the pull request stack of one thread's repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequestSyncRequest {
+    /// Project the thread belongs to.
+    pub project_id: String,
+    /// Thread whose branch stack is read.
+    pub thread_id: String,
+    /// Repository root whose `origin` remote identifies the forge.
+    pub repository_root: PathBuf,
+}
+
+/// Read-only discovery of the pull requests above a thread's branch.
+///
+/// The data comes from a forge's own client, so an implementation reports an empty stack when the
+/// client is missing, unauthenticated or unable to answer instead of failing the caller. The
+/// default implementation serves hosts without forge support.
+#[async_trait]
+pub trait PullRequestPort: Send + Sync {
+    /// Return the current stack, ordered from the base pull request to the tip.
+    async fn sync(
+        &self,
+        _request: PullRequestSyncRequest,
+    ) -> Result<Vec<PullRequestRecord>, PortError> {
+        Ok(Vec::new())
+    }
 }
 
 /// A Quick Action the runtime asks a terminal engine to run.

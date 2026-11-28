@@ -5,16 +5,22 @@ import {
   diffKeys,
   type FollowUpBehavior,
   type HostState,
+  HttpError,
   projectKeys,
+  pullRequestKeys,
   threadKeys,
   workspaceKeys,
 } from "@braid/client-runtime";
 import type {
   Activity,
   AttachmentInfo,
+  AuthTokenInfo,
   CheckpointRecord,
+  CommitMessageRequest,
+  CommitMessageResponse,
   CreateProjectRequest,
   EventEnvelope,
+  FsListResponse,
   HealthResponse,
   HostDescriptor,
   PaginatedDiffResponse,
@@ -22,6 +28,7 @@ import type {
   PairResponse,
   Project,
   PtySessionInfo,
+  PullRequestRecord,
   QuickActionsResponse,
   Thread,
   ThreadSubscribeResult,
@@ -31,17 +38,30 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useMemo,
+  useReducer,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { HostHeader } from "../features/host-status/HostHeader";
+import {
+  GlobalApprovalInbox,
+  type HostApprovalItem,
+  HostSettingsDialog,
+  HostSwitcher,
+  type HostSwitcherHost,
+} from "../features/hosts";
 import { PairDialog } from "../features/pairing/PairDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadListColumn } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
-import { platformMode } from "../platform";
+import { getPlatform, platformMode } from "../platform";
 
 export type AppHttp = {
   health: () => Promise<HealthResponse>;
@@ -70,8 +90,24 @@ export type AppHttp = {
   uploadAttachment?: (threadId: string, file: File) => Promise<AttachmentInfo>;
   getAttachment?: (attachmentId: string) => Promise<Blob>;
   listCheckpoints?: (threadId: string) => Promise<CheckpointRecord[]>;
+  /** Pull request stack the host discovered for one thread. */
+  listThreadPullRequests?: (threadId: string) => Promise<PullRequestRecord[]>;
+  /** Enqueues a host-side PR re-read; the answer is only an acknowledgment. */
+  syncThreadPullRequests?: (threadId: string) => Promise<void>;
+  /** Generates a commit message from the project's current diff. */
+  generateCommitMessage?: (
+    projectId: string,
+    request: CommitMessageRequest,
+  ) => Promise<CommitMessageResponse>;
   listPtySessions?: (workspaceId: string) => Promise<PtySessionInfo[]>;
   closePtySession?: (sessionId: string) => Promise<void>;
+  /** Paired device tokens the host reports for device settings. */
+  listTokens?: () => Promise<AuthTokenInfo[]>;
+  revokeToken?: (tokenId: string) => Promise<void>;
+  /** Redacted diagnostics export served as a downloadable artifact. */
+  downloadDiagnostics?: () => Promise<{ blob: Blob; filename: string }>;
+  /** Sandboxed directory listing under the host's allowed project roots. */
+  listFs?: (path?: string) => Promise<FsListResponse>;
 };
 
 /** Structural client contract the workbench drives. */
@@ -91,8 +127,60 @@ export type BraidClient = {
   onEvent?: (listener: (envelope: EventEnvelope) => void) => () => void;
 };
 
+/**
+ * Structural multi-host manager the desktop shell injects. The workbench only
+ * needs the host rows, the aggregated pending count and change notifications;
+ * the optional methods route switcher interactions back to the manager.
+ */
+export type AppHostManager = {
+  hosts: () => HostSwitcherHost[];
+  totalPendingApprovals: () => number;
+  onUpdate: (listener: () => void) => () => void;
+  activeHostId?: () => string | undefined;
+  selectHost?: (hostId: string) => void;
+  addHost?: () => void;
+  editHost?: (hostId: string) => void;
+  toggleHost?: (hostId: string, enabled: boolean) => void;
+  removeHost?: (hostId: string) => void;
+  /** Pending approvals across every pooled host, with their origin host. */
+  pendingApprovals?: () => HostApprovalItem[];
+  /** Routes one approval decision back to the host that reported it. */
+  respondApproval?: (
+    hostId: string,
+    threadId: string,
+    approvalId: string,
+    decision: "approve" | "reject",
+  ) => unknown;
+};
+
+/**
+ * Copies the multi-host manager's mutable rows into one snapshot. The version
+ * argument is a cache-busting dependency: reading the manager during render
+ * alone would let the compiler keep the first snapshot forever.
+ */
+function readHostSnapshot(
+  manager: AppHostManager | undefined,
+  version: number,
+): {
+  hosts: HostSwitcherHost[];
+  total: number;
+  pending: HostApprovalItem[];
+} {
+  void version;
+  if (!manager) {
+    return { hosts: [], total: 0, pending: [] };
+  }
+  return {
+    hosts: manager.hosts(),
+    total: manager.totalPendingApprovals(),
+    pending: manager.pendingApprovals?.() ?? [],
+  };
+}
+
 export type AppProps = {
   client: BraidClient;
+  /** Present only when the desktop shell manages more than one host. */
+  manager?: AppHostManager;
 };
 
 let commandCounter = 0;
@@ -173,6 +261,19 @@ function placeholderWorkspace(thread: Thread, projectId: string): Workspace {
   };
 }
 
+/** Saves a host-produced artifact through a temporary object URL. */
+function saveBlob(blob: Blob, filename: string): void {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
 /**
  * Root workbench. It subscribes to the shared client store through
  * `useSyncExternalStore`, loads the REST projections through TanStack Query,
@@ -180,7 +281,7 @@ function placeholderWorkspace(thread: Thread, projectId: string): Workspace {
  * application. Query results are invalidated only after a mutation, never for
  * streaming deltas, which arrive over the event stream instead.
  */
-export function App({ client }: AppProps) {
+export function App({ client, manager }: AppProps) {
   const state = useSyncExternalStore(
     client.store.subscribe,
     client.store.getState,
@@ -194,12 +295,53 @@ export function App({ client }: AppProps) {
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
 
+  // The multi-host manager owns its rows outside the single-client store, so a
+  // version counter re-reads them whenever the manager reports a change.
+  const [hostVersion, refreshManagedHosts] = useReducer(
+    (version: number) => version + 1,
+    0,
+  );
+  useEffect(() => {
+    if (!manager) return;
+    return manager.onUpdate(() => refreshManagedHosts());
+  }, [manager]);
+  const hostSnapshot = readHostSnapshot(manager, hostVersion);
+  const managedHosts = hostSnapshot.hosts;
+  const totalPendingApprovals = hostSnapshot.total;
+  const pendingApprovals = hostSnapshot.pending;
+
+  // The tray badge mirrors the aggregated pending approval count and clears
+  // when nothing waits. A browser build has no tray to update.
+  useEffect(() => {
+    if (!manager || platformMode !== "tauri") {
+      return;
+    }
+    let active = true;
+    void getPlatform()
+      .then((platform) => {
+        if (active) {
+          return platform.updateTrayBadge(
+            totalPendingApprovals > 0 ? totalPendingApprovals : null,
+          );
+        }
+      })
+      .catch(() => {
+        // A missing desktop bridge leaves the badge untouched.
+      });
+    return () => {
+      active = false;
+    };
+  }, [manager, totalPendingApprovals]);
+
   const [explicitThreadId, setExplicitThreadId] = useState<string | null>(null);
   const [explicitProjectId, setExplicitProjectId] = useState<string | null>(
     null,
   );
   const [paired, setPaired] = useState(false);
   const [layoutMeasured, setLayoutMeasured] = useState(false);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tokens, setTokens] = useState<AuthTokenInfo[]>([]);
 
   const selectedProjectId =
     explicitProjectId &&
@@ -245,6 +387,7 @@ export function App({ client }: AppProps) {
   const activities: Activity[] = selectedThreadId
     ? (host?.activitiesByThread[selectedThreadId] ?? [])
     : [];
+  const pullRequestsByThread = host?.pullRequestsByThread ?? {};
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
 
@@ -318,6 +461,21 @@ export function App({ client }: AppProps) {
     enabled: Boolean(selectedThreadId && client.http.listCheckpoints),
   });
 
+  // The PR stack is read for the selected thread so the badges survive a
+  // reload; live `pull_requests_updated` frames keep it current afterwards.
+  const pullRequestsQuery = useQuery({
+    queryKey: pullRequestKeys.list(client.hostId, selectedThreadId ?? "")
+      .queryKey,
+    queryFn: () =>
+      client.http.listThreadPullRequests?.(selectedThreadId ?? "") ??
+      Promise.resolve([] as PullRequestRecord[]),
+    enabled: Boolean(
+      selectedThreadId &&
+        client.http.listThreadPullRequests &&
+        descriptor?.capabilities.supports_pr_sync !== false,
+    ),
+  });
+
   // `Add context` offers the changed files of the active Git checkout even
   // while the review drawer is closed, so the composer does not depend on it.
   const diffContextQuery = useQuery({
@@ -363,6 +521,16 @@ export function App({ client }: AppProps) {
       );
     }
   }, [client, selectedProjectId, threadsQuery.data]);
+
+  useEffect(() => {
+    if (selectedThreadId && pullRequestsQuery.data) {
+      client.store.setPullRequests(
+        client.hostId,
+        selectedThreadId,
+        pullRequestsQuery.data,
+      );
+    }
+  }, [client, selectedThreadId, pullRequestsQuery.data]);
 
   useEffect(() => {
     if (!preferences.layout) {
@@ -573,6 +741,54 @@ export function App({ client }: AppProps) {
     client.store.setFollowUpBehavior(behavior);
   };
 
+  const renameThread = (threadId: string, title: string) => {
+    void runCommand({ method: "thread_rename", thread_id: threadId, title });
+  };
+
+  /** Enqueues a host-side PR re-read, then refetches the cached stack. */
+  const refreshPullRequests = (threadId: string) => {
+    const sync = client.http.syncThreadPullRequests?.bind(client.http);
+    if (!sync) {
+      return;
+    }
+    void sync(threadId)
+      .then(() =>
+        queryClient.invalidateQueries({
+          queryKey: pullRequestKeys.all(client.hostId, threadId),
+        }),
+      )
+      .catch(() => {
+        // A missing or unauthenticated `gh` degrades to an empty stack.
+      });
+  };
+
+  /**
+   * Asks the host for a commit message from the thread's diff. An empty diff is
+   * answered with `409 invalid_state`, which the drawer reports as "no
+   * uncommitted changes" instead of an error.
+   */
+  const generateCommitMessage = (
+    workspaceId: string,
+    threadId: string,
+  ): Promise<CommitMessageResponse | null> => {
+    const generate = client.http.generateCommitMessage?.bind(client.http);
+    if (!generate) {
+      return Promise.resolve(null);
+    }
+    const projectId = threads.find(
+      (item) => item.thread_id === threadId,
+    )?.project_id;
+    return generate(projectId ?? selectedProjectId ?? "", {
+      workspace_id: workspaceId,
+      thread_id: threadId,
+    }).catch((error: unknown) => {
+      if (error instanceof HttpError && error.status === 409) {
+        return null;
+      }
+      throw error;
+    });
+  };
+
   const toggleDrawer = () => {
     client.store.setPreferences({
       drawer: { open: !drawerOpen, tab: drawerTab },
@@ -610,6 +826,59 @@ export function App({ client }: AppProps) {
     await queryClient.invalidateQueries({
       queryKey: projectKeys.all(client.hostId),
     });
+  };
+
+  const reloadTokens = () => {
+    const list = client.http.listTokens?.bind(client.http);
+    if (!list) {
+      return;
+    }
+    void list()
+      .then(setTokens)
+      .catch(() => {
+        // The list stays as it was when the host rejects the read.
+      });
+  };
+
+  const openSettings = () => {
+    setSettingsOpen(true);
+    reloadTokens();
+  };
+
+  const revokeToken = (tokenId: string) => {
+    const revoke = client.http.revokeToken?.bind(client.http);
+    if (!revoke) {
+      return;
+    }
+    void revoke(tokenId)
+      .then(reloadTokens)
+      .catch(() => {
+        // A failed revocation leaves the device row visible.
+      });
+  };
+
+  const exportDiagnostics = () => {
+    const download = client.http.downloadDiagnostics?.bind(client.http);
+    if (!download) {
+      return;
+    }
+    void download()
+      .then(({ blob, filename }) => saveBlob(blob, filename))
+      .catch(() => {
+        // The host reports a failed export; nothing is saved.
+      });
+  };
+
+  const respondToApproval = (
+    item: HostApprovalItem,
+    decision: "approve" | "reject",
+  ) => {
+    void manager?.respondApproval?.(
+      item.hostId,
+      item.approval.thread_id,
+      item.approval.approval_id,
+      decision,
+    );
   };
 
   const uploadAttachment = client.http.uploadAttachment
@@ -658,7 +927,34 @@ export function App({ client }: AppProps) {
 
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
-      <HostHeader descriptor={descriptor} />
+      <HostHeader
+        descriptor={descriptor}
+        pendingApprovals={totalPendingApprovals}
+        onOpenApprovals={() => setApprovalsOpen((open) => !open)}
+        onOpenSettings={openSettings}
+      />
+      {approvalsOpen ? (
+        <div className="border-b border-border bg-surface-muted px-4 py-2">
+          <GlobalApprovalInbox
+            approvals={pendingApprovals}
+            onApprove={(item) => respondToApproval(item, "approve")}
+            onReject={(item) => respondToApproval(item, "reject")}
+            onJump={(item) => {
+              manager?.selectHost?.(item.hostId);
+              // The blocking approval names its own thread, so jumping selects
+              // that thread (and its project) instead of the current one.
+              const target = threads.find(
+                (thread) => thread.thread_id === item.approval.thread_id,
+              );
+              if (target) {
+                setExplicitProjectId(target.project_id);
+              }
+              setExplicitThreadId(item.approval.thread_id);
+              setApprovalsOpen(false);
+            }}
+          />
+        </div>
+      ) : null}
       {commandError ? (
         <div
           role="alert"
@@ -708,14 +1004,36 @@ export function App({ client }: AppProps) {
           maxSize="40%"
           defaultSize={`${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`}
         >
-          <ProjectSidebar
-            projects={projects}
-            selectedProjectId={selectedProjectId}
-            onSelectProject={setExplicitProjectId}
-            onCreateProject={createProject}
-            onToggleAutoWorktree={toggleAutoWorktree}
-            mode={platformMode}
-          />
+          <div className="flex h-full min-h-0 flex-col">
+            {platformMode === "tauri" && manager ? (
+              <HostSwitcher
+                hosts={managedHosts}
+                activeHostId={manager.activeHostId?.() ?? client.hostId}
+                onSelect={manager.selectHost}
+                onAdd={manager.addHost}
+                onEdit={manager.editHost}
+                onToggle={manager.toggleHost}
+                onRemove={manager.removeHost}
+              />
+            ) : null}
+            <div className="min-h-0 flex-1">
+              <ProjectSidebar
+                projects={projects}
+                selectedProjectId={selectedProjectId}
+                onSelectProject={setExplicitProjectId}
+                onCreateProject={createProject}
+                onToggleAutoWorktree={toggleAutoWorktree}
+                mode={platformMode}
+                hostKind={descriptor?.kind}
+                capabilities={descriptor?.capabilities}
+                remoteFs={
+                  client.http.listFs
+                    ? { listFs: client.http.listFs.bind(client.http) }
+                    : undefined
+                }
+              />
+            </div>
+          </div>
         </Panel>
         <Separator className="w-px bg-border" />
         <Panel
@@ -732,6 +1050,8 @@ export function App({ client }: AppProps) {
             onNewThread={(mode) => void newThread(mode)}
             queuedCounts={queuedCounts}
             workspaces={knownWorkspaces}
+            pullRequestsByThread={pullRequestsByThread}
+            onRefreshPullRequests={refreshPullRequests}
           />
         </Panel>
         <Separator className="w-px bg-border" />
@@ -760,6 +1080,9 @@ export function App({ client }: AppProps) {
             contextChips={contextChips}
             onUploadAttachment={uploadAttachment}
             onGetAttachment={getAttachment}
+            pullRequestsByThread={pullRequestsByThread}
+            onRefreshPullRequests={refreshPullRequests}
+            onRenameThread={renameThread}
             reviewOpen={drawerOpen}
             onToggleReview={toggleDrawer}
           />
@@ -782,6 +1105,8 @@ export function App({ client }: AppProps) {
                 tab={drawerTab}
                 workspaceExclusive={workspaceExclusive}
                 checkpoints={checkpointsQuery.data ?? []}
+                capabilities={descriptor?.capabilities}
+                onGenerateCommitMessage={generateCommitMessage}
                 onTabChange={changeDrawerTab}
                 onCommand={runCommand}
               />
@@ -789,6 +1114,13 @@ export function App({ client }: AppProps) {
           </>
         ) : null}
       </Group>
+      <HostSettingsDialog
+        open={settingsOpen}
+        tokens={tokens}
+        onRevoke={revokeToken}
+        onExportDiagnostics={exportDiagnostics}
+        onClose={() => setSettingsOpen(false)}
+      />
       <PairDialog
         open={platformMode === "web" && !descriptor && !paired}
         onPair={pair}

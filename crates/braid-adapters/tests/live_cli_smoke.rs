@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use braid_adapters::claude_cli::ClaudeCliAdapter;
 use braid_adapters::codex::CodexAdapter;
+use braid_adapters::opencode::OpenCodeAdapter;
 use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext, TurnHandle};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
@@ -412,4 +413,11 @@ async fn claude_live_plan_and_supervised_flags_are_accepted() {
         "[live:claude] plan+supervised accepted: approved={} text_len={} completed={}",
         evidence.approvals, evidence.text_len, evidence.completed
     );
+}
+
+#[tokio::test]
+#[ignore = "requires BRAID_LIVE_CLI_SMOKE=1 and authenticated local opencode CLI"]
+async fn opencode_live_streaming_and_supervised_approval() {
+    require_live_opt_in();
+    run_suite(OpenCodeAdapter::new(), "opencode", "claude-sonnet-4-5").await;
 }

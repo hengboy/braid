@@ -1,9 +1,14 @@
 import type { HostDescriptor, ProviderHealthStatus } from "@braid/protocol-ts";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 export type HostHeaderProps = {
   descriptor?: HostDescriptor;
+  /** Aggregated pending approval count shown on the inbox trigger. */
+  pendingApprovals?: number;
+  onOpenApprovals?: () => void;
+  onOpenSettings?: () => void;
 };
 
 function healthLabel(status: ProviderHealthStatus): string {
@@ -22,11 +27,20 @@ function healthLabel(status: ProviderHealthStatus): string {
 }
 
 /** Host identity and probed provider health for the active host. */
-export function HostHeader({ descriptor }: HostHeaderProps) {
+export function HostHeader({
+  descriptor,
+  pendingApprovals,
+  onOpenApprovals,
+  onOpenSettings,
+}: HostHeaderProps) {
   const providers = descriptor?.available_providers ?? [];
   const allReady =
     providers.length > 0 &&
     providers.every((provider) => provider.health.status === "ready");
+  const approvalCount =
+    typeof pendingApprovals === "number" && pendingApprovals > 0
+      ? pendingApprovals
+      : 0;
 
   return (
     <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface px-4 py-2">
@@ -75,6 +89,32 @@ export function HostHeader({ descriptor }: HostHeaderProps) {
             </li>
           ))}
         </ul>
+        {onOpenApprovals || onOpenSettings ? (
+          <div className="flex items-center gap-1">
+            {onOpenApprovals ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={onOpenApprovals}
+                aria-label={
+                  approvalCount > 0
+                    ? `Approvals, ${approvalCount} pending`
+                    : "Approvals"
+                }
+              >
+                Approvals
+                {approvalCount > 0 ? (
+                  <Badge tone="info">{approvalCount}</Badge>
+                ) : null}
+              </Button>
+            ) : null}
+            {onOpenSettings ? (
+              <Button size="sm" variant="ghost" onClick={onOpenSettings}>
+                Settings
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </header>
   );

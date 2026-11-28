@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_protocol::domain::ApprovalDecision;
@@ -17,8 +18,8 @@ use braid_protocol::host::{
 use tokio::sync::{Notify, mpsc};
 
 use crate::ports::{
-    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
-    TurnContext, TurnHandle, UserInputAnswers,
+    AdapterError, LightweightRequest, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry,
+    SteerAck, SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
 
 /// A scripted turn played back by [`MockProvider`].
@@ -52,6 +53,9 @@ struct MockState {
     closed_sessions: Vec<String>,
     forked_sessions: Vec<String>,
     rewinds: Vec<(String, u64)>,
+    lightweights: VecDeque<Result<String, String>>,
+    lightweight_requests: Vec<LightweightRequest>,
+    lightweight_delay: Option<Duration>,
     starts: usize,
     cancels: usize,
 }
@@ -152,6 +156,21 @@ impl MockProvider {
     /// Rewind requests received as `(session_id, num_turns)`, in arrival order.
     pub fn rewind_calls(&self) -> Vec<(String, u64)> {
         lock(&self.shared.state).rewinds.clone()
+    }
+
+    /// Queue the answer of the next lightweight text request; an unqueued request is unsupported.
+    pub fn queue_lightweight(&self, answer: Result<String, String>) {
+        lock(&self.shared.state).lightweights.push_back(answer);
+    }
+
+    /// Delay every lightweight text request to model a slow provider model.
+    pub fn set_lightweight_delay(&self, delay: Duration) {
+        lock(&self.shared.state).lightweight_delay = Some(delay);
+    }
+
+    /// Lightweight text requests received so far, in arrival order.
+    pub fn lightweight_requests(&self) -> Vec<LightweightRequest> {
+        lock(&self.shared.state).lightweight_requests.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, MockState> {
@@ -262,6 +281,27 @@ impl ProviderAdapter for MockProvider {
         let mut state = self.state();
         state.rewinds.push((session_id.to_owned(), num_turns));
         Ok(())
+    }
+
+    async fn generate_lightweight(
+        &self,
+        request: LightweightRequest,
+    ) -> Result<String, AdapterError> {
+        let (queued, delay) = {
+            let mut state = self.state();
+            state.lightweight_requests.push(request);
+            (state.lightweights.pop_front(), state.lightweight_delay)
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        match queued {
+            Some(Ok(text)) => Ok(text),
+            Some(Err(message)) => Err(AdapterError::Internal(message)),
+            None => Err(AdapterError::Unsupported(
+                "mock provider has no queued lightweight text".to_owned(),
+            )),
+        }
     }
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {

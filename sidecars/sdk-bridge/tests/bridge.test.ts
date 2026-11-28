@@ -1,0 +1,736 @@
+import { expect, test } from "bun:test";
+import type {
+  SessionManagerOptions,
+  TurnEvent,
+  TurnParams,
+} from "../src/bridge";
+import { createNdjsonBridge, SessionManager } from "../src/bridge";
+
+const HOST_CLI = "/usr/local/bin/claude";
+type QueryOptions = Record<string, any>;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timeout: ${label}`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+// SDK stream_event shape: text.delta / reasoning.delta are mapped from these.
+function textDelta(text: string): Record<string, unknown> {
+  return {
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "text_delta", text } },
+    parent_tool_use_id: null,
+    uuid: "u-text",
+    session_id: "s",
+  };
+}
+
+function successResult(): Record<string, unknown> {
+  return {
+    type: "result",
+    subtype: "success",
+    duration_ms: 1,
+    duration_api_ms: 1,
+    result: "ok",
+    uuid: "u-result",
+    session_id: "s",
+  };
+}
+
+function paramsFor(
+  turnId: string,
+  cwd: string,
+  extra: Partial<TurnParams> = {},
+): TurnParams {
+  return {
+    turn_id: turnId,
+    prompt: `prompt-${turnId}`,
+    cwd,
+    permission_mode: "supervised",
+    ...extra,
+  };
+}
+
+function runTurn(
+  manager: SessionManager,
+  params: TurnParams,
+): Promise<TurnEvent[]> {
+  const events: TurnEvent[] = [];
+  return manager
+    .startTurn(params, (event) => {
+      events.push(event);
+    })
+    .then(() => events);
+}
+
+function hasTurnId(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  if (typeof record.turn_id === "string") return true;
+  return ["params", "event", "result", "data"].some((key) =>
+    hasTurnId(record[key]),
+  );
+}
+
+function containsInjectedServer(
+  value: unknown,
+  skipTopServers = true,
+): boolean {
+  const seen = new WeakSet<object>();
+  const walk = (
+    current: unknown,
+    depth: number,
+    skipServers: boolean,
+  ): boolean => {
+    if (typeof current !== "object" || current === null || depth > 6)
+      return false;
+    if ((current as Record<string, unknown>).marker === "injected-mcp")
+      return true;
+    if (seen.has(current)) return false;
+    seen.add(current);
+    for (const [key, child] of Object.entries(current)) {
+      if (skipServers && key === "mcpServers") continue;
+      if (walk(child, depth + 1, false)) return true;
+    }
+    return false;
+  };
+  return walk(value, 0, skipTopServers);
+}
+
+function topLevelServers(options: QueryOptions): unknown[] {
+  const servers = options.mcpServers;
+  return servers && typeof servers === "object" ? Object.values(servers) : [];
+}
+
+test("host CLI path, sandbox policy and top-level MCP registration", async () => {
+  const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  const captured: QueryOptions[] = [];
+  const mcpServer = { marker: "injected-mcp" };
+  const options: SessionManagerOptions = {
+    claudePath: HOST_CLI,
+    createMcpServer: () => mcpServer,
+    queryFn: ({ options }) => {
+      captured.push(options);
+      return (async function* () {
+        yield textDelta("hi");
+        yield successResult();
+      })();
+    },
+  };
+  const manager = new SessionManager(options);
+
+  const supervised = paramsFor("turn-supervised", "/a", {
+    env: { CLAUDE_CONFIG_DIR: "/a" },
+  });
+  const supervisedEvents = await withTimeout(
+    runTurn(manager, supervised),
+    2000,
+    "supervised turn",
+  );
+  const supervisedOptions = captured[0];
+  expect(supervisedOptions.pathToClaudeCodeExecutable).toBe(HOST_CLI);
+  expect(supervisedOptions.cwd).toBe("/a");
+  expect(supervisedOptions.env).toEqual({ CLAUDE_CONFIG_DIR: "/a" });
+  expect(supervisedOptions.sandbox?.autoAllowBashIfSandboxed).toBe(false);
+  if (supervisedOptions.hooks) {
+    for (const matchers of Object.values(
+      supervisedOptions.hooks as Record<string, unknown>,
+    )) {
+      expect(Array.isArray(matchers)).toBe(true);
+    }
+  }
+  expect(
+    topLevelServers(supervisedOptions).some((server) =>
+      containsInjectedServer(server, false),
+    ),
+  ).toBe(true);
+  expect(containsInjectedServer(supervisedOptions)).toBe(false);
+  expect(process.env.CLAUDE_CONFIG_DIR).toBe(originalConfigDir);
+  expect(supervisedEvents.some((e) => e.type === "turn.completed")).toBe(true);
+
+  const fullAccess = paramsFor("turn-full", "/a", {
+    env: { CLAUDE_CONFIG_DIR: "/a" },
+    permission_mode: "full_access",
+  });
+  await withTimeout(runTurn(manager, fullAccess), 2000, "full access turn");
+  expect(captured[1].sandbox?.autoAllowBashIfSandboxed).toBe(true);
+  expect(captured[1].pathToClaudeCodeExecutable).toBe(HOST_CLI);
+
+  const bundled = paramsFor("turn-bundled", "/a", {
+    env: { CLAUDE_CONFIG_DIR: "/a" },
+    use_bundled_cli: true,
+  });
+  await withTimeout(runTurn(manager, bundled), 2000, "bundled CLI turn");
+  expect("pathToClaudeCodeExecutable" in captured[2]).toBe(false);
+  expect(process.env.CLAUDE_CONFIG_DIR).toBe(originalConfigDir);
+});
+
+test("concurrent turns keep per-query cwd and env isolated", async () => {
+  const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  const captured: QueryOptions[] = [];
+  const bothStarted = deferred<void>();
+  const options: SessionManagerOptions = {
+    createMcpServer: () => ({}),
+    queryFn: ({ options }) => {
+      captured.push(options);
+      if (captured.length === 2) bothStarted.resolve();
+      return (async function* () {
+        await withTimeout(
+          bothStarted.promise,
+          2000,
+          "both turns start concurrently",
+        );
+        yield textDelta("shared text");
+        yield successResult();
+      })();
+    },
+  };
+  const manager = new SessionManager(options);
+  const [eventsA, eventsB] = await withTimeout(
+    Promise.all([
+      runTurn(
+        manager,
+        paramsFor("turn-a", "/a", { env: { CLAUDE_CONFIG_DIR: "/a" } }),
+      ),
+      runTurn(
+        manager,
+        paramsFor("turn-b", "/b", { env: { CLAUDE_CONFIG_DIR: "/b" } }),
+      ),
+    ]),
+    3000,
+    "concurrent turns",
+  );
+  expect(captured.map((o) => o.cwd).sort()).toEqual(["/a", "/b"]);
+  const byCwd = new Map(captured.map((o) => [o.cwd, o]));
+  expect(byCwd.get("/a")?.env).toEqual({ CLAUDE_CONFIG_DIR: "/a" });
+  expect(byCwd.get("/b")?.env).toEqual({ CLAUDE_CONFIG_DIR: "/b" });
+  expect(process.env.CLAUDE_CONFIG_DIR).toBe(originalConfigDir);
+  expect(eventsA.some((e) => e.type === "text.delta")).toBe(true);
+  expect(
+    eventsB.some((e) => e.type === "turn.completed" && e.turn_id === "turn-b"),
+  ).toBe(true);
+});
+
+test("turn.cancel aborts only the targeted turn", async () => {
+  const originalKill = process.kill;
+  const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  let killCalls = 0;
+  const controllers = new Map<string, AbortController>();
+  const turnAStarted = deferred<void>();
+  process.kill = ((_pid: number, _signal?: string | number) => {
+    killCalls += 1;
+    return true;
+  }) as typeof process.kill;
+  try {
+    const options: SessionManagerOptions = {
+      createMcpServer: () => ({}),
+      queryFn: ({ prompt, options }) => {
+        const turnId = prompt;
+        const controller = options.abortController as AbortController;
+        controllers.set(turnId, controller);
+        if (turnId === "turn-a") turnAStarted.resolve();
+        return (async function* () {
+          if (turnId === "turn-a") {
+            const aborted = new Promise<void>((resolve) => {
+              if (controller.signal.aborted) return resolve();
+              controller.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+            });
+            await withTimeout(aborted, 2000, "turn-a abort signal");
+            throw new Error("aborted by cancel");
+          }
+          yield textDelta("from b");
+          yield successResult();
+        })();
+      },
+    };
+    const manager = new SessionManager(options);
+
+    const a = runTurn(manager, paramsFor("turn-a", "/a", { prompt: "turn-a" }));
+    const b = runTurn(manager, paramsFor("turn-b", "/b", { prompt: "turn-b" }));
+    await withTimeout(turnAStarted.promise, 2000, "turn-a query start");
+    expect(manager.cancel("turn-a")).toBe(true);
+    const [eventsA, eventsB] = await withTimeout(
+      Promise.all([a, b]),
+      3000,
+      "cancellation isolation",
+    );
+    expect(
+      eventsA.some(
+        (e) => e.type === "turn.cancelled" && e.turn_id === "turn-a",
+      ),
+    ).toBe(true);
+    expect(eventsA.some((e) => e.type === "turn.failed")).toBe(false);
+    expect(
+      eventsB.some(
+        (e) => e.type === "text.delta" && (e as any).text === "from b",
+      ),
+    ).toBe(true);
+    expect(
+      eventsB.some(
+        (e) => e.type === "turn.completed" && e.turn_id === "turn-b",
+      ),
+    ).toBe(true);
+    expect(controllers.get("turn-b")?.signal.aborted).toBe(false);
+    expect(killCalls).toBe(0);
+    expect(process.env.CLAUDE_CONFIG_DIR).toBe(originalConfigDir);
+
+    const eventsC = await withTimeout(
+      runTurn(manager, paramsFor("turn-c", "/a", { prompt: "turn-c" })),
+      2000,
+      "sidecar usable after cancel",
+    );
+    expect(
+      eventsC.some(
+        (e) => e.type === "turn.completed" && e.turn_id === "turn-c",
+      ),
+    ).toBe(true);
+  } finally {
+    process.kill = originalKill;
+  }
+});
+
+test("NDJSON framing preserves id types and rejects unknown methods", async () => {
+  const responses: Array<Record<string, unknown>> = [];
+  const events: Array<Record<string, unknown>> = [];
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      (async function* () {
+        yield textDelta("hi");
+        yield successResult();
+      })(),
+  });
+  const requests = [
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "turn.start",
+      params: paramsFor("turn-num", "/a", { prompt: "turn-num" }),
+    },
+    {
+      jsonrpc: "2.0",
+      id: "cancel-1",
+      method: "turn.cancel",
+      params: { turn_id: "turn-num" },
+    },
+    {
+      jsonrpc: "2.0",
+      id: "abc",
+      method: "turn.start",
+      params: paramsFor("turn-str", "/b", { prompt: "turn-str" }),
+    },
+    { jsonrpc: "2.0", id: 7, method: "does.not.exist", params: {} },
+  ];
+  async function* input() {
+    for (const request of requests) yield `${JSON.stringify(request)}\n`;
+  }
+  await withTimeout(
+    createNdjsonBridge(manager, input(), (line) => {
+      for (const raw of line.split("\n")) {
+        if (!raw.trim()) continue;
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if ("id" in parsed && ("result" in parsed || "error" in parsed)) {
+          responses.push(parsed);
+        } else {
+          events.push(parsed);
+        }
+      }
+    }),
+    4000,
+    "NDJSON bridge",
+  );
+  expect(
+    responses.some(
+      (response) =>
+        typeof response.id === "number" &&
+        response.id === 1 &&
+        !("error" in response),
+    ),
+  ).toBe(true);
+  expect(
+    responses.some(
+      (response) =>
+        typeof response.id === "string" &&
+        response.id === "abc" &&
+        !("error" in response),
+    ),
+  ).toBe(true);
+  expect(events.length > 0).toBe(true);
+  expect(events.every(hasTurnId)).toBe(true);
+  const serialized = JSON.stringify(events);
+  expect(serialized).toContain("turn-num");
+  expect(serialized).toContain("turn-str");
+  expect(
+    responses.some(
+      (response) =>
+        response.id === 7 && (response.error as any)?.code === -32601,
+    ),
+  ).toBe(true);
+});
+
+// Permission routing regression coverage.
+type PermissionResult = {
+  behavior: "allow" | "deny";
+  updatedInput?: Record<string, unknown>;
+  message?: string;
+};
+
+type CanUseToolFn = (
+  toolName: string,
+  input: Record<string, unknown>,
+  options?: { signal?: AbortSignal },
+) => Promise<PermissionResult>;
+
+type Emit = (event: TurnEvent) => void;
+
+type PermissionRequest = {
+  turn_id: string;
+  request_id: unknown;
+  tool_name: string;
+  input: Record<string, unknown>;
+};
+
+function permissionRequest(event: TurnEvent): PermissionRequest | null {
+  const record = event as unknown as Record<string, unknown>;
+  if (record.type !== "permission.requested") return null;
+  return record as unknown as PermissionRequest;
+}
+
+test("supervised turns request permission and resolve allow or deny per turn", async () => {
+  const captured: QueryOptions[] = [];
+  const results = new Map<string, PermissionResult>();
+  const events: TurnEvent[] = [];
+  const allRequested = deferred<void>();
+  const seen = new Set<string>();
+
+  const options: SessionManagerOptions = {
+    createMcpServer: () => ({}),
+    queryFn: ({ prompt, options }) => {
+      captured.push(options);
+      const turnId = prompt;
+      return (async function* () {
+        const call = options.canUseTool as CanUseToolFn;
+        if (turnId === "turn-main") {
+          const [allow, deny] = await Promise.all([
+            call(
+              "Bash",
+              { command: "echo hi" },
+              { signal: options.abortController.signal },
+            ),
+            call(
+              "Write",
+              { file_path: "/tmp/x" },
+              { signal: options.abortController.signal },
+            ),
+          ]);
+          results.set("main-allow", allow);
+          results.set("main-deny", deny);
+        } else {
+          results.set(
+            "sibling",
+            await call(
+              "Bash",
+              { command: "echo sibling" },
+              { signal: options.abortController.signal },
+            ),
+          );
+        }
+        yield successResult();
+      })();
+    },
+  };
+
+  const manager = new SessionManager(options);
+  const emit: Emit = (event) => {
+    events.push(event);
+    const request = permissionRequest(event);
+    if (request) {
+      seen.add(`${request.turn_id}|${request.tool_name}`);
+      if (seen.size === 3) allRequested.resolve();
+    }
+  };
+
+  const mainTurn = manager.startTurn(
+    paramsFor("turn-main", "/a", { prompt: "turn-main" }),
+    emit,
+  );
+  const siblingTurn = manager.startTurn(
+    paramsFor("turn-sibling", "/b", { prompt: "turn-sibling" }),
+    emit,
+  );
+
+  expect(captured.length).toBe(2);
+  expect(typeof captured[0]?.canUseTool).toBe("function");
+  expect(typeof (manager as any).respondPermission).toBe("function");
+
+  await withTimeout(allRequested.promise, 2000, "three permission requests");
+  const requests = events
+    .map(permissionRequest)
+    .filter((request): request is PermissionRequest => request !== null);
+  expect(requests.length).toBe(3);
+  expect(
+    requests.every(
+      (request) =>
+        request.turn_id === "turn-main" || request.turn_id === "turn-sibling",
+    ),
+  ).toBe(true);
+  expect(
+    requests.every(
+      (request) =>
+        request.request_id !== undefined && request.request_id !== null,
+    ),
+  ).toBe(true);
+  expect(new Set(requests.map((request) => request.request_id)).size).toBe(3);
+
+  const mainAllow = requests.find(
+    (request) =>
+      request.turn_id === "turn-main" && request.tool_name === "Bash",
+  );
+  const mainDeny = requests.find(
+    (request) =>
+      request.turn_id === "turn-main" && request.tool_name === "Write",
+  );
+  const sibling = requests.find(
+    (request) => request.turn_id === "turn-sibling",
+  );
+  expect(mainAllow?.input).toEqual({ command: "echo hi" });
+  expect(sibling?.input).toEqual({ command: "echo sibling" });
+
+  const updatedInput = { command: "echo safe" };
+  await (manager as any).respondPermission(
+    "turn-main",
+    mainAllow?.request_id,
+    "allow",
+    updatedInput,
+  );
+  await (manager as any).respondPermission(
+    "turn-main",
+    mainDeny?.request_id,
+    "deny",
+  );
+  await withTimeout(mainTurn, 2000, "main turn after permissions");
+  expect(results.get("main-allow")).toEqual({
+    behavior: "allow",
+    updatedInput,
+  });
+  expect(results.get("main-deny")?.behavior).toBe("deny");
+  expect(typeof results.get("main-deny")?.message).toBe("string");
+  expect(results.has("sibling")).toBe(false);
+
+  const siblingUpdated = { command: "echo sibling-ok" };
+  await (manager as any).respondPermission(
+    "turn-sibling",
+    sibling?.request_id,
+    "allow",
+    siblingUpdated,
+  );
+  await withTimeout(siblingTurn, 2000, "sibling turn after its own permission");
+  expect(results.get("sibling")).toEqual({
+    behavior: "allow",
+    updatedInput: siblingUpdated,
+  });
+  expect(
+    events.some(
+      (event) =>
+        event.type === "turn.completed" && event.turn_id === "turn-main",
+    ),
+  ).toBe(true);
+  expect(
+    events.some(
+      (event) =>
+        event.type === "turn.completed" && event.turn_id === "turn-sibling",
+    ),
+  ).toBe(true);
+});
+
+test("full_access canUseTool auto-allows without a permission event", async () => {
+  const captured: QueryOptions[] = [];
+  const results: PermissionResult[] = [];
+  const input = { command: "echo full" };
+
+  const options: SessionManagerOptions = {
+    createMcpServer: () => ({}),
+    queryFn: ({ options }) => {
+      captured.push(options);
+      return (async function* () {
+        results.push(
+          await (options.canUseTool as CanUseToolFn)("Bash", input, {
+            signal: options.abortController.signal,
+          }),
+        );
+        yield successResult();
+      })();
+    },
+  };
+  const manager = new SessionManager(options);
+  const eventsPromise = runTurn(
+    manager,
+    paramsFor("turn-full-access", "/a", { permission_mode: "full_access" }),
+  );
+  expect(typeof captured[0]?.canUseTool).toBe("function");
+  const events = await withTimeout(eventsPromise, 2000, "full access turn");
+  expect(results).toEqual([{ behavior: "allow", updatedInput: input }]);
+  expect(events.some((event) => event.type === "permission.requested")).toBe(
+    false,
+  );
+  expect(events.some((event) => event.type === "turn.completed")).toBe(true);
+});
+
+test("NDJSON streams permission requests and routes responses by turn and request", async () => {
+  const lines: Array<Record<string, any>> = [];
+  const requestIds: Record<string, unknown> = {};
+  const results = new Map<string, PermissionResult>();
+  const bothRequested = deferred<void>();
+
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: ({ prompt, options }) => {
+      const turnId = prompt;
+      return (async function* () {
+        results.set(
+          turnId,
+          await (options.canUseTool as CanUseToolFn)(
+            "Bash",
+            { command: `echo ${turnId}` },
+            {
+              signal: options.abortController.signal,
+            },
+          ),
+        );
+        yield successResult();
+      })();
+    },
+  });
+
+  const requests = [
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "turn.start",
+      params: paramsFor("ndjson-a", "/a", { prompt: "ndjson-a" }),
+    },
+    {
+      jsonrpc: "2.0",
+      id: "start-b",
+      method: "turn.start",
+      params: paramsFor("ndjson-b", "/b", { prompt: "ndjson-b" }),
+    },
+  ];
+
+  async function* input() {
+    for (const request of requests) yield `${JSON.stringify(request)}\n`;
+    try {
+      await withTimeout(
+        bothRequested.promise,
+        1500,
+        "both NDJSON permission requests",
+      );
+    } catch {
+      // Keep the bridge drainable when the behaviour under test is absent.
+    }
+    yield `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "permission.respond",
+      params: {
+        turn_id: "ndjson-b",
+        request_id: requestIds["ndjson-b"],
+        behavior: "allow",
+        updated_input: { command: "echo allowed-b" },
+      },
+    })}\n`;
+    yield `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: "resp-a",
+      method: "permission.respond",
+      params: {
+        turn_id: "ndjson-a",
+        request_id: requestIds["ndjson-a"],
+        behavior: "deny",
+      },
+    })}\n`;
+  }
+
+  await withTimeout(
+    createNdjsonBridge(manager, input(), (line) => {
+      for (const raw of line.split("\n")) {
+        if (!raw.trim()) continue;
+        const parsed = JSON.parse(raw) as Record<string, any>;
+        lines.push(parsed);
+        if (parsed.type === "permission.requested") {
+          requestIds[parsed.turn_id] = parsed.request_id;
+          if (
+            requestIds["ndjson-a"] !== undefined &&
+            requestIds["ndjson-b"] !== undefined
+          ) {
+            bothRequested.resolve();
+          }
+        }
+      }
+    }),
+    4000,
+    "NDJSON permission bridge",
+  );
+
+  const permissionEvents = lines.filter(
+    (line) => line.type === "permission.requested",
+  );
+  expect(permissionEvents.length).toBe(2);
+  expect(
+    permissionEvents.some(
+      (line) => line.turn_id === "ndjson-a" && line.tool_name === "Bash",
+    ),
+  ).toBe(true);
+  expect(
+    permissionEvents.some(
+      (line) =>
+        line.turn_id === "ndjson-b" && line.input?.command === "echo ndjson-b",
+    ),
+  ).toBe(true);
+
+  const responses = lines.filter((line) => "result" in line || "error" in line);
+  expect(
+    responses.some(
+      (line) =>
+        line.id === 9 && typeof line.id === "number" && !("error" in line),
+    ),
+  ).toBe(true);
+  expect(
+    responses.some(
+      (line) =>
+        line.id === "resp-a" &&
+        typeof line.id === "string" &&
+        !("error" in line),
+    ),
+  ).toBe(true);
+  expect(results.get("ndjson-b")).toEqual({
+    behavior: "allow",
+    updatedInput: { command: "echo allowed-b" },
+  });
+  expect(results.get("ndjson-a")?.behavior).toBe("deny");
+});

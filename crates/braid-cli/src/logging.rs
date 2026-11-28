@@ -3,8 +3,9 @@
 //! Adapters and the transport layer log provider traffic, request metadata and URLs, so a token
 //! or pairing code can appear in an otherwise harmless message. The formatter therefore writes
 //! through [`RedactingWriter`], which rewrites a complete line before it is emitted instead of
-//! relying on every call site to remember what is sensitive. [`redact`] exposes the same policy to
-//! call sites that buffer or forward a message through another sink.
+//! relying on every call site to remember what is sensitive. [`redact`] re-exports the policy
+//! shared with the desktop shell, diagnostics bundle and every other host surface, so the masking
+//! rule lives in `braid_core::redaction` instead of drifting per crate.
 //!
 //! Each redacted line is written to stderr for the operator and to a daily rotating file under
 //! `<data_dir>/logs`, where a bounded number of files is retained. The directory is created
@@ -19,14 +20,12 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
-/// Placeholder substituted for any value that looks like a credential.
-const REDACTED: &str = "[redacted]";
-
-/// Cookie carrying the paired browser session.
-const SESSION_COOKIE: &str = "braid_session";
-
-/// Shortest opaque token treated as a credential.
-const OPAQUE_TOKEN_MIN_LEN: usize = 32;
+/// Credential masking policy shared with every other host output surface.
+///
+/// The CLI keeps writing through its own rotating sink, but the masking rule itself comes from
+/// `braid_core::redaction` so a logged token is handled the same way here, in the desktop shell and
+/// in the diagnostics bundle.
+pub use braid_core::redaction::redact;
 
 /// Environment variable that asks the host to log one diagnostic line through [`redact`].
 const LOG_PROBE_ENV: &str = "BRAID_LOG_PROBE";
@@ -84,20 +83,6 @@ impl LogHandle {
             let _ = writeln!(io::stderr(), "braid: cannot flush log output: {error}");
         }
     }
-}
-
-/// Rewrite `value`, masking every credential the log policy recognises.
-///
-/// The policy masks 64-character hex tokens, opaque Base64URL tokens of at least 32 characters,
-/// the value following an `Authorization` or `Cookie` label, and `auth.` WebSocket subprotocols.
-/// Standard hyphenated `8-4-4-4-12` UUIDs are preserved so correlation, thread, turn and host ids
-/// stay readable in an otherwise redacted line.
-pub fn redact(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    for line in value.split_inclusive('\n') {
-        output.push_str(&redact_line(line));
-    }
-    output
 }
 
 /// Log the diagnostic probe value, if the operator set one.
@@ -235,125 +220,6 @@ impl Write for RedactingWriter {
         }
         self.sink.flush()
     }
-}
-
-/// Rewrite one log line, masking credentials in place and preserving its layout.
-fn redact_line(line: &str) -> String {
-    let mut output = String::with_capacity(line.len());
-    let mut mask_next = false;
-    for (index, word) in line.split(' ').enumerate() {
-        if index > 0 {
-            output.push(' ');
-        }
-        let following = std::mem::take(&mut mask_next);
-        if following && is_scheme(word) {
-            // `Authorization: Bearer <token>` masks the credential, not the scheme word.
-            output.push_str(word);
-            mask_next = true;
-            continue;
-        }
-        output.push_str(&mask(word, following));
-        mask_next = is_credential_label(word) || is_scheme(word);
-    }
-    output
-}
-
-/// Whether `word` names a field whose next value carries a credential.
-///
-/// The colon form is the conventional header rendering (`Authorization: Bearer ...`,
-/// `Cookie: ...`); the bare `name=value` form is handled by [`is_credential_name`].
-fn is_credential_label(word: &str) -> bool {
-    let (_, core, suffix) = split_edges(word);
-    suffix.starts_with(':') && is_credential_name(core)
-}
-
-/// Whether `name` is a header that always carries a credential value.
-fn is_credential_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("Authorization") || name.eq_ignore_ascii_case("Cookie")
-}
-
-/// Whether `word` is an authentication scheme marker introducing a credential.
-fn is_scheme(word: &str) -> bool {
-    let (_, core, _) = split_edges(word);
-    matches!(core.to_ascii_lowercase().as_str(), "bearer" | "basic")
-}
-
-/// Replace one whitespace-delimited word when it carries a credential.
-///
-/// `unconditional` masks the value after an `Authorization`, `Cookie` or `Bearer` label even when
-/// its shape is too short for the length heuristic, which covers minuscule opaque credentials.
-fn mask(word: &str, unconditional: bool) -> String {
-    let (prefix, core, suffix) = split_edges(word);
-    if core.is_empty() {
-        return word.to_owned();
-    }
-    if is_secret_like(core) {
-        return format!("{prefix}{REDACTED}{suffix}");
-    }
-    if let Some(value) = core.strip_prefix("auth.")
-        && !value.is_empty()
-    {
-        return format!("{prefix}auth.{REDACTED}{suffix}");
-    }
-    if let Some((name, value)) = core.split_once('=')
-        && is_field_name(name)
-        && !value.is_empty()
-        && !value.starts_with('=')
-        && (unconditional
-            || name == SESSION_COOKIE
-            || is_credential_name(name)
-            || is_secret_like(value))
-    {
-        return format!("{prefix}{name}={REDACTED}{suffix}");
-    }
-    if unconditional {
-        return format!("{prefix}{REDACTED}{suffix}");
-    }
-    word.to_owned()
-}
-
-/// Whether `value` has the shape of a credential rather than an ordinary log word.
-fn is_secret_like(value: &str) -> bool {
-    if is_standard_uuid(value) {
-        return false;
-    }
-    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return true;
-    }
-    value.len() >= OPAQUE_TOKEN_MIN_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-}
-
-/// Whether `value` is a standard hyphenated `8-4-4-4-12` UUID.
-fn is_standard_uuid(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-}
-
-/// Whether `name` is a plausible `name=value` field label.
-fn is_field_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-}
-
-/// Split punctuation on both sides of a word from its token characters.
-fn split_edges(word: &str) -> (&str, &str, &str) {
-    let start = word.find(is_token_char).unwrap_or(word.len());
-    let end = word.rfind(is_token_char).map_or(start, |index| index + 1);
-    (&word[..start], &word[start..end], &word[end..])
-}
-
-/// Characters that may appear inside a credential or a field label.
-fn is_token_char(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '=' | '+' | '/')
 }
 
 #[cfg(test)]

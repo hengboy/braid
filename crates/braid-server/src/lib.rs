@@ -8,8 +8,11 @@
 mod api_attachments;
 mod api_auth;
 mod api_blobs;
+mod api_diagnostics;
+mod api_fs;
 mod api_git;
 mod api_health;
+mod api_hosts;
 mod api_projects;
 pub mod config;
 pub mod router;
@@ -19,4 +22,4 @@ pub mod ws_rpc;
 
 pub use config::ServerConfig;
 pub use router::{ServerHandle, build_router, serve};
-pub use state::{ServerCollaborators, ServerState};
+pub use state::{ServerCollaborators, ServerState, StaticAssets};

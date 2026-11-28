@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::http::{PullRequestRecord, RemoteHostSummary};
 use crate::rpc::TurnHotSnapshot;
 
 wire_enum! {
@@ -209,6 +210,7 @@ wire_enum! {
         AuthRequired => "auth_required",
         Checkpoint => "checkpoint",
         CheckpointSkippedFilesWarning => "checkpoint_skipped_files_warning",
+        Handoff => "handoff",
         System => "system",
         Error => "error",
     }
@@ -743,6 +745,16 @@ pub enum ServerEvent {
     QuickActionsUpdated {
         workspace_id: String,
     },
+    ThreadRenamed {
+        thread: Thread,
+    },
+    PullRequestsUpdated {
+        thread_id: String,
+        pull_requests: Vec<PullRequestRecord>,
+    },
+    RemoteHostsUpdated {
+        hosts: Vec<RemoteHostSummary>,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -775,6 +787,9 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "action_approval_requested",
     "action_approval_resolved",
     "quick_actions_updated",
+    "thread_renamed",
+    "pull_requests_updated",
+    "remote_hosts_updated",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -884,6 +899,16 @@ enum KnownServerEvent {
     },
     QuickActionsUpdated {
         workspace_id: String,
+    },
+    ThreadRenamed {
+        thread: Thread,
+    },
+    PullRequestsUpdated {
+        thread_id: String,
+        pull_requests: Vec<PullRequestRecord>,
+    },
+    RemoteHostsUpdated {
+        hosts: Vec<RemoteHostSummary>,
     },
 }
 
@@ -1015,6 +1040,15 @@ impl From<KnownServerEvent> for ServerEvent {
             KnownServerEvent::QuickActionsUpdated { workspace_id } => {
                 Self::QuickActionsUpdated { workspace_id }
             }
+            KnownServerEvent::ThreadRenamed { thread } => Self::ThreadRenamed { thread },
+            KnownServerEvent::PullRequestsUpdated {
+                thread_id,
+                pull_requests,
+            } => Self::PullRequestsUpdated {
+                thread_id,
+                pull_requests,
+            },
+            KnownServerEvent::RemoteHostsUpdated { hosts } => Self::RemoteHostsUpdated { hosts },
         }
     }
 }

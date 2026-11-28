@@ -9,12 +9,12 @@ import type { AttachmentInfo, ErrorBody } from "./http";
  * A `method` introduced by a newer client degrades to the `Unknown` fallback, while a known
  * method with a malformed payload is still rejected.
  */
-export type Command = { "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "queued_turn_edit", thread_id: string, turn_id: string, message: UserMessage, } | { "method": "queued_turn_reorder", thread_id: string, ordered_turn_ids: Array<string>, } | { "method": "queued_turn_promote_to_steer", thread_id: string, turn_id: string, } | { "method": "workspace_merge", project_id: string, workspace_id: string, merge_target_branch?: string | null, } | { "method": "workspace_clean", project_id: string, workspace_id: string, force: boolean, } | { "method": "checkpoint_restore", thread_id: string, target_turn_id: string, restore_mode: RestoreMode, checkpoint_id?: string | null, confirm_skipped_files: boolean, } | { "method": "checkpoint_undo_restore", thread_id: string, } | { "method": "quick_action_run", project_id: string, workspace_id: string, thread_id?: string | null, action_id: string, } | { "method": "action_approval_respond", approval_id: string, outcome: ActionApprovalOutcome, } | { "method": "unknown" };
+export type Command = { "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "queued_turn_edit", thread_id: string, turn_id: string, message: UserMessage, } | { "method": "queued_turn_reorder", thread_id: string, ordered_turn_ids: Array<string>, } | { "method": "queued_turn_promote_to_steer", thread_id: string, turn_id: string, } | { "method": "workspace_merge", project_id: string, workspace_id: string, merge_target_branch?: string | null, } | { "method": "workspace_clean", project_id: string, workspace_id: string, force: boolean, } | { "method": "checkpoint_restore", thread_id: string, target_turn_id: string, restore_mode: RestoreMode, checkpoint_id?: string | null, confirm_skipped_files: boolean, } | { "method": "checkpoint_undo_restore", thread_id: string, } | { "method": "quick_action_run", project_id: string, workspace_id: string, thread_id?: string | null, action_id: string, } | { "method": "action_approval_respond", approval_id: string, outcome: ActionApprovalOutcome, } | { "method": "global_subscribe" } | { "method": "session_ping" } | { "method": "thread_rename", thread_id: string, title: string, } | { "method": "unknown" };
 
 /**
  * A command tagged with its idempotency key.
  */
-export type CommandEnvelope = { command_id: string, } & ({ "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "queued_turn_edit", thread_id: string, turn_id: string, message: UserMessage, } | { "method": "queued_turn_reorder", thread_id: string, ordered_turn_ids: Array<string>, } | { "method": "queued_turn_promote_to_steer", thread_id: string, turn_id: string, } | { "method": "workspace_merge", project_id: string, workspace_id: string, merge_target_branch?: string | null, } | { "method": "workspace_clean", project_id: string, workspace_id: string, force: boolean, } | { "method": "checkpoint_restore", thread_id: string, target_turn_id: string, restore_mode: RestoreMode, checkpoint_id?: string | null, confirm_skipped_files: boolean, } | { "method": "checkpoint_undo_restore", thread_id: string, } | { "method": "quick_action_run", project_id: string, workspace_id: string, thread_id?: string | null, action_id: string, } | { "method": "action_approval_respond", approval_id: string, outcome: ActionApprovalOutcome, } | { "method": "unknown" });
+export type CommandEnvelope = { command_id: string, } & ({ "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "queued_turn_edit", thread_id: string, turn_id: string, message: UserMessage, } | { "method": "queued_turn_reorder", thread_id: string, ordered_turn_ids: Array<string>, } | { "method": "queued_turn_promote_to_steer", thread_id: string, turn_id: string, } | { "method": "workspace_merge", project_id: string, workspace_id: string, merge_target_branch?: string | null, } | { "method": "workspace_clean", project_id: string, workspace_id: string, force: boolean, } | { "method": "checkpoint_restore", thread_id: string, target_turn_id: string, restore_mode: RestoreMode, checkpoint_id?: string | null, confirm_skipped_files: boolean, } | { "method": "checkpoint_undo_restore", thread_id: string, } | { "method": "quick_action_run", project_id: string, workspace_id: string, thread_id?: string | null, action_id: string, } | { "method": "action_approval_respond", approval_id: string, outcome: ActionApprovalOutcome, } | { "method": "global_subscribe" } | { "method": "session_ping" } | { "method": "thread_rename", thread_id: string, title: string, } | { "method": "unknown" });
 
 /**
  * The reply to a command envelope.
@@ -34,6 +34,14 @@ export type CommandStatus = "accepted" | "rejected" | "already_accepted" | "unkn
 export type EventEnvelope = { seq: number, stream_id: string, event: ServerEvent, };
 
 /**
+ * The host-wide snapshot returned by `global_subscribe`.
+ *
+ * It mirrors the pending approval, pending Quick Action approval and authentication summaries the
+ * host later streams on its global subscription.
+ */
+export type GlobalSubscribeResult = { pending_approvals: Array<Approval>, pending_action_approvals: Array<ActionApproval>, auth_required_threads: Array<string>, };
+
+/**
  * Parameters for the `session.hello` handshake.
  */
 export type HelloParams = { client_name: string, protocol_version: number, min_compatible_protocol: number, };
@@ -50,6 +58,11 @@ export type HelloResult = { host: HostDescriptor, session_id: string, };
  * message starts or steers; when omitted the thread's own selection is used.
  */
 export type MessageSubmitParams = { thread_id: string, message: UserMessage, dispatch_mode: DispatchMode, delivery_intent: DeliveryIntent, provider: string | null, model: string | null, reasoning_effort: string | null, permission_mode?: PermissionMode | null, interaction_mode?: InteractionMode | null, };
+
+/**
+ * The heartbeat reply returned by `session_ping`.
+ */
+export type PongResult = { server_time: number, };
 
 /**
  * The structured error object carried by a JSON-RPC error frame.

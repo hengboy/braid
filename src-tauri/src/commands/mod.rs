@@ -62,10 +62,20 @@ pub fn window_control(window: Window, action: String) -> Result<(), String> {
     operation.map_err(|error| error.to_string())
 }
 
-/// Publish the cross-host pending-approval count and tray tooltip.
+/// Publish the cross-host pending-approval count to the tray and the webview.
+///
+/// The OS tray is the surface an operator sees while the window is hidden, so the title (macOS
+/// menu bar) and the tooltip are updated before the event reaches the workbench. A missing tray
+/// icon is not an error: the event still carries the same badge for the in-app indicator.
 #[tauri::command]
 pub fn update_tray_badge(app: AppHandle, count: Option<u32>) -> Result<(), String> {
     let (badge, tooltip) = tray_badge(count);
+    if let Some(tray) = app.tray_by_id("braid") {
+        // Windows does not render a tray title and Linux denies tooltips at runtime, so each
+        // update stays best effort: the emitted event always carries the same badge.
+        let _ = tray.set_title(badge.as_deref());
+        let _ = tray.set_tooltip(Some(tooltip.as_str()));
+    }
     app.emit("braid://tray-badge", TrayBadgePayload { badge, tooltip })
         .map_err(|error| error.to_string())
 }

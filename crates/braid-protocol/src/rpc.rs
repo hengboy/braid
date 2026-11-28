@@ -227,6 +227,12 @@ pub enum Command {
         approval_id: String,
         outcome: ActionApprovalOutcome,
     },
+    GlobalSubscribe,
+    SessionPing,
+    ThreadRename {
+        thread_id: String,
+        title: String,
+    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -251,6 +257,9 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "checkpoint_undo_restore",
     "quick_action_run",
     "action_approval_respond",
+    "global_subscribe",
+    "session_ping",
+    "thread_rename",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -325,6 +334,12 @@ enum KnownCommand {
     ActionApprovalRespond {
         approval_id: String,
         outcome: ActionApprovalOutcome,
+    },
+    GlobalSubscribe,
+    SessionPing,
+    ThreadRename {
+        thread_id: String,
+        title: String,
     },
 }
 
@@ -430,6 +445,11 @@ impl From<KnownCommand> for Command {
                 approval_id,
                 outcome,
             },
+            KnownCommand::GlobalSubscribe => Self::GlobalSubscribe,
+            KnownCommand::SessionPing => Self::SessionPing,
+            KnownCommand::ThreadRename { thread_id, title } => {
+                Self::ThreadRename { thread_id, title }
+            }
         }
     }
 }
@@ -554,4 +574,25 @@ pub struct ThreadSubscribeResult {
     pub action_approvals: Vec<ActionApproval>,
     #[serde(default)]
     pub attachments: Vec<AttachmentInfo>,
+}
+
+/// The host-wide snapshot returned by `global_subscribe`.
+///
+/// It mirrors the pending approval, pending Quick Action approval and authentication summaries the
+/// host later streams on its global subscription.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct GlobalSubscribeResult {
+    pub pending_approvals: Vec<Approval>,
+    pub pending_action_approvals: Vec<ActionApproval>,
+    pub auth_required_threads: Vec<String>,
+}
+
+/// The heartbeat reply returned by `session_ping`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct PongResult {
+    pub server_time: i64,
 }

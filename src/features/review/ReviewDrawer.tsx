@@ -1,6 +1,12 @@
 import type { MakePtySocket } from "@braid/client-runtime";
-import type { CheckpointRecord, Workspace } from "@braid/protocol-ts";
+import type {
+  CheckpointRecord,
+  CommitMessageResponse,
+  HostCapabilities,
+  Workspace,
+} from "@braid/protocol-ts";
 import { useCallback, useState } from "react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
@@ -28,6 +34,16 @@ export type ReviewDrawerProps = {
   makeSocket?: MakePtySocket;
   onTabChange?: (tab: ReviewTab) => void;
   onCommand?: (command: Record<string, unknown>) => unknown;
+  /** Capabilities of the active host; `supports_pty = false` hides Terminal. */
+  capabilities?: HostCapabilities;
+  /**
+   * Generates a commit message from the working-tree diff. Resolving `null`
+   * means the diff is empty, which the drawer reports instead of an error.
+   */
+  onGenerateCommitMessage?: (
+    workspaceId: string,
+    threadId: string,
+  ) => Promise<CommitMessageResponse | null>;
 };
 
 const TABS: { id: ReviewTab; label: string }[] = [
@@ -40,6 +56,20 @@ function normalizeTab(tab: string): ReviewTab {
   return TABS.some((candidate) => candidate.id === tab)
     ? (tab as ReviewTab)
     : "diff";
+}
+
+/** Commit-message generation progress of the active workspace scope. */
+type CommitMessageState =
+  | { status: "idle" }
+  | { status: "pending" }
+  | { status: "ready"; message: string; source: string }
+  | { status: "empty" }
+  | { status: "error"; message: string };
+
+function commitMessageFailure(error: unknown): string {
+  return error instanceof Error && error.message
+    ? error.message
+    : "Could not generate a commit message.";
 }
 
 /** Whether a stored diff view preference applies. */
@@ -66,6 +96,8 @@ export function ReviewDrawer({
   makeSocket,
   onTabChange,
   onCommand,
+  capabilities,
+  onGenerateCommitMessage,
 }: ReviewDrawerProps) {
   const [view, setView] = useState<DiffViewSettings>(() =>
     readDiffView(client),
@@ -88,7 +120,26 @@ export function ReviewDrawer({
     (message: string) => setBanner({ scope: sessionScope, message }),
     [sessionScope],
   );
-  const activeTab = normalizeTab(tab);
+  // A generated message belongs to the workspace and thread that produced it,
+  // so a scope switch drops the previous suggestion.
+  const [commitMessage, setCommitMessage] = useState<{
+    scope: string;
+    state: CommitMessageState;
+  }>({ scope: sessionScope, state: { status: "idle" } });
+  const commitState =
+    commitMessage.scope === sessionScope
+      ? commitMessage.state
+      : ({ status: "idle" } as CommitMessageState);
+  // The Terminal tab only exists on hosts that expose PTY sessions; everywhere
+  // else the drawer falls back to the Diff tab instead of an unusable pane.
+  const tabs =
+    capabilities?.supports_pty === false
+      ? TABS.filter((candidate) => candidate.id !== "terminal")
+      : TABS;
+  const requestedTab = normalizeTab(tab);
+  const activeTab = tabs.some((candidate) => candidate.id === requestedTab)
+    ? requestedTab
+    : "diff";
 
   if (!open) {
     return null;
@@ -97,6 +148,34 @@ export function ReviewDrawer({
   const changeView = (next: DiffViewSettings) => {
     setView(next);
     client.store?.setPreferences({ diff: { view: next } });
+  };
+
+  const generateCommitMessage = async () => {
+    if (!onGenerateCommitMessage) {
+      return;
+    }
+    setCommitMessage({ scope: sessionScope, state: { status: "pending" } });
+    try {
+      const result = await onGenerateCommitMessage(
+        workspace.workspace_id,
+        threadId,
+      );
+      setCommitMessage({
+        scope: sessionScope,
+        state: result
+          ? {
+              status: "ready",
+              message: result.message,
+              source: result.source,
+            }
+          : { status: "empty" },
+      });
+    } catch (error) {
+      setCommitMessage({
+        scope: sessionScope,
+        state: { status: "error", message: commitMessageFailure(error) },
+      });
+    }
   };
 
   const openTerminal = (sessionId?: string | null) => {
@@ -135,7 +214,7 @@ export function ReviewDrawer({
         aria-label="Review tabs"
         className="flex items-center gap-1 border-b border-border px-2 py-1"
       >
-        {TABS.map((candidate) => (
+        {tabs.map((candidate) => (
           <button
             key={candidate.id}
             type="button"
@@ -154,6 +233,49 @@ export function ReviewDrawer({
           </button>
         ))}
       </div>
+
+      {activeTab === "diff" ? (
+        <div className="flex flex-col gap-1 border-b border-border px-2 py-1">
+          {onGenerateCommitMessage ? (
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={commitState.status === "pending"}
+                onClick={() => void generateCommitMessage()}
+              >
+                {commitState.status === "pending"
+                  ? "Generating commit message…"
+                  : "Generate commit message"}
+              </Button>
+              {commitState.status === "ready" ? (
+                <Badge
+                  tone={
+                    commitState.source === "local_fallback" ? "warning" : "info"
+                  }
+                >
+                  {commitState.source}
+                </Badge>
+              ) : null}
+            </div>
+          ) : null}
+          {commitState.status === "ready" ? (
+            <p className="font-mono text-xs whitespace-pre-wrap text-foreground">
+              {commitState.message}
+            </p>
+          ) : null}
+          {commitState.status === "empty" ? (
+            <p className="text-xs text-muted-foreground">
+              No uncommitted changes to summarize.
+            </p>
+          ) : null}
+          {commitState.status === "error" ? (
+            <p role="alert" className="text-xs text-danger">
+              {commitState.message}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
       {activeTab === "diff" ? (
         <DiffViewer
@@ -178,6 +300,7 @@ export function ReviewDrawer({
           ptySessionId={terminalSessionId}
           makeSocket={makeSocket}
           active
+          supportsPty={capabilities?.supports_pty !== false}
           onClearSession={clearTerminalSession}
         />
       ) : null}

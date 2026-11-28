@@ -4,9 +4,13 @@ import type {
   AuthTokenInfo,
   CheckpointRecord,
   CheckpointsResponse,
+  CommitMessageRequest,
+  CommitMessageResponse,
   CreateProjectRequest,
+  CreateRemoteHostRequest,
   ErrorBody,
   ErrorCode,
+  FsListResponse,
   HealthResponse,
   LogoutResponse,
   PaginatedDiffResponse,
@@ -16,10 +20,16 @@ import type {
   PtyCreateRequest,
   PtySessionInfo,
   PtySessionsResponse,
+  PullRequestRecord,
+  PullRequestsResponse,
   QuickActionsResponse,
+  RemoteHostCredentialsResponse,
+  RemoteHostSummary,
+  RemoteHostsResponse,
   Thread,
   Turn,
   UpdateProjectRequest,
+  UpdateRemoteHostRequest,
   Workspace,
   WorkspacesResponse,
 } from "@braid/protocol-ts";
@@ -102,6 +112,18 @@ async function readErrorBody(
   }
 }
 
+/** Extracts the suggested download name from a `Content-Disposition` value. */
+function attachmentFilename(
+  disposition: string | null,
+  fallback: string,
+): string {
+  if (!disposition) {
+    return fallback;
+  }
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  return match?.[1] ?? fallback;
+}
+
 /**
  * REST client for one host. It never stores the token: with a token it sends
  * `Authorization: Bearer`, otherwise it relies on the same-origin session
@@ -144,6 +166,46 @@ export class HttpClient {
     await this.send<void>(
       "DELETE",
       `/api/auth/tokens/${encodeURIComponent(tokenId)}`,
+    );
+  }
+
+  async listHosts(): Promise<RemoteHostSummary[]> {
+    const response = await this.send<RemoteHostsResponse>("GET", "/api/hosts");
+    return response.hosts;
+  }
+
+  createHost(request: CreateRemoteHostRequest): Promise<RemoteHostSummary> {
+    return this.send<RemoteHostSummary>("POST", "/api/hosts", request);
+  }
+
+  updateHost(
+    hostId: string,
+    request: UpdateRemoteHostRequest,
+  ): Promise<RemoteHostSummary> {
+    return this.send<RemoteHostSummary>(
+      "PATCH",
+      `/api/hosts/${encodeURIComponent(hostId)}`,
+      request,
+    );
+  }
+
+  async deleteHost(hostId: string): Promise<void> {
+    await this.send<void>("DELETE", `/api/hosts/${encodeURIComponent(hostId)}`);
+  }
+
+  /** Fetches an in-memory runtime token for one registered remote host. */
+  getHostCredentials(hostId: string): Promise<RemoteHostCredentialsResponse> {
+    return this.send<RemoteHostCredentialsResponse>(
+      "GET",
+      `/api/hosts/${encodeURIComponent(hostId)}/credentials`,
+    );
+  }
+
+  /** Lists one sandboxed directory; an absent path lists the virtual roots. */
+  listFs(path?: string): Promise<FsListResponse> {
+    return this.send<FsListResponse>(
+      "GET",
+      `/api/fs/list${queryString(path === undefined ? {} : { path })}`,
     );
   }
 
@@ -293,6 +355,57 @@ export class HttpClient {
       `/api/threads/${encodeURIComponent(threadId)}/turns`,
     );
     return response.turns;
+  }
+
+  async listThreadPullRequests(threadId: string): Promise<PullRequestRecord[]> {
+    const response = await this.send<PullRequestsResponse>(
+      "GET",
+      `/api/threads/${encodeURIComponent(threadId)}/pull-requests`,
+    );
+    return response.pull_requests;
+  }
+
+  /**
+   * Enqueues a pull-request re-read from the host `gh` CLI. The host only
+   * acknowledges the accepted effect (`202 accepted`); the refreshed stack
+   * arrives later as a `pull_requests_updated` event or a fresh list read.
+   */
+  async syncThreadPullRequests(threadId: string): Promise<void> {
+    await this.send<unknown>(
+      "POST",
+      `/api/threads/${encodeURIComponent(threadId)}/pull-requests/sync`,
+    );
+  }
+
+  /** Asks the host for a commit message suggestion from the current diff. */
+  generateCommitMessage(
+    projectId: string,
+    request: CommitMessageRequest,
+  ): Promise<CommitMessageResponse> {
+    return this.send<CommitMessageResponse>(
+      "POST",
+      `/api/projects/${encodeURIComponent(projectId)}/commit-message`,
+      request,
+    );
+  }
+
+  /** Downloads the redacted diagnostics export without JSON parsing. */
+  async downloadDiagnostics(): Promise<{ blob: Blob; filename: string }> {
+    const response = await this.fetchImpl(
+      `${this.baseUrl}/api/diagnostics`,
+      this.init("GET"),
+    );
+    if (!response.ok) {
+      throw new HttpError(response.status, await readErrorBody(response));
+    }
+    const blob = await response.blob();
+    return {
+      blob,
+      filename: attachmentFilename(
+        response.headers.get("content-disposition"),
+        "braid-diagnostics.txt",
+      ),
+    };
   }
 
   getBlob(sha256: string): Promise<Blob> {

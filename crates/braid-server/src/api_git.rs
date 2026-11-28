@@ -1,4 +1,4 @@
-//! Read-only workspace, checkpoint, Quick Action and paginated diff endpoints.
+//! Workspace, checkpoint, Quick Action, paginated diff, pull-request and commit-message endpoints.
 //!
 //! Every handler starts from an authenticated route, verifies that the addressed project,
 //! workspace or thread exists and belongs together, and only then reads durable state or asks the
@@ -8,11 +8,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
+use braid_core::error::CoreError;
+use braid_core::runtime::handoff::generate_commit_message;
+use braid_core::runtime::worker::OutboxWorker;
 use braid_core::trust::{
     TrustStore, canonical_sha256, parse_workspace_config, workspace_config_path,
 };
@@ -23,8 +27,9 @@ use braid_protocol::domain::{
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{
-    CheckpointsResponse, PaginatedDiffResponse, PtyCreateRequest, PtySessionInfo,
-    PtySessionsResponse, QuickActionsResponse, WorkspacesResponse,
+    CheckpointsResponse, CommitMessageRequest, CommitMessageResponse, PaginatedDiffResponse,
+    PtyCreateRequest, PtySessionInfo, PtySessionsResponse, PullRequestRecord, PullRequestState,
+    PullRequestsResponse, QuickActionsResponse, WorkspacesResponse,
 };
 use braid_pty::PtyError;
 
@@ -39,6 +44,12 @@ const MAX_DIFF_LIMIT: u32 = 100;
 const DEFAULT_PTY_COLS: u16 = 80;
 /// Terminal height used when a create request omits `rows`.
 const DEFAULT_PTY_ROWS: u16 = 24;
+/// Outbox effect type that refreshes one thread's pull request stack.
+const SYNC_PR_EFFECT: &str = "sync_pr";
+/// Lease the enqueued effect is claimed under, matching the runtime's own outbox lease.
+const SYNC_PR_LEASE: Duration = Duration::from_secs(30);
+/// Attempts one enqueued pull request sync may take before it is parked.
+const SYNC_PR_RETRIES: u32 = 3;
 
 /// List the workspaces of one project.
 pub(crate) async fn list_workspaces(
@@ -97,6 +108,104 @@ pub(crate) async fn list_checkpoints(
             .then_with(|| right.checkpoint_id.cmp(&left.checkpoint_id))
     });
     Ok(Json(CheckpointsResponse { checkpoints }))
+}
+
+/// One row of a thread's persisted pull request stack.
+///
+/// The projection table stores the branch stack but no title, so a listed record carries an empty
+/// title until a later sync persists the forge-reported one.
+#[derive(serde::Deserialize)]
+struct StoredPullRequest {
+    number: i64,
+    url: String,
+    state: PullRequestState,
+    base_branch: String,
+    head_branch: String,
+    stack_order: i64,
+}
+
+/// List the pull request stack a thread's branch chain opened.
+///
+/// The listing reads the projection the runtime persists after each sync, in stack order, so it
+/// never waits on the forge and stays readable while the remote is unreachable.
+pub(crate) async fn list_pull_requests(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(thread_id): UrlPath<String>,
+) -> Result<Json<PullRequestsResponse>, ApiError> {
+    let thread = state
+        .storage
+        .get_thread(&thread_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("thread not found"))?;
+    // The projection rows are aggregated into one JSON document so the read needs no per-row
+    // column decoding; the thread id is quoted as a SQLite string literal, never interpolated raw.
+    let rows = state
+        .storage
+        .read_string_column(&format!(
+            "SELECT COALESCE(json_group_array(json_object(\
+               'number', number, 'url', url, 'state', state, 'base_branch', base_branch, \
+               'head_branch', head_branch, 'stack_order', stack_order)), '[]') \
+             FROM (SELECT number, url, state, base_branch, head_branch, stack_order \
+                   FROM proj_pull_requests WHERE thread_id = {} ORDER BY stack_order, number)",
+            sql_text_literal(&thread.thread_id)
+        ))
+        .await?;
+    let document = rows.first().cloned().unwrap_or_else(|| "[]".to_owned());
+    let stored: Vec<StoredPullRequest> =
+        serde_json::from_str(&document).map_err(CoreError::from)?;
+    let pull_requests = stored
+        .into_iter()
+        .map(|record| PullRequestRecord {
+            number: record.number,
+            title: String::new(),
+            state: record.state,
+            head_branch: record.head_branch,
+            base_branch: record.base_branch,
+            stack_order: record.stack_order,
+            url: record.url,
+        })
+        .collect();
+    Ok(Json(PullRequestsResponse { pull_requests }))
+}
+
+/// Request a refresh of one thread's pull request stack.
+///
+/// The forge is never called on the request path: a `sync_pr` outbox effect is enqueued in its own
+/// committed transaction and the runtime's registered handler performs the sync, so an
+/// unauthenticated or unreachable forge degrades silently instead of failing the request.
+pub(crate) async fn sync_pull_requests(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(thread_id): UrlPath<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let thread = state
+        .storage
+        .get_thread(&thread_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("thread not found"))?;
+    let outbox = OutboxWorker::new(state.storage.clone(), SYNC_PR_LEASE);
+    // A manual request always queues fresh work; the unique key keeps it from being coalesced with
+    // a turn-triggered sync that is still pending.
+    let dedupe_key = format!("manual:{}:{}", thread.thread_id, uuid::Uuid::now_v7());
+    let mut transaction = state
+        .storage
+        .write_pool()
+        .begin()
+        .await
+        .map_err(CoreError::from)?;
+    outbox
+        .enqueue_in_tx(
+            &mut transaction,
+            SYNC_PR_EFFECT,
+            Some(&dedupe_key),
+            serde_json::json!({ "thread_id": thread.thread_id }),
+            SYNC_PR_RETRIES,
+        )
+        .await?;
+    transaction.commit().await.map_err(CoreError::from)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "accepted": true })),
+    ))
 }
 
 /// Declared Quick Actions, trust warnings and pending approvals of one workspace.
@@ -279,6 +388,95 @@ pub(crate) async fn diff(
     Ok(Json(page))
 }
 
+/// Draft a commit message for a workspace's uncommitted changes.
+///
+/// The addressed workspace is resolved exactly like a diff request, then its whole working-tree
+/// patch is offered to the thread's provider, or the first advertised provider, on a bounded
+/// budget. `generate_commit_message` already degrades to deterministic local text when the model is
+/// unavailable, so only a provider that cannot be reached at all fails the request.
+pub(crate) async fn commit_message(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(project_id): UrlPath<String>,
+    body: Result<Json<CommitMessageRequest>, JsonRejection>,
+) -> Result<Json<CommitMessageResponse>, ApiError> {
+    let Json(body) = body.map_err(|rejection| {
+        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
+    })?;
+    let project = require_project(&state, &project_id).await?;
+    let thread_id = body
+        .thread_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let workspace =
+        resolve_workspace(&state, &project_id, body.workspace_id.as_ref(), &thread_id).await?;
+    if workspace.status != WorkspaceStatus::Active {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidState,
+            "a commit message requires an active workspace",
+        ));
+    }
+
+    let page = state
+        .diff
+        .diff(DiffRequest {
+            project_root: PathBuf::from(&project.root_path),
+            worktree_path: Some(PathBuf::from(&workspace.worktree_path)),
+            base_ref: None,
+            checkpoint_ref: None,
+            file_path: None,
+            limit: MAX_DIFF_LIMIT,
+            cursor: 0,
+        })
+        .await
+        .map_err(git_error)?;
+    let diff = page
+        .patches
+        .iter()
+        .map(|patch| patch.patch.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if diff.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidState,
+            "a commit message needs uncommitted changes",
+        ));
+    }
+
+    let provider_id = match &thread_id {
+        Some(thread_id) => {
+            state
+                .storage
+                .get_thread(thread_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("thread not found"))?
+                .provider
+        }
+        None => state
+            .providers
+            .summaries()
+            .into_iter()
+            .map(|summary| summary.provider_id)
+            .next()
+            .unwrap_or_else(|| "codex".to_owned()),
+    };
+    let provider = state.providers.get(&provider_id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            format!("provider {provider_id} is not available"),
+        )
+    })?;
+    let (message, source) = generate_commit_message(
+        provider.as_ref(),
+        &diff,
+        state.lightweight_generation_timeout,
+    )
+    .await?;
+    Ok(Json(CommitMessageResponse { message, source }))
+}
+
 /// List the terminal sessions a workspace still retains.
 pub(crate) async fn list_pty_sessions(
     State(state): State<Arc<ServerState>>,
@@ -437,6 +635,14 @@ async fn require_project(
         .into_iter()
         .find(|project| project.project_id == project_id)
         .ok_or_else(|| ApiError::not_found("project not found"))
+}
+
+/// Quote `value` as a SQLite string literal.
+///
+/// The storage read helpers take finished SQL, so a caller-supplied identifier is escaped by
+/// doubling its single quotes instead of being interpolated raw.
+fn sql_text_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// Map a Git failure onto the HTTP status that describes it.

@@ -1,9 +1,9 @@
-import type { Thread, Workspace } from "@braid/protocol-ts";
+import type { PullRequestRecord, Thread, Workspace } from "@braid/protocol-ts";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { ThreadStatusBadge } from "./ThreadWorkspace";
+import { PullRequestBadges, ThreadStatusBadge } from "./ThreadWorkspace";
 
 /** How a new thread selects its checkout. */
 export type NewThreadWorkspaceMode = "auto" | "worktree" | "main";
@@ -18,6 +18,10 @@ export type ThreadListColumnProps = {
   queuedCounts?: Record<string, number>;
   /** Workspaces of the selected project, used for branch badges. */
   workspaces?: Workspace[];
+  /** Known pull request stacks per thread id; absent or empty stays silent. */
+  pullRequestsByThread?: Record<string, PullRequestRecord[]>;
+  /** Requests a manual PR re-sync for the given thread. */
+  onRefreshPullRequests?: (threadId: string) => void;
 };
 
 const MODES: { value: NewThreadWorkspaceMode; label: string }[] = [
@@ -39,6 +43,8 @@ export function ThreadListColumn({
   onNewThread,
   queuedCounts,
   workspaces = [],
+  pullRequestsByThread,
+  onRefreshPullRequests,
 }: ThreadListColumnProps) {
   const [mode, setMode] = useState<NewThreadWorkspaceMode>("auto");
   const byWorkspace = new Map(
@@ -123,6 +129,16 @@ export function ThreadListColumn({
                   {workspace?.status === "cleaned" ? (
                     <Badge tone="neutral">cleaned</Badge>
                   ) : null}
+                </div>
+                <div className="px-2">
+                  <PullRequestBadges
+                    pullRequests={pullRequestsByThread?.[thread.thread_id]}
+                    onRefresh={
+                      onRefreshPullRequests
+                        ? () => onRefreshPullRequests(thread.thread_id)
+                        : undefined
+                    }
+                  />
                 </div>
               </li>
             );

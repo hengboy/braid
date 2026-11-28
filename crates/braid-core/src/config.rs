@@ -5,7 +5,9 @@
 //! unsafe worktree root fails closed: a zero quota would disarm a bound and a relative or
 //! filesystem-root worktree directory would place managed checkouts outside the host's own
 //! state, so startup must refuse either rather than run it. Unknown keys are ignored so a newer
-//! config file stays readable.
+//! config file stays readable. The allowed project roots must name existing directories: a root
+//! that is empty, relative, a filesystem root or missing would expose unrelated parts of the
+//! filesystem, so it is refused too.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,17 @@ const CONFIG_FILE: &str = "config.toml";
 
 /// Subdirectory of the host data directory that holds isolated worktrees.
 const WORKTREES_DIR: &str = "worktrees";
+
+/// One ACP agent the host may launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpAgentConfig {
+    /// Identifier the agent registers under.
+    pub agent_id: String,
+    /// Executable that speaks the agent protocol.
+    pub command: String,
+    /// Arguments passed to `command`.
+    pub args: Vec<String>,
+}
 
 /// Tunables an operator may override for one host.
 ///
@@ -59,6 +72,22 @@ pub struct HostConfig {
     pub max_pty_sessions: u64,
     /// Largest attachment this host accepts and forwards to a provider.
     pub max_attachment_bytes: u64,
+    /// Canonical directories a remote directory browser may read; the home directory by default.
+    pub allowed_project_roots: Vec<PathBuf>,
+    /// ACP registry the host may resolve agents from.
+    pub acp_registry_url: Option<String>,
+    /// OpenCode server the host may talk to instead of spawning the CLI.
+    pub opencode_server_url: Option<String>,
+    /// ACP agents configured for this host.
+    pub acp_agents: Vec<AcpAgentConfig>,
+    /// Whether the Claude SDK bridge integration is enabled.
+    pub sdk_bridge_enabled: bool,
+    /// Override for the Claude SDK bridge executable.
+    pub sdk_bridge_path: Option<PathBuf>,
+    /// Whether the bridge should use the CLI bundled with the host.
+    pub sdk_bridge_use_bundled_cli: bool,
+    /// Timeout for a lightweight generation request, in seconds.
+    pub lightweight_generation_timeout_secs: u64,
 }
 
 impl Default for HostConfig {
@@ -81,12 +110,32 @@ impl Default for HostConfig {
             max_watchers: 16,
             max_pty_sessions: 16,
             max_attachment_bytes: 10 * 1024 * 1024,
+            allowed_project_roots: default_allowed_project_roots(),
+            acp_registry_url: None,
+            opencode_server_url: None,
+            acp_agents: Vec::new(),
+            sdk_bridge_enabled: false,
+            sdk_bridge_path: None,
+            sdk_bridge_use_bundled_cli: false,
+            lightweight_generation_timeout_secs: 15,
         }
     }
 }
 
+/// The canonical home directory, or nothing when it cannot be resolved.
+///
+/// An empty default list is deliberate: consumers reject a configuration with no allowed root, so
+/// an unresolvable home fails startup closed instead of exposing the whole filesystem.
+fn default_allowed_project_roots() -> Vec<PathBuf> {
+    dirs::home_dir()
+        .and_then(|home| std::fs::canonicalize(home).ok())
+        .filter(|home| home.is_dir())
+        .map(|home| vec![home])
+        .unwrap_or_default()
+}
+
 impl HostConfig {
-    /// Built-in defaults, read without touching the filesystem.
+    /// Built-in defaults, including the canonical home directory as the only allowed root.
     pub fn load_default() -> HostConfig {
         HostConfig::default()
     }
@@ -104,7 +153,13 @@ impl HostConfig {
         let contents = match std::fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(HostConfig::default());
+                let mut config = HostConfig::default();
+                config.allowed_project_roots = resolve_project_roots(
+                    path,
+                    "allowed_project_roots",
+                    config.allowed_project_roots,
+                )?;
+                return Ok(config);
             }
             Err(error) => return Err(error.into()),
         };
@@ -242,8 +297,186 @@ impl HostConfig {
             defaults.max_attachment_bytes,
         )?;
 
+        if let Some(value) = table.get("allowed_project_roots") {
+            let roots = value.as_array().ok_or_else(|| {
+                invalid(
+                    path,
+                    "key `allowed_project_roots` must be an array of strings",
+                )
+            })?;
+            let mut parsed = Vec::with_capacity(roots.len());
+            for root in roots {
+                parsed.push(
+                    root.as_str()
+                        .ok_or_else(|| {
+                            invalid(
+                                path,
+                                "key `allowed_project_roots` must contain only strings",
+                            )
+                        })
+                        .map(PathBuf::from)?,
+                );
+            }
+            config.allowed_project_roots = parsed;
+        }
+        config.allowed_project_roots =
+            resolve_project_roots(path, "allowed_project_roots", config.allowed_project_roots)?;
+
+        config.acp_registry_url = optional_string(path, table, "acp_registry_url")?;
+        config.opencode_server_url = optional_string(path, table, "opencode_server_url")?;
+        config.acp_agents = parse_acp_agents(path, table)?;
+        config.sdk_bridge_enabled = optional_bool(path, table, "sdk_bridge_enabled")?
+            .unwrap_or(defaults.sdk_bridge_enabled);
+        config.sdk_bridge_path = match table.get("sdk_bridge_path") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| invalid(path, "key `sdk_bridge_path` must be a string"))
+                    .map(PathBuf::from)?,
+            ),
+        };
+        config.sdk_bridge_use_bundled_cli =
+            optional_bool(path, table, "sdk_bridge_use_bundled_cli")?
+                .unwrap_or(defaults.sdk_bridge_use_bundled_cli);
+        config.lightweight_generation_timeout_secs = positive_integer(
+            path,
+            table,
+            "lightweight_generation_timeout_secs",
+            defaults.lightweight_generation_timeout_secs,
+        )?;
+
         Ok(config)
     }
+}
+
+/// Validate and canonicalize the directories a remote browser may read.
+///
+/// Every root must be an absolute existing directory that is not a filesystem root, and at least
+/// one root must remain; the canonical paths keep the configured order.
+fn resolve_project_roots(
+    path: &Path,
+    key: &str,
+    roots: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>, CoreError> {
+    if roots.is_empty() {
+        return Err(invalid(
+            path,
+            &format!("key `{key}` must contain at least one directory"),
+        ));
+    }
+    let mut resolved = Vec::with_capacity(roots.len());
+    for root in roots {
+        if !root.is_absolute() {
+            return Err(invalid(
+                path,
+                &format!("key `{key}` must contain only absolute paths"),
+            ));
+        }
+        if root.parent().is_none() {
+            return Err(invalid(
+                path,
+                &format!("key `{key}` must not contain a filesystem root"),
+            ));
+        }
+        let canonical = std::fs::canonicalize(&root).map_err(|error| {
+            invalid(
+                path,
+                &format!("key `{key}` entry {} must exist: {error}", root.display()),
+            )
+        })?;
+        if !canonical.is_dir() {
+            return Err(invalid(
+                path,
+                &format!("key `{key}` entry {} must be a directory", root.display()),
+            ));
+        }
+        resolved.push(canonical);
+    }
+    Ok(resolved)
+}
+
+/// Read one optional string key, rejecting any other TOML type.
+fn optional_string(path: &Path, table: &Table, key: &str) -> Result<Option<String>, CoreError> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|text| Some(text.to_string()))
+            .ok_or_else(|| invalid(path, &format!("key `{key}` must be a string"))),
+    }
+}
+
+/// Read one optional boolean key, rejecting any other TOML type.
+fn optional_bool(path: &Path, table: &Table, key: &str) -> Result<Option<bool>, CoreError> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| invalid(path, &format!("key `{key}` must be a boolean"))),
+    }
+}
+
+/// Read the `[[acp_agents]]` array, rejecting an entry that lacks `id`, `command` or well-typed
+/// `args`. Unknown entry keys are ignored so a newer config file stays readable.
+fn parse_acp_agents(path: &Path, table: &Table) -> Result<Vec<AcpAgentConfig>, CoreError> {
+    let Some(value) = table.get("acp_agents") else {
+        return Ok(Vec::new());
+    };
+    let agents = value
+        .as_array()
+        .ok_or_else(|| invalid(path, "key `acp_agents` must be an array of tables"))?;
+    let mut parsed = Vec::with_capacity(agents.len());
+    for agent in agents {
+        let agent = agent
+            .as_table()
+            .ok_or_else(|| invalid(path, "key `acp_agents` must contain only tables"))?;
+        let agent_id = required_string(path, agent, "acp_agents", "id")?;
+        let command = required_string(path, agent, "acp_agents", "command")?;
+        let mut args = Vec::new();
+        if let Some(value) = agent.get("args") {
+            let items = value.as_array().ok_or_else(|| {
+                invalid(
+                    path,
+                    "each `acp_agents` entry needs `args` to be an array of strings",
+                )
+            })?;
+            for item in items {
+                args.push(
+                    item.as_str()
+                        .ok_or_else(|| {
+                            invalid(
+                                path,
+                                "each `acp_agents` entry needs `args` to be an array of strings",
+                            )
+                        })?
+                        .to_string(),
+                );
+            }
+        }
+        parsed.push(AcpAgentConfig {
+            agent_id,
+            command,
+            args,
+        });
+    }
+    Ok(parsed)
+}
+
+/// Read a required non-empty string field of one list entry.
+fn required_string(path: &Path, table: &Table, list: &str, key: &str) -> Result<String, CoreError> {
+    let value = table
+        .get(key)
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| invalid(path, &format!("each `{list}` entry needs a string `{key}`")))?;
+    if value.is_empty() {
+        return Err(invalid(
+            path,
+            &format!("each `{list}` entry needs a non-empty `{key}`"),
+        ));
+    }
+    Ok(value.to_string())
 }
 
 /// Read one worktree root, rejecting a non-string and a relative path.

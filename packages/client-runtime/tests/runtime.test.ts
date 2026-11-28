@@ -122,6 +122,10 @@ function hostDescriptor(hostId: string, minCompatible = 1): HostDescriptor {
       supports_attachments: false,
       max_attachment_bytes: 0,
       supports_sdk_bridge: false,
+      supports_remote_fs: false,
+      supports_diagnostics: false,
+      supports_pr_sync: false,
+      supports_handoff: false,
     },
   };
 }
@@ -2323,5 +2327,576 @@ describe("client runtime extension", () => {
       keyOf({ limit: undefined }),
       "explicitly omitted limit must not equal a real limit",
     ).not.toEqual(keyOf({ limit: 20 }));
+  });
+});
+
+// --- federation / ecosystem client bindings -------------------------------
+
+type FederationFixture = Record<string, unknown>;
+
+function hostSummary(hostId: string): FederationFixture {
+  return {
+    host_id: hostId,
+    display_name: hostId,
+    kind: "remote_headless",
+    enabled: true,
+  };
+}
+
+function captureHttpStatus(
+  status: number,
+  body: unknown,
+): { client: HttpClient; calls: FetchCall[] } {
+  const calls: FetchCall[] = [];
+  const client = new HttpClient({
+    baseUrl: "https://host.example",
+    token: "device-token",
+    fetchImpl: (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init: (init ?? {}) as Record<string, unknown> });
+      return jsonResponse(status, body);
+    }) as typeof fetch,
+  });
+  return { client, calls };
+}
+
+function pathOf(url: string | undefined): string {
+  return new URL(String(url)).pathname;
+}
+
+function rpcStatus(client: RpcClient): string | undefined {
+  const extended = client as unknown as {
+    status?: string;
+    getStatus?: () => string;
+  };
+  return extended.status ?? extended.getStatus?.();
+}
+
+describe("client runtime federation bindings", () => {
+  it("http_client_remote_host_registry_uses_host_routes", async () => {
+    const list = captureHttp({ hosts: [hostSummary("host-1")] });
+    await expect(list.client.listHosts()).resolves.toEqual([
+      hostSummary("host-1"),
+    ]);
+    expect(pathOf(list.calls[0]?.url)).toBe("/api/hosts");
+    expect(list.calls[0]?.init.method).toBe("GET");
+    expect(headerValue(list.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+
+    const createRequest = {
+      display_name: "Remote",
+      base_url: "https://remote.example",
+      token: "pair-token",
+    };
+    const create = captureHttp(hostSummary("host-2"));
+    await expect(create.client.createHost(createRequest)).resolves.toEqual(
+      hostSummary("host-2"),
+    );
+    expect(pathOf(create.calls[0]?.url)).toBe("/api/hosts");
+    expect(create.calls[0]?.init.method).toBe("POST");
+    expect(JSON.parse(String(create.calls[0]?.init.body))).toEqual(
+      createRequest,
+    );
+    expect(headerValue(create.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+
+    const updateRequest = { display_name: "Renamed", enabled: false };
+    const update = captureHttp(hostSummary("host-1"));
+    await update.client.updateHost("host-1", updateRequest);
+    expect(pathOf(update.calls[0]?.url)).toBe("/api/hosts/host-1");
+    expect(update.calls[0]?.init.method).toBe("PATCH");
+    expect(JSON.parse(String(update.calls[0]?.init.body))).toEqual(
+      updateRequest,
+    );
+
+    const credentials = captureHttp({ token: "ephemeral-token" });
+    await expect(
+      credentials.client.getHostCredentials("host-1"),
+    ).resolves.toMatchObject({ token: "ephemeral-token" });
+    expect(pathOf(credentials.calls[0]?.url)).toBe(
+      "/api/hosts/host-1/credentials",
+    );
+    expect(credentials.calls[0]?.init.method).toBe("GET");
+    expect(headerValue(credentials.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+
+    for (const status of [204, 200]) {
+      const del = captureHttpStatus(status, undefined);
+      await expect(del.client.deleteHost("host-1")).resolves.toBeUndefined();
+      expect(pathOf(del.calls[0]?.url), `DELETE status ${status}`).toBe(
+        "/api/hosts/host-1",
+      );
+      expect(del.calls[0]?.init.method, `DELETE status ${status}`).toBe(
+        "DELETE",
+      );
+      expect(headerValue(del.calls[0]?.init, "Authorization")).toBe(
+        "Bearer device-token",
+      );
+    }
+  });
+
+  it("http_client_binds_fs_pr_and_commit_message_routes", async () => {
+    const noPath = captureHttp({ roots: ["/repo"] });
+    await noPath.client.listFs();
+    const noPathUrl = new URL(String(noPath.calls[0]?.url));
+    expect(noPathUrl.pathname).toBe("/api/fs/list");
+    expect(Array.from(noPathUrl.searchParams.keys())).toEqual([]);
+    expect(noPath.calls[0]?.init.method).toBe("GET");
+
+    const withPath = captureHttp({ entries: [] });
+    await withPath.client.listFs("/repo/app");
+    const withPathUrl = new URL(String(withPath.calls[0]?.url));
+    expect(withPathUrl.pathname).toBe("/api/fs/list");
+    expect(withPathUrl.searchParams.get("path")).toBe("/repo/app");
+
+    const prs = captureHttp({ pull_requests: [] });
+    await prs.client.listThreadPullRequests("t1");
+    expect(pathOf(prs.calls[0]?.url)).toBe("/api/threads/t1/pull-requests");
+    expect(prs.calls[0]?.init.method).toBe("GET");
+
+    const sync = captureHttp({ pull_requests: [] });
+    await sync.client.syncThreadPullRequests("t1");
+    expect(pathOf(sync.calls[0]?.url)).toBe(
+      "/api/threads/t1/pull-requests/sync",
+    );
+    expect(sync.calls[0]?.init.method).toBe("POST");
+
+    const commitRequest = { workspace_id: "ws1", thread_id: "t1" };
+    const commit = captureHttp({ message: "feat: add x", origin: "fast" });
+    await expect(
+      commit.client.generateCommitMessage("p1", commitRequest),
+    ).resolves.toMatchObject({ message: "feat: add x" });
+    expect(pathOf(commit.calls[0]?.url)).toBe(
+      "/api/projects/p1/commit-message",
+    );
+    expect(commit.calls[0]?.init.method).toBe("POST");
+    expect(JSON.parse(String(commit.calls[0]?.init.body))).toEqual(
+      commitRequest,
+    );
+    expect(headerValue(commit.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+  });
+
+  it("http_client_downloads_diagnostics_bytes_and_filename", async () => {
+    const calls: FetchCall[] = [];
+    const expected = new Blob(["diagnostic bytes"], { type: "text/plain" });
+    const client = new HttpClient({
+      baseUrl: "https://host.example",
+      token: "device-token",
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        calls.push({ url, init: (init ?? {}) as Record<string, unknown> });
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (name: string) =>
+              name.toLowerCase() === "content-disposition"
+                ? 'attachment; filename="braid-diagnostics.txt"'
+                : null,
+          },
+          json: async () => {
+            throw new Error("diagnostics body must not be parsed as JSON");
+          },
+          blob: async () => expected,
+        } as unknown as Response;
+      }) as typeof fetch,
+    });
+
+    const result = await client.downloadDiagnostics();
+    expect(pathOf(calls[0]?.url)).toBe("/api/diagnostics");
+    expect(calls[0]?.init.method).toBe("GET");
+    expect(headerValue(calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+    const record = result as {
+      blob?: Blob;
+      data?: Blob;
+      filename?: string;
+      name?: string;
+    };
+    expect(record.blob ?? record.data).toBe(expected);
+    expect(record.filename ?? record.name).toBe("braid-diagnostics.txt");
+  });
+
+  it("http_client_keeps_list_tokens_and_revoke_token", async () => {
+    const list = captureHttp({ tokens: [{ token_id: "d1" }] });
+    await expect(list.client.listTokens()).resolves.toEqual([
+      { token_id: "d1" },
+    ]);
+    expect(pathOf(list.calls[0]?.url)).toBe("/api/auth/tokens");
+
+    const revoke = captureHttpStatus(204, undefined);
+    await revoke.client.revokeToken("d1");
+    expect(pathOf(revoke.calls[0]?.url)).toBe("/api/auth/tokens/d1");
+    expect(revoke.calls[0]?.init.method).toBe("DELETE");
+  });
+
+  function connectedClient(
+    helloResult: unknown,
+    sockets: FakeWebSocket[],
+  ): RpcClient {
+    const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+      const socket = new FakeWebSocket(url, protocols);
+      socket.reply = (frame) =>
+        socket.deliver({
+          jsonrpc: "2.0",
+          id: frame.id,
+          result: helloResult,
+        });
+      sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    };
+    return new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket,
+    });
+  }
+
+  function commandFrame(socket: FakeWebSocket, method: string): SentFrame {
+    const frame = socket.sent.find((item) => item.method === method);
+    if (!frame) throw new Error(`${method} was not sent`);
+    return frame;
+  }
+
+  it("rpc_client_global_subscribe_coexists_with_thread_subscribe", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const snapshot = {
+      pending_approvals: [],
+      pending_action_approvals: [],
+      auth_required_threads: [],
+    };
+    const client = connectedClient(
+      { host: hostDescriptor("hostA"), session_id: "s1" },
+      sockets,
+    );
+    await expect(client.connect()).resolves.toMatchObject({ host_id: "hostA" });
+
+    const global = client.globalSubscribe();
+    const thread = client.subscribeThread("t1", 0);
+    await flush();
+    const socket = sockets[0];
+    if (!socket) throw new Error("socket missing");
+    const globalFrame = commandFrame(socket, "global_subscribe");
+    const threadFrame = commandFrame(socket, "thread_subscribe");
+    expect(threadFrame.params).toMatchObject({ thread_id: "t1", last_seq: 0 });
+    socket.deliver({
+      jsonrpc: "2.0",
+      id: threadFrame.id,
+      result: { ok: true },
+    });
+    socket.deliver({ jsonrpc: "2.0", id: globalFrame.id, result: snapshot });
+    await expect(global).resolves.toEqual(snapshot);
+    await expect(thread).resolves.toMatchObject({ ok: true });
+  });
+
+  it("rpc_client_ping_and_rename_thread_send_expected_methods", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const client = connectedClient(
+      { host: hostDescriptor("hostA"), session_id: "s1" },
+      sockets,
+    );
+    await expect(client.connect()).resolves.toMatchObject({ host_id: "hostA" });
+
+    const ping = client.ping();
+    const rename = client.renameThread("t1", "New title");
+    await flush();
+    const socket = sockets[0];
+    if (!socket) throw new Error("socket missing");
+    const pingFrame = commandFrame(socket, "session_ping");
+    const renameFrame = commandFrame(socket, "thread_rename");
+    expect(renameFrame.params).toMatchObject({
+      thread_id: "t1",
+      title: "New title",
+    });
+    socket.deliver({
+      jsonrpc: "2.0",
+      id: renameFrame.id,
+      result: { ok: true },
+    });
+    socket.deliver({
+      jsonrpc: "2.0",
+      id: pingFrame.id,
+      result: { server_time: 1_760_000_000_000 },
+    });
+    const pong = await ping;
+    expect(
+      Number((pong as { server_time?: unknown }).server_time),
+    ).toBeGreaterThan(0);
+    await expect(rename).resolves.toMatchObject({ ok: true });
+  });
+
+  it("rpc_client_version_skew_marks_incompatible_and_stops_reconnecting", async () => {
+    vi.useFakeTimers();
+    try {
+      const skewHosts = [
+        { label: "newer minimum", host: hostDescriptor("host-new", 2) },
+        {
+          label: "older protocol",
+          host: { ...hostDescriptor("host-old"), protocol_version: 0 },
+        },
+      ];
+      for (const { label, host } of skewHosts) {
+        const statuses: string[] = [];
+        let socketCount = 0;
+        const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+          socketCount += 1;
+          const socket = new FakeWebSocket(url, protocols);
+          socket.reply = (frame) =>
+            socket.deliver({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { host, session_id: "skew" },
+            });
+          queueMicrotask(() => socket.open());
+          return socket;
+        };
+        const client = new RpcClient({
+          hostId: host.host_id,
+          url: "ws://localhost/ws/rpc",
+          makeSocket,
+          baseReconnectDelayMs: 10,
+          maxReconnectDelayMs: 10,
+          onStatus: (status: string) => statuses.push(status),
+        } as RpcClientOptions & { onStatus?: (status: string) => void });
+        const register = (
+          client as unknown as {
+            onStatus?: (listener: (status: string) => void) => void;
+          }
+        ).onStatus;
+        if (typeof register === "function") {
+          register.call(client, (status: string) => statuses.push(status));
+        }
+
+        const connection = client.connect();
+        await flush();
+        await expect(connection, label).rejects.toThrow(/protocol/i);
+        expect(rpcStatus(client), label).toBe("incompatible");
+        expect(statuses, label).toContain("incompatible");
+        expect(socketCount, label).toBe(1);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(socketCount, label).toBe(1);
+      }
+
+      // A compatible host still reports connected and reconnects after a close.
+      const sockets: FakeWebSocket[] = [];
+      let count = 0;
+      const makeSocket = (url: string, protocols: string[]): RpcSocket => {
+        count += 1;
+        const socket = new FakeWebSocket(url, protocols);
+        socket.reply = (frame) =>
+          socket.deliver({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              host: hostDescriptor("host-ok"),
+              session_id: `s${count}`,
+            },
+          });
+        sockets.push(socket);
+        queueMicrotask(() => socket.open());
+        return socket;
+      };
+      const compatible = new RpcClient({
+        hostId: "host-ok",
+        url: "ws://localhost/ws/rpc",
+        makeSocket,
+        baseReconnectDelayMs: 10,
+        maxReconnectDelayMs: 10,
+      });
+      await expect(compatible.connect()).resolves.toMatchObject({
+        host_id: "host-ok",
+      });
+      expect(rpcStatus(compatible)).toBe("connected");
+      sockets[0]?.onclose?.();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(count).toBe(2);
+      expect(rpcStatus(compatible)).toBe("connected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// --- per-host federation projections and query keys -----------------------
+
+import type { PullRequestRecord } from "@braid/protocol-ts";
+
+type ProjectionHost = Record<string, unknown>;
+
+function projectionHost(store: BraidStoreApi, hostId: string): ProjectionHost {
+  const hosts = store.getState().hosts as Record<string, ProjectionHost>;
+  return hosts[hostId] ?? {};
+}
+
+function projectionSlice(
+  store: BraidStoreApi,
+  hostId: string,
+  name: string,
+): Record<string, unknown> {
+  const value = projectionHost(store, hostId)[name];
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${name} slice is missing on ${hostId}`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function pullRequestRecord(number: number): PullRequestRecord {
+  return {
+    number,
+    title: `PR ${number}`,
+    state: "open",
+    head_branch: `feat/${number}`,
+    base_branch: "main",
+    stack_order: number,
+    url: `https://example.test/pull/${number}`,
+  };
+}
+
+function federationKey(name: string, args: unknown[]): unknown[] {
+  const group = (clientQueries as unknown as Record<string, unknown>)[name];
+  const record = group as Record<string, unknown> | undefined;
+  const factory = record?.list ?? record?.all;
+  if (typeof factory !== "function") {
+    throw new Error(`${name} key factory is missing`);
+  }
+  const value = (factory as (...values: unknown[]) => unknown)(...args);
+  const key = Array.isArray(value)
+    ? value
+    : (value as { queryKey?: unknown } | undefined)?.queryKey;
+  if (!Array.isArray(key)) {
+    throw new Error(`${name} query key is missing`);
+  }
+  return key;
+}
+
+describe("client runtime federation projections", () => {
+  it("global_events_update_host_a_slices_without_touching_host_b", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "hostA",
+      envelope(0, "t1", { type: "thread_created", thread: thread("t1") }),
+    );
+    store.applyEvent(
+      "hostB",
+      envelope(0, "t1", {
+        type: "thread_created",
+        thread: thread("t1", "pB"),
+      }),
+    );
+
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "thread_renamed",
+        thread: { ...thread("t1"), title: "Renamed title", updated_at: 2 },
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", {
+        type: "pull_requests_updated",
+        thread_id: "t1",
+        pull_requests: [pullRequestRecord(7)],
+      }),
+    );
+    const handoff: Activity = {
+      activity_id: "handoff-1",
+      thread_id: "t1",
+      turn_id: "turn-1",
+      kind: "handoff",
+      summary: "Switched to OpenCode",
+      payload: { from: "codex", to: "opencode" },
+      created_at: 2,
+    };
+    store.applyEvent(
+      "hostA",
+      envelope(3, "t1", { type: "activity", activity: handoff }),
+    );
+
+    const a = projectionHost(store, "hostA");
+    const renamed = ((a.threads as Thread[] | undefined) ?? []).find(
+      (item) => item.thread_id === "t1",
+    );
+    expect(renamed?.title).toBe("Renamed title");
+    const pullRequests = projectionSlice(store, "hostA", "pullRequestsByThread")
+      .t1 as PullRequestRecord[] | undefined;
+    expect(pullRequests ?? []).toContainEqual(pullRequestRecord(7));
+    const activities = projectionSlice(store, "hostA", "activitiesByThread")
+      .t1 as Activity[] | undefined;
+    expect(activities ?? []).toContainEqual(handoff);
+
+    const b = projectionHost(store, "hostB");
+    expect(
+      ((b.threads as Thread[] | undefined) ?? []).find(
+        (item) => item.thread_id === "t1",
+      )?.title,
+    ).toBe("t1");
+    expect(b.pullRequestsByThread ?? {}).toEqual({});
+    expect(b.activitiesByThread ?? {}).toEqual({});
+  });
+
+  it("federation_query_keys_are_host_scoped_distinct_and_stable", () => {
+    const cases: Array<{ name: string; args: unknown[]; idIndex: number }> = [
+      { name: "hostKeys", args: ["hostA"], idIndex: -1 },
+      { name: "fsKeys", args: ["hostA", "/repo"], idIndex: 1 },
+      { name: "pullRequestKeys", args: ["hostA", "t1"], idIndex: 1 },
+      { name: "authTokenKeys", args: ["hostA"], idIndex: -1 },
+    ];
+    const domains = new Set<string>();
+    for (const { name, args, idIndex } of cases) {
+      const key = federationKey(name, args);
+      expect(key[0], name).toBe("hostA");
+      expect(typeof key[1] === "string" && key[1].length > 0, name).toBe(true);
+      expect(federationKey(name, args), name).toEqual(key);
+      expect(
+        federationKey(name, ["hostB", ...args.slice(1)]),
+        name,
+      ).not.toEqual(key);
+      if (idIndex > 0) {
+        const changed = [...args];
+        changed[idIndex] = `${String(args[idIndex])}-2`;
+        expect(federationKey(name, changed), name).not.toEqual(key);
+      }
+      domains.add(String(key[1]));
+    }
+    expect(domains.size).toBe(cases.length);
+  });
+});
+
+describe("pull request sync acknowledgment", () => {
+  it("sync_thread_pull_requests_resolves_void_for_202_accepted", async () => {
+    const calls: FetchCall[] = [];
+    // The host acknowledges the outbox effect without a PR stack body. Reading
+    // `pull_requests` from this acknowledgment is the regression being probed.
+    const ack = {
+      accepted: true,
+      get pull_requests(): never {
+        throw new Error(
+          "sync acknowledgment must not be read as a pull_requests body",
+        );
+      },
+    };
+    const client = new HttpClient({
+      baseUrl: "https://host.example",
+      token: "device-token",
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        calls.push({ url, init: (init ?? {}) as Record<string, unknown> });
+        return {
+          ok: true,
+          status: 202,
+          headers: { get: () => null },
+          json: async () => ack,
+        } as unknown as Response;
+      }) as typeof fetch,
+    });
+
+    await expect(client.syncThreadPullRequests("t1")).resolves.toBeUndefined();
+    expect(pathOf(calls[0]?.url)).toBe("/api/threads/t1/pull-requests/sync");
+    expect(calls[0]?.init.method).toBe("POST");
   });
 });

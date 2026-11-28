@@ -4,10 +4,12 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
+use braid_core::host_registry::HostRegistry;
 use braid_core::ports::ProviderRegistry;
 use braid_core::runtime::{RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, default_data_dir};
@@ -16,8 +18,23 @@ use braid_pty::{PtyManager, PtyManagerConfig};
 
 use crate::config::{DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MAX_PTY_SESSIONS, ServerConfig};
 
+/// Static web assets compiled into the host binary.
+///
+/// A host that embeds its built workbench supplies this so the listener can serve the SPA with no
+/// `dist/` directory on disk; an entry point that only hosts an external bundle leaves
+/// [`ServerCollaborators::embedded_web`] at its `None` default.
+pub trait StaticAssets: Send + Sync {
+    /// Look up one asset by its web-root-relative path without a leading slash.
+    ///
+    /// Returns the exact file bytes and the MIME type to announce for them.
+    fn get(&self, path: &str) -> Option<(&'static [u8], &'static str)>;
+}
+
 /// Redeemed code digests remembered for fast replay rejection.
 const REDEEMED_CODE_CAPACITY: usize = 64;
+
+/// Budget one short text generation gets before the deterministic local text is used.
+pub(crate) const DEFAULT_LIGHTWEIGHT_GENERATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Capabilities a host injects beside the durable server state.
 ///
@@ -35,6 +52,20 @@ pub struct ServerCollaborators {
     pub trust_store_path: PathBuf,
     /// Ceiling on one uploaded attachment's exact file bytes.
     pub max_attachment_bytes: u64,
+    /// Peer-host registry, present only on a host that may administer the federation.
+    pub host_registry: Option<Arc<HostRegistry>>,
+    /// Roots the sandboxed directory listing may read.
+    pub allowed_project_roots: Vec<PathBuf>,
+    /// Directory holding the database, blobs, logs and optional configuration.
+    pub data_dir: PathBuf,
+    /// Whether an enabled and installed SDK bridge provider is registered.
+    pub supports_sdk_bridge: bool,
+    /// Host start time used to report diagnostics uptime.
+    pub started_at_ms: i64,
+    /// Budget one short text generation may spend before local text is used.
+    pub lightweight_generation_timeout: Duration,
+    /// Web client assets compiled into the binary, served when no `web_dist` is configured.
+    pub embedded_web: Option<Arc<dyn StaticAssets>>,
 }
 
 impl Default for ServerCollaborators {
@@ -48,6 +79,13 @@ impl Default for ServerCollaborators {
             ports: RuntimePorts::default(),
             trust_store_path: default_data_dir().join("trusted_actions.json"),
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
+            host_registry: None,
+            allowed_project_roots: Vec::new(),
+            data_dir: default_data_dir(),
+            supports_sdk_bridge: false,
+            started_at_ms: braid_core::now_ms(),
+            lightweight_generation_timeout: DEFAULT_LIGHTWEIGHT_GENERATION_TIMEOUT,
+            embedded_web: None,
         }
     }
 }
@@ -80,6 +118,20 @@ pub struct ServerState {
     pub trust_store_path: PathBuf,
     /// Attachment ceiling this listener advertises and enforces.
     pub max_attachment_bytes: u64,
+    /// Peer-host registry, absent when this host does not administer the federation.
+    pub host_registry: Option<Arc<HostRegistry>>,
+    /// Roots the sandboxed directory listing may read.
+    pub allowed_project_roots: Vec<PathBuf>,
+    /// Directory holding the database, blobs, logs and optional configuration.
+    pub data_dir: PathBuf,
+    /// Whether an enabled and installed SDK bridge provider is registered.
+    pub supports_sdk_bridge: bool,
+    /// Host start time used to report diagnostics uptime.
+    pub started_at_ms: i64,
+    /// Budget one short text generation may spend before local text is used.
+    pub lightweight_generation_timeout: Duration,
+    /// Web client assets compiled into the binary, served when no `web_dist` is configured.
+    pub embedded_web: Option<Arc<dyn StaticAssets>>,
     /// Monotonic counter used to label WebSocket sessions.
     sessions: AtomicU64,
     /// Digests of pairing codes this listener already burned, newest last.
@@ -143,6 +195,13 @@ impl ServerState {
             ports: collaborators.ports,
             trust_store_path: collaborators.trust_store_path,
             max_attachment_bytes: collaborators.max_attachment_bytes,
+            host_registry: collaborators.host_registry,
+            allowed_project_roots: collaborators.allowed_project_roots,
+            data_dir: collaborators.data_dir,
+            supports_sdk_bridge: collaborators.supports_sdk_bridge,
+            started_at_ms: collaborators.started_at_ms,
+            lightweight_generation_timeout: collaborators.lightweight_generation_timeout,
+            embedded_web: collaborators.embedded_web,
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
         })

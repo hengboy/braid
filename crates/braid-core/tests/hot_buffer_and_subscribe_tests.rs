@@ -1053,3 +1053,315 @@ async fn lagged_raw_receiver_recovers_by_replaying_all_committed_events() {
         "no gaps, duplicates or reordering"
     );
 }
+
+// --- EventBus global subscription: snapshot, summary filtering, coexistence and live delivery ---
+
+use braid_core::runtime::event_bus::GlobalSubscription;
+use braid_protocol::domain::{
+    ActionApproval, ActionApprovalStatus, CheckpointRecord, Thread, ToolCallProgress, Turn,
+    Workspace,
+};
+use braid_protocol::http::{PullRequestRecord, RemoteHostSummary};
+
+async fn seed_auth_required_thread(storage: &Storage, thread_id: &str) {
+    seed_extra_thread(storage, thread_id).await;
+    storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET status = 'auth_required' WHERE thread_id = '{thread_id}'"
+        ))
+        .await
+        .expect("auth-required status should be persisted");
+}
+
+async fn seed_pending_action_approval(storage: &Storage, approval_id: &str) -> ActionApproval {
+    let project_id = storage
+        .read_string_column("SELECT project_id FROM proj_projects LIMIT 1")
+        .await
+        .expect("project should exist")
+        .into_iter()
+        .next()
+        .expect("a seeded project must exist");
+    let workspace_id = storage
+        .read_string_column("SELECT workspace_id FROM proj_workspaces WHERE kind = 'main' LIMIT 1")
+        .await
+        .expect("workspace should exist")
+        .into_iter()
+        .next()
+        .expect("a main workspace must exist");
+    let command_sha256 = "a".repeat(64);
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_action_approvals \
+             (approval_id, project_id, workspace_id, thread_id, action_id, \
+              canonical_commands_json, command_sha256, status, created_at) \
+             VALUES ('{approval_id}', '{project_id}', '{workspace_id}', NULL, 'action-1', \
+             '[]', '{command_sha256}', 'pending', 1)"
+        ))
+        .await
+        .expect("pending action approval should be inserted");
+    ActionApproval {
+        approval_id: approval_id.to_owned(),
+        workspace_id,
+        thread_id: None,
+        action_id: "action-1".to_owned(),
+        command_sha256,
+        canonical_commands: Vec::new(),
+        status: ActionApprovalStatus::Pending,
+    }
+}
+
+#[tokio::test]
+async fn global_subscription_snapshot_collects_pending_summaries() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let bus = EventBus::new();
+    seed_thread(&storage, "t-1").await;
+    let approval_id = seed_orphan_approval(&storage, "t-1").await;
+    seed_auth_required_thread(&storage, "t-auth").await;
+    let action = seed_pending_action_approval(&storage, "action-approval-1").await;
+    bus.warm_pending_approvals(&storage)
+        .await
+        .expect("pending approvals should warm");
+
+    let global: GlobalSubscription = bus
+        .open_global_subscription(&storage)
+        .await
+        .expect("global subscription should open");
+
+    assert_eq!(global.pending_approvals.len(), 1);
+    let approval = &global.pending_approvals[0];
+    assert_eq!(approval.approval_id, approval_id);
+    assert_eq!(approval.thread_id, "t-1");
+    assert_eq!(approval.status, ApprovalStatus::Pending);
+    assert_eq!(global.pending_action_approvals, vec![action]);
+    assert_eq!(global.auth_required_threads, vec!["t-auth".to_owned()]);
+}
+
+#[tokio::test]
+async fn global_subscription_delivers_only_host_wide_summary_events() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let bus = EventBus::new();
+    let global = bus
+        .open_global_subscription(&storage)
+        .await
+        .expect("global subscription should open");
+    let action = ActionApproval::default();
+
+    let summaries = [
+        (
+            "ApprovalRequested",
+            ServerEvent::ApprovalRequested {
+                approval: pending_approval("t-1", "a-1"),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "ApprovalResolved",
+            ServerEvent::ApprovalResolved {
+                approval: pending_approval("t-1", "a-1"),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "ActionApprovalRequested",
+            ServerEvent::ActionApprovalRequested {
+                approval: action.clone(),
+                workspace_id: "ws-1".into(),
+                pty_session_id: None,
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "ActionApprovalResolved",
+            ServerEvent::ActionApprovalResolved {
+                approval: action,
+                workspace_id: "ws-1".into(),
+                pty_session_id: None,
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "AuthRequired",
+            ServerEvent::AuthRequired {
+                thread_id: "t-1".into(),
+                provider: "codex".into(),
+                message: "expired".into(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "ThreadUpdated",
+            ServerEvent::ThreadUpdated {
+                thread: Thread::default(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "ThreadRenamed",
+            ServerEvent::ThreadRenamed {
+                thread: Thread::default(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "PullRequestsUpdated",
+            ServerEvent::PullRequestsUpdated {
+                thread_id: "t-1".into(),
+                pull_requests: Vec::<PullRequestRecord>::new(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "RemoteHostsUpdated",
+            ServerEvent::RemoteHostsUpdated {
+                hosts: Vec::<RemoteHostSummary>::new(),
+            },
+            "host:host-1".to_owned(),
+        ),
+    ];
+    for (label, event, stream_id) in summaries {
+        let envelope = EventEnvelope {
+            seq: 0,
+            stream_id,
+            event,
+        };
+        assert!(
+            global.should_deliver(&envelope),
+            "{label} must reach a global subscriber"
+        );
+    }
+
+    let dropped = [
+        (
+            "TurnStarted",
+            ServerEvent::TurnStarted {
+                turn: Turn::default(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "TextDelta",
+            ServerEvent::TextDelta {
+                thread_id: "t-1".into(),
+                turn_id: "turn-1".into(),
+                delta_seq: 1,
+                text: "x".into(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "ToolProgress",
+            ServerEvent::ToolProgress {
+                thread_id: "t-1".into(),
+                turn_id: "turn-1".into(),
+                progress: ToolCallProgress::default(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "WorkspaceUpdated",
+            ServerEvent::WorkspaceUpdated {
+                workspace: Workspace::default(),
+            },
+            "workspace:ws-1".to_owned(),
+        ),
+        (
+            "CheckpointCreated",
+            ServerEvent::CheckpointCreated {
+                checkpoint: CheckpointRecord::default(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        ("Unknown", ServerEvent::Unknown, thread_stream_id("t-1")),
+    ];
+    for (label, event, stream_id) in dropped {
+        let envelope = EventEnvelope {
+            seq: 0,
+            stream_id,
+            event,
+        };
+        assert!(
+            !global.should_deliver(&envelope),
+            "{label} must not reach a global subscriber"
+        );
+    }
+}
+
+#[tokio::test]
+async fn global_and_thread_subscriptions_coexist_on_the_same_bus() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    seed_thread(&storage, "t-1").await;
+    seed_extra_thread(&storage, "t-2").await;
+    let bus = EventBus::new();
+    let thread = bus
+        .open_subscription(&storage, "t-1", 0)
+        .await
+        .expect("thread subscription should open");
+    let global = bus
+        .open_global_subscription(&storage)
+        .await
+        .expect("global subscription should open");
+
+    let own = EventEnvelope {
+        seq: 0,
+        stream_id: thread_stream_id("t-1"),
+        event: ServerEvent::ApprovalRequested {
+            approval: pending_approval("t-1", "a-1"),
+        },
+    };
+    assert!(thread.should_deliver(&own));
+    assert!(global.should_deliver(&own));
+
+    let renamed = EventEnvelope {
+        seq: 0,
+        stream_id: thread_stream_id("t-2"),
+        event: ServerEvent::ThreadUpdated {
+            thread: Thread::default(),
+        },
+    };
+    assert!(!thread.should_deliver(&renamed));
+    assert!(global.should_deliver(&renamed));
+
+    let pull_requests = EventEnvelope {
+        seq: 0,
+        stream_id: thread_stream_id("t-2"),
+        event: ServerEvent::PullRequestsUpdated {
+            thread_id: "t-2".into(),
+            pull_requests: vec![],
+        },
+    };
+    assert!(!thread.should_deliver(&pull_requests));
+    assert!(global.should_deliver(&pull_requests));
+    assert!(
+        thread.should_deliver(&EventEnvelope { seq: 1, ..own }),
+        "the thread subscription must stay usable on its own stream"
+    );
+}
+
+#[tokio::test]
+async fn global_subscription_receives_broadcast_frames_live() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let bus = EventBus::new();
+    let mut global = bus
+        .open_global_subscription(&storage)
+        .await
+        .expect("global subscription should open");
+
+    let expected = EventEnvelope {
+        seq: 0,
+        stream_id: "host:host-1".to_owned(),
+        event: ServerEvent::RemoteHostsUpdated {
+            hosts: vec![RemoteHostSummary::default()],
+        },
+    };
+    bus.broadcast(expected.clone());
+    let received = tokio::time::timeout(Duration::from_secs(2), global.rx.recv())
+        .await
+        .expect("global receiver should not time out")
+        .expect("broadcast frame should arrive");
+    assert_eq!(received, expected);
+    assert!(global.should_deliver(&received));
+}

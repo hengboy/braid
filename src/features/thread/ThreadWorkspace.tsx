@@ -4,6 +4,8 @@ import type {
   Approval,
   AttachmentInfo,
   HostDescriptor,
+  PullRequestRecord,
+  PullRequestState,
   Thread,
   ThreadStatus,
   Turn,
@@ -43,6 +45,12 @@ export type ThreadWorkspaceProps = {
   contextChips?: ContextChip[];
   reviewOpen: boolean;
   onToggleReview: () => void;
+  /** Known pull request stacks per thread id; absent or empty stays silent. */
+  pullRequestsByThread?: Record<string, PullRequestRecord[]>;
+  /** Requests a manual PR re-sync for the given thread. */
+  onRefreshPullRequests?: (threadId: string) => void;
+  /** Renames the thread; the header edits the title inline when supplied. */
+  onRenameThread?: (threadId: string, title: string) => void;
 };
 
 const THREAD_STATUS: Record<
@@ -63,6 +71,72 @@ const THREAD_STATUS: Record<
 export function ThreadStatusBadge({ status }: { status: ThreadStatus }) {
   const descriptor = THREAD_STATUS[status] ?? THREAD_STATUS.unknown;
   return <Badge tone={descriptor.tone}>{descriptor.label}</Badge>;
+}
+
+/** Badge tone for a pull request state. */
+function pullRequestTone(
+  state: PullRequestState,
+): "neutral" | "info" | "success" | "warning" | "danger" {
+  switch (state) {
+    case "open":
+    case "merged":
+      return "success";
+    case "draft":
+      return "info";
+    default:
+      return "neutral";
+  }
+}
+
+/**
+ * Pull request stack of one thread. Every entry links to its host and reports
+ * number, state and stack position. A caller that has no PR data passes
+ * nothing, and the component then renders nothing at all instead of an empty
+ * or error banner.
+ */
+export function PullRequestBadges({
+  pullRequests,
+  onRefresh,
+}: {
+  pullRequests: PullRequestRecord[] | undefined;
+  onRefresh?: () => void;
+}) {
+  const entries = [...(pullRequests ?? [])].sort(
+    (left, right) => left.stack_order - right.stack_order,
+  );
+  if (entries.length === 0) {
+    return null;
+  }
+  return (
+    <span className="flex flex-wrap items-center gap-1">
+      {entries.map((pullRequest) => (
+        <span
+          key={pullRequest.number}
+          className="inline-flex items-center gap-1"
+        >
+          <Badge tone={pullRequestTone(pullRequest.state)}>
+            <a
+              href={pullRequest.url}
+              target="_blank"
+              rel="noreferrer"
+              title={pullRequest.title}
+              aria-label={`#${pullRequest.number} ${pullRequest.state}`}
+              className="underline-offset-2 hover:underline"
+            >
+              #{pullRequest.number}
+            </a>
+            <span className="ml-1">{pullRequest.state}</span>
+          </Badge>
+          <Badge tone="neutral">Stack order {pullRequest.stack_order}</Badge>
+        </span>
+      ))}
+      {onRefresh ? (
+        <Button size="sm" variant="ghost" onClick={onRefresh}>
+          Refresh pull requests
+        </Button>
+      ) : null}
+    </span>
+  );
 }
 
 /**
@@ -93,9 +167,14 @@ export function ThreadWorkspace({
   contextChips,
   reviewOpen,
   onToggleReview,
+  pullRequestsByThread,
+  onRefreshPullRequests,
+  onRenameThread,
 }: ThreadWorkspaceProps) {
   /** Turn whose stop was already requested from the primary cancel action. */
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
+  /** In-progress inline title edit; `null` keeps the title as a heading. */
+  const [titleDraft, setTitleDraft] = useState<string | null>(null);
 
   if (!thread) {
     return (
@@ -130,6 +209,17 @@ export function ThreadWorkspace({
     });
   };
 
+  const commitTitle = () => {
+    if (titleDraft === null) {
+      return;
+    }
+    const next = titleDraft.trim();
+    setTitleDraft(null);
+    if (next && next !== thread.title) {
+      onRenameThread?.(thread.thread_id, next);
+    }
+  };
+
   return (
     <section
       aria-label="Thread workspace"
@@ -137,9 +227,57 @@ export function ThreadWorkspace({
     >
       <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2">
         <div className="flex min-w-0 items-center gap-2">
-          <h1 className="truncate text-sm font-semibold">
-            {thread.title.trim() || "New thread"}
-          </h1>
+          {titleDraft === null ? (
+            <>
+              <h1 className="truncate text-sm font-semibold">
+                {thread.title.trim() || "New thread"}
+              </h1>
+              {onRenameThread ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label="Rename thread"
+                  onClick={() => setTitleDraft(thread.title)}
+                >
+                  Rename
+                </Button>
+              ) : null}
+            </>
+          ) : (
+            <form
+              className="flex min-w-0 items-center gap-1"
+              onSubmit={(event) => {
+                event.preventDefault();
+                commitTitle();
+              }}
+            >
+              <input
+                aria-label="Thread title"
+                className="h-7 min-w-0 rounded-md border border-border bg-surface px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                value={titleDraft}
+                onChange={(event) => setTitleDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    commitTitle();
+                  } else if (event.key === "Escape") {
+                    setTitleDraft(null);
+                  }
+                }}
+              />
+              <Button size="sm" type="submit">
+                Save
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                type="button"
+                onClick={() => setTitleDraft(null)}
+              >
+                Cancel
+              </Button>
+            </form>
+          )}
           <ThreadStatusBadge status={thread.status} />
         </div>
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -178,6 +316,19 @@ export function ThreadWorkspace({
           ) : null}
         </div>
       </div>
+
+      {pullRequestsByThread?.[thread.thread_id]?.length ? (
+        <div className="px-4 pb-1">
+          <PullRequestBadges
+            pullRequests={pullRequestsByThread[thread.thread_id]}
+            onRefresh={
+              onRefreshPullRequests
+                ? () => onRefreshPullRequests(thread.thread_id)
+                : undefined
+            }
+          />
+        </div>
+      ) : null}
 
       {thread.status === "interrupted" ? (
         <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">

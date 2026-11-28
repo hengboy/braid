@@ -1,0 +1,761 @@
+//! Behavior tests for the generic ACP v1 stdio adapter against a deterministic fake agent.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use braid_adapters::acp::AcpAdapter;
+use braid_core::config::AcpAgentConfig;
+use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext, TurnHandle};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalKind, InteractionMode, PermissionMode, UserMessage,
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_acp_agent.mjs")
+}
+
+fn ctx(dir: &Path, log: &Path) -> TurnContext {
+    TurnContext {
+        thread_id: "thread-test".to_owned(),
+        turn_id: "turn-test".to_owned(),
+        provider_session_id: None,
+        user_message: UserMessage {
+            text: "hello".to_owned(),
+            attachments: Vec::new(),
+        },
+        model: "acp-fake".to_owned(),
+        reasoning_effort: None,
+        permission_mode: PermissionMode::Supervised,
+        interaction_mode: InteractionMode::Normal,
+        cwd: dir.to_path_buf(),
+        env: vec![(
+            "FAKE_ACP_LOG".to_owned(),
+            log.to_string_lossy().into_owned(),
+        )],
+        resolved_attachments: vec![],
+    }
+}
+
+fn adapter() -> AcpAdapter {
+    AcpAdapter::new(
+        "acp-fake",
+        AcpAgentConfig {
+            agent_id: "fake-acp".to_owned(),
+            command: "node".to_owned(),
+            args: vec![fixture().to_string_lossy().into_owned()],
+        },
+    )
+}
+
+fn log_lines(path: &Path) -> Vec<Value> {
+    let content = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read log {}: {error}", path.display()));
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("bad log line {line}: {error}"))
+        })
+        .collect()
+}
+
+fn approved() -> ApprovalDecision {
+    ApprovalDecision {
+        outcome: braid_protocol::domain::ApprovalOutcome::Approved,
+        ..Default::default()
+    }
+}
+
+fn denied() -> ApprovalDecision {
+    ApprovalDecision {
+        outcome: braid_protocol::domain::ApprovalOutcome::Denied,
+        ..Default::default()
+    }
+}
+
+fn selected_option(path: &Path) -> String {
+    log_lines(path)
+        .into_iter()
+        .find_map(|entry| {
+            entry
+                .get("selected_option")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .expect("fake should log the selected permission option")
+}
+
+async fn turn_with(
+    acp: &AcpAdapter,
+    ctx: TurnContext,
+    decision: Option<ApprovalDecision>,
+) -> (TurnHandle, Vec<NormalizedAgentEvent>) {
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = acp.start_turn(ctx, tx).await.expect("start acp turn");
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            if let NormalizedAgentEvent::ApprovalRequested { request_id, .. } = &event
+                && let Some(decision) = &decision
+            {
+                acp.respond_approval(&handle, request_id, decision.clone())
+                    .await
+                    .expect("respond to acp approval");
+            }
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+                    | NormalizedAgentEvent::AuthRequired { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn should reach a terminal event before timeout");
+    (handle, events)
+}
+
+#[tokio::test]
+async fn acp_streams_text_reasoning_tools_and_permission() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("stream.log");
+    let acp = adapter();
+    assert_eq!(acp.provider_id(), "acp-fake");
+    let (_handle, events) = turn_with(&acp, ctx(dir.path(), &log), Some(approved())).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnStarted {
+                provider_session_id: Some(id)
+            } if id.as_str() == "acp-session-1"
+        )),
+        "TurnStarted with the created session is missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } if text.as_str() == "hello from acp"
+        )),
+        "streamed text chunk is missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ReasoningDelta { text } if text.as_str() == "thinking"
+        )),
+        "streamed reasoning chunk is missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id,
+                name,
+                ..
+            } if tool_call_id.as_str() == "tool-1" && name.as_str() == "bash"
+        )),
+        "tool start is missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id,
+                status,
+                ..
+            } if tool_call_id.as_str() == "tool-1" && matches!(status, braid_protocol::domain::ToolCallStatus::Completed)
+        )),
+        "tool completion is missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ApprovalRequested { kind, .. }
+                if matches!(kind, ApprovalKind::ToolApproval)
+        )),
+        "tool approval request is missing: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn should complete: {events:?}"
+    );
+    assert_eq!(selected_option(&log), "allow_once");
+}
+
+#[tokio::test]
+async fn acp_denies_permission_with_reject_option() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("deny.log");
+    let acp = adapter();
+    let (_handle, events) = turn_with(&acp, ctx(dir.path(), &log), Some(denied())).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "denied turn should still reach a terminal completion: {events:?}"
+    );
+    assert_eq!(selected_option(&log), "reject_once");
+}
+
+#[cfg(unix)]
+fn process_alive(pid: &str) -> bool {
+    Command::new("ps")
+        .args(["-p", pid])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_cancel_reaps_the_process_tree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("cancel.log");
+    let child_pid_file = dir.path().join("child.pid");
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_HOLD".to_owned(), "1".to_owned()));
+    turn_ctx.env.push((
+        "FAKE_ACP_CHILD_PID_FILE".to_owned(),
+        child_pid_file.to_string_lossy().into_owned(),
+    ));
+
+    let acp = adapter();
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = acp
+        .start_turn(turn_ctx, tx)
+        .await
+        .expect("start held acp turn");
+
+    let agent_pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if log.exists()
+                && let Some(pid) = log_lines(&log)
+                    .into_iter()
+                    .find_map(|entry| entry.get("pid").and_then(Value::as_u64))
+            {
+                return pid.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fake should log its pid");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if child_pid_file.exists()
+                && log_lines(&log)
+                    .iter()
+                    .any(|entry| entry.get("child_pid").is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fake should spawn and log its child");
+    let child_pid = std::fs::read_to_string(&child_pid_file)
+        .expect("child pid file")
+        .trim()
+        .to_owned();
+    assert!(process_alive(&agent_pid), "fake agent should be alive");
+    assert!(process_alive(&child_pid), "child should be alive");
+
+    acp.cancel(&handle).await.expect("cancel acp turn");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let cancelled = log_lines(&log)
+                .iter()
+                .any(|entry| entry.get("cancelled").and_then(Value::as_bool) == Some(true));
+            if cancelled || !process_alive(&agent_pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("fake should log cancellation or exit");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while process_alive(&child_pid) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the whole child process tree should be reaped within 5s");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(event, NormalizedAgentEvent::TurnCompleted { .. }),
+            "turn completed after cancel: {event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn acp_uses_no_cursor_extensions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("methods.log");
+    let acp = adapter();
+    let (_handle, events) = turn_with(&acp, ctx(dir.path(), &log), Some(approved())).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn should complete: {events:?}"
+    );
+    let methods: Vec<String> = log_lines(&log)
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("method")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        !methods.is_empty(),
+        "fake should have logged methods: {methods:?}"
+    );
+    assert!(
+        methods.iter().all(|method| !method.starts_with("cursor/")),
+        "cursor extension methods were invoked: {methods:?}"
+    );
+}
+
+// Behavior tests for the SHA-256 verified ACP registry tool installer.
+mod tool_installer {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::{Router, routing::get};
+    use braid_adapters::tools::{
+        InstalledTool, install_from_file, install_from_manifest, list, remove,
+    };
+    use sha2::{Digest, Sha256};
+    use tokio::task::JoinHandle;
+
+    const PAYLOAD: &[u8] = b"verified tool payload\n";
+
+    fn digest(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn tar_gz(entry: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.as_gnu_mut().expect("gnu header").name[..entry.len()]
+                .copy_from_slice(entry.as_bytes());
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            builder.append(&header, bytes).expect("append tar entry");
+            builder.finish().expect("finish tar archive");
+        }
+        encoder.finish().expect("finish gzip stream")
+    }
+
+    fn tar_gz_absolute(entry: &Path, bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_path_absolute(entry).expect("absolute tar entry");
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            builder
+                .append(&header, bytes)
+                .expect("append absolute entry");
+            builder.finish().expect("finish tar archive");
+        }
+        encoder.finish().expect("finish gzip stream")
+    }
+
+    #[cfg(unix)]
+    fn tar_gz_symlink(name: &str, target: &str) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_path(name).expect("symlink entry path");
+            header.set_link_name(target).expect("symlink target");
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append(&header, &[][..])
+                .expect("append symlink entry");
+            builder.finish().expect("finish tar archive");
+        }
+        encoder.finish().expect("finish gzip stream")
+    }
+
+    fn zip(entry: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        archive.start_file(entry, options).expect("start zip entry");
+        archive.write_all(bytes).expect("write zip entry");
+        archive.finish().expect("finish zip archive").into_inner()
+    }
+
+    fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write fixture");
+        path
+    }
+
+    fn manifest(id: &str, version: &str, url: &str, sha256: &str) -> String {
+        serde_json::json!({
+            "tools": [{
+                "id": id,
+                "version": version,
+                "url": url,
+                "sha256": sha256,
+            }]
+        })
+        .to_string()
+    }
+
+    fn tools_dir(root: &Path) -> PathBuf {
+        let path = root.join("tools");
+        std::fs::create_dir_all(&path).expect("create tools dir");
+        path
+    }
+
+    struct FixtureServer {
+        url: String,
+        manifest: Arc<Mutex<String>>,
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for FixtureServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl FixtureServer {
+        fn set_manifest(&self, body: String) {
+            *self.manifest.lock().expect("manifest lock") = body;
+        }
+    }
+
+    async fn start_fixture(archive: Vec<u8>) -> FixtureServer {
+        let manifest: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let manifest_route = Arc::clone(&manifest);
+        let archive = Arc::new(archive);
+        let archive_route = Arc::clone(&archive);
+        let app = Router::new()
+            .route(
+                "/manifest.json",
+                get(move || {
+                    let body = manifest_route.lock().expect("manifest lock").clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/archive.tar.gz",
+                get(move || {
+                    let body = archive_route.as_ref().clone();
+                    async move { body }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback fixture server");
+        let address = listener.local_addr().expect("fixture server address");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("fixture server should serve");
+        });
+        FixtureServer {
+            url: format!("http://{address}"),
+            manifest,
+            task,
+        }
+    }
+
+    async fn wait_ready(url: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if reqwest::get(format!("{url}/manifest.json")).await.is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fixture server should accept connections within 5s");
+    }
+
+    #[tokio::test]
+    async fn http_manifest_install_is_atomic_and_listed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = tar_gz("safe.txt", PAYLOAD);
+        let sha256 = digest(&archive);
+        let fixture = start_fixture(archive).await;
+        fixture.set_manifest(manifest(
+            "fake-tool",
+            "1.0.0",
+            &format!("{}/archive.tar.gz", fixture.url),
+            &sha256,
+        ));
+        wait_ready(&fixture.url).await;
+
+        let installed = install_from_manifest(
+            &format!("{}/manifest.json", fixture.url),
+            "fake-tool",
+            &target,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("http manifest install should succeed"));
+        assert_eq!(installed.id, "fake-tool");
+        assert_eq!(installed.version, "1.0.0");
+        assert_eq!(installed.path, target.join("fake-tool"));
+        assert_eq!(
+            std::fs::read(target.join("fake-tool").join("safe.txt")).expect("installed file"),
+            PAYLOAD
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(&target)
+            .expect("read tools dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(entries, vec!["fake-tool".to_owned()], "staging residue");
+
+        let listed = list(&target).unwrap_or_else(|_| panic!("list should succeed"));
+        assert!(
+            listed.iter().any(|tool: &InstalledTool| {
+                tool.id == "fake-tool"
+                    && tool.version == "1.0.0"
+                    && tool.path == target.join("fake-tool")
+            }),
+            "installed tool missing from list"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_archive_install_and_remove() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = zip("local.txt", PAYLOAD);
+        let sha256 = digest(&archive);
+        let file = write_file(root.path(), "fake-tool.zip", &archive);
+        let installed = install_from_file(&file, &sha256, "fake-tool-zip", &target)
+            .await
+            .unwrap_or_else(|_| panic!("local archive install should succeed"));
+        assert_eq!(installed.id, "fake-tool-zip");
+        assert_eq!(installed.path, target.join("fake-tool-zip"));
+        assert_eq!(
+            std::fs::read(target.join("fake-tool-zip").join("local.txt")).expect("installed file"),
+            PAYLOAD
+        );
+        assert!(
+            list(&target)
+                .unwrap_or_else(|_| panic!("list should succeed"))
+                .iter()
+                .any(|tool| tool.id == "fake-tool-zip"),
+            "installed tool missing from list"
+        );
+        remove(&target, "fake-tool-zip").unwrap_or_else(|_| panic!("remove should succeed"));
+        assert!(
+            !target.join("fake-tool-zip").exists(),
+            "removed directory should be gone"
+        );
+        assert!(
+            list(&target)
+                .unwrap_or_else(|_| panic!("list after remove should succeed"))
+                .iter()
+                .all(|tool| tool.id != "fake-tool-zip"),
+            "removed tool still listed"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_manifest_install_from_file_url() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = zip("local.txt", PAYLOAD);
+        let sha256 = digest(&archive);
+        let archive_path = write_file(root.path(), "file-tool.zip", &archive);
+        let manifest_path = write_file(
+            root.path(),
+            "manifest.json",
+            manifest(
+                "file-tool",
+                "2.0.0",
+                &format!("file://{}", archive_path.display()),
+                &sha256,
+            )
+            .as_bytes(),
+        );
+        let installed = install_from_manifest(
+            &format!("file://{}", manifest_path.display()),
+            "file-tool",
+            &target,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("file manifest install should succeed"));
+        assert_eq!(installed.id, "file-tool");
+        assert_eq!(installed.version, "2.0.0");
+        assert_eq!(
+            std::fs::read(target.join("file-tool").join("local.txt")).expect("installed file"),
+            PAYLOAD
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_and_mismatched_digests_leave_no_residue() {
+        let archive = zip("local.txt", PAYLOAD);
+        let valid = digest(&archive);
+        let cases = [
+            ("uppercase", format!("A{}", &valid[1..])),
+            ("short", valid[..63].to_owned()),
+            ("non_hex", format!("{}z", "0".repeat(63))),
+            ("mismatched", digest(b"other payload")),
+        ];
+        for (case, sha256) in cases {
+            let root = tempfile::tempdir().expect("tempdir");
+            let target = tools_dir(root.path());
+            let file = write_file(root.path(), "reject.zip", &archive);
+            let id = format!("reject-{case}");
+            assert!(
+                install_from_file(&file, &sha256, &id, &target)
+                    .await
+                    .is_err(),
+                "{case} digest should be rejected"
+            );
+            assert!(
+                !target.join(&id).exists(),
+                "{case} digest left a destination directory"
+            );
+            assert!(
+                list(&target)
+                    .unwrap_or_else(|_| panic!("list should succeed"))
+                    .is_empty(),
+                "{case} digest left a listed tool"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tar_traversal_entry_is_rejected() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = tar_gz("../escape.txt", PAYLOAD);
+        let file = write_file(root.path(), "traversal.tar.gz", &archive);
+        assert!(
+            install_from_file(&file, &digest(&archive), "tar-traversal", &target)
+                .await
+                .is_err(),
+            "tar traversal entry should be rejected"
+        );
+        assert!(
+            !target.join("tar-traversal").exists(),
+            "no destination directory should remain"
+        );
+        assert!(
+            !target.join("escape.txt").exists(),
+            "no escape file should appear"
+        );
+    }
+
+    #[tokio::test]
+    async fn tar_absolute_entry_is_rejected() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let absolute = root.path().join("absolute-escape.txt");
+        let archive = tar_gz_absolute(&absolute, PAYLOAD);
+        let file = write_file(root.path(), "absolute.tar.gz", &archive);
+        assert!(
+            install_from_file(&file, &digest(&archive), "tar-absolute", &target)
+                .await
+                .is_err(),
+            "absolute tar entry should be rejected"
+        );
+        assert!(
+            !target.join("tar-absolute").exists(),
+            "no destination directory should remain"
+        );
+        assert!(!absolute.exists(), "no file at the absolute entry target");
+    }
+
+    #[tokio::test]
+    async fn zip_traversal_entry_is_rejected() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = zip("../escape.txt", PAYLOAD);
+        let file = write_file(root.path(), "traversal.zip", &archive);
+        assert!(
+            install_from_file(&file, &digest(&archive), "zip-traversal", &target)
+                .await
+                .is_err(),
+            "zip traversal entry should be rejected"
+        );
+        assert!(
+            !target.join("zip-traversal").exists(),
+            "no destination directory should remain"
+        );
+        assert!(
+            !target.join("escape.txt").exists(),
+            "no escape file should appear"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escaping_tar_symlink_is_rejected() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = tools_dir(root.path());
+        let archive = tar_gz_symlink("escape-link", "../outside-target");
+        let file = write_file(root.path(), "symlink.tar.gz", &archive);
+        assert!(
+            install_from_file(&file, &digest(&archive), "tar-symlink", &target)
+                .await
+                .is_err(),
+            "escaping tar symlink should be rejected"
+        );
+        assert!(
+            !target.join("tar-symlink").exists(),
+            "no destination directory should remain"
+        );
+        assert!(
+            !target.join("outside-target").exists(),
+            "no escape target should appear"
+        );
+    }
+}

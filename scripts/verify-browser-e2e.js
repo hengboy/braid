@@ -5,10 +5,13 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,6 +32,7 @@ function check(condition, message) {
 
 function parseArgs(argv) {
   let screenshotDir = process.env.BRAID_E2E_SCREENSHOT_DIR ?? null;
+  let legacy = process.env.BRAID_E2E_LEGACY === "1";
   for (let i = 2; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--screenshot-dir") {
@@ -36,12 +40,14 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg.startsWith("--screenshot-dir=")) {
       screenshotDir = arg.slice("--screenshot-dir=".length);
+    } else if (arg === "--legacy") {
+      legacy = true;
     }
   }
   if (!screenshotDir) {
     screenshotDir = path.join(process.cwd(), "screenshots");
   }
-  return { screenshotDir };
+  return { screenshotDir, legacy };
 }
 
 function findChromeExecutable() {
@@ -205,6 +211,1240 @@ function createE2ePlainDir() {
   writeFileSync(path.join(root, "notes.txt"), "plain directory\n");
   return root;
 }
+
+/**
+ * Builds the deterministic provider shim shared by every profile. A per-run
+ * control file switches the fake codex mode, including the delayed approval
+ * variant the live-status and cross-host scenarios observe.
+ */
+function createFakeCliEnvironment(repoRoot, useLiveCli) {
+  if (useLiveCli) {
+    return {
+      childPath: process.env.PATH ?? "",
+      codexModeFile: null,
+      setCodexMode: () => {},
+    };
+  }
+  const fakeCodexScript = path.join(
+    repoRoot,
+    "crates",
+    "braid-adapters",
+    "tests",
+    "fixtures",
+    "fake_codex_app_server.mjs",
+  );
+  if (!existsSync(fakeCodexScript)) {
+    fail(`Missing fake codex app-server fixture: ${fakeCodexScript}`);
+  }
+  const binDir = mkdtempSync(path.join(tmpdir(), "braid-e2e-bin-"));
+  const controlDir = mkdtempSync(path.join(tmpdir(), "braid-e2e-control-"));
+  const codexModeFile = path.join(controlDir, "codex-mode");
+  writeFileSync(codexModeFile, "fast");
+  const codex = JSON.stringify(fakeCodexScript);
+  // A delayed copy of the fixture widens the Working window so the live
+  // status badge can be observed deterministically; it is never written into
+  // the worktree.
+  const delayedCodex = path.join(binDir, "fake_codex_delayed.mjs");
+  const delayedSource = readFileSync(fakeCodexScript, "utf8")
+    .replace(
+      "function handleTurnStart(id) {",
+      "async function handleTurnStart(id) {",
+    )
+    .replace(
+      '  if (env.FAKE_CODEX_APPROVAL === "1") {',
+      '  if (env.FAKE_CODEX_APPROVAL === "1") {\n    await new Promise((resolve) => setTimeout(resolve, 700));',
+    );
+  writeFileSync(delayedCodex, delayedSource);
+  const delayed = JSON.stringify(delayedCodex);
+  const mode = JSON.stringify(codexModeFile);
+  const shimLines = [
+    "#!/bin/sh",
+    `MODE=$(cat ${mode} 2>/dev/null || echo fast)`,
+    'case " $*" in',
+    `  *"--version"*|*"login"*) exec node ${codex} "$@" ;;`,
+    "esac",
+    'case "$MODE" in',
+    `  approval) export FAKE_CODEX_APPROVAL=1; exec node ${delayed} "$@" ;;`,
+    `  slow-approval) sleep 0.4; export FAKE_CODEX_APPROVAL=1; exec node ${delayed} "$@" ;;`,
+    `  slow) sleep 0.4; exec node ${codex} "$@" ;;`,
+    `  auth) export FAKE_CODEX_AUTH_ERROR=1; exec node ${codex} "$@" ;;`,
+    `  *) exec node ${codex} "$@" ;;`,
+    "esac",
+  ];
+  writeFileSync(path.join(binDir, "codex"), `${shimLines.join("\n")}\n`, {
+    mode: 0o755,
+  });
+  const fakeClaudeScript = path.join(
+    repoRoot,
+    "crates",
+    "braid-adapters",
+    "tests",
+    "fixtures",
+    "fake_claude_cli.mjs",
+  );
+  if (existsSync(fakeClaudeScript)) {
+    writeFileSync(
+      path.join(binDir, "claude"),
+      `#!/bin/sh\nexec node ${JSON.stringify(fakeClaudeScript)} "$@"\n`,
+      { mode: 0o755 },
+    );
+  }
+  return {
+    childPath: `${binDir}:${process.env.PATH ?? ""}`,
+    codexModeFile,
+    setCodexMode: (value) => writeFileSync(codexModeFile, value),
+  };
+}
+/** Isolated `~/.braid` data directory for one host of any profile. */
+function createIsolatedHome(name, configText) {
+  const home = mkdtempSync(path.join(tmpdir(), `braid-e2e-${name}-`));
+  const dataDir = path.join(home, ".braid");
+  mkdirSync(dataDir, { recursive: true });
+  if (configText !== undefined) {
+    writeFileSync(path.join(dataDir, "config.toml"), configText);
+  }
+  return home;
+}
+
+/**
+ * Copies the compiled CLI into a directory without `dist/`, so the embedded web
+ * client is the only SPA the host can serve.
+ */
+function stageBinary(binary, name) {
+  const stageDir = mkdtempSync(path.join(tmpdir(), `braid-e2e-${name}-stage-`));
+  const staged = path.join(stageDir, "braid");
+  copyFileSync(binary, staged);
+  chmodSync(staged, 0o755);
+  return { stageDir, staged };
+}
+
+/** Starts a `braid serve` child and exposes its banner once both lines arrive. */
+function startServe(binary, args, options) {
+  const lines = [];
+  const proc = spawn(binary, args, {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const record = (chunk, prefix) => {
+    const text = String(chunk);
+    for (const line of text.split(/\r?\n/)) {
+      if (line.length > 0) lines.push(prefix ? `[${prefix}] ${line}` : line);
+    }
+    process.stdout.write(`${prefix ? `[braid serve ${prefix}] ` : ""}${text}`);
+  };
+  proc.stdout.on("data", (chunk) => record(chunk));
+  proc.stderr.on("data", (chunk) => record(chunk, "stderr"));
+  let exitCode = null;
+  proc.on("exit", (code) => {
+    exitCode = code;
+  });
+  const ready = (timeout = DEFAULT_TIMEOUT) =>
+    waitForServeReady(proc, lines, timeout);
+  return {
+    proc,
+    lines,
+    ready,
+    get exitCode() {
+      return exitCode;
+    },
+    async stop({ force = false } = {}) {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill(force ? "SIGKILL" : "SIGTERM");
+        if (!force) {
+          const deadline = Date.now() + 10_000;
+          while (proc.exitCode === null && Date.now() < deadline) {
+            await delay(100);
+          }
+        }
+        if (proc.exitCode === null && proc.signalCode === null) {
+          proc.kill("SIGKILL");
+          await delay(200);
+        } else if (force) {
+          await delay(200);
+        }
+      }
+    },
+  };
+}
+
+/** Mints one pairing code through `braid pair` for the host's data directory. */
+function mintPairingCode(binary, home) {
+  const result = spawnSync(binary, ["pair"], {
+    env: { ...process.env, HOME: home },
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  if (result.status !== 0) {
+    fail(
+      `braid pair failed with code ${result.status}: ${result.stderr || result.stdout}`,
+    );
+  }
+  const match = /pairing code: (\S+)/.exec(result.stdout);
+  if (!match) {
+    fail(`braid pair did not print a pairing code: ${result.stdout}`);
+  }
+  return match[1];
+}
+
+/** Redeems a one-time pairing code for a device token held by the harness. */
+async function redeemPairingCode(baseUrl, pairingCode, deviceName) {
+  const response = await fetch(`${baseUrl}/api/auth/pair`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      pairing_code: pairingCode,
+      device_name: deviceName,
+    }),
+  });
+  if (!response.ok) {
+    fail(`pairing redemption failed: HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+/** One authenticated JSON call issued by the harness itself, not the browser. */
+async function harnessJson(baseUrl, token, method, urlPath, body) {
+  const headers = { "content-type": "application/json" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const response = await fetch(`${baseUrl}${urlPath}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    fail(`${method} ${urlPath} failed: HTTP ${response.status}`);
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+/** Picks a still-free loopback port so a host can be restarted on the same URL. */
+async function freeLoopbackPort() {
+  const { createServer } = await import("node:net");
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.unref();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      server.close(() => {
+        if (port === 0) reject(new Error("no free loopback port"));
+        else resolve(port);
+      });
+    });
+  });
+}
+
+/**
+ * Sends one authenticated RPC over a fresh socket and resolves its result.
+ * Used by the harness for actions no open page can perform (a host that is not
+ * the active one).
+ */
+function harnessRpc(wsUrl, token, method, params, timeout = 20_000) {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(wsUrl, ["braid.v1", `auth.${token}`]);
+    const timer = setTimeout(() => {
+      socket.close();
+      reject(new Error(`harness RPC ${method} timed out`));
+    }, timeout);
+    socket.onopen = () => {
+      socket.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "session.hello",
+          params: {
+            client_name: "e2e-harness",
+            protocol_version: 1,
+            min_compatible_protocol: 1,
+          },
+        }),
+      );
+    };
+    socket.onmessage = (event) => {
+      const frame = JSON.parse(String(event.data));
+      if (frame.id === 1 && frame.result) {
+        socket.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }));
+      } else if (frame.id === 2) {
+        clearTimeout(timer);
+        socket.close();
+        if (frame.error) reject(new Error(frame.error.message));
+        else resolve(frame.result);
+      }
+    };
+    socket.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error(`harness RPC ${method} socket error`));
+    };
+  });
+}
+
+/** Pairs the visible browser context through the pairing dialog. */
+async function pairThroughUi(page, pairingCode) {
+  const pairingInput = page.locator("#pairing-code");
+  await pairingInput.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await pairingInput.fill(pairingCode);
+  await page.getByRole("button", { name: "Pair" }).click();
+  await page.waitForFunction(() => !document.querySelector("#pairing-code"), {
+    timeout: DEFAULT_TIMEOUT,
+  });
+}
+
+/** Asserts neither web storage area holds a token-like value. */
+async function assertNoBrowserToken(page) {
+  const storageSnapshot = await page.evaluate(() => {
+    const result = { localStorage: {}, sessionStorage: {} };
+    for (const [store, target] of [
+      [window.localStorage, result.localStorage],
+      [window.sessionStorage, result.sessionStorage],
+    ]) {
+      for (let index = 0; index < store.length; index += 1) {
+        const key = store.key(index);
+        if (key !== null) target[key] = store.getItem(key);
+      }
+    }
+    return result;
+  });
+  const tokenLikePattern = /[A-Za-z0-9_-]{64,}/;
+  const hex64Pattern = /^[0-9a-fA-F]{64}$/;
+  for (const [storeName, store] of [
+    ["localStorage", storageSnapshot.localStorage],
+    ["sessionStorage", storageSnapshot.sessionStorage],
+  ]) {
+    for (const [key, value] of Object.entries(store)) {
+      const strVal = String(value ?? "");
+      check(
+        !hex64Pattern.test(strVal) && !tokenLikePattern.test(strVal),
+        `${storeName} contains token-like value under "${key}".`,
+      );
+    }
+  }
+}
+
+/** Switches the desktop multi-host switcher to the row carrying `name`. */
+async function selectHost(page, name) {
+  const row = page
+    .locator('section[data-testid="host-switcher"] li')
+    .filter({ hasText: name })
+    .first();
+  await row.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await row.locator("button").first().click();
+  await page.waitForFunction(
+    (wanted) => {
+      const header = document.querySelector("header");
+      return header?.textContent?.includes(wanted) === true;
+    },
+    name,
+    { timeout: DEFAULT_TIMEOUT },
+  );
+}
+
+/** Waits for one host row of the switcher to report `status`. */
+async function waitForHostStatus(
+  page,
+  name,
+  status,
+  timeout = DEFAULT_TIMEOUT,
+) {
+  await page.waitForFunction(
+    ({ hostName, wanted }) =>
+      Array.from(
+        document.querySelectorAll('section[data-testid="host-switcher"] li'),
+      ).some(
+        (row) =>
+          row.textContent?.includes(hostName) === true &&
+          row.textContent?.includes(wanted) === true,
+      ),
+    { hostName: name, wanted: status },
+    { timeout },
+  );
+}
+
+/** Reads the latest tray badge value the injected Tauri bridge recorded. */
+async function trayBadge(page) {
+  return page.evaluate(() => {
+    const calls = window.__trayCalls ?? [];
+    return calls.length === 0 ? undefined : calls[calls.length - 1];
+  });
+}
+
+async function waitForTrayBadge(page, predicate, description, timeout) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const badge = await trayBadge(page);
+    if (predicate(badge)) return badge;
+    await delay(100);
+  }
+  fail(`Timed out waiting for tray badge: ${description}`);
+}
+
+/**
+ * Measures one `approval_respond` round trip at the raw WebSocket frame
+ * boundary of the page's own origin.
+ */
+async function measuredApprovalRoundTrip(page, timeout = 20_000) {
+  return page.evaluate(
+    (limit) =>
+      new Promise((resolve, reject) => {
+        const scheme = location.protocol === "https:" ? "wss" : "ws";
+        const socket = new WebSocket(`${scheme}://${location.host}/ws/rpc`, [
+          "braid.v1",
+        ]);
+        const timer = setTimeout(() => {
+          socket.close();
+          reject(new Error("approval_respond round trip timed out"));
+        }, limit);
+        let startedAt = 0;
+        let answered = false;
+        const answer = (approval) => {
+          if (answered) return;
+          answered = true;
+          startedAt = performance.now();
+          socket.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 3,
+              method: "approval_respond",
+              params: {
+                thread_id: approval.thread_id,
+                approval_id: approval.approval_id,
+                decision: {
+                  outcome: "approved",
+                  modified_input: null,
+                  answer: null,
+                },
+              },
+            }),
+          );
+        };
+        socket.onopen = () =>
+          socket.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "session.hello",
+              params: {
+                client_name: "e2e-mobile-timing",
+                protocol_version: 1,
+                min_compatible_protocol: 1,
+              },
+            }),
+          );
+        socket.onmessage = (event) => {
+          const frame = JSON.parse(event.data);
+          if (frame.id === 1 && frame.result) {
+            socket.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: "global_subscribe",
+                params: {},
+              }),
+            );
+          } else if (frame.id === 2 && frame.result) {
+            const pending = (frame.result.pending_approvals ?? []).filter(
+              (approval) => approval.status === "pending",
+            );
+            if (pending.length > 0) answer(pending[0]);
+          } else if (
+            frame.method === "braid.event" &&
+            frame.event?.type === "approval_requested"
+          ) {
+            answer(frame.event.approval);
+          } else if (frame.id === 3) {
+            clearTimeout(timer);
+            socket.close();
+            if (frame.error) {
+              reject(new Error(frame.error.message));
+            } else {
+              resolve({
+                ms: performance.now() - startedAt,
+                result: frame.result,
+              });
+            }
+          }
+        };
+        socket.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error("approval timing socket error"));
+        };
+      }),
+    timeout,
+  );
+}
+
+/**
+ * Counts pending approvals from a fresh raw global snapshot on the page origin.
+ */
+async function rawPendingApprovalCount(page, timeout = 20_000) {
+  return page.evaluate(
+    (limit) =>
+      new Promise((resolve, reject) => {
+        const scheme = location.protocol === "https:" ? "wss" : "ws";
+        const socket = new WebSocket(`${scheme}://${location.host}/ws/rpc`, [
+          "braid.v1",
+        ]);
+        const timer = setTimeout(() => {
+          socket.close();
+          reject(new Error("global snapshot timed out"));
+        }, limit);
+        socket.onopen = () =>
+          socket.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "session.hello",
+              params: {
+                client_name: "e2e-snapshot",
+                protocol_version: 1,
+                min_compatible_protocol: 1,
+              },
+            }),
+          );
+        socket.onmessage = (event) => {
+          const frame = JSON.parse(event.data);
+          if (frame.id === 1 && frame.result) {
+            socket.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: "global_subscribe",
+                params: {},
+              }),
+            );
+          } else if (frame.id === 2) {
+            clearTimeout(timer);
+            socket.close();
+            if (frame.error) reject(new Error(frame.error.message));
+            else {
+              resolve(
+                (frame.result.pending_approvals ?? []).filter(
+                  (approval) => approval.status === "pending",
+                ).length,
+              );
+            }
+          }
+        };
+        socket.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error("global snapshot socket error"));
+        };
+      }),
+    timeout,
+  );
+}
+
+/** Opens Host settings and lists the paired devices through the UI. */
+async function openDeviceSettings(page) {
+  await page.getByRole("button", { name: "Settings" }).click();
+  const dialog = page.getByRole("dialog", { name: "Device settings" });
+  await dialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  return dialog;
+}
+
+/** Waits until one directory listing shows the named entry. */
+async function navigateRemoteDirectory(page, name) {
+  const entry = page
+    .locator('section[aria-label="Remote directories"] li button')
+    .filter({ hasText: name })
+    .first();
+  await entry.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await entry.click();
+}
+
+/** Creates a project through the remote directory browser under an allowed root. */
+async function createProjectViaRemoteBrowser(page, home, rootPath) {
+  await page.getByRole("button", { name: "Browse" }).click();
+  const browserSection = page.locator(
+    'section[aria-label="Remote directories"]',
+  );
+  await browserSection.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  // With one configured root the sandbox lists that root directly; with several
+  // it lists a virtual root whose entries are the roots themselves.
+  const rootEntry = page
+    .locator('section[aria-label="Remote directories"] li button')
+    .filter({ hasText: path.basename(home) })
+    .first();
+  if ((await rootEntry.count()) > 0) {
+    await rootEntry.click();
+  }
+  for (const segment of path
+    .relative(home, rootPath)
+    .split(path.sep)
+    .filter(Boolean)) {
+    await navigateRemoteDirectory(page, segment);
+  }
+  await page.getByRole("button", { name: "Select this folder" }).click();
+  const selected = await page.locator("#root-path").inputValue();
+  check(
+    selected === realpathSync(rootPath),
+    `Directory browser selected the wrong path: ${selected}`,
+  );
+}
+
+/** Full path of the most recently written diagnostics download. */
+async function readDownload(download) {
+  const failure = await download.failure();
+  check(failure === null, `Download failed: ${failure}`);
+  const filePath = await download.path();
+  check(filePath !== null, "Download produced no local file.");
+  return readFileSync(filePath, "utf8");
+}
+
+/**
+ * Pure-browser profile: one same-origin remote-headless host serving the
+ * embedded client from a copied binary, paired through the UI. No desktop
+ * bridge and no federated registry participate.
+ */
+async function runPureBrowserProfile({
+  repoRoot,
+  screenshotDir,
+  chromeExecutable,
+  braidBin,
+}) {
+  console.log("E2E profile: pure-browser (embedded single binary)");
+  const { childPath, setCodexMode } = createFakeCliEnvironment(repoRoot, false);
+  const home = createIsolatedHome("browser-home");
+  const workRoot = path.join(home, "projects", "demo");
+  mkdirSync(workRoot, { recursive: true });
+  writeFileSync(path.join(workRoot, "notes.txt"), "browser profile\n");
+
+  const { stageDir, staged } = stageBinary(braidBin, "browser");
+  const serve = startServe(
+    staged,
+    ["serve", "--bind", "127.0.0.1:0", "--pair"],
+    {
+      cwd: stageDir,
+      env: { ...process.env, HOME: home, PATH: childPath },
+    },
+  );
+  let browser = null;
+  try {
+    const { address, code } = await serve.ready();
+    const baseUrl = `http://${address}`;
+    browser = await chromium.launch({
+      executablePath: chromeExecutable,
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      acceptDownloads: true,
+    });
+    const page = await context.newPage();
+    const pageErrors = [];
+    const registryCalls = [];
+    const pairResponses = [];
+    page.on("pageerror", (error) => {
+      pageErrors.push(String(error?.message ? error.message : error));
+    });
+    page.on("request", (request) => {
+      const pathname = new URL(request.url()).pathname;
+      if (pathname.startsWith("/api/hosts")) registryCalls.push(pathname);
+    });
+    page.on("response", async (response) => {
+      if (
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/api/auth/pair"
+      ) {
+        try {
+          pairResponses.push(await response.json());
+        } catch {
+          // A navigation race leaves the body unavailable; the UI assertion covers pairing.
+        }
+      }
+    });
+
+    // ---------------------------------------------------------- embedded SPA
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    const entry = await page.request.get(baseUrl);
+    check(entry.status() === 200, "Embedded entry must answer 200.");
+    check(
+      (entry.headers()["content-type"] ?? "").startsWith("text/html"),
+      "Embedded entry must be text/html.",
+    );
+    const fallback = await page.request.get(`${baseUrl}/projects/demo`);
+    check(fallback.status() === 200, "SPA fallback must answer 200.");
+    check(
+      (fallback.headers()["content-type"] ?? "").startsWith("text/html"),
+      "SPA fallback must be text/html.",
+    );
+    check(!existsSync(path.join(stageDir, "dist")), "Stage has a dist/.");
+    await page.locator("#root").waitFor({ state: "visible" });
+    await page.locator("#pairing-code").waitFor({ state: "visible" });
+    await screenshot(page, screenshotDir, "p1-pairing");
+
+    // ---------------------------------------------------------- same-origin pair
+    await pairThroughUi(page, code);
+    const cookies = await context.cookies();
+    const sessionCookie = cookies.find(
+      (cookie) => cookie.name === "braid_session",
+    );
+    check(sessionCookie, "Expected a braid_session cookie after pairing.");
+    check(sessionCookie.httpOnly === true, "Session cookie must be HttpOnly.");
+    await assertNoBrowserToken(page);
+    check(
+      (await page.locator('[data-testid="host-switcher"]').count()) === 0,
+      "A same-origin browser must not render the multi-host switcher.",
+    );
+    await waitForBodyText(page, "Projects");
+    const headerText = await page.locator("header").textContent();
+    check(
+      headerText?.includes("Remote") === true,
+      "The paired browser host must identify itself as a remote host.",
+    );
+    check(
+      registryCalls.length === 0,
+      `Browser mode called the federation registry: ${registryCalls.join(", ")}`,
+    );
+    console.log("PASS pure-browser-embedded-spa-single-host-no-token-storage");
+
+    // ---------------------------------------------------------- remote directory
+    await createProjectViaRemoteBrowser(page, home, workRoot);
+    await page.locator("#project-name").fill("Browser Project");
+    await page.getByRole("button", { name: "Create Project" }).click();
+    await page
+      .getByRole("button", { name: "Browser Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const projects = await apiJson(page, "/api/projects");
+    const list = Array.isArray(projects) ? projects : projects.projects;
+    const created = list.find((project) => project.name === "Browser Project");
+    check(created, "The remotely browsed project was not persisted.");
+    check(
+      created.root_path === realpathSync(workRoot),
+      `Project root ${created.root_path} differs from the browsed ${realpathSync(workRoot)}.`,
+    );
+    await screenshot(page, screenshotDir, "p2-remote-directory-browser");
+    console.log("PASS pure-browser-remote-directory-project");
+
+    // ---------------------------------------------------------- device revocation
+    const browserToken = pairResponses[0]?.token;
+    check(browserToken, "The UI pairing response carried no token.");
+    const secondCode = mintPairingCode(staged, home);
+    const second = await redeemPairingCode(
+      baseUrl,
+      secondCode,
+      "second-device",
+    );
+    check(
+      second.token && second.token !== browserToken,
+      "Second device failed.",
+    );
+    const dialog = await openDeviceSettings(page);
+    await dialog
+      .getByRole("listitem")
+      .filter({ hasText: "second-device" })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await dialog.getByRole("button", { name: "Revoke second-device" }).click();
+    const deadline = Date.now() + DEFAULT_TIMEOUT;
+    let revoked = null;
+    while (Date.now() < deadline) {
+      const tokens = await apiJson(page, "/api/auth/tokens");
+      const rows = Array.isArray(tokens) ? tokens : tokens.tokens;
+      revoked = rows.find((row) => row.token_id === second.token_id);
+      if (revoked?.revoked_at) break;
+      await delay(200);
+    }
+    check(
+      revoked?.revoked_at,
+      "Settings revocation did not reach /api/auth/tokens.",
+    );
+    await dialog
+      .getByRole("listitem")
+      .filter({ hasText: "second-device" })
+      .filter({ hasText: "Revoked" })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "p3-device-revocation");
+
+    // ---------------------------------------------------------- diagnostics
+    const [download] = await Promise.all([
+      page.waitForEvent("download", { timeout: DEFAULT_TIMEOUT }),
+      dialog.getByRole("button", { name: "Export diagnostics" }).click(),
+    ]);
+    check(
+      download.suggestedFilename() === "braid-diagnostics.json",
+      `Unexpected diagnostics filename: ${download.suggestedFilename()}`,
+    );
+    const diagnosticsText = await readDownload(download);
+    const bundle = JSON.parse(diagnosticsText);
+    check(
+      typeof bundle.generated_at === "number" &&
+        typeof bundle.config_toml === "string" &&
+        typeof bundle.log_tail === "string" &&
+        typeof bundle.runtime?.thread_count === "number",
+      "Diagnostics bundle is missing its redacted sections.",
+    );
+    for (const secret of [browserToken, second.token, sessionCookie.value]) {
+      check(
+        !diagnosticsText.includes(secret),
+        "Diagnostics leaked a live credential.",
+      );
+    }
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await screenshot(page, screenshotDir, "p4-redacted-diagnostics");
+    console.log("PASS pure-browser-revocation-and-redacted-diagnostics");
+
+    // ---------------------------------------------------------- mobile approval
+    const mobileContext = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      acceptDownloads: true,
+    });
+    const mobile = await mobileContext.newPage();
+    const mobileErrors = [];
+    mobile.on("pageerror", (error) => {
+      mobileErrors.push(String(error?.message ? error.message : error));
+    });
+    const mobileCode = mintPairingCode(staged, home);
+    await mobile.goto(baseUrl, { waitUntil: "networkidle" });
+    await pairThroughUi(mobile, mobileCode);
+    await mobile.locator("#project-name").fill("Mobile Project");
+    await mobile.locator("#root-path").fill(home);
+    await mobile.getByRole("button", { name: "Create Project" }).click();
+    await mobile
+      .getByRole("button", { name: "Mobile Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await createThreadThroughUi(mobile, "main");
+    // The host advertises OpenCode first; the deterministic approval turn runs
+    // against the fake codex shim instead.
+    await mobile.locator("#composer-provider").click();
+    await mobile.getByRole("option", { name: "Codex", exact: true }).click();
+    setCodexMode("approval");
+    await submitViaForm(mobile, "mobile approval round trip");
+    await screenshot(mobile, screenshotDir, "p5-mobile-working");
+    const measured = await measuredApprovalRoundTrip(mobile);
+    check(
+      typeof measured.ms === "number" && measured.ms < 200,
+      `approval_respond round trip took ${measured.ms} ms (limit 200 ms).`,
+    );
+    check(
+      (await rawPendingApprovalCount(mobile)) === 0,
+      "The mobile approval was not resolved by approval_respond.",
+    );
+    await screenshot(mobile, screenshotDir, "p5-mobile-approval-resolved");
+    setCodexMode("fast");
+    check(
+      mobileErrors.length === 0,
+      `Mobile page errors: ${mobileErrors.join("\n")}`,
+    );
+    await mobileContext.close();
+    console.log(
+      `PASS pure-browser-mobile-390x844-pair-and-approval-round-trip-${Math.round(measured.ms)}ms`,
+    );
+
+    check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
+    await context.close();
+    await browser.close();
+    browser = null;
+    console.log("E2E profile PASS: pure-browser");
+  } catch (error) {
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {
+        // ignore
+      }
+    }
+    fail(`pure-browser profile failed: ${error?.message ?? error}`);
+  } finally {
+    await serve.stop();
+  }
+}
+
+/**
+ * Desktop-bridge profile: one local embedded host administering two remote
+ * headless hosts, driven through the real workbench with an injected Tauri IPC
+ * bridge. The local page is the browser origin for every remote connection.
+ */
+async function runDesktopBridgeProfile({
+  repoRoot,
+  screenshotDir,
+  chromeExecutable,
+  braidBin,
+}) {
+  console.log("E2E profile: desktop-bridge multi-host");
+  const { childPath, setCodexMode } = createFakeCliEnvironment(repoRoot, false);
+  const localHome = createIsolatedHome(
+    "desktop-local",
+    'display_name = "Local Workbench"\n',
+  );
+  const remote1Home = createIsolatedHome("desktop-remote1");
+  const remote2Home = createIsolatedHome("desktop-remote2");
+  const remote1Port = await freeLoopbackPort();
+  const remote2Port = await freeLoopbackPort();
+
+  const baseEnv = { ...process.env, PATH: childPath };
+  const localServe = startServe(
+    braidBin,
+    ["serve", "--bind", "127.0.0.1:0", "--local-embedded", "--pair"],
+    { cwd: repoRoot, env: { ...baseEnv, HOME: localHome } },
+  );
+  let remote1Serve = null;
+  let remote2Serve = null;
+  let browser = null;
+  try {
+    const local = await localServe.ready();
+    const localBase = `http://${local.address}`;
+    const localWww = `ws://${local.address}/ws/rpc`;
+    const localToken = (
+      await redeemPairingCode(localBase, local.code, "e2e-local-session")
+    ).token;
+    const health = await harnessJson(localBase, null, "GET", "/api/health");
+    check(health.host_id, "The local host reported no identity.");
+
+    const remoteConfig = (name) =>
+      `display_name = "${name}"\nallowed_origins = ["${localBase}"]\n`;
+    writeFileSync(
+      path.join(remote1Home, ".braid", "config.toml"),
+      remoteConfig("Remote One"),
+    );
+    writeFileSync(
+      path.join(remote2Home, ".braid", "config.toml"),
+      remoteConfig("Remote Two"),
+    );
+    remote1Serve = startServe(
+      braidBin,
+      ["serve", "--bind", `127.0.0.1:${remote1Port}`, "--pair"],
+      { cwd: repoRoot, env: { ...baseEnv, HOME: remote1Home } },
+    );
+    remote2Serve = startServe(
+      braidBin,
+      ["serve", "--bind", `127.0.0.1:${remote2Port}`, "--pair"],
+      { cwd: repoRoot, env: { ...baseEnv, HOME: remote2Home } },
+    );
+    const remote1 = await remote1Serve.ready();
+    const remote2 = await remote2Serve.ready();
+    const remote1Base = `http://${remote1.address}`;
+    const remote2Base = `http://${remote2.address}`;
+
+    const registered1 = await harnessJson(
+      localBase,
+      localToken,
+      "POST",
+      "/api/hosts",
+      {
+        display_name: "Remote One",
+        base_url: remote1Base,
+        pairing_code: remote1.code,
+      },
+    );
+    const registered2 = await harnessJson(
+      localBase,
+      localToken,
+      "POST",
+      "/api/hosts",
+      {
+        display_name: "Remote Two",
+        base_url: remote2Base,
+        pairing_code: remote2.code,
+      },
+    );
+    check(
+      registered1.host_id !== health.host_id &&
+        registered2.host_id !== health.host_id,
+      "Registered remote hosts must not reuse the local identity.",
+    );
+    // A second device token on Remote Two lets the harness drive a turn there
+    // while the workbench shows another host.
+    const remote2Token = (
+      await redeemPairingCode(
+        remote2Base,
+        mintPairingCode(braidBin, remote2Home),
+        "e2e-harness",
+      )
+    ).token;
+
+    browser = await chromium.launch({
+      executablePath: chromeExecutable,
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      acceptDownloads: true,
+    });
+    await context.addInitScript(
+      ({ endpoint }) => {
+        window.__trayCalls = [];
+        window.__TAURI_INTERNALS__ = {
+          invoke: async (command, args) => {
+            if (command === "get_local_host_endpoint") return endpoint;
+            if (command === "update_tray_badge") {
+              window.__trayCalls.push(args?.count ?? null);
+              return null;
+            }
+            if (command === "pick_directory") return null;
+            if (
+              command === "open_in_external_editor" ||
+              command === "window_control"
+            ) {
+              return null;
+            }
+            throw new Error(`unexpected desktop command: ${command}`);
+          },
+        };
+      },
+      {
+        endpoint: {
+          host_id: health.host_id,
+          ws_url: localWww,
+          http_url: localBase,
+          session_token: localToken,
+        },
+      },
+    );
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on("pageerror", (error) => {
+      pageErrors.push(String(error?.message ? error.message : error));
+    });
+
+    await page.goto(localBase, { waitUntil: "networkidle" });
+    await page
+      .locator('section[data-testid="host-switcher"]')
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('section[data-testid="host-switcher"] li')
+          .length === 3,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    for (const name of ["Local Workbench", "Remote One", "Remote Two"]) {
+      await waitForHostStatus(page, name, "Connected", DEFAULT_TIMEOUT);
+    }
+    await screenshot(page, screenshotDir, "d1-three-hosts-connected");
+    console.log("PASS desktop-switcher-lists-three-connected-hosts");
+
+    // ---------------------------------------------------------- local project
+    await page.locator("#project-name").fill("Local Project");
+    await page.locator("#root-path").fill(localHome);
+    await page.getByRole("button", { name: "Create Project" }).click();
+    await page
+      .getByRole("button", { name: "Local Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await page
+        .getByRole("button", { name: "Remote One Project" })
+        .count()) === 0,
+      "A remote project leaked into the local list.",
+    );
+
+    // ---------------------------------------------------------- Remote One list
+    await selectHost(page, "Remote One");
+    await page.locator("#project-name").fill("Remote One Project");
+    await page.locator("#root-path").fill(remote1Home);
+    await page.getByRole("button", { name: "Create Project" }).click();
+    await page
+      .getByRole("button", { name: "Remote One Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "d2-remote-one-project-list");
+    console.log("PASS desktop-switch-and-remote-one-project-list");
+
+    // ---------------------------------------------------------- Remote Two setup
+    await selectHost(page, "Remote Two");
+    await page.locator("#project-name").fill("Remote Two Project");
+    await page.locator("#root-path").fill(remote2Home);
+    await page.getByRole("button", { name: "Create Project" }).click();
+    await page
+      .getByRole("button", { name: "Remote Two Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await createThreadThroughUi(page, "main");
+    const remote2Projects = await harnessJson(
+      remote2Base,
+      remote2Token,
+      "GET",
+      "/api/projects",
+    );
+    const remote2Project = (remote2Projects.projects ?? []).find(
+      (project) => project.name === "Remote Two Project",
+    );
+    check(remote2Project, "Remote Two persisted no project.");
+    const remote2Threads = await harnessJson(
+      remote2Base,
+      remote2Token,
+      "GET",
+      `/api/projects/${remote2Project.project_id}/threads`,
+    );
+    const remote2Thread = (remote2Threads.threads ?? [])[0];
+    check(remote2Thread, "Remote Two persisted no thread.");
+
+    // ---------------------------------------------------------- isolation
+    // A reload re-bootstraps the connection pool and refetches each host's
+    // project list, so the isolation check reads committed rows rather than a
+    // query cache captured before the projects existed.
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('section[data-testid="host-switcher"] li')
+          .length === 3,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    for (const name of ["Local Workbench", "Remote One", "Remote Two"]) {
+      await waitForHostStatus(page, name, "Connected", DEFAULT_TIMEOUT);
+    }
+    await page
+      .getByRole("button", { name: "Local Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await page
+        .getByRole("button", { name: "Remote One Project" })
+        .count()) === 0 &&
+        (await page
+          .getByRole("button", { name: "Remote Two Project" })
+          .count()) === 0,
+      "Remote projects leaked into the local project list.",
+    );
+    await selectHost(page, "Remote One");
+    await page
+      .getByRole("button", { name: "Remote One Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    console.log("PASS desktop-host-scoped-project-lists");
+
+    // ---------------------------------------------------------- cross-host approval
+    // Remote One is active while Remote Two reports the approval, proving the
+    // inbox and tray aggregate an inactive host's pending turn.
+    setCodexMode("approval");
+    await harnessRpc(
+      `ws://${remote2.address}/ws/rpc`,
+      remote2Token,
+      "message_submit",
+      {
+        thread_id: remote2Thread.thread_id,
+        message: { text: "cross host approval", attachments: [] },
+        dispatch_mode: "start_immediately",
+        delivery_intent: "auto",
+        provider: "codex",
+        model: "",
+        reasoning_effort: null,
+        permission_mode: "supervised",
+        interaction_mode: "normal",
+      },
+    );
+    await page.getByRole("button", { name: /^Approvals/ }).click();
+    const inbox = page.locator('section[aria-label="Approval inbox"]');
+    await inbox.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const inboxRow = inbox
+      .locator("li")
+      .filter({ hasText: registered2.host_id })
+      .first();
+    await inboxRow.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    const badge = await waitForTrayBadge(
+      page,
+      (value) => typeof value === "number" && value >= 1,
+      "pending approval counted",
+      LONG_TIMEOUT,
+    );
+    await screenshot(page, screenshotDir, "d3-cross-host-approval-inbox");
+    await inboxRow.getByRole("button", { name: /^Approve / }).click();
+    await inbox
+      .getByText("No pending approvals.")
+      .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await waitForTrayBadge(
+      page,
+      (value) => value === null,
+      "tray cleared after approval",
+      LONG_TIMEOUT,
+    );
+    setCodexMode("fast");
+    await screenshot(page, screenshotDir, "d4-tray-cleared");
+    console.log(
+      `PASS desktop-cross-host-approval-inbox-and-tray-badge-${badge}`,
+    );
+
+    // ---------------------------------------------------------- outage and restart
+    // A crash-like termination proves the reconnect loop instead of relying on
+    // the graceful shutdown path to close the listener socket.
+    await remote2Serve.stop({ force: true });
+    await waitForHostStatus(
+      page,
+      "Remote Two",
+      "Reconnecting",
+      DEFAULT_TIMEOUT,
+    );
+    await waitForHostStatus(
+      page,
+      "Local Workbench",
+      "Connected",
+      DEFAULT_TIMEOUT,
+    );
+    await waitForHostStatus(page, "Remote One", "Connected", DEFAULT_TIMEOUT);
+    await screenshot(page, screenshotDir, "d3-remote-two-reconnecting");
+    console.log("PASS desktop-remote-two-disconnect-isolated-reconnecting");
+
+    remote2Serve = startServe(
+      braidBin,
+      ["serve", "--bind", `127.0.0.1:${remote2Port}`, "--pair"],
+      { cwd: repoRoot, env: { ...baseEnv, HOME: remote2Home } },
+    );
+    await remote2Serve.ready();
+    await waitForHostStatus(page, "Remote Two", "Connected", LONG_TIMEOUT);
+    await screenshot(page, screenshotDir, "d5-remote-two-reconnected");
+    console.log("PASS desktop-remote-two-reconnect");
+
+    await waitForHostStatus(
+      page,
+      "Local Workbench",
+      "Connected",
+      DEFAULT_TIMEOUT,
+    );
+    await waitForHostStatus(page, "Remote One", "Connected", DEFAULT_TIMEOUT);
+    check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
+    await context.close();
+    await browser.close();
+    browser = null;
+    console.log("E2E profile PASS: desktop-bridge");
+  } catch (error) {
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {
+        // ignore
+      }
+    }
+    fail(`desktop-bridge profile failed: ${error?.message ?? error}`);
+  } finally {
+    await localServe.stop();
+    if (remote1Serve) await remote1Serve.stop();
+    if (remote2Serve) await remote2Serve.stop();
+  }
+}
+
+async function main() {
+  const repoRoot = process.cwd();
+  const { screenshotDir, legacy } = parseArgs(process.argv);
+  mkdirSync(screenshotDir, { recursive: true });
+  const chromeExecutable = findChromeExecutable();
+  const braidBin = ensureBuiltArtifacts(repoRoot);
+
+  if (legacy) {
+    await runLegacyProfile({
+      repoRoot,
+      screenshotDir,
+      chromeExecutable,
+      braidBin,
+    });
+    return;
+  }
+
+  await runPureBrowserProfile({
+    repoRoot,
+    screenshotDir,
+    chromeExecutable,
+    braidBin,
+  });
+  await runDesktopBridgeProfile({
+    repoRoot,
+    screenshotDir,
+    chromeExecutable,
+    braidBin,
+  });
+  console.log("E2E RESULT: PASS (both profiles asserted)");
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
 
 /** Bounded filesystem polling; no test synchronization relies on a bare sleep. */
 async function waitForFs(predicate, description, timeout = DEFAULT_TIMEOUT) {
@@ -633,14 +1873,12 @@ async function setFollowUp(page, mode) {
   if ((pressed === "true") !== (mode === "queue")) await button.click();
 }
 
-async function main() {
-  const repoRoot = process.cwd();
-  const { screenshotDir } = parseArgs(process.argv);
-  mkdirSync(screenshotDir, { recursive: true });
-
-  const chromeExecutable = findChromeExecutable();
-  const braidBin = ensureBuiltArtifacts(repoRoot);
-
+async function runLegacyProfile({
+  repoRoot,
+  screenshotDir,
+  chromeExecutable,
+  braidBin,
+}) {
   const useLiveCli = process.env.BRAID_E2E_LIVE === "1";
   const isolatedHome = mkdtempSync(path.join(tmpdir(), "braid-e2e-home-"));
   mkdirSync(path.join(isolatedHome, ".braid"), { recursive: true });
@@ -651,85 +1889,11 @@ async function main() {
     "checkpoint_max_file_bytes = 1024\n",
   );
 
-  const fakeCodexScript = path.join(
+  const { childPath, setCodexMode } = createFakeCliEnvironment(
     repoRoot,
-    "crates",
-    "braid-adapters",
-    "tests",
-    "fixtures",
-    "fake_codex_app_server.mjs",
+    useLiveCli,
   );
-  if (!useLiveCli && !existsSync(fakeCodexScript)) {
-    fail(`Missing fake codex app-server fixture: ${fakeCodexScript}`);
-  }
-
-  let childPath = process.env.PATH ?? "";
-  let childEnv = { ...process.env, HOME: isolatedHome, PATH: childPath };
-  let codexModeFile = null;
-  if (!useLiveCli) {
-    const binDir = mkdtempSync(path.join(tmpdir(), "braid-e2e-bin-"));
-    const controlDir = mkdtempSync(path.join(tmpdir(), "braid-e2e-control-"));
-    codexModeFile = path.join(controlDir, "codex-mode");
-    writeFileSync(codexModeFile, "fast");
-    const codex = JSON.stringify(fakeCodexScript);
-    // A delayed copy of the fixture widens the Working window so the live
-    // status badge can be observed deterministically; it is never written into
-    // the worktree.
-    const delayedCodex = path.join(binDir, "fake_codex_delayed.mjs");
-    const delayedSource = readFileSync(fakeCodexScript, "utf8")
-      .replace(
-        "function handleTurnStart(id) {",
-        "async function handleTurnStart(id) {",
-      )
-      .replace(
-        '  if (env.FAKE_CODEX_APPROVAL === "1") {',
-        '  if (env.FAKE_CODEX_APPROVAL === "1") {\n    await new Promise((resolve) => setTimeout(resolve, 700));',
-      );
-    writeFileSync(delayedCodex, delayedSource);
-    const delayed = JSON.stringify(delayedCodex);
-    const mode = JSON.stringify(codexModeFile);
-    const shimLines = [
-      "#!/bin/sh",
-      `MODE=$(cat ${mode} 2>/dev/null || echo fast)`,
-      'case " $*" in',
-      `  *"--version"*|*"login"*) exec node ${codex} "$@" ;;`,
-      "esac",
-      'case "$MODE" in',
-      `  approval) export FAKE_CODEX_APPROVAL=1; exec node ${delayed} "$@" ;;`,
-      `  slow-approval) sleep 0.4; export FAKE_CODEX_APPROVAL=1; exec node ${delayed} "$@" ;;`,
-      `  slow) sleep 0.4; exec node ${codex} "$@" ;;`,
-      `  auth) export FAKE_CODEX_AUTH_ERROR=1; exec node ${codex} "$@" ;;`,
-      `  *) exec node ${codex} "$@" ;;`,
-      "esac",
-    ];
-    writeFileSync(path.join(binDir, "codex"), `${shimLines.join("\n")}\n`, {
-      mode: 0o755,
-    });
-    const fakeClaudeScript = path.join(
-      repoRoot,
-      "crates",
-      "braid-adapters",
-      "tests",
-      "fixtures",
-      "fake_claude_cli.mjs",
-    );
-    if (existsSync(fakeClaudeScript)) {
-      writeFileSync(
-        path.join(binDir, "claude"),
-        `#!/bin/sh\nexec node ${JSON.stringify(fakeClaudeScript)} "$@"\n`,
-        { mode: 0o755 },
-      );
-    }
-    childPath = `${binDir}:${process.env.PATH ?? ""}`;
-    childEnv = { ...process.env, HOME: isolatedHome, PATH: childPath };
-  } else {
-    childEnv = { ...process.env, HOME: isolatedHome, PATH: childPath };
-  }
-
-  const setCodexMode = (value) => {
-    if (!codexModeFile) return;
-    writeFileSync(codexModeFile, value);
-  };
+  const childEnv = { ...process.env, HOME: isolatedHome, PATH: childPath };
 
   const bannerLines = [];
   const serveProc = spawn(
@@ -2138,8 +3302,3 @@ async function main() {
     }
   }
 }
-
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});

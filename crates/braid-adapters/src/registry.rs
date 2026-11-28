@@ -3,6 +3,7 @@
 //! The registry owns the adapters a host can dispatch to and caches the provider summaries derived
 //! from their health, version, model and capability probes.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use std::time::Duration;
 use braid_core::ports::{ProviderAdapter, ProviderRegistry};
 use braid_protocol::host::{ProviderHealthStatus, ProviderSummary};
 
+use crate::bridge::ClaudeSdkBridgeAdapter;
 use crate::claude_cli::ClaudeCliAdapter;
 use crate::codex::CodexAdapter;
 use crate::process::{DEFAULT_IDLE_REAP, WatchdogTimeouts};
@@ -36,12 +38,20 @@ impl Default for RuntimeLimits {
     }
 }
 
+/// Registration of the optional Claude Agent SDK bridge adapter.
+#[derive(Debug, Clone, Default)]
+struct SdkBridgeSetting {
+    enabled: bool,
+    executable: Option<PathBuf>,
+}
+
 /// The provider adapters of one host, with lazily refreshed summaries.
 #[derive(Default)]
 pub struct AdapterRegistry {
     providers: RwLock<Vec<Arc<dyn ProviderAdapter>>>,
     summaries: RwLock<Vec<ProviderSummary>>,
     limits: RuntimeLimits,
+    sdk_bridge: SdkBridgeSetting,
     maintenance_started: AtomicBool,
 }
 
@@ -52,8 +62,21 @@ impl AdapterRegistry {
             providers: RwLock::new(providers),
             summaries: RwLock::new(Vec::new()),
             limits: RuntimeLimits::default(),
+            sdk_bridge: SdkBridgeSetting::default(),
             maintenance_started: AtomicBool::new(false),
         }
+    }
+
+    /// Registers the Claude Agent SDK bridge adapter when it is both enabled and installed.
+    ///
+    /// The bridge stays optional: a disabled setting or a missing executable keeps the adapter
+    /// absent while the native `claude` provider remains registered either way.
+    pub fn with_sdk_bridge(mut self, enabled: bool, executable: Option<PathBuf>) -> Self {
+        self.sdk_bridge = SdkBridgeSetting {
+            enabled,
+            executable,
+        };
+        self
     }
 
     /// Applies configurable watchdog and idle-reap budgets to the built-in adapters.
@@ -156,6 +179,21 @@ impl AdapterRegistry {
                     .with_idle_reap_secs(limits.idle_reap),
             ));
         }
+        if self.sdk_bridge.enabled
+            && !adapters
+                .iter()
+                .any(|adapter| adapter.provider_id() == "claude_sdk")
+            && let Some(executable) = self.sdk_bridge.executable.as_ref()
+            && executable.is_file()
+        {
+            adapters.push(Arc::new(
+                ClaudeSdkBridgeAdapter::new(executable.clone()).with_watchdog_timeouts(
+                    limits.watchdog.streaming,
+                    limits.watchdog.reasoning,
+                    limits.watchdog.tool_running,
+                ),
+            ));
+        }
         adapters
     }
 }
@@ -186,6 +224,7 @@ fn display_name(provider_id: &str) -> String {
     match provider_id {
         "codex" => "Codex".to_owned(),
         "claude" => "Claude Code".to_owned(),
+        "claude_sdk" => "Claude Code (SDK Bridge)".to_owned(),
         other => other.to_owned(),
     }
 }

@@ -47,7 +47,7 @@
     {
       "path": "crates/braid-adapters/tests/live_cli_smoke.rs",
       "kind": "rust-ignore",
-      "max_count": 3,
+      "max_count": 4,
       "owner": "backend",
       "reason": "Live CLI adapter smoke tests require authenticated local codex and claude binaries opted in via BRAID_LIVE_CLI_SMOKE=1.",
       "expires_on": "2027-05-26"
