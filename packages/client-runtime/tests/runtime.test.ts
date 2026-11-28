@@ -2385,7 +2385,7 @@ describe("client runtime federation bindings", () => {
 
     const createRequest = {
       display_name: "Remote",
-      host_url: "https://remote.example",
+      base_url: "https://remote.example",
       token: "pair-token",
     };
     const create = captureHttp(hostSummary("host-2"));
@@ -2865,5 +2865,38 @@ describe("client runtime federation projections", () => {
       domains.add(String(key[1]));
     }
     expect(domains.size).toBe(cases.length);
+  });
+});
+
+describe("pull request sync acknowledgment", () => {
+  it("sync_thread_pull_requests_resolves_void_for_202_accepted", async () => {
+    const calls: FetchCall[] = [];
+    // The host acknowledges the outbox effect without a PR stack body. Reading
+    // `pull_requests` from this acknowledgment is the regression being probed.
+    const ack = {
+      accepted: true,
+      get pull_requests(): never {
+        throw new Error(
+          "sync acknowledgment must not be read as a pull_requests body",
+        );
+      },
+    };
+    const client = new HttpClient({
+      baseUrl: "https://host.example",
+      token: "device-token",
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        calls.push({ url, init: (init ?? {}) as Record<string, unknown> });
+        return {
+          ok: true,
+          status: 202,
+          headers: { get: () => null },
+          json: async () => ack,
+        } as unknown as Response;
+      }) as typeof fetch,
+    });
+
+    await expect(client.syncThreadPullRequests("t1")).resolves.toBeUndefined();
+    expect(pathOf(calls[0]?.url)).toBe("/api/threads/t1/pull-requests/sync");
+    expect(calls[0]?.init.method).toBe("POST");
   });
 });

@@ -53,13 +53,24 @@ export interface TurnCancelledEvent {
   turn_id: string;
 }
 
+/** A tool call the SDK wants to run and the host has to approve first. */
+export interface PermissionRequestedEvent {
+  type: "permission.requested";
+  turn_id: string;
+  /** Identifier the host echoes back in `permission.respond`. */
+  request_id: JsonRpcId;
+  tool_name: string;
+  input: Record<string, unknown>;
+}
+
 /** Every event a turn can stream back to the host. */
 export type TurnEvent =
   | TextDeltaEvent
   | ReasoningDeltaEvent
   | TurnCompletedEvent
   | TurnFailedEvent
-  | TurnCancelledEvent;
+  | TurnCancelledEvent
+  | PermissionRequestedEvent;
 
 /** JSON-RPC allows numeric and string request identifiers. */
 export type JsonRpcId = number | string;
@@ -85,6 +96,15 @@ export interface JsonRpcResponse {
 
 export interface TurnCancelParams {
   turn_id: string;
+}
+
+/** Host answer to one `permission.requested` notification. */
+export interface PermissionRespondParams {
+  turn_id: string;
+  request_id: JsonRpcId;
+  behavior: "allow" | "deny";
+  /** Replacement tool input used when the host approves with edits. */
+  updated_input?: Record<string, unknown>;
 }
 
 export interface TurnStartResult {

@@ -9533,6 +9533,131 @@ mod lightweight_and_handoff {
             .expect_err("a whitespace-only diff must be rejected");
         assert!(matches!(error, CoreError::InvalidState(_)));
     }
+
+    #[tokio::test]
+    async fn queued_provider_switch_injects_handoff_into_queued_turn() {
+        let rig = HandoffRig::new(fast_runtime_config()).await;
+        rig.complete_two_turns().await;
+
+        // Hold a codex turn open so the provider switch cannot start beside it.
+        rig.codex.queue_turn(gated());
+        let active = rig
+            .send("queued-handoff-active", "work still in progress", None)
+            .await;
+        assert_eq!(active.status, CommandStatus::Accepted);
+        let active_id = active.data["turn_id"]
+            .as_str()
+            .expect("active turn id")
+            .to_owned();
+        let active_probe = active_id.clone();
+        let storage = rig.storage.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let active_id = active_probe.clone();
+                async move {
+                    matches!(
+                        turn_status(&storage, &active_id).await,
+                        Some(TurnStatus::Preparing) | Some(TurnStatus::Running)
+                    )
+                }
+            })
+            .await,
+            "the codex turn must be active before the provider switch"
+        );
+
+        let summary = "Portable handoff: queued switch keeps prior work";
+        rig.codex.queue_lightweight(Ok(summary.to_owned()));
+        rig.claude.queue_lightweight(Ok(summary.to_owned()));
+
+        let switched = rig
+            .send(
+                "queued-handoff-switch",
+                "continue on claude",
+                Some("claude"),
+            )
+            .await;
+        assert_eq!(switched.status, CommandStatus::Accepted);
+        assert_eq!(switched.data["dispatch"], "queue_after_active");
+        let queued_id = switched.data["queued_turn_id"]
+            .as_str()
+            .expect("queued turn id")
+            .to_owned();
+        let claude_probe = rig.claude.clone();
+        assert!(
+            wait_until(move || {
+                let claude = claude_probe.clone();
+                async move {
+                    claude
+                        .lightweight_requests()
+                        .iter()
+                        .any(|request| request.kind == LightweightKind::HandoffSummary)
+                }
+            })
+            .await,
+            "the cross-provider switch must prepare a handoff summary"
+        );
+
+        rig.codex.release_start();
+        let active_done = active_id.clone();
+        let storage = rig.storage.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let active_id = active_done.clone();
+                async move { turn_status(&storage, &active_id).await == Some(TurnStatus::Completed) }
+            })
+            .await,
+            "releasing the gate must complete the active turn"
+        );
+
+        let queued_probe = queued_id.clone();
+        let claude_probe = rig.claude.clone();
+        assert!(
+            wait_until(move || {
+                let claude = claude_probe.clone();
+                let queued_id = queued_probe.clone();
+                async move {
+                    claude
+                        .contexts()
+                        .iter()
+                        .any(|context| context.turn_id == queued_id)
+                }
+            })
+            .await,
+            "the queued turn must start on claude"
+        );
+        let queued_context = rig
+            .claude
+            .contexts()
+            .into_iter()
+            .find(|context| context.turn_id == queued_id)
+            .expect("queued turn context");
+        assert!(
+            queued_context.user_message.text.contains(summary),
+            "the prepared handoff must reach the queued turn's provider context"
+        );
+
+        let activity_turn = queued_id.clone();
+        let storage = rig.storage.clone();
+        let tid = rig.tid.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let tid = tid.clone();
+                let turn_id = activity_turn.clone();
+                async move {
+                    handoff_activities(&storage, &tid)
+                        .await
+                        .iter()
+                        .any(|activity| activity.turn_id.as_deref() == Some(turn_id.as_str()))
+                }
+            })
+            .await,
+            "a handoff activity must be committed for the queued turn"
+        );
+        rig.handle.shutdown().await;
+    }
 }
 
 // AC-015: read-only PR Stack sync projects the port's records and persists one update event on the

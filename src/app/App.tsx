@@ -5,7 +5,9 @@ import {
   diffKeys,
   type FollowUpBehavior,
   type HostState,
+  HttpError,
   projectKeys,
+  pullRequestKeys,
   threadKeys,
   workspaceKeys,
 } from "@braid/client-runtime";
@@ -14,6 +16,8 @@ import type {
   AttachmentInfo,
   AuthTokenInfo,
   CheckpointRecord,
+  CommitMessageRequest,
+  CommitMessageResponse,
   CreateProjectRequest,
   EventEnvelope,
   FsListResponse,
@@ -24,6 +28,7 @@ import type {
   PairResponse,
   Project,
   PtySessionInfo,
+  PullRequestRecord,
   QuickActionsResponse,
   Thread,
   ThreadSubscribeResult,
@@ -85,6 +90,15 @@ export type AppHttp = {
   uploadAttachment?: (threadId: string, file: File) => Promise<AttachmentInfo>;
   getAttachment?: (attachmentId: string) => Promise<Blob>;
   listCheckpoints?: (threadId: string) => Promise<CheckpointRecord[]>;
+  /** Pull request stack the host discovered for one thread. */
+  listThreadPullRequests?: (threadId: string) => Promise<PullRequestRecord[]>;
+  /** Enqueues a host-side PR re-read; the answer is only an acknowledgment. */
+  syncThreadPullRequests?: (threadId: string) => Promise<void>;
+  /** Generates a commit message from the project's current diff. */
+  generateCommitMessage?: (
+    projectId: string,
+    request: CommitMessageRequest,
+  ) => Promise<CommitMessageResponse>;
   listPtySessions?: (workspaceId: string) => Promise<PtySessionInfo[]>;
   closePtySession?: (sessionId: string) => Promise<void>;
   /** Paired device tokens the host reports for device settings. */
@@ -373,6 +387,7 @@ export function App({ client, manager }: AppProps) {
   const activities: Activity[] = selectedThreadId
     ? (host?.activitiesByThread[selectedThreadId] ?? [])
     : [];
+  const pullRequestsByThread = host?.pullRequestsByThread ?? {};
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
 
@@ -446,6 +461,21 @@ export function App({ client, manager }: AppProps) {
     enabled: Boolean(selectedThreadId && client.http.listCheckpoints),
   });
 
+  // The PR stack is read for the selected thread so the badges survive a
+  // reload; live `pull_requests_updated` frames keep it current afterwards.
+  const pullRequestsQuery = useQuery({
+    queryKey: pullRequestKeys.list(client.hostId, selectedThreadId ?? "")
+      .queryKey,
+    queryFn: () =>
+      client.http.listThreadPullRequests?.(selectedThreadId ?? "") ??
+      Promise.resolve([] as PullRequestRecord[]),
+    enabled: Boolean(
+      selectedThreadId &&
+        client.http.listThreadPullRequests &&
+        descriptor?.capabilities.supports_pr_sync !== false,
+    ),
+  });
+
   // `Add context` offers the changed files of the active Git checkout even
   // while the review drawer is closed, so the composer does not depend on it.
   const diffContextQuery = useQuery({
@@ -491,6 +521,16 @@ export function App({ client, manager }: AppProps) {
       );
     }
   }, [client, selectedProjectId, threadsQuery.data]);
+
+  useEffect(() => {
+    if (selectedThreadId && pullRequestsQuery.data) {
+      client.store.setPullRequests(
+        client.hostId,
+        selectedThreadId,
+        pullRequestsQuery.data,
+      );
+    }
+  }, [client, selectedThreadId, pullRequestsQuery.data]);
 
   useEffect(() => {
     if (!preferences.layout) {
@@ -701,6 +741,54 @@ export function App({ client, manager }: AppProps) {
     client.store.setFollowUpBehavior(behavior);
   };
 
+  const renameThread = (threadId: string, title: string) => {
+    void runCommand({ method: "thread_rename", thread_id: threadId, title });
+  };
+
+  /** Enqueues a host-side PR re-read, then refetches the cached stack. */
+  const refreshPullRequests = (threadId: string) => {
+    const sync = client.http.syncThreadPullRequests?.bind(client.http);
+    if (!sync) {
+      return;
+    }
+    void sync(threadId)
+      .then(() =>
+        queryClient.invalidateQueries({
+          queryKey: pullRequestKeys.all(client.hostId, threadId),
+        }),
+      )
+      .catch(() => {
+        // A missing or unauthenticated `gh` degrades to an empty stack.
+      });
+  };
+
+  /**
+   * Asks the host for a commit message from the thread's diff. An empty diff is
+   * answered with `409 invalid_state`, which the drawer reports as "no
+   * uncommitted changes" instead of an error.
+   */
+  const generateCommitMessage = (
+    workspaceId: string,
+    threadId: string,
+  ): Promise<CommitMessageResponse | null> => {
+    const generate = client.http.generateCommitMessage?.bind(client.http);
+    if (!generate) {
+      return Promise.resolve(null);
+    }
+    const projectId = threads.find(
+      (item) => item.thread_id === threadId,
+    )?.project_id;
+    return generate(projectId ?? selectedProjectId ?? "", {
+      workspace_id: workspaceId,
+      thread_id: threadId,
+    }).catch((error: unknown) => {
+      if (error instanceof HttpError && error.status === 409) {
+        return null;
+      }
+      throw error;
+    });
+  };
+
   const toggleDrawer = () => {
     client.store.setPreferences({
       drawer: { open: !drawerOpen, tab: drawerTab },
@@ -853,6 +941,15 @@ export function App({ client, manager }: AppProps) {
             onReject={(item) => respondToApproval(item, "reject")}
             onJump={(item) => {
               manager?.selectHost?.(item.hostId);
+              // The blocking approval names its own thread, so jumping selects
+              // that thread (and its project) instead of the current one.
+              const target = threads.find(
+                (thread) => thread.thread_id === item.approval.thread_id,
+              );
+              if (target) {
+                setExplicitProjectId(target.project_id);
+              }
+              setExplicitThreadId(item.approval.thread_id);
               setApprovalsOpen(false);
             }}
           />
@@ -953,6 +1050,8 @@ export function App({ client, manager }: AppProps) {
             onNewThread={(mode) => void newThread(mode)}
             queuedCounts={queuedCounts}
             workspaces={knownWorkspaces}
+            pullRequestsByThread={pullRequestsByThread}
+            onRefreshPullRequests={refreshPullRequests}
           />
         </Panel>
         <Separator className="w-px bg-border" />
@@ -981,6 +1080,9 @@ export function App({ client, manager }: AppProps) {
             contextChips={contextChips}
             onUploadAttachment={uploadAttachment}
             onGetAttachment={getAttachment}
+            pullRequestsByThread={pullRequestsByThread}
+            onRefreshPullRequests={refreshPullRequests}
+            onRenameThread={renameThread}
             reviewOpen={drawerOpen}
             onToggleReview={toggleDrawer}
           />
@@ -1003,6 +1105,8 @@ export function App({ client, manager }: AppProps) {
                 tab={drawerTab}
                 workspaceExclusive={workspaceExclusive}
                 checkpoints={checkpointsQuery.data ?? []}
+                capabilities={descriptor?.capabilities}
+                onGenerateCommitMessage={generateCommitMessage}
                 onTabChange={changeDrawerTab}
                 onCommand={runCommand}
               />

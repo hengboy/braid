@@ -1,15 +1,12 @@
 import type {
   JsonRpcId,
   JsonRpcRequest,
+  PermissionRespondParams,
   TurnCancelParams,
   TurnParams,
 } from "./protocol";
 import { JSON_RPC_METHOD_NOT_FOUND, JSON_RPC_PARSE_ERROR } from "./protocol";
-import type {
-  QueryFn,
-  SessionManagerOptions,
-  TurnEmitter,
-} from "./session-manager";
+import type { TurnEmitter } from "./session-manager";
 import { SessionManager } from "./session-manager";
 
 export type {
@@ -17,11 +14,19 @@ export type {
   JsonRpcId,
   JsonRpcRequest,
   JsonRpcResponse,
+  PermissionRequestedEvent,
+  PermissionRespondParams,
   TurnCancelParams,
   TurnEvent,
   TurnParams,
 } from "./protocol";
-export type { QueryFn, SessionManagerOptions, TurnEmitter };
+export type {
+  CanUseToolFn,
+  PermissionResult,
+  QueryFn,
+  SessionManagerOptions,
+  TurnEmitter,
+} from "./session-manager";
 export { SessionManager };
 
 export type LineWriter = (line: string) => void;
@@ -31,9 +36,10 @@ export type LineWriter = (line: string) => void;
  *
  * Each input line is one JSON-RPC request. `turn.start` is acknowledged
  * immediately and its events stream as follow-up lines, `turn.cancel` reports
- * whether the turn was running, and unknown methods answer `-32601` while
- * echoing the original identifier type. The returned promise settles after the
- * input closes and every dispatched turn has finished.
+ * whether the turn was running, `permission.respond` answers the
+ * `permission.requested` event it names, and unknown methods answer `-32601`
+ * while echoing the original identifier type. The returned promise settles
+ * after the input closes and every dispatched turn has finished.
  */
 export async function createNdjsonBridge(
   manager: SessionManager,
@@ -63,6 +69,18 @@ export async function createNdjsonBridge(
     if (request.method === "turn.cancel") {
       const params = (request.params ?? {}) as TurnCancelParams;
       respond({ cancelled: manager.cancel(params.turn_id) });
+      return;
+    }
+    if (request.method === "permission.respond") {
+      const params = (request.params ?? {}) as PermissionRespondParams;
+      respond({
+        resolved: manager.respondPermission(
+          params.turn_id,
+          params.request_id,
+          params.behavior,
+          params.updated_input,
+        ),
+      });
       return;
     }
     if (request.id === undefined) return;

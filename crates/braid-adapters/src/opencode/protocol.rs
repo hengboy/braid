@@ -137,6 +137,23 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
     })
 }
 
+/// Parses the running token accounting a `session.usage.updated` frame carries.
+///
+/// The server publishes usage before the completion frame, so the adapter keeps the newest value and
+/// lets a completion without its own accounting reuse it. A frame naming another session is ignored
+/// just like every other event of that foreign session.
+pub fn usage_update(frame: &Value, session_id: &str) -> Option<TurnUsage> {
+    if frame.get("type").and_then(Value::as_str) != Some("session.usage.updated") {
+        return None;
+    }
+    if let Some(event_session) = frame.get("session_id").and_then(Value::as_str)
+        && event_session != session_id
+    {
+        return None;
+    }
+    usage(frame.get("usage"))
+}
+
 /// Reads the session identifier a create or fork response carries.
 pub fn session_id_of(response: &Value) -> Option<String> {
     response

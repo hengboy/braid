@@ -177,12 +177,21 @@ async fn publish_host_list(
 
 /// Redeem `pairing_code` on the peer described by `base_url` for a device token.
 ///
-/// Any transport or status failure is reported as a validation failure of the registration
-/// request: the caller supplied a peer address and code that did not produce a token, and the
-/// peer's own error text stays out of the response.
+/// `base_url` is validated into a plain `http` or `https` endpoint before the client is built, so a
+/// hostile scheme, embedded credentials or a malformed address never causes an outbound request or
+/// a registry change. Redirects are not followed: a peer that answers with a 3xx has failed the
+/// redemption.
+///
+/// Every failure past validation carries one generic message, because a transport error, a status
+/// code or an unparsable body would otherwise turn this endpoint into a reachability oracle for
+/// arbitrary addresses.
 async fn redeem_pairing_code(base_url: &str, pairing_code: &str) -> Result<PairResponse, ApiError> {
-    let url = format!("{}{PAIR_PATH}", base_url.trim_end_matches('/'));
-    let response = reqwest::Client::new()
+    let url = pairing_endpoint(base_url)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| redemption_failed())?;
+    let response = client
         .post(url)
         .json(&PairRequest {
             pairing_code: pairing_code.to_owned(),
@@ -190,27 +199,47 @@ async fn redeem_pairing_code(base_url: &str, pairing_code: &str) -> Result<PairR
         })
         .send()
         .await
-        .map_err(|error| {
-            ApiError::bad_request(
-                ErrorCode::ValidationFailed,
-                format!("pairing redemption failed: {error}"),
-            )
-        })?;
+        .map_err(|_| redemption_failed())?;
     if !response.status().is_success() {
-        return Err(ApiError::bad_request(
-            ErrorCode::ValidationFailed,
-            format!(
-                "pairing redemption failed with status {}",
-                response.status()
-            ),
-        ));
+        return Err(redemption_failed());
     }
-    response.json::<PairResponse>().await.map_err(|error| {
-        ApiError::bad_request(
-            ErrorCode::ValidationFailed,
-            format!("pairing redemption returned an unusable response: {error}"),
-        )
-    })
+    response
+        .json::<PairResponse>()
+        .await
+        .map_err(|_| redemption_failed())
+}
+
+/// Validate `base_url` and resolve it to the peer's pairing endpoint.
+///
+/// Only an absolute `http`/`https` address with a host and no userinfo is accepted; anything else is
+/// a validation failure raised before the peer can be contacted.
+fn pairing_endpoint(base_url: &str) -> Result<reqwest::Url, ApiError> {
+    let parsed = reqwest::Url::parse(base_url).map_err(|_| invalid_base_url())?;
+    let has_supported_scheme = matches!(parsed.scheme(), "http" | "https");
+    if !has_supported_scheme || parsed.host_str().is_none() {
+        return Err(invalid_base_url());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(invalid_base_url());
+    }
+    reqwest::Url::parse(&format!("{}{PAIR_PATH}", base_url.trim_end_matches('/')))
+        .map_err(|_| invalid_base_url())
+}
+
+/// Rejection of a peer address that is not a plain absolute `http`/`https` URL.
+fn invalid_base_url() -> ApiError {
+    ApiError::bad_request(
+        ErrorCode::ValidationFailed,
+        "base_url must be an absolute http or https URL without credentials",
+    )
+}
+
+/// The single generic failure for a redemption that produced no token.
+///
+/// It intentionally names neither the target host, the response status nor the transport detail, so
+/// a caller cannot use this endpoint to probe addresses it cannot reach.
+fn redemption_failed() -> ApiError {
+    ApiError::bad_request(ErrorCode::ValidationFailed, "pairing redemption failed")
 }
 
 /// Render a body rejection as the canonical validation failure.

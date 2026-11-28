@@ -392,3 +392,345 @@ test("NDJSON framing preserves id types and rejects unknown methods", async () =
     ),
   ).toBe(true);
 });
+
+// Permission routing regression coverage.
+type PermissionResult = {
+  behavior: "allow" | "deny";
+  updatedInput?: Record<string, unknown>;
+  message?: string;
+};
+
+type CanUseToolFn = (
+  toolName: string,
+  input: Record<string, unknown>,
+  options?: { signal?: AbortSignal },
+) => Promise<PermissionResult>;
+
+type Emit = (event: TurnEvent) => void;
+
+type PermissionRequest = {
+  turn_id: string;
+  request_id: unknown;
+  tool_name: string;
+  input: Record<string, unknown>;
+};
+
+function permissionRequest(event: TurnEvent): PermissionRequest | null {
+  const record = event as unknown as Record<string, unknown>;
+  if (record.type !== "permission.requested") return null;
+  return record as unknown as PermissionRequest;
+}
+
+test("supervised turns request permission and resolve allow or deny per turn", async () => {
+  const captured: QueryOptions[] = [];
+  const results = new Map<string, PermissionResult>();
+  const events: TurnEvent[] = [];
+  const allRequested = deferred<void>();
+  const seen = new Set<string>();
+
+  const options: SessionManagerOptions = {
+    createMcpServer: () => ({}),
+    queryFn: ({ prompt, options }) => {
+      captured.push(options);
+      const turnId = prompt;
+      return (async function* () {
+        const call = options.canUseTool as CanUseToolFn;
+        if (turnId === "turn-main") {
+          const [allow, deny] = await Promise.all([
+            call(
+              "Bash",
+              { command: "echo hi" },
+              { signal: options.abortController.signal },
+            ),
+            call(
+              "Write",
+              { file_path: "/tmp/x" },
+              { signal: options.abortController.signal },
+            ),
+          ]);
+          results.set("main-allow", allow);
+          results.set("main-deny", deny);
+        } else {
+          results.set(
+            "sibling",
+            await call(
+              "Bash",
+              { command: "echo sibling" },
+              { signal: options.abortController.signal },
+            ),
+          );
+        }
+        yield successResult();
+      })();
+    },
+  };
+
+  const manager = new SessionManager(options);
+  const emit: Emit = (event) => {
+    events.push(event);
+    const request = permissionRequest(event);
+    if (request) {
+      seen.add(`${request.turn_id}|${request.tool_name}`);
+      if (seen.size === 3) allRequested.resolve();
+    }
+  };
+
+  const mainTurn = manager.startTurn(
+    paramsFor("turn-main", "/a", { prompt: "turn-main" }),
+    emit,
+  );
+  const siblingTurn = manager.startTurn(
+    paramsFor("turn-sibling", "/b", { prompt: "turn-sibling" }),
+    emit,
+  );
+
+  expect(captured.length).toBe(2);
+  expect(typeof captured[0]?.canUseTool).toBe("function");
+  expect(typeof (manager as any).respondPermission).toBe("function");
+
+  await withTimeout(allRequested.promise, 2000, "three permission requests");
+  const requests = events
+    .map(permissionRequest)
+    .filter((request): request is PermissionRequest => request !== null);
+  expect(requests.length).toBe(3);
+  expect(
+    requests.every(
+      (request) =>
+        request.turn_id === "turn-main" || request.turn_id === "turn-sibling",
+    ),
+  ).toBe(true);
+  expect(
+    requests.every(
+      (request) =>
+        request.request_id !== undefined && request.request_id !== null,
+    ),
+  ).toBe(true);
+  expect(new Set(requests.map((request) => request.request_id)).size).toBe(3);
+
+  const mainAllow = requests.find(
+    (request) =>
+      request.turn_id === "turn-main" && request.tool_name === "Bash",
+  );
+  const mainDeny = requests.find(
+    (request) =>
+      request.turn_id === "turn-main" && request.tool_name === "Write",
+  );
+  const sibling = requests.find(
+    (request) => request.turn_id === "turn-sibling",
+  );
+  expect(mainAllow?.input).toEqual({ command: "echo hi" });
+  expect(sibling?.input).toEqual({ command: "echo sibling" });
+
+  const updatedInput = { command: "echo safe" };
+  await (manager as any).respondPermission(
+    "turn-main",
+    mainAllow?.request_id,
+    "allow",
+    updatedInput,
+  );
+  await (manager as any).respondPermission(
+    "turn-main",
+    mainDeny?.request_id,
+    "deny",
+  );
+  await withTimeout(mainTurn, 2000, "main turn after permissions");
+  expect(results.get("main-allow")).toEqual({
+    behavior: "allow",
+    updatedInput,
+  });
+  expect(results.get("main-deny")?.behavior).toBe("deny");
+  expect(typeof results.get("main-deny")?.message).toBe("string");
+  expect(results.has("sibling")).toBe(false);
+
+  const siblingUpdated = { command: "echo sibling-ok" };
+  await (manager as any).respondPermission(
+    "turn-sibling",
+    sibling?.request_id,
+    "allow",
+    siblingUpdated,
+  );
+  await withTimeout(siblingTurn, 2000, "sibling turn after its own permission");
+  expect(results.get("sibling")).toEqual({
+    behavior: "allow",
+    updatedInput: siblingUpdated,
+  });
+  expect(
+    events.some(
+      (event) =>
+        event.type === "turn.completed" && event.turn_id === "turn-main",
+    ),
+  ).toBe(true);
+  expect(
+    events.some(
+      (event) =>
+        event.type === "turn.completed" && event.turn_id === "turn-sibling",
+    ),
+  ).toBe(true);
+});
+
+test("full_access canUseTool auto-allows without a permission event", async () => {
+  const captured: QueryOptions[] = [];
+  const results: PermissionResult[] = [];
+  const input = { command: "echo full" };
+
+  const options: SessionManagerOptions = {
+    createMcpServer: () => ({}),
+    queryFn: ({ options }) => {
+      captured.push(options);
+      return (async function* () {
+        results.push(
+          await (options.canUseTool as CanUseToolFn)("Bash", input, {
+            signal: options.abortController.signal,
+          }),
+        );
+        yield successResult();
+      })();
+    },
+  };
+  const manager = new SessionManager(options);
+  const eventsPromise = runTurn(
+    manager,
+    paramsFor("turn-full-access", "/a", { permission_mode: "full_access" }),
+  );
+  expect(typeof captured[0]?.canUseTool).toBe("function");
+  const events = await withTimeout(eventsPromise, 2000, "full access turn");
+  expect(results).toEqual([{ behavior: "allow", updatedInput: input }]);
+  expect(events.some((event) => event.type === "permission.requested")).toBe(
+    false,
+  );
+  expect(events.some((event) => event.type === "turn.completed")).toBe(true);
+});
+
+test("NDJSON streams permission requests and routes responses by turn and request", async () => {
+  const lines: Array<Record<string, any>> = [];
+  const requestIds: Record<string, unknown> = {};
+  const results = new Map<string, PermissionResult>();
+  const bothRequested = deferred<void>();
+
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: ({ prompt, options }) => {
+      const turnId = prompt;
+      return (async function* () {
+        results.set(
+          turnId,
+          await (options.canUseTool as CanUseToolFn)(
+            "Bash",
+            { command: `echo ${turnId}` },
+            {
+              signal: options.abortController.signal,
+            },
+          ),
+        );
+        yield successResult();
+      })();
+    },
+  });
+
+  const requests = [
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "turn.start",
+      params: paramsFor("ndjson-a", "/a", { prompt: "ndjson-a" }),
+    },
+    {
+      jsonrpc: "2.0",
+      id: "start-b",
+      method: "turn.start",
+      params: paramsFor("ndjson-b", "/b", { prompt: "ndjson-b" }),
+    },
+  ];
+
+  async function* input() {
+    for (const request of requests) yield `${JSON.stringify(request)}\n`;
+    try {
+      await withTimeout(
+        bothRequested.promise,
+        1500,
+        "both NDJSON permission requests",
+      );
+    } catch {
+      // Keep the bridge drainable when the behaviour under test is absent.
+    }
+    yield `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "permission.respond",
+      params: {
+        turn_id: "ndjson-b",
+        request_id: requestIds["ndjson-b"],
+        behavior: "allow",
+        updated_input: { command: "echo allowed-b" },
+      },
+    })}\n`;
+    yield `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: "resp-a",
+      method: "permission.respond",
+      params: {
+        turn_id: "ndjson-a",
+        request_id: requestIds["ndjson-a"],
+        behavior: "deny",
+      },
+    })}\n`;
+  }
+
+  await withTimeout(
+    createNdjsonBridge(manager, input(), (line) => {
+      for (const raw of line.split("\n")) {
+        if (!raw.trim()) continue;
+        const parsed = JSON.parse(raw) as Record<string, any>;
+        lines.push(parsed);
+        if (parsed.type === "permission.requested") {
+          requestIds[parsed.turn_id] = parsed.request_id;
+          if (
+            requestIds["ndjson-a"] !== undefined &&
+            requestIds["ndjson-b"] !== undefined
+          ) {
+            bothRequested.resolve();
+          }
+        }
+      }
+    }),
+    4000,
+    "NDJSON permission bridge",
+  );
+
+  const permissionEvents = lines.filter(
+    (line) => line.type === "permission.requested",
+  );
+  expect(permissionEvents.length).toBe(2);
+  expect(
+    permissionEvents.some(
+      (line) => line.turn_id === "ndjson-a" && line.tool_name === "Bash",
+    ),
+  ).toBe(true);
+  expect(
+    permissionEvents.some(
+      (line) =>
+        line.turn_id === "ndjson-b" && line.input?.command === "echo ndjson-b",
+    ),
+  ).toBe(true);
+
+  const responses = lines.filter((line) => "result" in line || "error" in line);
+  expect(
+    responses.some(
+      (line) =>
+        line.id === 9 && typeof line.id === "number" && !("error" in line),
+    ),
+  ).toBe(true);
+  expect(
+    responses.some(
+      (line) =>
+        line.id === "resp-a" &&
+        typeof line.id === "string" &&
+        !("error" in line),
+    ),
+  ).toBe(true);
+  expect(results.get("ndjson-b")).toEqual({
+    behavior: "allow",
+    updatedInput: { command: "echo allowed-b" },
+  });
+  expect(results.get("ndjson-a")?.behavior).toBe("deny");
+});

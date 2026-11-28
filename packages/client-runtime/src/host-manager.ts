@@ -283,8 +283,12 @@ export class HostManager {
         // carried is gone; re-subscribing makes approvals and auth prompts
         // issued while this host was unreachable visible again. The first
         // connection is subscribed by `connectHost` after its descriptor is
-        // known, which this listener observes too late to duplicate.
+        // known, which this listener observes too late to duplicate. A new
+        // session also needs a fresh latency measurement, and its probe timer
+        // is re-armed in case the previous one was cleared.
         void this.subscribeGlobal(connection);
+        void this.probeLatency(connection);
+        this.scheduleLatencyProbe(connection);
       }
     });
     const offEvents = connection.rpc.onEvent((frame) => {
@@ -494,6 +498,18 @@ export class HostManager {
             ...global.authRequiredThreads,
             event.thread_id,
           ];
+        }
+        break;
+      case "thread_updated":
+        // A live status change retires a stale sign-in prompt for that thread;
+        // `auth_required` itself is announced by its dedicated event.
+        if (
+          event.thread.status !== "auth_required" &&
+          global.authRequiredThreads.includes(event.thread.thread_id)
+        ) {
+          global.authRequiredThreads = global.authRequiredThreads.filter(
+            (threadId) => threadId !== event.thread.thread_id,
+          );
         }
         break;
       default:

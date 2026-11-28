@@ -8,7 +8,10 @@ use braid_adapters::bridge::ClaudeSdkBridgeAdapter;
 use braid_adapters::registry::AdapterRegistry;
 use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext};
 use braid_core::testing::MockProvider;
-use braid_protocol::domain::{InteractionMode, PermissionMode, UserMessage};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
+    PermissionMode, UserMessage,
+};
 use braid_protocol::host::ProviderCapabilities;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -120,6 +123,31 @@ async fn next_event(
         Ok(Some(event)) => event,
         Ok(None) => panic!("{label} stream ended early"),
         Err(_) => panic!("{label} timed out waiting for an event"),
+    }
+}
+
+#[cfg(unix)]
+async fn next_approval(
+    rx: &mut mpsc::Receiver<NormalizedAgentEvent>,
+    label: &str,
+) -> (String, ApprovalKind, ApprovalRequest) {
+    match timeout(EVENT_TIMEOUT, async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested {
+                    request_id,
+                    kind,
+                    request,
+                }) => break (request_id, kind, request),
+                Some(_) => {}
+                None => panic!("{label} stream ended before an approval was requested"),
+            }
+        }
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(_) => panic!("{label} timed out waiting for ApprovalRequested"),
     }
 }
 
@@ -394,4 +422,137 @@ async fn registry_registers_claude_sdk_only_when_enabled_and_installed() {
         .find(|p| p.provider_id == "claude_sdk")
         .expect("claude_sdk registered when enabled and installed");
     assert_eq!(sdk.display_name, "Claude Code (SDK Bridge)");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_permission_round_trip_logs_allow_and_deny() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("permission.log");
+    let marker = dir.path().join("permission.exit");
+    let adapter = bridge_adapter(&log, &marker);
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let allow_handle = adapter
+        .start_turn(ctx(dir.path(), "turn-perm-allow", Vec::new()), tx)
+        .await
+        .expect("start allow permission turn");
+    let (request_id, kind, request) = next_approval(&mut rx, "allow").await;
+    assert_eq!(request_id, "perm-1");
+    assert_eq!(kind, ApprovalKind::ToolApproval);
+    assert_eq!(request.tool_name.as_deref(), Some("bash"));
+    assert_eq!(request.command.as_deref(), Some("ls"));
+    adapter
+        .respond_approval(
+            &allow_handle,
+            "perm-1",
+            ApprovalDecision {
+                outcome: ApprovalOutcome::Approved,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("respond approval with allow");
+    drain_to_completion(&mut rx, "allow").await;
+
+    let (tx2, mut rx2) = mpsc::channel(32);
+    let deny_handle = adapter
+        .start_turn(ctx(dir.path(), "turn-perm-deny", Vec::new()), tx2)
+        .await
+        .expect("start deny permission turn");
+    let (request_id, _, _) = next_approval(&mut rx2, "deny").await;
+    assert_eq!(request_id, "perm-1");
+    adapter
+        .respond_approval(
+            &deny_handle,
+            "perm-1",
+            ApprovalDecision {
+                outcome: ApprovalOutcome::Denied,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("respond approval with deny");
+    drain_to_completion(&mut rx2, "deny").await;
+
+    let lines = log_lines(&log);
+    let decision_for = |turn_id: &str| -> Option<&str> {
+        lines.iter().find_map(|entry| {
+            if entry.get("event").and_then(Value::as_str) == Some("permission.respond")
+                && entry.pointer("/params/turn_id").and_then(Value::as_str) == Some(turn_id)
+            {
+                entry.pointer("/params/decision").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+    };
+    assert_eq!(decision_for("turn-perm-allow"), Some("allow"));
+    assert_eq!(decision_for("turn-perm-deny"), Some("deny"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_stalled_turn_fails_and_cancels_without_terminating_shared_sidecar() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("watchdog.log");
+    let marker = dir.path().join("watchdog.exit");
+    let adapter = bridge_adapter(&log, &marker).with_watchdog_timeouts(
+        Duration::from_millis(200),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let _handle = adapter
+        .start_turn(ctx(dir.path(), "turn-stall", Vec::new()), tx)
+        .await
+        .expect("start stalled sidecar turn");
+    let error_code = timeout(Duration::from_secs(3), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TurnFailed { error_code, .. }) => break error_code,
+                Some(_) => {}
+                None => panic!("stalled sidecar turn stream ended before a failure event"),
+            }
+        }
+    })
+    .await
+    .expect("sidecar watchdog should fail the stalled turn within the bound");
+    assert_eq!(error_code, "streaming_timeout", "unexpected failure code");
+    assert!(
+        !marker.exists(),
+        "watchdog must not terminate the shared sidecar"
+    );
+
+    let (tx2, mut rx2) = mpsc::channel(32);
+    let _handle2 = adapter
+        .start_turn(ctx(dir.path(), "turn-ok", Vec::new()), tx2)
+        .await
+        .expect("second turn should run on the same sidecar");
+    drain_to_completion(&mut rx2, "second").await;
+
+    let lines = log_lines(&log);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|entry| entry.get("event").and_then(Value::as_str) == Some("sidecar_start"))
+            .count(),
+        1,
+        "watchdog must keep one shared sidecar: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|entry| {
+            entry.get("event").and_then(Value::as_str) == Some("turn.cancel")
+                && entry
+                    .pointer("/params")
+                    .map(|params| has_string_value(params, "turn-stall"))
+                    .unwrap_or(false)
+        }),
+        "watchdog should send turn.cancel for the stalled turn: {lines:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "second turn should not require a fresh sidecar"
+    );
 }

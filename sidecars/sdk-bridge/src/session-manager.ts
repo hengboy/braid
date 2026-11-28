@@ -1,4 +1,9 @@
-import type { TurnEvent, TurnParams } from "./protocol";
+import type {
+  JsonRpcId,
+  PermissionRequestedEvent,
+  TurnEvent,
+  TurnParams,
+} from "./protocol";
 
 /**
  * Options handed to one SDK query. Kept structural so the sidecar does not
@@ -17,6 +22,27 @@ export type QueryFn = (params: QueryParams) => AsyncIterable<unknown>;
 
 export type TurnEmitter = (event: TurnEvent) => void;
 
+/** Outcome of one `canUseTool` callback, shaped like the SDK permission result. */
+export type PermissionResult =
+  | { behavior: "allow"; updatedInput: Record<string, unknown> }
+  | { behavior: "deny"; message: string };
+
+/** Callback handed to the SDK so a tool call can be approved per turn. */
+export type CanUseToolFn = (
+  toolName: string,
+  input: Record<string, unknown>,
+  options: { signal?: AbortSignal },
+) => Promise<PermissionResult>;
+
+interface PendingPermission {
+  turnId: string;
+  /** Original tool input, replayed when the host allows without edits. */
+  input: Record<string, unknown>;
+  resolve: (result: PermissionResult) => void;
+}
+
+const UNANSWERED_DENY_MESSAGE = "Turn ended before the permission was answered";
+
 export interface SessionManagerOptions {
   /** Host Claude Code executable, used unless a turn opts into the bundled CLI. */
   claudePath?: string;
@@ -34,13 +60,18 @@ const DEFAULT_MCP_SERVER_NAME = "braid";
  *
  * The sidecar is shared by concurrent turns, so isolation is per turn: each
  * turn owns one `AbortController`, each query receives its own option object
- * with its own `cwd`, `env` copy and MCP server registration, and cancellation
- * only aborts that controller. The process group is never signalled, because
- * every turn shares this process.
+ * with its own `cwd`, `env` copy, MCP server registration and `canUseTool`
+ * callback, and cancellation only aborts that controller. A supervised turn
+ * parks tool calls as `permission.requested` events until the host answers
+ * through `respondPermission`; an unattended request is denied when its turn
+ * ends. The process group is never signalled, because every turn shares this
+ * process.
  */
 export class SessionManager {
   private readonly options: SessionManagerOptions;
   private readonly activeTurns = new Map<string, AbortController>();
+  private readonly pendingPermissions = new Map<string, PendingPermission>();
+  private permissionCounter = 0;
 
   constructor(options: SessionManagerOptions) {
     this.options = options;
@@ -56,7 +87,7 @@ export class SessionManager {
     try {
       const stream = this.options.queryFn({
         prompt: params.prompt,
-        options: this.buildQueryOptions(params, controller),
+        options: this.buildQueryOptions(params, controller, emit),
       });
       for await (const message of stream) {
         if (controller.signal.aborted) break;
@@ -79,6 +110,7 @@ export class SessionManager {
       );
       return;
     } finally {
+      this.denyPendingPermissions(params.turn_id);
       if (this.activeTurns.get(params.turn_id) === controller) {
         this.activeTurns.delete(params.turn_id);
       }
@@ -96,10 +128,40 @@ export class SessionManager {
     return true;
   }
 
+  /**
+   * Answers one `permission.requested` notification.
+   *
+   * The request must belong to `turnId`; an unknown, foreign or already
+   * answered request is left alone and reports `false`. An allow without
+   * `updatedInput` replays the original tool input.
+   */
+  respondPermission(
+    turnId: string,
+    requestId: JsonRpcId,
+    behavior: "allow" | "deny",
+    updatedInput?: Record<string, unknown>,
+  ): boolean {
+    const key = String(requestId);
+    const pending = this.pendingPermissions.get(key);
+    if (!pending || pending.turnId !== turnId) return false;
+    this.pendingPermissions.delete(key);
+    pending.resolve(
+      behavior === "allow"
+        ? { behavior: "allow", updatedInput: updatedInput ?? pending.input }
+        : deniedPermission("Permission denied by the host"),
+    );
+    return true;
+  }
+
   private buildQueryOptions(
     params: TurnParams,
     controller: AbortController,
+    emit: TurnEmitter,
   ): QueryOptions {
+    const canUseTool: CanUseToolFn = (toolName, input, opts) =>
+      params.permission_mode === "full_access"
+        ? Promise.resolve({ behavior: "allow", updatedInput: input })
+        : this.requestPermission(params.turn_id, toolName, input, opts, emit);
     const options: QueryOptions = {
       cwd: params.cwd,
       env: { ...params.env },
@@ -108,6 +170,7 @@ export class SessionManager {
       sandbox: {
         autoAllowBashIfSandboxed: params.permission_mode === "full_access",
       },
+      canUseTool,
       mcpServers: {
         [this.options.mcpServerName ?? DEFAULT_MCP_SERVER_NAME]:
           this.options.createMcpServer(),
@@ -120,6 +183,45 @@ export class SessionManager {
     }
     return options;
   }
+
+  /** Publishes one tool call and waits for the host to answer it. */
+  private requestPermission(
+    turnId: string,
+    toolName: string,
+    input: Record<string, unknown>,
+    options: { signal?: AbortSignal },
+    emit: TurnEmitter,
+  ): Promise<PermissionResult> {
+    if (options.signal?.aborted) {
+      return Promise.resolve(deniedPermission(UNANSWERED_DENY_MESSAGE));
+    }
+    this.permissionCounter += 1;
+    const requestId = `perm-${this.permissionCounter}`;
+    return new Promise<PermissionResult>((resolve) => {
+      this.pendingPermissions.set(requestId, { turnId, input, resolve });
+      const event: PermissionRequestedEvent = {
+        type: "permission.requested",
+        turn_id: turnId,
+        request_id: requestId,
+        tool_name: toolName,
+        input,
+      };
+      emit(event);
+    });
+  }
+
+  /** Denies every request left unanswered by a finished turn. */
+  private denyPendingPermissions(turnId: string): void {
+    for (const [key, pending] of this.pendingPermissions) {
+      if (pending.turnId !== turnId) continue;
+      this.pendingPermissions.delete(key);
+      pending.resolve(deniedPermission(UNANSWERED_DENY_MESSAGE));
+    }
+  }
+}
+
+function deniedPermission(message: string): PermissionResult {
+  return { behavior: "deny", message };
 }
 
 /** The SDK expects an array of callback matchers per hook event. */

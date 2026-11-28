@@ -1,8 +1,9 @@
 // Deterministic NDJSON sidecar fixture for the Claude SDK bridge adapter.
 //
 // Logs each request and each `turn.start` parameter set to the configured log path. A turn id
-// containing `a` waits for `turn.cancel` and stays alive; every other turn completes after a
-// short delay. Signals write an exit marker so a test can observe sidecar termination.
+// containing `stall` stays silent until cancelled, one containing `perm` asks for a tool approval
+// and finishes after `permission.respond`, every other turn completes after a short delay. Signals
+// write an exit marker so a test can observe sidecar termination.
 
 import { appendFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -69,7 +70,15 @@ lines.on("line", (line) => {
   if (method === "turn.start") {
     log({ event: "turn.start", params });
     notification("turn.started", turnId);
-    if (turnId.includes("a")) {
+    if (turnId.includes("stall")) {
+      // Stalled turn: no further notification until the watchdog cancels it.
+    } else if (turnId.includes("perm")) {
+      notification("permission.requested", turnId, {
+        request_id: "perm-1",
+        tool_name: "bash",
+        input: { command: "ls" },
+      });
+    } else if (turnId.includes("a")) {
       notification("text.delta", turnId, { text: "A start" });
     } else {
       setTimeout(() => {
@@ -78,6 +87,18 @@ lines.on("line", (line) => {
           usage: { input_tokens: 1, output_tokens: 1 },
         });
       }, 40);
+    }
+    return;
+  }
+
+  if (method === "permission.respond") {
+    log({ event: "permission.respond", params });
+    const respondedTurn = String(params.turn_id ?? "");
+    if (respondedTurn.includes("perm")) {
+      notification("text.delta", respondedTurn, { text: "done" });
+      notification("turn.completed", respondedTurn, {
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
     }
     return;
   }

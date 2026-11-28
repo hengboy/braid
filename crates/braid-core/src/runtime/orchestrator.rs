@@ -1855,6 +1855,8 @@ impl Actor {
                 });
             }
             dispatch_policy::DispatchDecision::StageForReady { target_turn_id } => {
+                // A staged turn runs only after the active turn, so the prepared handoff is
+                // stored with the queued message instead of being injected at dispatch time.
                 let turn = build_turn(
                     &thread.thread_id,
                     ordinal,
@@ -1864,7 +1866,7 @@ impl Actor {
                     provider,
                     model,
                     effort,
-                    params.message.clone(),
+                    queued_user_message(&params.message, handoff.as_ref()),
                     now,
                 );
                 insert_turn(transaction, &turn).await?;
@@ -1872,6 +1874,19 @@ impl Actor {
                     "turn_queued",
                     ServerEvent::TurnQueued { turn: turn.clone() },
                 ));
+                if let Some(handoff) = &handoff {
+                    outcome.events.push((
+                        "activity",
+                        ServerEvent::Activity {
+                            activity: handoff_activity(
+                                &thread.thread_id,
+                                &turn.turn_id,
+                                handoff,
+                                now,
+                            ),
+                        },
+                    ));
+                }
                 outcome.data = json!({
                     "dispatch": "stage_for_ready",
                     "turn_id": target_turn_id,
@@ -1897,7 +1912,7 @@ impl Actor {
                     provider,
                     model,
                     effort,
-                    params.message.clone(),
+                    queued_user_message(&params.message, handoff.as_ref()),
                     now,
                 );
                 insert_turn(transaction, &turn).await?;
@@ -1916,6 +1931,19 @@ impl Actor {
                     "turn_queued",
                     ServerEvent::TurnQueued { turn: turn.clone() },
                 ));
+                if let Some(handoff) = &handoff {
+                    outcome.events.push((
+                        "activity",
+                        ServerEvent::Activity {
+                            activity: handoff_activity(
+                                &thread.thread_id,
+                                &turn.turn_id,
+                                handoff,
+                                now,
+                            ),
+                        },
+                    ));
+                }
                 outcome.events.push((
                     "queue_changed",
                     ServerEvent::QueueChanged {
@@ -5309,6 +5337,22 @@ fn not_handled_by_runtime() -> Outcome {
             detail: None,
         }),
         terminal_cleanup: None,
+    }
+}
+
+/// The persisted prompt of a turn that waits behind an active one.
+///
+/// A cross-provider handoff is prepared before its transaction opens, but a queued turn is
+/// dispatched only after the active turn finishes. Storing the summary with the queued message
+/// carries it into that later dispatch without asking the fast model a second time; the
+/// immediate-dispatch path injects the same summary into the provider context only.
+fn queued_user_message(message: &UserMessage, handoff: Option<&PreparedHandoff>) -> UserMessage {
+    match handoff {
+        Some(handoff) => UserMessage {
+            text: format!("{}\n\n{}", handoff.summary, message.text),
+            attachments: message.attachments.clone(),
+        },
+        None => message.clone(),
     }
 }
 

@@ -25,9 +25,12 @@ pull-request stacks all expose data that belongs to the machine, not to the page
 
 Federation is a property of the desktop entry, not of the wire protocol. A local embedded host owns the
 peer registry and administers peers; an ordinary headless host leaves the registry absent, so its
-`/api/hosts` routes refuse every request. A registered peer is an ordinary Braid host reached over its
-own loopback URL, and the local host redeems the peer's one-time pairing code server-side instead of
-handing it to the page.
+`/api/hosts` routes refuse every request. A registered peer is an ordinary Braid host at an
+operator-supplied `base_url`, and the local host redeems the peer's one-time pairing code server-side
+instead of handing it to the page. Redemption accepts only an absolute `http` or `https` address that
+carries a host and no userinfo, refuses redirects, reports one generic failure for every later
+transport, status or body error so the route cannot probe addresses, and stores the returned token
+only after it succeeds.
 
 Peer state is split by sensitivity. `remote_hosts` stores only public connection metadata: display
 name, base URL, the derived WebSocket URL, the peer-side token identifier and the enabled flag. The
@@ -65,6 +68,15 @@ bridge is an optional Bun sidecar that starts and stops independently of the nat
 registered as `claude_sdk` only when the setting is enabled and the executable exists, next to the
 always-present `claude` provider. Codex and Claude Code stay registered on every host.
 
+Because the OpenCode server and the SDK sidecar are shared, both run a staged silence watchdog, so a
+stalled turn fails on its own instead of costing the process that serves other conversations. A turn
+whose stream stays silent past its stage budget emits its own terminal failure, and the sidecar also
+receives a `turn.cancel`, while the shared server or child keeps serving sibling and later turns. A
+supervised SDK turn routes the SDK `canUseTool` callback through Braid's approval events and the host's
+reply, so a tool call is approved per turn; a `full_access` turn auto-allows, and a request still
+unanswered when the turn ends is denied. An OpenCode `session.usage.updated` frame only refreshes that
+turn's running token accounting, which a completion frame without its own accounting reuses.
+
 Registry tools install by content address. The declared digest must be 64 lowercase hexadecimal
 characters and must equal the SHA-256 of the downloaded bytes before any archive entry is touched;
 extraction happens inside a hidden staging directory that confines every entry name and link target,
@@ -78,7 +90,9 @@ on a thread with completed turns injects the handoff summary into that turn's pr
 and persists a handoff activity card; an explicit rename locks the title against automatic renaming.
 Pull-request stacks are read-only through the operator's logged-in `gh` CLI, ordered by stack position,
 and degrade to an empty list on a missing client, an unauthenticated session or a non-GitHub remote,
-because a forge read must never fail the turn that scheduled it.
+because a forge read must never fail the turn that scheduled it. A manual re-read is answered
+`202 accepted` and treated as fire-and-forget; the workbench refreshes from the committed
+`pull_requests_updated` summary event or a fresh list read rather than from the acknowledgment.
 
 The web client is compiled into the binary. `crates/braid-cli/build.rs` embeds the built `dist/` as an
 asset table with per-file MIME types, a missing `index.html` yields an empty table so a development
@@ -89,12 +103,14 @@ asset, falls back to `index.html` for a client-side route, keeps an unmatched `/
 
 The workbench exposes these decisions where the operator needs them. A desktop-only host switcher shows
 each host's connection state, latency and pending count; a global approval inbox aggregates every host
-and jumps to the blocking thread; a settings dialog revokes paired devices and downloads diagnostics;
-the tray badge mirrors the aggregated count. Remote directory browsing appears only when the host
-advertises the capability, pull-request badges carry stack order and a manual refresh, timeline handoff
-cards name both providers and the generation origin, and the review drawer generates a commit message
-on demand. Terminal, attachment, diff, steering and reasoning surfaces continue to gate on the host and
-provider capability bits.
+and jumps to the blocking host, project and thread; a settings dialog revokes paired devices and
+downloads diagnostics; the tray badge mirrors the aggregated count. Remote directory browsing appears
+only when the host advertises the capability, pull-request badges carry stack order and a manual
+refresh, timeline handoff cards name both providers and the generation origin, and the review drawer
+generates a commit message on demand. PR refresh, inline title rename, commit-message generation and
+terminal opening resolve through the selected host's client and the target thread's own project and
+workspace, and the Terminal tab stays gated on `supports_pty`. Terminal, attachment, diff, steering
+and reasoning surfaces continue to gate on the host and provider capability bits.
 
 Delivery stays inside the existing architecture and gate. All wire additions are additive under
 `braid.v1`, migration `0004` only adds `remote_hosts` and `proj_threads.title_locked`, the desktop
@@ -131,8 +147,12 @@ directory, and a desktop bridge driving one local host plus two peers.
   switching never becomes a way to smuggle a second credential into the page.
 - Peer tokens depend on the secret backend of the local host; moving the database to another machine
   does not move usable peer credentials, and a lost keychain entry requires re-registering the peer.
+- Peer redemption is deliberately uniform: an unreachable, hostile or redirecting address fails exactly
+  like a rejected code, so the embedded route cannot be used to map a network.
 - A peer outage degrades only that host: its connection state, approvals and projects disappear from
   the aggregate while the local host and other peers keep working.
+- A stalled turn isolates itself: a silent OpenCode or SDK-sidecar turn fails on its own while the
+  shared process keeps serving sibling and later turns.
 - The host-wide subscription is additive, so an older client that only knows `thread.subscribe` still
   works, and a client that knows both keeps its inbox alive across thread switches.
 - Directory browsing stays read-only and confined to configured roots; an operator who needs another

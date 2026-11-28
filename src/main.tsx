@@ -12,6 +12,9 @@ import type { HostConnectionStatus, HostSwitcherHost } from "./features/hosts";
 import { getPlatform } from "./platform";
 import "./index.css";
 
+/** Delay between latency probes of one pooled host. */
+const LATENCY_PROBE_INTERVAL_MS = 30_000;
+
 /** Switcher status for one pooled connection. */
 function switcherStatus(
   status: HostConnection["status"],
@@ -79,6 +82,7 @@ async function bootstrap(): Promise<void> {
       wsUrl: endpoint.ws_url,
       token: endpoint.token,
     },
+    pingIntervalMs: LATENCY_PROBE_INTERVAL_MS,
   });
 
   /** Clients are rebuilt only when a pooled connection is replaced. */

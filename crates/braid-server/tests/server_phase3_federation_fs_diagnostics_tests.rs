@@ -1512,3 +1512,267 @@ async fn failing_pull_request_port_degrades_silently_without_blocking_turns() {
         "a later manual sync must stay accepted"
     );
 }
+
+// Pairing-code redemption regressions: the public POST /api/hosts boundary must refuse hostile
+// base URLs before any outbound request, never chase a peer's redirect, and still store a token
+// from an ordinary loopback peer. Traceability: pairing redemption SSRF hardening.
+
+/// Render a JSON reply from a local pairing fixture without any additional trait imports.
+fn pairing_reply(body: Value) -> Response<Body> {
+    let mut response = Response::new(Body::from(body.to_string()));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// A well-formed token reply a local fixture can hand to a successful redemption.
+fn fixture_pair_response(token: &str, token_id: &str) -> Value {
+    json!({ "token": token, "token_id": token_id, "device_name": "braid" })
+}
+
+/// Reply mode of a local pairing fixture: a token, or a 302 to another address.
+#[derive(Clone)]
+enum FixtureReply {
+    Token(Value),
+    Redirect(String),
+}
+
+/// Shared state of a counting local pairing fixture.
+#[derive(Clone)]
+struct FixtureState {
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+    reply: FixtureReply,
+}
+
+async fn fixture_handler(
+    axum::extract::State(state): axum::extract::State<FixtureState>,
+) -> Response<Body> {
+    state.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    match &state.reply {
+        FixtureReply::Token(value) => pairing_reply(value.clone()),
+        FixtureReply::Redirect(location) => {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::FOUND;
+            response.headers_mut().insert(
+                axum::http::header::LOCATION,
+                HeaderValue::from_str(location).expect("redirect location"),
+            );
+            response
+        }
+    }
+}
+
+/// Bind a counting axum fixture on an ephemeral loopback port and serve it in the background.
+/// Returns its `http://127.0.0.1:<port>` base URL, the shared hit counter and the serving task.
+async fn spawn_pairing_fixture(
+    reply: FixtureReply,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let state = FixtureState {
+        hits: hits.clone(),
+        reply,
+    };
+    let router = Router::new().fallback(fixture_handler).with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local pairing fixture");
+    let addr = listener.local_addr().expect("fixture address");
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("serve local pairing fixture");
+    });
+    (format!("http://{addr}"), hits, task)
+}
+
+// A non-http(s) scheme, embedded userinfo or malformed URL is a validation failure decided before
+// any outbound request; neither the registry nor the secret store is mutated.
+#[tokio::test]
+async fn pairing_redemption_rejects_unsafe_base_urls_before_any_outbound_request() {
+    let local = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(local.state.clone());
+
+    // A reachable fixture behind userinfo makes "no outbound request" directly observable.
+    let (fixture_url, contacts, fixture_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response(&"a".repeat(64), "userinfo-device"),
+    ))
+    .await;
+    let userinfo_url = format!(
+        "http://user:pass@{}",
+        fixture_url.trim_start_matches("http://")
+    );
+
+    for base_url in ["ftp://127.0.0.1:1", &userinfo_url, "not-a-valid-url"] {
+        let rejected = http(
+            router.clone(),
+            with_bearer(
+                json_request(
+                    "POST",
+                    "/api/hosts",
+                    json!({
+                        "display_name": "Unsafe",
+                        "base_url": base_url,
+                        "pairing_code": "code",
+                    }),
+                ),
+                MEMORY_TOKEN,
+            ),
+        )
+        .await;
+        assert_eq!(
+            rejected.status(),
+            StatusCode::BAD_REQUEST,
+            "base_url {base_url} must be refused"
+        );
+        assert_eq!(
+            body_json(rejected).await["code"],
+            json!("validation_failed")
+        );
+        assert!(
+            local.registry.list().await.expect("list").is_empty(),
+            "a rejected base_url must not create a registry row"
+        );
+    }
+    assert_eq!(
+        contacts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the userinfo URL must be rejected before any request reaches the peer"
+    );
+    assert!(
+        local.secrets.snapshot().is_empty(),
+        "a rejected redemption must store no secret"
+    );
+    fixture_task.abort();
+}
+
+// A 302 from the pairing peer must not be followed: the redirect target receives no request, the
+// registration is refused, and the failure does not echo the target's status or address.
+#[tokio::test]
+async fn pairing_redemption_never_follows_redirect_and_hides_target_detail() {
+    let local = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(local.state.clone());
+
+    // The target hands out a valid token, so following the redirect would register a host.
+    let (target_url, target_hits, target_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response(&"b".repeat(64), "redirect-device"),
+    ))
+    .await;
+    let location = format!("{target_url}/api/auth/pair");
+    let (origin_url, origin_hits, origin_task) =
+        spawn_pairing_fixture(FixtureReply::Redirect(location)).await;
+
+    let rejected = http(
+        router,
+        with_bearer(
+            json_request(
+                "POST",
+                "/api/hosts",
+                json!({
+                    "display_name": "Redirect",
+                    "base_url": origin_url,
+                    "pairing_code": "code",
+                }),
+            ),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    let status = rejected.status();
+    let body = body_json(rejected).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a redirect is a redemption failure, not a successful registration"
+    );
+    assert_eq!(body["code"], json!("validation_failed"));
+    let text = body.to_string();
+    assert!(
+        !text.contains(&target_url),
+        "the failure must not leak the redirect target address"
+    );
+    assert!(
+        !text.contains("302"),
+        "the failure must not leak the redirect status"
+    );
+    assert_eq!(
+        target_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the redirect target must receive no request"
+    );
+    assert!(
+        origin_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the origin pairing endpoint must still be contacted"
+    );
+    assert!(
+        local.registry.list().await.expect("list").is_empty(),
+        "a redirected redemption must not register a host"
+    );
+    assert!(local.secrets.snapshot().is_empty());
+    target_task.abort();
+    origin_task.abort();
+}
+
+// An ordinary loopback pairing server still redeems the code into a token persisted for the host.
+#[tokio::test]
+async fn pairing_redemption_against_loopback_server_stores_returned_token() {
+    let local = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(local.state.clone());
+    let token = "c".repeat(64);
+    let (base_url, hits, fixture_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response(&token, "loopback-device"),
+    ))
+    .await;
+
+    let created = http(
+        router,
+        with_bearer(
+            json_request(
+                "POST",
+                "/api/hosts",
+                json!({
+                    "display_name": "Loopback",
+                    "base_url": base_url,
+                    "pairing_code": "code",
+                }),
+            ),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert!(
+        created.status().is_success(),
+        "loopback redemption should register the host"
+    );
+    let body = body_json(created).await;
+    assert!(
+        !body.to_string().contains(&token),
+        "the returned token must not be echoed"
+    );
+    let summary: RemoteHostSummary = serde_json::from_value(body).expect("host summary");
+    assert_eq!(summary.base_url, base_url);
+
+    let rows = local.registry.list().await.expect("list");
+    assert_eq!(rows.len(), 1, "the host must be persisted");
+    assert_eq!(rows[0].token_id, "loopback-device");
+    assert!(
+        local
+            .secrets
+            .snapshot()
+            .values()
+            .any(|value| value == &token),
+        "the redeemed token must live in the injected secret store"
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the pairing endpoint must be contacted exactly once"
+    );
+    fixture_task.abort();
+}

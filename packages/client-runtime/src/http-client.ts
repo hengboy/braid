@@ -365,13 +365,16 @@ export class HttpClient {
     return response.pull_requests;
   }
 
-  /** Re-reads the thread's pull requests from the host `gh` CLI. */
-  async syncThreadPullRequests(threadId: string): Promise<PullRequestRecord[]> {
-    const response = await this.send<PullRequestsResponse>(
+  /**
+   * Enqueues a pull-request re-read from the host `gh` CLI. The host only
+   * acknowledges the accepted effect (`202 accepted`); the refreshed stack
+   * arrives later as a `pull_requests_updated` event or a fresh list read.
+   */
+  async syncThreadPullRequests(threadId: string): Promise<void> {
+    await this.send<unknown>(
       "POST",
       `/api/threads/${encodeURIComponent(threadId)}/pull-requests/sync`,
     );
-    return response.pull_requests;
   }
 
   /** Asks the host for a commit message suggestion from the current diff. */

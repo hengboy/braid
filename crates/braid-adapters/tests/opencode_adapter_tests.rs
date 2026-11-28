@@ -795,3 +795,95 @@ async fn sse_disconnect_reconciles_final_text_from_message_route() {
         "message reconciliation route was not called: {requests:?}"
     );
 }
+
+#[tokio::test]
+async fn usage_updated_before_completion_is_reflected_in_turn_usage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The completion frame deliberately omits usage: the only token accounting available is the
+    // running `session.usage.updated` frame published just before it.
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.usage.updated","session_id":"session-1","usage":{"input_tokens":11,"output_tokens":22}}).to_string(),
+            json!({"type":"session.execution.completed","session_id":"session-1"}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start usage turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnCompleted { usage: Some(usage) }
+                if usage.input_tokens == 11 && usage.output_tokens == 22
+        )),
+        "TurnCompleted should carry the latest usage.updated tokens: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn stalled_event_stream_fails_turn_without_terminating_the_shared_server() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Empty script: the mock sends `server.connected` then stays silent for the first turn.
+    let server = start_mock("secret", vec![], "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_watchdog_timeouts(
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start stalled turn");
+    let error_code = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::TurnFailed { error_code, .. }) => break error_code,
+                Some(_) => {}
+                None => panic!("stalled turn event stream closed before a failure event"),
+            }
+        }
+    })
+    .await
+    .expect("streaming watchdog should fail the stalled turn within the bound");
+    assert_eq!(error_code, "streaming_timeout", "unexpected failure code");
+    assert!(
+        !server.task.is_finished(),
+        "watchdog must not terminate the attached mock server"
+    );
+
+    // The same server still serves a later turn once it produces a completion frame.
+    *server.state.script.lock().await = vec![
+        json!({
+            "type": "session.execution.completed",
+            "session_id": "session-1",
+            "usage": {"input_tokens": 1, "output_tokens": 2},
+        })
+        .to_string(),
+    ];
+    let (tx2, mut rx2) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx2)
+        .await
+        .expect("second turn should start on the same server");
+    let events = collect_to_completion(&mut rx2).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "second turn should complete on the shared server: {events:?}"
+    );
+}

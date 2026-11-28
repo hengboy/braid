@@ -128,6 +128,12 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     threadId: string,
     attachment: AttachmentInfo,
   ): void;
+  /** Replaces a thread's pull request stack with a freshly fetched list. */
+  setPullRequests(
+    hostId: HostId,
+    threadId: string,
+    pullRequests: PullRequestRecord[],
+  ): void;
   applyEvent(hostId: HostId, envelope: EventEnvelope): void;
   applySnapshot(
     hostId: HostId,
@@ -1158,6 +1164,16 @@ export function createBraidStore(): BraidStoreApi {
             attachment,
             (item) => item.attachment_id,
           ),
+        },
+      }));
+    },
+    setPullRequests(hostId, threadId, pullRequests) {
+      const key = normalizeThreadKey(threadId);
+      updateHost(hostId, (host) => ({
+        ...host,
+        pullRequestsByThread: {
+          ...host.pullRequestsByThread,
+          [key]: pullRequests,
         },
       }));
     },

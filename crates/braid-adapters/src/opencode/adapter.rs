@@ -35,7 +35,7 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::executable;
-use crate::process::{self, ActivityMonitor, ManagedProcess};
+use crate::process::{self, ActivityMonitor, ActivityStage, ManagedProcess, WatchdogTimeouts};
 
 use super::protocol;
 
@@ -170,6 +170,7 @@ pub struct OpenCodeAdapter {
     executable_program: Option<PathBuf>,
     client: reqwest::Client,
     managed: AsyncMutex<Option<Arc<ManagedServer>>>,
+    watchdog: WatchdogTimeouts,
     turns: Arc<TurnTable>,
 }
 
@@ -193,8 +194,27 @@ impl OpenCodeAdapter {
             executable_program: executable::find_executable("opencode"),
             client: reqwest::Client::new(),
             managed: AsyncMutex::new(None),
+            watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
         }
+    }
+
+    /// Overrides the per-turn silence budgets as `(streaming, reasoning, tool_running)`.
+    ///
+    /// The budgets guard the server-sent-event stream of one turn only; a timeout fails that turn
+    /// and detaches its reader without stopping the shared attached or managed server.
+    pub fn with_watchdog_timeouts(
+        mut self,
+        streaming: Duration,
+        reasoning: Duration,
+        tool_running: Duration,
+    ) -> Self {
+        self.watchdog = WatchdogTimeouts {
+            streaming,
+            reasoning,
+            tool_running,
+        };
+        self
     }
 
     /// Attaches to a server the operator already runs, keeping any configured password.
@@ -542,13 +562,14 @@ impl ProviderAdapter for OpenCodeAdapter {
             session_id: session_id.clone(),
             decoder,
             pending,
-            tx,
+            tx: tx.clone(),
         };
         let handle = tokio::spawn(reader.run(stream));
         *runtime
             .abort
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(handle.abort_handle());
+        spawn_turn_watchdog(runtime.clone(), self.watchdog, tx);
 
         Ok(TurnHandle {
             thread_id: ctx.thread_id,
@@ -752,6 +773,10 @@ impl TurnReader {
 }
 
 /// Normalises one payload and publishes it, reporting whether it ended the turn.
+///
+/// Every decoded frame proves the stream is alive, so the activity monitor is touched before the
+/// payload is classified. A `session.usage.updated` frame only refreshes the running accounting and
+/// is not published, while a completion without its own accounting reuses the newest tokens seen.
 async fn ingest(
     runtime: &TurnRuntime,
     session_id: &str,
@@ -761,17 +786,43 @@ async fn ingest(
     let Ok(frame) = serde_json::from_str::<Value>(payload) else {
         return false;
     };
-    let Some(event) = protocol::translate(&frame, session_id) else {
+    runtime.monitor.touch();
+    if let Some(usage) = protocol::usage_update(&frame, session_id) {
+        runtime.record_usage(&Some(usage));
+        return false;
+    }
+    let Some(mut event) = protocol::translate(&frame, session_id) else {
         return false;
     };
-    runtime.monitor.touch();
+    match &event {
+        NormalizedAgentEvent::ToolStarted { .. } => {
+            runtime.monitor.set_stage(ActivityStage::ToolRunning);
+        }
+        NormalizedAgentEvent::ToolCompleted { .. } | NormalizedAgentEvent::TextDelta { .. } => {
+            runtime.monitor.set_stage(ActivityStage::Streaming);
+        }
+        NormalizedAgentEvent::ReasoningDelta { .. } => {
+            runtime.monitor.set_stage(ActivityStage::Reasoning);
+        }
+        NormalizedAgentEvent::ApprovalRequested { .. } => runtime.monitor.pause(),
+        _ => {}
+    }
+    let completed_usage = match &event {
+        NormalizedAgentEvent::TurnCompleted { usage } => {
+            usage.clone().or_else(|| runtime.last_usage())
+        }
+        _ => None,
+    };
+    if let Some(usage) = completed_usage {
+        runtime.record_usage(&Some(usage.clone()));
+        event = NormalizedAgentEvent::TurnCompleted { usage: Some(usage) };
+    }
     let terminal = match &event {
         NormalizedAgentEvent::TextDelta { text } => {
             runtime.record_streamed(text);
             false
         }
-        NormalizedAgentEvent::TurnCompleted { usage } => {
-            runtime.record_usage(usage);
+        NormalizedAgentEvent::TurnCompleted { .. } => {
             runtime.monitor.finish();
             true
         }
@@ -785,10 +836,60 @@ async fn ingest(
     terminal
 }
 
+/// Fails a turn whose stream stayed silent past the current stage's budget.
+///
+/// Only this turn is failed: its reader is aborted and the shared server keeps serving sibling and
+/// later turns, which is why no process is terminated here.
+fn spawn_turn_watchdog(
+    runtime: Arc<TurnRuntime>,
+    timeouts: WatchdogTimeouts,
+    tx: mpsc::Sender<NormalizedAgentEvent>,
+) {
+    tokio::spawn(async move {
+        let shortest = timeouts
+            .streaming
+            .min(timeouts.reasoning)
+            .min(timeouts.tool_running);
+        let tick = std::cmp::max(shortest / 4, Duration::from_millis(10));
+        loop {
+            tokio::time::sleep(tick).await;
+            let monitor = &runtime.monitor;
+            if monitor.is_finished() || monitor.is_cancelled() {
+                return;
+            }
+            let stage = monitor.stage();
+            let Some(limit) = timeouts.for_stage(stage) else {
+                continue;
+            };
+            if monitor.idle_for() < limit {
+                continue;
+            }
+            monitor.finish();
+            let error_code = stage.timeout_error_code().to_owned();
+            let _ = tx
+                .send(NormalizedAgentEvent::TurnFailed {
+                    error_code,
+                    message: format!("opencode produced no output for {} ms", limit.as_millis()),
+                })
+                .await;
+            if let Some(abort) = runtime
+                .abort
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+            {
+                abort.abort();
+            }
+            return;
+        }
+    });
+}
+
 /// Completes a turn whose event stream ended before the provider reported a terminal event.
 ///
 /// The persisted session history is authoritative: only its not-yet-streamed suffix is published,
-/// and the turn completes with the last token accounting seen on the stream.
+/// and the turn completes with the last token accounting seen on the stream. A turn the watchdog
+/// already failed is left alone so it never reports two terminal events.
 async fn reconcile(
     client: &reqwest::Client,
     endpoint: &ServerEndpoint,
@@ -796,6 +897,9 @@ async fn reconcile(
     session_id: &str,
     tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) {
+    if runtime.monitor.is_finished() {
+        return;
+    }
     let path = format!("/api/session/{session_id}/message");
     let request = authorized(client, endpoint, reqwest::Method::GET, &path);
     let recovered = tokio::time::timeout(CONNECT_TIMEOUT, async {

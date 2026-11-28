@@ -19,7 +19,7 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
 };
-use braid_protocol::domain::ApprovalDecision;
+use braid_protocol::domain::{ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
 };
@@ -27,13 +27,25 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::executable;
-use crate::process::{self, ManagedProcess};
+use crate::process::{self, ActivityMonitor, ManagedProcess, WatchdogTimeouts};
 
 /// Bounded queue between callers and the task that owns the child's stdin.
 const OUTBOUND_QUEUE: usize = 64;
 
+/// Per-turn delivery state of one shared sidecar, keyed by Braid turn id.
+///
+/// The monitor travels with the sender because one sidecar serves several turns, so each turn owns
+/// its own silence budget even though they share the process.
+#[derive(Clone)]
+struct TurnSink {
+    tx: mpsc::Sender<NormalizedAgentEvent>,
+    monitor: Arc<ActivityMonitor>,
+    /// Wakes the turn's watchdog immediately once the turn ends or is cancelled.
+    wake: Arc<tokio::sync::Notify>,
+}
+
 /// Per-turn event senders of one shared sidecar, keyed by Braid turn id.
-type TurnSenders = Arc<Mutex<HashMap<String, mpsc::Sender<NormalizedAgentEvent>>>>;
+type TurnSenders = Arc<Mutex<HashMap<String, TurnSink>>>;
 
 /// A running sidecar and the turns it currently serves.
 struct Sidecar {
@@ -50,21 +62,23 @@ impl Sidecar {
         })
     }
 
-    fn register(&self, turn_id: String, tx: mpsc::Sender<NormalizedAgentEvent>) {
-        self.lock_turns().insert(turn_id, tx);
+    fn register(&self, turn_id: String, sink: TurnSink) {
+        self.lock_turns().insert(turn_id, sink);
     }
 
     fn forget(&self, turn_id: &str) {
         self.lock_turns().remove(turn_id);
     }
 
+    fn sink(&self, turn_id: &str) -> Option<TurnSink> {
+        self.lock_turns().get(turn_id).cloned()
+    }
+
     fn drop_turns(&self) {
         self.lock_turns().clear();
     }
 
-    fn lock_turns(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, mpsc::Sender<NormalizedAgentEvent>>> {
+    fn lock_turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, TurnSink>> {
         self.turns
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -77,6 +91,7 @@ pub struct ClaudeSdkBridgeAdapter {
     args: Vec<String>,
     bundled_cli: bool,
     claude_path: Option<PathBuf>,
+    watchdog: WatchdogTimeouts,
     sidecar: AsyncMutex<Option<Arc<Sidecar>>>,
 }
 
@@ -88,6 +103,7 @@ impl ClaudeSdkBridgeAdapter {
             args: Vec::new(),
             bundled_cli: false,
             claude_path: None,
+            watchdog: WatchdogTimeouts::default(),
             sidecar: AsyncMutex::new(None),
         }
     }
@@ -99,6 +115,7 @@ impl ClaudeSdkBridgeAdapter {
             args,
             bundled_cli: false,
             claude_path: None,
+            watchdog: WatchdogTimeouts::default(),
             sidecar: AsyncMutex::new(None),
         }
     }
@@ -112,6 +129,24 @@ impl ClaudeSdkBridgeAdapter {
     /// Sets the host Claude Code executable path forwarded to a non-bundled sidecar.
     pub fn with_claude_path(mut self, path: Option<PathBuf>) -> Self {
         self.claude_path = path;
+        self
+    }
+
+    /// Overrides the per-turn silence budgets as `(streaming, reasoning, tool_running)`.
+    ///
+    /// A budget belongs to one turn. Expiry fails that turn and asks the sidecar to cancel it; the
+    /// shared process stays alive for sibling and later turns.
+    pub fn with_watchdog_timeouts(
+        mut self,
+        streaming: std::time::Duration,
+        reasoning: std::time::Duration,
+        tool_running: std::time::Duration,
+    ) -> Self {
+        self.watchdog = WatchdogTimeouts {
+            streaming,
+            reasoning,
+            tool_running,
+        };
         self
     }
 
@@ -212,7 +247,9 @@ impl ClaudeSdkBridgeAdapter {
 /// Routes one sidecar notification to the turn named by its `turn_id`.
 ///
 /// A cancelled turn loses its sender without a completion so the runtime observes a closed stream,
-/// while a terminal event closes the stream right after it is delivered.
+/// while a terminal event closes the stream right after it is delivered. Every delivered
+/// notification refreshes that turn's own activity monitor, and a permission request pauses it until
+/// the host answers.
 async fn dispatch(turns: &TurnSenders, frame: &Value) {
     let method = frame
         .get("method")
@@ -228,10 +265,14 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
         .to_owned();
 
     if method == "turn.cancelled" {
-        turns
+        if let Some(sink) = turns
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&turn_id);
+            .remove(&turn_id)
+        {
+            sink.monitor.finish();
+            sink.wake.notify_one();
+        }
         return;
     }
 
@@ -251,6 +292,27 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
                 .unwrap_or_default()
                 .to_owned(),
         },
+        "permission.requested" => {
+            let input = params
+                .get("input")
+                .or_else(|| frame.get("input"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            NormalizedAgentEvent::ApprovalRequested {
+                request_id: string_field(&params, frame, "request_id")
+                    .unwrap_or_default()
+                    .to_owned(),
+                kind: ApprovalKind::ToolApproval,
+                request: ApprovalRequest {
+                    tool_name: string_field(&params, frame, "tool_name").map(str::to_owned),
+                    command: input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    payload: input,
+                },
+            }
+        }
         "turn.completed" => NormalizedAgentEvent::TurnCompleted { usage: None },
         "turn.failed" => NormalizedAgentEvent::TurnFailed {
             error_code: string_field(&params, frame, "error_code")
@@ -268,15 +330,20 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
         NormalizedAgentEvent::TurnCompleted { .. } | NormalizedAgentEvent::TurnFailed { .. }
     );
 
-    let sender = turns
+    let sink = turns
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .get(&turn_id)
         .cloned();
-    let Some(sender) = sender else {
+    let Some(sink) = sink else {
         return;
     };
-    if sender.send(event).await.is_err() {
+    match &event {
+        NormalizedAgentEvent::ApprovalRequested { .. } => sink.monitor.pause(),
+        _ if terminal => sink.monitor.finish(),
+        _ => sink.monitor.touch(),
+    }
+    if sink.tx.send(event).await.is_err() {
         return;
     }
     if terminal {
@@ -284,6 +351,7 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(&turn_id);
+        sink.wake.notify_one();
     }
 }
 
@@ -293,6 +361,60 @@ fn string_field<'a>(params: &'a Value, frame: &'a Value, key: &str) -> Option<&'
         .get(key)
         .and_then(Value::as_str)
         .or_else(|| frame.get(key).and_then(Value::as_str))
+}
+
+/// Fails a turn whose sidecar stream stayed silent past the current stage's budget.
+///
+/// The shared process is never terminated: the failed turn is forgotten, a `turn.cancel` is queued
+/// for the sidecar and the next turn continues on the same child.
+fn spawn_turn_watchdog(
+    sidecar: Arc<Sidecar>,
+    monitor: Arc<ActivityMonitor>,
+    wake: Arc<tokio::sync::Notify>,
+    turn_id: String,
+    timeouts: WatchdogTimeouts,
+    tx: mpsc::Sender<NormalizedAgentEvent>,
+) {
+    tokio::spawn(async move {
+        let shortest = timeouts
+            .streaming
+            .min(timeouts.reasoning)
+            .min(timeouts.tool_running);
+        let tick = std::cmp::max(shortest / 4, std::time::Duration::from_millis(10));
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(tick) => {}
+                () = wake.notified() => {}
+            }
+            if monitor.is_finished() || monitor.is_cancelled() {
+                return;
+            }
+            let stage = monitor.stage();
+            let Some(limit) = timeouts.for_stage(stage) else {
+                continue;
+            };
+            if monitor.idle_for() < limit {
+                continue;
+            }
+            monitor.finish();
+            let error_code = stage.timeout_error_code().to_owned();
+            let _ = tx
+                .send(NormalizedAgentEvent::TurnFailed {
+                    error_code,
+                    message: format!("claude_sdk produced no output for {} ms", limit.as_millis()),
+                })
+                .await;
+            sidecar.forget(&turn_id);
+            let _ = sidecar
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn.cancel",
+                    "params": { "turn_id": turn_id },
+                }))
+                .await;
+            return;
+        }
+    });
 }
 
 #[async_trait]
@@ -345,7 +467,16 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
     ) -> Result<TurnHandle, AdapterError> {
         let sidecar = self.ensure_sidecar(&ctx).await?;
         // The sender is registered before the request so an eager answer is never dropped.
-        sidecar.register(ctx.turn_id.clone(), tx);
+        let monitor = Arc::new(ActivityMonitor::new());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        sidecar.register(
+            ctx.turn_id.clone(),
+            TurnSink {
+                tx: tx.clone(),
+                monitor: monitor.clone(),
+                wake: wake.clone(),
+            },
+        );
         let frame = json!({
             "jsonrpc": "2.0",
             "method": "turn.start",
@@ -355,6 +486,14 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
             sidecar.forget(&ctx.turn_id);
             return Err(error);
         }
+        spawn_turn_watchdog(
+            sidecar,
+            monitor,
+            wake,
+            ctx.turn_id.clone(),
+            self.watchdog,
+            tx,
+        );
         Ok(TurnHandle {
             thread_id: ctx.thread_id,
             turn_id: ctx.turn_id,
@@ -378,6 +517,10 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
         let Some(sidecar) = sidecar else {
             return Ok(());
         };
+        if let Some(sink) = sidecar.sink(&handle.turn_id) {
+            sink.monitor.cancel();
+            sink.wake.notify_one();
+        }
         // A sidecar that already exited has nothing left to cancel.
         let _ = sidecar
             .send(json!({
@@ -391,13 +534,34 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
 
     async fn respond_approval(
         &self,
-        _handle: &TurnHandle,
-        _request_id: &str,
-        _decision: ApprovalDecision,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::Unsupported(
-            "claude_sdk does not route approval responses".to_owned(),
-        ))
+        let sidecar = self.sidecar.lock().await.clone();
+        let Some(sidecar) = sidecar else {
+            return Err(AdapterError::Internal(
+                "Claude SDK bridge sidecar is not running".to_owned(),
+            ));
+        };
+        let allow = matches!(decision.outcome, ApprovalOutcome::Approved);
+        let updated_input = decision.modified_input.unwrap_or(Value::Null);
+        sidecar
+            .send(json!({
+                "jsonrpc": "2.0",
+                "method": "permission.respond",
+                "params": {
+                    "turn_id": handle.turn_id,
+                    "request_id": request_id,
+                    "decision": if allow { "allow" } else { "deny" },
+                    "updated_input": updated_input,
+                },
+            }))
+            .await?;
+        if let Some(sink) = sidecar.sink(&handle.turn_id) {
+            sink.monitor.resume();
+        }
+        Ok(())
     }
 
     async fn respond_user_input(

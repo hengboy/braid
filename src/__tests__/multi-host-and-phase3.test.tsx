@@ -27,7 +27,7 @@ import type { ComponentType } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
-import type { HostSwitcherHost } from "../features/hosts";
+import type { HostApprovalItem, HostSwitcherHost } from "../features/hosts";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import { ReviewDrawer, TerminalPane } from "../features/review";
 import { Composer } from "../features/thread/Composer";
@@ -197,7 +197,7 @@ function createFakeClient() {
       })),
       createPtySession: vi.fn(async () => ({
         session_id: "pty-1",
-        status: "running",
+        status: "running" as const,
       })),
       listAttachments: vi.fn(async () => []),
       uploadAttachment: vi.fn(async () => {
@@ -1047,5 +1047,200 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
     expect(
       screen.queryByRole("button", { name: /new terminal/i }),
     ).not.toBeInTheDocument();
+  });
+});
+
+// Real App wiring: no component casts. The root workbench itself must thread
+// store projections, HTTP methods and manager callbacks into its feature panes.
+
+function wiredDescriptor(supportsPty: boolean): HostDescriptor {
+  return {
+    ...limitedDescriptor(),
+    host_id: "local-host",
+    display_name: "Local Workstation",
+    kind: "local_embedded",
+    available_providers: [],
+    capabilities: hostCapabilities({
+      supports_pty: supportsPty,
+      supports_pr_sync: true,
+      supports_paginated_diff: true,
+    }),
+  };
+}
+
+type WiredHarness = {
+  client: AppProps["client"];
+  manager: AppProps["manager"];
+  selectHost: ReturnType<typeof vi.fn>;
+  syncThreadPullRequests: ReturnType<typeof vi.fn>;
+  generateCommitMessage: ReturnType<typeof vi.fn>;
+  setDescriptor: (supportsPty: boolean) => void;
+};
+
+function createWiredHarness(approvalThreadId: string): WiredHarness {
+  const base = createFakeClient();
+  const store = base.store;
+  const project: Project = {
+    project_id: "proj-1",
+    name: "braid",
+    root_path: "/work/braid",
+    default_branch: "main",
+    created_at: 1,
+    updated_at: 1,
+  };
+  const first = phase3Thread();
+  const second = phase3Thread({
+    thread_id: "thread-2",
+    title: "Approval thread",
+    workspace_id: "ws-2",
+  });
+  const workspace = phase3Workspace();
+  const pullRequests = phase3PullRequests();
+
+  store.setHostDescriptor("local-host", wiredDescriptor(false));
+  store.setProjects("local-host", [project]);
+  store.setThreads("local-host", "proj-1", [first, second]);
+  store.applyEvent("local-host", {
+    seq: 1,
+    stream_id: "thread-1",
+    event: { type: "workspace_updated", workspace },
+  });
+  store.applyEvent("local-host", {
+    seq: 2,
+    stream_id: "thread-1",
+    event: {
+      type: "pull_requests_updated",
+      thread_id: "thread-1",
+      pull_requests: pullRequests,
+    },
+  } satisfies EventEnvelope);
+
+  const listThreadPullRequests = vi.fn(async () => pullRequests);
+  const syncThreadPullRequests = vi.fn(async () => undefined);
+  const generateCommitMessage = vi.fn(async () => ({
+    message: "feat: add PR stack badges",
+    source: "provider_fast" as const,
+  }));
+  const http = {
+    ...base.http,
+    listProjects: vi.fn(async () => [project]),
+    listThreads: vi.fn(async () => [first, second]),
+    listWorkspaces: vi.fn(async () => [workspace]),
+    listThreadPullRequests,
+    syncThreadPullRequests,
+    generateCommitMessage,
+  };
+  const client: AppProps["client"] = { ...base, http };
+  const selectHost = vi.fn();
+  const jumpApproval = {
+    ...approval("approval-jump"),
+    thread_id: approvalThreadId,
+  };
+  const pending: HostApprovalItem[] = [
+    { hostId: "remote-1", approval: jumpApproval },
+  ];
+  const manager: AppProps["manager"] = {
+    hosts: () => switcherHosts(),
+    totalPendingApprovals: () => pending.length,
+    onUpdate: () => () => undefined,
+    pendingApprovals: () => pending,
+    selectHost,
+  };
+
+  return {
+    client,
+    manager,
+    selectHost,
+    syncThreadPullRequests,
+    generateCommitMessage,
+    setDescriptor: (supportsPty: boolean) => {
+      act(() => {
+        store.setHostDescriptor("local-host", wiredDescriptor(supportsPty));
+      });
+    },
+  };
+}
+
+function renderWiredApp(harness: WiredHarness) {
+  return render(
+    <AppProviders>
+      <App client={harness.client} manager={harness.manager} />
+    </AppProviders>,
+  );
+}
+
+describe("real App workbench wiring", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+    platformHarness.updateTrayBadge.mockClear();
+  });
+
+  it("app_wires_pr_badges_rename_commit_message_and_pty_capability", async () => {
+    const h = createWiredHarness("thread-2");
+    renderWiredApp(h);
+
+    expect(await screen.findAllByText("#7")).not.toHaveLength(0);
+    expect(screen.getAllByText("#6").length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/open/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/stack order 2/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/stack order 1/i).length).toBeGreaterThan(0);
+
+    fireEvent.click(
+      screen.getAllByRole("button", { name: /refresh pull requests/i })[0],
+    );
+    expect(h.syncThreadPullRequests).toHaveBeenCalledWith("thread-1");
+
+    fireEvent.click(screen.getByRole("button", { name: /rename thread/i }));
+    fireEvent.change(screen.getByRole("textbox", { name: /thread title/i }), {
+      target: { value: "Renamed thread" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() =>
+      expect(h.client.submit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "thread_rename",
+          thread_id: "thread-1",
+          title: "Renamed thread",
+        }),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^review$/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /generate commit message/i }),
+    );
+    expect(
+      await screen.findByText("feat: add PR stack badges"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/provider_fast/i)).toBeInTheDocument();
+    expect(h.generateCommitMessage).toHaveBeenCalledWith("proj-1", {
+      workspace_id: "ws-1",
+      thread_id: "thread-1",
+    });
+
+    expect(
+      screen.queryByRole("tab", { name: /terminal/i }),
+    ).not.toBeInTheDocument();
+    h.setDescriptor(true);
+    expect(
+      await screen.findByRole("tab", { name: /terminal/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("app_approval_jump_selects_host_and_approval_thread", async () => {
+    const h = createWiredHarness("thread-2");
+    renderWiredApp(h);
+
+    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /jump approval-jump/i,
+      }),
+    );
+    expect(h.selectHost).toHaveBeenCalledWith("remote-1");
+
+    const pane = screen.getByRole("region", { name: "Thread workspace" });
+    expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
   });
 });

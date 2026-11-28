@@ -7,6 +7,8 @@ import type {
   HostKind,
   RemoteHostSummary,
   ServerEvent,
+  Thread,
+  ThreadStatus,
 } from "@braid/protocol-ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HostManager, type HostManagerOptions } from "../src/host-manager";
@@ -468,5 +470,98 @@ describe("HostManager reconnect global subscription", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+/** Socket frames carry a plain thread row for the status-change summary. */
+function authThread(threadId: string, status: ThreadStatus): Thread {
+  return {
+    thread_id: threadId,
+    project_id: "p1",
+    workspace_id: `ws-${threadId}`,
+    title: threadId,
+    status,
+    provider: "codex",
+    provider_session_id: null,
+    model: "gpt-5",
+    reasoning_effort: null,
+    permission_mode: "supervised",
+    interaction_mode: "normal",
+    queue_held: false,
+    last_event_seq: 0,
+    updated_at: 1,
+  };
+}
+
+/** Counts latency probes sent on every socket of one pooled host. */
+function pingCount(
+  h: ReturnType<typeof createHarness>,
+  hostId: string,
+): number {
+  return h.sockets
+    .filter((socket) => socket.url.includes(hostId))
+    .reduce(
+      (total, socket) =>
+        total +
+        socket.sent.filter((frame) => frame.method === "session_ping").length,
+      0,
+    );
+}
+
+describe("HostManager summary freshness", () => {
+  it("reconnect_hello_reissues_session_ping_and_refreshes_rtt", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = createHarness({ platformMode: "desktop" });
+      await h.start();
+
+      const before = pingCount(h, "remote-1");
+      expect(before, "the initial connection probes latency").toBeGreaterThan(
+        0,
+      );
+      expect(typeof h.manager.get("remote-1")?.rttMs).toBe("number");
+
+      h.socketFor("remote-1")?.drop();
+      await flush();
+      expect(h.manager.get("remote-1")?.status).toBe("reconnecting");
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flush();
+      expect(h.manager.get("remote-1")?.status).toBe("connected");
+      expect(h.manager.get("remote-1")?.descriptor?.host_id).toBe("remote-1");
+
+      // A second `session.hello` must make the pool measure the new session,
+      // not merely restore the previous latency value.
+      expect(pingCount(h, "remote-1")).toBeGreaterThan(before);
+      expect(typeof h.manager.get("remote-1")?.rttMs).toBe("number");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("thread_updated_non_auth_status_clears_auth_required_thread", async () => {
+    const h = createHarness({ platformMode: "desktop" });
+    await h.start();
+    const socket = h.socketFor("remote-1");
+    expect(socket).toBeDefined();
+
+    socket?.deliverEvent(1, "global", {
+      type: "auth_required",
+      thread_id: "thread-auth",
+      provider: "codex",
+      message: "sign in required",
+    });
+    await flush();
+    expect(h.manager.authRequiredThreads()).toEqual([
+      { hostId: "remote-1", threadId: "thread-auth" },
+    ]);
+
+    // The auth prompt is stale once the same thread reports a normal status.
+    socket?.deliverEvent(2, "global", {
+      type: "thread_updated",
+      thread: authThread("thread-auth", "idle"),
+    });
+    await flush();
+    expect(h.manager.authRequiredThreads()).toEqual([]);
   });
 });
