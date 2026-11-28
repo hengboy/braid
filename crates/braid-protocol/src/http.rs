@@ -8,6 +8,7 @@ use crate::domain::{
     Workspace,
 };
 use crate::error::ErrorCode;
+use crate::host::HostDescriptor;
 
 /// Liveness and compatibility summary returned by `GET /api/health`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
@@ -373,4 +374,200 @@ pub struct ErrorBody {
     pub code: ErrorCode,
     pub message: String,
     pub detail: Option<String>,
+}
+
+/// Public metadata of one remote host in the federation registry.
+///
+/// Credentials never travel in this summary; only the secret store holds them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct RemoteHostSummary {
+    pub host_id: String,
+    pub display_name: String,
+    pub base_url: String,
+    pub ws_url: String,
+    pub token_id: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Remote host listing returned by `GET /api/remote-hosts`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct RemoteHostsResponse {
+    pub hosts: Vec<RemoteHostSummary>,
+}
+
+/// Request body for registering a remote host, sent to `POST /api/remote-hosts`.
+///
+/// A supplied pairing code is redeemed for a device token; an explicit token skips pairing.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct CreateRemoteHostRequest {
+    pub display_name: String,
+    pub base_url: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pairing_code: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub token: Option<String>,
+}
+
+/// Request body for updating a remote host, sent to `PATCH /api/remote-hosts/:id`.
+///
+/// Every field is optional; an empty body is an idempotent no-op.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UpdateRemoteHostRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub enabled: Option<bool>,
+}
+
+/// The connection endpoints and device token of one remote host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct RemoteHostCredentialsResponse {
+    pub host_id: String,
+    pub base_url: String,
+    pub ws_url: String,
+    pub token: String,
+}
+
+wire_enum! {
+    /// Whether a directory entry is a regular file or a directory.
+    #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+    FsListEntryKind {
+        File => "file",
+        Directory => "directory",
+    }
+}
+
+/// One entry of a sandboxed directory listing.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct FsListEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: FsListEntryKind,
+}
+
+/// One directory listing inside the configured project roots.
+///
+/// A single-root listing reports its absolute `current_path`; the multi-root virtual view uses an
+/// empty `current_path` and one directory entry per allowed root.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct FsListResponse {
+    pub current_path: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_path: Option<String>,
+    pub roots: Vec<String>,
+    pub entries: Vec<FsListEntry>,
+}
+
+wire_enum! {
+    /// Review state of a stacked pull request.
+    #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+    PullRequestState {
+        Open => "open",
+        Draft => "draft",
+        Merged => "merged",
+        Closed => "closed",
+    }
+}
+
+/// One pull request of a thread's branch stack.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct PullRequestRecord {
+    pub number: i64,
+    pub title: String,
+    pub state: PullRequestState,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub stack_order: i64,
+    pub url: String,
+}
+
+/// Pull request listing for one thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct PullRequestsResponse {
+    pub pull_requests: Vec<PullRequestRecord>,
+}
+
+wire_enum! {
+    /// Where generated short text such as a commit message came from.
+    #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+    TextGenerationSource {
+        ProviderFast => "provider_fast",
+        LocalFallback => "local_fallback",
+    }
+}
+
+/// Request body for generating a commit message from a workspace or thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct CommitMessageRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+}
+
+/// A generated commit message together with the generator that produced it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct CommitMessageResponse {
+    pub message: String,
+    pub source: TextGenerationSource,
+}
+
+/// Bounded counters describing the running host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct DiagnosticsRuntimeSummary {
+    pub uptime_ms: u64,
+    pub thread_count: u64,
+    pub turn_count: u64,
+    pub pending_approval_count: u64,
+    pub device_token_count: u64,
+}
+
+/// Redacted host diagnostics exported for support.
+///
+/// `config_toml` and `log_tail` pass through the shared redaction pass before export.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct DiagnosticsBundle {
+    pub generated_at: i64,
+    pub host: HostDescriptor,
+    pub config_toml: String,
+    pub runtime: DiagnosticsRuntimeSummary,
+    pub log_tail: String,
 }

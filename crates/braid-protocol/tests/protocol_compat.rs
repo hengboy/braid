@@ -22,6 +22,13 @@ use braid_protocol::{
     ThreadCreateParams, ThreadSubscribeResult, TrustWarning, UpdateProjectRequest, Workspace,
     WorkspaceCleanResult, WorkspaceMergeResult, WorkspaceMode, WorkspacesResponse,
 };
+use braid_protocol::{
+    CommitMessageRequest, CommitMessageResponse, CreateRemoteHostRequest, DiagnosticsBundle,
+    DiagnosticsRuntimeSummary, FsListEntry, FsListEntryKind, FsListResponse, GlobalSubscribeResult,
+    PongResult, PullRequestRecord, PullRequestState, PullRequestsResponse,
+    RemoteHostCredentialsResponse, RemoteHostSummary, RemoteHostsResponse, TextGenerationSource,
+    UpdateRemoteHostRequest,
+};
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
 
 #[test]
@@ -1338,4 +1345,503 @@ fn additive_error_codes_round_trip_and_legacy_codes_stay_usable() {
         serde_json::from_value::<ErrorCode>(json!("brand_new_error")).unwrap(),
         ErrorCode::Unknown
     ));
+}
+
+// ---- Federation, ecosystem and diagnostics wire types -----------------------
+
+#[test]
+fn remote_host_summary_tolerates_missing_fields_and_extras() {
+    let host: RemoteHostSummary = serde_json::from_value(json!({
+        "host_id": "rh-1",
+        "display_name": "Remote One",
+        "base_url": "http://127.0.0.1:7420",
+        "ws_url": "ws://127.0.0.1:7420/ws/rpc",
+        "token_id": "tok-1",
+        "enabled": true,
+        "created_at": 1700000000000i64,
+        "updated_at": 1700000000001i64,
+        "future_flag": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&host).unwrap();
+    assert_eq!(value["host_id"], json!("rh-1"));
+    assert_eq!(value["base_url"], json!("http://127.0.0.1:7420"));
+    assert_eq!(value["token_id"], json!("tok-1"));
+    assert_eq!(value["enabled"], json!(true));
+    assert!(value.get("future_flag").is_none());
+
+    let legacy: RemoteHostSummary = serde_json::from_value(json!({ "host_id": "rh-2" })).unwrap();
+    assert!(serde_json::to_value(legacy).unwrap().is_object());
+}
+
+#[test]
+fn remote_hosts_response_round_trips_hosts_and_ignores_extras() {
+    let response: RemoteHostsResponse = serde_json::from_value(json!({
+        "hosts": [{ "host_id": "rh-1" }, { "host_id": "rh-2" }],
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["hosts"][0]["host_id"], json!("rh-1"));
+    assert_eq!(value["hosts"][1]["host_id"], json!("rh-2"));
+    assert!(value.get("future").is_none());
+
+    let empty: RemoteHostsResponse = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(serde_json::to_value(empty).unwrap()["hosts"], json!([]));
+}
+
+#[test]
+fn create_remote_host_request_optional_fields_default_to_null() {
+    let empty: CreateRemoteHostRequest = serde_json::from_value(json!({})).unwrap();
+    let value = serde_json::to_value(empty).unwrap();
+    assert!(value.get("pairing_code").is_some());
+    assert_eq!(value["pairing_code"], json!(null));
+    assert!(value.get("token").is_some());
+    assert_eq!(value["token"], json!(null));
+
+    let explicit: CreateRemoteHostRequest = serde_json::from_value(json!({
+        "display_name": "Remote One",
+        "base_url": "http://127.0.0.1:7420",
+        "pairing_code": "pair-1",
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(explicit).unwrap();
+    assert_eq!(value["pairing_code"], json!("pair-1"));
+    assert_eq!(value["token"], json!(null));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
+fn update_remote_host_request_optional_fields_default_to_null() {
+    let empty: UpdateRemoteHostRequest = serde_json::from_value(json!({})).unwrap();
+    let value = serde_json::to_value(empty).unwrap();
+    for field in ["display_name", "base_url", "enabled"] {
+        assert!(
+            value.get(field).is_some(),
+            "{field} must appear on the wire"
+        );
+        assert_eq!(value[field], json!(null), "{field} must serialize as null");
+    }
+
+    let explicit: UpdateRemoteHostRequest =
+        serde_json::from_value(json!({ "display_name": "Renamed", "enabled": false })).unwrap();
+    let value = serde_json::to_value(explicit).unwrap();
+    assert_eq!(value["display_name"], json!("Renamed"));
+    assert_eq!(value["enabled"], json!(false));
+    assert_eq!(value["base_url"], json!(null));
+}
+
+#[test]
+fn remote_host_credentials_response_round_trips_token_and_ignores_extras() {
+    let creds: RemoteHostCredentialsResponse = serde_json::from_value(json!({
+        "host_id": "rh-1",
+        "base_url": "http://127.0.0.1:7420",
+        "ws_url": "ws://127.0.0.1:7420/ws/rpc",
+        "token": "secret-token",
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&creds).unwrap();
+    assert_eq!(value["host_id"], json!("rh-1"));
+    assert_eq!(value["ws_url"], json!("ws://127.0.0.1:7420/ws/rpc"));
+    assert_eq!(value["token"], json!("secret-token"));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
+fn fs_list_entry_kind_round_trips_known_kinds_and_unknown() {
+    for wire in ["file", "directory"] {
+        let kind: FsListEntryKind = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(wire));
+    }
+    let unknown: FsListEntryKind = serde_json::from_value(json!("symlink")).unwrap();
+    assert!(matches!(unknown, FsListEntryKind::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn fs_list_entry_tolerates_missing_fields_and_unknown_extras() {
+    let entry: FsListEntry = serde_json::from_value(json!({
+        "name": "a.txt",
+        "path": "/roots/proj/a.txt",
+        "kind": "file",
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&entry).unwrap();
+    assert_eq!(value["name"], json!("a.txt"));
+    assert_eq!(value["path"], json!("/roots/proj/a.txt"));
+    assert_eq!(value["kind"], json!("file"));
+    assert!(value.get("future").is_none());
+
+    let legacy: FsListEntry = serde_json::from_value(json!({})).unwrap();
+    assert!(serde_json::to_value(legacy).unwrap().is_object());
+}
+
+#[test]
+fn fs_list_single_root_view_round_trips() {
+    let response: FsListResponse = serde_json::from_value(json!({
+        "current_path": "/roots/proj",
+        "parent_path": null,
+        "roots": ["/roots/proj"],
+        "entries": [{ "name": "a.txt", "path": "/roots/proj/a.txt", "kind": "file" }],
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["current_path"], json!("/roots/proj"));
+    assert_eq!(value["parent_path"], json!(null));
+    assert_eq!(value["roots"], json!(["/roots/proj"]));
+    assert_eq!(value["entries"][0]["name"], json!("a.txt"));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
+fn fs_list_multi_root_virtual_view_matches_roots_to_entries() {
+    let response: FsListResponse = serde_json::from_value(json!({
+        "current_path": "",
+        "parent_path": null,
+        "roots": ["/roots/a", "/roots/b"],
+        "entries": [
+            { "name": "a", "path": "/roots/a", "kind": "directory" },
+            { "name": "b", "path": "/roots/b", "kind": "directory" }
+        ]
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["current_path"], json!(""));
+    assert_eq!(value["parent_path"], json!(null));
+    assert_eq!(value["roots"], json!(["/roots/a", "/roots/b"]));
+    assert_eq!(value["entries"][0]["path"], value["roots"][0]);
+    assert_eq!(value["entries"][1]["path"], value["roots"][1]);
+}
+
+#[test]
+fn pull_request_state_round_trips_all_states_and_unknown() {
+    for wire in ["open", "draft", "merged", "closed"] {
+        let state: PullRequestState = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(serde_json::to_value(state).unwrap(), json!(wire));
+    }
+    assert!(matches!(
+        serde_json::from_value::<PullRequestState>(json!("open")).unwrap(),
+        PullRequestState::Open
+    ));
+    let unknown: PullRequestState = serde_json::from_value(json!("reopened")).unwrap();
+    assert!(matches!(unknown, PullRequestState::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn pull_request_record_and_response_tolerate_missing_fields_and_extras() {
+    let record: PullRequestRecord = serde_json::from_value(json!({
+        "number": 42,
+        "title": "Stacked change",
+        "state": "draft",
+        "head_branch": "feat/b",
+        "base_branch": "feat/a",
+        "stack_order": 2,
+        "url": "https://github.com/o/r/pull/42",
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&record).unwrap();
+    assert_eq!(value["number"], json!(42));
+    assert_eq!(value["state"], json!("draft"));
+    assert_eq!(value["stack_order"], json!(2));
+    assert_eq!(value["url"], json!("https://github.com/o/r/pull/42"));
+    assert!(value.get("future").is_none());
+
+    let response: PullRequestsResponse = serde_json::from_value(json!({
+        "pull_requests": [{ "number": 42, "state": "open" }],
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["pull_requests"][0]["number"], json!(42));
+    assert!(value.get("future").is_none());
+
+    let empty: PullRequestsResponse = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(
+        serde_json::to_value(empty).unwrap()["pull_requests"],
+        json!([])
+    );
+}
+
+#[test]
+fn text_generation_source_round_trips_sources_and_unknown() {
+    for wire in ["provider_fast", "local_fallback"] {
+        let source: TextGenerationSource = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(serde_json::to_value(source).unwrap(), json!(wire));
+    }
+    assert!(matches!(
+        serde_json::from_value::<TextGenerationSource>(json!("provider_fast")).unwrap(),
+        TextGenerationSource::ProviderFast
+    ));
+    let unknown: TextGenerationSource = serde_json::from_value(json!("hosted_api")).unwrap();
+    assert!(matches!(unknown, TextGenerationSource::Unknown));
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn commit_message_request_optional_fields_default_to_null() {
+    let empty: CommitMessageRequest = serde_json::from_value(json!({})).unwrap();
+    let value = serde_json::to_value(empty).unwrap();
+    assert_eq!(value["workspace_id"], json!(null));
+    assert_eq!(value["thread_id"], json!(null));
+
+    let explicit: CommitMessageRequest =
+        serde_json::from_value(json!({ "workspace_id": "ws-1", "thread_id": "t-1" })).unwrap();
+    let value = serde_json::to_value(explicit).unwrap();
+    assert_eq!(value["workspace_id"], json!("ws-1"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+}
+
+#[test]
+fn commit_message_response_round_trips_message_and_source() {
+    let response: CommitMessageResponse = serde_json::from_value(json!({
+        "message": "feat: add federation",
+        "source": "local_fallback",
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(value["message"], json!("feat: add federation"));
+    assert_eq!(value["source"], json!("local_fallback"));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
+fn diagnostics_runtime_summary_counters_round_trip() {
+    let runtime: DiagnosticsRuntimeSummary = serde_json::from_value(json!({
+        "uptime_ms": 123456,
+        "thread_count": 2,
+        "turn_count": 7,
+        "pending_approval_count": 1,
+        "device_token_count": 3,
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&runtime).unwrap();
+    assert_eq!(value["uptime_ms"], json!(123456));
+    assert_eq!(value["thread_count"], json!(2));
+    assert_eq!(value["turn_count"], json!(7));
+    assert_eq!(value["pending_approval_count"], json!(1));
+    assert_eq!(value["device_token_count"], json!(3));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
+fn diagnostics_bundle_round_trips_and_tolerates_missing_fields() {
+    let bundle: DiagnosticsBundle = serde_json::from_value(json!({
+        "generated_at": 1700000000000i64,
+        "host": { "host_id": "h-1", "display_name": "Host One" },
+        "config_toml": "[server]\nallowed_origins = []",
+        "runtime": {
+            "uptime_ms": 100,
+            "thread_count": 1,
+            "turn_count": 2,
+            "pending_approval_count": 0,
+            "device_token_count": 1
+        },
+        "log_tail": "[redacted] last line",
+        "future": true
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&bundle).unwrap();
+    assert_eq!(value["generated_at"], json!(1700000000000i64));
+    assert_eq!(value["host"]["host_id"], json!("h-1"));
+    assert_eq!(
+        value["config_toml"],
+        json!("[server]\nallowed_origins = []")
+    );
+    assert_eq!(value["runtime"]["uptime_ms"], json!(100));
+    assert_eq!(value["log_tail"], json!("[redacted] last line"));
+    assert!(value.get("future").is_none());
+
+    let back: DiagnosticsBundle = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(back).unwrap(), value);
+
+    let legacy: DiagnosticsBundle = serde_json::from_value(json!({})).unwrap();
+    assert!(serde_json::to_value(legacy).unwrap().is_object());
+}
+
+#[test]
+fn global_subscribe_and_session_ping_commands_are_recognized() {
+    let global: Command = serde_json::from_value(json!({ "method": "global_subscribe" })).unwrap();
+    assert!(matches!(global, Command::GlobalSubscribe));
+    assert_eq!(
+        serde_json::to_value(&global).unwrap()["method"],
+        json!("global_subscribe")
+    );
+
+    let ping: Command = serde_json::from_value(json!({ "method": "session_ping" })).unwrap();
+    assert!(matches!(ping, Command::SessionPing));
+    assert_eq!(
+        serde_json::to_value(&ping).unwrap()["method"],
+        json!("session_ping")
+    );
+}
+
+#[test]
+fn thread_rename_command_round_trips() {
+    let command: Command = serde_json::from_value(json!({
+        "method": "thread_rename",
+        "thread_id": "t-1",
+        "title": "Renamed thread"
+    }))
+    .unwrap();
+
+    assert!(matches!(command, Command::ThreadRename { .. }));
+    let value = serde_json::to_value(&command).unwrap();
+    assert_eq!(value["method"], json!("thread_rename"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["title"], json!("Renamed thread"));
+}
+
+#[test]
+fn future_command_methods_still_map_to_unknown() {
+    for method in ["future_federation_method", "global_subscribe_v2"] {
+        let command: Command = serde_json::from_value(json!({ "method": method })).unwrap();
+        assert!(
+            matches!(command, Command::Unknown),
+            "{method} must stay unknown"
+        );
+        assert_eq!(
+            serde_json::to_value(command).unwrap()["method"],
+            json!("unknown")
+        );
+    }
+}
+
+#[test]
+fn global_subscribe_result_defaults_empty_lists_and_round_trips() {
+    let empty: GlobalSubscribeResult = serde_json::from_value(json!({})).unwrap();
+    assert!(empty.pending_approvals.is_empty());
+    assert!(empty.pending_action_approvals.is_empty());
+    assert!(empty.auth_required_threads.is_empty());
+    let value = serde_json::to_value(empty).unwrap();
+    assert_eq!(value["pending_approvals"], json!([]));
+    assert_eq!(value["pending_action_approvals"], json!([]));
+    assert_eq!(value["auth_required_threads"], json!([]));
+
+    let populated: GlobalSubscribeResult = serde_json::from_value(json!({
+        "pending_approvals": [{ "approval_id": "ap-1" }],
+        "pending_action_approvals": [{ "approval_id": "aap-1" }],
+        "auth_required_threads": ["t-1", "t-2"],
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(populated).unwrap();
+    assert_eq!(value["pending_approvals"][0]["approval_id"], json!("ap-1"));
+    assert_eq!(
+        value["pending_action_approvals"][0]["approval_id"],
+        json!("aap-1")
+    );
+    assert_eq!(value["auth_required_threads"], json!(["t-1", "t-2"]));
+    assert!(value.get("future").is_none());
+}
+
+#[test]
+fn pong_result_round_trips_server_time() {
+    let pong: PongResult =
+        serde_json::from_value(json!({ "server_time": 1700000000000i64 })).unwrap();
+    let value = serde_json::to_value(&pong).unwrap();
+    assert_eq!(value["server_time"], json!(1700000000000i64));
+
+    let legacy: PongResult = serde_json::from_value(json!({})).unwrap();
+    assert!(serde_json::to_value(legacy).unwrap().is_object());
+}
+
+#[test]
+fn federation_events_are_recognized_and_round_trip() {
+    let pr: ServerEvent = serde_json::from_value(json!({
+        "type": "pull_requests_updated",
+        "thread_id": "t-1",
+        "pull_requests": [{ "number": 42, "state": "open" }],
+        "future": true
+    }))
+    .unwrap();
+    assert!(matches!(pr, ServerEvent::PullRequestsUpdated { .. }));
+    let value = serde_json::to_value(&pr).unwrap();
+    assert_eq!(value["type"], json!("pull_requests_updated"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["pull_requests"][0]["number"], json!(42));
+    assert!(value.get("future").is_none());
+
+    let hosts: ServerEvent = serde_json::from_value(json!({
+        "type": "remote_hosts_updated",
+        "hosts": [{ "host_id": "rh-1" }],
+        "future": true
+    }))
+    .unwrap();
+    assert!(matches!(hosts, ServerEvent::RemoteHostsUpdated { .. }));
+    let value = serde_json::to_value(&hosts).unwrap();
+    assert_eq!(value["type"], json!("remote_hosts_updated"));
+    assert_eq!(value["hosts"][0]["host_id"], json!("rh-1"));
+    assert!(value.get("future").is_none());
+
+    let renamed: ServerEvent = serde_json::from_value(json!({
+        "type": "thread_renamed",
+        "thread": { "thread_id": "t-1", "title": "Renamed" },
+        "future": true
+    }))
+    .unwrap();
+    assert!(matches!(renamed, ServerEvent::ThreadRenamed { .. }));
+    let value = serde_json::to_value(&renamed).unwrap();
+    assert_eq!(value["type"], json!("thread_renamed"));
+    assert_eq!(value["thread"]["thread_id"], json!("t-1"));
+    assert_eq!(value["thread"]["title"], json!("Renamed"));
+    assert!(value.get("future").is_none());
+
+    let future: ServerEvent =
+        serde_json::from_value(json!({ "type": "future_federation_event", "x": 1 })).unwrap();
+    assert!(matches!(future, ServerEvent::Unknown));
+}
+
+#[test]
+fn handoff_activity_kind_round_trips_and_future_kind_is_unknown() {
+    let kind: ActivityKind = serde_json::from_value(json!("handoff")).unwrap();
+    assert!(matches!(kind, ActivityKind::Handoff));
+    assert_eq!(serde_json::to_value(kind).unwrap(), json!("handoff"));
+
+    let future: ActivityKind = serde_json::from_value(json!("teleport")).unwrap();
+    assert!(matches!(future, ActivityKind::Unknown));
+    assert_eq!(serde_json::to_value(future).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn host_capabilities_expose_federation_flags_with_legacy_defaults() {
+    let legacy: HostCapabilities = serde_json::from_value(json!({})).unwrap();
+    assert!(!legacy.supports_remote_fs);
+    assert!(!legacy.supports_diagnostics);
+    assert!(!legacy.supports_pr_sync);
+    assert!(!legacy.supports_handoff);
+
+    let enabled: HostCapabilities = serde_json::from_value(json!({
+        "supports_remote_fs": true,
+        "supports_diagnostics": true,
+        "supports_pr_sync": true,
+        "supports_handoff": true,
+        "supports_sdk_bridge": true,
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&enabled).unwrap();
+    assert_eq!(value["supports_remote_fs"], json!(true));
+    assert_eq!(value["supports_diagnostics"], json!(true));
+    assert_eq!(value["supports_pr_sync"], json!(true));
+    assert_eq!(value["supports_handoff"], json!(true));
+    assert_eq!(value["supports_sdk_bridge"], json!(true));
+    assert!(value.get("future").is_none());
 }

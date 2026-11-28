@@ -79,6 +79,10 @@ pub struct HostCapabilities {
     pub supports_attachments: bool,
     pub max_attachment_bytes: u64,
     pub supports_sdk_bridge: bool,
+    pub supports_remote_fs: bool,
+    pub supports_diagnostics: bool,
+    pub supports_pr_sync: bool,
+    pub supports_handoff: bool,
 }
 
 /// A model offered by a provider, with its supported reasoning levels.

@@ -109,6 +109,10 @@ function hostDescriptor(): HostDescriptor {
       supports_attachments: false,
       max_attachment_bytes: 0,
       supports_sdk_bridge: false,
+      supports_remote_fs: false,
+      supports_diagnostics: false,
+      supports_pr_sync: false,
+      supports_handoff: false,
     },
   };
 }
