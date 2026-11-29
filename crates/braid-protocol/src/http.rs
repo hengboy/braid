@@ -420,7 +420,9 @@ pub struct CreateRemoteHostRequest {
 
 /// Request body for updating a remote host, sent to `PATCH /api/remote-hosts/:id`.
 ///
-/// Every field is optional; an empty body is an idempotent no-op.
+/// Every field is optional; an empty body is an idempotent no-op. A credential is only needed when
+/// the edit moves the peer to another origin, and at most one of `pairing_code` and `token` may be
+/// supplied in a single request.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
@@ -434,6 +436,14 @@ pub struct UpdateRemoteHostRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub enabled: Option<bool>,
+    /// One-time pairing code redeemed on the peer for a fresh device token.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pairing_code: Option<String>,
+    /// Explicit device token that replaces the stored one without contacting the peer.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub token: Option<String>,
 }
 
 /// The connection endpoints and device token of one remote host.

@@ -18,6 +18,7 @@ import type {
   Project,
   PromoteToSteerResult,
   PtySessionInfo,
+  PullRequestRecord,
   QueueReorderResult,
   QuickActionRunResult,
   QuickActionsResponse,
@@ -46,6 +47,7 @@ import { MessageBubble } from "../components/agentic/message-bubble";
 import { ReviewDrawer } from "../features/review";
 import { Composer, type ComposerProps } from "../features/thread/Composer";
 import { QueueBar } from "../features/thread/QueueBar";
+import { PullRequestBadges } from "../features/thread/ThreadWorkspace";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
 
 /** Public-surface contract tests for REQ-010 / REQ-011 (AC-017..AC-020). */
@@ -2266,5 +2268,272 @@ describe("review drawer terminal, quick action and diff behavior", () => {
     await waitFor(() =>
       expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
     );
+  });
+});
+
+/** Public behavior for linked Quick Actions, guarded queue edits and safe PR links. */
+describe("quick actions, queued edits, undo feedback and safe PR links", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  const queuedEditTurn = () =>
+    turnFixture({
+      turn_id: "q-edit",
+      status: "queued",
+      queue_position: 1,
+      user_message: { text: "original queued text", attachments: [] },
+    });
+
+  const unsafePr = (): PullRequestRecord => ({
+    number: 1,
+    title: "Unsafe PR",
+    state: "open",
+    head_branch: "feature",
+    base_branch: "main",
+    stack_order: 1,
+    url: "javascript:alert(1)",
+  });
+
+  const safePr = (): PullRequestRecord => ({
+    ...unsafePr(),
+    number: 2,
+    stack_order: 2,
+    url: "https://github.com/org/repo/pull/1",
+  });
+
+  it("workspace switch drops stale quick actions before the new load settles", async () => {
+    const client = createFakeClient();
+    client.http.listQuickActions.mockResolvedValueOnce(quickActions());
+    const mounted = renderHarness(client, { tab: "quick-actions" });
+    expect(
+      await screen.findByRole("button", { name: /^run tests$/i }),
+    ).toBeInTheDocument();
+
+    let settleNext: ((response: QuickActionsResponse) => void) | undefined;
+    client.http.listQuickActions.mockImplementationOnce(
+      () =>
+        new Promise<QuickActionsResponse>((resolve) => {
+          settleNext = resolve;
+        }),
+    );
+    mounted.rerender(
+      harnessElement(client, {
+        tab: "quick-actions",
+        workspace: { ...workspaceFixture(), workspace_id: "ws-2" },
+      }),
+    );
+    await waitFor(() =>
+      expect(client.http.listQuickActions).toHaveBeenCalledWith(
+        "proj-1",
+        "ws-2",
+      ),
+    );
+    expect(
+      screen.queryByRole("button", { name: /^run tests$/i }),
+    ).not.toBeInTheDocument();
+    settleNext?.({
+      workspace_id: "ws-2",
+      actions: [],
+      warnings: [],
+      pending_approvals: [],
+    });
+  });
+
+  it("workspace switch clears a stale quick actions error", async () => {
+    const client = createFakeClient();
+    client.http.listQuickActions
+      .mockRejectedValueOnce(new Error("workspace-one failed to load"))
+      .mockResolvedValueOnce(quickActions());
+    const mounted = renderHarness(client, { tab: "quick-actions" });
+    expect(
+      await screen.findByText("workspace-one failed to load"),
+    ).toBeInTheDocument();
+    mounted.rerender(
+      harnessElement(client, {
+        tab: "quick-actions",
+        workspace: { ...workspaceFixture(), workspace_id: "ws-2" },
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("workspace-one failed to load"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("quick_action_run carries the selected thread id", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    renderHarness(client, { tab: "quick-actions" });
+    await user.click(
+      await screen.findByRole("button", { name: /^run tests$/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "quick_action_run")).toHaveLength(1),
+    );
+    expect(dispatched(client, "quick_action_run")[0]).toEqual(
+      expect.objectContaining({
+        method: "quick_action_run",
+        project_id: "proj-1",
+        workspace_id: "ws-1",
+        thread_id: "thread-1",
+        action_id: "act-trusted",
+      }),
+    );
+  });
+
+  it("disables an in-flight quick action so a double click dispatches once", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    let settleRun: ((value: AnyRecord) => void) | undefined;
+    const inFlight = new Promise<AnyRecord>((resolve) => {
+      settleRun = resolve;
+    });
+    const onCommand = vi.fn((command: AnyRecord) =>
+      command.method === "quick_action_run" ? inFlight : client.submit(command),
+    );
+    const runCalls = () =>
+      onCommand.mock.calls.filter(
+        ([command]) => command.method === "quick_action_run",
+      );
+    renderHarness(client, { tab: "quick-actions", onCommand });
+
+    await user.click(
+      await screen.findByRole("button", { name: /^run tests$/i }),
+    );
+    expect(runCalls()).toHaveLength(1);
+    expect(screen.getByRole("button", { name: /^run tests$/i })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /^run tests$/i }));
+    expect(runCalls()).toHaveLength(1);
+    settleRun?.({});
+  });
+
+  it("action_approval_respond sends exactly approval_id and outcome", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    renderHarness(client, { tab: "quick-actions" });
+    await user.click(await screen.findByRole("button", { name: /^deny$/i }));
+    await waitFor(() =>
+      expect(dispatched(client, "action_approval_respond")).toHaveLength(1),
+    );
+    expect(dispatched(client, "action_approval_respond")[0]).toEqual({
+      method: "action_approval_respond",
+      approval_id: "appr-1",
+      outcome: "denied",
+    });
+  });
+
+  it("a failing undo is announced through the drawer error banner", async () => {
+    const client = createFakeClient();
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async (command: AnyRecord) =>
+      command.method === "checkpoint_undo_restore"
+        ? {
+            ok: false,
+            error: { code: "invalid_state", message: "undo was refused" },
+          }
+        : client.submit(command),
+    );
+    renderHarness(client, { tab: "diff", onCommand });
+
+    await user.click(screen.getByRole("button", { name: /^undo$/i }));
+    expect(
+      onCommand.mock.calls.filter(
+        ([command]) => command.method === "checkpoint_undo_restore",
+      ),
+    ).toHaveLength(1);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/undo was refused/i);
+  });
+
+  it("a blank queued-turn edit is blocked", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn();
+    render(
+      <Queue
+        thread={threadFixture({ queue_held: true })}
+        queuedTurns={[queuedEditTurn()]}
+        onCommand={onCommand}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /^edit$/i }));
+    const box = screen.getByRole("textbox", { name: /queued message/i });
+    await user.clear(box);
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+    expect(onCommand).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("textbox", { name: /queued message/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("a failing queued-turn edit keeps the draft and error with edit mode open", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => ({
+      ok: false,
+      error: { code: "invalid_state", message: "queued edit was refused" },
+    }));
+    render(
+      <Queue
+        thread={threadFixture({ queue_held: true })}
+        queuedTurns={[queuedEditTurn()]}
+        onCommand={onCommand}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /^edit$/i }));
+    const box = screen.getByRole("textbox", { name: /queued message/i });
+    await user.clear(box);
+    await user.type(box, "draft survives failure");
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/queued edit was refused/i);
+    expect(
+      screen.getByRole("textbox", { name: /queued message/i }),
+    ).toHaveValue("draft survives failure");
+  });
+
+  it("a successful queued-turn edit exits edit mode", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => ({
+      thread_id: "thread-1",
+      queued_turns: [],
+    }));
+    render(
+      <Queue
+        thread={threadFixture({ queue_held: true })}
+        queuedTurns={[queuedEditTurn()]}
+        onCommand={onCommand}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /^edit$/i }));
+    const box = screen.getByRole("textbox", { name: /queued message/i });
+    await user.clear(box);
+    await user.type(box, "accepted draft");
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: /queued message/i }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(onCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it("a javascript PR URL renders plain text without an anchor", () => {
+    const { container } = render(
+      <PullRequestBadges pullRequests={[unsafePr()]} onRefresh={() => {}} />,
+    );
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(screen.queryByRole("link", { name: "#1 open" })).toBeNull();
+    expect(container).toHaveTextContent(/javascript:alert\(1\)|#1/);
+  });
+
+  it("an https PR URL renders an anchor with noopener noreferrer", () => {
+    render(<PullRequestBadges pullRequests={[safePr()]} />);
+    const link = screen.getByRole("link", { name: "#2 open" });
+    expect(link).toHaveAttribute("href", "https://github.com/org/repo/pull/1");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
 });

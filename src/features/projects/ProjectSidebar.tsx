@@ -32,6 +32,16 @@ export type ProjectSidebarProps = {
   onSelectRemotePath?: (path: string) => void;
 };
 
+/** Human-readable text for a rejected project registration. */
+function projectErrorText(error: unknown): string {
+  if (error instanceof Error && error.message.length > 0) {
+    return error.message;
+  }
+  return typeof error === "string" && error.length > 0
+    ? error
+    : "Could not create the project.";
+}
+
 /** Project navigation plus registration of a local checkout. */
 export function ProjectSidebar({
   projects,
@@ -97,8 +107,10 @@ export function ProjectSidebar({
       });
       setName("");
       setRootPath("");
-    } catch {
-      setError("Could not create the project.");
+    } catch (error) {
+      // The host's rejection names the concrete policy failure, so it is shown
+      // verbatim instead of a generic sentence the operator cannot act on.
+      setError(projectErrorText(error));
     }
     setBusy(false);
   };

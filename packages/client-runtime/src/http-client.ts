@@ -193,10 +193,14 @@ export class HttpClient {
     await this.send<void>("DELETE", `/api/hosts/${encodeURIComponent(hostId)}`);
   }
 
-  /** Fetches an in-memory runtime token for one registered remote host. */
+  /**
+   * Fetches an in-memory runtime token for one registered remote host. The
+   * exchange is a Bearer-authenticated `POST` on the local host, so a
+   * cookie-capable read can never be replayed for a peer credential.
+   */
   getHostCredentials(hostId: string): Promise<RemoteHostCredentialsResponse> {
     return this.send<RemoteHostCredentialsResponse>(
-      "GET",
+      "POST",
       `/api/hosts/${encodeURIComponent(hostId)}/credentials`,
     );
   }

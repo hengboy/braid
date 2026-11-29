@@ -4,9 +4,11 @@
 //! desktop affordances and forward window/tray actions. Logic that must be testable without a
 //! webview lives in the plain helper functions next to each command.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use braid_core::HostConfig;
+use braid_core::storage::default_data_dir;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State, Window};
 
@@ -40,9 +42,18 @@ pub async fn pick_directory() -> Option<String> {
 }
 
 /// Open `path` in an external editor, or in the platform default handler when none is named.
+///
+/// The launch is confined to the project roots and data directory this host was started with, and
+/// the chosen editor must be one of the supported ones, so the webview can never turn this command
+/// into arbitrary process execution.
 #[tauri::command]
-pub fn open_in_external_editor(path: String, editor: Option<String>) -> Result<(), String> {
-    open_in_editor(&path, editor.as_deref())
+pub fn open_in_external_editor(
+    handle: State<'_, LocalHostHandle>,
+    path: String,
+    editor: Option<String>,
+) -> Result<(), String> {
+    let (allowed_project_roots, data_dir) = handle.editor_sandbox();
+    launch_editor(&path, editor.as_deref(), &allowed_project_roots, &data_dir)
 }
 
 /// Apply a window control action from the custom title bar.
@@ -126,48 +137,238 @@ pub fn tray_badge_text(count: Option<u32>) -> Option<String> {
     tray_badge(count).0
 }
 
-/// Validate and launch an external editor for `path`.
-pub fn open_in_editor(path: &str, editor: Option<&str>) -> Result<(), String> {
-    let path = path.trim();
+/// A shell-free command that opens one path in an allowlisted editor or the platform default.
+///
+/// The launcher never goes through a shell, so a path is an argument and nothing else; `args`
+/// always carries the canonical path as its last element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorLaunchSpec {
+    /// Executable to start, resolved from `PATH` by the platform launcher.
+    pub program: String,
+    /// Arguments passed verbatim; the last one is the canonical target path.
+    pub args: Vec<String>,
+    /// Always true: the caller spawns the child and returns without waiting for it.
+    pub non_blocking: bool,
+}
+
+/// Editors the desktop shell is willing to start by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovedEditor {
+    /// Visual Studio Code, also reachable through its `code` binary.
+    VsCode,
+    /// Cursor.
+    Cursor,
+    /// Zed.
+    Zed,
+}
+
+impl ApprovedEditor {
+    /// Match an already-lowercased editor name against the allowlist.
+    fn parse(lowercased: &str) -> Option<Self> {
+        match lowercased {
+            "vscode" | "code" => Some(Self::VsCode),
+            "cursor" => Some(Self::Cursor),
+            "zed" => Some(Self::Zed),
+            _ => None,
+        }
+    }
+
+    /// Binary used to start the editor directly on Windows and Linux.
+    #[cfg(not(target_os = "macos"))]
+    fn binary(self) -> &'static str {
+        match self {
+            Self::VsCode => "code",
+            Self::Cursor => "cursor",
+            Self::Zed => "zed",
+        }
+    }
+
+    /// Application name `open -a` expects on macOS.
+    #[cfg(target_os = "macos")]
+    fn macos_app(self) -> &'static str {
+        match self {
+            Self::VsCode => "Visual Studio Code",
+            Self::Cursor => "Cursor",
+            Self::Zed => "Zed",
+        }
+    }
+}
+
+/// Resolve an optional editor name to an allowlisted editor.
+///
+/// An absent or blank name means the platform default handler. Anything else must be a bare,
+/// allowlisted editor name: separators, flags, whitespace and control characters are refused so a
+/// caller cannot smuggle an executable path or an extra argument through this field.
+fn resolve_editor(editor: Option<&str>) -> Result<Option<ApprovedEditor>, String> {
+    let Some(raw) = editor else {
+        return Ok(None);
+    };
+    let name = raw.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+        || name.contains(['/', '\\'])
+    {
+        return Err(format!("unsupported editor `{name}`"));
+    }
+    ApprovedEditor::parse(&name.to_ascii_lowercase())
+        .map(Some)
+        .ok_or_else(|| format!("unsupported editor `{name}`"))
+}
+
+/// Canonicalize `path` after proving it is a plain, existing target inside the sandbox.
+///
+/// The path must be a real filesystem path rather than a URL or a flag, must not carry control
+/// characters, and must resolve inside one of `allowed_project_roots` while staying out of
+/// `data_dir`, which holds the host's own database, logs and credentials.
+fn canonical_editor_target(
+    path: &str,
+    allowed_project_roots: &[PathBuf],
+    data_dir: &Path,
+) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("path must not be empty".to_owned());
     }
-    let editor = editor.map(str::trim).filter(|editor| !editor.is_empty());
+    if path.trim() != path {
+        return Err("path must not start or end with whitespace".to_owned());
+    }
+    if path.chars().any(char::is_control) {
+        return Err("path must not contain control characters".to_owned());
+    }
+    if path.starts_with('-') {
+        return Err("path must not start with `-`".to_owned());
+    }
+    if has_url_scheme(path) {
+        return Err("path must be a filesystem path, not a URL".to_owned());
+    }
+
+    let requested = Path::new(path);
+    if !requested.is_absolute()
+        || requested
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err("path must be an absolute path without `..`".to_owned());
+    }
+    let canonical = std::fs::canonicalize(requested)
+        .map_err(|error| format!("path `{path}` does not resolve: {error}"))?;
+
+    // The data directory wins over every allowed root: it can legitimately sit inside one.
+    if let Ok(data_dir) = std::fs::canonicalize(data_dir)
+        && canonical.starts_with(&data_dir)
+    {
+        return Err("path must not point inside the host data directory".to_owned());
+    }
+    let inside_root = allowed_project_roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .filter(|root| root.is_dir())
+        .any(|root| canonical.starts_with(&root));
+    if !inside_root {
+        return Err("path is outside the allowed project roots".to_owned());
+    }
+    Ok(canonical)
+}
+
+/// Whether `path` starts with a URL scheme such as `file:` or `https:`.
+///
+/// A single-letter prefix is left alone so a Windows drive path (`C:\...`) still reads as a path.
+fn has_url_scheme(path: &str) -> bool {
+    let Some((prefix, _)) = path.split_once(':') else {
+        return false;
+    };
+    let mut characters = prefix.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    prefix.len() >= 2
+        && first.is_ascii_alphabetic()
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+        })
+}
+
+/// Build the command that opens `path` without a shell.
+///
+/// Every branch passes the canonical path as its own argument: Windows uses `explorer.exe` or an
+/// allowlisted editor binary, macOS uses `open` with an optional `-a <MappedApp>`, and Linux uses
+/// `xdg-open` or the allowlisted editor binary. `--` terminates option parsing so a path can never
+/// be read as a flag.
+pub fn editor_launch_spec(
+    path: &str,
+    editor: Option<&str>,
+    allowed_project_roots: &[PathBuf],
+    data_dir: &Path,
+) -> Result<EditorLaunchSpec, String> {
+    let editor = resolve_editor(editor)?;
+    let canonical = canonical_editor_target(path, allowed_project_roots, data_dir)?;
+    let target = canonical.to_string_lossy().into_owned();
 
     #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
-        if let Some(editor) = editor {
-            command.arg("-a").arg(editor);
-        }
-        command.arg(path);
-        command
+    let (program, args) = match editor {
+        Some(editor) => (
+            "open".to_owned(),
+            vec![
+                "-a".to_owned(),
+                editor.macos_app().to_owned(),
+                "--".to_owned(),
+            ],
+        ),
+        None => ("open".to_owned(), vec!["--".to_owned()]),
     };
 
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", ""]);
-        if let Some(editor) = editor {
-            command.arg(editor);
-        }
-        command.arg(path);
-        command
+    let (program, args) = match editor {
+        Some(editor) => (editor.binary().to_owned(), vec!["--".to_owned()]),
+        None => ("explorer.exe".to_owned(), Vec::new()),
     };
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = Command::new(editor.unwrap_or("xdg-open"));
-        command.arg(path);
-        command
+    let (program, args) = match editor {
+        Some(editor) => (editor.binary().to_owned(), vec!["--".to_owned()]),
+        None => ("xdg-open".to_owned(), Vec::new()),
     };
 
-    let status = command
-        .status()
+    let mut args = args;
+    args.push(target);
+    Ok(EditorLaunchSpec {
+        program,
+        args,
+        non_blocking: true,
+    })
+}
+
+/// Build the launch command for `path` and start it without waiting for the editor to exit.
+///
+/// The spawned child is reaped on a detached thread so a long-lived shell never accumulates
+/// zombies while the editor keeps running.
+pub fn launch_editor(
+    path: &str,
+    editor: Option<&str>,
+    allowed_project_roots: &[PathBuf],
+    data_dir: &Path,
+) -> Result<(), String> {
+    let spec = editor_launch_spec(path, editor, allowed_project_roots, data_dir)?;
+    let mut child = Command::new(&spec.program)
+        .args(&spec.args)
+        .spawn()
         .map_err(|error| format!("failed to launch editor: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("editor exited with {status}"))
-    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Validate and launch an external editor under this shell's configured sandbox.
+///
+/// The shell is configured by the `config.toml` in its data directory, so this is the same
+/// allowlist the Tauri command applies to a request.
+pub fn open_in_editor(path: &str, editor: Option<&str>) -> Result<(), String> {
+    let data_dir = default_data_dir();
+    let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
+        .map_err(|error| format!("load the host configuration: {error}"))?;
+    launch_editor(path, editor, &config.allowed_project_roots, &data_dir)
 }

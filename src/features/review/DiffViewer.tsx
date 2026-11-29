@@ -864,6 +864,18 @@ export function DiffViewer({
     })();
   };
 
+  const undoRestore = () => {
+    void runCommand({
+      method: "checkpoint_undo_restore",
+      thread_id: threadId,
+    }).then((result) => {
+      const failure = commandFailure(result);
+      if (failure) {
+        reportFailure(failure.message);
+      }
+    });
+  };
+
   const fileRestoreAvailable =
     workspaceExclusive &&
     workspace.kind === "worktree" &&
@@ -1004,16 +1016,7 @@ export function DiffViewer({
         >
           Restore conversation only
         </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() =>
-            void runCommand({
-              method: "checkpoint_undo_restore",
-              thread_id: threadId,
-            })
-          }
-        >
+        <Button size="sm" variant="outline" onClick={undoRestore}>
           Undo
         </Button>
       </div>

@@ -21,6 +21,10 @@ export type HostSwitcherHost = {
   rttMs?: number;
   pendingApprovals: number;
   enabled: boolean;
+  /** Registry target the row was registered with, when known. */
+  baseUrl?: string;
+  /** Last failed credential exchange, which keeps the peer unpooled. */
+  credentialError?: string | null;
 };
 
 export type HostSwitcherProps = {
@@ -53,6 +57,10 @@ const STATUS_TONES: Record<HostConnectionStatus, BadgeTone> = {
  * Desktop-only left-bar switcher across the local embedded host and the
  * remote hosts the shell registered. Remote rows carry edit, enable/disable
  * and remove controls; the local host is fixed.
+ *
+ * A disabled peer and a peer whose credential exchange failed hold no usable
+ * session, so their rows keep the management controls but never become the
+ * active workspace.
  */
 export function HostSwitcher({
   hosts,
@@ -81,22 +89,35 @@ export function HostSwitcher({
         {hosts.map((host) => {
           const remote = host.kind === "remote_headless";
           const active = host.hostId === activeHostId;
+          const credentialError = host.credentialError ?? null;
+          const selectable = host.enabled && credentialError === null;
+          const errorId = `host-error-${host.hostId}`;
           return (
             <li
               key={host.hostId}
               className={cn(
                 "flex flex-col gap-1 rounded-md border border-border p-2",
                 active ? "bg-accent/10" : "bg-transparent",
-                !host.enabled && "opacity-60",
+                !selectable && "opacity-60",
               )}
             >
               <div className="flex items-start justify-between gap-2">
                 <button
                   type="button"
-                  onClick={() => onSelect?.(host.hostId)}
+                  onClick={() => {
+                    if (selectable) {
+                      onSelect?.(host.hostId);
+                    }
+                  }}
                   aria-current={active ? "true" : undefined}
+                  aria-disabled={selectable ? undefined : "true"}
+                  aria-describedby={
+                    credentialError !== null ? errorId : undefined
+                  }
+                  title={credentialError ?? undefined}
                   className={cn(
                     "flex min-w-0 flex-col gap-1 rounded-md px-1 py-0.5 text-left",
+                    !selectable && "cursor-not-allowed",
                     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
                   )}
                 >
@@ -121,6 +142,11 @@ export function HostSwitcher({
                   <Badge tone="warning">{host.pendingApprovals} pending</Badge>
                 ) : null}
               </div>
+              {!host.enabled ? (
+                <p className="text-xs text-muted-foreground">
+                  Disabled. Enable this host to use it again.
+                </p>
+              ) : null}
               {host.status === "incompatible" ? (
                 <p className="text-xs text-warning">
                   Upgrade this host to match the workbench version.
@@ -158,6 +184,24 @@ export function HostSwitcher({
           );
         })}
       </ul>
+      {hosts.some((host) => (host.credentialError ?? null) !== null) ? (
+        <fieldset className="flex flex-col gap-1 border-0 p-0">
+          <legend className="px-1 text-xs text-muted-foreground">
+            Connection errors
+          </legend>
+          {hosts.map((host) =>
+            (host.credentialError ?? null) !== null ? (
+              <p
+                key={host.hostId}
+                id={`host-error-${host.hostId}`}
+                className="rounded-md border border-danger/40 bg-danger-surface px-2 py-1 text-xs text-danger"
+              >
+                {host.displayName}: {host.credentialError}
+              </p>
+            ) : null,
+          )}
+        </fieldset>
+      ) : null}
     </section>
   );
 }

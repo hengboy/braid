@@ -451,6 +451,94 @@ async fn ws_connect(
         .0
 }
 
+/// RFC 6455 handshake with caller-controlled headers, so a rebound `Host`, a downgraded or
+/// malformed `Origin` and a missing `Origin` reach the upgrade exactly as a browser would send
+/// them. The TCP destination stays the loopback listener while the `Host` header is independent.
+async fn ws_try_custom(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    protocols: &[&str],
+    cookie: Option<&str>,
+) -> Result<(Client, WsHeaderMap), WsStatusCode> {
+    let mut builder = WsRequest::builder()
+        .uri(format!("ws://{addr}{path}"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+    if !protocols.is_empty() {
+        builder = builder.header("Sec-WebSocket-Protocol", protocols.join(", "));
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    if let Some(token) = cookie {
+        builder = builder.header("Cookie", format!("braid_session={token}"));
+    }
+    match connect_async(builder.body(()).expect("handshake request")).await {
+        Ok((ws, response)) => Ok((Client::new(ws), response.headers().clone())),
+        Err(WsError::Http(response)) => Err(response.status()),
+        Err(error) => panic!("unexpected handshake failure: {error}"),
+    }
+}
+
+fn preflight_request(host: &str, origin: &str) -> Request<Body> {
+    Request::builder()
+        .method("OPTIONS")
+        .uri("/api/projects")
+        .header("Host", host)
+        .header("Origin", origin)
+        .header("Access-Control-Request-Method", "GET")
+        .body(Body::empty())
+        .expect("preflight request")
+}
+
+fn allowed_origin(response: &Response<Body>) -> Option<String> {
+    response
+        .headers()
+        .get("access-control-allow-origin")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// Unsafe HTTP request with an independent `Host`, caller-controlled CSRF headers and one of the
+/// two credential transports.
+fn unsafe_request(
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+    cookie: Option<&str>,
+    bearer: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("Host", host);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder.body(Body::empty()).expect("unsafe request");
+    if let Some(token) = cookie {
+        request = with_cookie(request, token);
+    }
+    if let Some(token) = bearer {
+        request = with_bearer(request, token);
+    }
+    request
+}
+
+fn paired_cookie(response: &Response<Body>) -> String {
+    response
+        .headers()
+        .get("set-cookie")
+        .expect("set-cookie header")
+        .to_str()
+        .expect("ascii cookie")
+        .to_owned()
+}
+
 async fn rpc(client: &mut Client, id: u64, method: &str, params: Value) -> Value {
     let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
     client.send(frame).await;
@@ -1098,8 +1186,18 @@ async fn ws_token_subprotocol_negotiates_only_v1_and_rejects_illegal_token_chars
 // missing/revoked cookies and URL query credentials are refused.
 #[tokio::test]
 async fn ws_cookie_mode_requires_same_origin_and_valid_unrevoked_cookie() {
-    let (_dir, handle, tokens, _pairing, _storage, _runtime, _thread_id, _origin) = setup().await;
+    // The listener's ephemeral loopback authority is not on the shared ORIGIN allowlist; an empty
+    // allowlist makes this fixture exercise the same-origin fallback for cookie authentication.
+    let r = rig_with_config(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+        Vec::new(),
+        HostKind::LocalEmbedded,
+    )
+    .await;
+    let handle = serve(r.state.clone()).await.expect("server should start");
     let addr = handle.addr();
+    let tokens = r.tokens.clone();
     let same_origin = format!("http://{addr}");
     let (cookie, info) = tokens
         .issue_device_token("browser")
@@ -2173,5 +2271,748 @@ async fn static_web_dist_serves_spa_and_keeps_api_404() {
         http(bare, request("GET", "/")).await.status(),
         StatusCode::NOT_FOUND,
         "without web_dist there is no static route"
+    );
+}
+
+// Project registration shares the sandbox that confines directory browsing: a trimmed name,
+// an allowed canonical directory that is neither missing nor the host data directory, and one
+// row per canonical root.
+
+fn create_project_request(name: &str, root_path: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/projects")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "name": name,
+                "root_path": root_path,
+                "default_branch": "main",
+            })
+            .to_string(),
+        ))
+        .expect("create project request")
+}
+
+async fn json_body(response: Response<Body>) -> Value {
+    serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body"),
+    )
+    .expect("json body")
+}
+
+async fn project_row_count(storage: &Storage) -> usize {
+    storage
+        .read_string_column("SELECT project_id FROM proj_projects")
+        .await
+        .expect("count projects")
+        .len()
+}
+
+/// Reuse a rig's storage and runtime but configure the collaborators' sandbox root and data dir.
+fn sandbox_state(
+    rig: &Rig,
+    root: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Arc<ServerState> {
+    state_with(
+        rig,
+        rig.state.config.clone(),
+        braid_server::ServerCollaborators {
+            allowed_project_roots: vec![root.to_path_buf()],
+            data_dir: data_dir.to_path_buf(),
+            ..Default::default()
+        },
+    )
+}
+
+// AC-004: blank names, paths outside the roots and missing/non-directory paths keep their
+// distinct 400/403/404 statuses and never insert a row.
+#[tokio::test]
+async fn project_registration_validates_name_and_sandbox_roots() {
+    let r = rig().await;
+    let root = r.dir.path().join("allowed");
+    std::fs::create_dir_all(&root).expect("create allowed root");
+    let data_dir = root.join("state");
+    std::fs::create_dir_all(&data_dir).expect("create nested data dir");
+    let data_child = data_dir.join("cache");
+    std::fs::create_dir_all(&data_child).expect("create data dir child");
+    let root = std::fs::canonicalize(&root).expect("canonical root");
+    let data_dir = std::fs::canonicalize(&data_dir).expect("canonical data dir");
+    let data_child = std::fs::canonicalize(&data_child).expect("canonical data child");
+
+    let router = build_router(sandbox_state(&r, &root, &data_dir));
+    let baseline = project_row_count(&r.storage).await;
+
+    for name in ["", "   \t "] {
+        let before = project_row_count(&r.storage).await;
+        let response = http(
+            router.clone(),
+            with_bearer(
+                create_project_request(name, root.to_str().expect("utf8")),
+                MEMORY_TOKEN,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "name {name:?}");
+        let body = json_body(response).await;
+        assert_eq!(body["code"], json!("validation_failed"), "{body}");
+        assert_eq!(
+            project_row_count(&r.storage).await,
+            before,
+            "a blank name must not insert a row"
+        );
+    }
+
+    let outside = TempDir::new().expect("outside dir");
+    #[cfg(unix)]
+    let escape_link = {
+        let link = root.join("escape");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("escaping symlink");
+        link
+    };
+    let mut forbidden = vec![
+        "relative/path".to_owned(),
+        format!("{}/../outside", root.display()),
+        outside.path().to_string_lossy().into_owned(),
+        data_dir.to_string_lossy().into_owned(),
+        data_child.to_string_lossy().into_owned(),
+    ];
+    #[cfg(unix)]
+    forbidden.push(escape_link.to_string_lossy().into_owned());
+    for path in forbidden {
+        let before = project_row_count(&r.storage).await;
+        let response = http(
+            router.clone(),
+            with_bearer(create_project_request("Forbidden", &path), MEMORY_TOKEN),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "path {path}");
+        let body = json_body(response).await;
+        assert_eq!(body["code"], json!("forbidden"), "{body}");
+        assert_eq!(
+            project_row_count(&r.storage).await,
+            before,
+            "a forbidden path must not insert a row"
+        );
+    }
+
+    let plain_file = root.join("plain.txt");
+    std::fs::write(&plain_file, "not a directory").expect("write regular file");
+    for path in [root.join("no-such-dir"), plain_file] {
+        let before = project_row_count(&r.storage).await;
+        let response = http(
+            router.clone(),
+            with_bearer(
+                create_project_request("Missing", path.to_str().expect("utf8")),
+                MEMORY_TOKEN,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "path {path:?}");
+        let body = json_body(response).await;
+        assert_eq!(body["code"], json!("not_found"), "{body}");
+        assert_eq!(
+            project_row_count(&r.storage).await,
+            before,
+            "a missing or non-directory path must not insert a row"
+        );
+    }
+    assert_eq!(
+        project_row_count(&r.storage).await,
+        baseline,
+        "no rejected registration inserted a row"
+    );
+}
+
+// AC-004: the same canonical directory registered directly and through an in-root symlink
+// inserts one row and answers invalid_state on the duplicate.
+#[cfg(unix)]
+#[tokio::test]
+async fn project_registration_rejects_duplicate_canonical_root() {
+    let r = rig().await;
+    let root = r.dir.path().join("allowed");
+    std::fs::create_dir_all(&root).expect("create allowed root");
+    let data_dir = root.join("state");
+    std::fs::create_dir_all(&data_dir).expect("create nested data dir");
+    let root = std::fs::canonicalize(&root).expect("canonical root");
+    let data_dir = std::fs::canonicalize(&data_dir).expect("canonical data dir");
+
+    let valid = root.join("valid");
+    std::fs::create_dir_all(&valid).expect("create valid project dir");
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&valid, &alias).expect("in-root symlink");
+
+    let router = build_router(sandbox_state(&r, &root, &data_dir));
+    let baseline = project_row_count(&r.storage).await;
+
+    let first = http(
+        router.clone(),
+        with_bearer(
+            create_project_request("Direct", valid.to_str().expect("utf8")),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert!(
+        first.status().is_success(),
+        "the first registration must succeed: {}",
+        first.status()
+    );
+    assert_eq!(
+        project_row_count(&r.storage).await,
+        baseline + 1,
+        "one row must exist after the first registration"
+    );
+
+    let second = http(
+        router,
+        with_bearer(
+            create_project_request("Alias", alias.to_str().expect("utf8")),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(
+        second.status(),
+        StatusCode::CONFLICT,
+        "a duplicate canonical root must conflict: {}",
+        second.status()
+    );
+    let body = json_body(second).await;
+    assert_eq!(body["code"], json!("invalid_state"), "{body}");
+    assert_eq!(
+        project_row_count(&r.storage).await,
+        baseline + 1,
+        "a duplicate must not insert another row"
+    );
+}
+
+// AC-019: an explicit allowlist is exhaustive. A same-authority origin outside it must not
+// upgrade either socket, and its preflight must not be approved.
+#[tokio::test]
+async fn ws_csrfh_allowlist_rejects_non_allowlisted_same_authority_origin() {
+    let r = rig_with_config(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+        vec!["http://allowed.example:9443".to_owned()],
+        HostKind::LocalEmbedded,
+    )
+    .await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let protocols = [PROTOCOL_V1, auth.as_str()];
+    let headers = [("Host", host.as_str()), ("Origin", origin.as_str())];
+
+    for path in ["/ws/rpc", "/ws/pty/unknown-session"] {
+        let attempt = ws_try_custom(addr, path, &headers, &protocols, None).await;
+        assert_eq!(
+            attempt.err(),
+            Some(WsStatusCode::FORBIDDEN),
+            "{path}: {origin} is same-authority but absent from the allowlist"
+        );
+    }
+
+    let preflight = http(
+        build_router(r.state.clone()),
+        preflight_request(&host, &origin),
+    )
+    .await;
+    let granted = allowed_origin(&preflight);
+    assert_ne!(
+        granted.as_deref(),
+        Some(origin.as_str()),
+        "a non-allowlisted origin must not receive CORS approval: {granted:?}"
+    );
+    assert_ne!(
+        granted.as_deref(),
+        Some("*"),
+        "CORS must never emit a wildcard"
+    );
+    handle.shutdown().await;
+}
+
+// AC-019: a rebound Host that matches a foreign Origin must not upgrade either socket on a
+// loopback bind, and must not be reflected by CORS.
+#[tokio::test]
+async fn ws_csrfh_loopback_rejects_dns_rebinding_host_and_cors() {
+    let r = rig_with_config(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+        Vec::new(),
+        HostKind::LocalEmbedded,
+    )
+    .await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let addr = handle.addr();
+    let evil_host = format!("evil.example:{}", addr.port());
+    let evil_origin = format!("http://{evil_host}");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let protocols = [PROTOCOL_V1, auth.as_str()];
+    let headers = [
+        ("Host", evil_host.as_str()),
+        ("Origin", evil_origin.as_str()),
+    ];
+
+    for path in ["/ws/rpc", "/ws/pty/unknown-session"] {
+        let attempt = ws_try_custom(addr, path, &headers, &protocols, None).await;
+        assert_eq!(
+            attempt.err(),
+            Some(WsStatusCode::FORBIDDEN),
+            "{path}: a rebound Host must not upgrade"
+        );
+    }
+
+    let preflight = http(
+        build_router(r.state.clone()),
+        preflight_request(&evil_host, &evil_origin),
+    )
+    .await;
+    let granted = allowed_origin(&preflight);
+    assert_eq!(
+        granted, None,
+        "a loopback bind must not reflect a rebound CORS origin: {granted:?}"
+    );
+    handle.shutdown().await;
+}
+
+// AC-019: `scheme://authority` is parsed strictly. An http Origin behind a TLS proxy and an
+// authority that is not a bare scheme://authority must fail on both upgrade paths.
+#[tokio::test]
+async fn ws_csrfh_rejects_downgraded_and_malformed_origins() {
+    let r = rig_with_config(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+        Vec::new(),
+        HostKind::LocalEmbedded,
+    )
+    .await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let http_origin = format!("http://{host}");
+    let path_origin = format!("http://{host}/app");
+    let userinfo_origin = format!("http://user@{host}");
+    let query_origin = format!("http://{host}/?x=1");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let protocols = [PROTOCOL_V1, auth.as_str()];
+    let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        (
+            "http origin under X-Forwarded-Proto: https",
+            vec![
+                ("Host", host.as_str()),
+                ("Origin", http_origin.as_str()),
+                ("X-Forwarded-Proto", "https"),
+            ],
+        ),
+        (
+            "schemeless origin",
+            vec![("Host", host.as_str()), ("Origin", host.as_str())],
+        ),
+        (
+            "origin with path",
+            vec![("Host", host.as_str()), ("Origin", path_origin.as_str())],
+        ),
+        (
+            "origin with userinfo",
+            vec![
+                ("Host", host.as_str()),
+                ("Origin", userinfo_origin.as_str()),
+            ],
+        ),
+        (
+            "origin with query",
+            vec![("Host", host.as_str()), ("Origin", query_origin.as_str())],
+        ),
+    ];
+
+    for (label, headers) in cases {
+        for path in ["/ws/rpc", "/ws/pty/unknown-session"] {
+            let attempt = ws_try_custom(addr, path, &headers, &protocols, None).await;
+            assert_eq!(
+                attempt.err(),
+                Some(WsStatusCode::FORBIDDEN),
+                "{label} on {path} must not upgrade"
+            );
+        }
+    }
+    handle.shutdown().await;
+}
+
+// AC-019: an absent Origin must never authenticate a browser cookie, but a token subprotocol
+// remains a valid credential without one.
+#[tokio::test]
+async fn ws_csrfh_missing_origin_rejects_cookie_but_accepts_token() {
+    let r = rig_with_config(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+        Vec::new(),
+        HostKind::LocalEmbedded,
+    )
+    .await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let headers = [("Host", host.as_str())];
+    let (cookie, _) = r
+        .tokens
+        .issue_device_token("browser")
+        .await
+        .expect("session token");
+    let cookie_protocols = [PROTOCOL_V1];
+
+    for path in ["/ws/rpc", "/ws/pty/unknown-session"] {
+        let attempt = ws_try_custom(addr, path, &headers, &cookie_protocols, Some(&cookie)).await;
+        assert_eq!(
+            attempt.err(),
+            Some(WsStatusCode::FORBIDDEN),
+            "{path}: a cookie upgrade without Origin must be refused"
+        );
+    }
+
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let token_protocols = [PROTOCOL_V1, auth.as_str()];
+    let (mut token_ws, _) = ws_try_custom(addr, "/ws/rpc", &headers, &token_protocols, None)
+        .await
+        .expect("a token subprotocol without Origin must still upgrade");
+    let _ = token_ws.next_json(Duration::from_secs(5)).await;
+    handle.shutdown().await;
+}
+
+// AC-019: valid loopback same-origin and an https Origin matching Host without a forwarded-proto
+// hint both upgrade, while neither preflight nor a simple response emits a wildcard.
+#[tokio::test]
+async fn ws_csrfh_valid_loopback_and_https_origins_upgrade_without_wildcard_cors() {
+    let r = rig_with_config(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+        Vec::new(),
+        HostKind::LocalEmbedded,
+    )
+    .await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let http_origin = format!("http://{host}");
+    let https_origin = format!("https://{host}");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let protocols = [PROTOCOL_V1, auth.as_str()];
+
+    for (label, origin) in [
+        ("http same-origin", http_origin.as_str()),
+        (
+            "https Origin matching Host without X-Forwarded-Proto",
+            https_origin.as_str(),
+        ),
+    ] {
+        let headers = [("Host", host.as_str()), ("Origin", origin)];
+        let (mut ws, _) = ws_try_custom(addr, "/ws/rpc", &headers, &protocols, None)
+            .await
+            .unwrap_or_else(|status| panic!("{label} must upgrade: {status}"));
+        let _ = ws.next_json(Duration::from_secs(5)).await;
+    }
+
+    let router = build_router(r.state.clone());
+    for origin in [http_origin.as_str(), https_origin.as_str()] {
+        let preflight = http(router.clone(), preflight_request(&host, origin)).await;
+        let granted = allowed_origin(&preflight);
+        assert_ne!(
+            granted.as_deref(),
+            Some("*"),
+            "CORS must never emit a wildcard"
+        );
+        assert!(
+            granted.is_some(),
+            "{origin}: a same-authority preflight must be reflected: {granted:?}"
+        );
+    }
+    let mut simple = request("GET", "/api/health");
+    simple.headers_mut().insert(
+        "origin",
+        HeaderValue::from_str(&http_origin).expect("origin"),
+    );
+    simple
+        .headers_mut()
+        .insert("host", HeaderValue::from_str(&host).expect("host"));
+    let simple = http(router, simple).await;
+    assert_ne!(
+        allowed_origin(&simple).as_deref(),
+        Some("*"),
+        "a simple response must never emit a wildcard"
+    );
+    handle.shutdown().await;
+}
+
+// AC-020: Cookie-authenticated unsafe requests need an accepted Origin or same-site signal;
+// Bearer-authenticated requests keep working without either.
+#[tokio::test]
+async fn cookie_csrf_logout_requires_accepted_origin_or_same_fetch_site() {
+    let host = "127.0.0.1:9999";
+    let origin = format!("http://{host}");
+    let r = rig_with_config(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+        vec![origin.clone()],
+        HostKind::LocalEmbedded,
+    )
+    .await;
+    let router = build_router(r.state.clone());
+
+    for (label, headers) in [
+        ("no CSRF headers", Vec::new()),
+        ("foreign Origin", vec![("Origin", "https://evil.example")]),
+    ] {
+        let (cookie, _) = r
+            .tokens
+            .issue_device_token(label)
+            .await
+            .expect("session token");
+        let response = http(
+            router.clone(),
+            unsafe_request(
+                "POST",
+                "/api/auth/logout",
+                host,
+                &headers,
+                Some(&cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{label}: a Cookie POST must be refused"
+        );
+    }
+
+    for (label, headers) in [
+        ("same-origin Origin", vec![("Origin", origin.as_str())]),
+        (
+            "same-site without Origin",
+            vec![("Sec-Fetch-Site", "same-origin")],
+        ),
+    ] {
+        let (cookie, _) = r
+            .tokens
+            .issue_device_token(label)
+            .await
+            .expect("session token");
+        let response = http(
+            router.clone(),
+            unsafe_request(
+                "POST",
+                "/api/auth/logout",
+                host,
+                &headers,
+                Some(&cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{label}: a Cookie POST must be accepted"
+        );
+    }
+
+    let bearer = http(
+        router,
+        unsafe_request(
+            "POST",
+            "/api/auth/logout",
+            host,
+            &[],
+            None,
+            Some(MEMORY_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(
+        bearer.status(),
+        StatusCode::OK,
+        "a Bearer POST must not be subject to Cookie CSRF checks"
+    );
+}
+
+// AC-020: HTTPS signals add `Secure` to both pairing and logout cookies; an explicit port that
+// disagrees with the Origin scheme is not same-origin and must be refused.
+#[tokio::test]
+async fn secure_cookie_flag_follows_https_signals_and_rejects_port_mismatch() {
+    let loopback_host = "127.0.0.1:9999";
+    let r = rig_with_config(
+        RuntimeConfig::default().event_bus_capacity,
+        MockTurnScript::default(),
+        vec![
+            "https://example.com".to_owned(),
+            format!("http://{loopback_host}"),
+        ],
+        HostKind::LocalEmbedded,
+    )
+    .await;
+    let router = build_router(r.state.clone());
+
+    for (label, host, headers) in [
+        (
+            "forwarded https with Origin",
+            "example.com",
+            vec![
+                ("X-Forwarded-Proto", "https"),
+                ("Origin", "https://example.com"),
+            ],
+        ),
+        (
+            "forwarded https without Origin",
+            "example.com",
+            vec![("X-Forwarded-Proto", "https")],
+        ),
+        (
+            "https Origin without forwarded proto",
+            "example.com",
+            vec![("Origin", "https://example.com")],
+        ),
+    ] {
+        let code = r.pairing.mint(now_ms()).expect("pairing code");
+        let body = json!({ "pairing_code": code, "device_name": "Browser" }).to_string();
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/auth/pair")
+            .header("Host", host)
+            .header("content-type", "application/json");
+        for (name, value) in &headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = http(
+            router.clone(),
+            builder.body(Body::from(body)).expect("pair request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{label}");
+        let cookie = paired_cookie(&response);
+        assert!(cookie.contains("Secure"), "{label}: {cookie}");
+    }
+
+    let code = r.pairing.mint(now_ms()).expect("pairing code");
+    let plain = http(
+        router.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/pair")
+            .header("Host", loopback_host)
+            .header("Origin", format!("http://{loopback_host}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "pairing_code": code, "device_name": "Browser" }).to_string(),
+            ))
+            .expect("pair request"),
+    )
+    .await;
+    assert_eq!(plain.status(), StatusCode::OK);
+    let plain_cookie = paired_cookie(&plain);
+    assert!(
+        !plain_cookie.contains("Secure"),
+        "plain loopback HTTP must not mark the cookie Secure: {plain_cookie}"
+    );
+
+    for (label, headers) in [
+        (
+            "forwarded https with Origin",
+            vec![
+                ("X-Forwarded-Proto", "https"),
+                ("Origin", "https://example.com"),
+            ],
+        ),
+        (
+            "https Origin without forwarded proto",
+            vec![("Origin", "https://example.com")],
+        ),
+    ] {
+        let (cookie, _) = r
+            .tokens
+            .issue_device_token(label)
+            .await
+            .expect("session token");
+        let response = http(
+            router.clone(),
+            unsafe_request(
+                "POST",
+                "/api/auth/logout",
+                "example.com",
+                &headers,
+                Some(&cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{label}");
+        let cleared = paired_cookie(&response);
+        assert!(cleared.contains("Secure"), "{label}: {cleared}");
+    }
+
+    let (cookie, _) = r
+        .tokens
+        .issue_device_token("plain logout")
+        .await
+        .expect("session token");
+    let plain_origin = format!("http://{loopback_host}");
+    let plain_logout = http(
+        router.clone(),
+        unsafe_request(
+            "POST",
+            "/api/auth/logout",
+            loopback_host,
+            &[("Origin", plain_origin.as_str())],
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(plain_logout.status(), StatusCode::OK);
+    let cleared = paired_cookie(&plain_logout);
+    assert!(
+        !cleared.contains("Secure"),
+        "plain loopback HTTP logout must not mark the cookie Secure: {cleared}"
+    );
+
+    // The port mismatch lives in the same-origin fallback, so use empty origins on a bind that is
+    // not loopback; an explicit :80 cannot match an https Origin's implicit :443.
+    let config = ServerConfig {
+        bind: "0.0.0.0:0".parse().expect("non-loopback bind"),
+        allowed_origins: Vec::new(),
+        allow_non_loopback: true,
+        ..r.state.config.clone()
+    };
+    let fallback_router = build_router(state_with(
+        &r,
+        config,
+        braid_server::ServerCollaborators::default(),
+    ));
+    let (cookie, _) = r
+        .tokens
+        .issue_device_token("port mismatch")
+        .await
+        .expect("session token");
+    let mismatch = http(
+        fallback_router,
+        unsafe_request(
+            "POST",
+            "/api/auth/logout",
+            "example.com:80",
+            &[("Origin", "https://example.com")],
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        mismatch.status(),
+        StatusCode::FORBIDDEN,
+        "an explicit :80 Host cannot match an https Origin's implicit :443"
     );
 }

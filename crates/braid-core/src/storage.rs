@@ -363,6 +363,10 @@ impl Storage {
     }
 
     /// Register a project and provision its single `main` workspace in one transaction.
+    ///
+    /// `root_path` is expected to be canonical. A second registration of the same canonical
+    /// directory — reached directly or through a symlink — is refused with
+    /// [`CoreError::InvalidState`] so one directory never backs two projects.
     pub async fn create_project(
         &self,
         name: &str,
@@ -392,6 +396,21 @@ impl Storage {
         };
 
         let mut transaction = self.write_pool.begin().await?;
+        // Comparing canonical forms catches an alias registered through a symlink; one write
+        // transaction also keeps two concurrent registrations from both passing the check.
+        let stored_roots: Vec<String> = sqlx::query_scalar("SELECT root_path FROM proj_projects")
+            .fetch_all(&mut *transaction)
+            .await?;
+        let canonical_root = Path::new(root_path);
+        let duplicate = stored_roots.iter().any(|stored| {
+            stored == root_path
+                || std::fs::canonicalize(stored).is_ok_and(|path| path == canonical_root)
+        });
+        if duplicate {
+            return Err(CoreError::InvalidState(format!(
+                "a project is already registered at {root_path}"
+            )));
+        }
         sqlx::query(
             "INSERT INTO proj_projects \
              (project_id, name, root_path, default_branch, created_at, updated_at, auto_worktree) \

@@ -3,11 +3,14 @@
 //! Every listing goes through a parameterized `Storage` query, so a path segment is always data
 //! and never part of the statement text.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use braid_core::fs_sandbox::{FsSandbox, FsSandboxError};
 use braid_protocol::domain::Project;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{
@@ -26,16 +29,29 @@ pub(crate) async fn list_projects(
 }
 
 /// Register a project, defaulting its branch to `main` when none was supplied.
+///
+/// The root must be a directory the directory browser could reach: absolute, free of `..`, and
+/// canonically inside an allowed project root but not inside the host data directory. The stored
+/// path is canonical, so a directory registered through a symlink still conflicts with a direct
+/// registration of the same directory.
 pub(crate) async fn create_project(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<CreateProjectRequest>,
 ) -> Result<Json<Project>, ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request(
+            ErrorCode::ValidationFailed,
+            "name is required",
+        ));
+    }
     if body.root_path.trim().is_empty() {
         return Err(ApiError::bad_request(
             ErrorCode::ValidationFailed,
             "root_path is required",
         ));
     }
+    let root_path = resolve_project_root(&state, body.root_path.trim())?;
     let branch = if body.default_branch.trim().is_empty() {
         "main"
     } else {
@@ -43,9 +59,44 @@ pub(crate) async fn create_project(
     };
     let project = state
         .storage
-        .create_project(body.name.trim(), body.root_path.trim(), branch)
+        .create_project(name, &root_path.to_string_lossy(), branch)
         .await?;
     Ok(Json(project))
+}
+
+/// Validate a project root against the directory-listing sandbox and the host data directory.
+fn resolve_project_root(state: &ServerState, requested: &str) -> Result<PathBuf, ApiError> {
+    let sandbox = FsSandbox::new(state.allowed_project_roots.clone());
+    let canonical = sandbox
+        .resolve_directory(requested)
+        .map_err(sandbox_error)?;
+    if let Ok(data_dir) = std::fs::canonicalize(&state.data_dir)
+        && canonical.starts_with(&data_dir)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            "a project root must not live inside the host data directory",
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Map a sandbox refusal onto the status and code the directory listing uses.
+fn sandbox_error(error: FsSandboxError) -> ApiError {
+    match error {
+        FsSandboxError::Forbidden => ApiError::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            error.to_string(),
+        ),
+        FsSandboxError::NotFound => ApiError::not_found(error.to_string()),
+        FsSandboxError::Io(_) => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            error.to_string(),
+        ),
+    }
 }
 
 /// Update one project's durable settings.

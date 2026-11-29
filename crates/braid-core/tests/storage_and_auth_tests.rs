@@ -2515,3 +2515,201 @@ async fn diagnostics_collect_succeeds_without_config_or_log_files() {
     assert!(bundle.log_tail.is_empty());
     assert!(bundle.generated_at > 0);
 }
+
+// REQ-012 / AC-021: behavior coverage for the comprehensive shared redaction policy.
+const REDACTION_MARKER: &str = "[redacted]";
+
+fn assert_secret_masked(output: &str, secret: &str) {
+    assert!(!output.contains(secret), "secret {secret} leaked: {output}");
+    assert!(
+        output.to_ascii_lowercase().contains(REDACTION_MARKER),
+        "expected a redaction marker in: {output}"
+    );
+}
+
+#[test]
+fn redaction_masks_compact_and_spaced_json_credentials() {
+    let cases = [
+        ("token", "j-c-token-11", "j-s-token-12"),
+        ("Authorization", "j-c-auth-13", "j-s-auth-14"),
+        ("COOKIE", "j-c-cookie-15", "j-s-cookie-16"),
+        ("password", "j-c-pass-17", "j-s-pass-18"),
+        ("Pairing_Code", "j-c-pair-19", "j-s-pair-20"),
+        ("SECRET", "j-c-secret-21", "j-s-secret-22"),
+        ("api_key", "j-c-api-23", "j-s-api-24"),
+        ("X-API-KEY", "j-c-xapi-25", "j-s-xapi-26"),
+        ("access_token", "j-c-access-27", "j-s-access-28"),
+        ("Refresh_Token", "j-c-refresh-29", "j-s-refresh-30"),
+    ];
+    let mut input = String::new();
+    for (key, compact, spaced) in cases {
+        input.push_str(&format!("{{\"{key}\":\"{compact}\"}}\n"));
+        input.push_str(&format!("{{\"{key}\": \"{spaced}\"}}\n"));
+    }
+
+    let output = redact(&input);
+    for (_, compact, spaced) in cases {
+        assert_secret_masked(&output, compact);
+        assert_secret_masked(&output, spaced);
+    }
+}
+
+#[test]
+fn redaction_masks_toml_credential_assignments() {
+    let cases = [
+        ("password", "t-dq-pass-31", "t-sq-pass-32"),
+        ("token", "t-dq-token-33", "t-sq-token-34"),
+        ("api_key", "t-dq-api-35", "t-sq-api-36"),
+        ("pairing_code", "t-dq-pair-37", "t-sq-pair-38"),
+        ("ToKeN", "t-dq-mixed-39", "t-sq-mixed-40"),
+    ];
+    let mut input = String::new();
+    for (key, double_quoted, single_quoted) in cases {
+        input.push_str(&format!("{key} = \"{double_quoted}\"\n"));
+        input.push_str(&format!("{key} = '{single_quoted}'\n"));
+    }
+
+    let output = redact(&input);
+    for (_, double_quoted, single_quoted) in cases {
+        assert_secret_masked(&output, double_quoted);
+        assert_secret_masked(&output, single_quoted);
+    }
+}
+
+#[test]
+fn redaction_masks_url_userinfo_and_query_credentials() {
+    let userinfo = "url-userinfo-pass-41";
+    let token = "url-query-token-42";
+    let password = "url-query-password-43";
+    let pairing_code = "0123456789abcdef0123";
+    let refresh_token = "url-query-refresh-44";
+    let input = format!(
+        "fetch https://admin:{userinfo}@peer.example/v1?token={token}&password={password}&pairing_code={pairing_code}&refresh_token={refresh_token}\n"
+    );
+
+    let output = redact(&input);
+    for secret in [userinfo, token, password, pairing_code, refresh_token] {
+        assert_secret_masked(&output, secret);
+    }
+}
+
+#[test]
+fn redaction_masks_pairing_code_keys_and_labels() {
+    let cases = [
+        ("pairing_code=aaaabbbbccccddddeeee", "aaaabbbbccccddddeeee"),
+        ("Pairing-Code: ffff0000111122223333", "ffff0000111122223333"),
+        ("pairing code\t1234abcd5678ef901234", "1234abcd5678ef901234"),
+    ];
+    let input = cases
+        .iter()
+        .map(|(line, _)| format!("{line}\n"))
+        .collect::<String>();
+
+    let output = redact(&input);
+    for (_, code) in cases {
+        assert_secret_masked(&output, code);
+    }
+}
+
+#[test]
+fn redaction_masks_tab_cookie_and_env_credentials() {
+    let tab_secret = "tab-bearer-45";
+    let cookie_secret = "multi-cookie-46";
+    let set_cookie_secret = "multi-set-cookie-47";
+    let braid_token = "env-braid-token-48";
+    let anthropic_key = "sk-ant-env-49";
+    let openai_key = "env-openai-key-50";
+    let input = format!(
+        "Authorization:\tBearer {tab_secret}\n\
+         Cookie: theme=dark; tracking={cookie_secret}\n\
+         Set-Cookie: first=one; second={set_cookie_secret}\n\
+         BRAID_AUTH_TOKEN={braid_token}\n\
+         ANTHROPIC_API_KEY={anthropic_key}\n\
+         OPENAI_API_KEY={openai_key}\n"
+    );
+
+    let output = redact(&input);
+    for secret in [
+        tab_secret,
+        cookie_secret,
+        set_cookie_secret,
+        braid_token,
+        anthropic_key,
+        openai_key,
+    ] {
+        assert_secret_masked(&output, secret);
+    }
+}
+
+#[test]
+fn redaction_keeps_legacy_masks_and_wire_identifiers() {
+    let hex_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let opaque_secret = "AbCdEf0123456789AbCdEf0123456789AbCdEf01";
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let input = format!(
+        "token={hex_secret}\n\
+         opaque {opaque_secret}\n\
+         Authorization: Bearer bearer-short-51\n\
+         Basic basic-short-52\n\
+         server password server-pass-53\n\
+         password=equal-pass-54\n\
+         auth.auth-subprotocol-55\n\
+         wire {uuid} braid.v1\n"
+    );
+
+    let output = redact(&input);
+    for secret in [
+        hex_secret,
+        opaque_secret,
+        "bearer-short-51",
+        "basic-short-52",
+        "server-pass-53",
+        "equal-pass-54",
+        "auth-subprotocol-55",
+    ] {
+        assert_secret_masked(&output, secret);
+    }
+    for label in [
+        "token=",
+        "Authorization: Bearer",
+        "Basic",
+        "server password",
+        "password=",
+        "auth.",
+        uuid,
+        "braid.v1",
+    ] {
+        assert!(output.contains(label), "label {label} must stay readable");
+    }
+}
+
+// REQ-012 / AC-021: a scheme after a spaced assignment keeps the scheme readable while the
+// credential it introduces is masked, matching the preserved `Authorization: Bearer <token>` rule.
+#[test]
+fn redaction_masks_the_value_after_a_scheme_inside_a_spaced_assignment() {
+    let spaced_scheme = redact("token = Bearer sk-live-abc123\n");
+    assert!(
+        !spaced_scheme.contains("sk-live-abc123"),
+        "credential after a scheme in a spaced assignment leaked: {spaced_scheme}"
+    );
+    assert!(
+        spaced_scheme.contains("Bearer"),
+        "the scheme word must stay readable: {spaced_scheme}"
+    );
+
+    let label_value = redact("= password: label-hunter2\n");
+    assert_secret_masked(&label_value, "label-hunter2");
+
+    let toml_value = redact("password = \"hunter2\"\n");
+    assert_secret_masked(&toml_value, "hunter2");
+
+    let json_value = redact("\"token\": \"sekret\"\n");
+    assert_secret_masked(&json_value, "sekret");
+
+    let bearer_header = redact("Authorization: Bearer abcdef\n");
+    assert!(
+        bearer_header.contains("Bearer"),
+        "the Authorization scheme word must stay readable: {bearer_header}"
+    );
+    assert_secret_masked(&bearer_header, "abcdef");
+}

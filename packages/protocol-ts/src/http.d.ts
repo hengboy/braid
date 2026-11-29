@@ -230,9 +230,19 @@ export type UpdateProjectRequest = { auto_worktree?: boolean | null, };
 /**
  * Request body for updating a remote host, sent to `PATCH /api/remote-hosts/:id`.
  *
- * Every field is optional; an empty body is an idempotent no-op.
+ * Every field is optional; an empty body is an idempotent no-op. A credential is only needed when
+ * the edit moves the peer to another origin, and at most one of `pairing_code` and `token` may be
+ * supplied in a single request.
  */
-export type UpdateRemoteHostRequest = { display_name?: string | null, base_url?: string | null, enabled?: boolean | null, };
+export type UpdateRemoteHostRequest = { display_name?: string | null, base_url?: string | null, enabled?: boolean | null, 
+/**
+ * One-time pairing code redeemed on the peer for a fresh device token.
+ */
+pairing_code?: string | null, 
+/**
+ * Explicit device token that replaces the stored one without contacting the peer.
+ */
+token?: string | null, };
 
 /**
  * Workspace listing returned by `GET /api/projects/:id/workspaces`.

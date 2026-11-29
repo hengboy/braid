@@ -2,7 +2,9 @@
 
 import type {
   ActionApproval,
+  ActionApprovalOutcome,
   Approval,
+  ApprovalDecision,
   HostDescriptor,
   HostKind,
   RemoteHostSummary,
@@ -108,6 +110,133 @@ async function flush(): Promise<void> {
   await Promise.resolve();
 }
 
+/** Drains the nested microtasks of fake sockets, fetches and RPC replies. */
+async function settle(ticks = 30): Promise<void> {
+  for (let tick = 0; tick < ticks; tick += 1) {
+    await Promise.resolve();
+  }
+}
+
+/**
+ * Public surface expected of the resilient pool. The cast keeps these tests
+ * type-checkable while the implementation is still landing; every assertion
+ * below observes the runtime boundary, not private state.
+ */
+type RegisteredHostView = {
+  hostId?: string;
+  host_id?: string;
+  enabled?: boolean;
+  status?: string;
+  error?: string | null;
+  credentialError?: string | null;
+  errorMessage?: string | null;
+  errorCode?: string | null;
+  summary?: RemoteHostSummary;
+  host?: RemoteHostSummary;
+  remoteHost?: RemoteHostSummary;
+};
+
+type FutureHostManager = HostManager & {
+  registeredRemoteHosts(): RegisteredHostView[];
+  refreshHosts(): Promise<void>;
+  respondApproval(
+    hostId: string,
+    threadId: string,
+    approvalId: string,
+    decision: "approve" | "reject" | ApprovalDecision,
+  ): Promise<unknown>;
+  respondActionApproval(
+    hostId: string,
+    approvalId: string,
+    outcome: ActionApprovalOutcome,
+  ): Promise<unknown>;
+};
+
+function futureApi(manager: HostManager): FutureHostManager {
+  return manager as unknown as FutureHostManager;
+}
+
+function expectMethod(api: FutureHostManager, name: string): void {
+  expect(
+    typeof (api as unknown as Record<string, unknown>)[name],
+    `${name} must be exposed on HostManager`,
+  ).toBe("function");
+}
+
+function registryEntry(
+  api: FutureHostManager,
+  hostId: string,
+): RegisteredHostView | undefined {
+  const entries =
+    typeof api.registeredRemoteHosts === "function"
+      ? api.registeredRemoteHosts()
+      : [];
+  return entries.find(
+    (entry) =>
+      entry.hostId === hostId ||
+      entry.host_id === hostId ||
+      entry.summary?.host_id === hostId ||
+      entry.host?.host_id === hostId ||
+      entry.remoteHost?.host_id === hostId,
+  );
+}
+
+function registrationEnabled(
+  entry: RegisteredHostView | undefined,
+): boolean | undefined {
+  return entry?.summary?.enabled ?? entry?.enabled;
+}
+
+function registrationError(
+  entry: RegisteredHostView | undefined,
+): string | undefined {
+  const raw =
+    entry?.error ??
+    entry?.credentialError ??
+    entry?.errorMessage ??
+    entry?.errorCode;
+  return typeof raw === "string" && raw.length > 0 ? raw : undefined;
+}
+
+function pendingActionApproval(
+  id: string,
+  workspaceId: string,
+): ActionApproval {
+  return {
+    approval_id: id,
+    workspace_id: workspaceId,
+    thread_id: null,
+    action_id: `action-${id}`,
+    command_sha256: "abc123",
+    canonical_commands: ["echo hi"],
+    status: "pending",
+  };
+}
+
+async function refreshPool(
+  h: ReturnType<typeof createHarness>,
+  api: FutureHostManager,
+  hosts: RemoteHostSummary[],
+): Promise<void> {
+  h.socketFor("local")?.deliverEvent(990, "global", {
+    type: "remote_hosts_updated",
+    hosts,
+  });
+  if (typeof api.refreshHosts === "function") {
+    await api.refreshHosts();
+  }
+  await settle();
+}
+
+function liveSockets(
+  h: ReturnType<typeof createHarness>,
+  hostId: string,
+): FakeRpcSocket[] {
+  return h.sockets.filter(
+    (socket) => socket.url.includes(hostId) && socket.readyState === 1,
+  );
+}
+
 /** Socket fake: hello, global.subscribe and ping replies are deterministic. */
 class FakeRpcSocket {
   readyState = 1;
@@ -116,6 +245,7 @@ class FakeRpcSocket {
   onclose?: () => void;
   onerror?: () => void;
   readonly sent: SentFrame[] = [];
+  closeCalls = 0;
 
   constructor(
     readonly url: string,
@@ -172,6 +302,7 @@ class FakeRpcSocket {
 
   /** Invoked by the client itself; must not re-enter onclose. */
   close(): void {
+    this.closeCalls += 1;
     this.readyState = 3;
   }
 }
@@ -181,6 +312,14 @@ type HarnessOptions = {
   hello?: Record<string, { minCompatible?: number; protocolVersion?: number }>;
   globalsByHost?: Record<string, unknown>;
   pingIntervalMs?: number;
+  /** Registry answers; each read receives a fresh copy. */
+  listHosts?: () => RemoteHostSummary[];
+  /** Hosts whose POST /credentials exchange must fail. */
+  failCredentials?: (hostId: string) => boolean;
+  /** Initial connection attempts dropped before `session.hello`, by host. */
+  failConnectAttempts?: Record<string, number>;
+  /** Extra host ids that may appear in peer socket URLs. */
+  extraHostIds?: string[];
 };
 
 function createHarness(options: HarnessOptions) {
@@ -191,6 +330,9 @@ function createHarness(options: HarnessOptions) {
     "remote-1": descriptor("remote-1", "remote_headless"),
     "remote-2": descriptor("remote-2", "remote_headless"),
   };
+  for (const hostId of options.extraHostIds ?? []) {
+    descriptors[hostId] = descriptor(hostId, "remote_headless");
+  }
   for (const [hostId, skew] of Object.entries(options.hello ?? {})) {
     descriptors[hostId] = {
       ...descriptors[hostId],
@@ -200,6 +342,15 @@ function createHarness(options: HarnessOptions) {
   }
   const hostIdOf = (url: string): string =>
     Object.keys(descriptors).find((id) => url.includes(id)) ?? "local";
+  const registryHosts =
+    options.listHosts ??
+    (() => [remoteSummary("remote-1"), remoteSummary("remote-2")]);
+  const connectionFailures = { ...(options.failConnectAttempts ?? {}) };
+  const hostFetchGates: Array<{
+    hosts: RemoteHostSummary[];
+    promise: Promise<void>;
+    release: () => void;
+  }> = [];
 
   const fetchImpl: FetchLike = async (url, init) => {
     const method = init?.method ?? "GET";
@@ -211,26 +362,53 @@ function createHarness(options: HarnessOptions) {
       // Keep the raw url for non-absolute test endpoints.
     }
     if (path === "/api/hosts") {
-      return jsonResponse(200, {
-        hosts: [remoteSummary("remote-1"), remoteSummary("remote-2")],
-      });
+      const gate = hostFetchGates.shift();
+      if (gate) {
+        await gate.promise;
+        return jsonResponse(200, { hosts: gate.hosts });
+      }
+      return jsonResponse(200, { hosts: [...registryHosts()] });
     }
     const credentials = /\/api\/hosts\/([^/]+)\/credentials$/.exec(path);
     if (credentials) {
-      return jsonResponse(200, { token: `token-${credentials[1]}` });
+      const hostId = credentials[1] ?? "";
+      if (options.failCredentials?.(hostId)) {
+        return jsonResponse(500, {
+          code: "validation_failed",
+          message: `credential exchange failed for ${hostId}`,
+        });
+      }
+      const summary = registryHosts().find((item) => item.host_id === hostId);
+      return jsonResponse(200, {
+        host_id: hostId,
+        base_url: summary?.base_url ?? `https://${hostId}.example`,
+        ws_url: summary?.ws_url ?? `wss://${hostId}.example/ws/rpc`,
+        token: summary?.token_id ?? `token-${hostId}`,
+      });
     }
     return jsonResponse(200, {});
   };
 
   const makeSocket: MakeSocket = (url, protocols) => {
     const hostId = hostIdOf(url);
+    const failures = connectionFailures[hostId] ?? 0;
+    const shouldFail = failures > 0;
+    if (shouldFail) {
+      connectionFailures[hostId] = failures - 1;
+    }
     const socket = new FakeRpcSocket(url, protocols, {
       hostId,
-      descriptor: descriptors[hostId],
+      descriptor: descriptors[hostId] as HostDescriptor,
       globalResult: options.globalsByHost?.[hostId] ?? emptySnapshot(),
     });
     sockets.push(socket);
-    queueMicrotask(() => socket.open());
+    queueMicrotask(() => {
+      if (shouldFail) {
+        socket.drop();
+      } else {
+        socket.open();
+      }
+    });
     return socket;
   };
 
@@ -259,6 +437,14 @@ function createHarness(options: HarnessOptions) {
     sockets,
     socketFor: (hostId: string) =>
       sockets.find((socket) => hostIdOf(socket.url) === hostId),
+    gateNextHostsFetch: (hosts: RemoteHostSummary[]) => {
+      let release: () => void = () => undefined;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      hostFetchGates.push({ hosts, promise, release });
+      return () => release();
+    },
     start: () => manager.start(),
   };
 }
@@ -563,5 +749,605 @@ describe("HostManager summary freshness", () => {
     });
     await flush();
     expect(h.manager.authRequiredThreads()).toEqual([]);
+  });
+});
+
+describe("HostManager registry retention and failover", () => {
+  it("ac008_disable_active_peer_closes_socket_clears_blockers_falls_back_and_retains_disabled_registration_then_reconnect", async () => {
+    const hosts = [remoteSummary("remote-1"), remoteSummary("remote-2")];
+    const h = createHarness({
+      platformMode: "desktop",
+      listHosts: () => hosts,
+    });
+    const api = futureApi(h.manager);
+    await h.start();
+    h.manager.select("remote-1");
+    expect(h.manager.activeHostId).toBe("remote-1");
+
+    const first = h.socketFor("remote-1");
+    expect(first).toBeDefined();
+    first?.deliverEvent(1, "global", {
+      type: "approval_requested",
+      approval: pendingApproval("ap-disable", "t-disable"),
+    });
+    first?.deliverEvent(2, "global", {
+      type: "action_approval_requested",
+      approval: pendingActionApproval("act-disable", "ws-disable"),
+      workspace_id: "ws-disable",
+    });
+    first?.deliverEvent(3, "global", {
+      type: "auth_required",
+      thread_id: "auth-disable",
+      provider: "codex",
+      message: "sign in",
+    });
+    await settle();
+    expect(
+      h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+    ).toBe(true);
+    expect(
+      h.manager
+        .pendingActionApprovals()
+        .some((item) => item.hostId === "remote-1"),
+    ).toBe(true);
+    expect(
+      h.manager
+        .authRequiredThreads()
+        .some((item) => item.hostId === "remote-1"),
+    ).toBe(true);
+
+    hosts[0] = { ...remoteSummary("remote-1"), enabled: false, updated_at: 2 };
+    await refreshPool(h, api, hosts);
+
+    expect(first?.closeCalls ?? 0).toBeGreaterThan(0);
+    expect(h.manager.activeHostId).toBe("local");
+    expect(h.manager.get("remote-1")?.status).not.toBe("connected");
+    expect(
+      h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+    ).toBe(false);
+    expect(
+      h.manager
+        .pendingActionApprovals()
+        .some((item) => item.hostId === "remote-1"),
+    ).toBe(false);
+    expect(
+      h.manager
+        .authRequiredThreads()
+        .some((item) => item.hostId === "remote-1"),
+    ).toBe(false);
+    expect(h.manager.get("remote-2")?.status).toBe("connected");
+
+    const disabled = registryEntry(api, "remote-1");
+    expect(disabled, "disabled peer must stay registered").toBeDefined();
+    expect(registrationEnabled(disabled)).toBe(false);
+    expect(["offline", "disabled", "closed"]).toContain(disabled?.status);
+
+    hosts[0] = { ...remoteSummary("remote-1"), updated_at: 3 };
+    await refreshPool(h, api, hosts);
+    expect(h.manager.get("remote-1")?.status).toBe("connected");
+    expect(liveSockets(h, "remote-1")).toHaveLength(1);
+    expect(registryEntry(api, "remote-1")?.status).toBe("connected");
+  });
+
+  it("ac008_remove_active_peer_falls_back_to_local_and_credential_failed_peer_stays_registered_with_error", async () => {
+    const hosts = [remoteSummary("remote-1"), remoteSummary("remote-2")];
+    const h = createHarness({
+      platformMode: "desktop",
+      listHosts: () => hosts,
+      failCredentials: (hostId) => hostId === "remote-2",
+    });
+    const api = futureApi(h.manager);
+    await h.start();
+    const first = h.socketFor("remote-1");
+    expect(first).toBeDefined();
+    h.manager.select("remote-1");
+    first?.deliverEvent(1, "global", {
+      type: "approval_requested",
+      approval: pendingApproval("ap-remove", "t-remove"),
+    });
+    await settle();
+    expect(
+      h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+    ).toBe(true);
+
+    hosts.splice(0, 1);
+    await refreshPool(h, api, hosts);
+
+    expect(h.manager.activeHostId).toBe("local");
+    expect(first?.closeCalls ?? 0).toBeGreaterThan(0);
+    expect(
+      h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+    ).toBe(false);
+    expect(h.manager.get("remote-1")).toBeUndefined();
+    expect(registryEntry(api, "remote-1")).toBeUndefined();
+
+    const failed = registryEntry(api, "remote-2");
+    expect(failed, "credential-failed peer must stay registered").toBeDefined();
+    expect(registrationError(failed)).toBeDefined();
+    expect(
+      h.fetchCalls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.url.includes("/api/hosts/remote-2/credentials"),
+      ),
+    ).toBe(true);
+  });
+
+  it("ac008_failed_token_rotation_closes_old_socket_clears_blockers_and_retains_credential_error", async () => {
+    let failRemote1 = false;
+    const hosts = [remoteSummary("remote-1"), remoteSummary("remote-2")];
+    const h = createHarness({
+      platformMode: "desktop",
+      listHosts: () => hosts,
+      failCredentials: (hostId) => hostId === "remote-1" && failRemote1,
+    });
+    const api = futureApi(h.manager);
+    await h.start();
+    h.manager.select("remote-1");
+    const first = h.socketFor("remote-1");
+    expect(first).toBeDefined();
+    first?.deliverEvent(1, "global", {
+      type: "approval_requested",
+      approval: pendingApproval("ap-rot", "t-rot"),
+    });
+    first?.deliverEvent(2, "global", {
+      type: "action_approval_requested",
+      approval: pendingActionApproval("act-rot", "ws-rot"),
+      workspace_id: "ws-rot",
+    });
+    first?.deliverEvent(3, "global", {
+      type: "auth_required",
+      thread_id: "auth-rot",
+      provider: "codex",
+      message: "sign in",
+    });
+    await settle();
+    expect(typeof h.manager.get("remote-1")?.rttMs).toBe("number");
+
+    failRemote1 = true;
+    hosts[0] = {
+      ...remoteSummary("remote-1"),
+      token_id: "token-1-rotation-failed",
+      updated_at: 2,
+    };
+    await refreshPool(h, api, hosts);
+
+    expect(first?.closeCalls ?? 0).toBeGreaterThan(0);
+    expect(liveSockets(h, "remote-1")).toHaveLength(0);
+    expect(h.manager.get("remote-1")?.rttMs).toBeUndefined();
+    expect(h.manager.activeHostId).toBe("local");
+    expect(
+      h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+    ).toBe(false);
+    expect(
+      h.manager
+        .pendingActionApprovals()
+        .some((item) => item.hostId === "remote-1"),
+    ).toBe(false);
+    expect(
+      h.manager
+        .authRequiredThreads()
+        .some((item) => item.hostId === "remote-1"),
+    ).toBe(false);
+    const entry = registryEntry(api, "remote-1");
+    expect(
+      entry,
+      "rotated peer must stay registered on credential failure",
+    ).toBeDefined();
+    expect(registrationError(entry)).toBeDefined();
+    expect(
+      h.fetchCalls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.url.includes("/api/hosts/remote-1/credentials"),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("HostManager refresh, cleanup and cross-host routing", () => {
+  it("ac009_offline_boot_peer_recovers_with_descriptor_global_subscribe_rtt_then_disconnect_clears_stale_state", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = createHarness({
+        platformMode: "desktop",
+        globalsByHost: {
+          "remote-1": {
+            pending_approvals: [pendingApproval("ap-offline", "t-offline")],
+            pending_action_approvals: [
+              pendingActionApproval("act-offline", "ws-offline"),
+            ],
+            auth_required_threads: ["auth-offline"],
+          },
+        },
+        failConnectAttempts: { "remote-1": 1 },
+      });
+      await h.start();
+      await settle();
+      expect(h.manager.get("remote-1")?.status).toBe("reconnecting");
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await settle();
+      expect(h.manager.get("remote-1")?.status).toBe("connected");
+      const recoveredSockets = liveSockets(h, "remote-1");
+      const recovered = recoveredSockets[recoveredSockets.length - 1];
+      expect(
+        recovered?.sent.some((frame) => frame.method === "session.hello"),
+      ).toBe(true);
+      expect(
+        recovered?.sent.some((frame) => frame.method === "global_subscribe"),
+      ).toBe(true);
+      expect(h.manager.get("remote-1")?.descriptor?.host_id).toBe("remote-1");
+      expect(typeof h.manager.get("remote-1")?.rttMs).toBe("number");
+      expect(
+        h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+      ).toBe(true);
+
+      recovered?.drop();
+      await settle();
+      expect(h.manager.get("remote-1")?.status).toBe("reconnecting");
+      expect(h.manager.get("remote-1")?.rttMs).toBeUndefined();
+      expect(
+        h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+      ).toBe(false);
+      expect(
+        h.manager
+          .pendingActionApprovals()
+          .some((item) => item.hostId === "remote-1"),
+      ).toBe(false);
+      expect(
+        h.manager
+          .authRequiredThreads()
+          .some((item) => item.hostId === "remote-1"),
+      ).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ac009_mid_refresh_registry_update_is_coalesced_and_stop_blocks_late_writes", async () => {
+    vi.useFakeTimers();
+    try {
+      const hosts = [remoteSummary("remote-1"), remoteSummary("remote-2")];
+      const h = createHarness({
+        platformMode: "desktop",
+        listHosts: () => hosts,
+        extraHostIds: ["remote-3", "remote-4"],
+        pingIntervalMs: 1_000,
+      });
+      const api = futureApi(h.manager);
+      await h.start();
+      await settle();
+      expect(vi.getTimerCount()).toBe(3);
+
+      const stale = [remoteSummary("remote-1"), remoteSummary("remote-2")];
+      const release = h.gateNextHostsFetch(stale);
+      const local = h.socketFor("local");
+      local?.deliverEvent(1, "global", {
+        type: "remote_hosts_updated",
+        hosts: stale,
+      });
+      await settle();
+      hosts.push(remoteSummary("remote-3"));
+      local?.deliverEvent(2, "global", {
+        type: "remote_hosts_updated",
+        hosts: [...hosts],
+      });
+      await settle();
+      release();
+      await settle();
+
+      expect(h.manager.get("remote-3")?.status).toBe("connected");
+      for (const hostId of ["remote-1", "remote-2", "remote-3"]) {
+        expect(
+          liveSockets(h, hostId),
+          `${hostId} must keep exactly one live socket`,
+        ).toHaveLength(1);
+      }
+      expect(vi.getTimerCount()).toBe(4);
+
+      expectMethod(api, "refreshHosts");
+      const socketCount = h.sockets.length;
+      const fetchCount = h.fetchCalls.length;
+      h.manager.stop();
+      hosts.push(remoteSummary("remote-4"));
+      local?.deliverEvent(3, "global", {
+        type: "remote_hosts_updated",
+        hosts: [...hosts],
+      });
+      await api.refreshHosts();
+      await settle();
+      expect(h.sockets.length).toBe(socketCount);
+      expect(h.fetchCalls.length).toBe(fetchCount);
+      expect(h.manager.get("remote-4")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ac009_resolved_approvals_and_non_auth_thread_updates_are_pruned", async () => {
+    const approval = pendingApproval("ap-prune", "t-prune");
+    const action = pendingActionApproval("act-prune", "ws-prune");
+    const h = createHarness({
+      platformMode: "desktop",
+      globalsByHost: {
+        "remote-1": {
+          pending_approvals: [approval],
+          pending_action_approvals: [action],
+          auth_required_threads: ["auth-prune"],
+        },
+      },
+    });
+    await h.start();
+    expect(
+      h.manager.pendingApprovals().filter((item) => item.hostId === "remote-1"),
+    ).toHaveLength(1);
+    expect(
+      h.manager
+        .pendingActionApprovals()
+        .filter((item) => item.hostId === "remote-1"),
+    ).toHaveLength(1);
+    expect(
+      h.manager
+        .authRequiredThreads()
+        .filter((item) => item.hostId === "remote-1"),
+    ).toEqual([{ hostId: "remote-1", threadId: "auth-prune" }]);
+
+    const socket = h.socketFor("remote-1");
+    expect(socket).toBeDefined();
+    socket?.deliverEvent(1, "global", {
+      type: "approval_resolved",
+      approval: { ...approval, status: "approved" },
+    });
+    socket?.deliverEvent(2, "global", {
+      type: "action_approval_resolved",
+      approval: { ...action, status: "allowed_once" },
+      workspace_id: action.workspace_id,
+    });
+    socket?.deliverEvent(3, "global", {
+      type: "thread_updated",
+      thread: authThread("auth-prune", "idle"),
+    });
+    await settle();
+    expect(
+      h.manager.pendingApprovals().filter((item) => item.hostId === "remote-1"),
+    ).toEqual([]);
+    expect(
+      h.manager
+        .pendingActionApprovals()
+        .filter((item) => item.hostId === "remote-1"),
+    ).toEqual([]);
+    expect(
+      h.manager
+        .authRequiredThreads()
+        .filter((item) => item.hostId === "remote-1"),
+    ).toEqual([]);
+  });
+
+  it("ac009_host_manager_respond_helpers_route_exact_payloads_to_the_target_host", async () => {
+    const h = createHarness({ platformMode: "desktop" });
+    const api = futureApi(h.manager);
+    await h.start();
+    expectMethod(api, "respondApproval");
+    expectMethod(api, "respondActionApproval");
+
+    const decision: ApprovalDecision = {
+      outcome: "answered",
+      modified_input: null,
+      answer: "yes",
+    };
+    await api.respondApproval("remote-2", "t-route", "ap-route", decision);
+    await api.respondActionApproval("remote-2", "act-route", "trust_always");
+    await settle();
+
+    const target = h.socketFor("remote-2");
+    expect(target).toBeDefined();
+    expect(
+      target?.sent.find((frame) => frame.method === "approval_respond")?.params,
+    ).toEqual({
+      thread_id: "t-route",
+      approval_id: "ap-route",
+      decision,
+    });
+    expect(
+      target?.sent.find((frame) => frame.method === "action_approval_respond")
+        ?.params,
+    ).toEqual({ approval_id: "act-route", outcome: "trust_always" });
+    for (const hostId of ["local", "remote-1"]) {
+      expect(
+        h
+          .socketFor(hostId)
+          ?.sent.some(
+            (frame) =>
+              frame.method === "approval_respond" ||
+              frame.method === "action_approval_respond",
+          ),
+      ).toBe(false);
+    }
+  });
+
+  it("ac009_connected_peer_endpoint_and_token_changes_replace_socket_restart_subscription_rtt_and_keep_one_timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const hosts = [remoteSummary("remote-1"), remoteSummary("remote-2")];
+      const h = createHarness({
+        platformMode: "desktop",
+        listHosts: () => hosts,
+        pingIntervalMs: 1_000,
+      });
+      const api = futureApi(h.manager);
+      await h.start();
+      await settle();
+      const first = h.socketFor("remote-1");
+      expect(first).toBeDefined();
+      first?.deliverEvent(1, "global", {
+        type: "approval_requested",
+        approval: pendingApproval("ap-swap", "t-swap"),
+      });
+      await settle();
+      expect(
+        h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+      ).toBe(true);
+
+      hosts[0] = {
+        ...remoteSummary("remote-1"),
+        base_url: "https://remote-1-alt.example",
+        ws_url: "wss://remote-1-alt.example/ws/rpc",
+        token_id: "token-1-alt",
+        updated_at: 2,
+      };
+      await refreshPool(h, api, hosts);
+
+      expect(first?.closeCalls ?? 0).toBeGreaterThan(0);
+      const replacement = liveSockets(h, "remote-1");
+      expect(replacement).toHaveLength(1);
+      const replacementSocket = replacement[0];
+      expect(replacementSocket?.url).toContain("remote-1-alt");
+      expect(
+        replacementSocket?.sent.some(
+          (frame) => frame.method === "global_subscribe",
+        ),
+      ).toBe(true);
+      expect(h.manager.get("remote-1")?.descriptor?.host_id).toBe("remote-1");
+      expect(typeof h.manager.get("remote-1")?.rttMs).toBe("number");
+      expect(
+        h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+      ).toBe(false);
+      expect(vi.getTimerCount()).toBe(3);
+
+      const second = replacementSocket;
+      second?.deliverEvent(2, "global", {
+        type: "approval_requested",
+        approval: pendingApproval("ap-token", "t-token"),
+      });
+      await settle();
+      hosts[0] = {
+        ...(hosts[0] as RemoteHostSummary),
+        token_id: "token-1-alt-2",
+        updated_at: 3,
+      };
+      await refreshPool(h, api, hosts);
+
+      expect(second?.closeCalls ?? 0).toBeGreaterThan(0);
+      const afterToken = liveSockets(h, "remote-1");
+      expect(afterToken).toHaveLength(1);
+      expect(afterToken[0]?.protocols).toContain("auth.token-1-alt-2");
+      expect(
+        afterToken[0]?.sent.some(
+          (frame) => frame.method === "global_subscribe",
+        ),
+      ).toBe(true);
+      expect(typeof h.manager.get("remote-1")?.rttMs).toBe("number");
+      expect(
+        h.manager.pendingApprovals().some((item) => item.hostId === "remote-1"),
+      ).toBe(false);
+      expect(vi.getTimerCount()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ac009_reconnecting_peer_token_rotation_disposes_stale_reconnect_and_connects_updated_target", async () => {
+    vi.useFakeTimers();
+    try {
+      const hosts = [remoteSummary("remote-1"), remoteSummary("remote-2")];
+      const h = createHarness({
+        platformMode: "desktop",
+        listHosts: () => hosts,
+        failConnectAttempts: { "remote-1": 5 },
+      });
+      const api = futureApi(h.manager);
+      await h.start();
+      await settle();
+      expect(h.manager.get("remote-1")?.status).toBe("reconnecting");
+      const socketsBefore = h.sockets.length;
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+      hosts[0] = {
+        ...remoteSummary("remote-1"),
+        token_id: "token-1-reconnect",
+        updated_at: 2,
+      };
+      await refreshPool(h, api, hosts);
+
+      expect(h.manager.get("remote-1")?.status).toBe("connected");
+      const live = liveSockets(h, "remote-1");
+      expect(live).toHaveLength(1);
+      const liveSocket = live[0];
+      expect(liveSocket?.protocols).toContain("auth.token-1-reconnect");
+      expect(
+        liveSocket?.sent.some((frame) => frame.method === "session.hello"),
+      ).toBe(true);
+      expect(
+        liveSocket?.sent.some((frame) => frame.method === "global_subscribe"),
+      ).toBe(true);
+      expect(typeof h.manager.get("remote-1")?.rttMs).toBe("number");
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      await settle();
+      expect(liveSockets(h, "remote-1")).toHaveLength(1);
+      expect(
+        h.sockets
+          .slice(socketsBefore)
+          .every((socket) => !socket.protocols.includes("auth.token-remote-1")),
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ac009_credential_failed_peer_recovers_after_updated_credentials_via_post", async () => {
+    vi.useFakeTimers();
+    try {
+      let failing = true;
+      const hosts = [remoteSummary("remote-1"), remoteSummary("remote-2")];
+      const h = createHarness({
+        platformMode: "desktop",
+        listHosts: () => hosts,
+        failCredentials: (hostId) => hostId === "remote-2" && failing,
+        pingIntervalMs: 1_000,
+      });
+      const api = futureApi(h.manager);
+      await h.start();
+      await settle();
+      expect(registryEntry(api, "remote-2")).toBeDefined();
+      expect(registrationError(registryEntry(api, "remote-2"))).toBeDefined();
+      const credentialCalls = h.fetchCalls.filter(
+        (call) =>
+          call.method === "POST" &&
+          call.url.includes("/api/hosts/remote-2/credentials"),
+      ).length;
+      expect(credentialCalls).toBeGreaterThan(0);
+      expect(h.manager.get("remote-1")?.status).toBe("connected");
+
+      failing = false;
+      hosts[1] = {
+        ...remoteSummary("remote-2"),
+        token_id: "token-2-repaired",
+        updated_at: 2,
+      };
+      await refreshPool(h, api, hosts);
+
+      const socket = h.socketFor("remote-2");
+      expect(socket).toBeDefined();
+      expect(h.manager.get("remote-2")?.status).toBe("connected");
+      expect(h.manager.get("remote-2")?.descriptor?.host_id).toBe("remote-2");
+      expect(
+        socket?.sent.some((frame) => frame.method === "global_subscribe"),
+      ).toBe(true);
+      expect(typeof h.manager.get("remote-2")?.rttMs).toBe("number");
+      expect(liveSockets(h, "remote-2")).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(3);
+      expect(registrationError(registryEntry(api, "remote-2"))).toBeUndefined();
+      expect(
+        h.fetchCalls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.url.includes("/api/hosts/remote-2/credentials"),
+        ).length,
+      ).toBeGreaterThan(credentialCalls);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

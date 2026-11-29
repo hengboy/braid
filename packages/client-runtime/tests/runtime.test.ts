@@ -2417,7 +2417,7 @@ describe("client runtime federation bindings", () => {
     expect(pathOf(credentials.calls[0]?.url)).toBe(
       "/api/hosts/host-1/credentials",
     );
-    expect(credentials.calls[0]?.init.method).toBe("GET");
+    expect(credentials.calls[0]?.init.method).toBe("POST");
     expect(headerValue(credentials.calls[0]?.init, "Authorization")).toBe(
       "Bearer device-token",
     );
@@ -2435,6 +2435,53 @@ describe("client runtime federation bindings", () => {
         "Bearer device-token",
       );
     }
+  });
+
+  // REQ-011/AC-020: peer credentials use a Bearer POST, never a cookie-capable GET.
+  it("http_client_get_host_credentials_posts_bearer_request", async () => {
+    const credentials = captureHttp({ token: "ephemeral-token" });
+    await expect(
+      credentials.client.getHostCredentials("host-1"),
+    ).resolves.toMatchObject({ token: "ephemeral-token" });
+    expect(credentials.calls[0]?.url).toBe(
+      "https://host.example/api/hosts/host-1/credentials",
+    );
+    expect(credentials.calls[0]?.init.method).toBe("POST");
+    expect(headerValue(credentials.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+  });
+
+  // REQ-001: only credential fields actually supplied reach the PATCH body.
+  it("http_client_update_host_forwards_only_supplied_credential_fields", async () => {
+    const pairing = captureHttp(hostSummary("host-1"));
+    await pairing.client.updateHost("host-1", {
+      pairing_code: "0123456789abcdef0123",
+    });
+    expect(pathOf(pairing.calls[0]?.url)).toBe("/api/hosts/host-1");
+    expect(pairing.calls[0]?.init.method).toBe("PATCH");
+    expect(headerValue(pairing.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+    expect(JSON.parse(String(pairing.calls[0]?.init.body))).toEqual({
+      pairing_code: "0123456789abcdef0123",
+    });
+
+    const token = captureHttp(hostSummary("host-1"));
+    await token.client.updateHost("host-1", {
+      display_name: "Renamed",
+      token: "token-new",
+    });
+    expect(JSON.parse(String(token.calls[0]?.init.body))).toEqual({
+      display_name: "Renamed",
+      token: "token-new",
+    });
+
+    const metadata = captureHttp(hostSummary("host-1"));
+    await metadata.client.updateHost("host-1", { enabled: false });
+    expect(JSON.parse(String(metadata.calls[0]?.init.body))).toEqual({
+      enabled: false,
+    });
   });
 
   it("http_client_binds_fs_pr_and_commit_message_routes", async () => {
@@ -2628,6 +2675,78 @@ describe("client runtime federation bindings", () => {
       Number((pong as { server_time?: unknown }).server_time),
     ).toBeGreaterThan(0);
     await expect(rename).resolves.toMatchObject({ ok: true });
+  });
+
+  // REQ-006/AC-013: both legacy shorthand and a full decision reach the wire unchanged.
+  it("rpc_client_respond_approval_wires_exact_decision_payload", async () => {
+    type WireDecision = {
+      outcome: "approved" | "denied" | "answered" | "cancelled" | "unknown";
+      modified_input: unknown;
+      answer: string | null;
+    };
+    type RespondApprovalClient = {
+      respondApproval(
+        threadId: string,
+        approvalId: string,
+        decision: "approve" | "reject" | WireDecision,
+      ): Promise<unknown>;
+    };
+
+    const legacySockets: FakeWebSocket[] = [];
+    const legacy = connectedClient(
+      { host: hostDescriptor("hostA"), session_id: "s1" },
+      legacySockets,
+    );
+    await expect(legacy.connect()).resolves.toMatchObject({ host_id: "hostA" });
+    const legacyCall = legacy.respondApproval("t1", "ap-1", "approve");
+    const legacySocket = legacySockets[0];
+    if (!legacySocket) throw new Error("socket missing");
+    const legacyFrame = commandFrame(legacySocket, "approval_respond");
+    expect(legacyFrame.params).toEqual({
+      thread_id: "t1",
+      approval_id: "ap-1",
+      decision: { outcome: "approved", modified_input: null, answer: null },
+    });
+    legacySocket.deliver({
+      jsonrpc: "2.0",
+      id: legacyFrame.id,
+      result: { ok: true },
+    });
+    await expect(legacyCall).resolves.toMatchObject({ ok: true });
+
+    const answeredDecision: WireDecision = {
+      outcome: "answered",
+      modified_input: null,
+      answer: "staging",
+    };
+    const answeredSockets: FakeWebSocket[] = [];
+    const answered = connectedClient(
+      { host: hostDescriptor("hostA"), session_id: "s2" },
+      answeredSockets,
+    );
+    await expect(answered.connect()).resolves.toMatchObject({
+      host_id: "hostA",
+    });
+    const wire = answered as unknown as RespondApprovalClient;
+    const answeredCall = wire.respondApproval("t2", "ap-2", answeredDecision);
+    const answeredSocket = answeredSockets[0];
+    if (!answeredSocket) throw new Error("socket missing");
+    const answeredFrame = commandFrame(answeredSocket, "approval_respond");
+    expect(answeredFrame.params).toEqual({
+      thread_id: "t2",
+      approval_id: "ap-2",
+      decision: {
+        outcome: "answered",
+        modified_input: null,
+        answer: "staging",
+      },
+    });
+    answeredSocket.deliver({
+      jsonrpc: "2.0",
+      id: answeredFrame.id,
+      result: { ok: true },
+    });
+    await expect(answeredCall).resolves.toMatchObject({ ok: true });
   });
 
   it("rpc_client_version_skew_marks_incompatible_and_stops_reconnecting", async () => {

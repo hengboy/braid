@@ -137,10 +137,11 @@ async fn create_thread(
 }
 
 async fn new_rig(root: &Path, script: MockTurnScript) -> Rig {
-    new_rig_with_origin(root, script, ORIGIN.to_owned()).await
+    new_rig_with_roots(root, script, Vec::new()).await
 }
 
-async fn new_rig_with_origin(root: &Path, script: MockTurnScript, origin: String) -> Rig {
+/// Same fixture as `new_rig` with an explicit set of allowed project roots.
+async fn new_rig_with_roots(root: &Path, script: MockTurnScript, roots: Vec<PathBuf>) -> Rig {
     let dir = TempDir::new().expect("temp data dir");
     let storage = Storage::open(StorageConfig {
         data_dir: dir.path().to_path_buf(),
@@ -197,12 +198,13 @@ async fn new_rig_with_origin(root: &Path, script: MockTurnScript, origin: String
 
     let mut config = ServerConfig::loopback();
     config.bind = "127.0.0.1:0".parse().expect("loopback bind");
-    config.allowed_origins = vec![origin.clone()];
+    config.allowed_origins = vec![ORIGIN.to_owned()];
     let collaborators = ServerCollaborators {
         pty: pty.clone(),
         diff: GitDiffService::new(),
         ports: ports.clone(),
         trust_store_path,
+        allowed_project_roots: roots,
         ..ServerCollaborators::default()
     };
     let state = ServerState::with_collaborators(
@@ -226,7 +228,7 @@ async fn new_rig_with_origin(root: &Path, script: MockTurnScript, origin: String
         project_id: project.project_id,
         main_thread_id,
         main_workspace_id,
-        origin,
+        origin: ORIGIN.to_owned(),
     }
 }
 
@@ -957,11 +959,8 @@ async fn read_pty_until_exit(ws: &mut Ws, wait: Duration) -> (Vec<u8>, Option<i3
 #[cfg(unix)]
 #[tokio::test]
 async fn pty_rest_ws_auth_replay_and_control_frames() {
-    let rig = new_rig(
-        TempDir::new().expect("temp root").path(),
-        MockTurnScript::default(),
-    )
-    .await;
+    let root = TempDir::new().expect("temp root");
+    let rig = new_rig(root.path(), MockTurnScript::default()).await;
     let workspace = rig.main_workspace_id.clone();
 
     let (status, body) = pty_sessions(&rig, "unknown-workspace").await;
@@ -1196,11 +1195,8 @@ async fn pty_rest_ws_auth_replay_and_control_frames() {
 #[cfg(unix)]
 #[tokio::test]
 async fn pty_quota_counts_running_sessions_only() {
-    let rig = new_rig(
-        TempDir::new().expect("temp root").path(),
-        MockTurnScript::default(),
-    )
-    .await;
+    let root = TempDir::new().expect("temp root");
+    let rig = new_rig(root.path(), MockTurnScript::default()).await;
     let workspace = rig.main_workspace_id.clone();
     let mut sessions = Vec::new();
     for _ in 0..MAX_PTY_SESSIONS {
@@ -1274,7 +1270,8 @@ async fn pty_flood_does_not_block_rpc_control_channel() {
         await_approval: true,
         ..Default::default()
     };
-    let rig = new_rig(TempDir::new().expect("temp root").path(), script).await;
+    let root = TempDir::new().expect("temp root");
+    let rig = new_rig(root.path(), script).await;
     let mut rpc = rpc_connect(&rig).await;
     let submitted = rpc
         .call(
@@ -2082,6 +2079,222 @@ cwd = "."
     assert!(
         !remaining.contains(&quick_action_id.as_str()),
         "a closed Quick Action session must leave the listing: {after_close}"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-005: a missing workspace directory is refused with invalid_state and stays absent, while an
+// existing directory inside the allowed roots still opens a running PTY.
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_creation_refuses_missing_workspace_directory_without_creating_it() {
+    let parent = TempDir::new().expect("sandbox parent");
+    let root = parent.path().join("root");
+    std::fs::create_dir_all(&root).expect("create allowed root");
+    let root = std::fs::canonicalize(&root).expect("canonical root");
+    let rig = new_rig_with_roots(&root, MockTurnScript::default(), vec![root.clone()]).await;
+
+    // Positive side of the contract: an existing directory opens a running session.
+    let (status, body) = create_pty(
+        &rig,
+        &rig.main_workspace_id,
+        json!({ "workspace_id": rig.main_workspace_id }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an existing workspace directory must open a PTY: {body}"
+    );
+    let session_id = body["session_id"].as_str().expect("session id").to_owned();
+    assert!(
+        wait_pty_status(&rig, &rig.main_workspace_id, &session_id, "running").await,
+        "the PTY on an existing directory must be running"
+    );
+
+    // A workspace whose directory has been deleted is refused and the directory stays absent.
+    let deleted = root.join("deleted-workspace");
+    std::fs::create_dir_all(&deleted).expect("create workspace directory");
+    let project = rig
+        .storage
+        .create_project("Deleted", deleted.to_str().expect("utf8"), "main")
+        .await
+        .expect("create project");
+    let workspace_id = rig
+        .storage
+        .list_workspaces(&project.project_id)
+        .await
+        .expect("list workspaces")[0]
+        .workspace_id
+        .clone();
+    std::fs::remove_dir_all(&deleted).expect("delete workspace directory");
+    assert!(!deleted.exists(), "the fixture directory must start absent");
+
+    let (status, body) =
+        create_pty(&rig, &workspace_id, json!({ "workspace_id": workspace_id })).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a missing workspace directory must conflict: {body}"
+    );
+    assert_eq!(body["code"], json!("invalid_state"), "{body}");
+    assert!(
+        !deleted.exists(),
+        "a refused PTY must not recreate the deleted workspace directory"
+    );
+    rig.handle.shutdown().await;
+}
+
+fn assert_download_headers(
+    response: &axum::response::Response<Body>,
+    expected_content_type: &str,
+    expected_disposition: &str,
+    label: &str,
+) {
+    let headers = response.headers();
+    assert_eq!(
+        headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some(expected_content_type),
+        "{label}: unexpected content type"
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff"),
+        "{label}: nosniff must be present"
+    );
+    assert_eq!(
+        headers
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("sandbox"),
+        "{label}: sandbox CSP must be present"
+    );
+    assert_eq!(
+        headers
+            .get("content-disposition")
+            .and_then(|value| value.to_str().ok()),
+        Some(expected_disposition),
+        "{label}: exact Content-Disposition must be present"
+    );
+}
+
+async fn download_attachment(rig: &Rig, attachment_id: &str) -> axum::response::Response<Body> {
+    http(
+        &rig.state,
+        bearer(
+            req("GET", &format!("/api/attachments/{attachment_id}")),
+            TOKEN,
+        ),
+    )
+    .await
+}
+
+// AC-018: every download is a fixed download response, including non-ASCII names and active
+// content types; the ASCII fallback and RFC 5987 encoded filename must both be on the wire.
+#[tokio::test]
+async fn attachment_downloads_force_download_headers_and_downgrade_active_mime() {
+    let root = TempDir::new().expect("temp root");
+    let rig = new_rig(root.path(), MockTurnScript::default()).await;
+    let cases = [
+        (
+            "测试.html",
+            "text/html",
+            b"<script>alert(1)</script>".to_vec(),
+            "application/octet-stream",
+            "attachment; filename=\"__.html\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95.html",
+        ),
+        (
+            "图.svg",
+            "image/svg+xml",
+            b"<svg onload=alert(1)>".to_vec(),
+            "application/octet-stream",
+            "attachment; filename=\"_.svg\"; filename*=UTF-8''%E5%9B%BE.svg",
+        ),
+        (
+            "图.svg",
+            "image/svg+xml; charset=utf-8",
+            b"<svg onload=alert(2)>".to_vec(),
+            "application/octet-stream",
+            "attachment; filename=\"_.svg\"; filename*=UTF-8''%E5%9B%BE.svg",
+        ),
+        (
+            "shot.png",
+            "image/png",
+            png_bytes(64),
+            "image/png",
+            "attachment; filename=\"shot.png\"; filename*=UTF-8''shot.png",
+        ),
+        (
+            "doc.xhtml",
+            "application/xhtml+xml",
+            b"<x xmlns='http://www.w3.org/1999/xhtml'>".to_vec(),
+            "application/octet-stream",
+            "attachment; filename=\"doc.xhtml\"; filename*=UTF-8''doc.xhtml",
+        ),
+    ];
+
+    for (name, mime, bytes, expected_type, expected_disposition) in cases {
+        let (status, uploaded) =
+            upload(&rig, &rig.main_thread_id, name, mime, bytes.clone(), 0).await;
+        assert_eq!(status, StatusCode::OK, "upload {name} ({mime}): {uploaded}");
+        let id = uploaded["attachment_id"]
+            .as_str()
+            .expect("attachment id")
+            .to_owned();
+        let response = download_attachment(&rig, &id).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "download {name} ({mime}) must succeed"
+        );
+        assert_download_headers(&response, expected_type, expected_disposition, name);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("download body")
+                .to_vec(),
+            bytes,
+            "{name}: the original bytes must survive the hardening headers"
+        );
+    }
+    rig.handle.shutdown().await;
+}
+
+// AC-018: blob downloads never infer content type from stored bytes and always carry the same
+// download, nosniff and sandbox headers.
+#[tokio::test]
+async fn blob_download_always_sends_binary_download_headers() {
+    let root = TempDir::new().expect("temp root");
+    let rig = new_rig(root.path(), MockTurnScript::default()).await;
+    let bytes = b"<script>alert(1)</script>".to_vec();
+    let digest = rig.state.blobs.put(&bytes).await.expect("store blob");
+    let response = http(
+        &rig.state,
+        bearer(req("GET", &format!("/api/blobs/{digest}")), TOKEN),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "stored blob must be served"
+    );
+    assert_download_headers(
+        &response,
+        "application/octet-stream",
+        "attachment",
+        "blob download",
+    );
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("blob body")
+            .to_vec(),
+        bytes,
+        "the blob body must be unchanged"
     );
     rig.handle.shutdown().await;
 }

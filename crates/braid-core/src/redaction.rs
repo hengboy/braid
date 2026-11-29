@@ -2,14 +2,15 @@
 //!
 //! Braid logs provider traffic, request metadata, URLs and configuration text, so a device token,
 //! pairing code or server password can appear inside an otherwise harmless message. Every surface
-//! that emits such text — the rotating log sinks, the diagnostics bundle and the desktop shell —
-//! must pass it through [`redact`] so the masking rule lives in one place instead of drifting per
-//! call site.
+//! that emits such text (the rotating log sinks, the diagnostics bundle and the desktop shell) must
+//! pass it through [`redact`] so the masking rule lives in one place instead of drifting per call
+//! site.
 //!
 //! Masking is deliberately shape- and label-driven rather than a blanket rewrite: a credential is
 //! masked while the surrounding label stays readable, so an operator can still tell an
-//! `Authorization` header from a `Cookie`, and identifiers that Braid itself prints — standard
-//! hyphenated UUIDs and the `braid.v1` subprotocol — survive unchanged.
+//! `Authorization` header from a `Cookie`, a JSON key from its value, or a URL user name from its
+//! password, and identifiers that Braid itself prints survive unchanged: standard hyphenated UUIDs
+//! and the `braid.v1` subprotocol.
 
 /// Placeholder substituted for any value that looks like a credential.
 const REDACTED: &str = "[redacted]";
@@ -23,10 +24,11 @@ const OPAQUE_TOKEN_MIN_LEN: usize = 32;
 /// Rewrite `value`, masking every credential the policy recognises.
 ///
 /// The policy masks 64-character hex tokens, opaque Base64URL tokens of at least 32 characters,
-/// the value following an `Authorization`, `Cookie`, `server password` or `password=` label, and
-/// `auth.` WebSocket subprotocol values; `Bearer` and `Basic` scheme values are masked while the
-/// scheme word stays readable. Standard hyphenated `8-4-4-4-12` UUIDs and short ordinary words are
-/// preserved, and line breaks are kept so the result lines up with the original text.
+/// credential values introduced by a header, a quoted JSON key, a TOML or environment assignment,
+/// a cookie pair, URL userinfo, a URL query parameter or an `auth.` WebSocket subprotocol value.
+/// `Bearer` and `Basic` scheme words stay readable, standard hyphenated `8-4-4-4-12` UUIDs and
+/// short ordinary words are preserved, and line breaks are kept so the result lines up with the
+/// original text.
 pub fn redact(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     for line in value.split_inclusive('\n') {
@@ -37,98 +39,260 @@ pub fn redact(value: &str) -> String {
 
 /// Rewrite one line, masking credentials in place and preserving its layout.
 fn redact_line(line: &str) -> String {
+    let line = redact_urls(line);
     let mut output = String::with_capacity(line.len());
-    let mut mask_next = false;
-    let mut after_server = false;
-    for (index, word) in line.split(' ').enumerate() {
-        if index > 0 {
-            output.push(' ');
+    let mut state = LineState::default();
+    let mut start = 0;
+    while start < line.len() {
+        match line[start..].find([' ', '\t']) {
+            Some(offset) => {
+                let end = start + offset;
+                output.push_str(&state.redact_word(&line[start..end]));
+                output.push_str(&line[end..=end]);
+                start = end + 1;
+            }
+            None => {
+                output.push_str(&state.redact_word(&line[start..]));
+                break;
+            }
         }
-        let following = std::mem::take(&mut mask_next);
-        if following && is_scheme(word) {
-            // `Authorization: Bearer <token>` masks the credential, not the scheme word.
-            output.push_str(word);
-            mask_next = true;
-            after_server = false;
-            continue;
-        }
-        // `server password <value>` names the credential only through two words, so the first one
-        // records the context and the second masks whatever follows, however short it is.
-        let password_label = after_server && is_password_word(word);
-        output.push_str(&mask(word, following));
-        mask_next = password_label || is_credential_label(word) || is_scheme(word);
-        after_server = !following && is_server_word(word);
     }
     output
 }
 
-/// Whether `word` names a field whose next value carries a credential.
+/// Context carried between the whitespace-delimited words of one line.
 ///
-/// The colon form is the conventional header rendering (`Authorization: Bearer ...`,
-/// `Cookie: ...`); the bare `name=value` form is handled by [`is_credential_name`].
-fn is_credential_label(word: &str) -> bool {
-    let (_, core, suffix) = split_edges(word);
-    suffix.starts_with(':') && is_credential_name(core)
+/// A credential label and the value it introduces are usually separated only by spaces or tabs, and
+/// some labels span two words, so the value position is tracked across words instead of inside a
+/// single one.
+#[derive(Default)]
+struct LineState {
+    /// The next word is a credential value; a scheme word such as `Bearer` stays readable.
+    mask_next: bool,
+    /// The previous word was `server`, the first half of the `server password` label.
+    after_server: bool,
+    /// The previous word was `pairing`, the first half of the `pairing code` label.
+    after_pairing: bool,
+    /// The rest of the line is a `Cookie` or `Set-Cookie` header value with named pairs.
+    cookie_header: bool,
+    /// The previous word was a bare credential key waiting for its assignment.
+    pending_key: bool,
+    /// The previous word was an assignment operator, so this word is the assigned value.
+    pending_value: bool,
 }
 
-/// Whether `name` is a header that always carries a credential value.
-fn is_credential_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("Authorization")
-        || name.eq_ignore_ascii_case("Cookie")
-        || name.eq_ignore_ascii_case("password")
-}
+impl LineState {
+    /// Rewrite one whitespace-delimited word, consulting and updating the line context.
+    fn redact_word(&mut self, word: &str) -> String {
+        if word.is_empty() {
+            return String::new();
+        }
+        let word = if word.contains('"') {
+            mask_embedded_json(word)
+        } else {
+            word.to_owned()
+        };
+        let (prefix, core, suffix) = split_edges(&word);
+        if core.is_empty() {
+            return word;
+        }
 
-/// Whether `word` is the second half of the `server password` label.
-fn is_password_word(word: &str) -> bool {
-    let (_, core, _) = split_edges(word);
-    core.eq_ignore_ascii_case("password")
-}
+        if self.cookie_header {
+            // A following `Name:` starts a new header, so the cookie value ends there instead of
+            // swallowing the rest of the line.
+            if suffix.starts_with(':') {
+                self.cookie_header = false;
+            } else {
+                return mask_cookie_pair(prefix, core, suffix);
+            }
+        }
 
-/// Whether `word` is the first half of the `server password` label.
-fn is_server_word(word: &str) -> bool {
-    let (_, core, _) = split_edges(word);
-    core.eq_ignore_ascii_case("server")
-}
+        if std::mem::take(&mut self.pending_value) {
+            self.pending_key = false;
+            // An assigned value can be a scheme or a `name:` label that introduces the credential
+            // rather than carrying it, as in `token = Bearer <token>` or `key = password: <secret>`,
+            // so that word stays readable and the following word is masked.
+            if is_scheme(core) || (suffix.starts_with(':') && is_credential_name(core)) {
+                self.mask_next = true;
+                return word;
+            }
+            return format!("{prefix}{REDACTED}{suffix}");
+        }
 
-/// Whether `word` is an authentication scheme marker introducing a credential.
-fn is_scheme(word: &str) -> bool {
-    let (_, core, _) = split_edges(word);
-    matches!(core.to_ascii_lowercase().as_str(), "bearer" | "basic")
-}
+        let pending_key = std::mem::take(&mut self.pending_key);
+        let following = std::mem::take(&mut self.mask_next);
+        if following {
+            self.after_server = false;
+            self.after_pairing = false;
+            if is_scheme(core) {
+                self.mask_next = true;
+                return word;
+            }
+            return format!("{prefix}{REDACTED}{suffix}");
+        }
 
-/// Replace one whitespace-delimited word when it carries a credential.
-///
-/// `unconditional` masks the value after an `Authorization`, `Cookie`, `server password` or
-/// `Bearer` label even when its shape is too short for the length heuristic, which covers
-/// minuscule opaque credentials.
-fn mask(word: &str, unconditional: bool) -> String {
-    let (prefix, core, suffix) = split_edges(word);
-    if core.is_empty() {
-        return word.to_owned();
+        // `key = value`: the assignment operator usually sits in its own word.
+        if core == "=" {
+            self.pending_value = pending_key;
+            return word;
+        }
+
+        // Two-word labels such as `server password` and `pairing code`.
+        if self.after_server && is_password_word(core) {
+            self.mask_next = true;
+            return word;
+        }
+        if self.after_pairing && is_pairing_code_word(core) {
+            self.mask_next = true;
+            return word;
+        }
+
+        // Header labels and quoted JSON keys end in a colon and introduce the value that follows.
+        if suffix.starts_with(':') && is_cookie_header(core) {
+            self.cookie_header = true;
+            return word;
+        }
+        if (suffix == "\":" || suffix.starts_with(':')) && is_credential_name(core) {
+            self.mask_next = true;
+            return word;
+        }
+
+        // `name=value` assignments keep the field name and mask only the value.
+        if let Some((name, value)) = core.split_once('=')
+            && is_field_name(name)
+        {
+            let credential = name.eq_ignore_ascii_case(SESSION_COOKIE) || is_credential_name(name);
+            if credential && !value.starts_with('=') {
+                if !value.is_empty() {
+                    return format!("{prefix}{name}={REDACTED}{suffix}");
+                }
+                if suffix.starts_with('"') || suffix.starts_with('\'') {
+                    return format!("{prefix}{name}={}", mask_quoted(suffix));
+                }
+                self.pending_value = true;
+                return word;
+            }
+            // An ordinary label still masks a value whose own shape is a credential, so a bare
+            // `b64=`-style assignment cannot smuggle a token past the shape check.
+            if is_secret_like(value) {
+                return format!("{prefix}{name}={REDACTED}{suffix}");
+            }
+        }
+
+        // An `auth.` subprotocol value is a token, so neither the environment-style `_token`
+        // suffix rule nor the shape checks may leave it readable.
+        if let Some(value) = core.strip_prefix("auth.")
+            && !value.is_empty()
+        {
+            return format!("{prefix}auth.{REDACTED}{suffix}");
+        }
+
+        // A bare credential key such as the key side of a spaced TOML assignment.
+        if suffix.is_empty() && is_credential_name(core) {
+            self.pending_key = true;
+            return word;
+        }
+
+        self.after_server = is_server_word(core);
+        self.after_pairing = is_pairing_word(core);
+
+        if is_scheme(core) {
+            self.mask_next = true;
+            return word;
+        }
+        if is_secret_like(core) {
+            return format!("{prefix}{REDACTED}{suffix}");
+        }
+        word
     }
-    if is_secret_like(core) {
-        return format!("{prefix}{REDACTED}{suffix}");
-    }
-    if let Some(value) = core.strip_prefix("auth.")
-        && !value.is_empty()
-    {
-        return format!("{prefix}auth.{REDACTED}{suffix}");
-    }
+}
+
+/// Mask the value of one cookie pair while keeping the cookie name readable.
+fn mask_cookie_pair(prefix: &str, core: &str, suffix: &str) -> String {
     if let Some((name, value)) = core.split_once('=')
         && is_field_name(name)
         && !value.is_empty()
         && !value.starts_with('=')
-        && (unconditional
-            || name == SESSION_COOKIE
-            || is_credential_name(name)
-            || is_secret_like(value))
     {
         return format!("{prefix}{name}={REDACTED}{suffix}");
     }
-    if unconditional {
-        return format!("{prefix}{REDACTED}{suffix}");
+    format!("{prefix}{REDACTED}{suffix}")
+}
+
+/// Whether `name` is a field whose value carries a credential.
+///
+/// A dash and an underscore are equivalent inside a field name, and any environment-style name
+/// ending in a credential suffix is masked as well.
+fn is_credential_name(name: &str) -> bool {
+    let normalized = name.replace('-', "_").to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "authorization"
+            | "cookie"
+            | "set_cookie"
+            | "password"
+            | "token"
+            | "pairing_code"
+            | "secret"
+            | "api_key"
+            | "access_token"
+            | "refresh_token"
+    ) || normalized.ends_with("_token")
+        || normalized.ends_with("_key")
+        || normalized.ends_with("_secret")
+        || normalized.ends_with("_password")
+}
+
+/// Whether `name` is a `Cookie` or `Set-Cookie` header whose value holds named pairs.
+fn is_cookie_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie")
+}
+
+/// Whether `word` is the second half of the `server password` label.
+fn is_password_word(word: &str) -> bool {
+    word.eq_ignore_ascii_case("password")
+}
+
+/// Whether `word` is the first half of the `server password` label.
+fn is_server_word(word: &str) -> bool {
+    word.eq_ignore_ascii_case("server")
+}
+
+/// Whether `word` is the second half of the `pairing code` label.
+fn is_pairing_code_word(word: &str) -> bool {
+    word.eq_ignore_ascii_case("code")
+}
+
+/// Whether `word` is the first half of the `pairing code` label.
+fn is_pairing_word(word: &str) -> bool {
+    word.eq_ignore_ascii_case("pairing")
+}
+
+/// Whether `word` is an authentication scheme marker introducing a credential.
+fn is_scheme(word: &str) -> bool {
+    matches!(word.to_ascii_lowercase().as_str(), "bearer" | "basic")
+}
+
+/// Mask a quoted string that directly follows an assignment operator.
+///
+/// `text` starts with the opening quote, so both quotes survive and only the enclosed value is
+/// replaced.
+fn mask_quoted(text: &str) -> String {
+    let Some(quote) = text
+        .chars()
+        .next()
+        .filter(|quote| *quote == '"' || *quote == '\'')
+    else {
+        return format!("{REDACTED}{text}");
+    };
+    let rest = &text[quote.len_utf8()..];
+    match rest.find(quote) {
+        Some(close) => format!(
+            "{quote}{REDACTED}{quote}{}",
+            &rest[close + quote.len_utf8()..]
+        ),
+        None => format!("{quote}{REDACTED}"),
     }
-    word.to_owned()
 }
 
 /// Whether `value` has the shape of a credential rather than an ordinary log word.
@@ -173,6 +337,153 @@ fn split_edges(word: &str) -> (&str, &str, &str) {
 /// Characters that may appear inside a credential or a field label.
 fn is_token_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '=' | '+' | '/')
+}
+
+/// Mask `"key": value` pairs written inside a single whitespace-delimited word.
+fn mask_embedded_json(word: &str) -> String {
+    let bytes = word.as_bytes();
+    let mut output = String::with_capacity(word.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
+            let character = word[index..].chars().next().expect("word character");
+            output.push(character);
+            index += character.len_utf8();
+            continue;
+        }
+        let Some(close) = word[index + 1..].find('"').map(|offset| index + 1 + offset) else {
+            output.push_str(&word[index..]);
+            break;
+        };
+        let key = &word[index + 1..close];
+        match json_value_span(word, close + 1, key) {
+            Some((value_start, value_end, quoted)) => {
+                output.push_str(&word[index..value_start]);
+                output.push_str(REDACTED);
+                if quoted {
+                    output.push('"');
+                }
+                index = value_end;
+            }
+            None => {
+                output.push_str(&word[index..=close]);
+                index = close + 1;
+            }
+        }
+    }
+    output
+}
+
+/// Describe the value span after a quoted credential key, if one is present.
+///
+/// The returned span starts at the value (including its opening quote when quoted) and ends after
+/// it, so the caller can keep every surrounding character. A key that is not a credential name, or
+/// a key without a following colon and value, yields `None`.
+fn json_value_span(word: &str, from: usize, key: &str) -> Option<(usize, usize, bool)> {
+    if !is_credential_name(key) {
+        return None;
+    }
+    let bytes = word.as_bytes();
+    let mut cursor = from;
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    if cursor >= bytes.len() || bytes[cursor] != b':' {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    if cursor >= bytes.len() {
+        return None;
+    }
+    if bytes[cursor] == b'"' {
+        let close = word[cursor + 1..].find('"')? + cursor + 1;
+        (close > cursor + 1).then_some((cursor, close + 1, true))
+    } else {
+        let start = cursor;
+        while cursor < bytes.len()
+            && !matches!(
+                bytes[cursor],
+                b',' | b'}' | b']' | b';' | b' ' | b'\t' | b'\n' | b'\r'
+            )
+        {
+            cursor += 1;
+        }
+        (cursor > start).then_some((start, cursor, false))
+    }
+}
+
+/// Mask URL userinfo passwords and credential query parameters.
+fn redact_urls(line: &str) -> String {
+    let mut output = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(scheme_end) = rest.find("://") {
+        let (head, tail) = rest.split_at(scheme_end + 3);
+        output.push_str(head);
+        let url_end = tail
+            .find(|character: char| character.is_whitespace())
+            .unwrap_or(tail.len());
+        let (url, remainder) = tail.split_at(url_end);
+        output.push_str(&redact_url(url));
+        rest = remainder;
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Mask one URL token, keeping the scheme, user name, host and path readable.
+fn redact_url(url: &str) -> String {
+    let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+    let (authority, rest) = url.split_at(authority_end);
+    let mut output = String::with_capacity(url.len());
+    match authority.rfind('@') {
+        Some(at) => {
+            let (userinfo, host) = authority.split_at(at);
+            match userinfo.split_once(':') {
+                Some((user, password)) if !password.is_empty() => {
+                    output.push_str(user);
+                    output.push(':');
+                    output.push_str(REDACTED);
+                }
+                _ => output.push_str(userinfo),
+            }
+            output.push_str(host);
+        }
+        None => output.push_str(authority),
+    }
+    output.push_str(&redact_query(rest));
+    output
+}
+
+/// Mask credential parameters in a URL query string while keeping the path and names readable.
+fn redact_query(text: &str) -> String {
+    let Some(query_start) = text.find('?') else {
+        return text.to_owned();
+    };
+    let (path, query) = text.split_at(query_start + 1);
+    let mut output = String::with_capacity(text.len());
+    output.push_str(path);
+    let (query, fragment) = match query.find('#') {
+        Some(index) => query.split_at(index),
+        None => (query, ""),
+    };
+    for (index, pair) in query.split('&').enumerate() {
+        if index > 0 {
+            output.push('&');
+        }
+        match pair.split_once('=') {
+            Some((name, value)) if !value.is_empty() && is_credential_name(name) => {
+                output.push_str(name);
+                output.push('=');
+                output.push_str(REDACTED);
+            }
+            _ => output.push_str(pair),
+        }
+    }
+    output.push_str(fragment);
+    output
 }
 
 #[cfg(test)]

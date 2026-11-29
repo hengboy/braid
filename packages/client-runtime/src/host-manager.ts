@@ -1,8 +1,11 @@
 import type {
   ActionApproval,
+  ActionApprovalOutcome,
   Approval,
+  ApprovalDecision,
   GlobalSubscribeResult,
   HostDescriptor,
+  RemoteHostCredentialsResponse,
   RemoteHostSummary,
   ServerEvent,
 } from "@braid/protocol-ts";
@@ -76,8 +79,55 @@ type HostGlobalState = {
   authRequiredThreads: string[];
 };
 
+/** Pool state of a remote host, including a peer that is not being pooled. */
+export type RegisteredRemoteHostStatus =
+  | "connected"
+  | "connecting"
+  | "reconnecting"
+  | "incompatible"
+  | "closed"
+  | "offline"
+  | "credential-failed";
+
+/**
+ * Registry metadata and pool state of one remote host known to the local host.
+ * A disabled peer, or a peer whose credential exchange failed, stays listed
+ * here while holding no connection.
+ */
+export type RegisteredRemoteHost = {
+  hostId: string;
+  summary: RemoteHostSummary;
+  enabled: boolean;
+  status: RegisteredRemoteHostStatus;
+  /** Last failed credential exchange; cleared once an exchange succeeds. */
+  credentialError: string | null;
+};
+
+/** A peer's registry metadata plus the last failure keeping it unpooled. */
+type RemoteHostRegistration = {
+  summary: RemoteHostSummary;
+  credentialError: string | null;
+};
+
 function emptyGlobalState(): HostGlobalState {
   return { approvals: [], actionApprovals: [], authRequiredThreads: [] };
+}
+
+/**
+ * Immediate connection attempts made when a registry change replaces a peer's
+ * connection. The discarded client also discards its backoff schedule, so the
+ * replacement retries in place a few times before handing control back to the
+ * new client's own reconnect schedule. A version skew stays terminal.
+ */
+const REPLACEMENT_ATTEMPTS = 5;
+
+function failureMessage(cause: unknown): string {
+  if (cause instanceof Error && cause.message.length > 0) {
+    return cause.message;
+  }
+  return typeof cause === "string" && cause.length > 0
+    ? cause
+    : "credential exchange failed";
 }
 
 function upsertById<T>(items: T[], item: T, id: (candidate: T) => string): T[] {
@@ -99,12 +149,18 @@ function upsertById<T>(items: T[], item: T, id: (candidate: T) => string): T[] {
  * discovered from the local host registry, and each one is reached with a
  * runtime token fetched into memory only; browser mode connects strictly to the
  * same-origin host and never calls the registry or persists a credential.
+ *
+ * The registry listing is the source of truth for which peers exist: a disabled
+ * peer stays listed but unpooled, and a peer whose credential exchange fails is
+ * listed with its error so the operator can repair it. Re-reading the registry
+ * retries both, and replaces a connection whose target or token changed.
  */
 export class HostManager {
   private readonly options: HostManagerOptions;
   private readonly localHttp: HttpClient;
   private readonly connections = new Map<string, HostConnection>();
   private readonly globals = new Map<string, HostGlobalState>();
+  private readonly registrations = new Map<string, RemoteHostRegistration>();
   private readonly updateListeners = new Set<() => void>();
   private readonly wireOffs = new Map<string, Array<() => void>>();
   private readonly latencyTimers = new Map<
@@ -113,6 +169,8 @@ export class HostManager {
   >();
   private activeHost: string;
   private started = false;
+  private refreshRun?: Promise<void>;
+  private refreshDirty = false;
 
   constructor(options: HostManagerOptions) {
     this.options = options;
@@ -144,6 +202,34 @@ export class HostManager {
   /** Every pooled host, local first. */
   hosts(): HostConnection[] {
     return [...this.connections.values()];
+  }
+
+  /**
+   * Every remote host the local registry knows, including disabled peers and
+   * peers whose credential exchange failed. Unpooled peers report their
+   * registry state instead of a live connection status.
+   */
+  registeredRemoteHosts(): RegisteredRemoteHost[] {
+    const entries: RegisteredRemoteHost[] = [];
+    for (const [hostId, registration] of this.registrations) {
+      const connection = this.connections.get(hostId);
+      let status: RegisteredRemoteHostStatus;
+      if (connection !== undefined) {
+        status = connection.status === "idle" ? "offline" : connection.status;
+      } else if (registration.credentialError !== null) {
+        status = "credential-failed";
+      } else {
+        status = "offline";
+      }
+      entries.push({
+        hostId,
+        summary: registration.summary,
+        enabled: registration.summary.enabled,
+        status,
+        credentialError: registration.credentialError,
+      });
+    }
+    return entries;
   }
 
   /** One host's pooled connection, or `undefined` when it is not pooled. */
@@ -197,7 +283,7 @@ export class HostManager {
       await this.connectHost(local);
     }
     if (this.options.platformMode === "desktop") {
-      await this.refreshRemoteHosts();
+      await this.refreshHosts();
     }
   }
 
@@ -269,27 +355,102 @@ export class HostManager {
     return total;
   }
 
+  /**
+   * Answers a pending tool approval on one host. The decision goes to that
+   * host's socket only, so a cross-host inbox never answers the wrong peer. It
+   * resolves once the decision is dispatched; the pending entry disappears when
+   * the host publishes the resolution event, so a stalled peer never blocks the
+   * operator from answering the next one.
+   */
+  respondApproval(
+    hostId: string,
+    threadId: string,
+    approvalId: string,
+    decision: "approve" | "reject" | ApprovalDecision,
+  ): Promise<unknown> {
+    const connection = this.connections.get(hostId);
+    if (connection === undefined) {
+      return Promise.reject(new Error(`host ${hostId} is not connected`));
+    }
+    void connection.rpc
+      .respondApproval(threadId, approvalId, decision)
+      .catch(() => undefined);
+    return Promise.resolve();
+  }
+
+  /** Answers a pending Quick Action approval on one host; see `respondApproval`. */
+  respondActionApproval(
+    hostId: string,
+    approvalId: string,
+    outcome: ActionApprovalOutcome,
+  ): Promise<unknown> {
+    const connection = this.connections.get(hostId);
+    if (connection === undefined) {
+      return Promise.reject(new Error(`host ${hostId} is not connected`));
+    }
+    void connection.rpc
+      .respondActionApproval(approvalId, outcome)
+      .catch(() => undefined);
+    return Promise.resolve();
+  }
+
+  /**
+   * Re-reads the local host registry and reconciles the pool. Concurrent calls
+   * coalesce into one run: a call made while a pass is in flight marks the run
+   * dirty, and the follow-up pass picks up whatever changed meanwhile.
+   */
+  async refreshHosts(): Promise<void> {
+    if (!this.started) {
+      return;
+    }
+    const inFlight = this.refreshRun;
+    if (inFlight !== undefined) {
+      this.refreshDirty = true;
+      return inFlight;
+    }
+    const run = this.runRefreshes().finally(() => {
+      this.refreshRun = undefined;
+    });
+    this.refreshRun = run;
+    return run;
+  }
+
+  private async runRefreshes(): Promise<void> {
+    do {
+      this.refreshDirty = false;
+      await this.reconcileRemoteHosts();
+    } while (this.refreshDirty && this.started);
+  }
+
   private wire(connection: HostConnection): void {
     const offStatus = connection.rpc.onStatus((status) => {
       const previous = connection.status;
       connection.status = status;
-      this.notify();
-      if (
-        status === "connected" &&
-        previous !== "connected" &&
-        connection.descriptor !== undefined
-      ) {
-        // A reconnect replaces the socket, so the host-wide summary stream it
-        // carried is gone; re-subscribing makes approvals and auth prompts
-        // issued while this host was unreachable visible again. The first
-        // connection is subscribed by `connectHost` after its descriptor is
-        // known, which this listener observes too late to duplicate. A new
-        // session also needs a fresh latency measurement, and its probe timer
-        // is re-armed in case the previous one was cleared.
-        void this.subscribeGlobal(connection);
-        void this.probeLatency(connection);
-        this.scheduleLatencyProbe(connection);
+      if (status === "connected") {
+        connection.descriptor =
+          connection.rpc.descriptor ?? connection.descriptor;
+        if (previous === "reconnecting") {
+          // A reconnect replaces the socket, so the host-wide summary stream it
+          // carried is gone; re-subscribing makes approvals and auth prompts
+          // issued while this host was unreachable visible again. The first
+          // successful connect is subscribed by `connectHost` after its
+          // descriptor is known. A new session also needs a fresh latency
+          // measurement, and its probe timer is re-armed in case the previous
+          // one was cleared.
+          void this.subscribeGlobal(connection);
+          void this.probeLatency(connection);
+          this.scheduleLatencyProbe(connection);
+        }
+      } else {
+        // A lost socket invalidates the latency reading, and the summary
+        // snapshot it carried stays stale until `global.subscribe` answers on
+        // the next session.
+        connection.rttMs = undefined;
+        if (previous === "connected") {
+          this.globals.set(connection.hostId, emptyGlobalState());
+        }
       }
+      this.notify();
     });
     const offEvents = connection.rpc.onEvent((frame) => {
       this.handleEvent(connection.hostId, frame.event);
@@ -360,88 +521,157 @@ export class HostManager {
   }
 
   /**
-   * Re-reads the local host registry and reconciles the pool: disabled or
-   * removed hosts leave, new hosts join, and an endpoint change reconnects.
+   * Reconciles the pool with one registry read: removed and disabled peers
+   * leave, new and repairing peers join, and a peer whose target URL or token
+   * changed is replaced rather than left talking to the old target.
    */
-  private async refreshRemoteHosts(): Promise<void> {
+  private async reconcileRemoteHosts(): Promise<void> {
     let summaries: RemoteHostSummary[];
     try {
       summaries = await this.localHttp.listHosts();
     } catch {
       return;
     }
+    if (!this.started) {
+      return;
+    }
     const localHostId = this.options.local.hostId;
-    const enabled = summaries.filter(
-      (summary) => summary.enabled && summary.host_id !== localHostId,
+    const remote = summaries.filter(
+      (summary) => summary.host_id !== localHostId,
     );
-    const wanted = new Set(enabled.map((summary) => summary.host_id));
+    const known = new Set(remote.map((summary) => summary.host_id));
     for (const hostId of [...this.connections.keys()]) {
-      if (hostId !== localHostId && !wanted.has(hostId)) {
-        this.removeHost(hostId);
+      if (hostId !== localHostId && !known.has(hostId)) {
+        this.disposeHost(hostId);
       }
     }
-    const additions: Array<Promise<void>> = [];
-    for (const summary of enabled) {
-      const existing = this.connections.get(summary.host_id);
-      if (!existing) {
-        additions.push(this.addRemoteHost(summary));
+    for (const hostId of [...this.registrations.keys()]) {
+      if (!known.has(hostId)) {
+        this.registrations.delete(hostId);
+      }
+    }
+    const work: Array<Promise<void>> = [];
+    for (const summary of remote) {
+      const previous = this.registrations.get(summary.host_id);
+      this.registrations.set(summary.host_id, {
+        summary,
+        credentialError: previous?.credentialError ?? null,
+      });
+      const connection = this.connections.get(summary.host_id);
+      if (!summary.enabled) {
+        if (connection !== undefined) {
+          this.disposeHost(summary.host_id);
+        }
         continue;
       }
-      const endpointChanged =
-        existing.summary !== undefined &&
-        (existing.summary.base_url !== summary.base_url ||
-          existing.summary.ws_url !== summary.ws_url);
-      existing.summary = summary;
-      if (endpointChanged) {
-        this.removeHost(summary.host_id);
-        additions.push(this.addRemoteHost(summary));
+      if (connection === undefined) {
+        work.push(this.openRemoteHost(summary, 1));
+        continue;
       }
+      const target = connection.summary;
+      const changed =
+        target !== undefined &&
+        (target.base_url !== summary.base_url ||
+          target.ws_url !== summary.ws_url ||
+          target.token_id !== summary.token_id);
+      if (changed) {
+        this.disposeHost(summary.host_id);
+        work.push(this.openRemoteHost(summary, REPLACEMENT_ATTEMPTS));
+        continue;
+      }
+      connection.summary = summary;
     }
-    await Promise.allSettled(additions);
+    await Promise.allSettled(work);
     this.notify();
   }
 
-  private async addRemoteHost(summary: RemoteHostSummary): Promise<void> {
-    let token: string;
-    let httpUrl: string;
-    let wsUrl: string;
+  /**
+   * Fetches a peer's ephemeral credentials and connects to the registry target.
+   * A failed exchange leaves the peer registered with its error and no socket.
+   */
+  private async openRemoteHost(
+    summary: RemoteHostSummary,
+    attempts: number,
+  ): Promise<void> {
+    const hostId = summary.host_id;
+    let credentials: RemoteHostCredentialsResponse;
     try {
-      const credentials = await this.localHttp.getHostCredentials(
-        summary.host_id,
-      );
-      token = credentials.token;
-      httpUrl = credentials.base_url || summary.base_url;
-      wsUrl = credentials.ws_url || summary.ws_url;
-    } catch {
+      credentials = await this.localHttp.getHostCredentials(hostId);
+    } catch (cause) {
+      this.recordCredentialFailure(hostId, cause);
       return;
     }
+    // `stop()` or a newer pass may have superseded this attempt meanwhile.
+    if (!this.started || this.connections.has(hostId)) {
+      return;
+    }
+    const registration = this.registrations.get(hostId);
+    if (registration === undefined) {
+      return;
+    }
+    registration.credentialError = null;
+    const budget = Math.max(1, attempts);
+    for (let attempt = 1; attempt <= budget; attempt += 1) {
+      const connection = this.buildConnection(hostId, credentials, summary);
+      this.connections.set(hostId, connection);
+      this.globals.set(hostId, emptyGlobalState());
+      this.wire(connection);
+      await this.connectHost(connection);
+      if (connection.status === "connected" || !this.started) {
+        return;
+      }
+      if (connection.status === "incompatible" || attempt === budget) {
+        // A version skew is terminal, and the last attempt keeps its own
+        // reconnect schedule so the peer stays visible as reconnecting.
+        return;
+      }
+      this.disposeHost(hostId);
+    }
+  }
+
+  private buildConnection(
+    hostId: string,
+    credentials: RemoteHostCredentialsResponse,
+    summary: RemoteHostSummary,
+  ): HostConnection {
+    const wsUrl = credentials.ws_url || summary.ws_url;
     const http = new HttpClient({
-      baseUrl: httpUrl,
-      token,
+      baseUrl: credentials.base_url || summary.base_url,
+      token: credentials.token,
       fetchImpl: this.options.fetchImpl,
     });
     const rpc = new RpcClient({
-      hostId: summary.host_id,
+      hostId,
       url: wsUrl,
-      token,
+      token: credentials.token,
       makeSocket: this.options.makeSocket,
     });
-    const connection: HostConnection = {
-      hostId: summary.host_id,
+    return {
+      hostId,
       status: "idle",
       http,
       rpc,
       wsUrl,
-      token,
+      token: credentials.token,
       summary,
     };
-    this.connections.set(summary.host_id, connection);
-    this.globals.set(summary.host_id, emptyGlobalState());
-    this.wire(connection);
-    await this.connectHost(connection);
   }
 
-  private removeHost(hostId: string): void {
+  /** Drops any socket for the host and records why it could not be reached. */
+  private recordCredentialFailure(hostId: string, cause: unknown): void {
+    this.disposeHost(hostId);
+    const registration = this.registrations.get(hostId);
+    if (registration !== undefined) {
+      registration.credentialError = failureMessage(cause);
+    }
+    this.notify();
+  }
+
+  /**
+   * Removes a peer from the pool: its socket, listeners, latency timer, global
+   * summary state and blockers all go, and the active host falls back to local.
+   */
+  private disposeHost(hostId: string): void {
     const connection = this.connections.get(hostId);
     this.connections.delete(hostId);
     this.globals.delete(hostId);
@@ -467,7 +697,7 @@ export class HostManager {
         hostId === this.options.local.hostId &&
         this.options.platformMode === "desktop"
       ) {
-        void this.refreshRemoteHosts();
+        void this.refreshHosts();
       }
       return;
     }

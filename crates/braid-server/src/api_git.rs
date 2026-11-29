@@ -529,16 +529,15 @@ pub(crate) async fn create_pty_session(
     let cols = body.cols.unwrap_or(DEFAULT_PTY_COLS);
     let rows = body.rows.unwrap_or(DEFAULT_PTY_ROWS);
     let worktree = std::path::Path::new(&workspace.worktree_path);
-    // An active workspace's directory is the shell's working directory; a project registered
-    // before its root existed still gets a usable terminal at the recorded path.
+    // An active workspace's directory is the shell's working directory; a recorded path that no
+    // longer exists is refused instead of recreated, so a deleted or unmounted checkout cannot
+    // silently come back as an empty directory that looks like the project.
     if !worktree.is_dir() {
-        tokio::fs::create_dir_all(worktree).await.map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ErrorCode::Internal,
-                format!("create the workspace directory: {error}"),
-            )
-        })?;
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidState,
+            "the workspace directory does not exist",
+        ));
     }
     let session = state
         .pty

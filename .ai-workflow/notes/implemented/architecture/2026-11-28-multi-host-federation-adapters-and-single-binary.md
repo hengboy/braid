@@ -39,6 +39,20 @@ copy never reveals a usable credential, a rotated secret never rewrites the row,
 takes effect on the next credential read. The workbench receives an ephemeral runtime token in memory
 from the credentials endpoint and never writes it to browser storage.
 
+Editing a peer is a credential transaction rather than a plain field update. A metadata-only edit, or
+one that keeps the peer on its own origin, needs no credential; moving a peer to a different origin
+requires a pairing code or token issued for that origin, because re-pointing a stored token at an
+unrelated host would hand it to whoever answers there. At most one credential is accepted, a dual or
+blank submission is a validation failure, and the stored host is read before any outbound redemption so
+an unknown identifier never causes a request. The registry commits metadata, the peer-side token
+identifier and the secret backend entry as one rotation that restores the previous credential if any
+step fails, so an interrupted edit cannot leave a row naming a token that no backend holds.
+
+The peer credential exchange is its own route with its own rules. It answers `POST` only, refuses the
+session cookie with `403`, and returns `no-store` because the body is a live device token. A browser
+cookie is ambient authority that any page the user visits could ride on, so a route that hands back a
+peer credential must require a credential the caller itself holds.
+
 One socket carries both subscription scopes. `global.subscribe` answers with the pending approvals,
 pending action approvals and auth-required threads across the host, then forwards only host-summary
 events, including thread updates and renames, pull-request updates and peer-registry updates published
@@ -53,11 +67,36 @@ forbidden, and one root lists directly while several roots produce a virtual roo
 carries the redacted configuration, a tail of at most 256 KiB from the newest log output and
 row-free runtime counters, and it is served as a download.
 
+Project registration reuses that sandbox instead of trusting the caller. A name must be non-blank, and
+the requested root must resolve through the same canonicalization the browser uses — absolute, free of
+`..`, inside an allowed root — and must not live inside the host data directory, which holds the
+database, logs and credentials. Refusals reuse the listing's status codes, the stored path is canonical
+so a directory reached through a symlink conflicts with a direct registration of the same directory,
+and a duplicate root is reported as an invalid state. Opening a terminal against a workspace whose
+recorded directory no longer exists is refused as an invalid state rather than repaired, because
+recreating an empty directory would present a deleted or unmounted checkout as the project.
+
 Redaction is one shared policy instead of a per-surface regex. Log sinks, the diagnostics bundle and
 the desktop shell all call `braid_core::redaction`, which masks 64-character hex tokens, opaque
-Base64URL tokens of at least 32 characters, the value after an `Authorization`, `Cookie`, `Bearer`,
-`Basic`, `server password` or `password=` label, and `auth.` subprotocol values, while standard
-hyphenated UUIDs and `braid.v1` stay readable.
+Base64URL tokens of at least 32 characters, a credential value introduced by a header, a quoted JSON
+key, a TOML or environment assignment, a cookie pair, URL userinfo, a URL query parameter or a pairing
+code, and `auth.` subprotocol values, while standard hyphenated UUIDs and `braid.v1` stay readable.
+
+The browser surface proves its own context. Origins are parsed strictly as `scheme://authority`; an
+embedded host with a configured allowlist admits exactly its entries, while every other host falls back
+to comparing the request authority by host and effective port, requires a loopback authority on a
+loopback bind against DNS rebinding, and refuses a plaintext origin behind a reported TLS proxy. A
+cookie-authenticated WebSocket upgrade without an `Origin` is refused, because no browser omits one.
+Every Cookie-authenticated unsafe HTTP method must also present an accepted `Origin` or
+`Sec-Fetch-Site: same-origin`, and the session cookie gains `Secure` when the browser or a proxy reports
+HTTPS. Browser CORS applies that same predicate instead of mirroring an origin the upgrade would refuse,
+so an empty configuration can never widen into a wildcard.
+
+Downloaded bytes never render in the host origin. Attachment responses always carry a download
+disposition with an ASCII fallback plus an RFC 5987 UTF-8 name, `nosniff` and a sandboxing content
+policy, and an active type such as HTML, SVG, XML or JavaScript is downgraded to
+`application/octet-stream`; blobs are always served as opaque octet-stream downloads with the same
+headers.
 
 The adapter layer grows without changing the runtime contract. OpenCode is driven natively over its v2
 HTTP and server-sent-event surface, either attaching to an operator-provided server or owning a
@@ -105,16 +144,37 @@ build still compiles, `BRAID_REQUIRE_EMBEDDED_WEB_DIST=1` fails the build closed
 asset, falls back to `index.html` for a client-side route, keeps an unmatched `/api` or `/ws` path at
 `404`, and prefers an explicit `--web-dist` directory when one is given.
 
+The desktop shell hardens its own surface. Logs rotate daily as `braid.log.<YYYY-MM-DD>` and keep at
+most seven files including the active one, deleting the oldest history at startup, and dropping the
+redacting writer flushes a trailing partial line. The diagnostics tail spends its 256 KiB budget from
+the newest file backwards but joins the retained bytes oldest first, so the bundle reads
+chronologically. A strict production content policy allows same-origin scripts with no inline or
+evaluated code, forbids objects and a base URI, admits data and blob images and fonts, and keeps
+connections to the app origin, the Tauri IPC origin and http, https, ws and wss peers. Opening an editor
+accepts only an allowlisted name, a canonical existing path that is not a URL or a flag and carries no
+control characters, confined to allowed project roots outside the data directory, and spawns the
+platform handler or editor binary directly with an argument terminator instead of through a shell. A
+busy exit is confirmed once, asks again after a cancel, and shuts the runtime and terminals down only
+after the operator agrees.
+
 The workbench exposes these decisions where the operator needs them. A desktop-only host switcher shows
-each host's connection state, latency and pending count; a global approval inbox aggregates every host
-and jumps to the blocking host, project and thread; a settings dialog revokes paired devices and
-downloads diagnostics; the tray badge mirrors the aggregated count. Remote directory browsing appears
-only when the host advertises the capability, pull-request badges carry stack order and a manual
-refresh, timeline handoff cards name both providers and the generation origin, and the review drawer
-generates a commit message on demand. PR refresh, inline title rename, commit-message generation and
-terminal opening resolve through the selected host's client and the target thread's own project and
-workspace, and the Terminal tab stays gated on `supports_pty`. Terminal, attachment, diff, steering
-and reasoning surfaces continue to gate on the host and provider capability bits.
+each host's connection state, latency and pending count; a dedicated dialog creates a peer from a
+pairing code or token, rotates a credential when the origin changes, repairs a failed exchange and
+confirms removal; a global approval inbox aggregates every host and jumps to the blocking host, project
+and thread; a settings dialog revokes paired devices and downloads diagnostics; the tray badge mirrors
+the aggregated count. A disabled peer, or one whose credential exchange failed, stays listed with its
+error and management actions while it is barred from becoming the active workspace. The inbox carries
+tool approvals, Quick Action approvals and auth-required threads, renders a questionnaire card for a
+user-input question and answers it with the chosen text, and the header, switcher and tray badge count
+pending tool and Quick Action approvals together. Remote directory browsing appears only when the host
+advertises the capability, pull-request badges carry stack order, a manual refresh and only http or
+https links, timeline handoff cards name both providers and the generation origin, and the review
+drawer generates a commit message on demand. PR refresh, inline title rename, commit-message generation
+and terminal opening resolve through the selected host's client and the target thread's own project and
+workspace, and the Terminal tab stays gated on `supports_pty`. A host switch restarts only the project
+sidebar and the thread workspace, keyed by host and by host plus thread, so per-host drafts reset while
+an approval jump survives until its target data arrives. Terminal, attachment, diff, steering and
+reasoning surfaces continue to gate on the host and provider capability bits.
 
 Delivery stays inside the existing architecture and gate. All wire additions are additive under
 `braid.v1`, migration `0004` only adds `remote_hosts` and `proj_threads.title_locked`, the desktop
@@ -129,6 +189,20 @@ directory, and a desktop bridge driving one local host plus two peers.
 - Letting the page connect to each peer directly and keep its token in `localStorage`: declined because
   a script-readable, remote-capable credential in page storage widens the blast radius of any script on
   the workbench origin, and mixed-content rules already limit what a page may reach.
+- Keeping the stored peer token when an edit moves the peer to another origin: declined because the
+  token was issued for the old host, and re-pointing it would disclose a live credential to whatever
+  answers at the new address.
+- Accepting the session cookie or `GET` on the peer credential route: declined because a cookie is
+  ambient authority that a foreign page can ride on, and a `GET` response can be cached by an
+  intermediary that should never hold the peer token.
+- Validating a project root only in the directory browser and leaving the registration route open:
+  declined because any direct API caller could then register a system path or the host data directory
+  that the browser would have refused.
+- Adding the `open` crate for editor launching: declined because it adds a dependency for a
+  shell-free spawn the platform handler and allowlisted binaries already provide, and it would force a
+  lockfile change on every host build.
+- Remounting the whole workbench on a host switch to reset local state: declined because it destroys a
+  pending approval jump the operator is following while the target host's projects and threads load.
 - Embedding Bun and the SDK bridge inside the headless binary so the sidecar is always available:
   declined because it adds a large JavaScript runtime to every host and breaks the guarantee that the
   remote binary is pure Rust; the bridge stays an opt-in child of a host that has Bun.
@@ -153,8 +227,21 @@ directory, and a desktop bridge driving one local host plus two peers.
   does not move usable peer credentials, and a lost keychain entry requires re-registering the peer.
 - Peer redemption is deliberately uniform: an unreachable, hostile or redirecting address fails exactly
   like a rejected code, so the embedded route cannot be used to map a network.
+- Rotating a peer is one transaction: a failed redemption or secret write restores the previous
+  credential, so an interrupted edit leaves either the working peer row or no change at all.
+- A stored peer token only ever reaches the origin it was issued for, so pointing a peer somewhere else
+  costs a fresh pairing code or token instead of silently reusing the old one.
 - A peer outage degrades only that host: its connection state, approvals and projects disappear from
   the aggregate while the local host and other peers keep working.
+- Ambient browser authority is bounded: a session cookie can mutate state only from this application's
+  own pages, and it can never read a peer credential back out of the host.
+- Project registration and the editor launcher fail closed at the same boundary the directory browser
+  uses, so a path outside an allowed root or inside the data directory is refused everywhere instead
+  of in one UI path.
+- A deleted or unmounted workspace stays visibly broken: opening a terminal reports an invalid state
+  instead of recreating an empty directory that looks like the project.
+- Downloads from the host origin are inert: uploaded markup, scripts and SVG never execute there, and a
+  blob can only be fetched by digest.
 - A stalled turn isolates itself: a silent OpenCode or SDK-sidecar turn fails on its own while the
   shared process keeps serving sibling and later turns.
 - The host-wide subscription is additive, so an older client that only knows `thread.subscribe` still
@@ -163,6 +250,10 @@ directory, and a desktop bridge driving one local host plus two peers.
   tree adds a root, and a root that disappears yields a not-found answer instead of a stale listing.
 - Diagnostics are safe to attach to a support request only because the shared policy covers every
   credential shape it knows; a new credential label must be added to that policy, not to a call site.
+- Desktop logs cannot grow without bound, the diagnostics tail stays chronological, and a busy exit is
+  never silent: the operator either confirms it or the windows stay open.
+- A peer whose credential exchange fails stays visible, repairable and out of the active pool, so an
+  expired token costs one edit instead of a re-registration.
 - The OpenCode and ACP adapters place upstream protocol drift behind a Rust boundary, so a changed
   server or agent protocol is an adapter change, while the runtime, wire types and workbench stay put.
 - The SDK bridge remains optional, so a host without Bun reports exactly the built-in providers, and

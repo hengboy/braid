@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post};
 use braid_core::error::CoreError;
 use braid_protocol::error::ErrorCode;
+use braid_protocol::host::HostKind;
 use braid_protocol::http::ErrorBody;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -183,9 +184,11 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/hosts/{host_id}",
             patch(api_hosts::update_host).delete(api_hosts::delete_host),
         )
+        // A peer credential is handed out only to an explicit `POST` from a Bearer caller; the
+        // route deliberately has no read method and the handler refuses a browser session.
         .route(
             "/hosts/{host_id}/credentials",
-            get(api_hosts::host_credentials).post(api_hosts::host_credentials),
+            post(api_hosts::host_credentials),
         )
         .route("/fs/list", get(api_fs::list))
         .route("/diagnostics", get(api_diagnostics::export))
@@ -254,7 +257,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 
     router
         .layer(CompressionLayer::new())
-        .layer(cors_layer(&state.config.allowed_origins))
+        .layer(cors_layer(state.clone()))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -354,32 +357,185 @@ async fn ensure_bindable(state: &ServerState) -> Result<(), CoreError> {
     ))
 }
 
-/// The authority component of an absolute origin, when it has one.
-pub(crate) fn origin_authority(origin: &str) -> Option<&str> {
-    let rest = origin
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(origin);
-    let authority = rest.split('/').next()?;
-    (!authority.is_empty()).then_some(authority)
+/// One browser `Origin` reduced to the fields the listener compares.
+pub(crate) struct BrowserOrigin<'a> {
+    /// Host component exactly as written, brackets included for an IPv6 literal.
+    host: &'a str,
+    /// Explicit port, when the origin carries one.
+    port: Option<u16>,
+    /// Whether the scheme is `https`.
+    https: bool,
+    /// Whether the scheme is one the same-origin fallback may compare: `http` or `https`.
+    web: bool,
 }
 
-/// Whether `origin` addresses the listener identified by `host`.
-pub(crate) fn origin_is_same_authority(origin: &str, host: Option<&str>) -> bool {
-    host.is_some_and(|host| origin_authority(origin) == Some(host))
-}
-
-/// Browser CORS policy: the same exact origins allowed for the WebSocket, with credentials.
+/// Parse a browser `Origin` header strictly as `scheme://authority`.
 ///
-/// A listener with no configured origins grants nothing to a foreign page; it only mirrors the
-/// request's own origin when that origin addresses this listener, so an empty configuration can
-/// never widen the surface into a wildcard.
-fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
-    let origins: Vec<HeaderValue> = allowed_origins
+/// A browser sends exactly that shape, so a path, query, fragment, userinfo, whitespace or control
+/// character is a malformed value that must never be compared against the allowlist or the request
+/// authority. Any well-formed scheme is accepted here because the desktop webview uses a custom
+/// one; only the same-origin fallback additionally requires an `http` or `https` scheme.
+pub(crate) fn parse_origin(value: &str) -> Option<BrowserOrigin<'_>> {
+    let (scheme, authority) = value.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    if authority.is_empty()
+        || authority.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '/' | '?' | '#' | '@')
+        })
+    {
+        return None;
+    }
+    let (host, port) = split_host_port(authority)?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(BrowserOrigin {
+        host,
+        port,
+        https: scheme.eq_ignore_ascii_case("https"),
+        web: scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
+    })
+}
+
+impl BrowserOrigin<'_> {
+    /// Port the origin addresses, using the scheme's standard port when it omits one.
+    fn effective_port(&self) -> Option<u16> {
+        self.port.or(if self.https {
+            Some(443)
+        } else if self.web {
+            Some(80)
+        } else {
+            None
+        })
+    }
+}
+
+/// Whether the origin's scheme is `https`.
+pub(crate) fn origin_is_https(value: &str) -> bool {
+    parse_origin(value).is_some_and(|origin| origin.https)
+}
+
+/// Split `host[:port]`, returning the host exactly as written and the port when present.
+fn split_host_port(value: &str) -> Option<(&str, Option<u16>)> {
+    if value.starts_with('[') {
+        let end = value.find(']')?;
+        let host = &value[..=end];
+        let tail = &value[end + 1..];
+        if tail.is_empty() {
+            return Some((host, None));
+        }
+        let port = tail.strip_prefix(':')?;
+        return Some((host, Some(parse_port(port)?)));
+    }
+    match value.split_once(':') {
+        Some((host, port)) => Some((host, Some(parse_port(port)?))),
+        None => Some((value, None)),
+    }
+}
+
+/// Parse a decimal port, refusing an empty, non-numeric or zero value.
+fn parse_port(value: &str) -> Option<u16> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u16>().ok().filter(|port| *port > 0)
+}
+
+/// Whether the authority names the machine this listener runs on.
+fn is_loopback_authority(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Whether a TLS-terminating proxy reported an `https` client connection.
+fn forwarded_https(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+}
+
+/// Whether `origin` may reach this listener on behalf of a request carrying `headers`.
+///
+/// An operator-supplied allowlist is authoritative: on the embedded host a non-empty list admits
+/// exactly its own entries, because a page served from the same authority is still another
+/// application. A headless host, or any host without a list, falls back to the request authority,
+/// which is compared as host plus effective port so an implicit `:443`/`:80` still matches. A
+/// loopback listener additionally requires a loopback authority to defeat DNS rebinding, and a
+/// plaintext origin is refused behind a reported TLS proxy.
+pub(crate) fn origin_accepted(
+    state: &ServerState,
+    headers: &axum::http::HeaderMap,
+    origin: &str,
+) -> bool {
+    let Some(parsed) = parse_origin(origin) else {
+        return false;
+    };
+    if state
+        .config
+        .allowed_origins
         .iter()
-        .filter_map(|origin| HeaderValue::from_str(origin).ok())
-        .collect();
-    let layer = CorsLayer::new()
+        .any(|allowed| allowed == origin)
+    {
+        return true;
+    }
+    if state.config.host_kind == HostKind::LocalEmbedded && !state.config.allowed_origins.is_empty()
+    {
+        return false;
+    }
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some((host_name, host_port)) = split_host_port(host) else {
+        return false;
+    };
+    if host_name.is_empty() {
+        return false;
+    }
+    if state.config.bind.ip().is_loopback() && !is_loopback_authority(host_name) {
+        return false;
+    }
+    if parsed.web && !parsed.https && forwarded_https(headers) {
+        return false;
+    }
+    let Some(origin_port) = parsed.effective_port() else {
+        return false;
+    };
+    host_name.eq_ignore_ascii_case(parsed.host)
+        && host_port.or(if parsed.https {
+            Some(443)
+        } else if parsed.web {
+            Some(80)
+        } else {
+            None
+        }) == Some(origin_port)
+}
+
+/// Browser CORS policy: the same accepted origins as the WebSocket, with credentials.
+///
+/// The predicate consults the shared policy for every request, so a listener never mirrors an
+/// origin it would refuse on an upgrade and an empty configuration can never widen the surface
+/// into a wildcard.
+fn cors_layer(state: Arc<ServerState>) -> CorsLayer {
+    CorsLayer::new()
         .allow_methods([
             axum::http::Method::GET,
             axum::http::Method::POST,
@@ -392,21 +548,12 @@ fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
             header::CONTENT_TYPE,
             header::ACCEPT,
             header::COOKIE,
-        ]);
-    if origins.is_empty() {
-        layer.allow_origin(AllowOrigin::predicate(|origin, parts| {
-            let host = parts
-                .headers
-                .get(header::HOST)
-                .and_then(|value| value.to_str().ok());
+        ])
+        .allow_credentials(true)
+        .allow_origin(AllowOrigin::predicate(move |origin, parts| {
             origin
                 .to_str()
                 .ok()
-                .is_some_and(|origin| origin_is_same_authority(origin, host))
+                .is_some_and(|origin| origin_accepted(&state, &parts.headers, origin))
         }))
-    } else {
-        layer
-            .allow_origin(AllowOrigin::list(origins))
-            .allow_credentials(true)
-    }
 }
