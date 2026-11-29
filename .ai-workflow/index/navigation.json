@@ -863,7 +863,7 @@
     {
       "id": "workbench-ui",
       "name": "React workbench and platform boundary",
-      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "approval-inbox", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action"],
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action"],
       "module_root": "workbench-ui",
       "entries": ["src/main.tsx"],
       "symbols": [
@@ -904,6 +904,18 @@
           "visibility": "public"
         },
         {
+          "file": "src/features/hosts/RemoteHostDialog.tsx",
+          "name": "RemoteHostDialog",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/components/agentic/questionnaire-card.tsx",
+          "name": "QuestionnaireCard",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
           "file": "src/features/hosts/GlobalApprovalInbox.tsx",
           "name": "GlobalApprovalInbox",
           "kind": "function",
@@ -929,12 +941,14 @@
         "src/app/App.tsx",
         "src/app/providers.tsx",
         "src/components/agentic/attachment-chip.tsx",
+        "src/components/agentic/questionnaire-card.tsx",
         "src/components/ui/checkbox.tsx",
         "src/components/ui/dialog.tsx",
         "src/features/host-status/HostHeader.tsx",
         "src/features/hosts/GlobalApprovalInbox.tsx",
         "src/features/hosts/HostSettingsDialog.tsx",
         "src/features/hosts/HostSwitcher.tsx",
+        "src/features/hosts/RemoteHostDialog.tsx",
         "src/features/hosts/index.ts",
         "src/features/pairing/PairDialog.tsx",
         "src/features/projects/ProjectSidebar.tsx",
@@ -964,7 +978,7 @@
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar, the multi-host switcher, approval inbox and settings dialog, remote directory browsing, pull-request badges and handoff cards, gates file restoration and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar, the multi-host switcher with remote-host administration, approval inbox with questionnaire cards and settings dialog, remote directory browsing, pull-request badges and handoff cards, gates file restoration and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
@@ -974,12 +988,14 @@
         "src/app/App.tsx",
         "src/app/providers.tsx",
         "src/components/agentic/attachment-chip.tsx",
+        "src/components/agentic/questionnaire-card.tsx",
         "src/components/ui/checkbox.tsx",
         "src/components/ui/dialog.tsx",
         "src/features/host-status/HostHeader.tsx",
         "src/features/hosts/GlobalApprovalInbox.tsx",
         "src/features/hosts/HostSettingsDialog.tsx",
         "src/features/hosts/HostSwitcher.tsx",
+        "src/features/hosts/RemoteHostDialog.tsx",
         "src/features/hosts/index.ts",
         "src/features/pairing/PairDialog.tsx",
         "src/features/projects/ProjectSidebar.tsx",
