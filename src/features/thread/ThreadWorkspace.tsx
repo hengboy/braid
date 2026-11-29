@@ -89,6 +89,20 @@ function pullRequestTone(
 }
 
 /**
+ * Whether a recorded URL may become an anchor. Only an absolute `http:` or
+ * `https:` URL is safe; any other scheme (`javascript:`, `data:`, a relative
+ * path) renders as plain text instead of navigable markup.
+ */
+function isExternalHttpUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Pull request stack of one thread. Every entry links to its host and reports
  * number, state and stack position. A caller that has no PR data passes
  * nothing, and the component then renders nothing at all instead of an empty
@@ -115,16 +129,20 @@ export function PullRequestBadges({
           className="inline-flex items-center gap-1"
         >
           <Badge tone={pullRequestTone(pullRequest.state)}>
-            <a
-              href={pullRequest.url}
-              target="_blank"
-              rel="noreferrer"
-              title={pullRequest.title}
-              aria-label={`#${pullRequest.number} ${pullRequest.state}`}
-              className="underline-offset-2 hover:underline"
-            >
-              #{pullRequest.number}
-            </a>
+            {isExternalHttpUrl(pullRequest.url) ? (
+              <a
+                href={pullRequest.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={pullRequest.title}
+                aria-label={`#${pullRequest.number} ${pullRequest.state}`}
+                className="underline-offset-2 hover:underline"
+              >
+                #{pullRequest.number}
+              </a>
+            ) : (
+              <span title={pullRequest.url}>#{pullRequest.number}</span>
+            )}
             <span className="ml-1">{pullRequest.state}</span>
           </Badge>
           <Badge tone="neutral">Stack order {pullRequest.stack_order}</Badge>

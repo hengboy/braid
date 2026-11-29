@@ -35,7 +35,8 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { type ReactNode, useEffect, useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 
@@ -1511,5 +1512,701 @@ describe("Braid workbench app flow", () => {
     expect(alert).toHaveTextContent(/host rejected the follow-up/i);
     await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+});
+
+// Desktop bootstrap: a hanging remote start must not delay the local workbench,
+// and every pooled host owns its event slice and listener lifetime.
+
+type FakeConnection = {
+  hostId: string;
+  status: string;
+  descriptor: HostDescriptor;
+  rpc: {
+    status: string;
+    descriptor: HostDescriptor;
+    onEvent(listener: (frame: unknown) => void): () => void;
+    onStatus(listener: (status: string) => void): () => void;
+    connect(): Promise<HostDescriptor>;
+    subscribeThread(threadId: string): Promise<unknown>;
+    request(command: unknown): Promise<unknown>;
+    respondApproval(...args: unknown[]): Promise<unknown>;
+    respondActionApproval(...args: unknown[]): Promise<unknown>;
+    close(): void;
+    emit(frame: unknown): void;
+  };
+  http: FakeClient["http"];
+  wsUrl: string;
+};
+
+type BootstrapHarness = {
+  startMode: "hanging" | "immediate";
+  rendered: boolean;
+  startSettled: boolean;
+  stores: BraidStoreApi[];
+  connections: Map<string, FakeConnection>;
+  unsubscribes: Array<{ hostId: string; kind: "event" | "status" }>;
+  manager?: { replaceRemote(): void; removeRemote(): void };
+  emit(hostId: string, frame: unknown): void;
+};
+
+function createBootstrapHarness(
+  startMode: "hanging" | "immediate",
+): BootstrapHarness {
+  const h = {} as BootstrapHarness;
+  Object.assign(h, {
+    startMode,
+    rendered: false,
+    startSettled: false,
+    stores: [],
+    connections: new Map<string, FakeConnection>(),
+    unsubscribes: [],
+    emit: (hostId: string, frame: unknown) => {
+      h.connections.get(hostId)?.rpc.emit(frame);
+    },
+  });
+  return h;
+}
+
+function makeFakeConnection(
+  h: BootstrapHarness,
+  hostId: string,
+): FakeConnection {
+  const listeners = new Set<(frame: unknown) => void>();
+  const statuses = new Set<(status: string) => void>();
+  const descriptor: HostDescriptor = {
+    ...hostDescriptor(),
+    host_id: hostId,
+    display_name: hostId,
+    kind: hostId === "local-host" ? "local_embedded" : "remote_headless",
+  };
+  const base = createFakeClient();
+  const http: FakeClient["http"] = {
+    ...base.http,
+    listProjects: vi.fn(async () => [project()]),
+    listThreads: vi.fn(async () => [
+      thread({
+        thread_id: hostId === "local-host" ? "local-thread" : "remote-thread",
+        title: hostId === "local-host" ? "Local thread" : "Remote thread",
+      }),
+    ]),
+  };
+  const rpc = {
+    status: "connected",
+    descriptor,
+    onEvent: (listener: (frame: unknown) => void) => {
+      listeners.add(listener);
+      return () => {
+        h.unsubscribes.push({ hostId, kind: "event" });
+        listeners.delete(listener);
+      };
+    },
+    onStatus: (listener: (status: string) => void) => {
+      statuses.add(listener);
+      return () => {
+        h.unsubscribes.push({ hostId, kind: "status" });
+        statuses.delete(listener);
+      };
+    },
+    connect: vi.fn(async () => descriptor),
+    subscribeThread: vi.fn(async (threadId: string) =>
+      snapshotFor(thread({ thread_id: threadId, title: "Subscribed thread" })),
+    ),
+    request: vi.fn(async () => ({ status: "accepted", data: null })),
+    respondApproval: vi.fn(async () => undefined),
+    respondActionApproval: vi.fn(async () => undefined),
+    close: vi.fn(() => {
+      statuses.clear();
+    }),
+    emit: (frame: unknown) => {
+      for (const listener of listeners) listener(frame);
+    },
+  };
+  return {
+    hostId,
+    status: "connected",
+    descriptor,
+    rpc,
+    http,
+    wsUrl: `ws://${hostId}.test/ws/rpc`,
+  };
+}
+
+async function importWorkbench(h: BootstrapHarness): Promise<void> {
+  vi.resetModules();
+  const root = document.createElement("div");
+  root.id = "root";
+  document.body.appendChild(root);
+
+  class FakeManager {
+    activeHost = "local-host";
+    private readonly connections: Map<string, FakeConnection>;
+    private readonly listeners = new Set<() => void>();
+
+    constructor(_options?: unknown) {
+      this.connections = new Map([
+        ["local-host", makeFakeConnection(h, "local-host")],
+        ["remote-1", makeFakeConnection(h, "remote-1")],
+      ]);
+      h.connections = this.connections;
+      h.manager = this as unknown as NonNullable<BootstrapHarness["manager"]>;
+    }
+
+    get activeHostId(): string {
+      return this.activeHost;
+    }
+
+    hosts(): FakeConnection[] {
+      return [...this.connections.values()];
+    }
+
+    get(hostId: string): FakeConnection | undefined {
+      return this.connections.get(hostId);
+    }
+
+    onUpdate(listener: () => void): () => void {
+      this.listeners.add(listener);
+      return () => {
+        this.listeners.delete(listener);
+      };
+    }
+
+    private notify(): void {
+      for (const listener of this.listeners) listener();
+    }
+
+    select(hostId: string): boolean {
+      if (!this.connections.has(hostId)) return false;
+      this.activeHost = hostId;
+      this.notify();
+      return true;
+    }
+
+    async start(): Promise<void> {
+      if (h.startMode === "hanging") {
+        await new Promise<void>(() => undefined);
+      }
+      h.startSettled = true;
+    }
+
+    async refreshHosts(): Promise<void> {}
+
+    pendingApprovals(): unknown[] {
+      return [];
+    }
+
+    pendingActionApprovals(): unknown[] {
+      return [];
+    }
+
+    totalPendingApprovals(): number {
+      return 0;
+    }
+
+    stop(): void {}
+
+    replaceRemote(): void {
+      const old = this.connections.get("remote-1");
+      old?.rpc.close();
+      this.connections.set("remote-1", makeFakeConnection(h, "remote-1"));
+      this.notify();
+    }
+
+    removeRemote(): void {
+      this.connections.get("remote-1")?.rpc.close();
+      this.connections.delete("remote-1");
+      this.notify();
+    }
+  }
+
+  vi.doMock("react-dom/client", () => ({
+    createRoot: () => ({
+      render: (node: ReactNode) => {
+        render(node);
+        h.rendered = true;
+      },
+    }),
+  }));
+  vi.doMock("../platform", () => ({
+    platformMode: "tauri",
+    getPlatform: vi.fn(async () => ({
+      mode: "tauri",
+      getLocalHostEndpoint: vi.fn(async () => ({
+        host_id: "local-host",
+        base_url: "http://127.0.0.1:1",
+        ws_url: "ws://127.0.0.1:1",
+      })),
+      pickDirectory: vi.fn(async () => null),
+      openInExternalEditor: vi.fn(async () => undefined),
+      windowControl: vi.fn(async () => undefined),
+      updateTrayBadge: vi.fn(async () => undefined),
+    })),
+  }));
+  vi.doMock("@braid/client-runtime", async (importOriginal) => {
+    const actual =
+      await importOriginal<typeof import("@braid/client-runtime")>();
+    return {
+      ...actual,
+      createBraidStore: (...args: unknown[]) => {
+        const store = (
+          actual.createBraidStore as (...a: unknown[]) => BraidStoreApi
+        )(...args);
+        h.stores.push(store);
+        return store;
+      },
+      HostManager: FakeManager,
+    };
+  });
+
+  await import("../main");
+}
+
+describe("desktop bootstrap and per-host event isolation", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    document.getElementById("root")?.remove();
+    vi.doUnmock("../platform");
+    vi.doUnmock("react-dom/client");
+    vi.doUnmock("@braid/client-runtime");
+  });
+
+  it("bootstrap_renders_local_workbench_before_a_hanging_remote_start", async () => {
+    const h = createBootstrapHarness("hanging");
+    await importWorkbench(h);
+
+    await vi.waitFor(() => expect(h.rendered).toBe(true), { timeout: 2000 });
+    expect(h.startSettled).toBe(false);
+    expect(
+      screen.getByRole("complementary", { name: /projects/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("inactive_remote_events_only_mutate_the_remote_host_slice", async () => {
+    const h = createBootstrapHarness("immediate");
+    await importWorkbench(h);
+    await vi.waitFor(() => expect(h.rendered).toBe(true), { timeout: 2000 });
+    const store =
+      h.stores.find(
+        (candidate) => candidate.getState().hosts["local-host"]?.descriptor,
+      ) ?? h.stores[0];
+    expect(store).toBeDefined();
+    const localBefore = JSON.stringify(
+      store.getState().hosts["local-host"]?.threads ?? [],
+    );
+
+    act(() => {
+      h.emit("remote-1", {
+        seq: 7,
+        stream_id: "thread:remote-thread",
+        event: {
+          type: "thread_updated",
+          thread: thread({
+            thread_id: "remote-thread",
+            title: "Remote thread",
+          }),
+        },
+      });
+      h.emit("remote-1", {
+        seq: 8,
+        stream_id: "thread:remote-thread",
+        event: {
+          type: "turn_completed",
+          turn: turn({
+            thread_id: "remote-thread",
+            turn_id: "remote-turn",
+            status: "completed",
+          }),
+        },
+      });
+    });
+
+    const remote = store.getState().hosts["remote-1"];
+    expect(remote?.threads.some((t) => t.thread_id === "remote-thread")).toBe(
+      true,
+    );
+    expect(
+      remote?.turnsByThread["remote-thread"]?.some(
+        (t) => t.turn_id === "remote-turn",
+      ),
+    ).toBe(true);
+    expect(
+      JSON.stringify(store.getState().hosts["local-host"]?.threads ?? []),
+    ).toBe(localBefore);
+  });
+
+  it("subscribe_thread_applies_its_snapshot_only_once", async () => {
+    const h = createBootstrapHarness("immediate");
+    await importWorkbench(h);
+    await vi.waitFor(() => expect(h.rendered).toBe(true), { timeout: 2000 });
+    const store =
+      h.stores.find(
+        (candidate) => candidate.getState().hosts["local-host"]?.descriptor,
+      ) ?? h.stores[0];
+    expect(store).toBeDefined();
+    act(() => {
+      store.setProjects("local-host", [project()]);
+      store.applySnapshot(
+        "local-host",
+        "local-thread",
+        snapshotFor(
+          thread({ thread_id: "local-thread", title: "Local thread" }),
+        ),
+      );
+    });
+    const applySnapshot = vi.spyOn(store, "applySnapshot");
+    const button = screen
+      .getAllByRole("button")
+      .find((candidate) => candidate.textContent === "Local thread");
+    if (!button) {
+      throw new Error("missing Local thread button for subscription");
+    }
+    fireEvent.click(button);
+
+    await vi.waitFor(() => expect(applySnapshot).toHaveBeenCalled());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      applySnapshot.mock.calls.filter(
+        ([hostId, threadId]: [string, string, unknown]) =>
+          hostId === "local-host" && threadId === "local-thread",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("replacing_and_removing_a_remote_host_disposes_its_old_listeners", async () => {
+    const h = createBootstrapHarness("immediate");
+    await importWorkbench(h);
+    await vi.waitFor(() => expect(h.rendered).toBe(true), { timeout: 2000 });
+    const countStatus = () =>
+      h.unsubscribes.filter(
+        (entry) => entry.hostId === "remote-1" && entry.kind === "status",
+      ).length;
+
+    const before = countStatus();
+    act(() => {
+      h.manager?.replaceRemote();
+    });
+    await vi.waitFor(() => expect(countStatus()).toBeGreaterThan(before));
+
+    const afterReplace = countStatus();
+    act(() => {
+      h.manager?.removeRemote();
+    });
+    await vi.waitFor(() => expect(countStatus()).toBeGreaterThan(afterReplace));
+  });
+});
+
+describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () => {
+  type AppManager = NonNullable<Parameters<typeof App>[0]["manager"]>;
+  type SwitchManager = {
+    hosts: () => AnyRecord[];
+    totalPendingApprovals: () => number;
+    onUpdate: (listener: () => void) => () => void;
+    activeHostId: () => string;
+    selectHost: (hostId: string) => void;
+    pendingApprovals: () => unknown[];
+    pendingActionApprovals: () => unknown[];
+    authRequiredThreads: () => unknown[];
+  };
+  type SwitchHarness = {
+    clients: Record<string, FakeClient>;
+    manager: SwitchManager;
+    select: (hostId: string) => void;
+  };
+
+  function remoteFsDescriptor(hostId: string): HostDescriptor {
+    return {
+      ...hostDescriptor(),
+      host_id: hostId,
+      display_name: hostId,
+      kind: "remote_headless",
+      capabilities: {
+        ...hostDescriptor().capabilities,
+        supports_remote_fs: true,
+      },
+    };
+  }
+
+  function fsListing(path?: string) {
+    if (!path) {
+      return {
+        current_path: "",
+        parent_path: null,
+        roots: ["/a"],
+        entries: [{ name: "/a", path: "/a", kind: "directory" }],
+      };
+    }
+    return {
+      current_path: path,
+      parent_path: null,
+      roots: ["/a"],
+      entries: [{ name: "src", path: `${path}/src`, kind: "directory" }],
+    };
+  }
+
+  function createSwitchHarness(
+    clients: Record<string, FakeClient>,
+  ): SwitchHarness {
+    const listeners = new Set<() => void>();
+    let active = Object.keys(clients)[0];
+    const manager: SwitchManager = {
+      hosts: () =>
+        Object.keys(clients).map((hostId) => ({
+          hostId,
+          displayName: hostId,
+          kind: "remote_headless",
+          status: "connected",
+          pendingApprovals: 0,
+          enabled: true,
+        })),
+      totalPendingApprovals: () => 0,
+      onUpdate: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      activeHostId: () => active,
+      selectHost: (hostId: string) => {
+        active = hostId;
+        for (const listener of listeners) listener();
+      },
+      pendingApprovals: () => [],
+      pendingActionApprovals: () => [],
+      authRequiredThreads: () => [],
+    };
+    return {
+      clients,
+      manager,
+      select: (hostId: string) => act(() => manager.selectHost(hostId)),
+    };
+  }
+
+  function renderSwitching(h: SwitchHarness) {
+    function HostAwareApp() {
+      const [hostId, setHostId] = useState(() =>
+        String(h.manager.activeHostId()),
+      );
+      useEffect(
+        () =>
+          h.manager.onUpdate(() => {
+            setHostId(String(h.manager.activeHostId()));
+          }),
+        [h.manager],
+      );
+      return (
+        <AppProviders>
+          <App
+            client={h.clients[hostId] as unknown as AppClient}
+            manager={h.manager as unknown as AppManager}
+          />
+        </AppProviders>
+      );
+    }
+    return render(<HostAwareApp />);
+  }
+
+  it("ac015_streaming_delta_keeps_remote_browser_in_subdir_without_refetch", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      remoteFsDescriptor(client.hostId),
+    );
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({
+        thread_id: "thread-alpha",
+        title: "Alpha thread",
+        status: "working",
+      }),
+    ]);
+    const listFs = vi.fn(async (path?: string) => fsListing(path));
+    Object.assign(client.http, { listFs });
+    renderApp(client);
+
+    await user.click(await screen.findByRole("button", { name: "Browse" }));
+    const browser = await screen.findByRole("region", {
+      name: /remote directories/i,
+    });
+    await user.click(within(browser).getByRole("button", { name: "/a" }));
+    expect(await within(browser).findByRole("status")).toHaveTextContent("/a");
+    const before = listFs.mock.calls.length;
+
+    act(() => {
+      client.emit({
+        seq: 7,
+        stream_id: "thread:thread-alpha",
+        event: {
+          type: "text_delta",
+          thread_id: "thread-alpha",
+          turn_id: "turn-1",
+          delta_seq: 1,
+          text: "live delta",
+        },
+      });
+    });
+
+    expect(await screen.findByText("live delta")).toBeInTheDocument();
+    expect(within(browser).getByRole("status")).toHaveTextContent("/a");
+    expect(listFs).toHaveBeenCalledTimes(before);
+  });
+
+  it("ac015_project_creation_failure_shows_the_backend_error_verbatim", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const backendError = "root path is outside allowed roots: /nope";
+    client.http.createProject.mockRejectedValueOnce(new Error(backendError));
+    renderApp(client);
+
+    await user.type(screen.getByLabelText("Project name"), "x");
+    await user.type(screen.getByLabelText("Root path"), "/nope");
+    await user.click(screen.getByRole("button", { name: "Create Project" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(backendError);
+  });
+
+  it("ac015_same_host_thread_switch_resets_title_and_stop_but_keeps_sidebar_inputs", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { thread_id: "thread-a", title: "Alpha", status: "working" },
+      { turns: [turn({ thread_id: "thread-a", turn_id: "turn-a" })] },
+    );
+    seedThread(client, {
+      thread_id: "thread-b",
+      title: "Beta",
+      status: "idle",
+    });
+    renderApp(client);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByRole("button", { name: /stop\s*&\s*hold queue/i }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Rename thread" }));
+    expect(screen.getByLabelText("Thread title")).toHaveValue("Alpha");
+    fireEvent.change(screen.getByLabelText("Project name"), {
+      target: { value: "kept-name" },
+    });
+    fireEvent.change(screen.getByLabelText("Root path"), {
+      target: { value: "/kept/path" },
+    });
+
+    await user.click(screen.getByRole("button", { name: "Beta" }));
+    expect(screen.queryByLabelText("Thread title")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Project name")).toHaveValue("kept-name");
+    expect(screen.getByLabelText("Root path")).toHaveValue("/kept/path");
+
+    await user.click(screen.getByRole("button", { name: "Alpha" }));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("ac015_host_switch_resets_sidebar_and_browser_but_keeps_app_mounted", async () => {
+    const clientA = createFakeClient();
+    clientA.hostId = "host-a";
+    clientA.store.setHostDescriptor("host-a", remoteFsDescriptor("host-a"));
+    clientA.http.listProjects.mockResolvedValue([project()]);
+    clientA.http.listThreads.mockResolvedValue([]);
+    Object.assign(clientA.http, {
+      listFs: vi.fn(async (path?: string) => fsListing(path)),
+    });
+    const clientB = createFakeClient();
+    clientB.hostId = "host-b";
+    clientB.store.setHostDescriptor("host-b", remoteFsDescriptor("host-b"));
+    clientB.http.listProjects.mockResolvedValue([project()]);
+    clientB.http.listThreads.mockResolvedValue([]);
+    Object.assign(clientB.http, {
+      listFs: vi.fn(async (path?: string) => fsListing(path)),
+    });
+    const h = createSwitchHarness({ "host-a": clientA, "host-b": clientB });
+    renderSwitching(h);
+
+    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.change(screen.getByLabelText("Project name"), {
+      target: { value: "draft-name" },
+    });
+    fireEvent.change(screen.getByLabelText("Root path"), {
+      target: { value: "/draft/path" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    const browser = await screen.findByRole("region", {
+      name: /remote directories/i,
+    });
+    fireEvent.click(within(browser).getByRole("button", { name: "/a" }));
+    expect(within(browser).getByRole("status")).toHaveTextContent("/a");
+
+    h.select("host-b");
+
+    expect(
+      screen.getByRole("region", { name: /approval inbox/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: /remote directories/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Project name")).toHaveValue("");
+    expect(screen.getByLabelText("Root path")).toHaveValue("");
+  });
+
+  it("ac015_host_switch_resets_title_and_stop_but_keeps_app_mounted", async () => {
+    const makeClient = (hostId: string, title: string): FakeClient => {
+      const client = createFakeClient();
+      client.hostId = hostId;
+      client.store.setHostDescriptor(hostId, hostDescriptor());
+      client.http.listProjects.mockResolvedValue([project()]);
+      client.http.listThreads.mockResolvedValue([]);
+      seedThread(
+        client,
+        { thread_id: `thread-${hostId}`, title, status: "working" },
+        {
+          turns: [
+            turn({
+              thread_id: `thread-${hostId}`,
+              turn_id: `turn-${hostId}`,
+            }),
+          ],
+        },
+      );
+      return client;
+    };
+    const h = createSwitchHarness({
+      "host-a": makeClient("host-a", "Alpha"),
+      "host-b": makeClient("host-b", "Beta"),
+    });
+    renderSwitching(h);
+
+    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByRole("button", { name: /stop\s*&\s*hold queue/i }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Rename thread" }));
+    expect(screen.getByLabelText("Thread title")).toHaveValue("Alpha");
+
+    h.select("host-b");
+
+    expect(
+      screen.getByRole("region", { name: /approval inbox/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Thread title")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
+    ).not.toBeInTheDocument();
+
+    h.select("host-a");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
+    ).not.toBeInTheDocument();
   });
 });

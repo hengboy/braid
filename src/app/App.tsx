@@ -12,13 +12,16 @@ import {
   workspaceKeys,
 } from "@braid/client-runtime";
 import type {
+  ActionApprovalOutcome,
   Activity,
+  ApprovalDecision,
   AttachmentInfo,
   AuthTokenInfo,
   CheckpointRecord,
   CommitMessageRequest,
   CommitMessageResponse,
   CreateProjectRequest,
+  CreateRemoteHostRequest,
   EventEnvelope,
   FsListResponse,
   HealthResponse,
@@ -35,6 +38,7 @@ import type {
   Turn,
   TurnHotSnapshot,
   UpdateProjectRequest,
+  UpdateRemoteHostRequest,
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -50,10 +54,15 @@ import { Button } from "../components/ui/button";
 import { HostHeader } from "../features/host-status/HostHeader";
 import {
   GlobalApprovalInbox,
+  type HostActionApprovalItem,
   type HostApprovalItem,
+  type HostAuthRequirementItem,
   HostSettingsDialog,
   HostSwitcher,
   type HostSwitcherHost,
+  type InboxJumpTarget,
+  RemoteHostDialog,
+  type RemoteHostDialogMode,
 } from "../features/hosts";
 import { PairDialog } from "../features/pairing/PairDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
@@ -130,7 +139,8 @@ export type BraidClient = {
 /**
  * Structural multi-host manager the desktop shell injects. The workbench only
  * needs the host rows, the aggregated pending count and change notifications;
- * the optional methods route switcher interactions back to the manager.
+ * the optional methods route switcher interactions back to the manager, which
+ * performs the registry requests on the local host and re-reads the pool.
  */
 export type AppHostManager = {
   hosts: () => HostSwitcherHost[];
@@ -138,19 +148,41 @@ export type AppHostManager = {
   onUpdate: (listener: () => void) => () => void;
   activeHostId?: () => string | undefined;
   selectHost?: (hostId: string) => void;
-  addHost?: () => void;
-  editHost?: (hostId: string) => void;
-  toggleHost?: (hostId: string, enabled: boolean) => void;
-  removeHost?: (hostId: string) => void;
+  addHost?: (request: CreateRemoteHostRequest) => Promise<unknown>;
+  editHost?: (
+    hostId: string,
+    request: UpdateRemoteHostRequest,
+  ) => Promise<unknown>;
+  toggleHost?: (hostId: string, enabled: boolean) => Promise<unknown>;
+  removeHost?: (hostId: string) => Promise<unknown>;
   /** Pending approvals across every pooled host, with their origin host. */
   pendingApprovals?: () => HostApprovalItem[];
+  /** Pending Quick Action approvals across every pooled host. */
+  pendingActionApprovals?: () => HostActionApprovalItem[];
+  /** Threads of every pooled host that are waiting for authentication. */
+  authRequiredThreads?: () => HostAuthRequirementItem[];
   /** Routes one approval decision back to the host that reported it. */
   respondApproval?: (
     hostId: string,
     threadId: string,
     approvalId: string,
-    decision: "approve" | "reject",
+    decision: "approve" | "reject" | ApprovalDecision,
   ) => unknown;
+  /** Routes one Quick Action decision back to the host that asked for it. */
+  respondActionApproval?: (
+    hostId: string,
+    approvalId: string,
+    outcome: ActionApprovalOutcome,
+  ) => unknown;
+};
+
+/** Blockers the multi-host manager currently reports. */
+type HostBlockerSnapshot = {
+  hosts: HostSwitcherHost[];
+  total: number;
+  pending: HostApprovalItem[];
+  pendingActions: HostActionApprovalItem[];
+  authRequired: HostAuthRequirementItem[];
 };
 
 /**
@@ -161,26 +193,61 @@ export type AppHostManager = {
 function readHostSnapshot(
   manager: AppHostManager | undefined,
   version: number,
-): {
-  hosts: HostSwitcherHost[];
-  total: number;
-  pending: HostApprovalItem[];
-} {
+): HostBlockerSnapshot {
   void version;
   if (!manager) {
-    return { hosts: [], total: 0, pending: [] };
+    return {
+      hosts: [],
+      total: 0,
+      pending: [],
+      pendingActions: [],
+      authRequired: [],
+    };
   }
   return {
     hosts: manager.hosts(),
     total: manager.totalPendingApprovals(),
     pending: manager.pendingApprovals?.() ?? [],
+    pendingActions: manager.pendingActionApprovals?.() ?? [],
+    authRequired: manager.authRequiredThreads?.() ?? [],
   };
 }
+
+/**
+ * Thread a jump targets. A blocker that names its thread selects that thread; a
+ * workspace-wide blocker falls back to the workspace's first thread.
+ */
+function jumpThread(
+  target: InboxJumpTarget,
+  threads: Thread[],
+): Thread | undefined {
+  if (target.threadId) {
+    return threads.find((thread) => thread.thread_id === target.threadId);
+  }
+  if (target.workspaceId) {
+    return threads.find((thread) => thread.workspace_id === target.workspaceId);
+  }
+  return undefined;
+}
+
+/** Blocker the operator asked to open, kept until its host hydrates. */
+type PendingJump = {
+  hostId: string;
+  threadId: string | null;
+  workspaceId: string | null;
+  tab?: InboxJumpTarget["tab"];
+};
 
 export type AppProps = {
   client: BraidClient;
   /** Present only when the desktop shell manages more than one host. */
   manager?: AppHostManager;
+};
+
+/** Registry dialog the desktop shell opens from the host switcher. */
+type HostDialogState = {
+  mode: RemoteHostDialogMode;
+  hostId?: string;
 };
 
 let commandCounter = 0;
@@ -261,19 +328,6 @@ function placeholderWorkspace(thread: Thread, projectId: string): Workspace {
   };
 }
 
-/** Saves a host-produced artifact through a temporary object URL. */
-function saveBlob(blob: Blob, filename: string): void {
-  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
-    return;
-  }
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  URL.revokeObjectURL(url);
-}
-
 /**
  * Root workbench. It subscribes to the shared client store through
  * `useSyncExternalStore`, loads the REST projections through TanStack Query,
@@ -308,7 +362,20 @@ export function App({ client, manager }: AppProps) {
   const hostSnapshot = readHostSnapshot(manager, hostVersion);
   const managedHosts = hostSnapshot.hosts;
   const totalPendingApprovals = hostSnapshot.total;
-  const pendingApprovals = hostSnapshot.pending;
+  // Each blocker row names its host by display name and id, so the manager's
+  // rows supply the label the inbox shows next to the raw host id.
+  const hostNames = new Map(
+    managedHosts.map((row) => [row.hostId, row.displayName] as const),
+  );
+  const named = <T extends { hostId: string; hostName?: string }>(
+    item: T,
+  ): T => ({
+    ...item,
+    hostName: item.hostName ?? hostNames.get(item.hostId) ?? item.hostId,
+  });
+  const pendingApprovals = hostSnapshot.pending.map(named);
+  const pendingActionApprovals = hostSnapshot.pendingActions.map(named);
+  const authRequiredThreads = hostSnapshot.authRequired.map(named);
 
   // The tray badge mirrors the aggregated pending approval count and clears
   // when nothing waits. A browser build has no tray to update.
@@ -341,7 +408,8 @@ export function App({ client, manager }: AppProps) {
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [tokens, setTokens] = useState<AuthTokenInfo[]>([]);
+  const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
+  const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
 
   const selectedProjectId =
     explicitProjectId &&
@@ -532,6 +600,27 @@ export function App({ client, manager }: AppProps) {
     }
   }, [client, selectedThreadId, pullRequestsQuery.data]);
 
+  // A jump taken before the target host finished loading waits here: the host
+  // switch and the project/thread hydration both complete first, and only then
+  // is the blocked thread selected. The request is dropped once it resolves.
+  useEffect(() => {
+    if (!pendingJump || pendingJump.hostId !== client.hostId) {
+      return;
+    }
+    const target = jumpThread(pendingJump, threads);
+    if (!target) {
+      return;
+    }
+    setExplicitProjectId(target.project_id);
+    setExplicitThreadId(target.thread_id);
+    if (pendingJump.tab) {
+      client.store.setPreferences({
+        drawer: { open: true, tab: pendingJump.tab },
+      });
+    }
+    setPendingJump(null);
+  }, [client, pendingJump, threads]);
+
   useEffect(() => {
     if (!preferences.layout) {
       client.store.setPreferences({
@@ -566,7 +655,9 @@ export function App({ client, manager }: AppProps) {
     return () => {
       active = false;
     };
-  }, [client, selectedThreadId]);
+    // An explicit selection re-subscribes even when it names the thread the
+    // pane already shows, so re-picking a thread refreshes its snapshot.
+  }, [client, explicitThreadId, selectedThreadId]);
 
   useEffect(() => {
     if (!client.onEvent) {
@@ -828,50 +919,13 @@ export function App({ client, manager }: AppProps) {
     });
   };
 
-  const reloadTokens = () => {
-    const list = client.http.listTokens?.bind(client.http);
-    if (!list) {
-      return;
-    }
-    void list()
-      .then(setTokens)
-      .catch(() => {
-        // The list stays as it was when the host rejects the read.
-      });
-  };
-
   const openSettings = () => {
     setSettingsOpen(true);
-    reloadTokens();
-  };
-
-  const revokeToken = (tokenId: string) => {
-    const revoke = client.http.revokeToken?.bind(client.http);
-    if (!revoke) {
-      return;
-    }
-    void revoke(tokenId)
-      .then(reloadTokens)
-      .catch(() => {
-        // A failed revocation leaves the device row visible.
-      });
-  };
-
-  const exportDiagnostics = () => {
-    const download = client.http.downloadDiagnostics?.bind(client.http);
-    if (!download) {
-      return;
-    }
-    void download()
-      .then(({ blob, filename }) => saveBlob(blob, filename))
-      .catch(() => {
-        // The host reports a failed export; nothing is saved.
-      });
   };
 
   const respondToApproval = (
     item: HostApprovalItem,
-    decision: "approve" | "reject",
+    decision: ApprovalDecision,
   ) => {
     void manager?.respondApproval?.(
       item.hostId,
@@ -879,6 +933,69 @@ export function App({ client, manager }: AppProps) {
       item.approval.approval_id,
       decision,
     );
+  };
+
+  const respondToActionApproval = (
+    item: HostActionApprovalItem,
+    outcome: ActionApprovalOutcome,
+  ) => {
+    void manager?.respondActionApproval?.(
+      item.hostId,
+      item.approval.approval_id,
+      outcome,
+    );
+  };
+
+  /**
+   * Opens the work behind a blocker. A thread this client already knows is
+   * selected at once; otherwise the target host is selected and the jump is
+   * held until that host's projects and threads arrive.
+   */
+  const jumpTo = (target: InboxJumpTarget) => {
+    if (target.hostId !== client.hostId) {
+      manager?.selectHost?.(target.hostId);
+    }
+    const known = jumpThread(target, threads);
+    if (known) {
+      setExplicitProjectId(known.project_id);
+      setExplicitThreadId(known.thread_id);
+      if (target.tab) {
+        client.store.setPreferences({
+          drawer: { open: true, tab: target.tab },
+        });
+      }
+    }
+    setPendingJump(
+      known
+        ? null
+        : {
+            hostId: target.hostId,
+            threadId: target.threadId ?? null,
+            workspaceId: target.workspaceId ?? null,
+            tab: target.tab,
+          },
+    );
+    setApprovalsOpen(false);
+  };
+
+  const dialogHost =
+    hostDialog?.hostId !== undefined
+      ? managedHosts.find((row) => row.hostId === hostDialog.hostId)
+      : undefined;
+
+  /**
+   * Enables or disables a registered peer. The local host re-reads its
+   * registry and the pool reconciles in the background, so the row reflects the
+   * committed flag on the next manager notification.
+   */
+  const toggleHost = (hostId: string, enabled: boolean) => {
+    const toggle = manager?.toggleHost;
+    if (!toggle) {
+      return;
+    }
+    void Promise.resolve(toggle(hostId, enabled)).catch((error: unknown) => {
+      setCommandError(describeError(error));
+    });
   };
 
   const uploadAttachment = client.http.uploadAttachment
@@ -925,6 +1042,25 @@ export function App({ client, manager }: AppProps) {
     return chips;
   }, [checkpointsQuery.data, diffContextQuery.data, workspace]);
 
+  // The directory browser refetches whenever its `http` object changes, so the
+  // listing surface is memoized per host HTTP client and survives streaming
+  // deltas that re-render the workbench.
+  const remoteFs = useMemo(() => {
+    const listFs = client.http.listFs;
+    return listFs ? { listFs: listFs.bind(client.http) } : undefined;
+  }, [client.http]);
+
+  // Device settings callbacks follow the selected host's HTTP client; keeping
+  // their identity stable stops the dialog from reloading on unrelated renders.
+  const deviceSettings = useMemo(() => {
+    const http = client.http;
+    return {
+      loadTokens: http.listTokens?.bind(http),
+      revokeToken: http.revokeToken?.bind(http),
+      downloadDiagnostics: http.downloadDiagnostics?.bind(http),
+    };
+  }, [client.http]);
+
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
       <HostHeader
@@ -937,21 +1073,25 @@ export function App({ client, manager }: AppProps) {
         <div className="border-b border-border bg-surface-muted px-4 py-2">
           <GlobalApprovalInbox
             approvals={pendingApprovals}
-            onApprove={(item) => respondToApproval(item, "approve")}
-            onReject={(item) => respondToApproval(item, "reject")}
-            onJump={(item) => {
-              manager?.selectHost?.(item.hostId);
-              // The blocking approval names its own thread, so jumping selects
-              // that thread (and its project) instead of the current one.
-              const target = threads.find(
-                (thread) => thread.thread_id === item.approval.thread_id,
-              );
-              if (target) {
-                setExplicitProjectId(target.project_id);
-              }
-              setExplicitThreadId(item.approval.thread_id);
-              setApprovalsOpen(false);
-            }}
+            actionApprovals={pendingActionApprovals}
+            authRequiredThreads={authRequiredThreads}
+            onApprove={(item) =>
+              respondToApproval(item, {
+                outcome: "approved",
+                modified_input: null,
+                answer: null,
+              })
+            }
+            onReject={(item) =>
+              respondToApproval(item, {
+                outcome: "denied",
+                modified_input: null,
+                answer: null,
+              })
+            }
+            onAnswer={respondToApproval}
+            onActionApproval={respondToActionApproval}
+            onJump={jumpTo}
           />
         </div>
       ) : null}
@@ -1010,14 +1150,17 @@ export function App({ client, manager }: AppProps) {
                 hosts={managedHosts}
                 activeHostId={manager.activeHostId?.() ?? client.hostId}
                 onSelect={manager.selectHost}
-                onAdd={manager.addHost}
-                onEdit={manager.editHost}
-                onToggle={manager.toggleHost}
-                onRemove={manager.removeHost}
+                onAdd={() => setHostDialog({ mode: "create" })}
+                onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
+                onToggle={toggleHost}
+                onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
               />
             ) : null}
             <div className="min-h-0 flex-1">
               <ProjectSidebar
+                // A host switch replaces the pane so drafts and any open
+                // directory browser belong to the host that owns them.
+                key={client.hostId}
                 projects={projects}
                 selectedProjectId={selectedProjectId}
                 onSelectProject={setExplicitProjectId}
@@ -1026,11 +1169,7 @@ export function App({ client, manager }: AppProps) {
                 mode={platformMode}
                 hostKind={descriptor?.kind}
                 capabilities={descriptor?.capabilities}
-                remoteFs={
-                  client.http.listFs
-                    ? { listFs: client.http.listFs.bind(client.http) }
-                    : undefined
-                }
+                remoteFs={remoteFs}
               />
             </div>
           </div>
@@ -1061,6 +1200,9 @@ export function App({ client, manager }: AppProps) {
           defaultSize={`${DEFAULT_WORKSPACE_PERCENT}%`}
         >
           <ThreadWorkspace
+            // Inline title edits and the in-flight stop belong to one thread on
+            // one host; replacing the pane clears them on either switch.
+            key={`${client.hostId}:${selectedThreadId ?? ""}`}
             descriptor={descriptor}
             thread={selectedThread}
             turns={turns}
@@ -1115,12 +1257,27 @@ export function App({ client, manager }: AppProps) {
         ) : null}
       </Group>
       <HostSettingsDialog
+        // Device rows and their pending request belong to one host at a time.
+        key={client.hostId}
         open={settingsOpen}
-        tokens={tokens}
-        onRevoke={revokeToken}
-        onExportDiagnostics={exportDiagnostics}
+        hostId={client.hostId}
+        loadTokens={deviceSettings.loadTokens}
+        onRevoke={deviceSettings.revokeToken}
+        downloadDiagnostics={deviceSettings.downloadDiagnostics}
         onClose={() => setSettingsOpen(false)}
       />
+      {hostDialog ? (
+        <RemoteHostDialog
+          key={`${hostDialog.mode}:${hostDialog.hostId ?? "new"}`}
+          open
+          mode={hostDialog.mode}
+          host={dialogHost ?? null}
+          onClose={() => setHostDialog(null)}
+          onCreate={manager?.addHost}
+          onUpdate={manager?.editHost}
+          onRemove={manager?.removeHost}
+        />
+      ) : null}
       <PairDialog
         open={platformMode === "web" && !descriptor && !paired}
         onPair={pair}

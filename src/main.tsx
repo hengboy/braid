@@ -2,8 +2,14 @@ import {
   createBraidStore,
   type HostConnection,
   HostManager,
+  type RegisteredRemoteHostStatus,
 } from "@braid/client-runtime";
-import type { EventEnvelope, ThreadSubscribeResult } from "@braid/protocol-ts";
+import type {
+  CreateRemoteHostRequest,
+  EventEnvelope,
+  ThreadSubscribeResult,
+  UpdateRemoteHostRequest,
+} from "@braid/protocol-ts";
 import { StrictMode, useCallback, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { App, type AppHostManager, type BraidClient } from "./app/App";
@@ -30,6 +36,25 @@ function switcherStatus(
       return "incompatible";
     default:
       // `idle` and `closed` have no live connection to show.
+      return "offline";
+  }
+}
+
+/** Switcher status for a peer the pool holds no connection for. */
+function registeredStatus(
+  status: RegisteredRemoteHostStatus,
+): HostConnectionStatus {
+  switch (status) {
+    case "connected":
+      return "connected";
+    case "connecting":
+      return "connecting";
+    case "reconnecting":
+      return "reconnecting";
+    case "incompatible":
+      return "incompatible";
+    default:
+      // A closed, offline or credential-failed peer is not reachable.
       return "offline";
   }
 }
@@ -63,6 +88,14 @@ function Workbench({ manager, clientFor, adapter }: WorkbenchProps) {
   return <App client={clientFor(connection)} manager={adapter} />;
 }
 
+/** One pooled host's client together with the listeners it owns. */
+type ClientEntry = {
+  connection: HostConnection;
+  client: BraidClient;
+  /** Releases every listener this client registered on its connection. */
+  dispose: () => void;
+};
+
 async function bootstrap(): Promise<void> {
   const container = document.getElementById("root");
   if (!container) {
@@ -86,32 +119,63 @@ async function bootstrap(): Promise<void> {
   });
 
   /** Clients are rebuilt only when a pooled connection is replaced. */
-  const clients = new Map<
-    string,
-    { connection: HostConnection; client: BraidClient }
-  >();
+  const clients = new Map<string, ClientEntry>();
 
-  /** Loads the descriptor and project list a connected host serves. */
-  const hydrate = (connection: HostConnection): void => {
+  /** In-flight first load per host, awaited only for the local host. */
+  const hydrations = new Map<string, Promise<void>>();
+
+  /**
+   * Loads the descriptor, project list and first project's thread list a
+   * connected host serves. A browser without a session keeps the pairing dialog
+   * visible, so a rejected read leaves the slice untouched.
+   */
+  const hydrate = (connection: HostConnection): Promise<void> => {
     const descriptor = connection.descriptor ?? connection.rpc.descriptor;
     if (descriptor) {
       store.setHostDescriptor(connection.hostId, descriptor);
     }
-    void connection.http
-      .listProjects()
-      .then((projects) => {
+    return (async () => {
+      try {
+        const projects = await connection.http.listProjects();
         store.setProjects(connection.hostId, projects);
-      })
-      .catch(() => {
-        // A browser without a session keeps the pairing dialog visible.
-      });
+        const projectId = projects[0]?.project_id;
+        if (projectId !== undefined) {
+          store.setThreads(
+            connection.hostId,
+            projectId,
+            await connection.http.listThreads(projectId),
+          );
+        }
+      } catch {
+        // The host is unreachable or the session is missing.
+      }
+    })();
   };
 
-  const buildClient = (connection: HostConnection): BraidClient => {
+  const buildClient = (connection: HostConnection): ClientEntry => {
     const hostId = connection.hostId;
     const { http, rpc } = connection;
     /** Thread the workbench shows for this host, re-subscribed on reconnect. */
     let activeThreadId: string | null = null;
+
+    /**
+     * Requests the host's authoritative snapshot and merges it into this
+     * host's slice. Only the reconnect and resync paths use it: the workbench
+     * applies the snapshot its own `subscribeThread` call returns, so merging
+     * it here as well would apply the same snapshot twice.
+     */
+    const mergeSnapshot = async (
+      threadId: string,
+    ): Promise<ThreadSubscribeResult | undefined> => {
+      const snapshot = (await rpc.subscribeThread(
+        threadId,
+        store.getState().hosts[hostId]?.lastSeqByThread[threadId] ?? 0,
+      )) as ThreadSubscribeResult | undefined;
+      if (snapshot?.thread) {
+        store.applySnapshot(hostId, threadId, snapshot);
+      }
+      return snapshot;
+    };
 
     const client: BraidClient = {
       hostId,
@@ -126,16 +190,10 @@ async function bootstrap(): Promise<void> {
       },
       subscribeThread: async (threadId) => {
         activeThreadId = threadId;
-        const snapshot = (await rpc.subscribeThread(
+        return rpc.subscribeThread(
           threadId,
           store.getState().hosts[hostId]?.lastSeqByThread[threadId] ?? 0,
-        )) as ThreadSubscribeResult | undefined;
-        // `thread_subscribe` answers with the authoritative snapshot; applying
-        // it keeps a reloaded or switched thread aligned with the host.
-        if (snapshot?.thread) {
-          store.applySnapshot(hostId, threadId, snapshot);
-        }
-        return snapshot;
+        );
       },
       reconnect: async () => {
         const descriptor = await rpc.connect();
@@ -148,54 +206,75 @@ async function bootstrap(): Promise<void> {
       // `/ws/pty` authenticates with the same token as `/ws/rpc`, sent as the
       // `auth.<token>` subprotocol instead of the JSON-RPC handshake.
       ptyToken: connection.token,
-      onEvent: (listener) =>
-        rpc.onEvent((frame) => {
-          const envelope: EventEnvelope = {
-            seq: frame.seq,
-            stream_id: frame.stream_id,
-            event: frame.event,
-          };
-          listener(envelope);
-        }),
     };
 
-    rpc.onStatus((status) => {
-      if (status !== "connected") {
-        return;
-      }
-      hydrate(connection);
-      if (activeThreadId) {
-        void client.subscribeThread(activeThreadId).catch(() => {
-          // A reconnect that fails again is retried by the RPC client.
-        });
-      }
-    });
+    // Every pooled host feeds its own store slice, so an inactive peer's
+    // events never reach the active host's thread, turn or approval views.
+    const disposers: Array<() => void> = [
+      rpc.onEvent((frame) => {
+        const envelope: EventEnvelope = {
+          seq: frame.seq,
+          stream_id: frame.stream_id,
+          event: frame.event,
+        };
+        store.applyEvent(hostId, envelope);
+      }),
+      rpc.onStatus((status) => {
+        if (status !== "connected") {
+          return;
+        }
+        void hydrate(connection);
+        if (activeThreadId) {
+          void mergeSnapshot(activeThreadId).catch(() => {
+            // A reconnect that fails again is retried by the RPC client.
+          });
+        }
+      }),
+      store.onResync((resyncHostId, threadId) => {
+        if (resyncHostId === hostId) {
+          void mergeSnapshot(threadId).catch(() => {
+            // The RPC client retries the connection on its own.
+          });
+        }
+      }),
+    ];
 
-    store.onResync((resyncHostId, threadId) => {
-      if (resyncHostId === hostId) {
-        void client.subscribeThread(threadId).catch(() => {
-          // The RPC client retries the connection on its own.
-        });
-      }
-    });
-
-    return client;
+    return {
+      connection,
+      client,
+      dispose: () => {
+        for (const off of disposers) {
+          off();
+        }
+      },
+    };
   };
 
   /**
-   * Builds a client for every pooled connection outside render, and loads the
-   * descriptor of hosts that were already connected when their client appeared.
+   * Reconciles the client map with the pool: a replaced connection and a
+   * removed host both release the listeners their previous client owned.
    */
   const syncClients = () => {
+    const live = new Set<string>();
     for (const connection of manager.hosts()) {
+      live.add(connection.hostId);
       const cached = clients.get(connection.hostId);
       if (cached && cached.connection === connection) {
         continue;
       }
-      const client = buildClient(connection);
-      clients.set(connection.hostId, { connection, client });
+      cached?.dispose();
+      hydrations.delete(connection.hostId);
+      const entry = buildClient(connection);
+      clients.set(connection.hostId, entry);
       if (connection.rpc.status === "connected") {
-        hydrate(connection);
+        hydrations.set(connection.hostId, hydrate(connection));
+      }
+    }
+    for (const [hostId, entry] of [...clients]) {
+      if (!live.has(hostId)) {
+        entry.dispose();
+        clients.delete(hostId);
+        hydrations.delete(hostId);
       }
     }
   };
@@ -205,9 +284,11 @@ async function bootstrap(): Promise<void> {
     if (cached && cached.connection === connection) {
       return cached.client;
     }
-    const client = buildClient(connection);
-    clients.set(connection.hostId, { connection, client });
-    return client;
+    cached?.dispose();
+    hydrations.delete(connection.hostId);
+    const entry = buildClient(connection);
+    clients.set(connection.hostId, entry);
+    return entry.client;
   };
 
   const pendingForHost = (hostId: string): number => {
@@ -220,38 +301,100 @@ async function bootstrap(): Promise<void> {
     return tool + actions;
   };
 
+  /** Registry requests run on the local host, which owns the peer table. */
+  const localHttp = (): HostConnection["http"] | undefined =>
+    manager.get(localHostId)?.http;
+
+  const refreshAfter = (request: Promise<unknown>): Promise<unknown> =>
+    request.then(() => manager.refreshHosts());
+
+  const rowForConnection = (connection: HostConnection): HostSwitcherHost => ({
+    hostId: connection.hostId,
+    displayName:
+      connection.descriptor?.display_name ??
+      connection.summary?.display_name ??
+      connection.hostId,
+    kind:
+      connection.hostId === localHostId ? "local_embedded" : "remote_headless",
+    status: switcherStatus(connection.status),
+    rttMs: connection.rttMs,
+    pendingApprovals: pendingForHost(connection.hostId),
+    enabled: connection.summary?.enabled ?? true,
+    baseUrl: connection.summary?.base_url,
+  });
+
   const adapter: AppHostManager = {
-    hosts: (): HostSwitcherHost[] =>
-      manager.hosts().map((connection) => ({
-        hostId: connection.hostId,
-        displayName:
-          connection.descriptor?.display_name ??
-          connection.summary?.display_name ??
-          connection.hostId,
-        kind:
-          connection.summary ||
-          connection.descriptor?.kind === "remote_headless"
-            ? "remote_headless"
-            : "local_embedded",
-        status: switcherStatus(connection.status),
-        rttMs: connection.rttMs,
-        pendingApprovals: pendingForHost(connection.hostId),
-        enabled: connection.summary?.enabled ?? true,
-      })),
+    hosts: (): HostSwitcherHost[] => {
+      const rows = manager.hosts().map(rowForConnection);
+      const pooled = new Set(rows.map((row) => row.hostId));
+      for (const registered of manager.registeredRemoteHosts?.() ?? []) {
+        if (pooled.has(registered.hostId)) {
+          continue;
+        }
+        rows.push({
+          hostId: registered.hostId,
+          displayName: registered.summary.display_name,
+          kind: "remote_headless",
+          status: registeredStatus(registered.status),
+          pendingApprovals: pendingForHost(registered.hostId),
+          enabled: registered.enabled,
+          baseUrl: registered.summary.base_url,
+          credentialError: registered.credentialError,
+        });
+      }
+      return rows;
+    },
     totalPendingApprovals: () => manager.totalPendingApprovals(),
     onUpdate: (listener) => manager.onUpdate(listener),
     activeHostId: () => manager.activeHostId,
     selectHost: (hostId) => {
       manager.select(hostId);
     },
+    addHost: (request: CreateRemoteHostRequest) => {
+      const http = localHttp();
+      if (!http) {
+        return Promise.reject(new Error("the local host is not connected"));
+      }
+      return refreshAfter(http.createHost(request));
+    },
+    editHost: (hostId: string, request: UpdateRemoteHostRequest) => {
+      const http = localHttp();
+      if (!http) {
+        return Promise.reject(new Error("the local host is not connected"));
+      }
+      return refreshAfter(http.updateHost(hostId, request));
+    },
+    toggleHost: (hostId: string, enabled: boolean) => {
+      const http = localHttp();
+      if (!http) {
+        return Promise.reject(new Error("the local host is not connected"));
+      }
+      return refreshAfter(http.updateHost(hostId, { enabled }));
+    },
+    removeHost: (hostId: string) => {
+      const http = localHttp();
+      if (!http) {
+        return Promise.reject(new Error("the local host is not connected"));
+      }
+      return refreshAfter(http.deleteHost(hostId));
+    },
     pendingApprovals: () => manager.pendingApprovals(),
+    pendingActionApprovals: () => manager.pendingActionApprovals(),
+    authRequiredThreads: () => manager.authRequiredThreads?.() ?? [],
     respondApproval: (hostId, threadId, approvalId, decision) =>
       manager.get(hostId)?.rpc.respondApproval(threadId, approvalId, decision),
+    respondActionApproval: (hostId, approvalId, outcome) =>
+      manager.get(hostId)?.rpc.respondActionApproval(approvalId, outcome),
   };
 
-  await manager.start();
   manager.onUpdate(syncClients);
   syncClients();
+  // Only the local host's committed rows are awaited: the workbench then paints
+  // with real project and thread content, while a remote peer settles behind it.
+  const localHydration = hydrations.get(localHostId);
+  if (localHydration) {
+    await localHydration;
+  }
 
   createRoot(container).render(
     <StrictMode>
@@ -260,6 +403,10 @@ async function bootstrap(): Promise<void> {
       </AppProviders>
     </StrictMode>,
   );
+
+  // The workbench is already mounted against the local host, so a slow or
+  // unreachable peer delays only its own row and never the first paint.
+  void manager.start();
 }
 
 void bootstrap();

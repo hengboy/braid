@@ -1,5 +1,6 @@
 import { createBraidStore } from "@braid/client-runtime";
 import type {
+  ActionApproval,
   Activity,
   Approval,
   AuthTokenInfo,
@@ -23,8 +24,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ComponentType } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { type ComponentType, useEffect, useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 import type { HostApprovalItem, HostSwitcherHost } from "../features/hosts";
@@ -1242,5 +1243,1379 @@ describe("real App workbench wiring", () => {
 
     const pane = screen.getByRole("region", { name: "Thread workspace" });
     expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
+  });
+});
+
+// Desktop host administration: the real workbench against a fake registry
+// transport. The manager callbacks perform the HTTP calls the shell owns and
+// record every request, so the dialog must reach the public callback boundary.
+
+type AdminHostRow = HostSwitcherHost & {
+  baseUrl?: string;
+  credentialError?: string | null;
+};
+
+type HttpCall = { method: string; url: string; body: Record<string, unknown> };
+
+type AdminHarness = {
+  client: AppProps["client"];
+  manager: AppProps["manager"];
+  httpCalls: HttpCall[];
+  selectHost: ReturnType<typeof vi.fn>;
+  addHost: ReturnType<typeof vi.fn>;
+  editHost: ReturnType<typeof vi.fn>;
+  toggleHost: ReturnType<typeof vi.fn>;
+  removeHost: ReturnType<typeof vi.fn>;
+  refreshHosts: ReturnType<typeof vi.fn>;
+  setRefresh: (update: (rows: AdminHostRow[]) => AdminHostRow[]) => void;
+  setFailure: (message: string | null) => void;
+};
+
+function adminRows(): AdminHostRow[] {
+  const remote = (
+    hostId: string,
+    displayName: string,
+    overrides: Partial<AdminHostRow> = {},
+  ): AdminHostRow => ({
+    hostId,
+    displayName,
+    kind: "remote_headless",
+    status: "connected",
+    pendingApprovals: 0,
+    enabled: true,
+    baseUrl: "http://127.0.0.1:1",
+    ...overrides,
+  });
+  return [
+    {
+      hostId: "local-host",
+      displayName: "Local Workstation",
+      kind: "local_embedded",
+      status: "connected",
+      pendingApprovals: 0,
+      enabled: true,
+    },
+    remote("peer-same", "Same Origin Peer"),
+    remote("peer-failed", "Failed Peer", {
+      status: "offline",
+      credentialError: "credential exchange failed",
+    }),
+    remote("peer-disabled", "Disabled Peer", { enabled: false }),
+    remote("peer-remote", "Cross Origin Peer", {
+      baseUrl: "https://peer.example",
+    }),
+    remote("peer-remove", "Removable Peer"),
+  ];
+}
+
+function adminPayload(args: unknown[]): Record<string, unknown> {
+  for (const arg of args) {
+    if (arg && typeof arg === "object" && !Array.isArray(arg)) {
+      return arg as Record<string, unknown>;
+    }
+  }
+  return {};
+}
+
+function createAdminHarness(rows = adminRows()): AdminHarness {
+  let current = rows.map((row) => ({ ...row }));
+  let refreshUpdate: ((rows: AdminHostRow[]) => AdminHostRow[]) | null = null;
+  let failure: string | null = null;
+  let activeHostId = "local-host";
+  const httpCalls: HttpCall[] = [];
+  const listeners = new Set<() => void>();
+  const selectHost = vi.fn();
+  const fetchImpl = vi.fn(async (input: unknown, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : String(input);
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    } catch {
+      body = {};
+    }
+    httpCalls.push({ method: init?.method ?? "GET", url, body });
+    if (failure) {
+      const message = failure;
+      failure = null;
+      return {
+        ok: false,
+        status: 500,
+        headers: { get: () => "application/json" },
+        json: async () => ({ message }),
+      } as unknown as Response;
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({}),
+    } as unknown as Response;
+  });
+  vi.stubGlobal("fetch", fetchImpl);
+
+  const request = async (
+    method: string,
+    url: string,
+    body: Record<string, unknown>,
+  ): Promise<void> => {
+    const response = await fetchImpl(url, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      throw new Error(payload.message ?? `registry ${method} failed`);
+    }
+  };
+  const notify = (): void => {
+    for (const listener of listeners) listener();
+  };
+  const refreshHosts = vi.fn(async () => {
+    if (refreshUpdate) {
+      current = refreshUpdate(current);
+      refreshUpdate = null;
+    }
+    notify();
+  });
+  const addHost = vi.fn(async (...args: unknown[]) => {
+    await request("POST", "/api/hosts", adminPayload(args));
+    await refreshHosts();
+  });
+  const editHost = vi.fn(async (hostId: string, ...args: unknown[]) => {
+    await request("PATCH", `/api/hosts/${hostId}`, adminPayload(args));
+    await refreshHosts();
+  });
+  const toggleHost = vi.fn(async (hostId: string, enabled: boolean) => {
+    await request("PATCH", `/api/hosts/${hostId}`, { enabled });
+    await refreshHosts();
+  });
+  const removeHost = vi.fn(async (hostId: string) => {
+    await request("DELETE", `/api/hosts/${hostId}`, {});
+    await refreshHosts();
+  });
+  const manager = {
+    hosts: () => current.map((row) => ({ ...row })),
+    totalPendingApprovals: () => 0,
+    onUpdate: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    activeHostId: () => activeHostId,
+    selectHost: (hostId: string) => {
+      selectHost(hostId);
+      const row = current.find((candidate) => candidate.hostId === hostId);
+      if (row?.enabled && !row.credentialError && row.status === "connected") {
+        activeHostId = hostId;
+        notify();
+      }
+    },
+    addHost,
+    editHost,
+    toggleHost,
+    removeHost,
+    refreshHosts,
+    pendingApprovals: () => [],
+  } as unknown as AppProps["manager"];
+
+  const base = createFakeClient();
+  base.store.setHostDescriptor("local-host", wiredDescriptor(false));
+  return {
+    client: base as unknown as AppProps["client"],
+    manager,
+    httpCalls,
+    selectHost,
+    addHost,
+    editHost,
+    toggleHost,
+    removeHost,
+    refreshHosts,
+    setRefresh: (update) => {
+      refreshUpdate = update;
+    },
+    setFailure: (message) => {
+      failure = message;
+    },
+  };
+}
+
+function renderAdmin(h: AdminHarness) {
+  return render(
+    <AppProviders>
+      <App client={h.client} manager={h.manager} />
+    </AppProviders>,
+  );
+}
+
+function dialog(): HTMLElement {
+  const found = screen.queryByRole("dialog");
+  if (!found) {
+    throw new Error("expected an add/edit/remove host dialog to be open");
+  }
+  return found;
+}
+
+function fillDialogField(
+  container: HTMLElement,
+  patterns: RegExp[],
+  value: string,
+): void {
+  for (const pattern of patterns) {
+    const field = within(container).queryByLabelText(pattern);
+    if (field) {
+      fireEvent.change(field, { target: { value } });
+      return;
+    }
+  }
+  throw new Error(`host dialog is missing a field matching ${patterns[0]}`);
+}
+
+function fillOptionalField(
+  container: HTMLElement,
+  patterns: RegExp[],
+  value: string,
+): void {
+  for (const pattern of patterns) {
+    const field = within(container).queryByLabelText(pattern);
+    if (field) {
+      fireEvent.change(field, { target: { value } });
+      return;
+    }
+  }
+}
+
+function submitDialog(container: HTMLElement, pattern: RegExp): void {
+  const buttons = within(container)
+    .getAllByRole("button")
+    .filter((button) => pattern.test(button.textContent ?? ""));
+  if (buttons.length === 0) {
+    throw new Error(`host dialog has no button matching ${pattern}`);
+  }
+  fireEvent.click(buttons[buttons.length - 1]);
+}
+
+function httpCalls(
+  h: AdminHarness,
+  method: string,
+  urlPart: string,
+): HttpCall[] {
+  return h.httpCalls.filter(
+    (call) => call.method === method && call.url.includes(urlPart),
+  );
+}
+
+let adminOriginalFetch: typeof fetch;
+
+describe("desktop remote host administration", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+    platformHarness.updateTrayBadge.mockClear();
+    adminOriginalFetch = globalThis.fetch;
+  });
+
+  afterEach(() => {
+    vi.stubGlobal("fetch", adminOriginalFetch);
+  });
+
+  it("disabled_and_credential_failed_rows_never_change_active_host_but_keep_controls", async () => {
+    const h = createAdminHarness();
+    renderAdmin(h);
+    const switcher = await screen.findByTestId("host-switcher");
+
+    fireEvent.click(within(switcher).getByText("Disabled Peer"));
+    fireEvent.click(within(switcher).getByText("Failed Peer"));
+
+    expect(h.selectHost).not.toHaveBeenCalled();
+    expect(
+      within(switcher).getByText("Local Workstation").closest("button"),
+    ).toHaveAttribute("aria-current", "true");
+
+    const disabled = within(switcher)
+      .getByText("Disabled Peer")
+      .closest("li") as HTMLElement;
+    expect(
+      within(disabled).getByRole("button", { name: /edit/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(disabled).getByRole("button", { name: /enable/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(disabled).getByRole("button", { name: /remove/i }),
+    ).toBeInTheDocument();
+
+    const failed = within(switcher)
+      .getByText("Failed Peer")
+      .closest("li") as HTMLElement;
+    expect(
+      within(failed).getByText(/credential|failed|error/i),
+    ).toBeInTheDocument();
+    expect(
+      within(failed).getByRole("button", { name: /edit/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(failed).getByRole("button", { name: /disable/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(failed).getByRole("button", { name: /remove/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("add_host_with_pairing_code_posts_registry_and_refreshes", async () => {
+    const h = createAdminHarness();
+    renderAdmin(h);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /add remote host|add host/i }),
+    );
+    const form = dialog();
+    fillOptionalField(form, [/display name|name/i], "Paired Peer");
+    fillDialogField(form, [/pairing code/i], "PAIR-123");
+    submitDialog(form, /add|save|create|apply/i);
+
+    await waitFor(() =>
+      expect(httpCalls(h, "POST", "/api/hosts")).toHaveLength(1),
+    );
+    expect(
+      JSON.stringify(httpCalls(h, "POST", "/api/hosts")[0]?.body),
+    ).toContain("PAIR-123");
+    expect(h.refreshHosts).toHaveBeenCalled();
+  });
+
+  it("add_host_with_token_posts_registry_and_refreshes", async () => {
+    const h = createAdminHarness();
+    renderAdmin(h);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /add remote host|add host/i }),
+    );
+    const form = dialog();
+    fillOptionalField(form, [/display name|name/i], "Token Peer");
+    fillDialogField(form, [/token/i], "TOKEN-123");
+    submitDialog(form, /add|save|create|apply/i);
+
+    await waitFor(() =>
+      expect(httpCalls(h, "POST", "/api/hosts")).toHaveLength(1),
+    );
+    expect(
+      JSON.stringify(httpCalls(h, "POST", "/api/hosts")[0]?.body),
+    ).toContain("TOKEN-123");
+    expect(h.refreshHosts).toHaveBeenCalled();
+  });
+
+  it("same_origin_metadata_edit_patches_without_credential_fields", async () => {
+    const h = createAdminHarness();
+    renderAdmin(h);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /edit same origin peer/i }),
+    );
+    const form = dialog();
+    fillDialogField(form, [/display name|name/i], "Renamed Peer");
+    submitDialog(form, /save|apply|edit|update/i);
+
+    await waitFor(() =>
+      expect(httpCalls(h, "PATCH", "/api/hosts/peer-same")).toHaveLength(1),
+    );
+    const body = httpCalls(h, "PATCH", "/api/hosts/peer-same")[0]?.body ?? {};
+    expect(JSON.stringify(body)).toContain("Renamed Peer");
+    expect(body).not.toHaveProperty("token");
+    expect(body).not.toHaveProperty("pairing_code");
+    expect(h.refreshHosts).toHaveBeenCalled();
+  });
+
+  it("credential_failed_repair_sends_token_and_becomes_selectable_after_refresh", async () => {
+    const h = createAdminHarness();
+    h.setRefresh((rows) =>
+      rows.map((row) =>
+        row.hostId === "peer-failed"
+          ? { ...row, status: "connected", credentialError: null }
+          : row,
+      ),
+    );
+    renderAdmin(h);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /edit failed peer/i }),
+    );
+    const form = dialog();
+    fillDialogField(form, [/token|pairing code/i], "REPAIR-TOKEN");
+    submitDialog(form, /save|apply|edit|update/i);
+
+    await waitFor(() =>
+      expect(httpCalls(h, "PATCH", "/api/hosts/peer-failed")).toHaveLength(1),
+    );
+    expect(
+      JSON.stringify(httpCalls(h, "PATCH", "/api/hosts/peer-failed")[0]?.body),
+    ).toContain("REPAIR-TOKEN");
+    expect(h.refreshHosts).toHaveBeenCalled();
+
+    const switcher = await screen.findByTestId("host-switcher");
+    await waitFor(() =>
+      expect(
+        within(switcher).getByText("Failed Peer").closest("li"),
+      ).toHaveTextContent(/connected/i),
+    );
+    fireEvent.click(within(switcher).getByText("Failed Peer"));
+    expect(h.selectHost).toHaveBeenCalledWith("peer-failed");
+  });
+
+  it("cross_origin_base_url_edit_requires_a_credential_and_sends_it", async () => {
+    const h = createAdminHarness();
+    renderAdmin(h);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /edit cross origin peer/i }),
+    );
+    const form = dialog();
+    fillOptionalField(form, [/base url|url/i], "https://other.example");
+    submitDialog(form, /save|apply|edit|update/i);
+
+    await waitFor(() =>
+      expect(
+        within(dialog()).getByText(/credential|token|pairing|required/i),
+      ).toBeInTheDocument(),
+    );
+    expect(httpCalls(h, "PATCH", "/api/hosts/peer-remote")).toHaveLength(0);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    fillDialogField(form, [/token|pairing code/i], "CROSS-TOKEN");
+    submitDialog(form, /save|apply|edit|update/i);
+    await waitFor(() =>
+      expect(httpCalls(h, "PATCH", "/api/hosts/peer-remote")).toHaveLength(1),
+    );
+    expect(
+      JSON.stringify(httpCalls(h, "PATCH", "/api/hosts/peer-remote")[0]?.body),
+    ).toContain("CROSS-TOKEN");
+  });
+
+  it("inline_registry_errors_keep_the_dialog_open", async () => {
+    const h = createAdminHarness();
+    h.setFailure("registry rejected the peer");
+    renderAdmin(h);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /add remote host|add host/i }),
+    );
+    const form = dialog();
+    fillDialogField(form, [/pairing code/i], "BAD-PAIR");
+    submitDialog(form, /add|save|create|apply/i);
+
+    await waitFor(() =>
+      expect(
+        within(dialog()).getByText(/registry rejected the peer/i),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("remove_requires_confirmation_before_deleting_the_peer", async () => {
+    const h = createAdminHarness();
+    renderAdmin(h);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /remove removable peer/i }),
+    );
+    expect(httpCalls(h, "DELETE", "/api/hosts/peer-remove")).toHaveLength(0);
+
+    const form = dialog();
+    submitDialog(form, /remove|delete|confirm/i);
+    await waitFor(() =>
+      expect(httpCalls(h, "DELETE", "/api/hosts/peer-remove")).toHaveLength(1),
+    );
+    expect(h.refreshHosts).toHaveBeenCalled();
+  });
+});
+
+// Complete cross-host approval inbox and questionnaire answering. The fake
+// manager owns the same blocker projections as the real desktop pool, while two
+// fake clients model Host A active and Host B hydrating after a jump.
+
+type InboxActionItem = { hostId: string; approval: ActionApproval };
+type InboxAuthItem = { hostId: string; threadId: string };
+type ReplyCall = unknown[] | undefined;
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+/** Accepts the manager's positional and object-shaped action reply forms. */
+function actionWirePayload(
+  call: ReplyCall,
+): { approval_id: string; outcome: string } | null {
+  if (!call) return null;
+  for (const arg of call) {
+    if (
+      arg &&
+      typeof arg === "object" &&
+      !Array.isArray(arg) &&
+      "approval_id" in arg &&
+      "outcome" in arg
+    ) {
+      const payload = arg as { approval_id: unknown; outcome: unknown };
+      expect(Object.keys(payload).sort()).toEqual(["approval_id", "outcome"]);
+      if (
+        typeof payload.approval_id === "string" &&
+        typeof payload.outcome === "string"
+      ) {
+        return payload as { approval_id: string; outcome: string };
+      }
+    }
+  }
+  const [, approvalId, outcome] = call;
+  return typeof approvalId === "string" && typeof outcome === "string"
+    ? { approval_id: approvalId, outcome }
+    : null;
+}
+
+function rawDecision(call: ReplyCall): Record<string, unknown> | null {
+  for (const arg of call ?? []) {
+    if (
+      arg &&
+      typeof arg === "object" &&
+      !Array.isArray(arg) &&
+      "outcome" in arg
+    ) {
+      return arg as Record<string, unknown>;
+    }
+  }
+  return null;
+}
+
+function toolApproval(
+  id: string,
+  hostId: string,
+  toolName: string,
+  command: string,
+  threadId = `thread-${id}`,
+): HostApprovalItem {
+  return {
+    hostId,
+    approval: {
+      ...approval(id),
+      thread_id: threadId,
+      request: { tool_name: toolName, command, payload: null },
+    },
+  };
+}
+
+function questionApproval(id: string, payload: unknown): Approval {
+  return {
+    ...approval(id),
+    kind: "user_input_question",
+    thread_id: `thread-${id}`,
+    request: { tool_name: null, command: null, payload },
+  };
+}
+
+function actionApproval(
+  id: string,
+  actionId: string,
+  command: string,
+  threadId: string | null,
+  sha256: string,
+): InboxActionItem {
+  return {
+    hostId: "remote-b",
+    approval: {
+      approval_id: id,
+      workspace_id: "ws-build",
+      thread_id: threadId,
+      action_id: actionId,
+      command_sha256: sha256,
+      canonical_commands: [command],
+      status: "pending",
+    },
+  };
+}
+
+function remoteProject(projectId: string): Project {
+  return {
+    project_id: projectId,
+    name: projectId,
+    root_path: `/work/${projectId}`,
+    default_branch: "main",
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
+function remoteThread(id: string, title: string): Thread {
+  return phase3Thread({
+    thread_id: id,
+    project_id: "proj-build",
+    workspace_id: "ws-build",
+    title,
+  });
+}
+
+type InboxHarness = {
+  manager: AppProps["manager"];
+  clients: Record<string, AppProps["client"]>;
+  respondApproval: ReturnType<typeof vi.fn>;
+  respondActionApproval: ReturnType<typeof vi.fn>;
+  selectHost: ReturnType<typeof vi.fn>;
+  resolveRemote: (threads: Thread[]) => void;
+};
+
+function createInboxHarness(
+  blockers: {
+    tools?: HostApprovalItem[];
+    actions?: InboxActionItem[];
+    auth?: InboxAuthItem[];
+  } = {},
+): InboxHarness {
+  const tools = blockers.tools ?? [];
+  const actions = blockers.actions ?? [];
+  const auth = blockers.auth ?? [];
+  const localPending = tools.filter(
+    (item) => item.hostId === "local-host",
+  ).length;
+  const remotePending =
+    tools.filter((item) => item.hostId === "remote-b").length +
+    actions.filter((item) => item.hostId === "remote-b").length;
+  const hosts: HostSwitcherHost[] = [
+    {
+      hostId: "local-host",
+      displayName: "Local Workstation",
+      kind: "local_embedded",
+      status: "connected",
+      pendingApprovals: localPending,
+      enabled: true,
+    },
+    {
+      hostId: "remote-b",
+      displayName: "Build Peer",
+      kind: "remote_headless",
+      status: "connected",
+      pendingApprovals: remotePending,
+      enabled: true,
+    },
+  ];
+
+  const local = createFakeClient();
+  local.store.setHostDescriptor("local-host", wiredDescriptor(false));
+  local.store.setProjects("local-host", [remoteProject("proj-local")]);
+  local.store.setThreads("local-host", "proj-local", [
+    phase3Thread({ thread_id: "thread-local", title: "Local thread" }),
+  ]);
+
+  const remote = { ...createFakeClient(), hostId: "remote-b" };
+  const projects = deferred<Project[]>();
+  const threads = deferred<Thread[]>();
+  remote.http.listProjects = vi.fn(() => projects.promise);
+  remote.http.listThreads = vi.fn(() => threads.promise);
+  const resolveRemote = (threadRows: Thread[]) => {
+    projects.resolve([
+      remoteProject("proj-other"),
+      remoteProject("proj-build"),
+    ]);
+    threads.resolve(threadRows);
+  };
+
+  let activeHostId = "local-host";
+  const listeners = new Set<() => void>();
+  const respondApproval = vi.fn(async () => undefined);
+  const respondActionApproval = vi.fn(async () => undefined);
+  const selectHost = vi.fn((hostId: string) => {
+    activeHostId = hostId;
+    for (const listener of listeners) listener();
+  });
+  const manager = {
+    hosts: () => hosts.map((row) => ({ ...row })),
+    totalPendingApprovals: () => tools.length + actions.length,
+    onUpdate: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    activeHostId: () => activeHostId,
+    selectHost,
+    pendingApprovals: () => tools,
+    pendingActionApprovals: () => actions,
+    authRequiredThreads: () => auth,
+    respondApproval,
+    respondActionApproval,
+  } as unknown as AppProps["manager"];
+
+  return {
+    manager,
+    clients: {
+      "local-host": local as unknown as AppProps["client"],
+      "remote-b": remote as unknown as AppProps["client"],
+    },
+    respondApproval,
+    respondActionApproval,
+    selectHost,
+    resolveRemote,
+  };
+}
+
+/** Re-renders App against the manager's active host, as the desktop shell does. */
+function SwitchingApp({ harness }: { harness: InboxHarness }) {
+  const [hostId, setHostId] = useState(
+    () => harness.manager?.activeHostId?.() ?? "local-host",
+  );
+  useEffect(
+    () =>
+      harness.manager?.onUpdate(() => {
+        setHostId(harness.manager?.activeHostId?.() ?? "local-host");
+      }),
+    [harness.manager],
+  );
+  return (
+    <AppProviders>
+      <App
+        client={harness.clients[hostId] ?? harness.clients["local-host"]}
+        manager={harness.manager}
+      />
+    </AppProviders>
+  );
+}
+
+async function openInbox(): Promise<HTMLElement> {
+  fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+  const inbox = document.querySelector('section[aria-label="Approval inbox"]');
+  if (!inbox) {
+    throw new Error('inbox section[aria-label="Approval inbox"] is missing');
+  }
+  return inbox as HTMLElement;
+}
+
+function inboxRow(inbox: HTMLElement, needle: string): HTMLElement {
+  const row = within(inbox)
+    .getAllByRole("listitem")
+    .find((candidate) => candidate.textContent?.includes(needle));
+  if (!row) {
+    throw new Error(`inbox has no row containing ${needle}`);
+  }
+  return row;
+}
+
+const QUESTION_A = {
+  question: "Pick target",
+  options: [
+    "staging",
+    { id: "prod-id", label: "Production", value: "prod-val" },
+    { id: "qa-id", label: "QA" },
+  ],
+};
+const QUESTION_B = { prompt: "Explain rationale" };
+
+function cardFor(text: string): HTMLElement {
+  const label = screen.getByText(text);
+  let node: HTMLElement | null = label as HTMLElement;
+  while (node && node !== document.body) {
+    if (node.querySelector("input, textarea, button, select")) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return label as HTMLElement;
+}
+
+function submitButton(card: HTMLElement): HTMLElement {
+  const button = within(card)
+    .getAllByRole("button")
+    .find((candidate) =>
+      /^(send|submit|answer|respond|confirm)$/i.test(
+        candidate.textContent?.trim() ?? "",
+      ),
+    );
+  if (!button) {
+    throw new Error("questionnaire has no submit control");
+  }
+  return button;
+}
+
+function timelineAnswers(
+  submit: ReturnType<typeof vi.fn>,
+  approvalId: string,
+): Record<string, unknown>[] {
+  return submit.mock.calls
+    .map(([command]) => command as Record<string, unknown> | undefined)
+    .filter(
+      (command): command is Record<string, unknown> =>
+        command?.method === "approval_respond" &&
+        command.approval_id === approvalId,
+    );
+}
+
+describe("complete approval inbox and questionnaire answering", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+    platformHarness.updateTrayBadge.mockClear();
+  });
+
+  it("inbox_preserves_the_e2e_selectors", async () => {
+    const { GlobalApprovalInbox } = await loadHosts();
+    const mounted = render(
+      <GlobalApprovalInbox approvals={[]} onApprove={vi.fn()} />,
+    );
+    expect(
+      document.querySelector('section[aria-label="Approval inbox"]'),
+    ).not.toBeNull();
+    expect(screen.getByText("No pending approvals.")).toBeInTheDocument();
+    mounted.unmount();
+
+    render(
+      <GlobalApprovalInbox
+        approvals={[
+          toolApproval("approval-sel", "local-host", "shell", "echo hi"),
+        ]}
+        onApprove={vi.fn()}
+      />,
+    );
+    const inbox = document.querySelector(
+      'section[aria-label="Approval inbox"]',
+    ) as HTMLElement;
+    expect(within(inbox).getAllByRole("listitem")).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Approve approval-sel" }),
+    ).toBeInTheDocument();
+  });
+
+  it("ac012_inbox_previews_every_blocker_and_syncs_header_switcher_tray_counts", async () => {
+    const h = createInboxHarness({
+      tools: [
+        toolApproval("approval-a", "local-host", "shell", "echo hi"),
+        toolApproval("approval-b", "remote-b", "bash", "rm -rf build"),
+      ],
+      actions: [
+        actionApproval(
+          "approval-act-build",
+          "act-build",
+          "npm run build",
+          "thread-action",
+          "a".repeat(64),
+        ),
+        actionApproval(
+          "approval-act-clean",
+          "act-clean",
+          "rm -rf dist",
+          null,
+          "b".repeat(64),
+        ),
+      ],
+      auth: [{ hostId: "remote-b", threadId: "thread-auth" }],
+    });
+    render(<SwitchingApp harness={h} />);
+    const inbox = await openInbox();
+
+    expect(within(inbox).getAllByRole("listitem")).toHaveLength(5);
+    for (const text of [
+      "Local Workstation",
+      "local-host",
+      "Build Peer",
+      "remote-b",
+      "shell",
+      "echo hi",
+      "bash",
+      "rm -rf build",
+      "act-build",
+      "npm run build",
+      "a".repeat(64),
+      "act-clean",
+      "rm -rf dist",
+      "b".repeat(64),
+      "thread-auth",
+    ]) {
+      expect(inbox.textContent).toContain(text);
+    }
+    expect(inbox.textContent).toMatch(/auth[_ -]?required/i);
+
+    expect(
+      screen.getByRole("button", { name: /approvals/i }).textContent,
+    ).toMatch(/4/);
+    const switcher = screen.getByTestId("host-switcher");
+    expect(within(switcher).getByText(/1\s*pending/i)).toBeInTheDocument();
+    expect(within(switcher).getByText(/3\s*pending/i)).toBeInTheDocument();
+    expect(platformHarness.updateTrayBadge).toHaveBeenCalledWith(4);
+
+    fireEvent.click(
+      within(inboxRow(inbox, "act-build")).getByRole("button", {
+        name: /run once/i,
+      }),
+    );
+    fireEvent.click(
+      within(inboxRow(inbox, "act-clean")).getByRole("button", {
+        name: /always trust/i,
+      }),
+    );
+    fireEvent.click(
+      within(inboxRow(inbox, "act-build")).getByRole("button", {
+        name: /deny/i,
+      }),
+    );
+    expect(h.respondActionApproval).toHaveBeenCalledTimes(3);
+    for (const [index, expected] of [
+      { approval_id: "approval-act-build", outcome: "allow_once" },
+      { approval_id: "approval-act-clean", outcome: "trust_always" },
+      { approval_id: "approval-act-build", outcome: "denied" },
+    ].entries()) {
+      const call = h.respondActionApproval.mock.calls[index];
+      expect(call?.some((arg) => arg === "remote-b")).toBe(true);
+      expect(actionWirePayload(call)).toEqual(expected);
+    }
+  });
+
+  async function jumpAndHydrate(
+    h: InboxHarness,
+    needle: string,
+    targetTitle: string,
+  ): Promise<void> {
+    render(<SwitchingApp harness={h} />);
+    const inbox = await openInbox();
+    fireEvent.click(
+      within(inboxRow(inbox, needle)).getByRole("button", { name: /^jump/i }),
+    );
+    expect(h.selectHost).toHaveBeenCalledWith("remote-b");
+    await act(async () => {
+      h.resolveRemote([remoteThread("thread-build", targetTitle)]);
+    });
+    expect((await screen.findAllByText(targetTitle)).length).toBeGreaterThan(0);
+    const switcher = screen.getByTestId("host-switcher");
+    expect(
+      within(switcher).getByText("Build Peer").closest("button"),
+    ).toHaveAttribute("aria-current", "true");
+  }
+
+  it("ac012_tool_jump_persists_across_host_switch_until_remote_threads_hydrate", async () => {
+    const h = createInboxHarness({
+      tools: [
+        toolApproval("approval-a", "local-host", "shell", "echo hi"),
+        toolApproval(
+          "approval-b",
+          "remote-b",
+          "bash",
+          "rm -rf build",
+          "thread-build",
+        ),
+      ],
+    });
+    await jumpAndHydrate(h, "rm -rf build", "Build thread");
+  });
+
+  it("ac012_threaded_quick_action_jump_selects_its_thread_after_hydration", async () => {
+    const h = createInboxHarness({
+      actions: [
+        actionApproval(
+          "approval-act-build",
+          "act-build",
+          "npm run build",
+          "thread-build",
+          "a".repeat(64),
+        ),
+      ],
+    });
+    await jumpAndHydrate(h, "act-build", "Build thread");
+  });
+
+  it("ac012_workspace_only_action_jump_opens_the_quick_actions_tab", async () => {
+    const h = createInboxHarness({
+      actions: [
+        actionApproval(
+          "approval-act-clean",
+          "act-clean",
+          "rm -rf dist",
+          null,
+          "b".repeat(64),
+        ),
+      ],
+    });
+    await jumpAndHydrate(h, "act-clean", "Build thread");
+    expect(screen.getByRole("tab", { name: /quick actions/i })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      h.clients["remote-b"].store.getState().preferences.drawer?.open,
+    ).toBe(true);
+  });
+
+  it("ac012_auth_required_jump_selects_the_blocked_thread_after_hydration", async () => {
+    const h = createInboxHarness({
+      auth: [{ hostId: "remote-b", threadId: "thread-build" }],
+    });
+    await jumpAndHydrate(h, "thread-build", "Build thread");
+  });
+
+  it("ac013_timeline_questionnaire_blocks_blank_answers_and_submits_object_options", async () => {
+    const submit = vi.fn(async () => undefined);
+    render(
+      <VirtualTimeline
+        turns={[]}
+        approvals={[
+          questionApproval("approval-question-a", QUESTION_A),
+          questionApproval("approval-question-b", QUESTION_B),
+        ]}
+        onCommand={submit}
+      />,
+    );
+
+    const card = cardFor("Pick target");
+    expect(card.textContent).toContain("Production");
+    expect(card.textContent).toContain("QA");
+    expect(card.textContent).toContain("staging");
+
+    const input = within(card).getByRole("textbox");
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.click(submitButton(card));
+    fireEvent.change(input, { target: { value: "   " } });
+    fireEvent.click(submitButton(card));
+    expect(timelineAnswers(submit, "approval-question-a")).toHaveLength(0);
+
+    for (const [label, answer] of [
+      ["Production", "prod-val"],
+      ["QA", "qa-id"],
+    ] as const) {
+      const count = timelineAnswers(submit, "approval-question-a").length;
+      fireEvent.click(within(card).getByText(label));
+      if (timelineAnswers(submit, "approval-question-a").length === count) {
+        fireEvent.click(submitButton(card));
+      }
+      expect(timelineAnswers(submit, "approval-question-a")).toHaveLength(
+        count + 1,
+      );
+      expect(
+        timelineAnswers(submit, "approval-question-a")[count]?.decision,
+      ).toEqual({ outcome: "answered", modified_input: null, answer });
+    }
+  });
+
+  it("ac013_timeline_and_inbox_submit_trimmed_free_text", async () => {
+    const submit = vi.fn(async () => undefined);
+    const timeline = render(
+      <VirtualTimeline
+        turns={[]}
+        approvals={[questionApproval("approval-question-b", QUESTION_B)]}
+        onCommand={submit}
+      />,
+    );
+    const card = cardFor("Explain rationale");
+    fireEvent.change(within(card).getByRole("textbox"), {
+      target: { value: "  because it is safe  " },
+    });
+    fireEvent.click(submitButton(card));
+    expect(timelineAnswers(submit, "approval-question-b")[0]?.decision).toEqual(
+      {
+        outcome: "answered",
+        modified_input: null,
+        answer: "because it is safe",
+      },
+    );
+    timeline.unmount();
+
+    const h = createInboxHarness({
+      tools: [
+        {
+          hostId: "remote-b",
+          approval: questionApproval("approval-question-b", QUESTION_B),
+        },
+      ],
+    });
+    render(<SwitchingApp harness={h} />);
+    const inbox = await openInbox();
+    const row = inboxRow(inbox, "approval-question-b");
+    fireEvent.change(within(row).getByRole("textbox"), {
+      target: { value: "  remote answer  " },
+    });
+    fireEvent.click(submitButton(row));
+    expect(rawDecision(h.respondApproval.mock.calls[0])).toEqual({
+      outcome: "answered",
+      modified_input: null,
+      answer: "remote answer",
+    });
+  });
+
+  it("ac013_inbox_questionnaire_keeps_host_identity_and_jump_and_reject", async () => {
+    const h = createInboxHarness({
+      tools: [
+        {
+          hostId: "remote-b",
+          approval: questionApproval("approval-question-a", QUESTION_A),
+        },
+      ],
+    });
+    render(<SwitchingApp harness={h} />);
+    const inbox = await openInbox();
+    const row = inboxRow(inbox, "approval-question-a");
+
+    expect(inbox.textContent).toContain("Build Peer");
+    expect(inbox.textContent).toContain("remote-b");
+    expect(row.textContent).toContain("Pick target");
+    expect(
+      within(row).getByRole("button", { name: /^jump/i }),
+    ).toBeInTheDocument();
+    const reject = within(row).getByRole("button", { name: /^reject/i });
+    fireEvent.click(reject);
+    expect(rawDecision(h.respondApproval.mock.calls[0])?.outcome).toBe(
+      "denied",
+    );
+
+    const input = within(row).getByRole("textbox");
+    fireEvent.change(input, { target: { value: " " } });
+    fireEvent.click(submitButton(row));
+    expect(h.respondApproval).toHaveBeenCalledTimes(1);
+
+    const count = h.respondApproval.mock.calls.length;
+    fireEvent.click(within(row).getByText("Production"));
+    if (h.respondApproval.mock.calls.length === count) {
+      fireEvent.click(submitButton(row));
+    }
+    expect(rawDecision(h.respondApproval.mock.calls[count])).toEqual({
+      outcome: "answered",
+      modified_input: null,
+      answer: "prod-val",
+    });
+
+    fireEvent.click(within(row).getByRole("button", { name: /^jump/i }));
+    expect(h.selectHost).toHaveBeenCalledWith("remote-b");
+  });
+});
+
+describe("REQ-007 scoped device settings and diagnostics download", () => {
+  type SettingsClient = ReturnType<typeof createFakeClient>;
+
+  function settingsManager() {
+    const listeners = new Set<() => void>();
+    let activeHostId = "host-a";
+    const manager = {
+      hosts: () => [
+        {
+          hostId: "host-a",
+          displayName: "Host A",
+          kind: "local_embedded",
+          status: "connected",
+          enabled: true,
+        },
+        {
+          hostId: "host-b",
+          displayName: "Host B",
+          kind: "local_embedded",
+          status: "connected",
+          enabled: true,
+        },
+      ],
+      totalPendingApprovals: () => 0,
+      onUpdate: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      activeHostId: () => activeHostId,
+      selectHost: (hostId: string) => {
+        activeHostId = hostId;
+        for (const listener of listeners) listener();
+      },
+    } as unknown as AppProps["manager"];
+    const select = (hostId: string) => act(() => manager?.selectHost?.(hostId));
+    return { manager, select };
+  }
+
+  function renderSettingsApp(
+    clients: Record<string, SettingsClient>,
+    manager?: AppProps["manager"],
+  ) {
+    const typed = Object.fromEntries(
+      Object.entries(clients).map(([id, client]) => [
+        id,
+        client as unknown as AppProps["client"],
+      ]),
+    );
+    if (!manager) {
+      return render(
+        <AppProviders>
+          <App client={typed["host-a"] ?? Object.values(typed)[0]} />
+        </AppProviders>,
+      );
+    }
+    function HostAwareApp() {
+      const [hostId, setHostId] = useState(
+        () => manager?.activeHostId?.() ?? "host-a",
+      );
+      useEffect(
+        () =>
+          manager?.onUpdate?.(() => {
+            setHostId(manager?.activeHostId?.() ?? "host-a");
+          }),
+        [manager],
+      );
+      return (
+        <AppProviders>
+          <App client={typed[hostId] ?? typed["host-a"]} manager={manager} />
+        </AppProviders>
+      );
+    }
+    return render(<HostAwareApp />);
+  }
+
+  it("ac014_settings_ignores_a_late_token_list_from_the_previous_host", async () => {
+    const slow = deferred<ReturnType<typeof token>[]>();
+    const clientA = createFakeClient();
+    clientA.hostId = "host-a";
+    Object.assign(clientA.http, { listTokens: vi.fn(() => slow.promise) });
+    const clientB = createFakeClient();
+    clientB.hostId = "host-b";
+    Object.assign(clientB.http, {
+      listTokens: vi.fn(async () => [
+        { ...token("b-revoked", "B Revoked Phone"), revoked_at: 9 },
+        token("b-active", "B Active Laptop"),
+      ]),
+    });
+    const { manager, select } = settingsManager();
+    renderSettingsApp({ "host-a": clientA, "host-b": clientB }, manager);
+
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    select("host-b");
+    fireEvent.click(screen.getByRole("button", { name: /^done$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /settings/i }));
+
+    expect(await screen.findByText("B Active Laptop")).toBeInTheDocument();
+    expect(screen.getByText("B Revoked Phone")).toBeInTheDocument();
+
+    await act(async () => {
+      slow.resolve([token("a-late", "A Late Device")]);
+      await slow.promise;
+    });
+
+    expect(screen.queryByText("A Late Device")).not.toBeInTheDocument();
+    expect(screen.getByText("B Active Laptop")).toBeInTheDocument();
+  });
+
+  it("ac014_revoked_revoke_is_disabled_and_successful_revoke_refreshes", async () => {
+    const client = createFakeClient();
+    client.hostId = "host-a";
+    const listTokens = vi
+      .fn(async () => [
+        { ...token("rev-1", "Revoked Phone"), revoked_at: 5 },
+        token("act-1", "Active Laptop"),
+      ])
+      .mockResolvedValueOnce([
+        { ...token("rev-1", "Revoked Phone"), revoked_at: 5 },
+        token("act-1", "Active Laptop"),
+      ])
+      .mockResolvedValueOnce([
+        { ...token("rev-1", "Revoked Phone"), revoked_at: 5 },
+        { ...token("act-1", "Active Laptop"), revoked_at: 7 },
+      ]);
+    const revokeToken = vi.fn(async () => undefined);
+    Object.assign(client.http, { listTokens, revokeToken });
+    renderSettingsApp({ "host-a": client });
+
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
+    expect(await screen.findByText("Active Laptop")).toBeInTheDocument();
+
+    const revokedButton = screen.getByRole("button", {
+      name: /revoke revoked phone/i,
+    });
+    const activeButton = screen.getByRole("button", {
+      name: /revoke active laptop/i,
+    });
+    expect(revokedButton).toBeDisabled();
+    expect(activeButton).toBeEnabled();
+
+    fireEvent.click(activeButton);
+    await waitFor(() => expect(revokeToken).toHaveBeenCalledWith("act-1"));
+    await waitFor(() => expect(listTokens).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("Revoked")).toBeInTheDocument();
+  });
+
+  it("ac014_settings_load_revoke_and_export_failures_render_inline", async () => {
+    const client = createFakeClient();
+    client.hostId = "host-a";
+    const listTokens = vi.fn(async () => [token("act-1", "Active Laptop")]);
+    const revokeToken = vi.fn(async () => undefined);
+    const downloadDiagnostics = vi.fn(async () => ({
+      blob: new Blob(["diagnostics"]),
+      filename: "diagnostics.json",
+    }));
+    Object.assign(client.http, {
+      listTokens,
+      revokeToken,
+      downloadDiagnostics,
+    });
+    renderSettingsApp({ "host-a": client });
+
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
+    expect(await screen.findByText("Active Laptop")).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog");
+
+    revokeToken.mockRejectedValueOnce(new Error("revoke exploded"));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /revoke active laptop/i }),
+    );
+    expect(
+      await within(dialog).findByText("revoke exploded"),
+    ).toBeInTheDocument();
+
+    downloadDiagnostics.mockRejectedValueOnce(new Error("export exploded"));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /export diagnostics/i }),
+    );
+    expect(
+      await within(dialog).findByText("export exploded"),
+    ).toBeInTheDocument();
+
+    listTokens.mockRejectedValueOnce(new Error("load exploded"));
+    revokeToken.mockResolvedValueOnce(undefined);
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /revoke active laptop/i }),
+    );
+    expect(
+      await within(dialog).findByText("load exploded"),
+    ).toBeInTheDocument();
+  });
+
+  it("ac014_export_diagnostics_attaches_anchor_and_defers_url_revocation", async () => {
+    const client = createFakeClient();
+    client.hostId = "host-a";
+    const downloadDiagnostics = vi.fn(async () => ({
+      blob: new Blob(["diagnostics"]),
+      filename: "diagnostics.json",
+    }));
+    Object.assign(client.http, { downloadDiagnostics });
+    renderSettingsApp({ "host-a": client });
+
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
+    const dialog = screen.getByRole("dialog");
+
+    const events: string[] = [];
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {
+      events.push("revoke");
+    });
+    const create = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:diagnostics-url");
+    const originalAppend = document.body.appendChild.bind(document.body);
+    let revokeCountAtAppend: number | null = null;
+    const append = vi.spyOn(document.body, "appendChild").mockImplementation(((
+      node: Node,
+    ) => {
+      if (
+        node instanceof HTMLAnchorElement &&
+        node.download === "diagnostics.json"
+      ) {
+        events.push("append");
+        revokeCountAtAppend = revoke.mock.calls.length;
+      }
+      return originalAppend(node);
+    }) as typeof document.body.appendChild);
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /export diagnostics/i }),
+    );
+    await waitFor(() => expect(create).toHaveBeenCalled());
+
+    expect(events).toContain("append");
+    expect(revokeCountAtAppend).toBe(0);
+    expect(revoke).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(revoke).toHaveBeenCalledWith("blob:diagnostics-url"),
+    );
+
+    append.mockRestore();
+    create.mockRestore();
+    revoke.mockRestore();
   });
 });

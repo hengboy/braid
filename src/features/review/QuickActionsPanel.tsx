@@ -17,6 +17,8 @@ import type { ReviewClient } from "./DiffViewer";
 export type QuickActionsPanelProps = {
   client: ReviewClient;
   projectId: string;
+  /** Thread a run belongs to; the host links an approval to its thread. */
+  threadId: string;
   workspace: Workspace;
   onCommand?: (command: Record<string, unknown>) => unknown;
   /** Opens the Terminal tab, optionally on a session a run just created. */
@@ -85,6 +87,7 @@ function failureOf(value: unknown): string | null {
 export function QuickActionsPanel({
   client,
   projectId,
+  threadId,
   workspace,
   onCommand,
   onOpenTerminal,
@@ -99,6 +102,8 @@ export function QuickActionsPanel({
   const [localStatuses, setLocalStatuses] = useState<Record<string, string>>(
     {},
   );
+  /** Action whose run request has not settled yet; it cannot be run twice. */
+  const [runningActionId, setRunningActionId] = useState<string | null>(null);
   const active = workspace.status === "active";
 
   const hostId = client.hostId ?? "";
@@ -122,7 +127,13 @@ export function QuickActionsPanel({
     () => 0,
   );
 
+  // A new workspace must not show the previous target's actions, approvals or
+  // failure while its own request is still settling.
   useEffect(() => {
+    setData(null);
+    setError(null);
+    setLoading(true);
+    setRunningActionId(null);
     setExtraApprovals([]);
     setLocalStatuses({});
   }, [workspace.workspace_id]);
@@ -134,6 +145,7 @@ export function QuickActionsPanel({
     }
     let cancelled = false;
     setLoading(true);
+    setError(null);
     client.http
       .listQuickActions(projectId, workspace.workspace_id)
       .then((response) => {
@@ -145,6 +157,7 @@ export function QuickActionsPanel({
           warnings: response.warnings,
           approvals: response.pending_approvals,
         });
+        setError(null);
         client.store?.setQuickActions(
           client.hostId ?? "",
           workspace.workspace_id,
@@ -215,8 +228,6 @@ export function QuickActionsPanel({
     void dispatch({
       method: "action_approval_respond",
       approval_id: approval.approval_id,
-      workspace_id: workspace.workspace_id,
-      thread_id: approval.thread_id ?? null,
       outcome,
     }).then((value) => {
       const failure = failureOf(value);
@@ -239,13 +250,19 @@ export function QuickActionsPanel({
     });
   };
 
-  const run = (action: QuickActionSummary) => {
-    void dispatch({
-      method: "quick_action_run",
-      project_id: projectId,
-      workspace_id: workspace.workspace_id,
-      action_id: action.action_id,
-    }).then((value) => {
+  const run = async (action: QuickActionSummary) => {
+    if (runningActionId !== null) {
+      return;
+    }
+    setRunningActionId(action.action_id);
+    try {
+      const value = await dispatch({
+        method: "quick_action_run",
+        project_id: projectId,
+        workspace_id: workspace.workspace_id,
+        thread_id: threadId,
+        action_id: action.action_id,
+      });
       const failure = failureOf(value);
       if (failure) {
         onError?.(failure);
@@ -259,7 +276,9 @@ export function QuickActionsPanel({
       if (record?.outcome === "started" && record.pty_session_id) {
         onOpenTerminal?.(record.pty_session_id);
       }
-    });
+    } finally {
+      setRunningActionId(null);
+    }
   };
 
   if (!active) {
@@ -325,7 +344,8 @@ export function QuickActionsPanel({
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => run(action)}
+                        disabled={runningActionId === action.action_id}
+                        onClick={() => void run(action)}
                       >
                         {action.title}
                       </Button>

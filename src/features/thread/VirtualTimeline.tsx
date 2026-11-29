@@ -1,6 +1,7 @@
 import type {
   Activity,
   Approval,
+  ApprovalDecision,
   AttachmentInfo,
   CheckpointRestoreResult,
   RestoreMode,
@@ -12,6 +13,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/agentic/approval-card";
 import { MessageBubble } from "@/components/agentic/message-bubble";
+import { QuestionnaireCard } from "@/components/agentic/questionnaire-card";
 import { BlobOutput, ToolTrace } from "@/components/agentic/tool-trace";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -502,19 +504,27 @@ export function VirtualTimeline({
       );
     }
     if (row.type === "approval") {
+      // A question needs a typed or picked answer rather than a plain approve,
+      // so it renders its own card on the same command channel.
+      const respond = (decision: ApprovalDecision) =>
+        void onCommand?.({
+          method: "approval_respond",
+          thread_id: row.approval.thread_id,
+          approval_id: row.approval.approval_id,
+          decision,
+        });
       return (
         <div className="py-1">
-          <ApprovalCard
-            approval={row.approval}
-            onRespond={(outcome) =>
-              void onCommand?.({
-                method: "approval_respond",
-                thread_id: row.approval.thread_id,
-                approval_id: row.approval.approval_id,
-                decision: { outcome, modified_input: null, answer: null },
-              })
-            }
-          />
+          {row.approval.kind === "user_input_question" ? (
+            <QuestionnaireCard approval={row.approval} onRespond={respond} />
+          ) : (
+            <ApprovalCard
+              approval={row.approval}
+              onRespond={(outcome) =>
+                respond({ outcome, modified_input: null, answer: null })
+              }
+            />
+          )}
         </div>
       );
     }

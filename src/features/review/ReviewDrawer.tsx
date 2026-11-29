@@ -309,6 +309,7 @@ export function ReviewDrawer({
         <QuickActionsPanel
           client={client}
           projectId={projectId}
+          threadId={threadId}
           workspace={workspace}
           onCommand={onCommand}
           onOpenTerminal={openTerminal}

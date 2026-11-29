@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
 export type QueueBarProps = {
   thread: Thread;
   queuedTurns: Turn[];
-  onCommand: (command: Record<string, unknown>) => void;
+  onCommand: (command: Record<string, unknown>) => unknown;
   /** Uploads one file and returns the persisted attachment metadata. */
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   /** Downloads one attachment for preview and download chips. */
@@ -18,6 +18,38 @@ export type QueueBarProps = {
 };
 
 type Draft = { text: string; attachments: AttachmentInfo[] };
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function messageOf(error: unknown): string {
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  const message = asRecord(error)?.message;
+  return typeof message === "string" && message.length > 0
+    ? message
+    : String(error);
+}
+
+/** Reads the structured failure a command result carries, if any. */
+function failureOf(value: unknown): string | null {
+  const record = asRecord(value);
+  if (!record) {
+    return null;
+  }
+  const nested = asRecord(record.error);
+  const message = typeof nested?.message === "string" ? nested.message : null;
+  const code = typeof nested?.code === "string" ? nested.code : null;
+  const rejected = record.ok === false || record.status === "failed";
+  if (!message && !code && !rejected) {
+    return null;
+  }
+  return message ?? code ?? "The host rejected the command.";
+}
 
 function placeholderAttachment(id: string): AttachmentInfo {
   return {
@@ -47,6 +79,9 @@ export function QueueBar({
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>({ text: "", attachments: [] });
   const [uploadError, setUploadError] = useState<string | null>(null);
+  /** Failure of the pending inline edit; the draft stays until it succeeds. */
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const fileInput = useRef<HTMLInputElement | null>(null);
 
   if (queuedTurns.length === 0) {
@@ -61,6 +96,8 @@ export function QueueBar({
 
   const startEditing = (turn: Turn) => {
     setUploadError(null);
+    setSaveError(null);
+    setSaving(false);
     setEditingTurnId(turn.turn_id);
     setDraft({
       text: turn.user_message.text,
@@ -73,21 +110,46 @@ export function QueueBar({
   const stopEditing = () => {
     setEditingTurnId(null);
     setUploadError(null);
+    setSaveError(null);
+    setSaving(false);
   };
 
-  const save = (turn: Turn) => {
-    onCommand({
-      method: "queued_turn_edit",
-      thread_id: thread.thread_id,
-      turn_id: turn.turn_id,
-      message: {
-        text: draft.text,
-        attachments: draft.attachments.map(
-          (attachment) => attachment.attachment_id,
-        ),
-      },
-    });
-    stopEditing();
+  /**
+   * Saves one inline edit. A blank draft is refused locally, and edit mode only
+   * closes once the host accepted the command; a failure keeps the draft and
+   * reports the host message so the operator can retry it.
+   */
+  const save = async (turn: Turn) => {
+    const text = draft.text.trim();
+    if (!text) {
+      setSaveError("Enter a message before saving the queued turn.");
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const result = await onCommand({
+        method: "queued_turn_edit",
+        thread_id: thread.thread_id,
+        turn_id: turn.turn_id,
+        message: {
+          text,
+          attachments: draft.attachments.map(
+            (attachment) => attachment.attachment_id,
+          ),
+        },
+      });
+      const failure = failureOf(result);
+      if (failure) {
+        setSaveError(failure);
+        return;
+      }
+      stopEditing();
+    } catch (error: unknown) {
+      setSaveError(messageOf(error));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const upload = (files: FileList | null) => {
@@ -222,7 +284,11 @@ export function QueueBar({
                         onChange={(event) => void upload(event.target.files)}
                       />
                     ) : null}
-                    <Button size="sm" onClick={() => save(turn)}>
+                    <Button
+                      size="sm"
+                      disabled={saving}
+                      onClick={() => void save(turn)}
+                    >
                       Save
                     </Button>
                     <Button size="sm" variant="ghost" onClick={stopEditing}>
@@ -259,6 +325,11 @@ export function QueueBar({
                         </span>
                       ))}
                     </div>
+                  ) : null}
+                  {saveError ? (
+                    <p className="text-xs text-danger" role="alert">
+                      {saveError}
+                    </p>
                   ) : null}
                   {uploadError ? (
                     <p className="text-xs text-danger" role="alert">

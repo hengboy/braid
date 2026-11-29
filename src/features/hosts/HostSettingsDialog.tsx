@@ -1,27 +1,211 @@
 import type { AuthTokenInfo } from "@braid/protocol-ts";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 
 export type HostSettingsDialogProps = {
   open: boolean;
-  /** Paired devices as the host reports them. */
-  tokens: AuthTokenInfo[];
-  onRevoke?: (tokenId: string) => void;
+  /** Devices the caller already loaded; ignored while `loadTokens` is set. */
+  tokens?: AuthTokenInfo[];
+  /** Loads the active host's paired devices, also refreshing after a revoke. */
+  loadTokens?: () => Promise<AuthTokenInfo[]>;
+  /** Revokes one paired device; a rejection renders inside the dialog. */
+  onRevoke?: (tokenId: string) => void | Promise<void>;
+  /** Fetches the diagnostics bundle, which the dialog saves as a file. */
+  downloadDiagnostics?: () => Promise<{ blob: Blob; filename: string }>;
+  /** Alternative to `downloadDiagnostics` when the caller owns the download. */
   onExportDiagnostics?: () => void;
   onClose?: () => void;
+  /** Active host; switching it drops the previous host's devices and errors. */
+  hostId?: string;
 };
+
+/** Human-readable text for a failed device or diagnostics request. */
+function describeError(error: unknown): string {
+  if (error instanceof Error && error.message.length > 0) {
+    return error.message;
+  }
+  return typeof error === "string" && error.length > 0
+    ? error
+    : "The request failed.";
+}
+
+/** Grace period before a finished download releases its object URL. */
+const DOWNLOAD_URL_RELEASE_MS = 250;
+
+/**
+ * Saves a host artifact through an object URL. The anchor is attached while the
+ * click runs so the browser treats it as a user gesture, and the URL is released
+ * after a short delay because revoking it immediately can abort the download.
+ */
+function saveDownload(blob: Blob, filename: string): void {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.rel = "noopener";
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, DOWNLOAD_URL_RELEASE_MS);
+}
 
 /**
  * Host settings surfaced in the desktop shell: paired devices with one-click
- * revocation and a redacted diagnostics export.
+ * revocation and a redacted diagnostics export. Every request belongs to the
+ * active host, so a host switch clears the list and a late answer for the
+ * previous host can never overwrite it.
  */
 export function HostSettingsDialog({
   open,
   tokens,
+  loadTokens,
   onRevoke,
+  downloadDiagnostics,
   onExportDiagnostics,
   onClose,
+  hostId,
 }: HostSettingsDialogProps) {
+  const [loaded, setLoaded] = useState<AuthTokenInfo[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  // Each request carries a sequence number; only the newest one may write, so
+  // an answer for a superseded host or a closed dialog is discarded.
+  const sequence = useRef(0);
+  // Callbacks are read through a ref so their identity never re-triggers a load.
+  const latest = useRef({ loadTokens, downloadDiagnostics });
+  useEffect(() => {
+    latest.current = { loadTokens, downloadDiagnostics };
+  }, [loadTokens, downloadDiagnostics]);
+
+  const reload = useCallback(async () => {
+    const load = latest.current.loadTokens;
+    if (!load) {
+      return;
+    }
+    sequence.current += 1;
+    const current = sequence.current;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const next = await load();
+      if (sequence.current === current) {
+        setLoaded(next);
+      }
+    } catch (error) {
+      if (sequence.current === current) {
+        setLoadError(describeError(error));
+      }
+    } finally {
+      if (sequence.current === current) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    // A different host owns a different device list and different failures.
+    sequence.current += 1;
+    setLoaded(null);
+    setLoadError(null);
+    setRevokeError(null);
+    setExportError(null);
+  }, [hostId]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    void reload();
+    return () => {
+      sequence.current += 1;
+    };
+  }, [open, hostId, reload]);
+
+  const revoke = async (tokenId: string) => {
+    if (revokingId) {
+      return;
+    }
+    setRevokeError(null);
+    setRevokingId(tokenId);
+    try {
+      await onRevoke?.(tokenId);
+    } catch (error) {
+      setRevokeError(describeError(error));
+      setRevokingId(null);
+      return;
+    }
+    setRevokingId(null);
+    await reload();
+  };
+
+  const exportBundle = async () => {
+    if (exporting) {
+      return;
+    }
+    const download = latest.current.downloadDiagnostics;
+    if (!download) {
+      onExportDiagnostics?.();
+      return;
+    }
+    setExportError(null);
+    setExporting(true);
+    try {
+      const { blob, filename } = await download();
+      saveDownload(blob, filename);
+    } catch (error) {
+      setExportError(describeError(error));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const devices = loaded ?? tokens ?? [];
+  const activeDevices = devices.filter((token) => token.revoked_at === null);
+  const revokedDevices = devices.filter((token) => token.revoked_at !== null);
+
+  // One row shape serves both groups. A revoked row names its removal date so
+  // the row stays self-explanatory under the revoked section heading.
+  const deviceRow = (token: AuthTokenInfo) => {
+    const revokedAt = token.revoked_at;
+    return (
+      <li
+        key={token.token_id}
+        className="flex items-center justify-between gap-2 rounded-md border border-border p-2"
+      >
+        <div className="flex min-w-0 flex-col">
+          <span className="truncate text-sm font-medium text-foreground">
+            {token.device_name}
+          </span>
+          <span className="text-xs text-muted-foreground">
+            {revokedAt === null
+              ? "Active"
+              : `Revoked ${new Date(revokedAt).toLocaleDateString()}`}
+          </span>
+        </div>
+        <Button
+          size="sm"
+          variant="danger"
+          aria-label={`Revoke ${token.device_name}`}
+          disabled={revokedAt !== null || revokingId === token.token_id}
+          onClick={() => void revoke(token.token_id)}
+        >
+          Revoke
+        </Button>
+      </li>
+    );
+  };
+
   return (
     <Dialog
       open={open}
@@ -34,40 +218,55 @@ export function HostSettingsDialog({
       description="Paired devices and host diagnostics."
     >
       <div className="flex flex-col gap-3">
-        {tokens.length === 0 ? (
-          <p className="text-xs text-muted-foreground">No paired devices.</p>
+        {loading ? (
+          <p className="text-xs text-muted-foreground">Loading devices…</p>
+        ) : devices.length === 0 ? (
+          loadError ? null : (
+            <p className="text-xs text-muted-foreground">No paired devices.</p>
+          )
         ) : (
-          <ul className="flex flex-col gap-2">
-            {tokens.map((token) => (
-              <li
-                key={token.token_id}
-                className="flex items-center justify-between gap-2 rounded-md border border-border p-2"
+          <div className="flex flex-col gap-2">
+            {activeDevices.length > 0 ? (
+              <ul className="flex flex-col gap-2">
+                {activeDevices.map(deviceRow)}
+              </ul>
+            ) : null}
+            {revokedDevices.length > 0 ? (
+              <section
+                aria-label="Revoked devices"
+                className="flex flex-col gap-2"
               >
-                <div className="flex min-w-0 flex-col">
-                  <span className="truncate text-sm font-medium text-foreground">
-                    {token.device_name}
-                  </span>
-                  <span className="text-xs text-muted-foreground">
-                    {token.revoked_at ? "Revoked" : "Active"}
-                  </span>
-                </div>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  aria-label={`Revoke ${token.device_name}`}
-                  onClick={() => onRevoke?.(token.token_id)}
-                >
-                  Revoke
-                </Button>
-              </li>
-            ))}
-          </ul>
+                <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+                  Revoked
+                </h3>
+                <ul className="flex flex-col gap-2">
+                  {revokedDevices.map(deviceRow)}
+                </ul>
+              </section>
+            ) : null}
+          </div>
         )}
+        {loadError ? (
+          <p className="text-xs text-danger" role="alert">
+            {loadError}
+          </p>
+        ) : null}
+        {revokeError ? (
+          <p className="text-xs text-danger" role="alert">
+            {revokeError}
+          </p>
+        ) : null}
+        {exportError ? (
+          <p className="text-xs text-danger" role="alert">
+            {exportError}
+          </p>
+        ) : null}
         <div className="flex justify-end gap-2">
           <Button
             size="sm"
             variant="outline"
-            onClick={() => onExportDiagnostics?.()}
+            disabled={exporting}
+            onClick={() => void exportBundle()}
           >
             Export diagnostics
           </Button>
