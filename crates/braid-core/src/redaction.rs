@@ -109,6 +109,13 @@ impl LineState {
 
         if std::mem::take(&mut self.pending_value) {
             self.pending_key = false;
+            // An assigned value can be a scheme or a `name:` label that introduces the credential
+            // rather than carrying it, as in `token = Bearer <token>` or `key = password: <secret>`,
+            // so that word stays readable and the following word is masked.
+            if is_scheme(core) || (suffix.starts_with(':') && is_credential_name(core)) {
+                self.mask_next = true;
+                return word;
+            }
             return format!("{prefix}{REDACTED}{suffix}");
         }
 

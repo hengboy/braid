@@ -2682,3 +2682,34 @@ fn redaction_keeps_legacy_masks_and_wire_identifiers() {
         assert!(output.contains(label), "label {label} must stay readable");
     }
 }
+
+// REQ-012 / AC-021: a scheme after a spaced assignment keeps the scheme readable while the
+// credential it introduces is masked, matching the preserved `Authorization: Bearer <token>` rule.
+#[test]
+fn redaction_masks_the_value_after_a_scheme_inside_a_spaced_assignment() {
+    let spaced_scheme = redact("token = Bearer sk-live-abc123\n");
+    assert!(
+        !spaced_scheme.contains("sk-live-abc123"),
+        "credential after a scheme in a spaced assignment leaked: {spaced_scheme}"
+    );
+    assert!(
+        spaced_scheme.contains("Bearer"),
+        "the scheme word must stay readable: {spaced_scheme}"
+    );
+
+    let label_value = redact("= password: label-hunter2\n");
+    assert_secret_masked(&label_value, "label-hunter2");
+
+    let toml_value = redact("password = \"hunter2\"\n");
+    assert_secret_masked(&toml_value, "hunter2");
+
+    let json_value = redact("\"token\": \"sekret\"\n");
+    assert_secret_masked(&json_value, "sekret");
+
+    let bearer_header = redact("Authorization: Bearer abcdef\n");
+    assert!(
+        bearer_header.contains("Bearer"),
+        "the Authorization scheme word must stay readable: {bearer_header}"
+    );
+    assert_secret_masked(&bearer_header, "abcdef");
+}
