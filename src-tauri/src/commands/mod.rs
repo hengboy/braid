@@ -257,10 +257,10 @@ fn canonical_editor_target(
         .map_err(|error| format!("path `{path}` does not resolve: {error}"))?;
 
     // The data directory wins over every allowed root: it can legitimately sit inside one.
-    if let Ok(data_dir) = std::fs::canonicalize(data_dir) {
-        if canonical.starts_with(&data_dir) {
-            return Err("path must not point inside the host data directory".to_owned());
-        }
+    if let Ok(data_dir) = std::fs::canonicalize(data_dir)
+        && canonical.starts_with(&data_dir)
+    {
+        return Err("path must not point inside the host data directory".to_owned());
     }
     let inside_root = allowed_project_roots
         .iter()

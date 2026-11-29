@@ -208,10 +208,7 @@ fn editor_launch_spec_builds_shell_free_platform_command() {
             assert!(spec.non_blocking, "{label} must use non-blocking spawn()");
             assert_ne!(spec.program, "cmd", "{label} must never use cmd /C");
             let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
-            assert!(
-                !args.iter().any(|arg| *arg == "/C"),
-                "{label} must never use cmd /C"
-            );
+            assert!(!args.contains(&"/C"), "{label} must never use cmd /C");
             assert_eq!(
                 args.last().copied(),
                 Some(canonical.as_str()),

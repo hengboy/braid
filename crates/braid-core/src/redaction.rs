@@ -44,7 +44,7 @@ fn redact_line(line: &str) -> String {
     let mut state = LineState::default();
     let mut start = 0;
     while start < line.len() {
-        match line[start..].find(|character: char| character == ' ' || character == '\t') {
+        match line[start..].find([' ', '\t']) {
             Some(offset) => {
                 let end = start + offset;
                 output.push_str(&state.redact_word(&line[start..end]));
@@ -428,9 +428,7 @@ fn redact_urls(line: &str) -> String {
 
 /// Mask one URL token, keeping the scheme, user name, host and path readable.
 fn redact_url(url: &str) -> String {
-    let authority_end = url
-        .find(|character: char| matches!(character, '/' | '?' | '#'))
-        .unwrap_or(url.len());
+    let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
     let (authority, rest) = url.split_at(authority_end);
     let mut output = String::with_capacity(url.len());
     match authority.rfind('@') {
