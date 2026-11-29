@@ -1,6 +1,7 @@
 import type {
   ActionApprovalOutcome,
   ActionApprovalRespondResult,
+  ApprovalDecision,
   CheckpointRestoreResult,
   CheckpointUndoResult,
   GlobalSubscribeResult,
@@ -435,20 +436,27 @@ export class RpcClient {
     });
   }
 
-  /** Answers a pending tool approval for a thread. */
+  /**
+   * Answers a pending tool approval for a thread. A full decision is forwarded
+   * to the wire unchanged, while the `approve`/`reject` shorthand maps to an
+   * approved or denied decision that modifies nothing and returns no answer.
+   */
   respondApproval(
     threadId: string,
     approvalId: string,
-    decision: "approve" | "reject",
+    decision: "approve" | "reject" | ApprovalDecision,
   ): Promise<unknown> {
     return this.request("approval_respond", {
       thread_id: threadId,
       approval_id: approvalId,
-      decision: {
-        outcome: decision === "approve" ? "approved" : "denied",
-        modified_input: null,
-        answer: null,
-      },
+      decision:
+        typeof decision === "string"
+          ? {
+              outcome: decision === "approve" ? "approved" : "denied",
+              modified_input: null,
+              answer: null,
+            }
+          : decision,
     });
   }
 
