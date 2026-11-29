@@ -1402,7 +1402,8 @@ async fn headless_host_advertises_l4_capabilities_and_workspace_listing() {
 #[cfg(unix)]
 #[tokio::test]
 async fn workspace_watcher_bridge_publishes_workspace_files_changed() {
-    let repo = tempfile::tempdir().expect("temp git repo");
+    let home = tempfile::tempdir().expect("temp HOME");
+    let repo = tempfile::tempdir_in(home.path()).expect("temp git repo");
     let init = std::process::Command::new("git")
         .args(["init", "-q", "-b", "main", "."])
         .current_dir(repo.path())
@@ -1414,7 +1415,6 @@ async fn workspace_watcher_bridge_publishes_workspace_files_changed() {
         String::from_utf8_lossy(&init.stderr)
     );
 
-    let home = tempfile::tempdir().expect("temp HOME");
     let (mut child, address, code) =
         spawn_serve(home.path(), &["--bind", "127.0.0.1:0", "--pair"]).await;
     let client = reqwest::Client::new();

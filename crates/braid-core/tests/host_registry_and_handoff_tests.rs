@@ -746,3 +746,89 @@ async fn host_registry_delete_removes_row_and_secret() {
         Err(CoreError::NotFound)
     ));
 }
+
+// A peer address is validated by the registry before a row or a secret is written. Traceability:
+// the same strict base_url rules apply to registration and later metadata edits.
+#[tokio::test]
+async fn host_registry_create_rejects_unsafe_base_urls_without_writing_row_or_secret() {
+    let unsafe_urls = [
+        "http://user:pass@127.0.0.1:9101",
+        "http://127.0.0.1:9101/?next=x",
+        "http://127.0.0.1:9101/#fragment",
+        "http://",
+        "http:///path",
+        "http://127.0.0.1:9101/path with-space",
+        "http://127.0.0.1:9101/\u{0001}",
+        "ftp://127.0.0.1:9101",
+        "not-a-url",
+    ];
+    for base_url in unsafe_urls {
+        let dir = tempfile::tempdir().expect("temporary data dir");
+        let storage = open_registry_storage(dir.path()).await;
+        let secrets = Arc::new(MemorySecretStore::default());
+        let registry = HostRegistry::new(storage, secrets.clone());
+        let result = registry
+            .create(NewRemoteHost {
+                display_name: "Unsafe".to_owned(),
+                base_url: base_url.to_owned(),
+                token: "unsafe-secret-token".to_owned(),
+                token_id: None,
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "base_url {base_url} must be rejected before any write"
+        );
+        assert!(
+            registry.list().await.expect("list").is_empty(),
+            "base_url {base_url} must not create a registry row"
+        );
+        assert!(
+            secrets.tokens().is_empty(),
+            "base_url {base_url} must not store a secret"
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_registry_update_rejects_unsafe_base_urls_without_mutating_the_row() {
+    let dir = tempfile::tempdir().expect("temporary data dir");
+    let storage = open_registry_storage(dir.path()).await;
+    let secrets = Arc::new(MemorySecretStore::default());
+    let registry = HostRegistry::new(storage, secrets.clone());
+    let peer = create_explicit_host(
+        &registry,
+        "Safe",
+        "http://127.0.0.1:7424",
+        "safe-secret-token",
+        Some("token-safe"),
+    )
+    .await;
+
+    for base_url in [
+        "http://user:pass@127.0.0.1:9102",
+        "http://127.0.0.1:9102?x=1",
+        "http://127.0.0.1:9102#fragment",
+        "https://",
+        "http://127.0.0.1:9102/\t",
+        "ws://127.0.0.1:9102",
+    ] {
+        let before = registry.list().await.expect("list");
+        let result = registry
+            .update(
+                &peer.host_id,
+                RemoteHostUpdate {
+                    base_url: Some(base_url.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(result.is_err(), "update must reject base_url {base_url}");
+        assert_eq!(
+            registry.list().await.expect("list"),
+            before,
+            "a rejected base_url must leave the row untouched"
+        );
+        assert_eq!(secrets.tokens(), vec!["safe-secret-token"]);
+    }
+}

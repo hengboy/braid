@@ -48,6 +48,24 @@ impl FsSandbox {
         }
     }
 
+    /// Resolve `requested` to its canonical directory inside an allowed root.
+    ///
+    /// The path must be absolute and free of `..`, and its canonical form must still be inside one
+    /// of the roots, so a symlink that escapes a root is refused rather than followed. This is the
+    /// same admission rule a directory listing uses, shared with callers that need the canonical
+    /// path rather than the listing itself.
+    pub fn resolve_directory(&self, requested: &str) -> Result<PathBuf, FsSandboxError> {
+        let roots = self.eligible_roots();
+        if roots.is_empty() {
+            return Err(FsSandboxError::NotFound);
+        }
+        let canonical = canonical_inside(&roots, requested)?;
+        if !canonical.is_dir() {
+            return Err(FsSandboxError::NotFound);
+        }
+        Ok(canonical)
+    }
+
     /// Canonicalize the configured roots and keep the directories that still exist.
     fn eligible_roots(&self) -> Vec<PathBuf> {
         self.roots
@@ -87,15 +105,7 @@ fn list_roots(roots: &[PathBuf]) -> Result<FsListResponse, FsSandboxError> {
 
 /// List one absolute path after rejecting traversal and any path outside the roots.
 fn list_path(roots: &[PathBuf], requested: &str) -> Result<FsListResponse, FsSandboxError> {
-    let requested = Path::new(requested);
-    if !requested.is_absolute()
-        || requested
-            .components()
-            .any(|component| component == Component::ParentDir)
-    {
-        return Err(FsSandboxError::Forbidden);
-    }
-    let canonical = std::fs::canonicalize(requested).map_err(map_io_error)?;
+    let canonical = canonical_inside(roots, requested)?;
     let containing = roots
         .iter()
         .find(|root| canonical.starts_with(root))
@@ -114,6 +124,26 @@ fn list_path(roots: &[PathBuf], requested: &str) -> Result<FsListResponse, FsSan
         roots: roots.iter().map(|root| path_text(root)).collect(),
         entries: read_entries(&canonical)?,
     })
+}
+
+/// Canonicalize `requested` and confirm it stays inside one of `roots`.
+///
+/// A relative path or one carrying `..` is refused before touching the filesystem; a symlink is
+/// resolved by canonicalization, so a link pointing outside a root is refused too.
+fn canonical_inside(roots: &[PathBuf], requested: &str) -> Result<PathBuf, FsSandboxError> {
+    let requested = Path::new(requested);
+    if !requested.is_absolute()
+        || requested
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err(FsSandboxError::Forbidden);
+    }
+    let canonical = std::fs::canonicalize(requested).map_err(map_io_error)?;
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(FsSandboxError::Forbidden);
+    }
+    Ok(canonical)
 }
 
 /// Read one directory, sorted by name, without following entry symlinks.

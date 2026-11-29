@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use crate::api_auth::session_cookie;
-use crate::router::origin_is_same_authority;
+use crate::router::origin_accepted;
 use crate::state::ServerState;
 
 /// Capacity of the per-connection outbound frame queue.
@@ -88,9 +88,6 @@ pub(crate) async fn authenticate_upgrade(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Result<(), StatusCode> {
-    if !origin_allowed(state, headers) {
-        return Err(StatusCode::FORBIDDEN);
-    }
     if uri.query().is_some_and(|query| !query.is_empty()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -102,7 +99,7 @@ pub(crate) async fn authenticate_upgrade(
         .collect();
     let has_v1 = protocols.iter().any(|protocol| protocol == WS_SUBPROTOCOL);
 
-    let mut authenticated = false;
+    let mut token_authenticated = false;
     for protocol in &protocols {
         let Some(token) = protocol.strip_prefix("auth.") else {
             continue;
@@ -110,18 +107,40 @@ pub(crate) async fn authenticate_upgrade(
         // The credential is an RFC 6455 subprotocol token, so anything outside the token charset
         // is malformed before it can reach the verifier.
         if valid_token_charset(token) && matches!(state.tokens.verify(token).await, Ok(Some(_))) {
-            authenticated = true;
+            token_authenticated = true;
         }
     }
     // The cookie authenticates a browser this listener already serves. A cross-origin upgrade is
-    // refused as 403 by the Origin check above even when it carries a valid session cookie, so a
+    // refused as 403 by the Origin check below even when it carries a valid session cookie, so a
     // foreign page never learns whether that cookie would have been accepted.
-    if !authenticated && let Some(token) = session_cookie(headers) {
-        authenticated = matches!(state.tokens.verify(token).await, Ok(Some(_)));
+    let cookie_authenticated = !token_authenticated
+        && match session_cookie(headers) {
+            Some(token) => matches!(state.tokens.verify(token).await, Ok(Some(_))),
+            None => false,
+        };
+
+    // An unauthenticated caller learns nothing about the Origin policy, so the credential check
+    // answers first and the Origin check only decides between an accepted and a refused upgrade.
+    if !has_v1 || !(token_authenticated || cookie_authenticated) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
-    if !has_v1 || !authenticated {
-        return Err(StatusCode::UNAUTHORIZED);
+    match headers.get(header::ORIGIN) {
+        Some(origin) => {
+            let accepted = origin
+                .to_str()
+                .ok()
+                .is_some_and(|origin| origin_accepted(state, headers, origin));
+            if !accepted {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        // No browser can omit `Origin`, so only a non-browser token client may upgrade without
+        // one. A session cookie presented by an unknown page must never be trusted here.
+        None if cookie_authenticated && !token_authenticated => {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        None => {}
     }
 
     ws.set_selected_protocol(HeaderValue::from_static(WS_SUBPROTOCOL));
@@ -631,27 +650,6 @@ pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_handoff: true,
         },
     }
-}
-
-fn origin_allowed(state: &ServerState, headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN) else {
-        return true;
-    };
-    let Ok(origin) = origin.to_str() else {
-        return false;
-    };
-    if state
-        .config
-        .allowed_origins
-        .iter()
-        .any(|allowed| allowed == origin)
-    {
-        return true;
-    }
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    origin_is_same_authority(origin, host)
 }
 
 /// Whether `token` is usable as an RFC 6455 subprotocol credential.

@@ -29,6 +29,20 @@ use crate::state::ServerState;
 /// Largest value accepted for a non-file multipart field such as `thread_id`.
 const MAX_TEXT_FIELD_BYTES: usize = 1024 * 1024;
 
+/// Content types a browser may execute or render as active content.
+///
+/// Matched against the bare type with parameters removed and case folded, so a declared
+/// `IMAGE/SVG+XML; charset=utf-8` is still treated as active.
+const ACTIVE_CONTENT_TYPES: [&str; 7] = [
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "text/xml",
+    "application/xml",
+    "text/javascript",
+    "application/javascript",
+];
+
 /// Store one uploaded file against a thread.
 ///
 /// `thread_id` must name a stored thread whose workspace is still active. The file field must carry
@@ -149,6 +163,10 @@ pub(crate) async fn list(
 }
 
 /// Serve one attachment's bytes with a fixed download-oriented response.
+///
+/// Every response is a download: the disposition always carries an ASCII fallback plus an RFC 5987
+/// UTF-8 name, active content is downgraded to a binary stream, and the nosniff and sandbox
+/// headers stop the host origin from ever rendering the bytes.
 pub(crate) async fn download(
     State(state): State<Arc<ServerState>>,
     Path(attachment_id): Path<String>,
@@ -161,21 +179,102 @@ pub(crate) async fn download(
     let bytes = state.blobs.get(&record.sha256).await?;
     let mut response = Response::new(Body::from(bytes));
     let headers = response.headers_mut();
-    let content_type = HeaderValue::from_str(&record.mime_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(
+        header::CONTENT_TYPE,
+        download_content_type(&record.mime_type),
+    );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    let disposition = format!(
-        "attachment; filename=\"{}\"",
-        record.filename.replace('"', "'")
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
     );
-    if let Ok(value) = HeaderValue::from_str(&disposition) {
-        headers.insert(header::CONTENT_DISPOSITION, value);
-    }
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        attachment_disposition(&record.filename),
+    );
     Ok(response)
+}
+
+/// Map a stored MIME type to a download-safe `Content-Type`.
+///
+/// Active content never keeps its declared type, because rendering it in the host origin would run
+/// the uploaded markup or script; safe types keep the type recorded at upload time.
+fn download_content_type(mime_type: &str) -> HeaderValue {
+    let base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if mime_type.trim().is_empty() || ACTIVE_CONTENT_TYPES.contains(&base.as_str()) {
+        return HeaderValue::from_static("application/octet-stream");
+    }
+    HeaderValue::from_str(mime_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+}
+
+/// Build the download disposition with an ASCII fallback and an RFC 5987 UTF-8 file name.
+fn attachment_disposition(filename: &str) -> HeaderValue {
+    let filename = if filename.is_empty() {
+        "attachment"
+    } else {
+        filename
+    };
+    let value = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_fallback_filename(filename),
+        rfc5987_encode(filename)
+    );
+    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
+/// Reduce a file name to the ASCII characters a quoted header parameter can carry.
+///
+/// Every non-ASCII or unsafe character becomes `_`, so a Chinese name still yields a usable
+/// fallback for clients that ignore the RFC 5987 parameter.
+fn ascii_fallback_filename(filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii()
+                && !character.is_ascii_control()
+                && character != '"'
+                && character != '\\'
+            {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if fallback.is_empty() {
+        "attachment".to_owned()
+    } else {
+        fallback
+    }
+}
+
+/// Percent-encode a file name for the RFC 5987 `filename*` parameter.
+///
+/// Only the RFC 5987 `attr-char` set stays literal; every other UTF-8 byte is escaped.
+fn rfc5987_encode(filename: &str) -> String {
+    let mut encoded = String::with_capacity(filename.len());
+    for byte in filename.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 /// One parsed file field held until its thread has been verified.

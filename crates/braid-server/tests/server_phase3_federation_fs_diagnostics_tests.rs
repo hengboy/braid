@@ -415,6 +415,7 @@ async fn host_registry_crud_keeps_secrets_private_and_broadcasts_host_list() {
     assert_eq!(summary.base_url, "http://127.0.0.1:9101");
     assert_eq!(summary.ws_url, "ws://127.0.0.1:9101/ws/rpc");
     assert!(summary.enabled);
+    let original_token_id = summary.token_id.clone();
 
     let rows = r.registry.list().await.expect("registry list");
     assert_eq!(rows.len(), 1, "the row must exist in SQLite");
@@ -428,6 +429,7 @@ async fn host_registry_crud_keeps_secrets_private_and_broadcasts_host_list() {
         vec![rows.clone()]
     );
 
+    let rotated_token = "e".repeat(64);
     let patched = http(
         router.clone(),
         with_bearer(
@@ -438,6 +440,7 @@ async fn host_registry_crud_keeps_secrets_private_and_broadcasts_host_list() {
                     "display_name": "Alpha 2",
                     "base_url": "http://127.0.0.1:9102",
                     "enabled": false,
+                    "token": rotated_token,
                 }),
             ),
             MEMORY_TOKEN,
@@ -445,16 +448,30 @@ async fn host_registry_crud_keeps_secrets_private_and_broadcasts_host_list() {
     )
     .await;
     assert_eq!(patched.status(), StatusCode::OK);
-    let patched: RemoteHostSummary =
-        serde_json::from_value(body_json(patched).await).expect("patched summary");
+    let patched_body = body_json(patched).await;
+    assert!(
+        !patched_body.to_string().contains(&rotated_token),
+        "the rotated token must never be echoed"
+    );
+    let patched: RemoteHostSummary = serde_json::from_value(patched_body).expect("patched summary");
     assert_eq!(patched.display_name, "Alpha 2");
     assert_eq!(patched.base_url, "http://127.0.0.1:9102");
     assert!(!patched.enabled);
+    assert_fresh_uuid_v7(&patched.token_id, &original_token_id);
     let rows = r.registry.list().await.expect("registry list");
     assert_eq!(rows[0].display_name, "Alpha 2");
+    assert_eq!(rows[0].token_id, patched.token_id);
+    assert_eq!(
+        r.secrets
+            .snapshot()
+            .get(&format!("remote_host:{}", summary.host_id)),
+        Some(&rotated_token),
+        "the rotated secret must replace the original in the secret store"
+    );
     assert_eq!(
         host_events(&mut rx, Duration::from_millis(400)).await,
-        vec![rows.clone()]
+        vec![rows.clone()],
+        "the rotated token_id and metadata must be broadcast"
     );
 
     let deleted = http(
@@ -506,7 +523,7 @@ async fn host_credentials_respect_state_and_survive_restart() {
 
     let credentials = http(
         router.clone(),
-        with_bearer(request("GET", &path), MEMORY_TOKEN),
+        with_bearer(request("POST", &path), MEMORY_TOKEN),
     )
     .await;
     assert_eq!(credentials.status(), StatusCode::OK);
@@ -530,7 +547,7 @@ async fn host_credentials_respect_state_and_survive_restart() {
     assert_eq!(disabled.status(), StatusCode::OK);
     let refused = http(
         router.clone(),
-        with_bearer(request("GET", &path), MEMORY_TOKEN),
+        with_bearer(request("POST", &path), MEMORY_TOKEN),
     )
     .await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
@@ -539,7 +556,7 @@ async fn host_credentials_respect_state_and_survive_restart() {
     let missing = http(
         router.clone(),
         with_bearer(
-            request("GET", "/api/hosts/does-not-exist/credentials"),
+            request("POST", "/api/hosts/does-not-exist/credentials"),
             MEMORY_TOKEN,
         ),
     )
@@ -563,7 +580,7 @@ async fn host_credentials_respect_state_and_survive_restart() {
     r.secrets.clear();
     let cleared = http(
         router.clone(),
-        with_bearer(request("GET", &path), MEMORY_TOKEN),
+        with_bearer(request("POST", &path), MEMORY_TOKEN),
     )
     .await;
     assert_eq!(cleared.status(), StatusCode::NOT_FOUND);
@@ -594,7 +611,7 @@ async fn host_credentials_respect_state_and_survive_restart() {
     let restarted_router = build_router(restarted);
     let after_restart = http(
         restarted_router,
-        with_bearer(request("GET", &second_path), MEMORY_TOKEN),
+        with_bearer(request("POST", &second_path), MEMORY_TOKEN),
     )
     .await;
     assert_eq!(after_restart.status(), StatusCode::OK);
@@ -667,7 +684,7 @@ async fn pairing_code_registration_redeems_a_remote_device_token() {
         router,
         with_bearer(
             request(
-                "GET",
+                "POST",
                 &format!("/api/hosts/{}/credentials", summary.host_id),
             ),
             MEMORY_TOKEN,
@@ -906,16 +923,23 @@ async fn diagnostics_export_is_redacted_bounded_and_counter_accurate() {
     let data_dir = dir.path().to_path_buf();
     let config_secret = "e".repeat(64);
     let log_secret = "f".repeat(64);
+    let pairing_code = "0123456789abcdef0123";
+    let json_secret = "diag-json-secret-7b21";
+    let env_secret = "sk-ant-diag-9c3";
     std::fs::write(
         data_dir.join("config.toml"),
-        format!("display_name = \"diag\"\ntoken = \"{config_secret}\"\n"),
+        format!(
+            "display_name = \"diag\"\ntoken = \"{config_secret}\"\npairing_code = \"{pairing_code}\"\n"
+        ),
     )
     .expect("write config");
     std::fs::create_dir_all(data_dir.join("logs")).expect("create log dir");
     let filler = "routine log line without secrets\n".repeat(20_000);
     std::fs::write(
         data_dir.join("logs/braid.log"),
-        format!("{filler}tail token {log_secret}\n"),
+        format!(
+            "{filler}tail token {log_secret}\n{{\"token\":\"{json_secret}\"}} ANTHROPIC_API_KEY={env_secret}\n"
+        ),
     )
     .expect("write log");
 
@@ -967,9 +991,21 @@ async fn diagnostics_export_is_redacted_bounded_and_counter_accurate() {
     assert_eq!(bundle.host.host_id, r.identity.host_id);
     assert!(bundle.config_toml.contains("[redacted]"));
     assert!(!bundle.config_toml.contains(&config_secret));
+    assert!(
+        !bundle.config_toml.contains(pairing_code),
+        "TOML pairing code leaked"
+    );
     assert!(bundle.log_tail.len() <= 256 * 1024);
     assert!(bundle.log_tail.contains("[redacted]"));
     assert!(!bundle.log_tail.contains(&log_secret));
+    assert!(
+        !bundle.log_tail.contains(json_secret),
+        "JSON log secret leaked"
+    );
+    assert!(
+        !bundle.log_tail.contains(env_secret),
+        "env log secret leaked"
+    );
     assert!(bundle.runtime.thread_count >= 1);
     assert!(bundle.runtime.turn_count >= 1);
     assert!(bundle.runtime.device_token_count >= 2);
@@ -1533,11 +1569,13 @@ fn fixture_pair_response(token: &str, token_id: &str) -> Value {
     json!({ "token": token, "token_id": token_id, "device_name": "braid" })
 }
 
-/// Reply mode of a local pairing fixture: a token, or a 302 to another address.
+/// Reply mode of a local pairing fixture: a token, a redirect, a peer refusal or a hanging peer.
 #[derive(Clone)]
 enum FixtureReply {
     Token(Value),
     Redirect(String),
+    Reject,
+    Hang,
 }
 
 /// Shared state of a counting local pairing fixture.
@@ -1561,6 +1599,24 @@ async fn fixture_handler(
                 HeaderValue::from_str(location).expect("redirect location"),
             );
             response
+        }
+        FixtureReply::Reject => {
+            let mut response = Response::new(Body::from(
+                "{\"code\":\"validation_failed\",\"message\":\"peer rejected the pairing code\"}",
+            ));
+            *response.status_mut() = StatusCode::BAD_REQUEST;
+            response.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            response
+        }
+        FixtureReply::Hang => {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            pairing_reply(fixture_pair_response(
+                "never-used-token",
+                "never-used-device",
+            ))
         }
     }
 }
@@ -1775,4 +1831,696 @@ async fn pairing_redemption_against_loopback_server_stores_returned_token() {
         "the pairing endpoint must be contacted exactly once"
     );
     fixture_task.abort();
+}
+
+// Cross-origin credential rotation on PATCH /api/hosts/{id}: metadata, token id and secret change
+// together. Traceability: AC-001, AC-002 and AC-003.
+
+async fn seed_peer(rig: &Rig, base_url: &str, token: &str, token_id: &str) -> RemoteHostSummary {
+    rig.registry
+        .create(NewRemoteHost {
+            display_name: "Peer".to_owned(),
+            base_url: base_url.to_owned(),
+            token: token.to_owned(),
+            token_id: Some(token_id.to_owned()),
+        })
+        .await
+        .expect("seed peer")
+}
+
+fn secret_for(rig: &Rig, host_id: &str) -> Option<String> {
+    rig.secrets
+        .snapshot()
+        .get(&format!("remote_host:{host_id}"))
+        .cloned()
+}
+
+fn assert_fresh_uuid_v7(value: &str, previous: &str) {
+    assert_ne!(value, previous, "a rotation must assign a new token id");
+    assert_eq!(
+        value.len(),
+        36,
+        "token id must be a hyphenated UUID: {value}"
+    );
+    assert!(
+        value.chars().enumerate().all(|(index, ch)| match index {
+            8 | 13 | 18 | 23 => ch == '-',
+            _ => ch.is_ascii_hexdigit(),
+        }),
+        "token id must be a UUID: {value}"
+    );
+    assert_eq!(
+        value.as_bytes()[14],
+        b'7',
+        "token id must be UUIDv7: {value}"
+    );
+    assert!(
+        matches!(value.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+        "token id must carry a standard UUID variant: {value}"
+    );
+}
+
+async fn post_host(router: Router, body: Value) -> Response<Body> {
+    http(
+        router,
+        with_bearer(json_request("POST", "/api/hosts", body), MEMORY_TOKEN),
+    )
+    .await
+}
+
+async fn patch_peer(router: Router, host_id: &str, body: Value) -> Response<Body> {
+    http(
+        router,
+        with_bearer(
+            json_request("PATCH", &format!("/api/hosts/{host_id}"), body),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await
+}
+
+async fn assert_api_error(response: Response<Body>, status: StatusCode, code: &str, label: &str) {
+    assert_eq!(response.status(), status, "{label}");
+    let body = body_json(response).await;
+    assert_eq!(body["code"], json!(code), "{label}");
+}
+
+#[tokio::test]
+async fn patch_cross_origin_without_credentials_is_rejected_without_mutation_or_broadcast() {
+    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(r.state.clone());
+    let mut rx = r.state.runtime.bus().subscribe_raw();
+    let original_token = "a".repeat(64);
+    let peer = seed_peer(&r, "http://127.0.0.1:9101", &original_token, "tid-1").await;
+    let rows_before = r.registry.list().await.expect("list");
+    let secrets_before = r.secrets.snapshot();
+
+    let response = patch_peer(
+        router,
+        &peer.host_id,
+        json!({
+            "display_name": "Must not be stored",
+            "base_url": "http://127.0.0.1:9102"
+        }),
+    )
+    .await;
+    assert_api_error(
+        response,
+        StatusCode::BAD_REQUEST,
+        "validation_failed",
+        "a cross-origin edit without credentials must be rejected",
+    )
+    .await;
+    assert_eq!(
+        r.registry.list().await.expect("list"),
+        rows_before,
+        "base_url, ws_url, token_id and metadata must be preserved"
+    );
+    assert_eq!(
+        r.secrets.snapshot(),
+        secrets_before,
+        "secret must be preserved"
+    );
+    assert!(
+        host_events(&mut rx, Duration::from_millis(250))
+            .await
+            .is_empty(),
+        "a rejected edit must publish no remote_hosts_updated"
+    );
+}
+
+#[tokio::test]
+async fn patch_same_origin_edits_preserve_or_rotate_credentials_without_outbound_probes() {
+    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(r.state.clone());
+    let mut rx = r.state.runtime.bus().subscribe_raw();
+    let old_token = "b".repeat(64);
+    let (base_url, pairing_hits, pairing_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response("token-from-pairing", "pair-device-1"),
+    ))
+    .await;
+    let peer = seed_peer(&r, &base_url, &old_token, "tid-1").await;
+
+    // (a) metadata-only edit without credentials.
+    let response = patch_peer(
+        router.clone(),
+        &peer.host_id,
+        json!({ "display_name": "Renamed", "enabled": false }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "metadata-only edit must succeed"
+    );
+    let summary: RemoteHostSummary =
+        serde_json::from_value(body_json(response).await).expect("summary");
+    assert_eq!(summary.display_name, "Renamed");
+    assert!(!summary.enabled);
+    assert_eq!(summary.token_id, "tid-1");
+    assert_eq!(
+        secret_for(&r, &peer.host_id).as_deref(),
+        Some(old_token.as_str())
+    );
+    assert_eq!(
+        host_events(&mut rx, Duration::from_millis(200)).await.len(),
+        1
+    );
+
+    let response = patch_peer(router.clone(), &peer.host_id, json!({ "enabled": true })).await;
+    assert_eq!(response.status(), StatusCode::OK, "re-enable must succeed");
+    let _ = host_events(&mut rx, Duration::from_millis(200)).await;
+
+    // (b) same-origin base_url with a trailing slash and no credentials.
+    let trailing = format!("{base_url}/");
+    let response = patch_peer(
+        router.clone(),
+        &peer.host_id,
+        json!({ "base_url": trailing.clone() }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "same-origin edit must succeed"
+    );
+    let summary: RemoteHostSummary =
+        serde_json::from_value(body_json(response).await).expect("summary");
+    assert_eq!(summary.base_url, trailing);
+    assert_eq!(
+        summary.ws_url,
+        format!("ws://{}/ws/rpc", base_url.trim_start_matches("http://"))
+    );
+    assert_eq!(summary.token_id, "tid-1");
+    assert_eq!(
+        secret_for(&r, &peer.host_id).as_deref(),
+        Some(old_token.as_str())
+    );
+    let _ = host_events(&mut rx, Duration::from_millis(200)).await;
+
+    // (c1) omitted base_url with a redeemable pairing code redeems against the stored base_url.
+    let response = patch_peer(
+        router.clone(),
+        &peer.host_id,
+        json!({ "pairing_code": "code-1" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "redemption must succeed");
+    let summary: RemoteHostSummary =
+        serde_json::from_value(body_json(response).await).expect("summary");
+    assert_eq!(summary.token_id, "pair-device-1");
+    assert_eq!(
+        secret_for(&r, &peer.host_id).as_deref(),
+        Some("token-from-pairing")
+    );
+    assert_eq!(
+        pairing_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "omitted base_url must redeem against the stored base_url exactly once"
+    );
+    let _ = host_events(&mut rx, Duration::from_millis(200)).await;
+
+    // (c2) same-origin base_url with an explicit token performs zero outbound requests.
+    let response = patch_peer(
+        router,
+        &peer.host_id,
+        json!({ "base_url": trailing, "token": "token-same" }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "explicit-token rotation must succeed"
+    );
+    let summary: RemoteHostSummary =
+        serde_json::from_value(body_json(response).await).expect("summary");
+    assert_fresh_uuid_v7(&summary.token_id, "pair-device-1");
+    assert_eq!(secret_for(&r, &peer.host_id).as_deref(), Some("token-same"));
+    assert_eq!(
+        pairing_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "an explicit token must cause zero outbound pairing requests"
+    );
+    assert_eq!(
+        host_events(&mut rx, Duration::from_millis(200)).await.len(),
+        1
+    );
+    pairing_task.abort();
+}
+
+#[tokio::test]
+async fn patch_cross_origin_rotation_rolls_back_failures_and_updates_secret_on_success() {
+    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(r.state.clone());
+    let mut rx = r.state.runtime.bus().subscribe_raw();
+    let original_token = "c".repeat(64);
+    let peer = seed_peer(&r, "http://127.0.0.1:9101", &original_token, "tid-2").await;
+    let (fail_url, fail_hits, fail_task) = spawn_pairing_fixture(FixtureReply::Reject).await;
+    let (token_url, token_hits, token_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response("unused-fixture-token", "unused-device"),
+    ))
+    .await;
+    let (redeem_url, redeem_hits, redeem_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response("token-from-new-origin", "device-from-new-origin"),
+    ))
+    .await;
+
+    // (d) a failing pairing code leaves metadata, token id and secret untouched.
+    let rows_before = r.registry.list().await.expect("list");
+    let response = patch_peer(
+        router.clone(),
+        &peer.host_id,
+        json!({
+            "display_name": "Must not change",
+            "base_url": fail_url,
+            "pairing_code": "bad-code"
+        }),
+    )
+    .await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a failed redemption must reject the edit"
+    );
+    assert_eq!(body["code"], json!("validation_failed"));
+    assert!(
+        !body.to_string().contains("peer rejected the pairing code"),
+        "peer-side failure detail must not leak"
+    );
+    assert_eq!(r.registry.list().await.expect("list"), rows_before);
+    assert_eq!(
+        secret_for(&r, &peer.host_id).as_deref(),
+        Some(original_token.as_str())
+    );
+    assert!(
+        fail_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the pairing code must be redeemed against the new origin"
+    );
+    assert!(
+        host_events(&mut rx, Duration::from_millis(200))
+            .await
+            .is_empty()
+    );
+
+    // (e1) an explicit token rotates the secret and token id with zero outbound requests.
+    let response = patch_peer(
+        router.clone(),
+        &peer.host_id,
+        json!({
+            "display_name": "After token rotation",
+            "base_url": token_url.clone(),
+            "token": "token-new"
+        }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "explicit-token cross-origin edit must succeed"
+    );
+    let summary: RemoteHostSummary =
+        serde_json::from_value(body_json(response).await).expect("summary");
+    assert_eq!(summary.display_name, "After token rotation");
+    assert_eq!(summary.base_url, token_url);
+    assert!(summary.enabled);
+    assert_fresh_uuid_v7(&summary.token_id, "tid-2");
+    assert_eq!(secret_for(&r, &peer.host_id).as_deref(), Some("token-new"));
+    assert_eq!(
+        token_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an explicit token must not contact the new origin"
+    );
+    assert_eq!(
+        host_events(&mut rx, Duration::from_millis(200)).await.len(),
+        1
+    );
+
+    // (e2) a redeemable pairing code redeems against the new origin and broadcasts the change.
+    let previous_id = summary.token_id;
+    let response = patch_peer(
+        router,
+        &peer.host_id,
+        json!({
+            "display_name": "After pairing rotation",
+            "base_url": redeem_url.clone(),
+            "pairing_code": "code-new"
+        }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "pairing cross-origin edit must succeed"
+    );
+    let summary: RemoteHostSummary =
+        serde_json::from_value(body_json(response).await).expect("summary");
+    assert_eq!(summary.base_url, redeem_url);
+    assert_eq!(summary.token_id, "device-from-new-origin");
+    assert_ne!(summary.token_id, previous_id);
+    assert_eq!(
+        secret_for(&r, &peer.host_id).as_deref(),
+        Some("token-from-new-origin"),
+        "a subsequent credential read must return the newly redeemed token"
+    );
+    assert_eq!(
+        redeem_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "redemption must reach the new origin exactly once"
+    );
+    assert_eq!(
+        host_events(&mut rx, Duration::from_millis(200)).await.len(),
+        1
+    );
+    fail_task.abort();
+    token_task.abort();
+    redeem_task.abort();
+}
+
+#[tokio::test]
+async fn unsafe_base_urls_are_rejected_by_post_and_patch_before_outbound_requests() {
+    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(r.state.clone());
+    let mut rx = r.state.runtime.bus().subscribe_raw();
+    let (fixture_url, hits, fixture_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response(&"d".repeat(64), "unsafe-device"),
+    ))
+    .await;
+    let original_token = "e".repeat(64);
+    let peer = seed_peer(&r, "http://127.0.0.1:9101", &original_token, "tid-3").await;
+    let authority = fixture_url.trim_start_matches("http://");
+    let unsafe_urls = vec![
+        format!("{fixture_url}/?next=x"),
+        format!("{fixture_url}/#fragment"),
+        format!("http://user:pass@{authority}"),
+        "http://".to_owned(),
+        "http:///path".to_owned(),
+        format!("{fixture_url}/ "),
+        format!("{fixture_url}/\u{0001}"),
+        "ftp://127.0.0.1:1".to_owned(),
+        "not-a-url".to_owned(),
+    ];
+    let rows_before = r.registry.list().await.expect("list");
+
+    for base_url in unsafe_urls {
+        let post = post_host(
+            router.clone(),
+            json!({
+                "display_name": "Unsafe",
+                "base_url": base_url,
+                "pairing_code": "code"
+            }),
+        )
+        .await;
+        assert_api_error(
+            post,
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            &format!("POST must reject base_url {base_url}"),
+        )
+        .await;
+        let patch = patch_peer(
+            router.clone(),
+            &peer.host_id,
+            json!({ "base_url": base_url, "pairing_code": "code" }),
+        )
+        .await;
+        assert_api_error(
+            patch,
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            &format!("PATCH must reject base_url {base_url}"),
+        )
+        .await;
+    }
+
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no unsafe base_url may cause an outbound request"
+    );
+    assert_eq!(
+        r.registry.list().await.expect("list"),
+        rows_before,
+        "no unsafe base_url may add or change a row"
+    );
+    assert!(
+        host_events(&mut rx, Duration::from_millis(250))
+            .await
+            .is_empty()
+    );
+    fixture_task.abort();
+}
+
+#[tokio::test]
+async fn dual_and_blank_credentials_are_rejected_without_outbound_requests_or_mutation() {
+    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(r.state.clone());
+    let mut rx = r.state.runtime.bus().subscribe_raw();
+    let (fixture_url, hits, fixture_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response(&"f".repeat(64), "credential-device"),
+    ))
+    .await;
+    let original_token = "g".repeat(64);
+    let peer = seed_peer(&r, "http://127.0.0.1:9101", &original_token, "tid-4").await;
+    let rows_before = r.registry.list().await.expect("list");
+    let cases = vec![
+        json!({
+            "display_name": "Dual",
+            "base_url": fixture_url,
+            "pairing_code": "code",
+            "token": "h".repeat(64)
+        }),
+        json!({
+            "display_name": "Blank token",
+            "base_url": fixture_url,
+            "token": "   "
+        }),
+        json!({
+            "display_name": "Empty pairing code",
+            "base_url": fixture_url,
+            "pairing_code": ""
+        }),
+        json!({
+            "display_name": "Whitespace pairing code",
+            "base_url": fixture_url,
+            "pairing_code": " \t "
+        }),
+    ];
+
+    for body in cases {
+        let post = post_host(router.clone(), body.clone()).await;
+        assert_api_error(
+            post,
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "POST with dual or blank credentials must fail",
+        )
+        .await;
+        let patch = patch_peer(router.clone(), &peer.host_id, body).await;
+        assert_api_error(
+            patch,
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "PATCH with dual or blank credentials must fail",
+        )
+        .await;
+    }
+
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "invalid credentials must never be redeemed"
+    );
+    assert_eq!(r.registry.list().await.expect("list"), rows_before);
+    assert!(
+        host_events(&mut rx, Duration::from_millis(250))
+            .await
+            .is_empty()
+    );
+    fixture_task.abort();
+}
+
+#[tokio::test]
+async fn patch_unknown_host_with_pairing_code_returns_not_found_before_any_outbound_request() {
+    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(r.state.clone());
+    let (fixture_url, hits, fixture_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response(&"i".repeat(64), "unknown-device"),
+    ))
+    .await;
+    let rows_before = r.registry.list().await.expect("list");
+
+    for body in [
+        json!({ "pairing_code": "code" }),
+        json!({ "base_url": fixture_url, "pairing_code": "code" }),
+    ] {
+        let response = patch_peer(router.clone(), "unknown-host", body).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["code"], json!("not_found"));
+    }
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an unknown host must never be redeemed"
+    );
+    assert_eq!(r.registry.list().await.expect("list"), rows_before);
+    fixture_task.abort();
+}
+
+#[tokio::test]
+async fn patch_pairing_redirect_and_timeout_fail_generically_without_leaking_or_mutating() {
+    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let router = build_router(r.state.clone());
+    let mut rx = r.state.runtime.bus().subscribe_raw();
+    let original_token = "j".repeat(64);
+    let peer = seed_peer(&r, "http://127.0.0.1:9101", &original_token, "tid-5").await;
+    let rows_before = r.registry.list().await.expect("list");
+    let secrets_before = r.secrets.snapshot();
+
+    // A redirect target would hand out a valid token if the client followed it.
+    let (target_url, target_hits, target_task) = spawn_pairing_fixture(FixtureReply::Token(
+        fixture_pair_response(&"k".repeat(64), "target-device"),
+    ))
+    .await;
+    let location = format!("{target_url}/api/auth/pair");
+    let (origin_url, origin_hits, origin_task) =
+        spawn_pairing_fixture(FixtureReply::Redirect(location.clone())).await;
+    let response = patch_peer(
+        router.clone(),
+        &peer.host_id,
+        json!({ "base_url": origin_url, "pairing_code": "code" }),
+    )
+    .await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a 302 must be a generic 400"
+    );
+    assert_eq!(body["code"], json!("validation_failed"));
+    let text = body.to_string();
+    assert!(!text.contains(&target_url), "redirect target must not leak");
+    assert!(!text.contains(&location), "redirect location must not leak");
+    assert!(!text.contains("302"), "redirect status must not leak");
+    assert_eq!(
+        target_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the redirect target must receive no request"
+    );
+    assert!(
+        origin_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the origin pairing endpoint must be contacted"
+    );
+    assert_eq!(r.registry.list().await.expect("list"), rows_before);
+    assert_eq!(r.secrets.snapshot(), secrets_before);
+    assert!(
+        host_events(&mut rx, Duration::from_millis(200))
+            .await
+            .is_empty()
+    );
+
+    // A peer that never answers must fail generically within a bounded wait.
+    let (hang_url, _, hang_task) = spawn_pairing_fixture(FixtureReply::Hang).await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(15),
+        patch_peer(
+            router,
+            &peer.host_id,
+            json!({ "base_url": hang_url, "pairing_code": "code" }),
+        ),
+    )
+    .await
+    .expect("pairing redemption must use a bounded timeout");
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a timeout must be a generic 400"
+    );
+    assert_eq!(body["code"], json!("validation_failed"));
+    assert_eq!(r.registry.list().await.expect("list"), rows_before);
+    assert_eq!(r.secrets.snapshot(), secrets_before);
+    assert!(
+        host_events(&mut rx, Duration::from_millis(200))
+            .await
+            .is_empty()
+    );
+    target_task.abort();
+    origin_task.abort();
+    hang_task.abort();
+}
+
+fn with_cookie(mut req: Request<Body>, token: &str) -> Request<Body> {
+    req.headers_mut().insert(
+        "cookie",
+        HeaderValue::from_str(&format!("braid_session={token}")).expect("cookie header"),
+    );
+    req
+}
+
+// AC-020: peer credentials are a Bearer-only POST with a no-store response; GET and a CSRF-valid
+// Cookie POST must never disclose the stored token.
+#[tokio::test]
+async fn host_credentials_are_post_only_bearer_only_and_never_cached() {
+    let r = new_rig(HostKind::LocalEmbedded, Vec::new(), None).await;
+    let token = "b".repeat(64);
+    let peer = seed_peer(&r, "http://127.0.0.1:9201", &token, "tid-credentials").await;
+    let router = build_router(r.state.clone());
+    let path = format!("/api/hosts/{}/credentials", peer.host_id);
+
+    let get = http(
+        router.clone(),
+        with_bearer(request("GET", &path), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        get.status(),
+        StatusCode::METHOD_NOT_ALLOWED,
+        "GET /credentials must be refused with 405"
+    );
+
+    let (cookie, _) = r
+        .tokens
+        .issue_device_token("browser")
+        .await
+        .expect("session token");
+    let mut cookie_post = request("POST", &path);
+    cookie_post
+        .headers_mut()
+        .insert("host", HeaderValue::from_static("127.0.0.1:9999"));
+    cookie_post
+        .headers_mut()
+        .insert("origin", HeaderValue::from_static("http://127.0.0.1:9999"));
+    cookie_post
+        .headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    let refused = http(router.clone(), with_cookie(cookie_post, &cookie)).await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "a Cookie POST must never read peer credentials"
+    );
+    let refused_body = body_json(refused).await;
+    assert!(
+        !refused_body.to_string().contains(&token),
+        "a refused credential read must not leak the token"
+    );
+
+    let allowed = http(router, with_bearer(request("POST", &path), MEMORY_TOKEN)).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(
+        allowed
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "credential responses must never be cached"
+    );
+    let credentials: RemoteHostCredentialsResponse =
+        serde_json::from_value(body_json(allowed).await).expect("credentials");
+    assert_eq!(credentials.token, token);
 }

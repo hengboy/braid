@@ -1435,6 +1435,56 @@ fn update_remote_host_request_optional_fields_default_to_null() {
 }
 
 #[test]
+fn update_remote_host_request_carries_pairing_code_and_token_on_the_wire() {
+    let request: UpdateRemoteHostRequest = serde_json::from_value(json!({
+        "display_name": "Renamed",
+        "base_url": "http://127.0.0.1:9102",
+        "pairing_code": "0123456789abcdef0123",
+        "token": "explicit-token",
+        "future_field": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&request).unwrap();
+    assert_eq!(value["display_name"], json!("Renamed"));
+    assert_eq!(value["base_url"], json!("http://127.0.0.1:9102"));
+    assert!(
+        value.get("pairing_code").is_some(),
+        "pairing_code must be a declared optional field on the wire"
+    );
+    assert_eq!(value["pairing_code"], json!("0123456789abcdef0123"));
+    assert!(
+        value.get("token").is_some(),
+        "token must be a declared optional field on the wire"
+    );
+    assert_eq!(value["token"], json!("explicit-token"));
+    assert!(value.get("future_field").is_none());
+}
+
+#[test]
+fn update_remote_host_request_legacy_json_defaults_new_credentials_to_null() {
+    let legacy: UpdateRemoteHostRequest = serde_json::from_value(json!({
+        "display_name": "Legacy",
+        "enabled": false,
+        "future_field": 1
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(value["display_name"], json!("Legacy"));
+    assert_eq!(value["enabled"], json!(false));
+    assert!(
+        value.get("pairing_code").is_some(),
+        "legacy JSON must round-trip with an explicit null pairing_code"
+    );
+    assert_eq!(value["pairing_code"], json!(null));
+    assert!(
+        value.get("token").is_some(),
+        "legacy JSON must round-trip with an explicit null token"
+    );
+    assert_eq!(value["token"], json!(null));
+    assert!(value.get("future_field").is_none());
+}
+
+#[test]
 fn remote_host_credentials_response_round_trips_token_and_ignores_extras() {
     let creds: RemoteHostCredentialsResponse = serde_json::from_value(json!({
         "host_id": "rh-1",
