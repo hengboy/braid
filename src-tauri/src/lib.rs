@@ -117,6 +117,32 @@ pub enum ExitAction {
     Allow,
 }
 
+/// The two ways an operator can leave the desktop shell.
+///
+/// Window close and application exit share one guard: both must stop a host that is still
+/// working, and closing the window makes the shell emit the application exit right afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitEvent {
+    /// The window's close button, menu item or native close shortcut was used.
+    CloseRequested,
+    /// The application is about to exit, typically after its last window closed.
+    ExitRequested,
+}
+
+impl ExitEvent {
+    /// Operator-facing question shown when this event meets a busy host.
+    fn confirmation_question(self) -> &'static str {
+        match self {
+            Self::CloseRequested => {
+                "A turn or terminal session is still running. Close Braid and stop it?"
+            }
+            Self::ExitRequested => {
+                "A turn or terminal session is still running. Quit Braid and stop it?"
+            }
+        }
+    }
+}
+
 /// Origins the embedded server accepts, including the Vite dev servers in debug builds.
 pub fn allowed_origins() -> Vec<String> {
     let mut origins: Vec<String> = TAURI_ORIGINS
@@ -171,6 +197,45 @@ pub async fn handle_exit_request(
     action
 }
 
+/// Apply a window-close or application-exit event, asking `confirm` before stopping busy work.
+///
+/// A host with no active turn and no live terminal shuts down without prompting. A busy host asks
+/// the operator once per attempt: a declined prompt keeps the host serving, so a later attempt
+/// prompts again. `confirm` is injected so tests can script the answer without a native dialog.
+///
+/// The confirmation is remembered through the shutdown itself, so the `ExitRequested` event that
+/// follows a confirmed window close passes through without prompting a second time.
+pub async fn handle_exit_event<F>(
+    handle: &LocalHostHandle,
+    event: ExitEvent,
+    has_active_turn: bool,
+    confirm: &F,
+) -> ExitAction
+where
+    F: Fn() -> bool + ?Sized,
+{
+    if handle.runtime_is_shutdown() {
+        return ExitAction::Allow;
+    }
+    let busy = has_active_turn || handle.has_running_pty().await;
+    tracing::debug!(?event, busy, "desktop exit requested");
+    if busy && !confirm() {
+        return ExitAction::Block;
+    }
+    handle.shutdown().await;
+    ExitAction::Allow
+}
+
+/// Ask the operator to confirm leaving while a turn or terminal session is still running.
+fn confirm_busy_exit(event: ExitEvent) -> bool {
+    rfd::MessageDialog::new()
+        .set_title("Braid is still working")
+        .set_description(event.confirmation_question())
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
 /// Shutdown signal and worker thread of one embedded host.
 struct HostService {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -185,6 +250,8 @@ struct StartedHost {
     origins: Vec<String>,
     storage: Storage,
     pty: Arc<PtyManager>,
+    allowed_project_roots: Vec<PathBuf>,
+    data_dir: PathBuf,
 }
 
 /// Handle to the embedded local host started for this process.
@@ -196,6 +263,8 @@ pub struct LocalHostHandle {
     storage: Storage,
     pty: Arc<PtyManager>,
     secret_store: Arc<dyn SecretStore>,
+    allowed_project_roots: Vec<PathBuf>,
+    data_dir: PathBuf,
     runtime_shutdown: AtomicBool,
     service: Mutex<Option<HostService>>,
 }
@@ -226,6 +295,14 @@ impl LocalHostHandle {
     /// The store is never used for the ephemeral desktop session token, which stays in memory.
     pub fn secret_store(&self) -> Arc<dyn SecretStore> {
         Arc::clone(&self.secret_store)
+    }
+
+    /// Project roots and data directory that bound native editor launches.
+    ///
+    /// The native editor command resolves a requested path against this sandbox, so the webview
+    /// can only hand the host paths it would also be allowed to browse and register.
+    pub fn editor_sandbox(&self) -> (Vec<PathBuf>, PathBuf) {
+        (self.allowed_project_roots.clone(), self.data_dir.clone())
     }
 
     /// Whether the turn runtime has been shut down.
@@ -361,6 +438,8 @@ pub fn start_local_host_with_secret_store(
             storage: started.storage,
             pty: started.pty,
             secret_store,
+            allowed_project_roots: started.allowed_project_roots,
+            data_dir: started.data_dir,
             runtime_shutdown: AtomicBool::new(false),
             service: Mutex::new(Some(HostService {
                 shutdown: Some(shutdown_tx),
@@ -598,7 +677,7 @@ async fn start_host(
             trust_store_path,
             max_attachment_bytes,
             host_registry: Some(host_registry),
-            allowed_project_roots,
+            allowed_project_roots: allowed_project_roots.clone(),
             data_dir: data_dir.clone(),
             supports_sdk_bridge,
             lightweight_generation_timeout,
@@ -622,6 +701,8 @@ async fn start_host(
         origins,
         storage,
         pty: pty.clone(),
+        allowed_project_roots,
+        data_dir,
     };
     Ok((started, server, runtime_handle, pty, watcher, bridge))
 }
@@ -690,6 +771,24 @@ pub fn run() {
             commands::window_control,
             commands::update_tray_badge
         ])
+        .on_window_event(|window, event| {
+            let tauri::WindowEvent::CloseRequested { api, .. } = event else {
+                return;
+            };
+            let Some(handle) = window.app_handle().try_state::<LocalHostHandle>() else {
+                return;
+            };
+            let has_active_turn = tauri::async_runtime::block_on(handle.has_active_turn());
+            let action = tauri::async_runtime::block_on(handle_exit_event(
+                &handle,
+                ExitEvent::CloseRequested,
+                has_active_turn,
+                &|| confirm_busy_exit(ExitEvent::CloseRequested),
+            ));
+            if action == ExitAction::Block {
+                api.prevent_close();
+            }
+        })
         .build(tauri::generate_context!())
         .expect("failed to build the Braid desktop shell")
         .run(|app_handle, event| match event {
@@ -697,13 +796,17 @@ pub fn run() {
                 let Some(handle) = app_handle.try_state::<LocalHostHandle>() else {
                     return;
                 };
+                // A programmatic exit carries an exit code and already is an operator decision.
+                if code.is_some() {
+                    tauri::async_runtime::block_on(handle.shutdown());
+                    return;
+                }
                 let has_active_turn = tauri::async_runtime::block_on(handle.has_active_turn());
-                // A programmatic exit carries an exit code and counts as user confirmation.
-                let confirmed = code.is_some();
-                let action = tauri::async_runtime::block_on(handle_exit_request(
+                let action = tauri::async_runtime::block_on(handle_exit_event(
                     &handle,
+                    ExitEvent::ExitRequested,
                     has_active_turn,
-                    confirmed,
+                    &|| confirm_busy_exit(ExitEvent::ExitRequested),
                 ));
                 if action == ExitAction::Block {
                     api.prevent_exit();

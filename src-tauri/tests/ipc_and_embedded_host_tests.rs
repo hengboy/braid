@@ -1,5 +1,6 @@
 //! End-to-end checks for the desktop shell's embedded host, configuration and native helpers.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,8 +8,8 @@ use std::time::{Duration, Instant};
 use braid_core::HostConfig;
 use braid_core::ports::SecretStore;
 use braid_desktop_lib::{
-    ExitAction, LocalHostEndpoint, commands, decide_exit_request, handle_exit_request, logging,
-    secret, start_local_host, start_local_host_with_secret_store,
+    ExitAction, ExitEvent, LocalHostEndpoint, commands, decide_exit_request, handle_exit_event,
+    handle_exit_request, logging, secret, start_local_host, start_local_host_with_secret_store,
 };
 use braid_protocol::host::HostKind;
 use futures_util::{SinkExt, StreamExt};
@@ -134,6 +135,131 @@ fn command_helpers_are_invocable_without_a_webview() {
     assert_eq!(commands::tray_badge_text(Some(3)).as_deref(), Some("3"));
 
     assert!(commands::open_in_editor("   ", None).is_err());
+}
+
+struct EditorFixture {
+    _root: tempfile::TempDir,
+    allowed_root: PathBuf,
+    data_dir: PathBuf,
+    directory: PathBuf,
+    file: PathBuf,
+}
+
+fn editor_fixture() -> EditorFixture {
+    let root = tempfile::tempdir().expect("isolated allowed project root");
+    let data_dir = root.path().join("data");
+    let directory = root.path().join("project");
+    std::fs::create_dir_all(&data_dir).expect("isolated data dir");
+    std::fs::create_dir_all(&directory).expect("project directory");
+    let file = directory.join("notes.txt");
+    std::fs::write(&file, "notes\n").expect("project file");
+    EditorFixture {
+        allowed_root: std::fs::canonicalize(root.path()).expect("canonical allowed root"),
+        data_dir: std::fs::canonicalize(&data_dir).expect("canonical data dir"),
+        directory: std::fs::canonicalize(&directory).expect("canonical project directory"),
+        file: std::fs::canonicalize(&file).expect("canonical project file"),
+        _root: root,
+    }
+}
+
+#[test]
+fn editor_launch_spec_rejects_unapproved_editors_and_unsafe_paths() {
+    let fixture = editor_fixture();
+    let roots = [fixture.allowed_root.clone()];
+    let valid = fixture.directory.to_string_lossy().into_owned();
+
+    // The helper only builds a spec: rejecting a request cannot have spawned a process.
+    for editor in ["/bin/sh", "powershell", "code --eval"] {
+        assert!(
+            commands::editor_launch_spec(&valid, Some(editor), &roots, &fixture.data_dir).is_err(),
+            "unapproved editor {editor:?} must be rejected before any process launch"
+        );
+    }
+
+    let outside = tempfile::tempdir().expect("path outside the allowed root");
+    let missing = fixture.directory.join("missing.txt");
+    let unsafe_paths = [
+        "-flag".to_owned(),
+        "file:///etc/passwd".to_owned(),
+        "&calc.exe".to_owned(),
+        outside.path().to_string_lossy().into_owned(),
+        fixture.data_dir.to_string_lossy().into_owned(),
+        missing.to_string_lossy().into_owned(),
+    ];
+    for path in &unsafe_paths {
+        assert!(
+            commands::editor_launch_spec(path, None, &roots, &fixture.data_dir).is_err(),
+            "unsafe path {path:?} must be rejected before any process launch"
+        );
+    }
+}
+
+#[test]
+fn editor_launch_spec_builds_shell_free_platform_command() {
+    let fixture = editor_fixture();
+    let roots = [fixture.allowed_root.clone()];
+
+    for target in [&fixture.directory, &fixture.file] {
+        let canonical = target.to_string_lossy().into_owned();
+        for editor in [None, Some("vscode"), Some("cursor"), Some("zed")] {
+            let label = format!("{} with {editor:?}", target.display());
+            let spec = commands::editor_launch_spec(&canonical, editor, &roots, &fixture.data_dir)
+                .unwrap_or_else(|error| panic!("{label} must be accepted: {error}"));
+            assert!(spec.non_blocking, "{label} must use non-blocking spawn()");
+            assert_ne!(spec.program, "cmd", "{label} must never use cmd /C");
+            let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+            assert!(
+                !args.iter().any(|arg| *arg == "/C"),
+                "{label} must never use cmd /C"
+            );
+            assert_eq!(
+                args.last().copied(),
+                Some(canonical.as_str()),
+                "{label} must pass the canonical path"
+            );
+
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(spec.program, "open", "{label}");
+                if let Some(editor) = editor {
+                    assert_eq!(args.len(), 4, "{label}: {args:?}");
+                    assert_eq!(args[0], "-a", "{label}: {args:?}");
+                    assert_eq!(args[2], "--", "{label}: {args:?}");
+                    let app = args[1].to_ascii_lowercase();
+                    let expected = match editor {
+                        "vscode" => "visual studio code",
+                        "cursor" => "cursor",
+                        "zed" => "zed",
+                        other => panic!("unexpected allowlisted editor {other}"),
+                    };
+                    assert_eq!(app, expected, "{label}: {args:?}");
+                } else {
+                    assert_eq!(args, vec!["--", canonical.as_str()], "{label}");
+                }
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                if editor.is_none() {
+                    assert_eq!(spec.program, "explorer.exe", "{label}");
+                    assert_eq!(args, vec![canonical.as_str()], "{label}");
+                } else {
+                    assert_ne!(spec.program.to_ascii_lowercase(), "cmd", "{label}");
+                    assert_eq!(args, vec!["--", canonical.as_str()], "{label}");
+                }
+            }
+
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                if editor.is_none() {
+                    assert_eq!(spec.program, "xdg-open", "{label}");
+                    assert_eq!(args, vec![canonical.as_str()], "{label}");
+                } else {
+                    assert_eq!(args, vec!["--", canonical.as_str()], "{label}");
+                }
+            }
+        }
+    }
 }
 
 // --- AC-012 boundary 1: absent config uses defaults and keeps HostKind::LocalEmbedded. ---
@@ -303,6 +429,92 @@ fn debug_build_allows_vite_origins_and_config_declares_dev_url() {
     );
 }
 
+/// Return the whitespace-separated values of one CSP directive, or an empty slice when absent.
+fn csp_tokens<'a>(csp: &'a str, directive: &str) -> Vec<&'a str> {
+    csp.split(';')
+        .map(str::trim)
+        .find(|entry| entry.split_whitespace().next() == Some(directive))
+        .map(|entry| entry.split_whitespace().skip(1).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn production_csp_is_strict_and_allows_required_desktop_sources() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = std::fs::read_to_string(manifest.join("tauri.conf.json")).expect("tauri.conf.json");
+    let conf: serde_json::Value = serde_json::from_str(&raw).expect("valid tauri config JSON");
+    let configured = &conf["app"]["security"]["csp"];
+    let csp = configured.as_str().unwrap_or_else(|| {
+        panic!("app.security.csp must be a non-null string, got {configured:?}")
+    });
+    assert!(!csp.trim().is_empty(), "production CSP must not be empty");
+
+    let default_src = csp_tokens(csp, "default-src");
+    assert!(
+        default_src.contains(&"'self'"),
+        "default-src must permit 'self': {csp}"
+    );
+
+    let script_src = csp_tokens(csp, "script-src");
+    assert!(
+        script_src.contains(&"'self'"),
+        "script-src must permit 'self': {csp}"
+    );
+    assert!(
+        !script_src
+            .iter()
+            .any(|token| token.contains("unsafe-inline") || token.contains("unsafe-eval")),
+        "script-src must not allow unsafe-inline or unsafe-eval: {csp}"
+    );
+
+    assert!(
+        csp_tokens(csp, "object-src").contains(&"'none'"),
+        "object-src must be 'none': {csp}"
+    );
+    assert!(
+        csp_tokens(csp, "base-uri").contains(&"'none'"),
+        "base-uri must be 'none': {csp}"
+    );
+
+    let connect_src = csp_tokens(csp, "connect-src");
+    for source in [
+        "'self'",
+        "ipc:",
+        "http://ipc.localhost",
+        "http:",
+        "https:",
+        "ws:",
+        "wss:",
+    ] {
+        assert!(
+            connect_src.contains(&source),
+            "connect-src must permit {source}: {csp}"
+        );
+    }
+
+    let img_src = csp_tokens(csp, "img-src");
+    for source in ["'self'", "data:", "blob:"] {
+        assert!(
+            img_src.contains(&source),
+            "img-src must permit {source}: {csp}"
+        );
+    }
+    let font_src = csp_tokens(csp, "font-src");
+    for source in ["'self'", "data:"] {
+        assert!(
+            font_src.contains(&source),
+            "font-src must permit {source}: {csp}"
+        );
+    }
+    let style_src = csp_tokens(csp, "style-src");
+    for source in ["'self'", "'unsafe-inline'"] {
+        assert!(
+            style_src.contains(&source),
+            "style-src must permit {source}: {csp}"
+        );
+    }
+}
+
 // --- AC-012 boundary 6: active-turn exit guard and observable runtime shutdown. ---
 
 #[tokio::test]
@@ -358,6 +570,209 @@ async fn exit_guard_blocks_unconfirmed_active_exit_and_shuts_down_when_allowed()
     );
 }
 
+// Busy-exit confirmation shared by window close and application exit. The dialog decision is
+// injected as a predicate so no native prompt is shown and each prompt can be counted.
+fn scripted_confirm<'a>(prompts: &'a Cell<usize>, answers: &'a [bool]) -> impl Fn() -> bool + 'a {
+    move || {
+        let index = prompts.get().min(answers.len().saturating_sub(1));
+        prompts.set(prompts.get() + 1);
+        answers.get(index).copied().unwrap_or(false)
+    }
+}
+
+#[tokio::test]
+async fn busy_window_close_cancel_blocks_exit_and_prompts_again_on_retry() {
+    let home = isolated_braid_home();
+    let handle = start_local_host(home.path().to_path_buf()).expect("host for a busy close");
+    let endpoint = handle.endpoint();
+    let prompts = Cell::new(0);
+    let confirm = scripted_confirm(&prompts, &[false, false]);
+
+    assert_eq!(
+        handle_exit_event(&handle, ExitEvent::CloseRequested, true, &confirm).await,
+        ExitAction::Block,
+        "an unconfirmed busy window close must be cancelled"
+    );
+    assert_eq!(prompts.get(), 1, "the first busy close must prompt once");
+    assert!(
+        !handle.runtime_is_shutdown(),
+        "a cancelled close must keep the runtime alive"
+    );
+    assert!(
+        get_health(&endpoint).await.contains("200 OK"),
+        "a cancelled close must keep the host serving"
+    );
+
+    assert_eq!(
+        handle_exit_event(&handle, ExitEvent::CloseRequested, true, &confirm).await,
+        ExitAction::Block,
+        "a retried busy close must still be cancelled"
+    );
+    assert_eq!(
+        prompts.get(),
+        2,
+        "a cancelled attempt must prompt again on retry"
+    );
+    assert!(
+        get_health(&endpoint).await.contains("200 OK"),
+        "a second cancelled close must still leave the host serving"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn busy_direct_exit_request_cancel_blocks_exit_and_prompts_again_on_retry() {
+    let home = isolated_braid_home();
+    let handle = start_local_host(home.path().to_path_buf()).expect("host for a busy exit");
+    let endpoint = handle.endpoint();
+    let prompts = Cell::new(0);
+    let confirm = scripted_confirm(&prompts, &[false, false]);
+
+    assert_eq!(
+        handle_exit_event(&handle, ExitEvent::ExitRequested, true, &confirm).await,
+        ExitAction::Block,
+        "an unconfirmed direct exit request must be cancelled"
+    );
+    assert_eq!(prompts.get(), 1, "the first busy exit must prompt once");
+    assert!(!handle.runtime_is_shutdown());
+    assert!(
+        get_health(&endpoint).await.contains("200 OK"),
+        "a cancelled direct exit must keep the host serving"
+    );
+
+    assert_eq!(
+        handle_exit_event(&handle, ExitEvent::ExitRequested, true, &confirm).await,
+        ExitAction::Block,
+        "a retried direct exit must still be cancelled"
+    );
+    assert_eq!(
+        prompts.get(),
+        2,
+        "a cancelled direct exit must prompt again on retry"
+    );
+    assert!(get_health(&endpoint).await.contains("200 OK"));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn confirmed_busy_close_shuts_down_once_and_chained_exit_request_does_not_reprompt() {
+    let home = isolated_braid_home();
+    let handle = start_local_host(home.path().to_path_buf()).expect("host for a confirmed close");
+    let endpoint = handle.endpoint();
+    let addr = endpoint.http_url.trim_start_matches("http://").to_owned();
+    let prompts = Cell::new(0);
+    let confirm = scripted_confirm(&prompts, &[true]);
+
+    assert_eq!(
+        handle_exit_event(&handle, ExitEvent::CloseRequested, true, &confirm).await,
+        ExitAction::Allow,
+        "a confirmed busy close must shut the host down"
+    );
+    assert_eq!(
+        prompts.get(),
+        1,
+        "a confirmed busy close prompts exactly once"
+    );
+    assert!(
+        handle.runtime_is_shutdown(),
+        "a confirmed close must shut the runtime and PTYs down"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(addr.as_str()).await.is_err(),
+        "a confirmed close must release the listener"
+    );
+
+    assert_eq!(
+        handle_exit_event(&handle, ExitEvent::ExitRequested, true, &confirm).await,
+        ExitAction::Allow,
+        "the ensuing ExitRequested must pass after a confirmed close"
+    );
+    assert_eq!(
+        prompts.get(),
+        1,
+        "the chained ExitRequested must not prompt again"
+    );
+    assert!(handle.runtime_is_shutdown());
+    assert!(
+        tokio::net::TcpStream::connect(addr.as_str()).await.is_err(),
+        "the chained event must leave the listener released"
+    );
+}
+
+#[tokio::test]
+async fn confirmed_direct_exit_request_prompts_once_and_shuts_down_cleanly() {
+    let home = isolated_braid_home();
+    let handle = start_local_host(home.path().to_path_buf()).expect("host for a confirmed exit");
+    let endpoint = handle.endpoint();
+    let addr = endpoint.http_url.trim_start_matches("http://").to_owned();
+    let prompts = Cell::new(0);
+    let confirm = scripted_confirm(&prompts, &[true]);
+
+    assert_eq!(
+        handle_exit_event(&handle, ExitEvent::ExitRequested, true, &confirm).await,
+        ExitAction::Allow,
+        "a confirmed direct exit must shut the host down"
+    );
+    assert_eq!(
+        prompts.get(),
+        1,
+        "a confirmed direct exit prompts exactly once"
+    );
+    assert!(handle.runtime_is_shutdown());
+    assert!(
+        tokio::net::TcpStream::connect(addr.as_str()).await.is_err(),
+        "a confirmed direct exit must release the listener"
+    );
+}
+
+#[tokio::test]
+async fn idle_close_and_exit_skip_prompting_and_shut_down_cleanly() {
+    let close_home = isolated_braid_home();
+    let close = start_local_host(close_home.path().to_path_buf()).expect("host for an idle close");
+    let exit_home = isolated_braid_home();
+    let exit = start_local_host(exit_home.path().to_path_buf()).expect("host for an idle exit");
+    let close_addr = close
+        .endpoint()
+        .http_url
+        .trim_start_matches("http://")
+        .to_owned();
+    let exit_addr = exit
+        .endpoint()
+        .http_url
+        .trim_start_matches("http://")
+        .to_owned();
+    let prompts = Cell::new(0);
+    // A `false` answer would block either request if the helper prompted while idle.
+    let confirm = scripted_confirm(&prompts, &[false, false]);
+
+    assert_eq!(
+        handle_exit_event(&close, ExitEvent::CloseRequested, false, &confirm).await,
+        ExitAction::Allow,
+        "an idle close must be allowed"
+    );
+    assert_eq!(
+        handle_exit_event(&exit, ExitEvent::ExitRequested, false, &confirm).await,
+        ExitAction::Allow,
+        "an idle direct exit must be allowed"
+    );
+    assert_eq!(
+        prompts.get(),
+        0,
+        "an idle close or exit must never invoke the confirmation dialog"
+    );
+    assert!(close.runtime_is_shutdown() && exit.runtime_is_shutdown());
+    assert!(
+        tokio::net::TcpStream::connect(close_addr.as_str())
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::net::TcpStream::connect(exit_addr.as_str())
+            .await
+            .is_err()
+    );
+}
+
 // --- AC-012 boundary 7: tray badge/tooltip mapping for zero, small and large counts. ---
 
 #[test]
@@ -386,9 +801,29 @@ fn rotating_logs_are_created_and_redact_credentials_but_keep_uuids() {
     let home = isolated_braid_home();
     let log_file = logging::init_for_data_dir(home.path()).expect("rotate log init");
     assert!(log_file.starts_with(home.path().join("logs")));
+    let log_name = log_file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    assert!(
+        log_name.starts_with("braid.log."),
+        "the daily log name must start with braid.log., got {log_name}"
+    );
+    let date_suffix = log_name.strip_prefix("braid.log.").unwrap_or_default();
     assert_eq!(
-        log_file.extension().and_then(|ext| ext.to_str()),
-        Some("log")
+        date_suffix.len(),
+        10,
+        "the daily log must carry a YYYY-MM-DD suffix, got {log_name}"
+    );
+    assert!(
+        date_suffix.bytes().enumerate().all(|(index, byte)| {
+            if index == 4 || index == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        }),
+        "the daily log suffix must be a calendar date, got {log_name}"
     );
     assert!(
         log_file.exists(),
@@ -451,6 +886,119 @@ fn rotating_logs_are_created_and_redact_credentials_but_keep_uuids() {
         "the Basic scheme label must stay readable: {redacted}"
     );
     assert!(redacted.contains("braid.v1"), "protocol name must survive");
+}
+
+// AC-006 boundary: startup creates today's daily log and prunes the oldest files first so at most
+// seven `braid.log*` files remain, including the active one.
+#[test]
+fn startup_log_pruning_keeps_today_and_at_most_seven_daily_files() {
+    let home = isolated_braid_home();
+    let logs = home.path().join("logs");
+    std::fs::create_dir_all(&logs).expect("create isolated log directory");
+    let seeded: Vec<String> = (1..=9)
+        .map(|day| format!("braid.log.2020-01-{day:02}"))
+        .collect();
+    for name in &seeded {
+        std::fs::write(logs.join(name), format!("historical {name}\n"))
+            .unwrap_or_else(|error| panic!("seed {name}: {error}"));
+    }
+
+    let active = logging::init_for_data_dir(home.path()).expect("rotate log init");
+    let active_name = active
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let suffix = active_name.strip_prefix("braid.log.").unwrap_or_default();
+    assert_eq!(
+        suffix.len(),
+        10,
+        "init must return today's active daily log named braid.log.<YYYY-MM-DD>, got {active_name}"
+    );
+    assert!(
+        suffix.bytes().enumerate().all(|(index, byte)| {
+            if index == 4 || index == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        }),
+        "the active log suffix must be a calendar date, got {active_name}"
+    );
+    assert!(
+        logs.join(&active_name).exists(),
+        "today's active file must be created and preserved: {active_name}"
+    );
+    assert!(
+        !seeded.contains(&active_name),
+        "the active file must be today's, not a historical fixture"
+    );
+
+    let mut present: Vec<String> = std::fs::read_dir(&logs)
+        .expect("read log directory")
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            name.starts_with("braid.log").then_some(name)
+        })
+        .collect();
+    present.sort();
+    assert!(
+        present.len() <= 7,
+        "at most seven braid.log files including today's active file, got {present:?}"
+    );
+    assert!(
+        present.contains(&active_name),
+        "today's active file must survive pruning: {present:?}"
+    );
+    for pruned in &seeded[..3] {
+        assert!(
+            !logs.join(pruned).exists(),
+            "the oldest historical file {pruned} must be pruned first: {present:?}"
+        );
+    }
+    for kept in &seeded[3..] {
+        assert!(
+            logs.join(kept).exists(),
+            "newer historical file {kept} must be kept: {present:?}"
+        );
+    }
+}
+
+// AC-006: an unterminated credential line must reach the file, redacted, when the writer drops.
+#[test]
+fn redacting_writer_flushes_an_unterminated_line_on_drop() {
+    use std::io::Write;
+
+    let home = isolated_braid_home();
+    let log_path = home.path().join("drop-flush.log");
+    let secret = "DROP_FLUSH_SENSITIVE_VALUE";
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .expect("open drop-flush log");
+        let mut writer = logging::RedactingWriter::for_file(file);
+        // Deliberately no trailing newline: the line stays buffered until flush or drop.
+        writer
+            .write_all(format!("token={secret}").as_bytes())
+            .expect("write residual credential line");
+    }
+
+    let on_disk = std::fs::read_to_string(&log_path).expect("read drop-flush log");
+    assert!(
+        !on_disk.is_empty(),
+        "dropping the writer must flush the residual line; on-disk content: {on_disk:?}"
+    );
+    assert!(
+        !on_disk.contains(secret),
+        "the flushed line must not leak the credential; on-disk content: {on_disk:?}"
+    );
+    assert!(
+        on_disk.contains("[redacted]"),
+        "the flushed line must carry the redaction mask; on-disk content: {on_disk:?}"
+    );
 }
 
 async fn get_health(endpoint: &LocalHostEndpoint) -> String {
@@ -788,6 +1336,16 @@ async fn embedded_host_wires_federation_sandbox_diagnostics_and_capabilities() {
 #[tokio::test]
 async fn desktop_l4_wiring_and_pty_aware_exit_guard() {
     let home = isolated_braid_home();
+    let project_root = isolated_braid_home();
+    let allowed_root = std::fs::canonicalize(project_root.path()).expect("canonical project root");
+    std::fs::write(
+        HostConfig::path_in(home.path()),
+        format!(
+            "allowed_project_roots = [\"{}\"]\n",
+            allowed_root.to_string_lossy()
+        ),
+    )
+    .expect("write isolated home config");
     let handle = start_local_host(home.path().to_path_buf()).expect("embedded host starts");
     let capabilities = handle.descriptor().capabilities;
     assert!(capabilities.supports_pty, "desktop host must enable PTY");
@@ -809,7 +1367,7 @@ async fn desktop_l4_wiring_and_pty_aware_exit_guard() {
         Some(
             serde_json::json!({
                 "name": "desktop-wiring",
-                "root_path": home.path().to_string_lossy(),
+                "root_path": project_root.path().to_string_lossy(),
                 "default_branch": "main",
             })
             .to_string(),
@@ -948,6 +1506,15 @@ async fn embedded_host_bridges_watcher_to_thread_stream_and_stops_on_shutdown() 
     );
 
     let home = isolated_braid_home();
+    let allowed_root = std::fs::canonicalize(repo.path()).expect("canonical project root");
+    std::fs::write(
+        HostConfig::path_in(home.path()),
+        format!(
+            "allowed_project_roots = [\"{}\"]\n",
+            allowed_root.to_string_lossy()
+        ),
+    )
+    .expect("write isolated home config");
     let store: Arc<dyn SecretStore> = Arc::new(secret::mock_store().expect("mock store"));
     let handle = start_local_host_with_secret_store(home.path().to_path_buf(), store)
         .expect("embedded host starts");

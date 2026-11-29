@@ -172,6 +172,14 @@ impl LineState {
             }
         }
 
+        // An `auth.` subprotocol value is a token, so neither the environment-style `_token`
+        // suffix rule nor the shape checks may leave it readable.
+        if let Some(value) = core.strip_prefix("auth.")
+            && !value.is_empty()
+        {
+            return format!("{prefix}auth.{REDACTED}{suffix}");
+        }
+
         // A bare credential key such as the key side of a spaced TOML assignment.
         if suffix.is_empty() && is_credential_name(core) {
             self.pending_key = true;
@@ -187,11 +195,6 @@ impl LineState {
         }
         if is_secret_like(core) {
             return format!("{prefix}{REDACTED}{suffix}");
-        }
-        if let Some(value) = core.strip_prefix("auth.")
-            && !value.is_empty()
-        {
-            return format!("{prefix}auth.{REDACTED}{suffix}");
         }
         word
     }

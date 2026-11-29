@@ -90,7 +90,8 @@ fn read_config(data_dir: &Path) -> Result<String, CoreError> {
 ///
 /// Files directly under the log directory whose names start with `braid.log` are read newest
 /// first, each contributing only the bytes still missing from the size budget, and a missing log
-/// directory yields empty text.
+/// directory yields empty text. The retained tail of each file is then joined oldest first, so the
+/// bundle reads chronologically while the newest bytes always survive the cap.
 fn read_log_tail(data_dir: &Path) -> Result<String, CoreError> {
     let logs_dir = data_dir.join(LOG_DIR_NAME);
     let entries = match fs::read_dir(&logs_dir) {
@@ -119,25 +120,31 @@ fn read_log_tail(data_dir: &Path) -> Result<String, CoreError> {
     // Rotated names carry a date suffix, so the file name orders them oldest first.
     paths.sort();
 
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    // Spend the budget from the newest file backwards, recording how much of each file it keeps.
+    let mut retained: Vec<(PathBuf, usize)> = Vec::with_capacity(paths.len());
     let mut remaining = LOG_TAIL_LIMIT;
     for path in paths.iter().rev() {
         if remaining == 0 {
             break;
         }
-        let Ok(bytes) = read_file_end(path, remaining) else {
+        let Ok(metadata) = fs::metadata(path) else {
             continue;
         };
-        if bytes.is_empty() {
+        let len = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+        if len == 0 {
             continue;
         }
-        remaining -= bytes.len();
-        chunks.push(bytes);
+        let take = len.min(remaining);
+        remaining -= take;
+        retained.push((path.clone(), take));
     }
 
     let mut raw = Vec::new();
-    for chunk in chunks {
-        raw.extend_from_slice(&chunk);
+    for (path, take) in retained.into_iter().rev() {
+        let Ok(bytes) = read_file_end(&path, take) else {
+            continue;
+        };
+        raw.extend_from_slice(&bytes);
     }
     let text = String::from_utf8_lossy(&raw);
     Ok(bounded_tail(&redact(&text)))

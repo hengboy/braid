@@ -832,3 +832,72 @@ async fn host_registry_update_rejects_unsafe_base_urls_without_mutating_the_row(
         assert_eq!(secrets.tokens(), vec!["safe-secret-token"]);
     }
 }
+
+// AC-006 boundary: the diagnostics tail orders retained log bytes oldest first, keeps the newest
+// marker intact, stays within 256 KiB and never carries raw credentials.
+#[tokio::test]
+async fn diagnostics_log_tail_is_chronological_bounded_and_redacted() {
+    use braid_core::diagnostics::collect;
+    use braid_protocol::host::HostDescriptor;
+
+    const TAIL_LIMIT: usize = 256 * 1024;
+    let dir = tempfile::tempdir().expect("temporary data dir");
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).expect("create logs directory");
+
+    let filler = "routine event entry without credentials\n";
+    let older_secret = "OLDER_SECRET_VALUE_0123456789abcdef0123456789abcdef";
+    let newer_secret = "NEWER_SECRET_VALUE_fedcba9876543210fedcba9876543210";
+    let older = format!(
+        "{}{}OLDER_CHRONOLOGY_MARKER\npassword={older_secret}\n",
+        filler.repeat(5_200),
+        "\n"
+    );
+    let newer = format!(
+        "token={newer_secret}\n{}NEWEST_TAIL_MARKER\n",
+        filler.repeat(2_600)
+    );
+    std::fs::write(logs.join("braid.log.2026-11-28"), &older).expect("write older log");
+    std::fs::write(logs.join("braid.log.2026-11-29"), &newer).expect("write newer log");
+    assert!(
+        older.len() + newer.len() > TAIL_LIMIT,
+        "fixture must exceed the diagnostics tail cap"
+    );
+
+    let storage = open_registry_storage(dir.path()).await;
+    let started_at_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_millis(),
+    )
+    .unwrap_or_default();
+    let bundle = collect(
+        dir.path(),
+        HostDescriptor::default(),
+        &storage,
+        started_at_ms,
+    )
+    .await
+    .expect("collect diagnostics");
+    let tail = &bundle.log_tail;
+    assert!(
+        tail.len() <= TAIL_LIMIT,
+        "log_tail must stay within 256 KiB, got {} bytes",
+        tail.len()
+    );
+    let older_at = tail.find("OLDER_CHRONOLOGY_MARKER");
+    let newer_at = tail.find("NEWEST_TAIL_MARKER");
+    assert!(
+        older_at.is_some() && newer_at.is_some() && older_at < newer_at,
+        "older retained bytes must precede newer bytes (positions {older_at:?} and {newer_at:?})"
+    );
+    assert!(
+        tail.trim_end().ends_with("NEWEST_TAIL_MARKER"),
+        "the newest tail marker must remain intact"
+    );
+    assert!(
+        !tail.contains(older_secret) && !tail.contains(newer_secret),
+        "log_tail must not leak either raw credential"
+    );
+}
