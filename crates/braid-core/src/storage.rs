@@ -643,6 +643,21 @@ impl Storage {
         rows.iter().map(thread_from_row).collect()
     }
 
+    /// List the most recently updated threads across every project, newest first.
+    ///
+    /// The bound is caller-supplied and read exactly as given, so the route exposing this listing
+    /// owns the request limit. Ties fall back to the identifier to keep the order stable.
+    pub async fn list_recent_threads(&self, limit: i64) -> Result<Vec<Thread>, CoreError> {
+        let sql = format!(
+            "SELECT {THREAD_COLUMNS} FROM proj_threads ORDER BY updated_at DESC, thread_id \
+             LIMIT ?"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(limit))
+            .await?;
+        rows.iter().map(thread_from_row).collect()
+    }
+
     /// Thread identifiers bound to one workspace, in the same order as the durable thread list.
     pub async fn list_thread_ids_by_workspace(
         &self,

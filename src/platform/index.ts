@@ -5,6 +5,10 @@ export type {
   LocalHostEndpoint,
   Platform,
   PlatformMode,
+  TrayAction,
+  TrayHostEntry,
+  TrayMenuModel,
+  TrayThreadEntry,
   WindowControlAction,
 } from "./types";
 

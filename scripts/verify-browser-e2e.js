@@ -579,6 +579,24 @@ async function waitForTrayBadge(page, predicate, description, timeout) {
   fail(`Timed out waiting for tray badge: ${description}`);
 }
 
+/** Reads the last tray menu model the injected Tauri bridge recorded. */
+async function trayMenu(page) {
+  return page.evaluate(() => {
+    const calls = window.__trayMenuCalls ?? [];
+    return calls.length === 0 ? undefined : calls[calls.length - 1];
+  });
+}
+
+async function waitForTrayMenu(page, predicate, description, timeout) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const model = await trayMenu(page);
+    if (predicate(model)) return model;
+    await delay(100);
+  }
+  fail(`Timed out waiting for tray menu: ${description}`);
+}
+
 /**
  * Measures one `approval_respond` round trip at the raw WebSocket frame
  * boundary of the page's own origin.
@@ -1166,11 +1184,29 @@ async function runDesktopBridgeProfile({
     await context.addInitScript(
       ({ endpoint }) => {
         window.__trayCalls = [];
+        window.__trayMenuCalls = [];
+        window.__eventCallbacks = new Map();
+        window.__eventListeners = new Map();
+        let nextCallbackId = 1;
+        let nextEventId = 1;
         window.__TAURI_INTERNALS__ = {
+          transformCallback: (callback, once) => {
+            const id = nextCallbackId;
+            nextCallbackId += 1;
+            window.__eventCallbacks.set(id, { callback, once });
+            return id;
+          },
+          unregisterCallback: (id) => {
+            window.__eventCallbacks.delete(id);
+          },
           invoke: async (command, args) => {
             if (command === "get_local_host_endpoint") return endpoint;
             if (command === "update_tray_badge") {
               window.__trayCalls.push(args?.count ?? null);
+              return null;
+            }
+            if (command === "update_tray_menu") {
+              window.__trayMenuCalls.push(args?.model);
               return null;
             }
             if (command === "pick_directory") return null;
@@ -1180,7 +1216,25 @@ async function runDesktopBridgeProfile({
             ) {
               return null;
             }
+            if (command === "plugin:event|listen") {
+              const eventId = nextEventId;
+              nextEventId += 1;
+              window.__eventListeners.set(eventId, {
+                event: args?.event,
+                handler: args?.handler,
+              });
+              return eventId;
+            }
+            if (command === "plugin:event|unlisten") {
+              window.__eventListeners.delete(args?.eventId);
+              return null;
+            }
             throw new Error(`unexpected desktop command: ${command}`);
+          },
+        };
+        window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+          unregisterListener: (_event, eventId) => {
+            window.__eventListeners.delete(eventId);
           },
         };
       },
@@ -1334,6 +1388,37 @@ async function runDesktopBridgeProfile({
       "pending approval counted",
       LONG_TIMEOUT,
     );
+    const menu = await waitForTrayMenu(
+      page,
+      (model) =>
+        model?.totalPendingApprovals === badge &&
+        Array.isArray(model?.hosts) &&
+        model.hosts.length === 3 &&
+        model.hosts.filter(
+          (host) => host.active === true && host.displayName === "Remote One",
+        ).length === 1 &&
+        Array.isArray(model?.recentThreads),
+      "published menu matches the pending badge",
+      LONG_TIMEOUT,
+    );
+    check(
+      menu.totalPendingApprovals === badge,
+      `Tray menu count ${menu.totalPendingApprovals} differs from badge ${badge}.`,
+    );
+    check(
+      Array.isArray(menu.hosts) && menu.hosts.length === 3,
+      `Tray menu expected 3 host rows, got ${JSON.stringify(menu.hosts)}.`,
+    );
+    check(
+      menu.hosts.filter(
+        (host) => host.active === true && host.displayName === "Remote One",
+      ).length === 1,
+      `Tray menu expected one active Remote One row, got ${JSON.stringify(menu.hosts)}.`,
+    );
+    check(
+      Array.isArray(menu.recentThreads),
+      "Tray menu recentThreads is not an array.",
+    );
     await screenshot(page, screenshotDir, "d3-cross-host-approval-inbox");
     await inboxRow.getByRole("button", { name: /^Approve / }).click();
     await inbox
@@ -1345,10 +1430,20 @@ async function runDesktopBridgeProfile({
       "tray cleared after approval",
       LONG_TIMEOUT,
     );
+    const clearedMenu = await waitForTrayMenu(
+      page,
+      (model) => model?.totalPendingApprovals === 0,
+      "menu count cleared after approval",
+      LONG_TIMEOUT,
+    );
+    check(
+      clearedMenu.totalPendingApprovals === 0,
+      `Tray menu did not clear to zero: ${clearedMenu.totalPendingApprovals}.`,
+    );
     setCodexMode("fast");
     await screenshot(page, screenshotDir, "d4-tray-cleared");
     console.log(
-      `PASS desktop-cross-host-approval-inbox-and-tray-badge-${badge}`,
+      `PASS desktop-cross-host-approval-inbox-and-tray-badge-${badge}-menu-${menu.totalPendingApprovals}`,
     );
 
     // ---------------------------------------------------------- outage and restart

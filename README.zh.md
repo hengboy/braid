@@ -136,8 +136,8 @@ WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，�
 - `braid-core` 只依赖线协议 crate：不依赖适配器、不依赖传输层、不依赖桌面外壳。
 - `braid-adapters` 可以调用 `braid-core` 的 Ports，但从不打开数据库。
 - `braid-server` 可以读取核心 API，但不持有自己的持久状态。
-- `src-tauri` 只保留四组 IPC（端点、目录与编辑器、窗口控制、托盘徽标）；业务逻辑留在 HTTP 与
-  WebSocket 接口之后，因此对等宿主管理不增加原生命令。
+- `src-tauri` 只保留四组 IPC（端点、目录与编辑器、窗口控制、托盘徽标与状态菜单）；业务逻辑留在
+  HTTP 与 WebSocket 接口之后，因此对等宿主管理不增加原生命令。
 - `packages/client-runtime` 按宿主 id 保持互相隔离的状态，不导入 React 与任何 Tauri 包，也绝不把
   宿主令牌写入浏览器存储。
 
@@ -166,9 +166,9 @@ Braid 按载荷形态而不是按方便程度划分通道。控制流量小、�
 | 通道 | 协议 | 方向 | 承载 |
 | --- | --- | --- | --- |
 | `/ws/rpc` | WebSocket 上的 JSON-RPC 2.0 | 双向 | 命令、线程与宿主级订阅、已提交与瞬时事件 |
-| `/api/*` | HTTP/JSON | 请求/响应 | 身份、配对、设备管理、读投影、对等宿主注册表、目录列举、诊断、pull request、提交消息、blob 字节 |
+| `/api/*` | HTTP/JSON | 请求/响应 | 身份、配对、设备管理、读投影、最近会话读取、对等宿主注册表、目录列举、诊断、pull request、提交消息、blob 字节 |
 | 静态资源 | HTTP | 请求/响应 | 构建产物工作台（`dist/`）或编译进二进制的副本 |
-| Tauri IPC | `invoke` | WebView → 外壳 | 端点、目录与编辑器、窗口控制、托盘徽标 |
+| Tauri IPC | `invoke` | WebView → 外壳 | 端点、目录与编辑器、窗口控制、托盘徽标与状态菜单 |
 
 只有 `/api/health` 与 `/api/auth/pair` 不需要认证；其余 `/api` 路由与 `/ws/rpc` 都需要有效凭据：
 内存宿主令牌、已配对设备令牌或同源会话 Cookie。所有路由都启用响应压缩，并限制请求体为 16 MiB。
@@ -365,8 +365,9 @@ Vite 开发服务器，因此必须在调试版 `cargo run` 旁边同时运行 `
 `build.frontendDist` 指向的 `../dist`，因此 `cargo tauri build` 之前先执行 `pnpm build`。它会在
 随机的回环端口上启动同一套内嵌服务端，生成仅存在于本进程内存、从不落盘的令牌，注册基于系统
 钥匙串的密钥存储（`keyring-core`：Apple Keychain、Windows Credential Manager、Linux keyutils），
-拥有对等宿主注册表，并把聚合后的待决审批数量同步到托盘角标。自动化测试使用内存 mock 存储，
-因此不会触发钥匙串授权弹窗。
+拥有对等宿主注册表，并把聚合后的待决审批数量同步到托盘角标。关闭主窗口只会隐藏它而不会退出，因此内嵌
+宿主、运行中的轮次与活动终端继续工作；状态菜单中的 **Open Braid**、Dock 图标与应用重新打开都会显示、
+取消最小化并聚焦同一窗口。自动化测试使用内存 mock 存储，因此不会触发钥匙串授权弹窗。
 
 ```bash
 # 调试：两个终端都必需
@@ -377,6 +378,25 @@ cargo run --manifest-path src-tauri/Cargo.toml   # 终端 2：调试版外壳
 pnpm build
 cargo tauri build                                # 需要 Tauri CLI
 ```
+
+### 托盘状态菜单
+
+托盘图标承载一个状态菜单，它由工作台发布的有界、不含凭据的模型构建；窗口隐藏时其原生条目依然可用。
+
+- **宿主标题**显示当前活动宿主；**Open Braid** 显示、取消最小化并聚焦窗口。
+- **Approvals** 显示跨宿主的待决总数与每个宿主的数量；**Open Inbox** 在不切换宿主的前提下打开聚合
+  收件箱。
+- **Hosts** 用勾选标记当前活动宿主，凭据兑换失败的对等宿主保持列出但不可选，并提供 **Add Remote
+  Host…**。
+- **Recent Threads** 至多列出活动宿主各项目中的八个会话，通过追加式
+  `GET /api/recent-threads?limit=<n>` 路由读取（默认 8，钳制在 `1..=20`）。早于该路由的对等宿主显示
+  空分区，而不是报错。
+- **Settings…**、**About Braid**（原生对话框，显示应用版本、协议版本与宿主身份）与 **Quit Braid**，
+  后者复用忙碌确认，并在退出前关闭内嵌宿主。
+
+工作台至多发布 12 个宿主与 8 个最近会话，标签截断到 60 个字符，仅在签名变化时发布，因此内容未变的菜单
+不会重建，并把选中的条目通过双命令托盘 IPC 组（`update_tray_badge`、`update_tray_menu`）或
+`braid://tray-action` 事件回传。原生外壳只接收标签、id 与计数，绝不接收端点或凭据。
 
 ## 数据目录
 

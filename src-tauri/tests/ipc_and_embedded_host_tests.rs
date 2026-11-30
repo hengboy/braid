@@ -7,8 +7,13 @@ use std::time::{Duration, Instant};
 
 use braid_core::HostConfig;
 use braid_core::ports::SecretStore;
+use braid_desktop_lib::tray::{
+    MAX_TRAY_HOSTS, MAX_TRAY_LABEL_CHARS, MAX_TRAY_THREADS, MenuEntry, TrayAction, TrayHost,
+    TrayMenuState, TrayThread, about_text, action_for_menu_id, action_reveals_window,
+    menu_signature, menu_spec,
+};
 use braid_desktop_lib::{
-    ExitAction, ExitEvent, LocalHostEndpoint, commands, decide_exit_request, handle_exit_event,
+    ExitAction, LocalHostEndpoint, commands, decide_exit_request, handle_exit_event,
     handle_exit_request, logging, secret, start_local_host, start_local_host_with_secret_store,
 };
 use braid_protocol::host::HostKind;
@@ -567,8 +572,8 @@ async fn exit_guard_blocks_unconfirmed_active_exit_and_shuts_down_when_allowed()
     );
 }
 
-// Busy-exit confirmation shared by window close and application exit. The dialog decision is
-// injected as a predicate so no native prompt is shown and each prompt can be counted.
+// The busy-exit confirmation is injected as a predicate so no native prompt is shown and each
+// prompt can be counted. Window close no longer exits, so only the application exit guard uses it.
 fn scripted_confirm<'a>(prompts: &'a Cell<usize>, answers: &'a [bool]) -> impl Fn() -> bool + 'a {
     move || {
         let index = prompts.get().min(answers.len().saturating_sub(1));
@@ -578,47 +583,7 @@ fn scripted_confirm<'a>(prompts: &'a Cell<usize>, answers: &'a [bool]) -> impl F
 }
 
 #[tokio::test]
-async fn busy_window_close_cancel_blocks_exit_and_prompts_again_on_retry() {
-    let home = isolated_braid_home();
-    let handle = start_local_host(home.path().to_path_buf()).expect("host for a busy close");
-    let endpoint = handle.endpoint();
-    let prompts = Cell::new(0);
-    let confirm = scripted_confirm(&prompts, &[false, false]);
-
-    assert_eq!(
-        handle_exit_event(&handle, ExitEvent::CloseRequested, true, &confirm).await,
-        ExitAction::Block,
-        "an unconfirmed busy window close must be cancelled"
-    );
-    assert_eq!(prompts.get(), 1, "the first busy close must prompt once");
-    assert!(
-        !handle.runtime_is_shutdown(),
-        "a cancelled close must keep the runtime alive"
-    );
-    assert!(
-        get_health(&endpoint).await.contains("200 OK"),
-        "a cancelled close must keep the host serving"
-    );
-
-    assert_eq!(
-        handle_exit_event(&handle, ExitEvent::CloseRequested, true, &confirm).await,
-        ExitAction::Block,
-        "a retried busy close must still be cancelled"
-    );
-    assert_eq!(
-        prompts.get(),
-        2,
-        "a cancelled attempt must prompt again on retry"
-    );
-    assert!(
-        get_health(&endpoint).await.contains("200 OK"),
-        "a second cancelled close must still leave the host serving"
-    );
-    handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn busy_direct_exit_request_cancel_blocks_exit_and_prompts_again_on_retry() {
+async fn declined_busy_application_exit_blocks_and_prompts_again_on_retry() {
     let home = isolated_braid_home();
     let handle = start_local_host(home.path().to_path_buf()).expect("host for a busy exit");
     let endpoint = handle.endpoint();
@@ -626,78 +591,33 @@ async fn busy_direct_exit_request_cancel_blocks_exit_and_prompts_again_on_retry(
     let confirm = scripted_confirm(&prompts, &[false, false]);
 
     assert_eq!(
-        handle_exit_event(&handle, ExitEvent::ExitRequested, true, &confirm).await,
+        handle_exit_event(&handle, true, &confirm).await,
         ExitAction::Block,
-        "an unconfirmed direct exit request must be cancelled"
+        "an unconfirmed busy application exit must be cancelled"
     );
     assert_eq!(prompts.get(), 1, "the first busy exit must prompt once");
     assert!(!handle.runtime_is_shutdown());
     assert!(
         get_health(&endpoint).await.contains("200 OK"),
-        "a cancelled direct exit must keep the host serving"
+        "a declined busy exit must keep the host serving"
     );
 
     assert_eq!(
-        handle_exit_event(&handle, ExitEvent::ExitRequested, true, &confirm).await,
+        handle_exit_event(&handle, true, &confirm).await,
         ExitAction::Block,
-        "a retried direct exit must still be cancelled"
+        "a retried busy exit must still be cancelled"
     );
     assert_eq!(
         prompts.get(),
         2,
-        "a cancelled direct exit must prompt again on retry"
+        "a declined exit must prompt again on retry"
     );
     assert!(get_health(&endpoint).await.contains("200 OK"));
     handle.shutdown().await;
 }
 
 #[tokio::test]
-async fn confirmed_busy_close_shuts_down_once_and_chained_exit_request_does_not_reprompt() {
-    let home = isolated_braid_home();
-    let handle = start_local_host(home.path().to_path_buf()).expect("host for a confirmed close");
-    let endpoint = handle.endpoint();
-    let addr = endpoint.http_url.trim_start_matches("http://").to_owned();
-    let prompts = Cell::new(0);
-    let confirm = scripted_confirm(&prompts, &[true]);
-
-    assert_eq!(
-        handle_exit_event(&handle, ExitEvent::CloseRequested, true, &confirm).await,
-        ExitAction::Allow,
-        "a confirmed busy close must shut the host down"
-    );
-    assert_eq!(
-        prompts.get(),
-        1,
-        "a confirmed busy close prompts exactly once"
-    );
-    assert!(
-        handle.runtime_is_shutdown(),
-        "a confirmed close must shut the runtime and PTYs down"
-    );
-    assert!(
-        tokio::net::TcpStream::connect(addr.as_str()).await.is_err(),
-        "a confirmed close must release the listener"
-    );
-
-    assert_eq!(
-        handle_exit_event(&handle, ExitEvent::ExitRequested, true, &confirm).await,
-        ExitAction::Allow,
-        "the ensuing ExitRequested must pass after a confirmed close"
-    );
-    assert_eq!(
-        prompts.get(),
-        1,
-        "the chained ExitRequested must not prompt again"
-    );
-    assert!(handle.runtime_is_shutdown());
-    assert!(
-        tokio::net::TcpStream::connect(addr.as_str()).await.is_err(),
-        "the chained event must leave the listener released"
-    );
-}
-
-#[tokio::test]
-async fn confirmed_direct_exit_request_prompts_once_and_shuts_down_cleanly() {
+async fn confirmed_busy_exit_shuts_down_once_and_repeated_request_does_not_reprompt() {
     let home = isolated_braid_home();
     let handle = start_local_host(home.path().to_path_buf()).expect("host for a confirmed exit");
     let endpoint = handle.endpoint();
@@ -706,68 +626,56 @@ async fn confirmed_direct_exit_request_prompts_once_and_shuts_down_cleanly() {
     let confirm = scripted_confirm(&prompts, &[true]);
 
     assert_eq!(
-        handle_exit_event(&handle, ExitEvent::ExitRequested, true, &confirm).await,
+        handle_exit_event(&handle, true, &confirm).await,
         ExitAction::Allow,
-        "a confirmed direct exit must shut the host down"
+        "a confirmed busy exit must shut the host down"
     );
     assert_eq!(
         prompts.get(),
         1,
-        "a confirmed direct exit prompts exactly once"
+        "a confirmed busy exit prompts exactly once"
     );
     assert!(handle.runtime_is_shutdown());
     assert!(
         tokio::net::TcpStream::connect(addr.as_str()).await.is_err(),
-        "a confirmed direct exit must release the listener"
+        "a confirmed busy exit must release the listener"
     );
+
+    assert_eq!(
+        handle_exit_event(&handle, true, &confirm).await,
+        ExitAction::Allow,
+        "a repeated request after shutdown must pass without another prompt"
+    );
+    assert_eq!(prompts.get(), 1, "a shutdown host must not prompt again");
+    assert!(handle.runtime_is_shutdown());
+    assert!(tokio::net::TcpStream::connect(addr.as_str()).await.is_err());
 }
 
 #[tokio::test]
-async fn idle_close_and_exit_skip_prompting_and_shut_down_cleanly() {
-    let close_home = isolated_braid_home();
-    let close = start_local_host(close_home.path().to_path_buf()).expect("host for an idle close");
-    let exit_home = isolated_braid_home();
-    let exit = start_local_host(exit_home.path().to_path_buf()).expect("host for an idle exit");
-    let close_addr = close
-        .endpoint()
-        .http_url
-        .trim_start_matches("http://")
-        .to_owned();
-    let exit_addr = exit
+async fn idle_exit_skips_prompting_and_shuts_down_cleanly() {
+    let home = isolated_braid_home();
+    let handle = start_local_host(home.path().to_path_buf()).expect("host for an idle exit");
+    let addr = handle
         .endpoint()
         .http_url
         .trim_start_matches("http://")
         .to_owned();
     let prompts = Cell::new(0);
-    // A `false` answer would block either request if the helper prompted while idle.
+    // A `false` answer would block the exit if the helper prompted while idle.
     let confirm = scripted_confirm(&prompts, &[false, false]);
 
     assert_eq!(
-        handle_exit_event(&close, ExitEvent::CloseRequested, false, &confirm).await,
+        handle_exit_event(&handle, false, &confirm).await,
         ExitAction::Allow,
-        "an idle close must be allowed"
-    );
-    assert_eq!(
-        handle_exit_event(&exit, ExitEvent::ExitRequested, false, &confirm).await,
-        ExitAction::Allow,
-        "an idle direct exit must be allowed"
+        "an idle exit must be allowed"
     );
     assert_eq!(
         prompts.get(),
         0,
-        "an idle close or exit must never invoke the confirmation dialog"
+        "an idle exit must never invoke the confirmation dialog"
     );
-    assert!(close.runtime_is_shutdown() && exit.runtime_is_shutdown());
-    assert!(
-        tokio::net::TcpStream::connect(close_addr.as_str())
-            .await
-            .is_err()
-    );
-    assert!(
-        tokio::net::TcpStream::connect(exit_addr.as_str())
-            .await
-            .is_err()
-    );
+    assert!(handle.runtime_is_shutdown());
+    assert!(tokio::net::TcpStream::connect(addr.as_str()).await.is_err());
 }
 
 // --- AC-012 boundary 7: tray badge/tooltip mapping for zero, small and large counts. ---
@@ -1625,4 +1533,541 @@ async fn embedded_host_bridges_watcher_to_thread_stream_and_stops_on_shutdown() 
         late_events, 0,
         "host shutdown must abort the watcher bridge so no later events arrive"
     );
+}
+
+// --- Native status-menu model: bounded state, exact menu structure and safe action ids. ---
+
+fn menu_item(entry: &MenuEntry) -> Option<(&str, &str, bool)> {
+    match entry {
+        MenuEntry::Item { id, label, enabled } => Some((id.as_str(), label.as_str(), *enabled)),
+        _ => None,
+    }
+}
+
+fn menu_check(entry: &MenuEntry) -> Option<(&str, &str, bool, bool)> {
+    match entry {
+        MenuEntry::Check {
+            id,
+            label,
+            enabled,
+            checked,
+        } => Some((id.as_str(), label.as_str(), *enabled, *checked)),
+        _ => None,
+    }
+}
+
+fn menu_submenu(entry: &MenuEntry) -> Option<(&str, &[MenuEntry])> {
+    match entry {
+        MenuEntry::Submenu { label, entries, .. } => Some((label.as_str(), entries)),
+        _ => None,
+    }
+}
+
+fn menu_label(entry: &MenuEntry) -> String {
+    match entry {
+        MenuEntry::Item { label, .. } | MenuEntry::Check { label, .. } => format!("item:{label}"),
+        MenuEntry::Submenu { label, .. } => format!("submenu:{label}"),
+        MenuEntry::Separator => "separator".to_owned(),
+    }
+}
+
+#[test]
+fn tray_menu_model_clamps_hosts_threads_and_truncates_labels() {
+    let long = "x".repeat(200);
+    let host_values: Vec<serde_json::Value> = (0..15)
+        .map(|index| {
+            serde_json::json!({
+                "hostId": format!("host-{index}"),
+                "displayName": format!("{long}-host-{index}"),
+                "active": index == 0,
+                "enabled": true,
+                "pendingApprovals": index,
+            })
+        })
+        .collect();
+    let thread_values: Vec<serde_json::Value> = (0..10)
+        .map(|index| {
+            serde_json::json!({
+                "hostId": "host-0",
+                "projectId": format!("project-{index}"),
+                "threadId": format!("thread-{index}"),
+                "title": if index == 0 { long.clone() } else { format!("title-{index}") },
+                "projectName": format!("name-{index}"),
+            })
+        })
+        .collect();
+    let raw = serde_json::json!({
+        "totalPendingApprovals": 42,
+        "hosts": host_values,
+        "recentThreads": thread_values,
+        "sessionToken": "credential-that-must-be-ignored",
+    });
+
+    // A session token is an unexpected field: successful parsing proves it is ignored.
+    let state: TrayMenuState = serde_json::from_value(raw).expect("unknown fields are ignored");
+    let bounded = state.bounded();
+
+    assert_eq!(bounded.hosts.len(), MAX_TRAY_HOSTS);
+    assert_eq!(bounded.recent_threads.len(), MAX_TRAY_THREADS);
+    assert_eq!(
+        bounded.total_pending_approvals, 42,
+        "unrelated fields stay unchanged"
+    );
+
+    for host in &bounded.hosts {
+        assert!(
+            host.display_name.chars().count() <= MAX_TRAY_LABEL_CHARS,
+            "host label exceeds {MAX_TRAY_LABEL_CHARS} scalars: {:?}",
+            host.display_name
+        );
+    }
+    for thread in &bounded.recent_threads {
+        assert!(
+            thread.title.chars().count() <= MAX_TRAY_LABEL_CHARS,
+            "thread title exceeds {MAX_TRAY_LABEL_CHARS} scalars: {:?}",
+            thread.title
+        );
+        assert!(
+            thread.project_name.chars().count() <= MAX_TRAY_LABEL_CHARS,
+            "project label exceeds {MAX_TRAY_LABEL_CHARS} scalars: {:?}",
+            thread.project_name
+        );
+    }
+
+    assert!(
+        bounded.hosts[0].display_name.ends_with('…'),
+        "an overlong host label is truncated with the ellipsis"
+    );
+    let long_title = &bounded.recent_threads[0].title;
+    assert_eq!(
+        long_title.chars().count(),
+        MAX_TRAY_LABEL_CHARS,
+        "a 200-scalar title is clamped to exactly the label budget"
+    );
+    assert!(
+        long_title.ends_with('…'),
+        "a truncated title ends with the ellipsis, got {long_title:?}"
+    );
+    assert_eq!(
+        long_title
+            .chars()
+            .take(MAX_TRAY_LABEL_CHARS - 1)
+            .collect::<String>(),
+        long.chars()
+            .take(MAX_TRAY_LABEL_CHARS - 1)
+            .collect::<String>(),
+        "truncation keeps the first 59 scalars"
+    );
+}
+
+#[test]
+fn tray_menu_spec_names_every_v1_action_and_host_count() {
+    let state = TrayMenuState {
+        total_pending_approvals: 2,
+        hosts: vec![
+            TrayHost {
+                host_id: "macbook".to_owned(),
+                display_name: "MacBook".to_owned(),
+                active: true,
+                enabled: true,
+                pending_approvals: 1,
+            },
+            TrayHost {
+                host_id: "studio".to_owned(),
+                display_name: "Studio".to_owned(),
+                active: false,
+                enabled: true,
+                pending_approvals: 1,
+            },
+            TrayHost {
+                host_id: "legacy".to_owned(),
+                display_name: "Legacy".to_owned(),
+                active: false,
+                enabled: false,
+                pending_approvals: 0,
+            },
+        ],
+        recent_threads: vec![
+            TrayThread {
+                host_id: "macbook".to_owned(),
+                project_id: "project-1".to_owned(),
+                thread_id: "thread-1".to_owned(),
+                title: "Fix the tray menu".to_owned(),
+                project_name: "Braid".to_owned(),
+            },
+            TrayThread {
+                host_id: "studio".to_owned(),
+                project_id: "project-2".to_owned(),
+                thread_id: "thread-2".to_owned(),
+                title: "Review the pull request".to_owned(),
+                project_name: "API".to_owned(),
+            },
+        ],
+    };
+
+    let spec = menu_spec(&state);
+    assert_eq!(
+        spec.header, "MacBook",
+        "the active host names the menu header"
+    );
+    let top_level: Vec<String> = spec.entries.iter().map(menu_label).collect();
+    assert_eq!(
+        top_level,
+        vec![
+            "item:MacBook",
+            "item:Open Braid",
+            "submenu:Approvals (2)",
+            "submenu:Hosts",
+            "submenu:Recent Threads",
+            "item:Settings…",
+            "item:About Braid",
+            "separator",
+            "item:Quit Braid",
+        ],
+        "the v1 menu keeps its exact order and labels"
+    );
+
+    let (id, _, enabled) = menu_item(&spec.entries[0]).expect("header item");
+    assert_eq!(id, "header");
+    assert!(!enabled, "the header item is informational and disabled");
+    let (id, label, enabled) = menu_item(&spec.entries[1]).expect("open item");
+    assert_eq!(id, "open");
+    assert_eq!(label, "Open Braid");
+    assert!(enabled);
+
+    let (_, approvals) = menu_submenu(&spec.entries[2]).expect("approvals submenu");
+    assert_eq!(approvals.len(), 5, "inbox, separator and one row per host");
+    let (id, label, enabled) = menu_item(&approvals[0]).expect("open inbox item");
+    assert_eq!(id, "approvals:inbox");
+    assert_eq!(label, "Open Inbox");
+    assert!(enabled, "inbox is enabled while approvals are pending");
+    assert!(matches!(&approvals[1], MenuEntry::Separator));
+    let (id, label, enabled) = menu_item(&approvals[2]).expect("macbook approval row");
+    assert_eq!(id, "approvals:host:macbook");
+    assert_eq!(label, "MacBook (1)");
+    assert!(enabled);
+    let (id, label, enabled) = menu_item(&approvals[3]).expect("studio approval row");
+    assert_eq!(id, "approvals:host:studio");
+    assert_eq!(label, "Studio (1)");
+    assert!(enabled);
+    let (id, label, enabled) = menu_item(&approvals[4]).expect("legacy approval row");
+    assert_eq!(id, "approvals:host:legacy");
+    assert_eq!(label, "Legacy (0)");
+    assert!(
+        !enabled,
+        "a disabled peer's approval row cannot be selected"
+    );
+
+    let (_, hosts) = menu_submenu(&spec.entries[3]).expect("hosts submenu");
+    assert_eq!(
+        hosts.len(),
+        5,
+        "three host checks, a separator and Add Remote Host"
+    );
+    let (id, label, enabled, checked) = menu_check(&hosts[0]).expect("macbook check");
+    assert_eq!(id, "host:macbook");
+    assert_eq!(label, "MacBook");
+    assert!(enabled);
+    assert!(checked, "the active host carries the check mark");
+    let (id, label, enabled, checked) = menu_check(&hosts[1]).expect("studio check");
+    assert_eq!(id, "host:studio");
+    assert_eq!(label, "Studio");
+    assert!(enabled);
+    assert!(!checked);
+    let (id, label, enabled, checked) = menu_check(&hosts[2]).expect("legacy check");
+    assert_eq!(id, "host:legacy");
+    assert_eq!(label, "Legacy");
+    assert!(!enabled, "a failed peer is not selectable");
+    assert!(!checked);
+    assert!(matches!(&hosts[3], MenuEntry::Separator));
+    let (id, label, enabled) = menu_item(&hosts[4]).expect("add remote host item");
+    assert_eq!(id, "hosts:add");
+    assert_eq!(label, "Add Remote Host…");
+    assert!(enabled);
+
+    let (_, threads) = menu_submenu(&spec.entries[4]).expect("recent threads submenu");
+    assert_eq!(threads.len(), 2, "every recent thread gets its own row");
+    let (id, label, _) = menu_item(&threads[0]).expect("first thread row");
+    assert_eq!(id, "thread:macbook:project-1:thread-1");
+    assert_eq!(label, "Braid — Fix the tray menu");
+    let (id, label, _) = menu_item(&threads[1]).expect("second thread row");
+    assert_eq!(id, "thread:studio:project-2:thread-2");
+    assert_eq!(label, "API — Review the pull request");
+
+    let (id, label, _) = menu_item(&spec.entries[5]).expect("settings item");
+    assert_eq!(id, "settings");
+    assert_eq!(label, "Settings…");
+    let (id, label, _) = menu_item(&spec.entries[6]).expect("about item");
+    assert_eq!(id, "about");
+    assert_eq!(label, "About Braid");
+    let (id, label, _) = menu_item(&spec.entries[8]).expect("quit item");
+    assert_eq!(id, "quit");
+    assert_eq!(label, "Quit Braid");
+}
+
+#[test]
+fn tray_menu_spec_keeps_empty_state_well_formed() {
+    let spec = menu_spec(&TrayMenuState::default());
+
+    assert_eq!(
+        spec.header, "Braid",
+        "no active host falls back to the app name"
+    );
+    let top_level: Vec<String> = spec.entries.iter().map(menu_label).collect();
+    assert_eq!(
+        top_level,
+        vec![
+            "item:Braid",
+            "item:Open Braid",
+            "submenu:Approvals (0)",
+            "submenu:Hosts",
+            "submenu:Recent Threads",
+            "item:Settings…",
+            "item:About Braid",
+            "separator",
+            "item:Quit Braid",
+        ]
+    );
+
+    let (_, approvals) = menu_submenu(&spec.entries[2]).expect("approvals submenu");
+    assert_eq!(
+        approvals.len(),
+        1,
+        "no hosts means no separator and no host rows"
+    );
+    let (id, label, enabled) = menu_item(&approvals[0]).expect("open inbox item");
+    assert_eq!(id, "approvals:inbox");
+    assert_eq!(label, "Open Inbox");
+    assert!(
+        !enabled,
+        "Open Inbox is disabled when there are no pending approvals"
+    );
+
+    let (_, hosts) = menu_submenu(&spec.entries[3]).expect("hosts submenu");
+    assert_eq!(
+        hosts.len(),
+        2,
+        "no host checks, only a separator and Add Remote Host"
+    );
+    assert!(matches!(&hosts[0], MenuEntry::Separator));
+    let (id, label, enabled) = menu_item(&hosts[1]).expect("add remote host item");
+    assert_eq!(id, "hosts:add");
+    assert_eq!(label, "Add Remote Host…");
+    assert!(enabled, "an empty host list still offers to add a peer");
+
+    let (_, threads) = menu_submenu(&spec.entries[4]).expect("recent threads submenu");
+    assert_eq!(threads.len(), 1, "an empty list shows one placeholder");
+    let (id, label, enabled) = menu_item(&threads[0]).expect("recent-none item");
+    assert_eq!(id, "recent:none");
+    assert_eq!(label, "No recent threads");
+    assert!(!enabled);
+}
+
+#[test]
+fn tray_action_ids_round_trip_and_unknown_ids_are_ignored() {
+    fn parsed(id: &str) -> Option<serde_json::Value> {
+        action_for_menu_id(id)
+            .map(|action| serde_json::to_value(action).expect("tray action serializes"))
+    }
+
+    for (id, expected) in [
+        ("open", serde_json::json!({"kind": "open"})),
+        (
+            "approvals:inbox",
+            serde_json::json!({"kind": "approvals_open"}),
+        ),
+        (
+            "approvals:host:host-1",
+            serde_json::json!({"kind": "approvals_host", "hostId": "host-1"}),
+        ),
+        (
+            "host:host-1",
+            serde_json::json!({"kind": "host", "hostId": "host-1"}),
+        ),
+        ("hosts:add", serde_json::json!({"kind": "add_host"})),
+        (
+            "thread:host-1:project-2:thread-3",
+            serde_json::json!({
+                "kind": "thread",
+                "hostId": "host-1",
+                "projectId": "project-2",
+                "threadId": "thread-3",
+            }),
+        ),
+        ("settings", serde_json::json!({"kind": "settings"})),
+        ("about", serde_json::json!({"kind": "about"})),
+        ("quit", serde_json::json!({"kind": "quit"})),
+    ] {
+        assert_eq!(parsed(id), Some(expected), "menu id {id:?} must round-trip");
+    }
+
+    // Serialized shape is asserted from the enum directly, independent of the parser.
+    let thread = TrayAction::Thread {
+        host_id: "host-1".to_owned(),
+        project_id: "project-2".to_owned(),
+        thread_id: "thread-3".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_value(&thread).expect("serialize Thread"),
+        serde_json::json!({
+            "kind": "thread",
+            "hostId": "host-1",
+            "projectId": "project-2",
+            "threadId": "thread-3",
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(&TrayAction::ApprovalsOpen).expect("serialize ApprovalsOpen"),
+        serde_json::json!({"kind": "approvals_open"})
+    );
+
+    for unknown in [
+        "",
+        "unknown",
+        "header",
+        "open:extra",
+        "approvals:",
+        "approvals:host:",
+        "approvals:host:host-1:extra",
+        "host:",
+        "hosts:",
+        "thread:host-1:project-2",
+        "thread:host-1:project-2:thread-3:extra",
+        "thread::project-2:thread-3",
+        "thread:host-1::thread-3",
+        "thread:host-1:project-2:",
+        "host:bad host",
+        "host:bad/host",
+        "host:bad.host",
+        "host:ünicode",
+        "HOST:host-1",
+        "quit ",
+    ] {
+        assert_eq!(
+            parsed(unknown),
+            None,
+            "unknown id {unknown:?} must be ignored"
+        );
+    }
+}
+
+fn signature_state(
+    pending: u32,
+    host_enabled: bool,
+    title: &str,
+    extra_hosts: usize,
+) -> TrayMenuState {
+    let mut hosts = vec![TrayHost {
+        host_id: "host-1".to_owned(),
+        display_name: "MacBook".to_owned(),
+        active: true,
+        enabled: host_enabled,
+        pending_approvals: pending,
+    }];
+    for index in 0..extra_hosts {
+        hosts.push(TrayHost {
+            host_id: format!("extra-{index}"),
+            display_name: format!("Extra {index}"),
+            active: false,
+            enabled: true,
+            pending_approvals: 0,
+        });
+    }
+    TrayMenuState {
+        total_pending_approvals: pending,
+        hosts,
+        recent_threads: vec![TrayThread {
+            host_id: "host-1".to_owned(),
+            project_id: "project-1".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            title: title.to_owned(),
+            project_name: "Braid".to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn tray_menu_signature_changes_only_with_material_state() {
+    let baseline = menu_signature(&signature_state(2, true, "Original title", 13).bounded());
+    assert_eq!(
+        menu_signature(&signature_state(2, true, "Original title", 13).bounded()),
+        baseline,
+        "equal states share a signature"
+    );
+
+    assert_ne!(
+        menu_signature(&signature_state(3, true, "Original title", 13).bounded()),
+        baseline,
+        "a changed pending count changes the signature"
+    );
+    assert_ne!(
+        menu_signature(&signature_state(2, false, "Original title", 13).bounded()),
+        baseline,
+        "a changed host field changes the signature"
+    );
+    assert_ne!(
+        menu_signature(&signature_state(2, true, "A different title", 13).bounded()),
+        baseline,
+        "a changed thread title changes the signature"
+    );
+
+    // A 13-host and a 14-host model differ only past the clamp and both reduce to the same 12.
+    assert_eq!(
+        menu_signature(&signature_state(2, true, "Original title", 12).bounded()),
+        baseline,
+        "hosts past the clamp must not trigger a native rebuild"
+    );
+}
+
+#[test]
+fn tray_about_text_names_version_protocol_and_host() {
+    let text = about_text("0.1.0", 9, "MacBook", "host-abc");
+    assert!(
+        text.contains("0.1.0"),
+        "about text names the app version: {text}"
+    );
+    assert!(
+        text.contains('9'),
+        "about text names the protocol number: {text}"
+    );
+    assert!(
+        text.contains("MacBook"),
+        "about text names the host display name: {text}"
+    );
+    assert!(
+        text.contains("host-abc"),
+        "about text names the host identity: {text}"
+    );
+}
+
+#[test]
+fn tray_forwarded_actions_reveal_the_window() {
+    for action in [
+        TrayAction::ApprovalsOpen,
+        TrayAction::ApprovalsHost {
+            host_id: "peer".into(),
+        },
+        TrayAction::Host {
+            host_id: "peer".into(),
+        },
+        TrayAction::AddHost,
+        TrayAction::Thread {
+            host_id: "host-1".into(),
+            project_id: "project-2".into(),
+            thread_id: "thread-3".into(),
+        },
+        TrayAction::Settings,
+    ] {
+        assert!(
+            action_reveals_window(&action),
+            "a forwarded action must bring the hidden window to the front: {action:?}"
+        );
+    }
+
+    for action in [TrayAction::Open, TrayAction::About, TrayAction::Quit] {
+        assert!(
+            !action_reveals_window(&action),
+            "a natively handled action must not take the forwarded reveal path: {action:?}"
+        );
+    }
 }

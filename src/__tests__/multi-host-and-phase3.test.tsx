@@ -35,7 +35,7 @@ import { Composer } from "../features/thread/Composer";
 import { ThreadListColumn } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
-import { getPlatform } from "../platform";
+import { getPlatform, type TrayAction, type TrayMenuModel } from "../platform";
 
 type AppProps = Parameters<typeof App>[0];
 type HostsModule = typeof import("../features/hosts");
@@ -57,6 +57,14 @@ async function loadHosts(): Promise<HostsModule> {
 const platformHarness = vi.hoisted(() => ({
   mode: "tauri" as "tauri" | "web",
   updateTrayBadge: vi.fn(),
+  updateTrayMenu: vi.fn(async () => undefined),
+  onTrayAction: vi.fn(async (listener: (action: TrayAction) => void) => {
+    platformHarness.trayListener = listener;
+    return () => {
+      platformHarness.trayListener = null;
+    };
+  }),
+  trayListener: null as ((action: TrayAction) => void) | null,
 }));
 
 vi.mock("../platform", () => ({
@@ -73,6 +81,8 @@ vi.mock("../platform", () => ({
     openInExternalEditor: vi.fn(async () => undefined),
     windowControl: vi.fn(async () => undefined),
     updateTrayBadge: platformHarness.updateTrayBadge,
+    updateTrayMenu: platformHarness.updateTrayMenu,
+    onTrayAction: platformHarness.onTrayAction,
   })),
 }));
 
@@ -221,6 +231,9 @@ describe("multi-host and phase 3 workbench", () => {
     localStorage.clear();
     platformHarness.mode = "tauri";
     platformHarness.updateTrayBadge.mockClear();
+    platformHarness.updateTrayMenu.mockClear();
+    platformHarness.onTrayAction.mockClear();
+    platformHarness.trayListener = null;
   });
 
   it("host_switcher_lists_local_and_remote_hosts_with_status_and_badges", async () => {
@@ -473,6 +486,258 @@ describe("multi-host and phase 3 workbench", () => {
   });
 });
 
+// Tray menu publication and action routing: the workbench owns the bounded,
+// credential-free model and maps shell actions onto existing workbench panes.
+
+type TrayHarness = {
+  client: AppProps["client"];
+  manager: AppProps["manager"];
+  selectHost: ReturnType<typeof vi.fn>;
+  total: { value: number };
+  notify: () => void;
+  listRecentThreads: ReturnType<typeof vi.fn>;
+  listTokens: ReturnType<typeof vi.fn>;
+};
+
+function trayProject(projectId: string, name: string): Project {
+  return {
+    project_id: projectId,
+    name,
+    root_path: `/work/${projectId}`,
+    default_branch: "main",
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
+function trayThread(
+  threadId: string,
+  projectId: string,
+  title: string,
+): Thread {
+  return phase3Thread({ thread_id: threadId, project_id: projectId, title });
+}
+
+function lastTrayModel(): TrayMenuModel {
+  const calls = platformHarness.updateTrayMenu.mock.calls as unknown[][];
+  const last = calls[calls.length - 1];
+  if (!last) {
+    throw new Error("updateTrayMenu was never called");
+  }
+  return last[0] as TrayMenuModel;
+}
+
+function createTrayHarness(
+  options: { recentReject?: boolean } = {},
+): TrayHarness {
+  const base = createFakeClient();
+  const alpha = trayProject("p1", "Alpha");
+  const beta = trayProject("p2", "Beta");
+  const alphaThread = trayThread("thread-alpha", "p1", "Alpha thread");
+  const betaThread = trayThread("thread-beta", "p2", "Beta thread");
+  const longThread = trayThread("thread-long", "p2", "L".repeat(200));
+  const listRecentThreads = vi.fn(async () => {
+    if (options.recentReject) {
+      throw new Error("404 recent threads unavailable");
+    }
+    return [alphaThread, longThread];
+  });
+  const listTokens = vi.fn(async () => [token("token-1", "MacBook Pro")]);
+  const client = {
+    ...base,
+    http: {
+      ...base.http,
+      listProjects: vi.fn(async () => [alpha, beta]),
+      listThreads: vi.fn(async (projectId: string) =>
+        projectId === "p2" ? [betaThread, longThread] : [alphaThread],
+      ),
+      listRecentThreads,
+      listTokens,
+    },
+  } as unknown as AppProps["client"];
+
+  const listeners = new Set<() => void>();
+  const total = { value: 2 };
+  const selectHost = vi.fn();
+  const manager = {
+    hosts: () => [
+      {
+        hostId: "local-host",
+        displayName: "Local Workstation",
+        kind: "local_embedded",
+        status: "connected",
+        pendingApprovals: total.value,
+        enabled: true,
+      },
+      {
+        hostId: "remote-failed",
+        displayName: "Failed Peer",
+        kind: "remote_headless",
+        status: "offline",
+        pendingApprovals: 0,
+        enabled: true,
+        credentialError: "credential exchange failed",
+      },
+    ],
+    totalPendingApprovals: () => total.value,
+    onUpdate: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    activeHostId: () => "local-host",
+    selectHost,
+    pendingApprovals: () => [
+      { hostId: "remote-1", approval: approval("approval-tray") },
+    ],
+  } as unknown as AppProps["manager"];
+
+  return {
+    client,
+    manager,
+    selectHost,
+    total,
+    notify: () => {
+      for (const listener of listeners) listener();
+    },
+    listRecentThreads,
+    listTokens,
+  };
+}
+
+function renderTrayApp(h: TrayHarness) {
+  return render(
+    <AppProviders>
+      <App client={h.client} manager={h.manager} />
+    </AppProviders>,
+  );
+}
+
+describe("workbench tray publication and action routing", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+    platformHarness.updateTrayBadge.mockClear();
+    platformHarness.updateTrayMenu.mockClear();
+    platformHarness.onTrayAction.mockClear();
+    platformHarness.trayListener = null;
+  });
+
+  it("app_publishes_bounded_tray_model_and_republishes_while_hidden", async () => {
+    const h = createTrayHarness();
+    renderTrayApp(h);
+
+    await waitFor(() =>
+      expect(platformHarness.updateTrayMenu).toHaveBeenCalled(),
+    );
+    const first = lastTrayModel();
+    expect(first.totalPendingApprovals).toBe(2);
+    expect(first.hosts.find((row) => row.hostId === "local-host")).toEqual(
+      expect.objectContaining({ active: true, enabled: true }),
+    );
+    expect(first.hosts.find((row) => row.hostId === "remote-failed")).toEqual(
+      expect.objectContaining({ enabled: false }),
+    );
+    expect(first.recentThreads).toHaveLength(2);
+    expect(first.recentThreads.map((row) => row.projectName)).toEqual(
+      expect.arrayContaining(["Alpha", "Beta"]),
+    );
+    const long = first.recentThreads.find(
+      (row) => row.threadId === "thread-long",
+    );
+    expect(long?.title.length).toBeLessThanOrEqual(60);
+    expect(long?.title.endsWith("…")).toBe(true);
+    expect(h.listRecentThreads).toHaveBeenCalledWith(8);
+
+    const before = platformHarness.updateTrayMenu.mock.calls.length;
+    h.total.value = 1;
+    act(() => {
+      h.notify();
+    });
+    await waitFor(() => {
+      const calls = platformHarness.updateTrayMenu.mock.calls as unknown[][];
+      expect(calls.length).toBeGreaterThan(before);
+      expect(
+        (calls[calls.length - 1][0] as TrayMenuModel).totalPendingApprovals,
+      ).toBe(1);
+    });
+  });
+
+  it("app_routes_tray_actions_to_inbox_hosts_settings_add_host_and_thread", async () => {
+    const h = createTrayHarness();
+    renderTrayApp(h);
+    await waitFor(() => expect(platformHarness.trayListener).not.toBeNull());
+
+    act(() => {
+      platformHarness.trayListener?.({ kind: "approvals_open" });
+    });
+    expect(
+      await screen.findByRole("region", { name: "Approval inbox" }),
+    ).toBeInTheDocument();
+    expect(h.selectHost).not.toHaveBeenCalled();
+
+    act(() => {
+      platformHarness.trayListener?.({ kind: "host", hostId: "remote-1" });
+    });
+    expect(h.selectHost).toHaveBeenCalledWith("remote-1");
+
+    act(() => {
+      platformHarness.trayListener?.({ kind: "settings" });
+    });
+    expect(await screen.findByText("MacBook Pro")).toBeInTheDocument();
+    expect(h.listTokens).toHaveBeenCalled();
+
+    act(() => {
+      platformHarness.trayListener?.({ kind: "add_host" });
+    });
+    const addDialog = (await screen.findAllByRole("dialog")).find((node) =>
+      within(node).queryByLabelText(/pairing code/i),
+    );
+    expect(addDialog).toBeDefined();
+    expect(
+      within(addDialog as HTMLElement).getByText("Add remote host"),
+    ).toBeInTheDocument();
+    expect(
+      within(addDialog as HTMLElement).getByLabelText(/pairing code/i),
+    ).toBeInTheDocument();
+
+    act(() => {
+      platformHarness.trayListener?.({
+        kind: "thread",
+        hostId: "local-host",
+        projectId: "p2",
+        threadId: "thread-beta",
+      });
+    });
+    const pane = screen.getByRole("region", { name: "Thread workspace" });
+    await waitFor(() =>
+      expect(within(pane).getByText("Beta thread")).toBeInTheDocument(),
+    );
+
+    const before = screen.getByRole("region", {
+      name: "Thread workspace",
+    }).textContent;
+    act(() => {
+      for (const kind of ["open", "about", "quit"] as const) {
+        platformHarness.trayListener?.({ kind });
+      }
+    });
+    expect(
+      screen.getByRole("region", { name: "Thread workspace" }).textContent,
+    ).toBe(before);
+  });
+
+  it("app_degrades_a_missing_recent_thread_route_to_an_empty_section", async () => {
+    const h = createTrayHarness({ recentReject: true });
+    renderTrayApp(h);
+
+    await waitFor(() =>
+      expect(platformHarness.updateTrayMenu).toHaveBeenCalled(),
+    );
+    expect(lastTrayModel().recentThreads).toEqual([]);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
 type RemoteBrowserProps = {
   http: { listFs(path?: string): Promise<FsListResponse> };
   onSelect(path: string): void;
@@ -680,6 +945,8 @@ describe("remote filesystem browsing and capability degradation", () => {
       openInExternalEditor: vi.fn(async () => undefined),
       windowControl: vi.fn(async () => undefined),
       updateTrayBadge: vi.fn(async () => undefined),
+      updateTrayMenu: vi.fn(async () => undefined),
+      onTrayAction: vi.fn(async () => () => undefined),
     }));
     const local = render(
       <ProjectSidebar {...baseProps} hostKind="local_embedded" />,
@@ -1175,6 +1442,9 @@ describe("real App workbench wiring", () => {
     localStorage.clear();
     platformHarness.mode = "tauri";
     platformHarness.updateTrayBadge.mockClear();
+    platformHarness.updateTrayMenu.mockClear();
+    platformHarness.onTrayAction.mockClear();
+    platformHarness.trayListener = null;
   });
 
   it("app_wires_pr_badges_rename_commit_message_and_pty_capability", async () => {
@@ -1513,6 +1783,9 @@ describe("desktop remote host administration", () => {
     localStorage.clear();
     platformHarness.mode = "tauri";
     platformHarness.updateTrayBadge.mockClear();
+    platformHarness.updateTrayMenu.mockClear();
+    platformHarness.onTrayAction.mockClear();
+    platformHarness.trayListener = null;
     adminOriginalFetch = globalThis.fetch;
   });
 
@@ -2044,6 +2317,9 @@ describe("complete approval inbox and questionnaire answering", () => {
     localStorage.clear();
     platformHarness.mode = "tauri";
     platformHarness.updateTrayBadge.mockClear();
+    platformHarness.updateTrayMenu.mockClear();
+    platformHarness.onTrayAction.mockClear();
+    platformHarness.trayListener = null;
   });
 
   it("inbox_preserves_the_e2e_selectors", async () => {

@@ -19,6 +19,50 @@ export type LocalHostEndpoint = {
 };
 
 /**
+ * One host row of the tray status menu. Only these credential-free fields
+ * cross the platform boundary; endpoint URLs and tokens stay in the workbench.
+ */
+export type TrayHostEntry = {
+  hostId: string;
+  displayName: string;
+  active: boolean;
+  enabled: boolean;
+  pendingApprovals: number;
+};
+
+/** One recent-thread row of the tray status menu. */
+export type TrayThreadEntry = {
+  hostId: string;
+  projectId: string;
+  threadId: string;
+  title: string;
+  projectName: string;
+};
+
+/** Bounded, credential-free menu state the workbench publishes to the shell. */
+export type TrayMenuModel = {
+  hosts: TrayHostEntry[];
+  totalPendingApprovals: number;
+  recentThreads: TrayThreadEntry[];
+};
+
+/**
+ * Action the desktop shell reports from its tray menu. Native items (`open`,
+ * `about`, `quit`) are handled inside the shell; the rest are routed by the
+ * workbench.
+ */
+export type TrayAction =
+  | { kind: "open" }
+  | { kind: "about" }
+  | { kind: "quit" }
+  | { kind: "approvals_open" }
+  | { kind: "approvals_host"; hostId: string }
+  | { kind: "host"; hostId: string }
+  | { kind: "add_host" }
+  | { kind: "thread"; hostId: string; projectId: string; threadId: string }
+  | { kind: "settings" };
+
+/**
  * Platform boundary between the workbench and its host environment. Native
  * desktop IPC stays behind the Tauri adapter.
  */
@@ -29,4 +73,11 @@ export interface Platform {
   openInExternalEditor(path: string): Promise<void>;
   windowControl(action: WindowControlAction): Promise<void>;
   updateTrayBadge(count: number | null): Promise<void>;
+  /** Replaces the tray status menu content with the supplied model. */
+  updateTrayMenu(model: TrayMenuModel): Promise<void>;
+  /**
+   * Subscribes to tray menu actions and resolves to a function that removes
+   * the subscription.
+   */
+  onTrayAction(listener: (action: TrayAction) => void): Promise<() => void>;
 }

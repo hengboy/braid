@@ -46,6 +46,7 @@ import {
   useEffect,
   useMemo,
   useReducer,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -70,7 +71,19 @@ import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadListColumn } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
+import type {
+  TrayAction,
+  TrayHostEntry,
+  TrayMenuModel,
+  TrayThreadEntry,
+} from "../platform";
 import { getPlatform, platformMode } from "../platform";
+import {
+  buildTrayMenuModel,
+  MAX_TRAY_THREADS,
+  planTrayAction,
+  trayMenuSignature,
+} from "./tray-menu";
 
 export type AppHttp = {
   health: () => Promise<HealthResponse>;
@@ -82,6 +95,8 @@ export type AppHttp = {
     request: UpdateProjectRequest,
   ) => Promise<Project>;
   listThreads: (projectId: string) => Promise<Thread[]>;
+  /** Most recent threads across every project of this host, newest first. */
+  listRecentThreads?: (limit?: number) => Promise<Thread[]>;
   listTurns: (threadId: string) => Promise<Turn[]>;
   getBlob: (sha256: string) => Promise<Blob>;
   pair: (request: PairRequest) => Promise<PairResponse>;
@@ -230,11 +245,13 @@ function jumpThread(
   return undefined;
 }
 
-/** Blocker the operator asked to open, kept until its host hydrates. */
+/** Blocker or thread the operator asked to open, kept until it hydrates. */
 type PendingJump = {
   hostId: string;
   threadId: string | null;
   workspaceId: string | null;
+  /** Project the thread belongs to, when the jump crosses projects. */
+  projectId?: string | null;
   tab?: InboxJumpTarget["tab"];
 };
 
@@ -475,6 +492,100 @@ export function App({ client, manager }: AppProps) {
     queryFn: () => client.http.listThreads(selectedProjectId ?? ""),
     enabled: selectedProjectId !== null,
   });
+  // The tray status menu lists recent work across every project. Browser mode
+  // has no tray, and a peer that predates the route reads as an empty section
+  // instead of an error, so the read never surfaces a banner.
+  const recentThreadsEnabled =
+    platformMode === "tauri" && Boolean(client.http.listRecentThreads);
+  const recentThreadsQuery = useQuery({
+    queryKey: threadKeys.recent(client.hostId, MAX_TRAY_THREADS).queryKey,
+    queryFn: async () => {
+      try {
+        return (await client.http.listRecentThreads?.(MAX_TRAY_THREADS)) ?? [];
+      } catch {
+        return [] as Thread[];
+      }
+    },
+    enabled: recentThreadsEnabled,
+  });
+
+  // The tray model carries only labels, ids and counts; the shell owns the
+  // native menu and never sees endpoints or credentials.
+  const trayModel = useMemo<TrayMenuModel>(() => {
+    const activeHostId = manager?.activeHostId?.() ?? client.hostId;
+    const hosts: TrayHostEntry[] =
+      managedHosts.length > 0
+        ? managedHosts.map((row) => ({
+            hostId: row.hostId,
+            displayName: row.displayName,
+            active: row.hostId === activeHostId,
+            // A peer whose credential exchange failed stays listed but cannot
+            // be entered from the menu.
+            enabled: row.enabled && !row.credentialError,
+            pendingApprovals: row.pendingApprovals,
+          }))
+        : [
+            {
+              hostId: client.hostId,
+              displayName: descriptor?.display_name ?? client.hostId,
+              active: true,
+              enabled: true,
+              pendingApprovals: totalPendingApprovals,
+            },
+          ];
+    const projectNames = new Map(
+      (projects.length > 0 ? projects : (projectsQuery.data ?? [])).map(
+        (project) => [project.project_id, project.name] as const,
+      ),
+    );
+    const recentThreads: TrayThreadEntry[] = (
+      recentThreadsQuery.data ?? []
+    ).map((thread) => ({
+      hostId: client.hostId,
+      projectId: thread.project_id,
+      threadId: thread.thread_id,
+      title: thread.title,
+      projectName: projectNames.get(thread.project_id) ?? "",
+    }));
+    return buildTrayMenuModel({
+      hosts,
+      totalPendingApprovals,
+      recentThreads,
+    });
+  }, [
+    client.hostId,
+    descriptor?.display_name,
+    managedHosts,
+    manager,
+    projects,
+    projectsQuery.data,
+    recentThreadsQuery.data,
+    totalPendingApprovals,
+  ]);
+
+  // Publication is driven by state alone, so it keeps flowing while the window
+  // is hidden. The menu is rebuilt only when a material field changed, and a
+  // missing bridge or a failed invoke leaves the current menu in place.
+  const lastTraySignature = useRef<string | null>(null);
+  const trayReady =
+    projectsQuery.isPending === false &&
+    (!recentThreadsEnabled || recentThreadsQuery.isPending === false);
+  useEffect(() => {
+    if (platformMode !== "tauri" || !trayReady) {
+      return;
+    }
+    const signature = trayMenuSignature(trayModel);
+    if (signature === lastTraySignature.current) {
+      return;
+    }
+    lastTraySignature.current = signature;
+    void getPlatform()
+      .then((platform) => platform.updateTrayMenu(trayModel))
+      .catch(() => {
+        // A missing desktop bridge leaves the menu untouched.
+      });
+  }, [trayModel, trayReady]);
+
   const workspacesQuery = useQuery({
     queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId ?? "")
       .queryKey,
@@ -601,13 +712,27 @@ export function App({ client, manager }: AppProps) {
   }, [client, selectedThreadId, pullRequestsQuery.data]);
 
   // A jump taken before the target host finished loading waits here: the host
-  // switch and the project/thread hydration both complete first, and only then
-  // is the blocked thread selected. The request is dropped once it resolves.
+  // switch, the target project and thread hydration all complete first, and
+  // only then is the blocked thread finalized. The request is dropped once it
+  // resolves.
   useEffect(() => {
     if (!pendingJump || pendingJump.hostId !== client.hostId) {
       return;
     }
-    const target = jumpThread(pendingJump, threads);
+    const jumpProjectId = pendingJump.projectId ?? null;
+    if (jumpProjectId && jumpProjectId !== selectedProjectId) {
+      // Selecting the thread before its project would leave the current
+      // project's list in charge of the visible thread, so the project switch
+      // comes first and the next pass resolves the thread.
+      if (explicitProjectId !== jumpProjectId) {
+        setExplicitProjectId(jumpProjectId);
+      }
+      return;
+    }
+    const candidates = jumpProjectId
+      ? threads.filter((thread) => thread.project_id === jumpProjectId)
+      : threads;
+    const target = jumpThread(pendingJump, candidates);
     if (!target) {
       return;
     }
@@ -619,7 +744,7 @@ export function App({ client, manager }: AppProps) {
       });
     }
     setPendingJump(null);
-  }, [client, pendingJump, threads]);
+  }, [client, explicitProjectId, pendingJump, selectedProjectId, threads]);
 
   useEffect(() => {
     if (!preferences.layout) {
@@ -923,6 +1048,101 @@ export function App({ client, manager }: AppProps) {
     setSettingsOpen(true);
   };
 
+  /**
+   * Opens a recent thread from the tray. The target project and thread are
+   * named at once, so a thread this host already lists is shown immediately; a
+   * cross-project or cross-host target also holds a pending jump until its
+   * project's thread list has hydrated.
+   */
+  const openTrayThread = (
+    hostId: string,
+    projectId: string,
+    threadId: string,
+  ) => {
+    if (hostId !== client.hostId) {
+      manager?.selectHost?.(hostId);
+    }
+    // Choosing work from the tray reveals it, so a registry or settings dialog
+    // opened from the same menu must not keep covering the thread.
+    setSettingsOpen(false);
+    setHostDialog(null);
+    setExplicitProjectId(projectId);
+    setExplicitThreadId(threadId);
+    const known = threads.some(
+      (thread) =>
+        thread.thread_id === threadId && thread.project_id === projectId,
+    );
+    if (known) {
+      setPendingJump(null);
+      return;
+    }
+    setPendingJump({ hostId, threadId, workspaceId: null, projectId });
+  };
+
+  /**
+   * Maps one tray action onto the pane it names. Native window items and any
+   * kind this build does not know plan to nothing and leave the workbench as is.
+   */
+  const handleTrayAction = (action: TrayAction) => {
+    const intent = planTrayAction(action);
+    if (!intent) {
+      return;
+    }
+    switch (intent.kind) {
+      case "open_inbox":
+        setApprovalsOpen(true);
+        break;
+      case "open_host_inbox":
+        manager?.selectHost?.(intent.hostId);
+        setApprovalsOpen(true);
+        break;
+      case "select_host":
+        manager?.selectHost?.(intent.hostId);
+        break;
+      case "open_settings":
+        openSettings();
+        break;
+      case "add_host":
+        setHostDialog({ mode: "create" });
+        break;
+      case "open_thread":
+        openTrayThread(intent.hostId, intent.projectId, intent.threadId);
+        break;
+    }
+  };
+
+  // The shell reports actions through one long-lived listener, so the latest
+  // handler travels in a ref and the subscription is established only once.
+  const trayActionHandler = useRef(handleTrayAction);
+  useEffect(() => {
+    trayActionHandler.current = handleTrayAction;
+  });
+  useEffect(() => {
+    if (platformMode !== "tauri") {
+      return;
+    }
+    let unlisten: (() => void) | null = null;
+    let mounted = true;
+    void getPlatform()
+      .then((platform) =>
+        platform.onTrayAction((action) => trayActionHandler.current(action)),
+      )
+      .then((remove) => {
+        if (mounted) {
+          unlisten = remove;
+        } else {
+          remove();
+        }
+      })
+      .catch(() => {
+        // A missing desktop bridge leaves tray actions unrouted.
+      });
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, []);
+
   const respondToApproval = (
     item: HostApprovalItem,
     decision: ApprovalDecision,
@@ -1201,8 +1421,10 @@ export function App({ client, manager }: AppProps) {
         >
           <ThreadWorkspace
             // Inline title edits and the in-flight stop belong to one thread on
-            // one host; replacing the pane clears them on either switch.
-            key={`${client.hostId}:${selectedThreadId ?? ""}`}
+            // one host; replacing the pane clears them on either switch. A
+            // thread requested before its project list hydrated already names
+            // the pane, so its own rows swap in without remounting it.
+            key={`${client.hostId}:${selectedThreadId ?? explicitThreadId ?? ""}`}
             descriptor={descriptor}
             thread={selectedThread}
             turns={turns}

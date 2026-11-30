@@ -1562,6 +1562,39 @@ describe("client runtime extension", () => {
     expect(blob).toBe(expected);
   });
 
+  // REQ-006/AC-006: the bounded recent-thread read uses the shared DTO shape.
+  it("http_client_lists_recent_threads_with_optional_limit", async () => {
+    const threads = [thread("t-recent-1", "p1"), thread("t-recent-2", "p2")];
+    type RecentReader = {
+      listRecentThreads(limit?: number): Promise<Thread[]>;
+    };
+
+    const limited = captureHttp({ threads });
+    const limitedClient = limited.client as unknown as RecentReader;
+    await expect(limitedClient.listRecentThreads(2)).resolves.toEqual(threads);
+    expect(limited.calls[0]?.url).toBe(
+      "https://host.example/api/recent-threads?limit=2",
+    );
+    expect(limited.calls[0]?.init.method).toBe("GET");
+
+    const unlimited = captureHttp({ threads });
+    const unlimitedClient = unlimited.client as unknown as RecentReader;
+    await expect(unlimitedClient.listRecentThreads()).resolves.toEqual(threads);
+    expect(unlimited.calls[0]?.url).toBe(
+      "https://host.example/api/recent-threads",
+    );
+    expect(unlimited.calls[0]?.init.method).toBe("GET");
+  });
+
+  // REQ-006/AC-006: the recent-thread query is host- and limit-scoped.
+  it("thread_keys_recent_is_host_and_limit_scoped", async () => {
+    const threads = [thread("t-recent-1", "p1")];
+    const { client } = captureHttp({ threads });
+    const definition = threadKeys.recent("hostA", 8, client);
+    expect(definition.queryKey).toEqual(["hostA", "thread", "recent", 8]);
+    await expect(definition.queryFn()).resolves.toEqual(threads);
+  });
+
   it("new_query_keys_are_host_scoped_and_distinct", () => {
     function keyFor(name: string, args: unknown[]): unknown[] {
       const group = (clientQueries as unknown as Record<string, unknown>)[name];

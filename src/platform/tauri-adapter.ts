@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { LocalHostEndpoint, Platform } from "./types";
+import { listen } from "@tauri-apps/api/event";
+import type { LocalHostEndpoint, Platform, TrayAction } from "./types";
 
 /** Payload the desktop shell returns from `get_local_host_endpoint`. */
 type DesktopHostEndpoint = {
@@ -33,5 +34,10 @@ export function createTauriAdapter(): Platform {
       invoke<void>("open_in_external_editor", { path }),
     windowControl: (action) => invoke<void>("window_control", { action }),
     updateTrayBadge: (count) => invoke<void>("update_tray_badge", { count }),
+    updateTrayMenu: (model) => invoke<void>("update_tray_menu", { model }),
+    onTrayAction: (listener) =>
+      listen<TrayAction>("braid://tray-action", (event) =>
+        listener(event.payload),
+      ),
   };
 }

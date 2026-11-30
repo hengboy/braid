@@ -8,6 +8,7 @@
 pub mod commands;
 pub mod logging;
 pub mod secret;
+pub mod tray;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -117,32 +118,6 @@ pub enum ExitAction {
     Allow,
 }
 
-/// The two ways an operator can leave the desktop shell.
-///
-/// Window close and application exit share one guard: both must stop a host that is still
-/// working, and closing the window makes the shell emit the application exit right afterwards.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExitEvent {
-    /// The window's close button, menu item or native close shortcut was used.
-    CloseRequested,
-    /// The application is about to exit, typically after its last window closed.
-    ExitRequested,
-}
-
-impl ExitEvent {
-    /// Operator-facing question shown when this event meets a busy host.
-    fn confirmation_question(self) -> &'static str {
-        match self {
-            Self::CloseRequested => {
-                "A turn or terminal session is still running. Close Braid and stop it?"
-            }
-            Self::ExitRequested => {
-                "A turn or terminal session is still running. Quit Braid and stop it?"
-            }
-        }
-    }
-}
-
 /// Origins the embedded server accepts, including the Vite dev servers in debug builds.
 pub fn allowed_origins() -> Vec<String> {
     let mut origins: Vec<String> = TAURI_ORIGINS
@@ -197,17 +172,16 @@ pub async fn handle_exit_request(
     action
 }
 
-/// Apply a window-close or application-exit event, asking `confirm` before stopping busy work.
+/// Apply an application-exit event, asking `confirm` before stopping busy work.
 ///
 /// A host with no active turn and no live terminal shuts down without prompting. A busy host asks
 /// the operator once per attempt: a declined prompt keeps the host serving, so a later attempt
 /// prompts again. `confirm` is injected so tests can script the answer without a native dialog.
 ///
-/// The confirmation is remembered through the shutdown itself, so the `ExitRequested` event that
-/// follows a confirmed window close passes through without prompting a second time.
+/// The shutdown itself remembers the decision, so a repeated request after a confirmed exit
+/// passes through without prompting a second time.
 pub async fn handle_exit_event<F>(
     handle: &LocalHostHandle,
-    event: ExitEvent,
     has_active_turn: bool,
     confirm: &F,
 ) -> ExitAction
@@ -218,7 +192,7 @@ where
         return ExitAction::Allow;
     }
     let busy = has_active_turn || handle.has_running_pty().await;
-    tracing::debug!(?event, busy, "desktop exit requested");
+    tracing::debug!(busy, "desktop exit requested");
     if busy && !confirm() {
         return ExitAction::Block;
     }
@@ -227,10 +201,10 @@ where
 }
 
 /// Ask the operator to confirm leaving while a turn or terminal session is still running.
-fn confirm_busy_exit(event: ExitEvent) -> bool {
+pub(crate) fn confirm_busy_exit() -> bool {
     rfd::MessageDialog::new()
         .set_title("Braid is still working")
-        .set_description(event.confirmation_question())
+        .set_description("A turn or terminal session is still running. Quit Braid and stop it?")
         .set_buttons(rfd::MessageButtons::YesNo)
         .show()
         == rfd::MessageDialogResult::Yes
@@ -347,8 +321,8 @@ impl LocalHostHandle {
 
     /// Stop accepting requests, cancel supervised turns and release the listener.
     ///
-    /// Calling it more than once is a no-op, so both window close and application exit can call
-    /// it without racing each other.
+    /// Calling it more than once is a no-op, so the quit menu item and the application exit can
+    /// call it without racing each other.
     pub async fn shutdown(&self) {
         let service = {
             let mut slot = self
@@ -755,9 +729,19 @@ pub fn run() {
             app.manage(handle);
             app.manage(store);
             // The tray is presentation only: it announces the pending-approval count the badge
-            // command pushes, while providers, credentials and persistence stay in the host.
+            // command pushes and shows the status menu the workbench publishes, while providers,
+            // credentials and persistence stay in the host.
+            let empty_state = tray::TrayMenuState::default();
+            let menu = tray::build_tray_menu(app.handle(), &empty_state)?;
+            app.manage(tray::TrayMenuCache::seeded(tray::menu_signature(
+                &empty_state.bounded(),
+            )));
             let mut tray = tauri::tray::TrayIconBuilder::with_id("braid")
-                .tooltip(commands::tray_badge(None).1);
+                .tooltip(commands::tray_badge(None).1)
+                .menu(&menu)
+                .on_menu_event(|app, event| {
+                    crate::tray::handle_menu_event(app, event.id().as_ref());
+                });
             #[cfg(target_os = "macos")]
             {
                 // A template image is drawn by macOS in the current menu bar foreground color
@@ -786,25 +770,17 @@ pub fn run() {
             commands::pick_directory,
             commands::open_in_external_editor,
             commands::window_control,
-            commands::update_tray_badge
+            commands::update_tray_badge,
+            commands::update_tray_menu
         ])
         .on_window_event(|window, event| {
             let tauri::WindowEvent::CloseRequested { api, .. } = event else {
                 return;
             };
-            let Some(handle) = window.app_handle().try_state::<LocalHostHandle>() else {
-                return;
-            };
-            let has_active_turn = tauri::async_runtime::block_on(handle.has_active_turn());
-            let action = tauri::async_runtime::block_on(handle_exit_event(
-                &handle,
-                ExitEvent::CloseRequested,
-                has_active_turn,
-                &|| confirm_busy_exit(ExitEvent::CloseRequested),
-            ));
-            if action == ExitAction::Block {
-                api.prevent_close();
-            }
+            // Closing the window only hides the shell: the host keeps serving, running turns keep
+            // streaming and terminals stay listed, so the tray menu and Dock can reveal it again.
+            api.prevent_close();
+            let _ = window.hide();
         })
         .build(tauri::generate_context!())
         .expect("failed to build the Braid desktop shell")
@@ -821,14 +797,15 @@ pub fn run() {
                 let has_active_turn = tauri::async_runtime::block_on(handle.has_active_turn());
                 let action = tauri::async_runtime::block_on(handle_exit_event(
                     &handle,
-                    ExitEvent::ExitRequested,
                     has_active_turn,
-                    &|| confirm_busy_exit(ExitEvent::ExitRequested),
+                    &confirm_busy_exit,
                 ));
                 if action == ExitAction::Block {
                     api.prevent_exit();
                 }
             }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => tray::show_main_window(app_handle),
             tauri::RunEvent::Exit => {
                 if let Some(handle) = app_handle.try_state::<LocalHostHandle>() {
                     tauri::async_runtime::block_on(handle.shutdown());

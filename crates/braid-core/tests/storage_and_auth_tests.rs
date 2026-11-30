@@ -2713,3 +2713,99 @@ fn redaction_masks_the_value_after_a_scheme_inside_a_spaced_assignment() {
     );
     assert_secret_masked(&bearer_header, "abcdef");
 }
+
+// REQ-006 / AC-006: the bounded cross-project read orders by update time, keeps each row's own
+// project id and returns at most the requested number of rows without clamping the limit itself.
+#[tokio::test]
+async fn list_recent_threads_orders_across_projects_and_respects_limit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+
+    insert_project_row(&storage, "recent-a", "Recent A", base).await;
+    insert_project_row(&storage, "recent-b", "Recent B", base).await;
+    insert_project_row(&storage, "recent-c", "Recent C", base).await;
+    insert_workspace_row(&storage, "recent-ws-a", "recent-a", base).await;
+    insert_workspace_row(&storage, "recent-ws-b", "recent-b", base).await;
+    insert_workspace_row(&storage, "recent-ws-c", "recent-c", base).await;
+
+    // Rows interleave across projects; the newest row does not belong to the first project.
+    insert_thread_row(
+        &storage,
+        "t-a1",
+        "recent-a",
+        "recent-ws-a",
+        "A1",
+        "idle",
+        base + 10,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "t-b1",
+        "recent-b",
+        "recent-ws-b",
+        "B1",
+        "idle",
+        base + 20,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "t-c1",
+        "recent-c",
+        "recent-ws-c",
+        "C1",
+        "idle",
+        base + 30,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "t-a2",
+        "recent-a",
+        "recent-ws-a",
+        "A2",
+        "working",
+        base + 40,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "t-b2",
+        "recent-b",
+        "recent-ws-b",
+        "B2",
+        "idle",
+        base + 50,
+    )
+    .await;
+
+    let two = storage
+        .list_recent_threads(2)
+        .await
+        .expect("list recent threads");
+    assert_eq!(
+        two.iter().map(|t| t.thread_id.as_str()).collect::<Vec<_>>(),
+        vec!["t-b2", "t-a2"],
+        "the two newest threads come first across every project"
+    );
+    assert_eq!(
+        two.iter()
+            .map(|t| t.project_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["recent-b", "recent-a"],
+        "each returned row keeps its own project id"
+    );
+
+    let all = storage
+        .list_recent_threads(99)
+        .await
+        .expect("list recent threads with a limit above the row count");
+    assert_eq!(all.len(), 5, "a larger limit returns all seeded rows");
+    assert_eq!(
+        all.iter().map(|t| t.thread_id.as_str()).collect::<Vec<_>>(),
+        vec!["t-b2", "t-a2", "t-c1", "t-b1", "t-a1"],
+        "a larger limit returns every row in the same newest-first order"
+    );
+}

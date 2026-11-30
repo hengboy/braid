@@ -3,12 +3,13 @@
 //! Every listing goes through a parameterized `Storage` query, so a path segment is always data
 //! and never part of the statement text.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use braid_core::fs_sandbox::{FsSandbox, FsSandboxError};
 use braid_protocol::domain::Project;
@@ -19,6 +20,15 @@ use braid_protocol::http::{
 
 use crate::router::ApiError;
 use crate::state::ServerState;
+
+/// Row count answered by the recent-thread listing when the caller names no `limit`.
+const DEFAULT_RECENT_THREADS: i64 = 8;
+
+/// Smallest row count the recent-thread listing will read.
+const MIN_RECENT_THREADS: i64 = 1;
+
+/// Largest row count the recent-thread listing will read.
+const MAX_RECENT_THREADS: i64 = 20;
 
 /// List every registered project.
 pub(crate) async fn list_projects(
@@ -153,6 +163,29 @@ pub(crate) async fn list_threads(
         return Err(ApiError::not_found("project not found"));
     }
     let threads = state.storage.list_threads(&project_id).await?;
+    Ok(Json(ThreadsResponse { threads }))
+}
+
+/// List the most recently updated threads across every project.
+///
+/// The answer is bounded: an absent `limit` returns the default page size, and a supplied value is
+/// clamped into the supported range, so a caller can request neither an unbounded read nor an empty
+/// page. A value that is not an integer is a validation failure; the response reuses the existing
+/// thread listing shape rather than a bespoke type.
+pub(crate) async fn list_recent_threads(
+    State(state): State<Arc<ServerState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<ThreadsResponse>, ApiError> {
+    let limit = match params.get("limit") {
+        None => DEFAULT_RECENT_THREADS,
+        Some(raw) => {
+            let parsed = raw.trim().parse::<i64>().map_err(|_| {
+                ApiError::bad_request(ErrorCode::ValidationFailed, "limit must be an integer")
+            })?;
+            parsed.clamp(MIN_RECENT_THREADS, MAX_RECENT_THREADS)
+        }
+    };
+    let threads = state.storage.list_recent_threads(limit).await?;
     Ok(Json(ThreadsResponse { threads }))
 }
 
