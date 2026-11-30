@@ -150,9 +150,9 @@ the SQLite level if a read path ever tries to write.
 - `braid-core` depends on the wire crate only: no adapter, no transport, no desktop shell.
 - `braid-adapters` may call `braid-core` ports but never opens the database.
 - `braid-server` may read core APIs but holds no durable state of its own.
-- `src-tauri` keeps four IPC groups (endpoint, directory and editor, window control, tray badge);
-  business logic stays behind the HTTP and WebSocket surfaces, so peer administration adds no
-  native command.
+- `src-tauri` keeps four IPC groups (endpoint, directory and editor, window control, tray badge and
+  status menu); business logic stays behind the HTTP and WebSocket surfaces, so peer administration
+  adds no native command.
 - `packages/client-runtime` keeps one isolated store per host id, imports no React and no Tauri
   package, and never writes a host token to browser storage.
 
@@ -189,9 +189,9 @@ them apart is what stops a 4 MiB tool output from delaying an approval decision.
 | Channel | Protocol | Direction | Owns |
 | --- | --- | --- | --- |
 | `/ws/rpc` | JSON-RPC 2.0 over WebSocket | bidirectional | commands, thread and host-wide subscriptions, committed and transient events |
-| `/api/*` | HTTP/JSON | request/response | identity, pairing, device administration, read projections, peer registry, directory listing, diagnostics, pull requests, commit messages, blob bytes |
+| `/api/*` | HTTP/JSON | request/response | identity, pairing, device administration, read projections, recent-thread reads, peer registry, directory listing, diagnostics, pull requests, commit messages, blob bytes |
 | static | HTTP | request/response | the built workbench (`dist/`) or the copy compiled into the binary |
-| Tauri IPC | `invoke` | webview → shell | endpoint, directory and editor, window control, tray badge |
+| Tauri IPC | `invoke` | webview → shell | endpoint, directory and editor, window control, tray badge and status menu |
 
 Only `/api/health` and `/api/auth/pair` are unauthenticated; every other `/api` route and `/ws/rpc`
 requires a valid credential — the in-memory host token, a paired device token or a same-origin
@@ -408,8 +408,11 @@ a bundled build embeds `../dist` through `build.frontendDist`, so `pnpm build` p
 `cargo tauri build`. It starts the same embedded server on an ephemeral loopback port, generates a
 per-process token that never touches disk, registers an OS-keyring-backed secret store
 (`keyring-core`: Apple Keychain, Windows Credential Manager, Linux keyutils), owns the peer
-registry and mirrors the aggregated pending-approval count onto the tray badge. Automated tests use
-the in-memory mock store, so they never trigger a keychain prompt.
+registry and mirrors the aggregated pending-approval count onto the tray badge. Closing the main
+window hides it instead of exiting, so the embedded host, running turns and live terminals keep
+working; the status menu's **Open Braid**, the Dock icon and an app reopen show, unminimize and focus
+the same window. Automated tests use the in-memory mock store, so they never trigger a keychain
+prompt.
 
 ```bash
 # debug: both terminals are required
@@ -420,6 +423,29 @@ cargo run --manifest-path src-tauri/Cargo.toml   # terminal 2: debug shell
 pnpm build
 cargo tauri build                                # needs the Tauri CLI
 ```
+
+### Tray status menu
+
+The tray icon carries a status menu built from a bounded, credential-free model the workbench
+publishes; its native entries keep working while the window is hidden.
+
+- **Host header** names the active host; **Open Braid** reveals, unminimizes and focuses the window.
+- **Approvals** shows the cross-host total and each host's count; **Open Inbox** opens the aggregate
+  without switching host.
+- **Hosts** marks the active host with a check mark, keeps a failed peer listed but disabled, and
+  offers **Add Remote Host…**.
+- **Recent Threads** lists at most eight threads across the active host's projects, read through the
+  additive `GET /api/recent-threads?limit=<n>` route (default 8, clamped to `1..=20`). A peer that
+  predates the route shows an empty section instead of an error.
+- **Settings…**, **About Braid** (a native dialog with the app version, protocol version and host
+  identity) and **Quit Braid**, which reuses the busy confirmation and shuts the embedded host down
+  before exiting.
+
+The workbench publishes at most 12 hosts and 8 recent threads with labels clamped to 60 characters,
+publishes only a changed signature so an unchanged menu is never rebuilt, and routes a selected entry
+either through the two-command tray IPC group (`update_tray_badge`, `update_tray_menu`) or the
+`braid://tray-action` event. The native shell receives labels, ids and counts only — never an
+endpoint or a credential.
 
 ## Data directory
 

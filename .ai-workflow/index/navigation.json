@@ -45,7 +45,7 @@
       "id": "server",
       "path": "crates/braid-server",
       "owner_role": "backend",
-      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane including workspace PTY listing, static hosting and auth enforcement.",
+      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane including workspace PTY listing and the bounded recent-thread read, static hosting and auth enforcement.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -61,7 +61,7 @@
       "id": "desktop-shell",
       "path": "src-tauri",
       "owner_role": "backend",
-      "responsibility": "Thin Tauri 2 window that runs the embedded host, administers federated peers, bridges workspace file changes to bound threads and exposes the native IPC surface.",
+      "responsibility": "Thin Tauri 2 window that hides on close, runs the embedded host, administers federated peers, bridges workspace file changes to bound threads, renders a tray-resident status menu and exposes the native IPC surface.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -77,7 +77,7 @@
       "id": "client-runtime",
       "path": "packages/client-runtime",
       "owner_role": "frontend",
-      "responsibility": "UI-free per-host state store with live thread, workspace, attachment and checkpoint projections, bare-DTO RPC client, HTTP client and query keys.",
+      "responsibility": "UI-free per-host state store with live thread, workspace, attachment and checkpoint projections, bare-DTO RPC client, HTTP client with the recent-thread read and query keys.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -85,7 +85,7 @@
       "id": "workbench-ui",
       "path": "src",
       "owner_role": "frontend",
-      "responsibility": "React workbench, feature views, on-demand Shiki diff highlighting and the platform boundary between browser and desktop environments.",
+      "responsibility": "React workbench, feature views, credential-free tray status-menu publication and action routing, on-demand Shiki diff highlighting and the platform boundary between browser and desktop environments.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -593,7 +593,7 @@
     {
       "id": "server",
       "name": "Axum control and data plane",
-      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe"],
+      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "recent-threads-api", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe"],
       "module_root": "server",
       "entries": ["crates/braid-server/src/lib.rs"],
       "symbols": [
@@ -646,7 +646,7 @@
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem and diagnostics channels, runs host-wide subscriptions, lists every retained workspace terminal session, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
+      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem and diagnostics channels, answers the bounded cross-project recent-thread read, runs host-wide subscriptions, lists every retained workspace terminal session, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
       "read_scope": [
         "crates/braid-server/src/api_attachments.rs",
         "crates/braid-server/src/api_auth.rs",
@@ -719,7 +719,7 @@
     {
       "id": "desktop-shell",
       "name": "Tauri desktop shell with embedded host",
-      "aliases": ["desktop-shell", "tauri", "braid-desktop", "embedded-host", "native-ipc"],
+      "aliases": ["desktop-shell", "tauri", "braid-desktop", "embedded-host", "native-ipc", "tray-status-menu", "close-to-hide"],
       "module_root": "desktop-shell",
       "entries": ["src-tauri/src/lib.rs"],
       "symbols": [
@@ -752,6 +752,18 @@
           "name": "init_for_data_dir",
           "kind": "function",
           "visibility": "public"
+        },
+        {
+          "file": "src-tauri/src/tray.rs",
+          "name": "TrayMenuState",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "src-tauri/src/tray.rs",
+          "name": "menu_spec",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -761,13 +773,14 @@
         "src-tauri/src/logging.rs",
         "src-tauri/src/main.rs",
         "src-tauri/src/secret.rs",
+        "src-tauri/src/tray.rs",
         "src-tauri/tauri.conf.json"
       ],
       "tests": ["src-tauri/tests/ipc_and_embedded_host_tests.rs"],
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal", "server"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, owns the registry that administers federated peers, mirrors aggregated approvals onto the tray badge, bridges workspace file changes to bound threads, guards exit while a turn or terminal is live, loads the built workbench and exposes only native window, dialog and tray commands.",
+      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, owns the registry that administers federated peers, mirrors aggregated approvals onto the tray badge, renders the tray status menu from a bounded credential-free model, hides the window instead of exiting, restores and focuses it on Open Braid, Dock reopen or app reopen, bridges workspace file changes to bound threads, guards quit while a turn or terminal is live, loads the built workbench and exposes only native window, dialog and tray commands.",
       "read_scope": [
         "src-tauri/build.rs",
         "src-tauri/capabilities/default.json",
@@ -776,6 +789,7 @@
         "src-tauri/src/logging.rs",
         "src-tauri/src/main.rs",
         "src-tauri/src/secret.rs",
+        "src-tauri/src/tray.rs",
         "src-tauri/tests/ipc_and_embedded_host_tests.rs",
         "src-tauri/tauri.conf.json"
       ],
@@ -784,7 +798,7 @@
     {
       "id": "client-runtime",
       "name": "Frontend host state and transports",
-      "aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "pty-client", "host-manager", "global-approvals"],
+      "aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "pty-client", "host-manager", "global-approvals"],
       "module_root": "client-runtime",
       "entries": ["packages/client-runtime/src/index.ts"],
       "symbols": [
@@ -829,6 +843,12 @@
           "name": "HostManager",
           "kind": "class",
           "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::listRecentThreads",
+          "kind": "method",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -846,7 +866,7 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment and checkpoint events, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
+      "responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment and checkpoint events, reads recent threads across projects, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
       "read_scope": [
         "packages/client-runtime/src/host-manager.ts",
         "packages/client-runtime/src/http-client.ts",
@@ -863,7 +883,7 @@
     {
       "id": "workbench-ui",
       "name": "React workbench and platform boundary",
-      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action"],
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model"],
       "module_root": "workbench-ui",
       "entries": ["src/main.tsx"],
       "symbols": [
@@ -932,14 +952,28 @@
           "name": "RemoteDirectoryBrowser",
           "kind": "function",
           "visibility": "public"
+        },
+        {
+          "file": "src/app/tray-menu.ts",
+          "name": "buildTrayMenuModel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/app/tray-menu.ts",
+          "name": "planTrayAction",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
         "src/__tests__/multi-host-and-phase3.test.tsx",
         "src/__tests__/review-and-queue.test.tsx",
         "src/__tests__/setup.ts",
+        "src/__tests__/tray-menu.test.ts",
         "src/app/App.tsx",
         "src/app/providers.tsx",
+        "src/app/tray-menu.ts",
         "src/components/agentic/attachment-chip.tsx",
         "src/components/agentic/questionnaire-card.tsx",
         "src/components/ui/checkbox.tsx",
@@ -973,20 +1007,23 @@
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
         "src/__tests__/multi-host-and-phase3.test.tsx",
-        "src/__tests__/review-and-queue.test.tsx"
+        "src/__tests__/review-and-queue.test.tsx",
+        "src/__tests__/tray-menu.test.ts"
       ],
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar, the multi-host switcher with remote-host administration, approval inbox with questionnaire cards and settings dialog, remote directory browsing, pull-request badges and handoff cards, gates file restoration and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar, the multi-host switcher with remote-host administration, approval inbox with questionnaire cards and settings dialog, remote directory browsing, pull-request badges and handoff cards, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
         "src/__tests__/multi-host-and-phase3.test.tsx",
         "src/__tests__/review-and-queue.test.tsx",
         "src/__tests__/setup.ts",
+        "src/__tests__/tray-menu.test.ts",
         "src/app/App.tsx",
         "src/app/providers.tsx",
+        "src/app/tray-menu.ts",
         "src/components/agentic/attachment-chip.tsx",
         "src/components/agentic/questionnaire-card.tsx",
         "src/components/ui/checkbox.tsx",

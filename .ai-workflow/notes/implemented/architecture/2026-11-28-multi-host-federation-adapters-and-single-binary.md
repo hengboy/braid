@@ -154,15 +154,19 @@ connections to the app origin, the Tauri IPC origin and http, https, ws and wss 
 accepts only an allowlisted name, a canonical existing path that is not a URL or a flag and carries no
 control characters, confined to allowed project roots outside the data directory, and spawns the
 platform handler or editor binary directly with an argument terminator instead of through a shell. A
-busy exit is confirmed once, asks again after a cancel, and shuts the runtime and terminals down only
-after the operator agrees.
+close hides the window without stopping the host, while a busy quit is confirmed once, asks again
+after a cancel, and shuts the runtime and terminals down only after the operator agrees.
 
 The workbench exposes these decisions where the operator needs them. A desktop-only host switcher shows
 each host's connection state, latency and pending count; a dedicated dialog creates a peer from a
 pairing code or token, rotates a credential when the origin changes, repairs a failed exchange and
 confirms removal; a global approval inbox aggregates every host and jumps to the blocking host, project
-and thread; a settings dialog revokes paired devices and downloads diagnostics; the tray badge mirrors
-the aggregated count. A disabled peer, or one whose credential exchange failed, stays listed with its
+and thread; a settings dialog revokes paired devices and downloads diagnostics; the tray badge and
+status menu mirror the aggregated count and cross-host state. The status menu lists the active host's
+recent threads read through the additive `GET /api/recent-threads` route, opens the aggregate or one
+host's inbox, settings, the add-host dialog or one thread, and records its resident lifecycle in
+[Tray-resident status menu and close-to-hide lifecycle](../feature/2026-11-30-status-bar-menu.md). A
+disabled peer, or one whose credential exchange failed, stays listed with its
 error and management actions while it is barred from becoming the active workspace. The inbox carries
 tool approvals, Quick Action approvals and auth-required threads, renders a questionnaire card for a
 user-input question and answers it with the chosen text, and the header, switcher and tray badge count
@@ -177,8 +181,10 @@ an approval jump survives until its target data arrives. Terminal, attachment, d
 reasoning surfaces continue to gate on the host and provider capability bits.
 
 Delivery stays inside the existing architecture and gate. All wire additions are additive under
-`braid.v1`, migration `0004` only adds `remote_hosts` and `proj_threads.title_locked`, the desktop
-still exposes four native IPC groups, and `.github/workflows/ci.yml` still runs one `pnpm verify` step.
+`braid.v1`, migration `0004` only adds `remote_hosts` and `proj_threads.title_locked`, the recent-thread
+route answers the existing `ThreadsResponse`, the desktop still exposes four native IPC groups with the
+tray group carrying the approval badge and the status-menu model, and `.github/workflows/ci.yml` still
+runs one `pnpm verify` step.
 A separate Linux workflow builds the embedded binary, stages it without `dist/`, Node or Bun, and
 asserts the embedded client, SPA fallback, MIME types and API `404`. The browser acceptance check runs
 two real-Chrome profiles: a pure-browser host serving the embedded client from a `dist/`-free
@@ -250,8 +256,9 @@ directory, and a desktop bridge driving one local host plus two peers.
   tree adds a root, and a root that disappears yields a not-found answer instead of a stale listing.
 - Diagnostics are safe to attach to a support request only because the shared policy covers every
   credential shape it knows; a new credential label must be added to that policy, not to a call site.
-- Desktop logs cannot grow without bound, the diagnostics tail stays chronological, and a busy exit is
-  never silent: the operator either confirms it or the windows stay open.
+- Desktop logs cannot grow without bound, the diagnostics tail stays chronological, and closing a
+  window only hides it, so a busy quit is never silent: the operator either confirms it or the shell
+  keeps running.
 - A peer whose credential exchange fails stays visible, repairable and out of the active pool, so an
   expired token costs one edit instead of a re-registration.
 - The OpenCode and ACP adapters place upstream protocol drift behind a Rust boundary, so a changed
