@@ -758,8 +758,25 @@ pub fn run() {
             // command pushes, while providers, credentials and persistence stay in the host.
             let mut tray = tauri::tray::TrayIconBuilder::with_id("braid")
                 .tooltip(commands::tray_badge(None).1);
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray = tray.icon(icon);
+            #[cfg(target_os = "macos")]
+            {
+                // A template image is drawn by macOS in the current menu bar foreground color
+                // (black on a light bar, white on a dark one), so the artwork stays white on a
+                // transparent background here.
+                let icon =
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))
+                        .map_err(|error| {
+                        std::io::Error::other(format!(
+                            "tray template icon could not be decoded: {error}"
+                        ))
+                    })?;
+                tray = tray.icon(icon).icon_as_template(true);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray = tray.icon(icon);
+                }
             }
             tray.build(app)?;
             Ok(())
