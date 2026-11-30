@@ -402,17 +402,23 @@ overrides it. `braid tools list|install|remove` manages registry tools under `~/
 
 ### Desktop shell
 
-The desktop shell loads `../dist` through `src-tauri/tauri.conf.json`, so build the workbench first.
-It starts the same embedded server on an ephemeral loopback port, generates a per-process token
-that never touches disk, registers an OS-keyring-backed secret store (`keyring-core`: Apple
-Keychain, Windows Credential Manager, Linux keyutils), owns the peer registry and mirrors the
-aggregated pending-approval count onto the tray badge. Automated tests use the in-memory mock store
-so they never trigger a keychain prompt.
+The desktop shell reads `src-tauri/tauri.conf.json`: a debug build loads the Vite dev server from
+`build.devUrl` (`http://localhost:5173`), so `pnpm dev` must run beside the debug `cargo run`, while
+a bundled build embeds `../dist` through `build.frontendDist`, so `pnpm build` precedes
+`cargo tauri build`. It starts the same embedded server on an ephemeral loopback port, generates a
+per-process token that never touches disk, registers an OS-keyring-backed secret store
+(`keyring-core`: Apple Keychain, Windows Credential Manager, Linux keyutils), owns the peer
+registry and mirrors the aggregated pending-approval count onto the tray badge. Automated tests use
+the in-memory mock store, so they never trigger a keychain prompt.
 
 ```bash
+# debug: both terminals are required
+pnpm dev                                         # terminal 1: serves build.devUrl
+cargo run --manifest-path src-tauri/Cargo.toml   # terminal 2: debug shell
+
+# bundle: embeds ../dist
 pnpm build
-cargo run --manifest-path src-tauri/Cargo.toml   # dev run
-cargo tauri build                                # bundle (needs the Tauri CLI)
+cargo tauri build                                # needs the Tauri CLI
 ```
 
 ## Data directory
