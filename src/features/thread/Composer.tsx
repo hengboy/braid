@@ -812,6 +812,9 @@ export function Composer({
         </div>
 
         <div className="flex items-center gap-1 text-xs text-muted-foreground">
+          <span className="text-[0.65rem] text-muted-foreground">
+            Follow-up
+          </span>
           {steerable ? (
             <Button
               variant="ghost"

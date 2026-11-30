@@ -38,7 +38,24 @@ export function PairDialog({ open, onPair }: PairDialogProps) {
       open={open}
       title="Pair this browser"
       description="Enter the one-time code printed by the host. The session cookie stays HttpOnly."
+      className="w-[380px] max-w-[92vw]"
     >
+      <div className="mb-3 flex items-center gap-2">
+        <span
+          aria-hidden="true"
+          className="flex size-8 items-center justify-center rounded-lg border border-accent/30 bg-accent/15 text-sm font-semibold text-accent"
+        >
+          B
+        </span>
+        <div className="min-w-0">
+          <p className="text-sm font-semibold tracking-tight text-foreground">
+            Braid
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Local workbench bridge
+          </p>
+        </div>
+      </div>
       <form
         className="flex flex-col gap-2"
         onSubmit={(event) => void submit(event)}

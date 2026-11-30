@@ -324,7 +324,7 @@ export function QuickActionsPanel({
                 return (
                   <li
                     key={action.action_id}
-                    className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface px-2 py-1"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5 transition-colors hover:border-border-strong"
                   >
                     <span className="flex min-w-0 flex-col">
                       <span className="truncate text-xs text-foreground">

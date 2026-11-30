@@ -524,12 +524,17 @@ async function assertNoBrowserToken(page) {
 
 /** Switches the desktop multi-host switcher to the row carrying `name`. */
 async function selectHost(page, name) {
-  const row = page
-    .locator('section[data-testid="host-switcher"] li')
-    .filter({ hasText: name })
-    .first();
+  const switcher = page.locator('section[data-testid="host-switcher"]');
+  if (!(await switcher.isVisible())) {
+    await page.locator('[aria-label^="Switch host:"]').click();
+  }
+  await switcher.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  const row = switcher.locator("li").filter({ hasText: name }).first();
   await row.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   await row.locator("button").first().click();
+  await switcher
+    .waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT })
+    .catch(() => undefined);
   await page.waitForFunction(
     (wanted) => {
       const header = document.querySelector("header");
@@ -738,7 +743,7 @@ async function rawPendingApprovalCount(page, timeout = 20_000) {
 /** Opens Host settings and lists the paired devices through the UI. */
 async function openDeviceSettings(page) {
   await page.getByRole("button", { name: "Settings" }).click();
-  const dialog = page.getByRole("dialog", { name: "Device settings" });
+  const dialog = page.getByRole("dialog", { name: "Settings" });
   await dialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   return dialog;
 }
@@ -999,6 +1004,7 @@ async function runPureBrowserProfile({
     const mobileCode = mintPairingCode(staged, home);
     await mobile.goto(baseUrl, { waitUntil: "networkidle" });
     await pairThroughUi(mobile, mobileCode);
+    await openAddProjectForm(mobile);
     await mobile.locator("#project-name").fill("Mobile Project");
     await mobile.locator("#root-path").fill(home);
     await mobile.getByRole("button", { name: "Create Project" }).click();
@@ -1006,6 +1012,17 @@ async function runPureBrowserProfile({
       .getByRole("button", { name: "Mobile Project", exact: true })
       .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     await createThreadThroughUi(mobile, "main");
+    // The narrow layout overlays the sidebar, so hide it before typing and
+    // prove the toggle restores it.
+    const hideSidebar = mobile.getByRole("button", { name: "Hide sidebar" });
+    if ((await hideSidebar.count()) > 0) {
+      await hideSidebar.click();
+      const showSidebar = mobile.getByRole("button", { name: "Show sidebar" });
+      await showSidebar.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      await showSidebar.click();
+      await hideSidebar.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      await hideSidebar.click();
+    }
     // The host advertises OpenCode first; the deterministic approval turn runs
     // against the fake codex shim instead.
     await mobile.locator("#composer-model").click();
@@ -1205,6 +1222,10 @@ async function runDesktopBridgeProfile({
     await page.goto(localBase, { waitUntil: "networkidle" });
     await page
       .locator('section[data-testid="host-switcher"]')
+      .waitFor({ state: "attached", timeout: DEFAULT_TIMEOUT });
+    await page.locator('[aria-label^="Switch host:"]').click();
+    await page
+      .locator('section[data-testid="host-switcher"]')
       .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     await page.waitForFunction(
       () =>
@@ -1216,6 +1237,7 @@ async function runDesktopBridgeProfile({
       await waitForHostStatus(page, name, "Connected", DEFAULT_TIMEOUT);
     }
     await screenshot(page, screenshotDir, "d1-three-hosts-connected");
+    await page.keyboard.press("Escape");
     console.log("PASS desktop-switcher-lists-three-connected-hosts");
 
     // ---------------------------------------------------------- local project
@@ -1324,7 +1346,9 @@ async function runDesktopBridgeProfile({
       },
     );
     await page.getByRole("button", { name: /^Approvals/ }).click();
-    const inbox = page.locator('section[aria-label="Approval inbox"]');
+    const approvalSheet = page.getByRole("dialog", { name: /approval inbox/i });
+    await approvalSheet.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const inbox = approvalSheet.locator('section[aria-label="Approval inbox"]');
     await inbox.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     const inboxRow = inbox
       .locator("li")
@@ -1338,10 +1362,27 @@ async function runDesktopBridgeProfile({
       LONG_TIMEOUT,
     );
     await screenshot(page, screenshotDir, "d3-cross-host-approval-inbox");
-    await inboxRow.getByRole("button", { name: /^Approve / }).click();
-    await inbox
+    // A backdrop click left of the right-side sheet dismisses it.
+    await page.mouse.click(20, 400);
+    await approvalSheet.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+    await page.getByRole("button", { name: /^Approvals/ }).click();
+    await approvalSheet.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const reopenedInbox = approvalSheet.locator(
+      'section[aria-label="Approval inbox"]',
+    );
+    const reopenedRow = reopenedInbox
+      .locator("li")
+      .filter({ hasText: registered2.host_id })
+      .first();
+    await reopenedRow.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await reopenedRow.getByRole("button", { name: /^Approve / }).click();
+    await reopenedInbox
       .getByText("No pending approvals.")
       .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await approvalSheet
+      .getByRole("button", { name: "Close approvals" })
+      .click();
+    await approvalSheet.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
     await waitForTrayBadge(
       page,
       (value) => value === null,
@@ -1809,7 +1850,10 @@ async function createThreadThroughUi(page, workspaceMode = "auto") {
   if ((await selector.count()) > 0) {
     await selector.selectOption(workspaceMode);
   }
-  await page.getByRole("button", { name: "New Thread" }).click();
+  await page
+    .locator('section[aria-label="Threads"]')
+    .getByRole("button", { name: "New Thread", exact: true })
+    .click();
   const textbox = page.getByRole("textbox", { name: "Message" });
   await textbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
   return textbox;
@@ -2114,7 +2158,10 @@ async function runLegacyProfile({
     await createProjectThroughUi(page, "E2E Project", initialProjectRoot);
     const modeCheckbox = page.getByLabel("Workspace mode");
     await modeCheckbox.selectOption("main");
-    await page.getByRole("button", { name: "New Thread" }).click();
+    await page
+      .locator('section[aria-label="Threads"]')
+      .getByRole("button", { name: "New Thread", exact: true })
+      .click();
     const firstTextbox = page.getByRole("textbox", { name: "Message" });
     await firstTextbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
 
@@ -2220,9 +2267,9 @@ async function runLegacyProfile({
 
     // Two untitled worktree threads created in one browser task.
     await page.evaluate(() => {
-      const button = Array.from(document.querySelectorAll("button")).find(
-        (candidate) => candidate.textContent?.trim() === "New Thread",
-      );
+      const button = Array.from(
+        document.querySelectorAll('section[aria-label="Threads"] button'),
+      ).find((candidate) => candidate.textContent?.trim() === "New Thread");
       if (!button) throw new Error("New Thread button missing");
       button.click();
       button.click();
@@ -3150,7 +3197,10 @@ async function runLegacyProfile({
     await selectThread(page, 0);
     // A second thread bound to the same (main) workspace via the public create surface.
     await page.getByLabel("Workspace mode").selectOption("main");
-    await page.getByRole("button", { name: "New Thread" }).click();
+    await page
+      .locator('section[aria-label="Threads"]')
+      .getByRole("button", { name: "New Thread", exact: true })
+      .click();
     await page.getByRole("textbox", { name: "Message" }).waitFor({
       state: "visible",
       timeout: LONG_TIMEOUT,

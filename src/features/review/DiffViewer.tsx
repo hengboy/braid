@@ -885,7 +885,7 @@ export function DiffViewer({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-2 py-1.5">
         <span className="text-xs font-semibold text-foreground">
           Files changed
         </span>
@@ -984,7 +984,7 @@ export function DiffViewer({
         <p className="text-xs text-muted-foreground">{paging.note}</p>
       ) : null}
 
-      <div className="flex flex-wrap items-center gap-1">
+      <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-surface px-2 py-1.5">
         <Button
           size="sm"
           variant="outline"

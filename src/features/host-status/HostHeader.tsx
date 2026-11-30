@@ -10,6 +10,10 @@ export type HostHeaderProps = {
   pendingApprovals?: number;
   onOpenApprovals?: () => void;
   onOpenSettings?: () => void;
+  /** Opens the sidebar host switcher popover; present only with peers. */
+  onToggleHosts?: () => void;
+  /** Whether the host switcher popover is currently open. */
+  hostsOpen?: boolean;
 };
 
 function healthLabel(status: ProviderHealthStatus): string {
@@ -36,6 +40,8 @@ export function HostHeader({
   pendingApprovals,
   onOpenApprovals,
   onOpenSettings,
+  onToggleHosts,
+  hostsOpen = false,
 }: HostHeaderProps) {
   const providers = descriptor?.available_providers ?? [];
   const allReady =
@@ -98,18 +104,26 @@ export function HostHeader({
       </div>
 
       <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <p className="truncate text-sm font-medium text-foreground">
+        <button
+          type="button"
+          onClick={onToggleHosts}
+          disabled={!onToggleHosts}
+          aria-label={`Switch host: ${descriptor ? descriptor.display_name : "Connecting"}`}
+          aria-haspopup={onToggleHosts ? "dialog" : undefined}
+          aria-expanded={onToggleHosts ? hostsOpen : undefined}
+          className="flex min-w-0 flex-1 flex-col rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-default"
+        >
+          <span className="truncate text-sm font-medium text-foreground">
             {descriptor ? descriptor.display_name : "Connecting…"}
-          </p>
-          <p className="truncate text-xs text-muted-foreground">
+          </span>
+          <span className="truncate text-xs text-muted-foreground">
             {descriptor
               ? descriptor.kind === "local_embedded"
                 ? "Local host"
                 : "Remote host"
               : "Waiting for host"}
-          </p>
-        </div>
+          </span>
+        </button>
         <div className="flex shrink-0 items-center gap-1">
           {descriptor ? (
             <Badge tone="neutral">

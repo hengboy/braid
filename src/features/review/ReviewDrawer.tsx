@@ -212,7 +212,7 @@ export function ReviewDrawer({
       <div
         role="tablist"
         aria-label="Review tabs"
-        className="flex items-center gap-1 border-b border-border px-2 py-1"
+        className="mx-2 mt-2 flex items-center gap-0.5 rounded-lg bg-surface-muted p-0.5"
       >
         {tabs.map((candidate) => (
           <button
@@ -221,11 +221,11 @@ export function ReviewDrawer({
             role="tab"
             aria-selected={activeTab === candidate.id}
             className={cn(
-              "rounded-md px-2 py-1 text-xs",
+              "flex-1 rounded-md px-2 py-1 text-xs transition-colors",
               "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
               activeTab === candidate.id
-                ? "bg-accent/10 font-medium text-foreground"
-                : "text-muted-foreground hover:bg-surface-muted",
+                ? "bg-surface-raised font-medium text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
             )}
             onClick={() => onTabChange?.(candidate.id)}
           >
@@ -235,7 +235,7 @@ export function ReviewDrawer({
       </div>
 
       {activeTab === "diff" ? (
-        <div className="flex flex-col gap-1 border-b border-border px-2 py-1">
+        <div className="mx-2 mt-2 flex flex-col gap-1 rounded-lg border border-border bg-surface px-2 py-1.5">
           {onGenerateCommitMessage ? (
             <div className="flex items-center gap-2">
               <Button

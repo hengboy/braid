@@ -75,17 +75,17 @@ export function HostSwitcher({
     <section
       data-testid="host-switcher"
       aria-label="Hosts"
-      className="flex flex-col gap-2 border-b border-border p-3"
+      className="flex flex-col gap-2 p-3"
     >
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+        <h2 className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
           Hosts
         </h2>
-        <Button size="sm" variant="outline" onClick={() => onAdd?.()}>
+        <Button size="sm" variant="ghost" onClick={() => onAdd?.()}>
           Add remote host
         </Button>
       </div>
-      <ul className="flex flex-col gap-1">
+      <ul className="flex flex-col gap-0.5">
         {hosts.map((host) => {
           const remote = host.kind === "remote_headless";
           const active = host.hostId === activeHostId;
@@ -96,8 +96,8 @@ export function HostSwitcher({
             <li
               key={host.hostId}
               className={cn(
-                "flex flex-col gap-1 rounded-md border border-border p-2",
-                active ? "bg-accent/10" : "bg-transparent",
+                "flex flex-col gap-1 rounded-md px-2 py-1.5 transition-colors",
+                active ? "bg-accent/10" : "hover:bg-surface-muted",
                 !selectable && "opacity-60",
               )}
             >

@@ -13,7 +13,7 @@ import type {
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { Folder } from "lucide-react";
+import { Folder, Pencil } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -292,20 +292,20 @@ export function ThreadWorkspace({
       aria-label="Thread workspace"
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
     >
-      <div className="flex items-center gap-2 border-b border-border px-4 py-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-4 py-2">
+        <div className="flex min-w-0 flex-1 basis-full items-center gap-1.5 min-[901px]:basis-auto">
           {projectName ? (
             <>
               <Folder
                 aria-hidden="true"
-                className="size-3.5 shrink-0 text-muted-foreground"
+                className="hidden size-3.5 shrink-0 text-muted-foreground min-[901px]:block"
               />
-              <span className="max-w-40 truncate text-xs text-muted-foreground">
+              <span className="hidden max-w-40 truncate text-xs text-muted-foreground min-[901px]:block">
                 {projectName}
               </span>
               <span
                 aria-hidden="true"
-                className="text-xs text-muted-foreground"
+                className="hidden text-xs text-muted-foreground min-[901px]:inline"
               >
                 /
               </span>
@@ -313,7 +313,7 @@ export function ThreadWorkspace({
           ) : null}
           {titleDraft === null ? (
             <>
-              <h1 className="truncate text-sm font-semibold">
+              <h1 className="min-w-0 truncate text-sm font-semibold">
                 {thread.title.trim() || "New thread"}
               </h1>
               {onRenameThread ? (
@@ -323,7 +323,11 @@ export function ThreadWorkspace({
                   aria-label="Rename thread"
                   onClick={() => setTitleDraft(thread.title)}
                 >
-                  Rename
+                  <Pencil
+                    aria-hidden="true"
+                    className="size-3.5 min-[901px]:hidden"
+                  />
+                  <span className="hidden min-[901px]:inline">Rename</span>
                 </Button>
               ) : null}
             </>
@@ -364,7 +368,7 @@ export function ThreadWorkspace({
           )}
           <ThreadStatusBadge status={thread.status} />
         </div>
-        <div className="flex min-w-0 shrink-0 items-center gap-2 text-xs text-muted-foreground">
+        <div className="ml-auto flex min-w-0 shrink-0 items-center gap-2 text-xs text-muted-foreground">
           <span className="hidden min-w-0 items-center gap-1 sm:flex">
             <span className="font-mono text-foreground/80">
               {thread.provider}

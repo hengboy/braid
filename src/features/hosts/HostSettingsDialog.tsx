@@ -214,62 +214,81 @@ export function HostSettingsDialog({
           onClose?.();
         }
       }}
-      title="Device settings"
+      title="Settings"
       description="Paired devices and host diagnostics."
+      className="w-[640px] max-w-[92vw] max-h-[85vh] overflow-y-auto"
     >
-      <div className="flex flex-col gap-3">
-        {loading ? (
-          <p className="text-xs text-muted-foreground">Loading devices…</p>
-        ) : devices.length === 0 ? (
-          loadError ? null : (
-            <p className="text-xs text-muted-foreground">No paired devices.</p>
-          )
-        ) : (
-          <div className="flex flex-col gap-2">
-            {activeDevices.length > 0 ? (
-              <ul className="flex flex-col gap-2">
-                {activeDevices.map(deviceRow)}
-              </ul>
-            ) : null}
-            {revokedDevices.length > 0 ? (
-              <section
-                aria-label="Revoked devices"
-                className="flex flex-col gap-2"
-              >
-                <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-                  Revoked
-                </h3>
+      <div className="flex flex-col gap-4">
+        <section className="flex flex-col gap-2">
+          <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+            Devices
+          </h3>
+          {loading ? (
+            <p className="text-xs text-muted-foreground">Loading devices…</p>
+          ) : devices.length === 0 ? (
+            loadError ? null : (
+              <p className="text-xs text-muted-foreground">
+                No paired devices.
+              </p>
+            )
+          ) : (
+            <div className="flex flex-col gap-2">
+              {activeDevices.length > 0 ? (
                 <ul className="flex flex-col gap-2">
-                  {revokedDevices.map(deviceRow)}
+                  {activeDevices.map(deviceRow)}
                 </ul>
-              </section>
-            ) : null}
+              ) : null}
+              {revokedDevices.length > 0 ? (
+                <section
+                  aria-label="Revoked devices"
+                  className="flex flex-col gap-2"
+                >
+                  <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+                    Revoked
+                  </h3>
+                  <ul className="flex flex-col gap-2">
+                    {revokedDevices.map(deviceRow)}
+                  </ul>
+                </section>
+              ) : null}
+            </div>
+          )}
+          {loadError ? (
+            <p className="text-xs text-danger" role="alert">
+              {loadError}
+            </p>
+          ) : null}
+          {revokeError ? (
+            <p className="text-xs text-danger" role="alert">
+              {revokeError}
+            </p>
+          ) : null}
+        </section>
+        <section className="flex flex-col gap-2">
+          <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+            Diagnostics
+          </h3>
+          <p className="text-xs text-muted-foreground">
+            Download a redacted bundle of host configuration, logs and runtime
+            counters.
+          </p>
+          {exportError ? (
+            <p className="text-xs text-danger" role="alert">
+              {exportError}
+            </p>
+          ) : null}
+          <div>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={exporting}
+              onClick={() => void exportBundle()}
+            >
+              {exporting ? "Exporting…" : "Export diagnostics"}
+            </Button>
           </div>
-        )}
-        {loadError ? (
-          <p className="text-xs text-danger" role="alert">
-            {loadError}
-          </p>
-        ) : null}
-        {revokeError ? (
-          <p className="text-xs text-danger" role="alert">
-            {revokeError}
-          </p>
-        ) : null}
-        {exportError ? (
-          <p className="text-xs text-danger" role="alert">
-            {exportError}
-          </p>
-        ) : null}
+        </section>
         <div className="flex justify-end gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={exporting}
-            onClick={() => void exportBundle()}
-          >
-            Export diagnostics
-          </Button>
           <Button size="sm" variant="ghost" onClick={() => onClose?.()}>
             Done
           </Button>

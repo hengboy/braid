@@ -749,6 +749,30 @@ describe("Braid workbench app flow", () => {
     );
   });
 
+  it("sidebar toggle hides and restores navigation", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+
+    renderApp(client);
+
+    const navigation = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    expect(navigation).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Hide sidebar" }));
+    expect(
+      screen.queryByRole("complementary", { name: /projects/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Show sidebar" }));
+    expect(
+      screen.getByRole("complementary", { name: /projects/i }),
+    ).toBeInTheDocument();
+  });
+
   it("creates_project_and_thread", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
@@ -2573,9 +2597,12 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     renderSwitching(h);
 
     fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
-    await screen.findByRole("button", { name: "braid" });
+    await screen.findByRole("button", { name: "braid", hidden: true });
     fireEvent.click(
-      await screen.findByRole("button", { name: /add project/i }),
+      await screen.findByRole("button", {
+        name: /add project/i,
+        hidden: true,
+      }),
     );
     fireEvent.change(screen.getByLabelText("Project name"), {
       target: { value: "draft-name" },
@@ -2583,12 +2610,19 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     fireEvent.change(screen.getByLabelText("Root path"), {
       target: { value: "/draft/path" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Browse", hidden: true }),
+    );
     const browser = await screen.findByRole("region", {
       name: /remote directories/i,
+      hidden: true,
     });
-    fireEvent.click(within(browser).getByRole("button", { name: "/a" }));
-    expect(within(browser).getByRole("status")).toHaveTextContent("/a");
+    fireEvent.click(
+      within(browser).getByRole("button", { name: "/a", hidden: true }),
+    );
+    expect(
+      within(browser).getByRole("status", { hidden: true }),
+    ).toHaveTextContent("/a");
 
     h.select("host-b");
 
@@ -2596,12 +2630,18 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
       screen.getByRole("region", { name: /approval inbox/i }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("region", { name: /remote directories/i }),
+      screen.queryByRole("region", {
+        name: /remote directories/i,
+        hidden: true,
+      }),
     ).not.toBeInTheDocument();
-    await screen.findByRole("button", { name: "braid" });
+    await screen.findByRole("button", { name: "braid", hidden: true });
     expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
     fireEvent.click(
-      await screen.findByRole("button", { name: /add project/i }),
+      await screen.findByRole("button", {
+        name: /add project/i,
+        hidden: true,
+      }),
     );
     expect(screen.getByLabelText("Project name")).toHaveValue("");
     expect(screen.getByLabelText("Root path")).toHaveValue("");
@@ -2635,11 +2675,18 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     renderSwitching(h);
 
     fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Cancel", hidden: true }),
+    );
     expect(
-      screen.getByRole("button", { name: /stop\s*&\s*hold queue/i }),
+      screen.getByRole("button", {
+        name: /stop\s*&\s*hold queue/i,
+        hidden: true,
+      }),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Rename thread" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename thread", hidden: true }),
+    );
     expect(screen.getByLabelText("Thread title")).toHaveValue("Alpha");
 
     h.select("host-b");
@@ -2649,13 +2696,21 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     ).toBeInTheDocument();
     expect(screen.queryByLabelText("Thread title")).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
+      screen.queryByRole("button", {
+        name: /stop\s*&\s*hold queue/i,
+        hidden: true,
+      }),
     ).not.toBeInTheDocument();
 
     h.select("host-a");
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
+      screen.getByRole("button", { name: "Cancel", hidden: true }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: /stop\s*&\s*hold queue/i,
+        hidden: true,
+      }),
     ).not.toBeInTheDocument();
   });
 });
