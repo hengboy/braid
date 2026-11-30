@@ -54,8 +54,11 @@ const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "
 /// Longest wait for the server announcement or the first stream frame.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Longest time a model-catalog read may take before discovery degrades to the neutral fallback.
+/// Longest time discovery keeps polling a model catalog the server still reports as empty.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Pause between catalog reads while a freshly started server is still loading its providers.
+const CATALOG_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Base URL and credentials of one OpenCode server.
 struct ServerEndpoint {
@@ -301,19 +304,32 @@ impl OpenCodeAdapter {
         Ok(endpoint)
     }
 
-    /// Reads the server's model catalog, or reports why it is unavailable.
-    async fn read_catalog(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
-        let endpoint = self.discovery_endpoint().await?;
-        let response = self
-            .call(
-                &endpoint,
-                reqwest::Method::GET,
-                "/api/model",
-                None,
-                "model catalog",
-            )
-            .await?;
-        Ok(protocol::catalog_models(&response))
+    /// Polls the model catalog until the server reports a non-empty raw `data` array.
+    ///
+    /// A freshly started server answers `GET /api/model` with an empty catalog for a few seconds
+    /// before it knows its providers, so a single read would degrade discovery to the neutral
+    /// fallback permanently. A non-empty raw array is authoritative even when it holds no enabled
+    /// model, while an HTTP or transport error still returns at once so the fallback stays fast.
+    /// The caller bounds this poll with the catalog window; a sleep that outlives it is cancelled.
+    async fn settle_catalog(
+        &self,
+        endpoint: &ServerEndpoint,
+    ) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        loop {
+            let response = self
+                .call(
+                    endpoint,
+                    reqwest::Method::GET,
+                    "/api/model",
+                    None,
+                    "model catalog",
+                )
+                .await?;
+            if protocol::catalog_has_rows(&response) {
+                return Ok(protocol::catalog_models(&response));
+            }
+            tokio::time::sleep(CATALOG_RETRY_INTERVAL).await;
+        }
     }
 
     /// Resolves the endpoint of an already running server for calls without a turn context.
@@ -583,8 +599,13 @@ impl ProviderAdapter for OpenCodeAdapter {
 
     async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
         // Discovery must never hang or fail: a slow, unreachable or malformed catalog degrades to the
-        // neutral default so thread creation still has a selectable model.
-        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, self.read_catalog()).await;
+        // neutral default so thread creation still has a selectable model. Resolving the endpoint
+        // stays outside the catalog window because a cold managed start is bounded by the connect
+        // timeout, while only the settle poll below spends the catalog budget.
+        let Ok(endpoint) = self.discovery_endpoint().await else {
+            return Ok(vec![fallback_model()]);
+        };
+        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, self.settle_catalog(&endpoint)).await;
         Ok(match catalog {
             Ok(Ok(models)) if !models.is_empty() => models,
             _ => vec![fallback_model()],

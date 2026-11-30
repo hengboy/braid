@@ -58,6 +58,18 @@ pub fn is_connected(payload: &str) -> bool {
         .is_ok_and(|frame| frame.get("type").and_then(Value::as_str) == Some("server.connected"))
 }
 
+/// Reports whether a `GET /api/model` response carries at least one raw catalog row.
+///
+/// A server that just started answers with an empty `data` array until its providers are loaded, so
+/// only a non-empty array proves the catalog has settled. An absent or non-array `data` is not a
+/// settled catalog either.
+pub fn catalog_has_rows(response: &Value) -> bool {
+    response
+        .get("data")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty())
+}
+
 /// Maps a `GET /api/model` response to the enabled models, keyed by `<providerID>/<modelID>`.
 ///
 /// The server returns every model it knows, including disabled ones and rows without a provider or

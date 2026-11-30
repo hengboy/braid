@@ -1,5 +1,6 @@
 //! Behavior tests for the native OpenCode v2 adapter against an offline HTTP+SSE mock server.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +94,7 @@ struct MockState {
     script: Arc<Mutex<Vec<String>>>,
     recovered: Arc<Mutex<String>>,
     catalog: Arc<Mutex<Value>>,
+    catalog_sequence: Arc<Mutex<VecDeque<Value>>>,
     fail_catalog: Arc<AtomicBool>,
 }
 
@@ -347,7 +349,12 @@ async fn model_catalog(State(state): State<MockState>, headers: HeaderMap) -> Re
     if state.fail_catalog.load(Ordering::SeqCst) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Json(state.catalog.lock().await.clone()).into_response()
+    let sequenced = state.catalog_sequence.lock().await.pop_front();
+    let catalog = match sequenced {
+        Some(response) => response,
+        None => state.catalog.lock().await.clone(),
+    };
+    Json(catalog).into_response()
 }
 
 struct MockServer {
@@ -360,6 +367,11 @@ impl MockServer {
     /// Replaces the catalog returned by `GET /api/model` for subsequent reads.
     async fn set_catalog(&self, catalog: Value) {
         *self.state.catalog.lock().await = catalog;
+    }
+
+    /// Queues one-off responses ahead of the configured final catalog.
+    async fn queue_catalog_responses(&self, responses: Vec<Value>) {
+        *self.state.catalog_sequence.lock().await = responses.into();
     }
 
     /// Makes `GET /api/model` answer with HTTP 500 until the server is dropped.
@@ -384,6 +396,7 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
         script: Arc::new(Mutex::new(script)),
         recovered: Arc::new(Mutex::new(recovered.to_owned())),
         catalog: Arc::new(Mutex::new(json!({ "data": [] }))),
+        catalog_sequence: Arc::new(Mutex::new(VecDeque::new())),
         fail_catalog: Arc::new(AtomicBool::new(false)),
     };
     let app = Router::new()
@@ -1329,6 +1342,45 @@ async fn catalog_lists_enabled_models_with_provider_qualified_ids() {
         deepseek.reasoning_efforts,
         vec!["high", "low", "max"],
         "variant ids should be preserved as reasoning efforts in order: {deepseek:?}"
+    );
+}
+
+#[tokio::test]
+async fn catalog_retries_while_the_server_is_still_settling() {
+    let server = start_mock("secret", vec![], "recovered final").await;
+    server
+        .queue_catalog_responses(vec![json!({"data":[]}), json!({"data":[]})])
+        .await;
+    server
+        .set_catalog(json!({
+            "data": [catalog_model("gateway", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash (latest)", true, &["high"])]
+        }))
+        .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let models = tokio::time::timeout(Duration::from_secs(5), adapter.list_models())
+        .await
+        .expect("catalog discovery should settle within the test timeout")
+        .expect("list models");
+    let ids: Vec<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["gateway/deepseek-v4.1-flash"],
+        "the settled catalog must replace the neutral fallback: {models:?}"
+    );
+    let catalog_requests = server
+        .state
+        .requests
+        .lock()
+        .await
+        .iter()
+        .filter(|request| request.method == "GET" && request.path == "/api/model")
+        .count();
+    assert!(
+        catalog_requests > 1,
+        "a settling catalog must be read more than once; got {catalog_requests} requests"
     );
 }
 
