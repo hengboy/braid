@@ -424,27 +424,33 @@ export function VirtualTimeline({
       isTerminalTurn(turn) && turn.rolled_back_at == null ? (
         <Button
           size="sm"
-          variant="outline"
+          variant="ghost"
+          className="h-6 px-1 text-xs font-normal text-muted-foreground hover:text-foreground"
           onClick={() => void restore("conversation_only", turn)}
         >
           Restore conversation to this turn
         </Button>
       ) : null;
+    // The checkpoint restore entry sits beside the conversation rollback in the
+    // same muted action row instead of adding another card to the turn.
+    const checkpointEntry =
+      turn.checkpoint_id && fileRestoreAvailable ? (
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-6 px-1 text-xs font-normal text-muted-foreground hover:text-foreground"
+          onClick={() => void restore("files_and_conversation", turn)}
+        >
+          Restore checkpoint
+        </Button>
+      ) : null;
     return (
-      <div className="flex flex-col gap-2 py-1">
+      <div data-turn-id={turn.turn_id} className="flex flex-col gap-2.5 py-2.5">
         <MessageBubble
           author="user"
           text={turn.user_message.text}
           attachments={turnAttachments}
           getAttachment={onGetAttachment}
-          checkpointId={
-            turn.checkpoint_id && fileRestoreAvailable
-              ? turn.checkpoint_id
-              : null
-          }
-          onRestoreCheckpoint={() =>
-            void restore("files_and_conversation", turn)
-          }
         />
         {hasAssistantOutput(turn) ? (
           <MessageBubble
@@ -456,13 +462,19 @@ export function VirtualTimeline({
             getBlob={onGetBlob}
           />
         ) : null}
-        {restoreEntry}
-        {turn.checkpoint_id && !fileRestoreAvailable ? (
-          <p className="text-xs text-muted-foreground">
-            File restore needs an exclusive active worktree; conversation
-            rollback stays available.
-          </p>
-        ) : null}
+        <div
+          data-turn-actions
+          className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/40 pt-2"
+        >
+          {restoreEntry}
+          {checkpointEntry}
+          {turn.checkpoint_id && !fileRestoreAvailable ? (
+            <p className="text-xs text-muted-foreground/80">
+              File restore needs an exclusive active worktree; conversation
+              rollback stays available.
+            </p>
+          ) : null}
+        </div>
       </div>
     );
   };

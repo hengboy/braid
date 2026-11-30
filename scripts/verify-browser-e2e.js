@@ -1008,8 +1008,10 @@ async function runPureBrowserProfile({
     await createThreadThroughUi(mobile, "main");
     // The host advertises OpenCode first; the deterministic approval turn runs
     // against the fake codex shim instead.
-    await mobile.locator("#composer-provider").click();
-    await mobile.getByRole("option", { name: "Codex", exact: true }).click();
+    await mobile.locator("#composer-model").click();
+    await mobile
+      .getByRole("option", { name: "GPT-6-Luna", exact: true })
+      .click();
     setCodexMode("approval");
     await submitViaForm(mobile, "mobile approval round trip");
     await screenshot(mobile, screenshotDir, "p5-mobile-working");

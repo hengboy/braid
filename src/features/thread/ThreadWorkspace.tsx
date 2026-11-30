@@ -4,6 +4,7 @@ import type {
   Approval,
   AttachmentInfo,
   HostDescriptor,
+  Project,
   PullRequestRecord,
   PullRequestState,
   Thread,
@@ -12,7 +13,8 @@ import type {
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { useState } from "react";
+import { Folder } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -45,6 +47,19 @@ export type ThreadWorkspaceProps = {
   contextChips?: ContextChip[];
   reviewOpen: boolean;
   onToggleReview: () => void;
+  /** Display name of the thread's project, shown in the workspace breadcrumb. */
+  projectName?: string;
+  /** Creates a thread in the selected project; powers the empty workspace. */
+  onNewThread?: () => void;
+  /** Known hosts for the composer context control. */
+  hosts?: { hostId: string; displayName: string }[];
+  activeHostId?: string;
+  onSelectHost?: (hostId: string) => void;
+  /** Known projects and the selected one for the composer context control. */
+  projects?: Project[];
+  selectedProjectId?: string | null;
+  onSelectProject?: (projectId: string) => void;
+  onStartThread?: (mode: "auto" | "worktree" | "main") => void;
   /** Known pull request stacks per thread id; absent or empty stays silent. */
   pullRequestsByThread?: Record<string, PullRequestRecord[]>;
   /** Requests a manual PR re-sync for the given thread. */
@@ -185,6 +200,15 @@ export function ThreadWorkspace({
   contextChips,
   reviewOpen,
   onToggleReview,
+  projectName,
+  onNewThread,
+  hosts,
+  activeHostId,
+  onSelectHost,
+  projects,
+  selectedProjectId,
+  onSelectProject,
+  onStartThread,
   pullRequestsByThread,
   onRefreshPullRequests,
   onRenameThread,
@@ -194,15 +218,40 @@ export function ThreadWorkspace({
   /** In-progress inline title edit; `null` keeps the title as a heading. */
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
 
+  const threadId = thread?.thread_id ?? null;
+  // The workspace stays mounted across a host's thread switch, so the inline
+  // title edit and the in-flight stop reset with the selected thread.
+  useEffect(() => {
+    setStoppingTurnId(null);
+    setTitleDraft(null);
+  }, [threadId]);
+
   if (!thread) {
     return (
       <section
         aria-label="Thread workspace"
-        className="flex h-full min-h-0 min-w-0 flex-1 items-center justify-center p-6"
+        className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       >
-        <p className="text-sm text-muted-foreground">
-          Select or create a thread to begin.
-        </p>
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+          <span
+            role="img"
+            aria-label="Braid"
+            className="flex size-14 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-2xl font-semibold text-accent"
+          >
+            B
+          </span>
+          <p className="text-lg font-medium tracking-tight text-foreground">
+            Hey, what should we build today?
+          </p>
+          {onNewThread ? (
+            <Button
+              aria-label="Start a new thread"
+              onClick={() => onNewThread()}
+            >
+              New Thread
+            </Button>
+          ) : null}
+        </div>
       </section>
     );
   }
@@ -243,8 +292,25 @@ export function ThreadWorkspace({
       aria-label="Thread workspace"
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
     >
-      <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex items-center gap-2 border-b border-border px-4 py-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {projectName ? (
+            <>
+              <Folder
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+              <span className="max-w-40 truncate text-xs text-muted-foreground">
+                {projectName}
+              </span>
+              <span
+                aria-hidden="true"
+                className="text-xs text-muted-foreground"
+              >
+                /
+              </span>
+            </>
+          ) : null}
           {titleDraft === null ? (
             <>
               <h1 className="truncate text-sm font-semibold">
@@ -298,9 +364,14 @@ export function ThreadWorkspace({
           )}
           <ThreadStatusBadge status={thread.status} />
         </div>
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <span>{thread.provider}</span>
-          <span>{thread.model}</span>
+        <div className="flex min-w-0 shrink-0 items-center gap-2 text-xs text-muted-foreground">
+          <span className="hidden min-w-0 items-center gap-1 sm:flex">
+            <span className="font-mono text-foreground/80">
+              {thread.provider}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="max-w-36 truncate">{thread.model}</span>
+          </span>
           <Button
             size="sm"
             variant={reviewOpen ? "secondary" : "outline"}
@@ -376,26 +447,38 @@ export function ThreadWorkspace({
         </p>
       ) : null}
 
-      {turns.length === 0 && !hot ? (
-        <p className="px-4 pt-4 text-sm text-muted-foreground">
-          No messages yet. Start the conversation below.
-        </p>
-      ) : null}
+      {turns.length === 0 &&
+      !hot &&
+      approvals.length === 0 &&
+      (activities ?? []).length === 0 ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+          <span
+            role="img"
+            aria-label="Braid"
+            className="flex size-12 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-xl font-semibold text-accent"
+          >
+            B
+          </span>
+          <p className="text-base font-medium tracking-tight text-foreground">
+            Hey, what should we build today?
+          </p>
+        </div>
+      ) : (
+        <VirtualTimeline
+          turns={turns}
+          approvals={approvals}
+          hot={hot}
+          onCommand={onCommand}
+          onGetBlob={onGetBlob}
+          attachments={attachments}
+          onGetAttachment={onGetAttachment}
+          workspace={workspace}
+          workspaceExclusive={workspaceExclusive}
+          activities={activities}
+        />
+      )}
 
-      <VirtualTimeline
-        turns={turns}
-        approvals={approvals}
-        hot={hot}
-        onCommand={onCommand}
-        onGetBlob={onGetBlob}
-        attachments={attachments}
-        onGetAttachment={onGetAttachment}
-        workspace={workspace}
-        workspaceExclusive={workspaceExclusive}
-        activities={activities}
-      />
-
-      <div className="border-t border-border">
+      <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
         {/* A queue only exists behind a running turn or a held queue; once the
             thread is idle and unheld the host dispatches queued rows at once. */}
         {queuedTurns.length > 0 && (thread.queue_held || running) ? (
@@ -420,6 +503,13 @@ export function ThreadWorkspace({
           onUploadAttachment={onUploadAttachment}
           onGetAttachment={onGetAttachment}
           contextChips={contextChips}
+          hosts={hosts}
+          activeHostId={activeHostId}
+          onSelectHost={onSelectHost}
+          projects={projects}
+          selectedProjectId={selectedProjectId}
+          onSelectProject={onSelectProject}
+          onStartThread={onStartThread}
         />
       </div>
     </section>

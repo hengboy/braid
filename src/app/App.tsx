@@ -466,7 +466,29 @@ export function App({ client, manager }: AppProps) {
 
   const projectsQuery = useQuery({
     queryKey: projectKeys.list(client.hostId).queryKey,
-    queryFn: () => client.http.listProjects(),
+    queryFn: async () => {
+      const rows = await client.http.listProjects();
+      // Hydrate the first project's conversations with the same read so the
+      // shell can paint its thread context as soon as the project list lands.
+      const first = rows[0];
+      if (first && client.http.listThreads) {
+        try {
+          const firstThreads = await client.http.listThreads(first.project_id);
+          client.store.setThreads(
+            client.hostId,
+            first.project_id,
+            firstThreads,
+          );
+          queryClient.setQueryData(
+            threadKeys.list(client.hostId, first.project_id).queryKey,
+            firstThreads,
+          );
+        } catch {
+          // A failed prefetch leaves the conversations query to load normally.
+        }
+      }
+      return rows;
+    },
   });
   const threadsQuery = useQuery({
     queryKey: threadKeys.list(client.hostId, selectedProjectId ?? "").queryKey,
@@ -482,6 +504,11 @@ export function App({ client, manager }: AppProps) {
         : Promise.resolve([] as Workspace[]),
     enabled: selectedProjectId !== null,
   });
+
+  // With no thread selected yet the workspace waits for the project projection
+  // instead of painting a greeting the operator never asked for.
+  const workspacePending =
+    !manager && !selectedThread && projectsQuery.isPending;
 
   // Committed `workspace_updated` events land in the store immediately, while
   // the HTTP projection lags until it is refetched; the store therefore wins
@@ -1192,35 +1219,72 @@ export function App({ client, manager }: AppProps) {
           minSize="30%"
           defaultSize={`${DEFAULT_WORKSPACE_PERCENT}%`}
         >
-          <ThreadWorkspace
-            // Inline title edits and the in-flight stop belong to one thread on
-            // one host; replacing the pane clears them on either switch.
-            key={`${client.hostId}:${selectedThreadId ?? ""}`}
-            descriptor={descriptor}
-            thread={selectedThread}
-            turns={turns}
-            queuedTurns={queuedTurns}
-            approvals={approvals}
-            hot={hot}
-            activeTurn={activeTurn}
-            followUpBehavior={followUpBehavior}
-            onFollowUpChange={changeFollowUpBehavior}
-            onComposerSubmit={submitMessage}
-            onCommand={runCommand}
-            onGetBlob={(sha256) => client.http.getBlob(sha256)}
-            workspace={workspace}
-            attachments={attachments}
-            activities={activities}
-            workspaceExclusive={workspaceExclusive}
-            contextChips={contextChips}
-            onUploadAttachment={uploadAttachment}
-            onGetAttachment={getAttachment}
-            pullRequestsByThread={pullRequestsByThread}
-            onRefreshPullRequests={refreshPullRequests}
-            onRenameThread={renameThread}
-            reviewOpen={drawerOpen}
-            onToggleReview={toggleDrawer}
-          />
+          {workspacePending ? (
+            <section
+              aria-label="Loading workspace"
+              className="flex h-full min-h-0 flex-1 flex-col"
+            />
+          ) : (
+            <ThreadWorkspace
+              // Inline title edits and the in-flight stop belong to one thread on
+              // one host; the component resets them when either identity changes.
+              key={client.hostId}
+              descriptor={descriptor}
+              thread={selectedThread}
+              turns={turns}
+              queuedTurns={queuedTurns}
+              approvals={approvals}
+              hot={hot}
+              activeTurn={activeTurn}
+              followUpBehavior={followUpBehavior}
+              onFollowUpChange={changeFollowUpBehavior}
+              onComposerSubmit={submitMessage}
+              onCommand={runCommand}
+              onGetBlob={(sha256) => client.http.getBlob(sha256)}
+              workspace={workspace}
+              attachments={attachments}
+              activities={activities}
+              workspaceExclusive={workspaceExclusive}
+              contextChips={contextChips}
+              onUploadAttachment={uploadAttachment}
+              onGetAttachment={getAttachment}
+              pullRequestsByThread={pullRequestsByThread}
+              onRefreshPullRequests={refreshPullRequests}
+              onRenameThread={renameThread}
+              reviewOpen={drawerOpen}
+              onToggleReview={toggleDrawer}
+              projectName={
+                projects.find(
+                  (project) =>
+                    project.project_id === selectedThread?.project_id,
+                )?.name
+              }
+              onNewThread={() => void newThread("auto")}
+              hosts={
+                platformMode === "tauri" && manager
+                  ? managedHosts.map((row) => ({
+                      hostId: row.hostId,
+                      displayName: row.displayName,
+                    }))
+                  : descriptor
+                    ? [
+                        {
+                          hostId: client.hostId,
+                          displayName: descriptor.display_name,
+                        },
+                      ]
+                    : []
+              }
+              activeHostId={manager?.activeHostId?.() ?? client.hostId}
+              onSelectHost={
+                platformMode === "tauri" ? manager?.selectHost : undefined
+              }
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              onSelectProject={setExplicitProjectId}
+              onStartThread={(mode) => void newThread(mode)}
+            />
+          )}
         </Panel>
         {drawerOpen && selectedThread && workspace ? (
           <>

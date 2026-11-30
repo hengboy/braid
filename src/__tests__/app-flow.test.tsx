@@ -609,6 +609,65 @@ function findFollowUpToggle(name: RegExp): HTMLElement | null {
   );
 }
 
+/** Locates a labelled composer control, native or Base UI, without a mode switch. */
+async function chooseLabelledOption(
+  user: ReturnType<typeof userEvent.setup>,
+  label: RegExp | string,
+  optionName: RegExp | string,
+): Promise<void> {
+  const control =
+    screen.queryByRole("combobox", { name: label }) ??
+    screen.queryByRole("button", { name: label }) ??
+    screen.queryByLabelText(label);
+  if (!control) {
+    throw new Error(`composer control ${String(label)} is missing`);
+  }
+  const element = control as HTMLElement;
+  if (element.tagName === "SELECT") {
+    const option = within(element).getByRole("option", {
+      name: optionName,
+    }) as HTMLOptionElement;
+    await user.selectOptions(element, option.value);
+    return;
+  }
+  element.focus();
+  await user.keyboard("{Enter}");
+  const listbox = await screen.findByRole("listbox");
+  await user.click(within(listbox).getByRole("option", { name: optionName }));
+}
+
+/** Clicks an action-menu entry regardless of the primitive that renders it. */
+async function clickActionEntry(
+  user: ReturnType<typeof userEvent.setup>,
+  name: RegExp,
+): Promise<void> {
+  const entry =
+    screen.queryByRole("menuitem", { name }) ??
+    screen.queryByRole("option", { name }) ??
+    screen.queryByRole("button", { name }) ??
+    screen.queryByText(name);
+  if (!entry) {
+    throw new Error(`action entry ${String(name)} is missing`);
+  }
+  await user.click(entry as HTMLElement);
+}
+
+/** The checked Current branch entry in either menu or listbox form. */
+function checkedCurrentBranch(): HTMLElement | null {
+  return (
+    screen.queryByRole("menuitemcheckbox", {
+      name: /current branch/i,
+      checked: true,
+    }) ??
+    screen.queryByRole("menuitemradio", {
+      name: /current branch/i,
+      checked: true,
+    }) ??
+    screen.queryByRole("option", { name: /current branch/i, selected: true }) ??
+    null
+  );
+}
+
 describe("Braid workbench app flow", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -744,23 +803,59 @@ describe("Braid workbench app flow", () => {
     expect(await screen.findByLabelText("Project name")).toBeInTheDocument();
   });
 
-  it("composer_selects_provider_model_effort_and_keeps_modes_orthogonal", async () => {
+  it("composer model list groups by agent tool and keeps the submit payload", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const descriptor = hostDescriptor();
+    const claude = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!claude || claude.models.length === 0) {
+      throw new Error("fixture claude model missing");
+    }
+    // A local descriptor where claude advertises different efforts than codex,
+    // so recomputation for the chosen model is observable.
+    claude.models[0]!.reasoning_efforts = ["minimal", "high"];
+    claude.models[0]!.default_reasoning_effort = "minimal";
+    client.store.setHostDescriptor(client.hostId, descriptor);
     seedThread(client);
 
     renderApp(client);
 
-    const choose = async (triggerLabel: string, optionName: string) => {
-      screen.getByLabelText(triggerLabel).focus();
-      await user.keyboard("{Enter}");
-      await user.click(await screen.findByRole("option", { name: optionName }));
-    };
+    expect(screen.queryByLabelText("Provider")).not.toBeInTheDocument();
+    const modelTrigger = screen.getByLabelText("Model");
+    modelTrigger.focus();
+    await user.keyboard("{Enter}");
+    const modelListbox = await screen.findByRole("listbox");
+    expect(
+      within(modelListbox).getByRole("group", { name: "codex" }),
+    ).toBeInTheDocument();
+    expect(
+      within(modelListbox).getByRole("group", { name: "claude" }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(
+        within(modelListbox).getByRole("group", { name: "claude" }),
+      ).getByRole("option", { name: "claude model" }),
+    );
 
-    await choose("Provider", "claude");
-    await choose("Model", "claude model");
-    await choose("Reasoning", "high");
+    const reasoningTrigger = screen.getByLabelText("Reasoning");
+    reasoningTrigger.focus();
+    await user.keyboard("{Enter}");
+    const reasoningListbox = await screen.findByRole("listbox");
+    expect(
+      within(reasoningListbox).getByRole("option", { name: "minimal" }),
+    ).toBeInTheDocument();
+    expect(
+      within(reasoningListbox).getByRole("option", { name: "high" }),
+    ).toBeInTheDocument();
+    expect(
+      within(reasoningListbox).queryByRole("option", { name: "medium" }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(reasoningListbox).getByRole("option", { name: "high" }),
+    );
+
     await user.click(screen.getByLabelText("Plan mode"));
     await user.click(screen.getByLabelText("Full access"));
     await user.type(
@@ -781,6 +876,275 @@ describe("Braid workbench app flow", () => {
         permission_mode: "full_access",
       }),
     );
+  });
+
+  it("workspace top bar shows project, thread, status, model context and actions", async () => {
+    const client = createFakeClient();
+    const longTitle =
+      "Refactor every shared module and keep the rollback path intact";
+    const renderWithTitle = (title: string) => {
+      const seeded = createFakeClient();
+      seeded.store.setHostDescriptor(seeded.hostId, hostDescriptor());
+      seeded.http.listProjects.mockResolvedValue([project()]);
+      seeded.http.listThreads.mockResolvedValue([
+        thread({ title, status: "idle" }),
+      ]);
+      seeded.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+      return renderApp(seeded);
+    };
+
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Auth refactor", status: "idle" }),
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+
+    const mounted = renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    expect(within(workspace).getByText("braid")).toBeInTheDocument();
+    expect(within(workspace).getByText("Auth refactor")).toBeInTheDocument();
+    expect(within(workspace).getByText("Idle")).toBeInTheDocument();
+    expect(within(workspace).getAllByText("codex").length).toBeGreaterThan(0);
+    expect(
+      within(workspace).getAllByText(/codex-model-1|codex model/i).length,
+    ).toBeGreaterThan(0);
+    expect(
+      within(workspace).getByRole("button", { name: /review/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(workspace).getByRole("button", { name: /rename/i }),
+    ).toBeInTheDocument();
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(within(sidebar).getByText("Local Host")).toBeInTheDocument();
+    expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
+
+    mounted.unmount();
+    renderWithTitle(longTitle);
+    const longWorkspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    expect(
+      within(longWorkspace).getByRole("button", { name: /review/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(longWorkspace).getByRole("button", { name: /rename/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("empty workspace offers the brand greeting and a new thread action", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    expect(
+      within(workspace).getByText(/what should we build today/i),
+    ).toBeInTheDocument();
+    const brand =
+      within(workspace).queryByLabelText("Braid") ??
+      within(workspace).queryByRole("img", { name: "Braid" }) ??
+      within(workspace).queryByText("Braid");
+    expect(brand).not.toBeNull();
+    await user.click(
+      within(workspace).getByRole("button", { name: /new thread/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+  });
+
+  it("timeline separates user assistant and tool activity in one turn", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Hierarchy" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-hierarchy",
+            user_message: { text: "please refactor", attachments: [] },
+            assistant_message: "refactor done",
+            tool_calls: [
+              {
+                tool_call_id: "tool-hierarchy",
+                name: "shell",
+                status: "completed",
+                output_preview: "ran a command",
+                blob_sha256: null,
+              },
+            ],
+            checkpoint_id: null,
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    expect(await screen.findByText("please refactor")).toBeInTheDocument();
+    const turnRoot = document.querySelector('[data-turn-id="turn-hierarchy"]');
+    expect(turnRoot).not.toBeNull();
+    const root = turnRoot as HTMLElement;
+    expect(root.querySelectorAll('[data-message-author="user"]')).toHaveLength(
+      1,
+    );
+    const assistant = root.querySelectorAll(
+      '[data-message-author="assistant"]',
+    );
+    expect(assistant).toHaveLength(1);
+    expect(assistant[0]).toHaveTextContent("refactor done");
+    expect(
+      within(assistant[0] as HTMLElement).queryByText("please refactor"),
+    ).not.toBeInTheDocument();
+    expect(within(root).getByText("ran a command")).toBeInTheDocument();
+    const actions = root.querySelector("[data-turn-actions]");
+    expect(actions).not.toBeNull();
+    expect(
+      within(actions as HTMLElement).getByRole("button", {
+        name: /restore conversation to this turn/i,
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("composer project switch keeps each thread in its own project", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const projectB: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
+    const alpha = thread({
+      thread_id: "thread-alpha",
+      project_id: "proj-1",
+      title: "Alpha thread",
+    });
+    const beta = thread({
+      thread_id: "thread-beta",
+      project_id: "proj-2",
+      title: "Beta thread",
+    });
+    client.http.listProjects.mockResolvedValue([project(), projectB]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1" ? [alpha] : [beta],
+    );
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    const conversations = within(sidebar).getByRole("region", {
+      name: /threads/i,
+    });
+    expect(
+      await within(conversations).findByRole("button", {
+        name: "Alpha thread",
+      }),
+    ).toBeInTheDocument();
+
+    await chooseLabelledOption(user, /^project$/i, /other/i);
+    expect(
+      await within(conversations).findByRole("button", { name: "Beta thread" }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(conversations).queryByRole("button", { name: "Alpha thread" }),
+      ).not.toBeInTheDocument(),
+    );
+
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    expect(
+      await within(conversations).findByRole("button", {
+        name: "Alpha thread",
+      }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(conversations).queryByRole("button", { name: "Beta thread" }),
+      ).not.toBeInTheDocument(),
+    );
+
+    const commands = client.submit.mock.calls.map(
+      ([command]) => asRecord(command) ?? {},
+    );
+    expect(
+      commands.filter(
+        (command) =>
+          command.method === "thread_rename" ||
+          command.method === "thread_create",
+      ),
+    ).toHaveLength(0);
+    expect(
+      commands.some(
+        (command) =>
+          typeof command.project_id === "string" && "thread_id" in command,
+      ),
+    ).toBe(false);
+    const stored = client.store.getState().hosts[client.hostId];
+    expect(
+      stored?.threads.find((item) => item.thread_id === "thread-alpha")
+        ?.project_id,
+    ).toBe("proj-1");
+    expect(
+      stored?.threads.find((item) => item.thread_id === "thread-beta")
+        ?.project_id,
+    ).toBe("proj-2");
+  });
+
+  it("branch action starts a new thread without mutating the current workspace", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ branch_name: "braid/review" }),
+    ]);
+    seedThread(client);
+
+    const mounted = renderApp(client);
+    const branch = await screen.findByLabelText("Branch");
+    expect(screen.getAllByText(/braid\/review/).length).toBeGreaterThan(0);
+    branch.focus();
+    await user.keyboard("{Enter}");
+    expect(checkedCurrentBranch()).not.toBeNull();
+    await clickActionEntry(user, /start new thread in isolated worktree/i);
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")[0]).toEqual(
+      expect.objectContaining({ workspace_mode: "worktree" }),
+    );
+    expect(
+      client.submit.mock.calls
+        .map(([command]) => String(asRecord(command)?.method ?? ""))
+        .filter((method) => method.startsWith("workspace_")),
+    ).toHaveLength(0);
+
+    mounted.unmount();
+    const main = createFakeClient();
+    main.store.setHostDescriptor(main.hostId, hostDescriptor());
+    main.http.listProjects.mockResolvedValue([project()]);
+    main.http.listThreads.mockResolvedValue([thread()]);
+    main.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ branch_name: "", kind: "main" }),
+    ]);
+    seedThread(main);
+    renderApp(main);
+    const mainBranch = await screen.findByLabelText("Branch");
+    expect(screen.getAllByText("main").length).toBeGreaterThan(0);
+    mainBranch.focus();
+    await user.keyboard("{Enter}");
+    expect(checkedCurrentBranch()).not.toBeNull();
   });
 
   it("running_turn_steers_by_default_and_queue_shortcut_inverts", async () => {

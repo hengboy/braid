@@ -510,7 +510,16 @@ const Queue = QueueBar as unknown as ComponentType<QueueProps>;
 const Chip = AttachmentChip as unknown as ComponentType<AttachmentProps>;
 const Drawer = ReviewDrawer as unknown as ComponentType<DrawerProps>;
 const ComposerWithContext = Composer as unknown as ComponentType<
-  ComposerProps & { contextChips?: { label: string; uri: string }[] }
+  ComposerProps & {
+    contextChips?: { label: string; uri: string }[];
+    hosts?: { hostId: string; displayName: string }[];
+    activeHostId?: string;
+    onSelectHost?: (hostId: string) => void;
+    projects?: Project[];
+    selectedProjectId?: string | null;
+    onSelectProject?: (projectId: string) => void;
+    onStartThread?: (mode: "auto" | "worktree" | "main") => void;
+  }
 >;
 
 function renderApp(client: FakeClient) {
@@ -539,6 +548,49 @@ function renderDrawer(
       />
     </AppProviders>,
   );
+}
+
+/** Selects a labelled composer context value across native and Base UI controls. */
+async function chooseContextOption(
+  user: ReturnType<typeof userEvent.setup>,
+  label: RegExp,
+  optionName: RegExp,
+): Promise<void> {
+  const control =
+    screen.queryByRole("combobox", { name: label }) ??
+    screen.queryByRole("button", { name: label }) ??
+    screen.queryByLabelText(label);
+  if (!control) {
+    throw new Error(`composer context control ${String(label)} is missing`);
+  }
+  const element = control as HTMLElement;
+  if (element.tagName === "SELECT") {
+    const option = within(element).getByRole("option", {
+      name: optionName,
+    }) as HTMLOptionElement;
+    await user.selectOptions(element, option.value);
+    return;
+  }
+  element.focus();
+  await user.keyboard("{Enter}");
+  const listbox = await screen.findByRole("listbox");
+  await user.click(within(listbox).getByRole("option", { name: optionName }));
+}
+
+/** Clicks a Branch action entry regardless of the primitive that renders it. */
+async function clickStartEntry(
+  user: ReturnType<typeof userEvent.setup>,
+  name: RegExp,
+): Promise<void> {
+  const entry =
+    screen.queryByRole("menuitem", { name }) ??
+    screen.queryByRole("option", { name }) ??
+    screen.queryByRole("button", { name }) ??
+    screen.queryByText(name);
+  if (!entry) {
+    throw new Error(`branch start entry ${String(name)} is missing`);
+  }
+  await user.click(entry as HTMLElement);
 }
 
 describe("review workbench, queue and attachments", () => {
@@ -1401,6 +1453,119 @@ describe("review workbench, queue and attachments", () => {
       /4 bytes|limit|too large/i,
     );
     expect(onUpload).not.toHaveBeenCalled();
+  });
+
+  it("composer context row selects host project and branch", async () => {
+    const user = userEvent.setup();
+    const onSelectHost = vi.fn();
+    const onSelectProject = vi.fn();
+    const onStartThread = vi.fn();
+    const base = {
+      thread: threadFixture(),
+      descriptor: descriptor(),
+      running: false,
+      followUpBehavior: "steer" as const,
+      onFollowUpChange: () => {},
+      onSubmit: () => {},
+      workspace: workspaceFixture(),
+    };
+    const hosts = [
+      { hostId: "local", displayName: "Local host" },
+      { hostId: "peer", displayName: "Peer host" },
+    ];
+    const projects = [
+      projectFixture(),
+      projectFixture({ project_id: "proj-2", name: "other" }),
+    ];
+
+    const mounted = render(
+      <ComposerWithContext
+        {...base}
+        hosts={hosts}
+        activeHostId="local"
+        onSelectHost={onSelectHost}
+        projects={projects}
+        selectedProjectId="proj-1"
+        onSelectProject={onSelectProject}
+        onStartThread={onStartThread}
+      />,
+    );
+
+    await chooseContextOption(user, /^host$/i, /peer/i);
+    expect(onSelectHost).toHaveBeenCalledWith("peer");
+    await chooseContextOption(user, /^project$/i, /other/i);
+    expect(onSelectProject).toHaveBeenCalledWith("proj-2");
+
+    const branch = screen.getByLabelText("Branch");
+    branch.focus();
+    await user.keyboard("{Enter}");
+    const modes = [
+      [/start new thread in project default/i, "auto"],
+      [/start new thread in isolated worktree/i, "worktree"],
+      [/start new thread in main checkout/i, "main"],
+    ] as const;
+    for (const [index, [name, mode]] of modes.entries()) {
+      if (index > 0) {
+        await user.keyboard("{Escape}");
+        branch.focus();
+        await user.keyboard("{Enter}");
+      }
+      await clickStartEntry(user, name);
+      expect(onStartThread).toHaveBeenLastCalledWith(mode);
+    }
+
+    mounted.unmount();
+    render(
+      <ComposerWithContext
+        {...base}
+        hosts={[hosts[0]!]}
+        activeHostId="local"
+      />,
+    );
+    expect(screen.getByText("Local host")).toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: /host/i })).toBeNull();
+  });
+
+  it("composer sends on Enter and inserts a newline on Shift+Enter", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(
+      <ComposerWithContext
+        thread={threadFixture()}
+        running={false}
+        followUpBehavior="steer"
+        onFollowUpChange={() => {}}
+        onSubmit={onSubmit}
+      />,
+    );
+    const composer = screen.getByPlaceholderText("Message the agent");
+    await user.type(composer, "first line{Shift>}{Enter}{/Shift}second line");
+    expect(composer).toHaveValue("first line\nsecond line");
+    expect(onSubmit).not.toHaveBeenCalled();
+    await user.type(composer, "{Enter}");
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "first line\nsecond line" }),
+    );
+  });
+
+  it("composer blocks submission on a read-only workspace", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(
+      <ComposerWithContext
+        thread={threadFixture()}
+        running={false}
+        followUpBehavior="steer"
+        onFollowUpChange={() => {}}
+        onSubmit={onSubmit}
+        workspace={workspaceFixture("worktree", "cleaned")}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    const composer = screen.getByPlaceholderText("Message the agent");
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 });
 
