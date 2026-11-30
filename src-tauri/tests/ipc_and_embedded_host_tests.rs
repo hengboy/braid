@@ -9,7 +9,8 @@ use braid_core::HostConfig;
 use braid_core::ports::SecretStore;
 use braid_desktop_lib::tray::{
     MAX_TRAY_HOSTS, MAX_TRAY_LABEL_CHARS, MAX_TRAY_THREADS, MenuEntry, TrayAction, TrayHost,
-    TrayMenuState, TrayThread, about_text, action_for_menu_id, menu_signature, menu_spec,
+    TrayMenuState, TrayThread, about_text, action_for_menu_id, action_reveals_window,
+    menu_signature, menu_spec,
 };
 use braid_desktop_lib::{
     ExitAction, LocalHostEndpoint, commands, decide_exit_request, handle_exit_event,
@@ -2037,4 +2038,36 @@ fn tray_about_text_names_version_protocol_and_host() {
         text.contains("host-abc"),
         "about text names the host identity: {text}"
     );
+}
+
+#[test]
+fn tray_forwarded_actions_reveal_the_window() {
+    for action in [
+        TrayAction::ApprovalsOpen,
+        TrayAction::ApprovalsHost {
+            host_id: "peer".into(),
+        },
+        TrayAction::Host {
+            host_id: "peer".into(),
+        },
+        TrayAction::AddHost,
+        TrayAction::Thread {
+            host_id: "host-1".into(),
+            project_id: "project-2".into(),
+            thread_id: "thread-3".into(),
+        },
+        TrayAction::Settings,
+    ] {
+        assert!(
+            action_reveals_window(&action),
+            "a forwarded action must bring the hidden window to the front: {action:?}"
+        );
+    }
+
+    for action in [TrayAction::Open, TrayAction::About, TrayAction::Quit] {
+        assert!(
+            !action_reveals_window(&action),
+            "a natively handled action must not take the forwarded reveal path: {action:?}"
+        );
+    }
 }

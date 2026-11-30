@@ -302,6 +302,23 @@ pub enum TrayAction {
     Quit,
 }
 
+/// Whether an action forwarded to the workbench needs the hidden window shown first.
+///
+/// Every action the webview handles is unreachable while the main window is hidden or
+/// minimized, so the shell reveals the window before forwarding it. The natively handled
+/// reveal, about and quit actions never take that path.
+pub fn action_reveals_window(action: &TrayAction) -> bool {
+    match action {
+        TrayAction::ApprovalsOpen
+        | TrayAction::ApprovalsHost { .. }
+        | TrayAction::Host { .. }
+        | TrayAction::AddHost
+        | TrayAction::Thread { .. }
+        | TrayAction::Settings => true,
+        TrayAction::Open | TrayAction::About | TrayAction::Quit => false,
+    }
+}
+
 /// Resolve a native menu id to the action it stands for.
 ///
 /// Unknown, malformed and out-of-date ids return `None` so a stale menu entry can never reach
@@ -474,8 +491,8 @@ fn menu_item_refs<R: Runtime>(items: &[MenuItemKind<R>]) -> Vec<&dyn IsMenuItem<
 /// Route a selected native menu entry.
 ///
 /// Reveal, about and quit stay inside the shell so they work even when the webview is hidden or
-/// unresponsive; every other recognized entry is forwarded to the workbench, and an unknown id
-/// is ignored.
+/// unresponsive; every other recognized entry is forwarded to the workbench, which needs the
+/// window brought forward first, and an unknown id is ignored.
 pub(crate) fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
         "open" => show_main_window(app),
@@ -483,6 +500,9 @@ pub(crate) fn handle_menu_event(app: &AppHandle, id: &str) {
         "quit" => quit(app),
         other => {
             if let Some(action) = action_for_menu_id(other) {
+                if action_reveals_window(&action) {
+                    show_main_window(app);
+                }
                 let _ = app.emit(TRAY_ACTION_EVENT, action);
             }
         }
