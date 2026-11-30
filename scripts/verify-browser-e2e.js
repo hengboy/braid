@@ -755,6 +755,7 @@ async function navigateRemoteDirectory(page, name) {
 
 /** Creates a project through the remote directory browser under an allowed root. */
 async function createProjectViaRemoteBrowser(page, home, rootPath) {
+  await openAddProjectForm(page);
   await page.getByRole("button", { name: "Browse" }).click();
   const browserSection = page.locator(
     'section[aria-label="Remote directories"]',
@@ -1764,11 +1765,26 @@ async function screenshot(page, screenshotDir, name) {
 }
 
 async function createProjectThroughUi(page, name, rootPath) {
+  await openAddProjectForm(page);
   await page.locator("#project-name").fill(name);
   await page.locator("#root-path").fill(rootPath);
   await page.getByRole("button", { name: "Create Project" }).click();
   await page
     .getByRole("button", { name, exact: true })
+    .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+}
+
+/** Expands the Add project disclosure when it is collapsed. */
+async function openAddProjectForm(page) {
+  const trigger = page.getByRole("button", { name: "Add project" });
+  if (
+    (await trigger.count()) > 0 &&
+    (await trigger.getAttribute("aria-expanded")) !== "true"
+  ) {
+    await trigger.click();
+  }
+  await page
+    .locator("#project-name")
     .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
 }
 
@@ -1798,7 +1814,7 @@ async function createThreadThroughUi(page, workspaceMode = "auto") {
 }
 
 function threadButtons(page) {
-  return page.locator('aside[aria-label="Threads"] ul li > button');
+  return page.locator('section[aria-label="Threads"] ul li > button');
 }
 
 /** Reloads so workspace queries reflect a just-created worktree thread. */
@@ -2213,7 +2229,7 @@ async function runLegacyProfile({
       () =>
         Array.from(
           document.querySelectorAll(
-            'aside[aria-label="Threads"] ul li > button',
+            'section[aria-label="Threads"] ul li > button',
           ),
         ).filter((button) => button.textContent?.trim() === "New thread")
           .length >= 2,

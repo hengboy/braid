@@ -263,9 +263,8 @@ const ACTIVE_STATUSES = new Set<Turn["status"]>([
   "waiting_approval",
 ]);
 
-const DEFAULT_SIDEBAR_PERCENT = 16;
-const DEFAULT_THREAD_PERCENT = 20;
-const DEFAULT_WORKSPACE_PERCENT = 64;
+const DEFAULT_SIDEBAR_PERCENT = 24;
+const DEFAULT_WORKSPACE_PERCENT = 76;
 const DEFAULT_DRAWER_PERCENT = 30;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -464,7 +463,6 @@ export function App({ client, manager }: AppProps) {
   const drawerOpen = preferences.drawer?.open ?? false;
   const drawerTab = preferences.drawer?.tab ?? "diff";
   const sidebarPercent = preferences.layout?.sidebarPercent;
-  const threadPercent = preferences.layout?.threadPercent;
 
   const projectsQuery = useQuery({
     queryKey: projectKeys.list(client.hostId).queryKey,
@@ -626,7 +624,6 @@ export function App({ client, manager }: AppProps) {
       client.store.setPreferences({
         layout: {
           sidebarPercent: DEFAULT_SIDEBAR_PERCENT,
-          threadPercent: DEFAULT_THREAD_PERCENT,
         },
       });
     }
@@ -1063,12 +1060,6 @@ export function App({ client, manager }: AppProps) {
 
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
-      <HostHeader
-        descriptor={descriptor}
-        pendingApprovals={totalPendingApprovals}
-        onOpenApprovals={() => setApprovalsOpen((open) => !open)}
-        onOpenSettings={openSettings}
-      />
       {approvalsOpen ? (
         <div className="border-b border-border bg-surface-muted px-4 py-2">
           <GlobalApprovalInbox
@@ -1120,43 +1111,51 @@ export function App({ client, manager }: AppProps) {
         elementRef={measureGroup}
         onLayoutChanged={(layout) => {
           const sidebar = layout.sidebar;
-          const threadPane = layout.threads;
-          if (typeof sidebar !== "number" || typeof threadPane !== "number") {
+          if (typeof sidebar !== "number") {
             return;
           }
-          const sidebarPercent = Math.round(sidebar * 100) / 100;
-          const threadPercent = Math.round(threadPane * 100) / 100;
+          const nextSidebarPercent = Math.round(sidebar * 100) / 100;
           const stored = client.store.getState().preferences.layout;
-          if (
-            stored?.sidebarPercent === sidebarPercent &&
-            stored.threadPercent === threadPercent
-          ) {
+          if (stored?.sidebarPercent === nextSidebarPercent) {
             return;
           }
           client.store.setPreferences({
-            layout: { sidebarPercent, threadPercent },
+            layout: { sidebarPercent: nextSidebarPercent },
           });
         }}
       >
         <Panel
           id="sidebar"
-          minSize="10%"
+          minSize="18%"
           maxSize="40%"
           defaultSize={`${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`}
         >
-          <div className="flex h-full min-h-0 flex-col">
+          <aside
+            aria-label="Projects"
+            className="flex h-full min-h-0 flex-col overflow-hidden bg-surface"
+          >
+            <HostHeader
+              descriptor={descriptor}
+              pendingApprovals={totalPendingApprovals}
+              onOpenApprovals={() => setApprovalsOpen((open) => !open)}
+              onOpenSettings={openSettings}
+            />
             {platformMode === "tauri" && manager ? (
-              <HostSwitcher
-                hosts={managedHosts}
-                activeHostId={manager.activeHostId?.() ?? client.hostId}
-                onSelect={manager.selectHost}
-                onAdd={() => setHostDialog({ mode: "create" })}
-                onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
-                onToggle={toggleHost}
-                onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
-              />
+              <div className="shrink-0">
+                <HostSwitcher
+                  hosts={managedHosts}
+                  activeHostId={manager.activeHostId?.() ?? client.hostId}
+                  onSelect={manager.selectHost}
+                  onAdd={() => setHostDialog({ mode: "create" })}
+                  onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
+                  onToggle={toggleHost}
+                  onRemove={(hostId) =>
+                    setHostDialog({ mode: "remove", hostId })
+                  }
+                />
+              </div>
             ) : null}
-            <div className="min-h-0 flex-1">
+            <div className="shrink-0">
               <ProjectSidebar
                 // A host switch replaces the pane so drafts and any open
                 // directory browser belong to the host that owns them.
@@ -1172,26 +1171,20 @@ export function App({ client, manager }: AppProps) {
                 remoteFs={remoteFs}
               />
             </div>
-          </div>
-        </Panel>
-        <Separator className="w-px bg-border" />
-        <Panel
-          id="threads"
-          minSize="12%"
-          maxSize="45%"
-          defaultSize={`${threadPercent ?? DEFAULT_THREAD_PERCENT}%`}
-        >
-          <ThreadListColumn
-            threads={projectThreads}
-            selectedThreadId={selectedThreadId}
-            selectedProjectId={selectedProjectId}
-            onSelectThread={setExplicitThreadId}
-            onNewThread={(mode) => void newThread(mode)}
-            queuedCounts={queuedCounts}
-            workspaces={knownWorkspaces}
-            pullRequestsByThread={pullRequestsByThread}
-            onRefreshPullRequests={refreshPullRequests}
-          />
+            <div className="flex min-h-0 flex-1 flex-col">
+              <ThreadListColumn
+                threads={projectThreads}
+                selectedThreadId={selectedThreadId}
+                selectedProjectId={selectedProjectId}
+                onSelectThread={setExplicitThreadId}
+                onNewThread={(mode) => void newThread(mode)}
+                queuedCounts={queuedCounts}
+                workspaces={knownWorkspaces}
+                pullRequestsByThread={pullRequestsByThread}
+                onRefreshPullRequests={refreshPullRequests}
+              />
+            </div>
+          </aside>
         </Panel>
         <Separator className="w-px bg-border" />
         <Panel

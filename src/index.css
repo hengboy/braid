@@ -1,31 +1,37 @@
 @import "tailwindcss";
 
 /*
- * Workbench design tokens. Every value is an OKLCH color so surfaces, borders
- * and status colors stay perceptually even across the light theme, and the
- * status tokens are what `bg-success`, `text-warning` and `bg-danger` resolve to.
+ * Workbench design tokens. Every value is an OKLCH color so surfaces, borders,
+ * status colors and focus rings stay perceptually even across the dark theme.
+ * The status tokens are what `bg-success`, `text-warning` and `bg-danger`
+ * resolve to, and the foreground/muted pairs stay legible on every surface.
  */
 @theme {
-  --color-background: oklch(0.985 0.004 250);
-  --color-surface: oklch(1 0 0);
-  --color-surface-muted: oklch(0.965 0.006 250);
-  --color-surface-raised: oklch(0.995 0.002 250);
-  --color-border: oklch(0.9 0.008 250);
-  --color-border-strong: oklch(0.82 0.012 250);
-  --color-foreground: oklch(0.24 0.02 255);
-  --color-muted-foreground: oklch(0.52 0.016 255);
-  --color-accent: oklch(0.55 0.19 258);
-  --color-accent-foreground: oklch(0.99 0.004 250);
-  --color-success: oklch(0.62 0.15 155);
-  --color-success-surface: oklch(0.96 0.04 155);
-  --color-warning: oklch(0.72 0.15 75);
-  --color-warning-surface: oklch(0.97 0.04 85);
-  --color-danger: oklch(0.58 0.2 25);
-  --color-danger-surface: oklch(0.96 0.035 25);
+  --color-background: oklch(0.145 0.004 260);
+  --color-surface: oklch(0.185 0.005 260);
+  --color-surface-muted: oklch(0.225 0.006 260);
+  --color-surface-raised: oklch(0.245 0.007 260);
+  --color-border: oklch(0.3 0.008 260);
+  --color-border-strong: oklch(0.4 0.01 260);
+  --color-foreground: oklch(0.95 0.003 260);
+  --color-muted-foreground: oklch(0.72 0.008 260);
+  --color-accent: oklch(0.7 0.12 255);
+  --color-accent-foreground: oklch(0.17 0.01 260);
+  --color-success: oklch(0.78 0.13 155);
+  --color-success-surface: oklch(0.27 0.04 155);
+  --color-warning: oklch(0.82 0.12 82);
+  --color-warning-surface: oklch(0.3 0.045 82);
+  --color-danger: oklch(0.72 0.17 25);
+  --color-danger-surface: oklch(0.3 0.055 25);
+  --color-focus: oklch(0.72 0.11 255);
   --radius-card: 0.75rem;
 }
 
 @layer base {
+  :root {
+    color-scheme: dark;
+  }
+
   body {
     margin: 0;
     background-color: var(--color-background);

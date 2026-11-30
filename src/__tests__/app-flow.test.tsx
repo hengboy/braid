@@ -625,23 +625,69 @@ describe("Braid workbench app flow", () => {
     expect(screen.getAllByText("claude").length).toBeGreaterThan(0);
   });
 
-  it("renders the three resizable panes with the thread list separated from the workspace", async () => {
+  it("renders one sidebar holding Projects and Conversations beside the workspace", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
+    const projectB: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    seedThread(client);
+    client.http.listProjects.mockResolvedValue([project(), projectB]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1"
+        ? [thread({ thread_id: "thread-alpha", title: "Alpha thread" })]
+        : [
+            thread({
+              thread_id: "thread-beta",
+              project_id: "proj-2",
+              title: "Beta thread",
+            }),
+          ],
+    );
 
     renderApp(client);
 
+    const sidebars = await screen.findAllByRole("complementary");
+    expect(sidebars).toHaveLength(1);
+    const sidebar = sidebars[0]!;
+    expect(screen.getByRole("complementary", { name: /projects/i })).toBe(
+      sidebar,
+    );
+    const conversations = within(sidebar).getByRole("region", {
+      name: /threads/i,
+    });
+    expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
+    expect(within(sidebar).getAllByText("codex").length).toBeGreaterThan(0);
+    expect(within(sidebar).getAllByText("claude").length).toBeGreaterThan(0);
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    expect(sidebar).not.toContainElement(workspace);
     expect(
-      await screen.findByRole("complementary", { name: /projects/i }),
+      await within(conversations).findByRole("button", {
+        name: "Alpha thread",
+      }),
     ).toBeInTheDocument();
+
+    await user.click(within(sidebar).getByRole("button", { name: "other" }));
+    const updatedSidebar = (await screen.findAllByRole("complementary"))[0]!;
+    const updatedConversations = within(updatedSidebar).getByRole("region", {
+      name: /threads/i,
+    });
     expect(
-      screen.getByRole("complementary", { name: /threads/i }),
+      await within(updatedConversations).findByRole("button", {
+        name: "Beta thread",
+      }),
     ).toBeInTheDocument();
-    expect(
-      screen.getByRole("region", { name: /thread workspace/i }),
-    ).toBeInTheDocument();
-    expect(screen.getAllByRole("separator").length).toBeGreaterThanOrEqual(2);
+    await waitFor(() =>
+      expect(
+        within(updatedConversations).queryByRole("button", {
+          name: "Alpha thread",
+        }),
+      ).not.toBeInTheDocument(),
+    );
   });
 
   it("creates_project_and_thread", async () => {
@@ -670,6 +716,32 @@ describe("Braid workbench app flow", () => {
     expect(
       await screen.findByRole("button", { name: "Auth refactor" }),
     ).toBeInTheDocument();
+  });
+
+  it("add project form stays closed with a project and open when the list is empty", async () => {
+    const user = userEvent.setup();
+    const withProject = createFakeClient();
+    withProject.store.setHostDescriptor(withProject.hostId, hostDescriptor());
+    withProject.http.listProjects.mockResolvedValue([project()]);
+    withProject.http.listThreads.mockResolvedValue([thread()]);
+
+    const mounted = renderApp(withProject);
+
+    expect(
+      await screen.findByRole("button", { name: "braid" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
+    await user.click(
+      await screen.findByRole("button", { name: /add project/i }),
+    );
+    expect(await screen.findByLabelText("Project name")).toBeInTheDocument();
+
+    mounted.unmount();
+
+    const empty = createFakeClient();
+    empty.store.setHostDescriptor(empty.hostId, hostDescriptor());
+    renderApp(empty);
+    expect(await screen.findByLabelText("Project name")).toBeInTheDocument();
   });
 
   it("composer_selects_provider_model_effort_and_keeps_modes_orthogonal", async () => {
@@ -2026,6 +2098,10 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     Object.assign(client.http, { listFs });
     renderApp(client);
 
+    await screen.findByRole("button", { name: "braid" });
+    await user.click(
+      await screen.findByRole("button", { name: /add project/i }),
+    );
     await user.click(await screen.findByRole("button", { name: "Browse" }));
     const browser = await screen.findByRole("region", {
       name: /remote directories/i,
@@ -2133,6 +2209,10 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     renderSwitching(h);
 
     fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    await screen.findByRole("button", { name: "braid" });
+    fireEvent.click(
+      await screen.findByRole("button", { name: /add project/i }),
+    );
     fireEvent.change(screen.getByLabelText("Project name"), {
       target: { value: "draft-name" },
     });
@@ -2154,6 +2234,11 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     expect(
       screen.queryByRole("region", { name: /remote directories/i }),
     ).not.toBeInTheDocument();
+    await screen.findByRole("button", { name: "braid" });
+    expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
+    fireEvent.click(
+      await screen.findByRole("button", { name: /add project/i }),
+    );
     expect(screen.getByLabelText("Project name")).toHaveValue("");
     expect(screen.getByLabelText("Root path")).toHaveValue("");
   });

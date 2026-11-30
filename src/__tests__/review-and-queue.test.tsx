@@ -546,17 +546,20 @@ describe("review workbench, queue and attachments", () => {
     localStorage.clear();
   });
 
-  it("three-pane layout and drawer/diff preferences persist without tokens", async () => {
+  it("unified sidebar and drawer/diff preferences persist without tokens", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     seed(client);
 
     const mounted = renderApp(client);
+    const sidebars = await screen.findAllByRole("complementary");
+    expect(sidebars).toHaveLength(1);
+    const sidebar = sidebars[0]!;
+    expect(screen.getByRole("complementary", { name: /projects/i })).toBe(
+      sidebar,
+    );
     expect(
-      await screen.findByRole("complementary", { name: /projects/i }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("complementary", { name: /threads/i }),
+      within(sidebar).getByRole("region", { name: /threads/i }),
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /review/i }));

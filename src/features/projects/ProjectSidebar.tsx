@@ -4,7 +4,8 @@ import type {
   HostKind,
   Project,
 } from "@braid/protocol-ts";
-import { type FormEvent, useState } from "react";
+import { Plus } from "lucide-react";
+import { type FormEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -42,7 +43,11 @@ function projectErrorText(error: unknown): string {
     : "Could not create the project.";
 }
 
-/** Project navigation plus registration of a local checkout. */
+/**
+ * Project navigation plus registration of a local checkout. The registration
+ * form stays behind an Add project disclosure: it is open by default while the
+ * host has no projects, and collapsed once a project exists.
+ */
 export function ProjectSidebar({
   projects,
   selectedProjectId,
@@ -60,6 +65,18 @@ export function ProjectSidebar({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
+  const hasProjects = projects.length > 0;
+  const [formOpen, setFormOpen] = useState(!hasProjects);
+
+  useEffect(() => {
+    if (hasProjects) {
+      setFormOpen(false);
+    }
+  }, [hasProjects]);
+
+  const selectedProject =
+    projects.find((project) => project.project_id === selectedProjectId) ??
+    projects[0];
 
   // A remote headless host can only browse through its sandboxed listing
   // endpoint; without that capability the manual path stays the only input.
@@ -116,113 +133,132 @@ export function ProjectSidebar({
   };
 
   return (
-    <aside
+    <section
       aria-label="Projects"
-      className="flex h-full min-h-0 w-full flex-col gap-4 overflow-y-auto border-r border-border bg-surface/60 p-3"
+      className="flex w-full flex-col gap-3 px-3 py-3"
     >
       <section className="flex flex-col gap-2">
-        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+        <h2 className="text-[0.65rem] font-semibold tracking-wide text-muted-foreground uppercase">
           Projects
         </h2>
         {projects.length === 0 ? (
           <p className="text-xs text-muted-foreground">No projects yet.</p>
         ) : (
-          <ul className="flex flex-col gap-2">
-            {projects.map((project) => (
-              <li key={project.project_id} className="flex flex-col gap-1">
-                <button
-                  type="button"
-                  onClick={() => onSelectProject(project.project_id)}
-                  aria-current={
-                    project.project_id === selectedProjectId
-                      ? "true"
-                      : undefined
-                  }
-                  className={cn(
-                    "w-full rounded-md px-2 py-1 text-left text-sm",
-                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
-                    project.project_id === selectedProjectId
-                      ? "bg-accent/10 font-medium text-foreground"
-                      : "text-foreground hover:bg-surface-muted",
-                  )}
-                >
-                  {project.name}
-                </button>
-                <p className="truncate px-2 text-xs text-muted-foreground">
-                  {project.root_path}
-                </p>
-                <label
-                  className="flex items-center gap-2 px-2 text-xs text-muted-foreground"
-                  htmlFor={`auto-worktree-${project.project_id}`}
-                >
-                  <Checkbox
-                    id={`auto-worktree-${project.project_id}`}
-                    aria-label={`Auto worktree for ${project.name}`}
-                    checked={project.auto_worktree === true}
-                    onCheckedChange={(checked) => {
-                      if (!onToggleAutoWorktree) {
-                        return;
-                      }
-                      onToggleAutoWorktree(project.project_id, checked);
-                    }}
-                  />
-                  <span>Auto worktree</span>
-                </label>
-              </li>
-            ))}
+          <ul className="flex max-h-56 flex-col gap-0.5 overflow-y-auto pr-0.5">
+            {projects.map((project) => {
+              const selected = project.project_id === selectedProjectId;
+              return (
+                <li key={project.project_id}>
+                  <button
+                    type="button"
+                    onClick={() => onSelectProject(project.project_id)}
+                    aria-current={selected ? "true" : undefined}
+                    className={cn(
+                      "w-full truncate rounded-md px-2 py-1.5 text-left text-sm transition-colors",
+                      "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                      selected
+                        ? "bg-surface-muted font-medium text-foreground"
+                        : "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
+                    )}
+                  >
+                    {project.name}
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         )}
+
+        {selectedProject ? (
+          <div className="rounded-md border border-border bg-surface-raised/60 px-2 py-2">
+            <p className="truncate text-xs text-muted-foreground">
+              {selectedProject.root_path}
+            </p>
+            <label
+              className="mt-1.5 flex items-center gap-2 text-xs text-muted-foreground"
+              htmlFor={`auto-worktree-${selectedProject.project_id}`}
+            >
+              <Checkbox
+                id={`auto-worktree-${selectedProject.project_id}`}
+                aria-label={`Auto worktree for ${selectedProject.name}`}
+                checked={selectedProject.auto_worktree === true}
+                onCheckedChange={(checked) => {
+                  if (!onToggleAutoWorktree) {
+                    return;
+                  }
+                  onToggleAutoWorktree(selectedProject.project_id, checked);
+                }}
+              />
+              <span>Auto worktree</span>
+            </label>
+          </div>
+        ) : null}
+
+        <Button
+          size="sm"
+          variant="ghost"
+          className="w-full justify-start"
+          aria-expanded={formOpen}
+          aria-controls="add-project-form"
+          onClick={() => setFormOpen((open) => !open)}
+        >
+          <Plus aria-hidden="true" className="size-3.5" />
+          Add project
+        </Button>
       </section>
 
-      <form
-        className="flex flex-col gap-2"
-        onSubmit={(event) => void submit(event)}
-      >
-        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-          Add project
-        </h2>
-        <label className="text-xs text-muted-foreground" htmlFor="project-name">
-          Project name
-        </label>
-        <Input
-          id="project-name"
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-          autoComplete="off"
-        />
-        <label className="text-xs text-muted-foreground" htmlFor="root-path">
-          Root path
-        </label>
-        <div className="flex gap-1">
+      {formOpen ? (
+        <form
+          id="add-project-form"
+          className="flex flex-col gap-2 rounded-md border border-border bg-surface-raised/60 p-2"
+          onSubmit={(event) => void submit(event)}
+        >
+          <label
+            className="text-xs text-muted-foreground"
+            htmlFor="project-name"
+          >
+            Project name
+          </label>
           <Input
-            id="root-path"
-            value={rootPath}
-            onChange={(event) => setRootPath(event.target.value)}
-            placeholder="/path/to/project"
+            id="project-name"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
             autoComplete="off"
           />
-          {remoteBrowsing || nativeBrowsing ? (
-            <Button variant="outline" onClick={() => void browse()}>
-              Browse
-            </Button>
+          <label className="text-xs text-muted-foreground" htmlFor="root-path">
+            Root path
+          </label>
+          <div className="flex gap-1">
+            <Input
+              id="root-path"
+              value={rootPath}
+              onChange={(event) => setRootPath(event.target.value)}
+              placeholder="/path/to/project"
+              autoComplete="off"
+            />
+            {remoteBrowsing || nativeBrowsing ? (
+              <Button variant="outline" onClick={() => void browse()}>
+                Browse
+              </Button>
+            ) : null}
+          </div>
+          {browsing && remoteFs ? (
+            <RemoteDirectoryBrowser
+              http={remoteFs}
+              onSelect={selectRemotePath}
+              onClose={() => setBrowsing(false)}
+            />
           ) : null}
-        </div>
-        {browsing && remoteFs ? (
-          <RemoteDirectoryBrowser
-            http={remoteFs}
-            onSelect={selectRemotePath}
-            onClose={() => setBrowsing(false)}
-          />
-        ) : null}
-        <Button type="submit" disabled={busy}>
-          Create Project
-        </Button>
-        {error ? (
-          <p className="text-xs text-danger" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </form>
-    </aside>
+          <Button type="submit" disabled={busy}>
+            Create Project
+          </Button>
+          {error ? (
+            <p className="text-xs text-danger" role="alert">
+              {error}
+            </p>
+          ) : null}
+        </form>
+      ) : null}
+    </section>
   );
 }

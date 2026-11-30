@@ -1,4 +1,5 @@
 import type { PullRequestRecord, Thread, Workspace } from "@braid/protocol-ts";
+import { Plus } from "lucide-react";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -31,9 +32,9 @@ const MODES: { value: NewThreadWorkspaceMode; label: string }[] = [
 ];
 
 /**
- * Middle workbench pane: the threads of the selected project with their live
- * status, queue depth and worktree branch, plus the workspace mode used by the
- * next new thread.
+ * Conversations region of the unified sidebar: the selected project's threads
+ * with their live status, queue depth and worktree branch, plus the workspace
+ * mode used by the next new thread.
  */
 export function ThreadListColumn({
   threads,
@@ -52,16 +53,22 @@ export function ThreadListColumn({
   );
 
   return (
-    <aside
+    <section
       aria-label="Threads"
-      className="flex h-full min-h-0 w-full flex-col gap-2 border-r border-border bg-surface/40 p-3"
+      className="flex h-full min-h-0 w-full flex-col gap-2 overflow-hidden px-3 pb-3"
     >
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-          Threads
+        <h2 className="text-[0.65rem] font-semibold tracking-wide text-muted-foreground uppercase">
+          Conversations
         </h2>
         {selectedProjectId ? (
-          <Button size="sm" onClick={() => onNewThread(mode)}>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="px-1.5"
+            onClick={() => onNewThread(mode)}
+          >
+            <Plus aria-hidden="true" className="size-3.5" />
             New Thread
           </Button>
         ) : null}
@@ -69,12 +76,13 @@ export function ThreadListColumn({
 
       {selectedProjectId ? (
         <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-          <span>Workspace mode</span>
+          <span className="sr-only">Workspace mode</span>
           <select
             aria-label="Workspace mode"
             className={cn(
-              "h-8 rounded-md border border-border bg-surface px-2 text-xs text-foreground",
-              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+              "h-8 rounded-md border border-border bg-surface-raised px-2 text-xs text-foreground transition-colors",
+              "hover:border-border-strong",
+              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
             )}
             value={mode}
             onChange={(event) =>
@@ -91,26 +99,25 @@ export function ThreadListColumn({
       ) : null}
 
       {threads.length === 0 ? (
-        <p className="text-xs text-muted-foreground">No threads yet.</p>
+        <p className="text-xs text-muted-foreground">No conversations yet.</p>
       ) : (
         <ul className="flex min-h-0 flex-col gap-1 overflow-y-auto">
           {threads.map((thread) => {
             const workspace = byWorkspace.get(thread.workspace_id);
             const queued = queuedCounts?.[thread.thread_id] ?? 0;
+            const selected = thread.thread_id === selectedThreadId;
             return (
               <li key={thread.thread_id} className="flex flex-col gap-1">
                 <button
                   type="button"
                   onClick={() => onSelectThread(thread.thread_id)}
-                  aria-current={
-                    thread.thread_id === selectedThreadId ? "true" : undefined
-                  }
+                  aria-current={selected ? "true" : undefined}
                   className={cn(
-                    "w-full truncate rounded-md px-2 py-1 text-left text-sm",
-                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
-                    thread.thread_id === selectedThreadId
-                      ? "bg-accent/10 font-medium text-foreground"
-                      : "text-foreground hover:bg-surface-muted",
+                    "w-full truncate rounded-md px-2 py-1.5 text-left text-sm transition-colors",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                    selected
+                      ? "bg-surface-muted font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
                   )}
                 >
                   {thread.title.trim() || "New thread"}
@@ -145,6 +152,6 @@ export function ThreadListColumn({
           })}
         </ul>
       )}
-    </aside>
+    </section>
   );
 }
