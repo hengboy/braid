@@ -4,10 +4,14 @@
 //! those frames incrementally, normalises the events the host understands and builds the reply
 //! bodies the server expects for approvals and forms.
 
+use std::path::Path;
+
 use braid_core::ports::{NormalizedAgentEvent, UserInputAnswers};
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ToolCallStatus, TurnUsage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
+    ToolCallStatus, TurnUsage,
 };
+use braid_protocol::host::ModelDescriptor;
 use serde_json::{Value, json};
 
 /// Incremental decoder for one server-sent-event response body.
@@ -54,112 +58,263 @@ pub fn is_connected(payload: &str) -> bool {
         .is_ok_and(|frame| frame.get("type").and_then(Value::as_str) == Some("server.connected"))
 }
 
-/// Translates one payload into a normalised event, dropping unknown types and foreign sessions.
+/// Reports whether a `GET /api/model` response carries at least one raw catalog row.
 ///
-/// OpenCode broadcasts every session on one stream, so an event that names another session must not
-/// leak into this turn. Event types introduced by a newer server are ignored rather than failing
-/// the whole stream.
-pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent> {
-    if let Some(event_session) = frame.get("session_id").and_then(Value::as_str)
-        && event_session != session_id
-    {
+/// A server that just started answers with an empty `data` array until its providers are loaded, so
+/// only a non-empty array proves the catalog has settled. An absent or non-array `data` is not a
+/// settled catalog either.
+pub fn catalog_has_rows(response: &Value) -> bool {
+    response
+        .get("data")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty())
+}
+
+/// Maps a `GET /api/model` response to the enabled models, keyed by `<providerID>/<modelID>`.
+///
+/// The server returns every model it knows, including disabled ones and rows without a provider or
+/// model id, so only a row that carries both ids and is explicitly enabled becomes selectable. A
+/// variant id becomes a reasoning effort in the server's order, a blank display name falls back to
+/// the qualified id, and no default level is invented because the server supplies none.
+pub fn catalog_models(response: &Value) -> Vec<ModelDescriptor> {
+    let Some(rows) = response.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            if row.get("enabled").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let provider = non_blank(row.get("providerID"))?;
+            let model = non_blank(row.get("modelID"))?;
+            let model_id = format!("{provider}/{model}");
+            let display_name = non_blank(row.get("name"))
+                .map(str::to_owned)
+                .unwrap_or_else(|| model_id.clone());
+            let reasoning_efforts = row
+                .get("variants")
+                .and_then(Value::as_array)
+                .map(|variants| {
+                    variants
+                        .iter()
+                        .filter_map(|variant| non_blank(variant.get("id")))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ModelDescriptor {
+                model_id,
+                display_name,
+                reasoning_efforts,
+                default_reasoning_effort: None,
+            })
+        })
+        .collect()
+}
+
+/// Builds the permission ruleset a session carries for one permission mode.
+///
+/// The v2 server replaces the whole ruleset, so one catch-all rule expresses the two modes: a
+/// supervised session asks for every action and a full-access session allows every action.
+pub fn permission_rules(mode: PermissionMode) -> Value {
+    let effect = match mode {
+        PermissionMode::FullAccess => "allow",
+        _ => "ask",
+    };
+    json!([{ "action": "*", "resource": "*", "effect": effect }])
+}
+
+/// Parses a provider-qualified model selection into the server's model reference.
+///
+/// Only `<providerID>/<modelID>` names a concrete model. The neutral `opencode/default` fallback and
+/// any unqualified name leave the reference absent so the server's own default model applies.
+pub fn model_reference(model: &str, reasoning_effort: Option<&str>) -> Option<Value> {
+    let (provider, id) = model.split_once('/')?;
+    if provider.is_empty() || id.is_empty() || model == "opencode/default" {
         return None;
     }
+    let mut reference = json!({ "id": id, "providerID": provider });
+    if let Some(variant) = reasoning_effort.filter(|variant| !variant.is_empty()) {
+        reference["variant"] = json!(variant);
+    }
+    Some(reference)
+}
+
+/// Builds the percent-encoded `file:` URI of one attachment path.
+///
+/// Every byte outside the unreserved set plus `/` becomes `%XX`, so spaces and non-ASCII bytes form
+/// a valid URI while the path separators stay readable.
+pub fn file_uri(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let mut uri = String::from("file://");
+    for byte in path.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            uri.push(*byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+/// Translates one payload into a normalised event, dropping unknown types and foreign sessions.
+///
+/// OpenCode wraps every payload in a top-level `data` object and broadcasts every session on one
+/// stream, so an event that names another session or no session at all must not leak into this
+/// turn. The form frame names its session inside `data.form` while every other current event type
+/// names it at `data.sessionID`. Event types introduced by a newer server are ignored rather than
+/// failing the whole stream.
+pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent> {
     let kind = frame.get("type").and_then(Value::as_str)?;
+    let data = frame.get("data")?;
+    let event_session = match kind {
+        "form.created" => data
+            .get("form")
+            .and_then(|form| form.get("sessionID"))
+            .and_then(Value::as_str),
+        _ => data.get("sessionID").and_then(Value::as_str),
+    };
+    if event_session != Some(session_id) {
+        return None;
+    }
     Some(match kind {
         "session.text.delta" => NormalizedAgentEvent::TextDelta {
-            text: non_empty(frame, "text")?,
+            text: non_empty(data, "delta")?,
         },
         "session.reasoning.delta" => NormalizedAgentEvent::ReasoningDelta {
-            text: non_empty(frame, "text")?,
+            text: non_empty(data, "delta")?,
         },
-        "session.tool.started" => NormalizedAgentEvent::ToolStarted {
-            tool_call_id: text_field(frame, "tool_call_id"),
-            name: frame
+        "session.tool.input.started" => NormalizedAgentEvent::ToolStarted {
+            tool_call_id: text_field(data, "id"),
+            name: data
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_owned(),
-            input: frame.get("input").cloned().unwrap_or(Value::Null),
+            input: data.get("input").cloned().unwrap_or(Value::Null),
         },
-        "session.tool.output" => NormalizedAgentEvent::ToolOutput {
-            tool_call_id: text_field(frame, "tool_call_id"),
-            chunk: text_field(frame, "chunk"),
+        "session.tool.success" => NormalizedAgentEvent::ToolCompleted {
+            tool_call_id: text_field(data, "id"),
+            status: ToolCallStatus::Completed,
+            output_preview: first_text_content(data),
         },
-        "session.tool.completed" => NormalizedAgentEvent::ToolCompleted {
-            tool_call_id: text_field(frame, "tool_call_id"),
-            status: tool_status(frame.get("status")),
-            output_preview: frame
-                .get("output_preview")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+        "session.tool.failed" => NormalizedAgentEvent::ToolCompleted {
+            tool_call_id: text_field(data, "id"),
+            status: ToolCallStatus::Failed,
+            output_preview: first_text_content(data).or_else(|| {
+                data.get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }),
         },
         "permission.asked" => NormalizedAgentEvent::ApprovalRequested {
-            request_id: text_field(frame, "request_id"),
+            request_id: text_field(data, "id"),
             kind: ApprovalKind::ToolApproval,
             request: ApprovalRequest {
-                tool_name: frame
-                    .get("tool_name")
+                tool_name: data
+                    .get("action")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                command: frame
-                    .get("command")
+                command: data
+                    .get("resources")
+                    .and_then(Value::as_array)
+                    .and_then(|resources| resources.first())
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                payload: frame.get("payload").cloned().unwrap_or(Value::Null),
+                payload: data.clone(),
             },
         },
-        "form.created" => NormalizedAgentEvent::ApprovalRequested {
-            request_id: text_field(frame, "request_id"),
-            kind: ApprovalKind::UserInputQuestion,
-            request: ApprovalRequest {
-                tool_name: None,
-                command: None,
-                payload: frame.get("payload").cloned().unwrap_or(Value::Null),
-            },
-        },
-        "session.execution.completed" => NormalizedAgentEvent::TurnCompleted {
-            usage: usage(frame.get("usage")),
-        },
-        "session.execution.failed" => NormalizedAgentEvent::TurnFailed {
-            error_code: frame
-                .get("error_code")
-                .and_then(Value::as_str)
-                .unwrap_or("execution_failed")
-                .to_owned(),
-            message: frame
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("opencode reported a failed execution")
-                .to_owned(),
-        },
+        "form.created" => {
+            let form = data.get("form").cloned().unwrap_or(Value::Null);
+            NormalizedAgentEvent::ApprovalRequested {
+                request_id: form
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                kind: ApprovalKind::UserInputQuestion,
+                request: ApprovalRequest {
+                    tool_name: None,
+                    command: None,
+                    payload: form,
+                },
+            }
+        }
+        "session.execution.succeeded" => NormalizedAgentEvent::TurnCompleted { usage: None },
+        "session.execution.failed" => {
+            let error = data.get("error");
+            NormalizedAgentEvent::TurnFailed {
+                error_code: error
+                    .and_then(|error| error.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("execution_failed")
+                    .to_owned(),
+                message: error
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("opencode reported a failed execution")
+                    .to_owned(),
+            }
+        }
+        "session.execution.interrupted" => {
+            let reason = data.get("reason").and_then(Value::as_str);
+            NormalizedAgentEvent::TurnFailed {
+                error_code: "execution_interrupted".to_owned(),
+                message: match reason {
+                    Some(reason) => format!("opencode execution interrupted: {reason}"),
+                    None => "opencode execution interrupted".to_owned(),
+                },
+            }
+        }
         _ => return None,
     })
 }
 
 /// Parses the running token accounting a `session.usage.updated` frame carries.
 ///
-/// The server publishes usage before the completion frame, so the adapter keeps the newest value and
-/// lets a completion without its own accounting reuse it. A frame naming another session is ignored
-/// just like every other event of that foreign session.
+/// The server publishes cumulative usage for the session inside `data` before the completion
+/// frame, so the adapter keeps the newest value and lets a completion without its own accounting
+/// reuse it. The total is the sum of input and output tokens and the frame's `cost` is the cost in
+/// US dollars. A frame naming another session is ignored just like every other event of that
+/// foreign session.
 pub fn usage_update(frame: &Value, session_id: &str) -> Option<TurnUsage> {
     if frame.get("type").and_then(Value::as_str) != Some("session.usage.updated") {
         return None;
     }
-    if let Some(event_session) = frame.get("session_id").and_then(Value::as_str)
-        && event_session != session_id
-    {
+    let data = frame.get("data")?;
+    if data.get("sessionID").and_then(Value::as_str) != Some(session_id) {
         return None;
     }
-    usage(frame.get("usage"))
+    let input_tokens = data
+        .get("tokens")
+        .and_then(|tokens| tokens.get("input"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = data
+        .get("tokens")
+        .and_then(|tokens| tokens.get("output"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(TurnUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens: input_tokens + output_tokens,
+        cost_usd: data.get("cost").and_then(Value::as_f64),
+    })
 }
 
 /// Reads the session identifier a create or fork response carries.
+///
+/// The v2 server wraps results in a `data` envelope, so a create response names its new session at
+/// `data.id`; a fork answer that publishes a bare top-level `id` or `session_id` is still accepted.
 pub fn session_id_of(response: &Value) -> Option<String> {
     response
-        .get("session_id")
-        .or_else(|| response.get("id"))
+        .get("data")
+        .and_then(|data| data.get("id"))
         .and_then(Value::as_str)
+        .or_else(|| response.get("id").and_then(Value::as_str))
+        .or_else(|| response.get("session_id").and_then(Value::as_str))
         .map(str::to_owned)
 }
 
@@ -167,54 +322,70 @@ pub fn session_id_of(response: &Value) -> Option<String> {
 ///
 /// A plain approval grants the single request, an approval whose modified input is `always` stores
 /// the broader grant, and a denial or an unknowable outcome rejects so a newer peer can never turn
-/// an unrecognised value into consent.
+/// an unrecognised value into consent. An answered question grants the single request as well.
 pub fn permission_reply(decision: &ApprovalDecision) -> Value {
     match decision.outcome {
         ApprovalOutcome::Approved => {
             if decision.modified_input.as_ref().and_then(Value::as_str) == Some("always") {
-                json!({ "response": "always" })
+                json!({ "decision": "always" })
             } else {
-                json!({ "response": "once" })
+                json!({ "decision": "once" })
             }
         }
-        ApprovalOutcome::Answered => {
-            let mut body = json!({ "response": "once" });
-            if let Some(answer) = decision
-                .answer
-                .as_deref()
-                .or_else(|| decision.modified_input.as_ref().and_then(Value::as_str))
-            {
-                body["answer"] = Value::String(answer.to_owned());
-            }
-            body
-        }
+        ApprovalOutcome::Answered => json!({ "decision": "once" }),
         ApprovalOutcome::Denied | ApprovalOutcome::Cancelled | ApprovalOutcome::Unknown => {
-            json!({ "response": "reject" })
+            json!({ "decision": "reject" })
         }
     }
 }
 
+/// Reads the ordered field keys of a structured form payload.
+///
+/// A form is the raw `data.form` object, so its questions are `fields[].key`. The keys are kept in
+/// the order the server asked them, which is the order the submitted answers follow.
+pub fn form_field_keys(form: &Value) -> Vec<String> {
+    form.get("fields")
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(|field| field.get("key").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Builds the form reply body for the answers of one structured question.
-pub fn form_reply(answers: &UserInputAnswers) -> Value {
-    json!({ "answers": answers.answers })
+///
+/// The v2 server expects an `answer` object keyed by the form's own field keys, so the recorded
+/// keys are zipped with the submitted answers in order. A form that was never observed contributes
+/// no key rather than an invented one.
+pub fn form_reply(fields: &[String], answers: &UserInputAnswers) -> Value {
+    let mut answer = serde_json::Map::new();
+    for (key, value) in fields.iter().zip(answers.answers.iter()) {
+        answer.insert(key.clone(), Value::String(value.clone()));
+    }
+    json!({ "answer": Value::Object(answer) })
 }
 
 /// Extracts the text of the last assistant message in a session-history response.
 ///
-/// Reconciliation only needs the answer that the provider persisted, so every text part of the
-/// newest assistant message is concatenated and a session without such a message yields `None`.
+/// The v2 history is `{"data": [messages]}` and an assistant message carries its `content` parts,
+/// so the newest message whose `type` is `assistant` contributes every text part concatenated. A
+/// session without such a message yields `None`.
 pub fn last_assistant_text(response: &Value) -> Option<String> {
     response
-        .get("messages")?
+        .get("data")?
         .as_array()?
         .iter()
         .rev()
         .find_map(|message| {
-            if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            if message.get("type").and_then(Value::as_str) != Some("assistant") {
                 return None;
             }
             let text: String = message
-                .get("parts")?
+                .get("content")?
                 .as_array()?
                 .iter()
                 .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
@@ -239,35 +410,19 @@ pub fn unstreamed_suffix(streamed: &str, final_text: &str) -> Option<String> {
     (!suffix.is_empty()).then_some(suffix)
 }
 
-/// Parses the token accounting of a completion payload.
-pub fn usage(value: Option<&Value>) -> Option<TurnUsage> {
-    let value = value?;
-    let input_tokens = value
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = value
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total_tokens = value
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(input_tokens + output_tokens);
-    Some(TurnUsage {
-        input_tokens,
-        output_tokens,
-        total_tokens,
-        cost_usd: value.get("cost_usd").and_then(Value::as_f64),
-    })
-}
-
 fn text_field(frame: &Value, key: &str) -> String {
     frame
         .get(key)
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+fn non_blank(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
 fn non_empty(frame: &Value, key: &str) -> Option<String> {
@@ -278,11 +433,12 @@ fn non_empty(frame: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn tool_status(value: Option<&Value>) -> ToolCallStatus {
-    match value.and_then(Value::as_str) {
-        Some("failed") => ToolCallStatus::Failed,
-        Some("cancelled") => ToolCallStatus::Cancelled,
-        Some("running") => ToolCallStatus::Running,
-        _ => ToolCallStatus::Completed,
-    }
+/// Reads the text of the first `content` item of a tool frame, ignoring non-text items.
+fn first_text_content(data: &Value) -> Option<String> {
+    data.get("content")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        .and_then(|item| item.get("text").and_then(Value::as_str))
+        .map(str::to_owned)
 }
