@@ -12,10 +12,12 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use braid_adapters::opencode::OpenCodeAdapter;
-use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext, UserInputAnswers};
+use braid_core::ports::{
+    NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, TurnContext, UserInputAnswers,
+};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
     ToolCallStatus, UserMessage,
@@ -90,6 +92,8 @@ struct MockState {
     requests: Arc<Mutex<Vec<Recorded>>>,
     script: Arc<Mutex<Vec<String>>>,
     recovered: Arc<Mutex<String>>,
+    catalog: Arc<Mutex<Value>>,
+    fail_catalog: Arc<AtomicBool>,
 }
 
 fn auth_ok(state: &MockState, headers: &HeaderMap) -> bool {
@@ -144,7 +148,44 @@ async fn event_stream(State(state): State<MockState>, headers: HeaderMap) -> Res
     Sse::new(initial.chain(follow)).into_response()
 }
 
-async fn create_session(State(state): State<MockState>, headers: HeaderMap) -> Response {
+async fn create_session(
+    State(state): State<MockState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !auth_ok(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    record(&state, &headers, "POST", "/api/session".into(), body).await;
+    Json(json!({ "data": { "id": "session-1" } })).into_response()
+}
+
+async fn update_session(
+    State(state): State<MockState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !auth_ok(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    record(
+        &state,
+        &headers,
+        "PATCH",
+        format!("/api/session/{id}"),
+        body,
+    )
+    .await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn update_model(
+    State(state): State<MockState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     if !auth_ok(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -152,11 +193,11 @@ async fn create_session(State(state): State<MockState>, headers: HeaderMap) -> R
         &state,
         &headers,
         "POST",
-        "/api/session".into(),
-        String::new(),
+        format!("/api/session/{id}/model"),
+        body,
     )
     .await;
-    Json(json!({ "id": "session-1" })).into_response()
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn prompt(
@@ -285,15 +326,46 @@ async fn message(
     .await;
     let text = state.recovered.lock().await.clone();
     Json(json!({
-        "messages": [{ "role": "assistant", "parts": [{ "type": "text", "text": text }] }]
+        "data": [{
+            "id": "msg-1",
+            "type": "assistant",
+            "time": { "created": 1 },
+            "agent": "build",
+            "model": { "id": "deepseek-v4.1-flash", "providerID": "gateway" },
+            "content": [{ "type": "text", "text": text }],
+        }],
+        "cursor": { "previous": null, "next": null },
     }))
     .into_response()
+}
+
+async fn model_catalog(State(state): State<MockState>, headers: HeaderMap) -> Response {
+    if !auth_ok(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    record(&state, &headers, "GET", "/api/model".into(), String::new()).await;
+    if state.fail_catalog.load(Ordering::SeqCst) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    Json(state.catalog.lock().await.clone()).into_response()
 }
 
 struct MockServer {
     url: String,
     state: MockState,
     task: JoinHandle<()>,
+}
+
+impl MockServer {
+    /// Replaces the catalog returned by `GET /api/model` for subsequent reads.
+    async fn set_catalog(&self, catalog: Value) {
+        *self.state.catalog.lock().await = catalog;
+    }
+
+    /// Makes `GET /api/model` answer with HTTP 500 until the server is dropped.
+    fn fail_catalog(&self) {
+        self.state.fail_catalog.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Drop for MockServer {
@@ -311,10 +383,15 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
         requests: Arc::new(Mutex::new(Vec::new())),
         script: Arc::new(Mutex::new(script)),
         recovered: Arc::new(Mutex::new(recovered.to_owned())),
+        catalog: Arc::new(Mutex::new(json!({ "data": [] }))),
+        fail_catalog: Arc::new(AtomicBool::new(false)),
     };
     let app = Router::new()
         .route("/api/event", get(event_stream))
+        .route("/api/model", get(model_catalog))
         .route("/api/session", post(create_session))
+        .route("/api/session/{id}", patch(update_session))
+        .route("/api/session/{id}/model", post(update_model))
         .route("/api/session/{id}/prompt", post(prompt))
         .route(
             "/api/session/{id}/permission/{request_id}/reply",
@@ -344,25 +421,14 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
 fn permission(request_id: &str) -> String {
     json!({
         "type": "permission.asked",
-        "session_id": "session-1",
-        "request_id": request_id,
-        "tool_name": "bash",
-        "command": "ls",
-        "payload": {},
+        "data": {
+            "id": request_id,
+            "sessionID": "session-1",
+            "action": "shell",
+            "resources": ["ls -la"],
+        },
     })
     .to_string()
-}
-
-fn decision_of(body: &str) -> String {
-    match serde_json::from_str::<Value>(body).unwrap_or(Value::Null) {
-        Value::String(value) => value,
-        Value::Object(map) => map
-            .values()
-            .find_map(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        _ => String::new(),
-    }
 }
 
 async fn collect_to_completion(
@@ -411,12 +477,13 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
     let server = start_mock(
         "secret",
         vec![
-            json!({"type":"session.text.delta","session_id":"session-1","text":"hello"}).to_string(),
-            json!({"type":"session.reasoning.delta","session_id":"session-1","text":"thinking"}).to_string(),
-            json!({"type":"session.tool.started","session_id":"session-1","tool_call_id":"tool-1","name":"bash","input":{"command":"ls"}}).to_string(),
-            json!({"type":"session.tool.output","session_id":"session-1","tool_call_id":"tool-1","chunk":"out"}).to_string(),
-            json!({"type":"session.tool.completed","session_id":"session-1","tool_call_id":"tool-1","status":"completed","output_preview":"done"}).to_string(),
-            json!({"type":"session.execution.completed","session_id":"session-1","usage":{"input_tokens":10,"output_tokens":20}}).to_string(),
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"hello"}}).to_string(),
+            json!({"type":"session.reasoning.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"thinking"}}).to_string(),
+            json!({"type":"session.tool.input.started","data":{"sessionID":"session-1","assistantMessageID":"msg-1","id":"tool-1","name":"shell"}}).to_string(),
+            json!({"type":"session.tool.success","data":{"sessionID":"session-1","assistantMessageID":"msg-1","id":"tool-1","content":[{"type":"text","text":"done"}],"executed":true}}).to_string(),
+            json!({"type":"session.tool.failed","data":{"sessionID":"session-1","assistantMessageID":"msg-1","id":"tool-2","error":{"type":"tool_error","message":"boom"},"executed":true}}).to_string(),
+            json!({"type":"session.usage.updated","data":{"sessionID":"session-1","cost":0.0,"tokens":{"input":10,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
         ],
         "recovered final",
     )
@@ -456,18 +523,10 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::ToolStarted { tool_call_id, name, input }
-                if tool_call_id == "tool-1" && name == "bash" && input["command"] == json!("ls")
+            NormalizedAgentEvent::ToolStarted { tool_call_id, name, .. }
+                if tool_call_id == "tool-1" && name == "shell"
         )),
         "tool start missing: {events:?}"
-    );
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            NormalizedAgentEvent::ToolOutput { tool_call_id, chunk }
-                if tool_call_id == "tool-1" && chunk == "out"
-        )),
-        "tool output missing: {events:?}"
     );
     assert!(
         events.iter().any(|event| matches!(
@@ -477,7 +536,17 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
                     && *status == ToolCallStatus::Completed
                     && output_preview.as_deref() == Some("done")
         )),
-        "tool completion missing: {events:?}"
+        "tool success completion missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolCompleted { tool_call_id, status, output_preview }
+                if tool_call_id == "tool-2"
+                    && *status == ToolCallStatus::Failed
+                    && output_preview.as_deref() == Some("boom")
+        )),
+        "tool failure completion missing: {events:?}"
     );
     assert!(
         events.iter().any(|event| matches!(
@@ -511,6 +580,45 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
 }
 
 #[tokio::test]
+async fn foreign_session_delta_is_dropped_while_own_session_delta_is_published() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"other-session","assistantMessageID":"msg-other","ordinal":0,"delta":"foreign"}}).to_string(),
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"hello"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start foreign-session turn");
+    let events = collect_to_completion(&mut rx).await;
+    let texts: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"hello"),
+        "own-session text delta missing: {events:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("foreign")),
+        "a foreign-session delta leaked into the turn: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn approvals_and_forms_reply_to_the_correct_paths() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(
@@ -519,8 +627,10 @@ async fn approvals_and_forms_reply_to_the_correct_paths() {
             permission("perm-1"),
             permission("perm-2"),
             permission("perm-3"),
-            json!({"type":"form.created","session_id":"session-1","request_id":"form-1","payload":{"questions":[{"question":"name"}]}}).to_string(),
-            json!({"type":"session.execution.completed","session_id":"session-1","usage":{"input_tokens":1,"output_tokens":2}}).to_string(),
+            permission("perm-4"),
+            permission("perm-5"),
+            json!({"type":"form.created","data":{"form":{"id":"form-1","sessionID":"session-1","title":"Name","fields":[{"key":"name","type":"string"}]}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
         ],
         "recovered final",
     )
@@ -536,7 +646,7 @@ async fn approvals_and_forms_reply_to_the_correct_paths() {
 
     let mut handled = 0usize;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while handled < 4 {
+        while handled < 6 {
             match rx.recv().await {
                 Some(NormalizedAgentEvent::ApprovalRequested {
                     request_id,
@@ -544,22 +654,30 @@ async fn approvals_and_forms_reply_to_the_correct_paths() {
                     request,
                 }) => {
                     match request_id.as_str() {
-                        "perm-1" | "perm-2" | "perm-3" => {
+                        "perm-1" | "perm-2" | "perm-3" | "perm-4" | "perm-5" => {
                             assert_eq!(kind, ApprovalKind::ToolApproval);
-                            assert_eq!(request.tool_name.as_deref(), Some("bash"));
-                            assert_eq!(request.command.as_deref(), Some("ls"));
+                            assert_eq!(request.tool_name.as_deref(), Some("shell"));
+                            assert_eq!(request.command.as_deref(), Some("ls -la"));
                             let decision = match request_id.as_str() {
                                 "perm-1" => ApprovalDecision {
                                     outcome: ApprovalOutcome::Approved,
+                                    ..Default::default()
+                                },
+                                "perm-3" => ApprovalDecision {
+                                    outcome: ApprovalOutcome::Approved,
+                                    modified_input: Some(json!("always")),
                                     ..Default::default()
                                 },
                                 "perm-2" => ApprovalDecision {
                                     outcome: ApprovalOutcome::Denied,
                                     ..Default::default()
                                 },
+                                "perm-4" => ApprovalDecision {
+                                    outcome: ApprovalOutcome::Cancelled,
+                                    ..Default::default()
+                                },
                                 _ => ApprovalDecision {
-                                    outcome: ApprovalOutcome::Approved,
-                                    modified_input: Some(json!("always")),
+                                    outcome: ApprovalOutcome::Unknown,
                                     ..Default::default()
                                 },
                             };
@@ -570,7 +688,7 @@ async fn approvals_and_forms_reply_to_the_correct_paths() {
                         }
                         "form-1" => {
                             assert_eq!(kind, ApprovalKind::UserInputQuestion);
-                            assert_eq!(request.payload["questions"][0]["question"], json!("name"));
+                            assert_eq!(request.payload["fields"][0]["key"], json!("name"));
                             adapter
                                 .respond_user_input(
                                     &handle,
@@ -596,25 +714,120 @@ async fn approvals_and_forms_reply_to_the_correct_paths() {
     let _ = collect_to_completion(&mut rx).await;
 
     let requests = server.state.requests.lock().await;
-    let reply = |request_id: &str| -> String {
-        requests
+    let reply = |request_id: &str| -> Value {
+        let body = requests
             .iter()
             .find(|entry| {
                 entry.path == format!("/api/session/session-1/permission/{request_id}/reply")
             })
             .unwrap_or_else(|| panic!("permission reply for {request_id} not recorded"))
             .body
-            .clone()
+            .clone();
+        serde_json::from_str(&body).expect("permission reply body should be JSON")
     };
-    assert_eq!(decision_of(&reply("perm-1")), "once");
-    assert_eq!(decision_of(&reply("perm-2")), "reject");
-    assert_eq!(decision_of(&reply("perm-3")), "always");
+    assert_eq!(reply("perm-1"), json!({"decision":"once"}));
+    assert_eq!(reply("perm-2"), json!({"decision":"reject"}));
+    assert_eq!(reply("perm-3"), json!({"decision":"always"}));
+    assert_eq!(reply("perm-4"), json!({"decision":"reject"}));
+    assert_eq!(reply("perm-5"), json!({"decision":"reject"}));
     let form = requests
         .iter()
         .find(|entry| entry.path == "/api/session/session-1/form/form-1/reply")
         .expect("form reply should be recorded");
     let body: Value = serde_json::from_str(&form.body).expect("form reply body should be JSON");
-    assert_eq!(body["answers"], json!(["Alice"]));
+    assert_eq!(body, json!({"answer":{"name":"Alice"}}));
+}
+
+#[tokio::test]
+async fn approval_and_form_replies_use_v2_decision_and_answer_bodies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            permission("perm-1"),
+            json!({"type":"form.created","data":{"form":{"id":"form-1","sessionID":"session-1","title":"Name","fields":[{"key":"name","type":"string"}]}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start reply-shape turn");
+
+    // This slice checks only the reply bodies; the nested request ids and fields are asserted by
+    // the event-translation test above. Reply with fixed ids so the bodies are recorded regardless
+    // of how the current adapter reads the nested frame.
+    let mut seen = 0usize;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seen < 2 {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested { kind, .. }) => {
+                    match kind {
+                        ApprovalKind::ToolApproval => {
+                            adapter
+                                .respond_approval(
+                                    &handle,
+                                    "perm-1",
+                                    ApprovalDecision {
+                                        outcome: ApprovalOutcome::Approved,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                .expect("respond approval");
+                        }
+                        ApprovalKind::UserInputQuestion => {
+                            adapter
+                                .respond_user_input(
+                                    &handle,
+                                    "form-1",
+                                    UserInputAnswers {
+                                        answers: vec!["Alice".into()],
+                                    },
+                                )
+                                .await
+                                .expect("respond user input");
+                        }
+                        ApprovalKind::Unknown => {}
+                    }
+                    seen += 1;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before both requests arrived"),
+            }
+        }
+    })
+    .await
+    .expect("permission and form requests should arrive within the timeout");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let permission = requests
+        .iter()
+        .find(|entry| entry.path == "/api/session/session-1/permission/perm-1/reply")
+        .expect("permission reply should be recorded");
+    let permission_body: Value =
+        serde_json::from_str(&permission.body).expect("reply body should be JSON");
+    let form = requests
+        .iter()
+        .find(|entry| entry.path == "/api/session/session-1/form/form-1/reply")
+        .unwrap_or_else(|| panic!("form reply should be recorded: {requests:?}"));
+    let form_body: Value =
+        serde_json::from_str(&form.body).expect("form reply body should be JSON");
+    assert_eq!(
+        (permission_body, form_body),
+        (
+            json!({"decision":"once"}),
+            json!({"answer":{"name":"Alice"}})
+        ),
+        "v2 replies must use decision and answer bodies"
+    );
 }
 
 #[tokio::test]
@@ -623,8 +836,7 @@ async fn fork_returns_new_session_and_cancel_posts_interrupt_without_completion(
     let server = start_mock(
         "secret",
         vec![
-            json!({"type":"session.text.delta","session_id":"session-1","text":"partial"})
-                .to_string(),
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"partial"}}).to_string(),
         ],
         "recovered final",
     )
@@ -683,8 +895,8 @@ async fn managed_mode_parses_stdout_and_close_session_terminates_child() {
     let server = start_mock(
         "managed-pass",
         vec![
-            json!({"type":"session.text.delta","session_id":"session-1","text":"hello"}).to_string(),
-            json!({"type":"session.execution.completed","session_id":"session-1","usage":{"input_tokens":10,"output_tokens":20}}).to_string(),
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"hello"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
         ],
         "recovered final",
     )
@@ -750,16 +962,15 @@ while :; do sleep 1; done
 }
 
 #[tokio::test]
-async fn sse_disconnect_reconciles_final_text_from_message_route() {
+async fn sse_disconnect_reconciles_only_unstreamed_suffix_then_completes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(
         "secret",
         vec![
-            json!({"type":"session.text.delta","session_id":"session-1","text":"hello"})
-                .to_string(),
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"hello"}}).to_string(),
             "__close__".to_owned(),
         ],
-        "recovered final",
+        "hello recovered",
     )
     .await;
     let adapter = OpenCodeAdapter::new()
@@ -778,13 +989,15 @@ async fn sse_disconnect_reconciles_final_text_from_message_route() {
             _ => None,
         })
         .collect();
-    assert!(
-        texts.contains(&"hello"),
-        "streamed delta missing: {events:?}"
+    assert_eq!(
+        texts,
+        vec!["hello", " recovered"],
+        "reconciliation must publish exactly the not-yet-streamed suffix: {events:?}"
     );
-    assert!(
-        texts.contains(&"recovered final"),
-        "reconciled final text missing: {events:?}"
+    assert_eq!(
+        texts.concat(),
+        "hello recovered",
+        "joined deltas must equal the persisted answer once: {events:?}"
     );
     assert!(
         events
@@ -809,8 +1022,8 @@ async fn usage_updated_before_completion_is_reflected_in_turn_usage() {
     let server = start_mock(
         "secret",
         vec![
-            json!({"type":"session.usage.updated","session_id":"session-1","usage":{"input_tokens":11,"output_tokens":22}}).to_string(),
-            json!({"type":"session.execution.completed","session_id":"session-1"}).to_string(),
+            json!({"type":"session.usage.updated","data":{"sessionID":"session-1","cost":0.25,"tokens":{"input":11,"output":22,"reasoning":3,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
         ],
         "recovered final",
     )
@@ -828,9 +1041,110 @@ async fn usage_updated_before_completion_is_reflected_in_turn_usage() {
         events.iter().any(|event| matches!(
             event,
             NormalizedAgentEvent::TurnCompleted { usage: Some(usage) }
-                if usage.input_tokens == 11 && usage.output_tokens == 22
+                if usage.input_tokens == 11
+                    && usage.output_tokens == 22
+                    && usage.cost_usd == Some(0.25)
         )),
-        "TurnCompleted should carry the latest usage.updated tokens: {events:?}"
+        "TurnCompleted should carry the latest usage.updated tokens and cost: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn failed_terminal_fails_turn_with_provider_code_and_message() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.execution.failed","data":{"sessionID":"session-1","error":{"type":"provider_error","message":"boom"}}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start failed-terminal turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnFailed { error_code, message }
+                if error_code == "provider_error" && message == "boom"
+        )),
+        "execution.failed must fail the turn with the provider error type and message: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_terminal_fails_turn_with_interruption_code() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.execution.interrupted","data":{"sessionID":"session-1","reason":"user"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start interrupted-terminal turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnFailed { error_code, message }
+                if error_code == "execution_interrupted" && message.contains("user")
+        )),
+        "execution.interrupted must fail the turn with the interruption code and reason: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn foreign_execution_succeeded_does_not_end_the_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"other-session"}}).to_string(),
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"hello"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start foreign-terminal turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } if text == "hello"
+        )),
+        "own-session delta after the foreign terminal frame was lost: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+            .count(),
+        1,
+        "only the own-session terminal frame may complete the turn: {events:?}"
     );
 }
 
@@ -872,12 +1186,7 @@ async fn stalled_event_stream_fails_turn_without_terminating_the_shared_server()
 
     // The same server still serves a later turn once it produces a completion frame.
     *server.state.script.lock().await = vec![
-        json!({
-            "type": "session.execution.completed",
-            "session_id": "session-1",
-            "usage": {"input_tokens": 1, "output_tokens": 2},
-        })
-        .to_string(),
+        json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
     ];
     let (tx2, mut rx2) = mpsc::channel(64);
     adapter
@@ -960,5 +1269,426 @@ async fn failed_permission_reply_resumes_watchdog_and_fails_turn() {
     assert!(
         !server.task.is_finished(),
         "the watchdog must not stop the shared mock server"
+    );
+}
+
+fn catalog_model(
+    provider_id: &str,
+    model_id: &str,
+    name: &str,
+    enabled: bool,
+    variants: &[&str],
+) -> Value {
+    json!({
+        "id": model_id,
+        "modelID": model_id,
+        "providerID": provider_id,
+        "name": name,
+        "enabled": enabled,
+        "variants": variants.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+    })
+}
+
+#[tokio::test]
+async fn catalog_lists_enabled_models_with_provider_qualified_ids() {
+    let server = start_mock("secret", vec![], "recovered final").await;
+    server
+        .set_catalog(json!({
+            "data": [
+                catalog_model("gateway", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash (latest)", true, &["high", "low", "max"]),
+                catalog_model("gateway", "disabled-model", "Disabled Model", false, &["high"]),
+                catalog_model("opencode", "seaglass-alpha-free", "Seaglass Alpha Free", true, &["minimal", "max"]),
+            ]
+        }))
+        .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let models = adapter.list_models().await.expect("list models");
+    let mut ids: Vec<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![
+            "gateway/deepseek-v4.1-flash",
+            "opencode/seaglass-alpha-free"
+        ],
+        "only the enabled models should be listed under <providerID>/<modelID>: {models:?}"
+    );
+
+    let deepseek = models
+        .iter()
+        .find(|model| model.model_id == "gateway/deepseek-v4.1-flash")
+        .expect("enabled gateway model should be present");
+    assert_eq!(
+        deepseek.display_name, "DeepSeek V4.1 Flash (latest)",
+        "catalog display name should be preserved: {deepseek:?}"
+    );
+    assert_eq!(
+        deepseek.reasoning_efforts,
+        vec!["high", "low", "max"],
+        "variant ids should be preserved as reasoning efforts in order: {deepseek:?}"
+    );
+}
+
+#[tokio::test]
+async fn catalog_http_failure_falls_back_to_neutral_default() {
+    let server = start_mock("secret", vec![], "recovered final").await;
+    server.fail_catalog();
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let models = adapter
+        .list_models()
+        .await
+        .expect("a failed catalog read should fall back, not fail discovery");
+    assert_eq!(
+        models.len(),
+        1,
+        "catalog failure should yield exactly the fallback descriptor: {models:?}"
+    );
+    assert_eq!(
+        models[0].model_id, "opencode/default",
+        "catalog failure should yield the neutral fallback model: {models:?}"
+    );
+    let requests = server.state.requests.lock().await;
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == "GET" && request.path == "/api/model"),
+        "the adapter should attempt the catalog request before falling back: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn catalog_without_enabled_models_falls_back_to_neutral_default() {
+    let server = start_mock("secret", vec![], "recovered final").await;
+    server
+        .set_catalog(json!({
+            "data": [catalog_model("gateway", "disabled-model", "Disabled Model", false, &["high"])]
+        }))
+        .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let models = adapter
+        .list_models()
+        .await
+        .expect("an empty enabled catalog should fall back, not fail discovery");
+    assert_eq!(
+        models.len(),
+        1,
+        "a catalog with no enabled model should yield exactly the fallback: {models:?}"
+    );
+    assert_eq!(
+        models[0].model_id, "opencode/default",
+        "a catalog with no enabled model should yield the neutral fallback: {models:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_server_catalog_discovery_without_attached_url() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("managed-pass", vec![], "recovered final").await;
+    server
+        .set_catalog(json!({
+            "data": [
+                catalog_model("gateway", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash (latest)", true, &["high", "low", "max"])
+            ]
+        }))
+        .await;
+    let executable: PathBuf = dir.path().join("fake-opencode-catalog.sh");
+    let script = format!(
+        r#"#!/bin/sh
+printf 'server listening on {url}\n'
+printf 'server password managed-pass\n'
+while :; do sleep 1; done
+"#,
+        url = server.url.clone(),
+    );
+    std::fs::write(&executable, script).expect("write fake managed executable");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake executable runnable");
+
+    let adapter = OpenCodeAdapter::new().with_executable(executable);
+    let models = adapter.list_models().await;
+    // Terminate the announced managed child whether or not the assertion below succeeds.
+    let _ = adapter.close_session("discovery").await;
+    let models = models.expect("managed discovery should list models");
+
+    assert_eq!(
+        models.len(),
+        1,
+        "managed discovery should return the server catalog: {models:?}"
+    );
+    assert_eq!(
+        models[0].model_id, "gateway/deepseek-v4.1-flash",
+        "managed discovery should expose the provider-qualified catalog id: {models:?}"
+    );
+    assert_eq!(
+        models[0].display_name, "DeepSeek V4.1 Flash (latest)",
+        "managed discovery should preserve the display name: {models:?}"
+    );
+    assert_eq!(
+        models[0].reasoning_efforts,
+        vec!["high", "low", "max"],
+        "managed discovery should preserve variant ids in order: {models:?}"
+    );
+}
+
+fn recorded_json(request: &Recorded) -> Value {
+    serde_json::from_str(&request.body).unwrap_or_else(|error| {
+        panic!(
+            "{} {} body is not JSON: {error}: {}",
+            request.method, request.path, request.body
+        )
+    })
+}
+
+fn percent_decode_path(uri_path: &str) -> String {
+    let bytes = uri_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Some(high) = (bytes[index + 1] as char).to_digit(16)
+            && let Some(low) = (bytes[index + 2] as char).to_digit(16)
+        {
+            decoded.push((high * 16 + low) as u8);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(decoded).expect("decoded file URI path should be UTF-8")
+}
+
+fn succeeded_script() -> Vec<String> {
+    vec![json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string()]
+}
+
+#[tokio::test]
+async fn v2_supervised_new_session_carries_location_model_and_ask_permissions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", succeeded_script(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let mut turn = ctx(dir.path(), None);
+    turn.model = "gateway/deepseek-v4.1-flash".to_owned();
+    turn.reasoning_effort = Some("high".to_owned());
+    turn.permission_mode = PermissionMode::Supervised;
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start supervised turn");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let create = requests
+        .iter()
+        .find(|request| request.method == "POST" && request.path == "/api/session")
+        .expect("new turn should record a session-create request");
+    let body = recorded_json(create);
+    assert_eq!(
+        body["location"],
+        json!({"directory": dir.path().to_string_lossy().into_owned()}),
+        "create location must be the turn working directory: {body}"
+    );
+    assert_eq!(
+        body["model"],
+        json!({"id":"deepseek-v4.1-flash","providerID":"gateway","variant":"high"}),
+        "create model must carry the qualified id and reasoning variant: {body}"
+    );
+    assert_eq!(
+        body["permissions"],
+        json!([{"action":"*","resource":"*","effect":"ask"}]),
+        "supervised create must ask for all permissions: {body}"
+    );
+}
+
+#[tokio::test]
+async fn v2_full_access_new_session_allows_all_permissions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", succeeded_script(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let mut turn = ctx(dir.path(), None);
+    turn.model = "gateway/deepseek-v4.1-flash".to_owned();
+    turn.reasoning_effort = Some("high".to_owned());
+    turn.permission_mode = PermissionMode::FullAccess;
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start full-access turn");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let create = requests
+        .iter()
+        .find(|request| request.method == "POST" && request.path == "/api/session")
+        .expect("new turn should record a session-create request");
+    let body = recorded_json(create);
+    assert_eq!(
+        body["permissions"],
+        json!([{"action":"*","resource":"*","effect":"allow"}]),
+        "full-access create must allow all permissions: {body}"
+    );
+}
+
+#[tokio::test]
+async fn v2_resumed_session_updates_permissions_and_model_before_prompt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", succeeded_script(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let mut turn = ctx(dir.path(), Some("session-1"));
+    turn.model = "gateway/deepseek-v4.1-flash".to_owned();
+    turn.reasoning_effort = Some("high".to_owned());
+    turn.permission_mode = PermissionMode::FullAccess;
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start resumed turn");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.method == "POST" && request.path == "/api/session"),
+        "resumed turn must not create another session: {requests:?}"
+    );
+    let patch_index = requests
+        .iter()
+        .position(|request| request.method == "PATCH" && request.path == "/api/session/session-1")
+        .expect("resumed turn should patch session permissions");
+    let model_index = requests
+        .iter()
+        .position(|request| {
+            request.method == "POST" && request.path == "/api/session/session-1/model"
+        })
+        .expect("resumed turn should post the selected model");
+    let prompt_index = requests
+        .iter()
+        .position(|request| request.path == "/api/session/session-1/prompt")
+        .expect("resumed turn should post a prompt");
+    assert_eq!(
+        recorded_json(&requests[patch_index])["permissions"],
+        json!([{"action":"*","resource":"*","effect":"allow"}]),
+        "resume must apply the current permission mode: {:?}",
+        requests[patch_index]
+    );
+    assert_eq!(
+        recorded_json(&requests[model_index])["model"],
+        json!({"id":"deepseek-v4.1-flash","providerID":"gateway","variant":"high"}),
+        "resume must apply the selected model: {:?}",
+        requests[model_index]
+    );
+    assert!(
+        patch_index < prompt_index && model_index < prompt_index,
+        "permission patch and model update must precede the prompt: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn v2_prompt_carries_text_and_percent_encoded_files_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", succeeded_script(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    // A resumed session isolates the prompt body from session creation in this slice.
+    let mut turn = ctx(dir.path(), Some("session-1"));
+    turn.resolved_attachments = vec![ResolvedAttachment {
+        attachment_id: "attachment-1".to_owned(),
+        filename: "a b.txt".to_owned(),
+        mime_type: "text/plain".to_owned(),
+        size_bytes: 3,
+        sha256: "00".repeat(32),
+        path: PathBuf::from("/tmp/dir with space/a b.txt"),
+    }];
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start attachment turn");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let prompt = requests
+        .iter()
+        .find(|request| request.path == "/api/session/session-1/prompt")
+        .expect("prompt request should be recorded");
+    let body = recorded_json(prompt);
+    assert_eq!(body["text"], json!("hello"), "prompt must carry user text");
+    assert_eq!(
+        body["files"],
+        json!([{"uri":"file:///tmp/dir%20with%20space/a%20b.txt","name":"a b.txt"}]),
+        "attachments must be percent-encoded file URIs with their original names: {body}"
+    );
+    let uri = body["files"][0]["uri"]
+        .as_str()
+        .expect("files[0].uri should be a string");
+    assert!(uri.contains("%20"), "URI must percent-encode spaces: {uri}");
+    let decoded = percent_decode_path(uri.strip_prefix("file://").expect("file URI prefix"));
+    assert_eq!(
+        decoded, "/tmp/dir with space/a b.txt",
+        "decoded URI path must be the original attachment path: {uri}"
+    );
+    for removed in ["model", "parts", "reasoning_effort", "attachments"] {
+        assert!(
+            body.get(removed).is_none(),
+            "v2 prompt must not carry `{removed}`: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v2_legacy_default_model_omits_create_model() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("secret", succeeded_script(), "recovered final").await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let mut turn = ctx(dir.path(), None);
+    turn.model = "opencode/default".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start legacy-model turn");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let create = requests
+        .iter()
+        .find(|request| request.method == "POST" && request.path == "/api/session")
+        .expect("new turn should record a session-create request");
+    let body = recorded_json(create);
+    assert!(
+        body.get("model").is_none(),
+        "legacy default model must omit the create model reference: {body}"
+    );
+    assert_eq!(
+        body["location"],
+        json!({"directory": dir.path().to_string_lossy().into_owned()}),
+        "legacy create still carries the workspace location: {body}"
+    );
+    assert_eq!(
+        body["permissions"],
+        json!([{"action":"*","resource":"*","effect":"ask"}]),
+        "legacy create still carries supervised permissions: {body}"
     );
 }

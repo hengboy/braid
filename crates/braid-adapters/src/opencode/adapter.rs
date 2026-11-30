@@ -23,7 +23,7 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
 };
-use braid_protocol::domain::{ApprovalDecision, TurnUsage};
+use braid_protocol::domain::{ApprovalDecision, ApprovalKind, PermissionMode, TurnUsage};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
 };
@@ -54,6 +54,9 @@ const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "
 /// Longest wait for the server announcement or the first stream frame.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Longest time a model-catalog read may take before discovery degrades to the neutral fallback.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// Base URL and credentials of one OpenCode server.
 struct ServerEndpoint {
     base_url: String,
@@ -83,6 +86,8 @@ struct TurnRuntime {
     streamed_text: Mutex<String>,
     /// Token accounting of the last completion frame seen on the stream.
     last_usage: Mutex<Option<TurnUsage>>,
+    /// Ordered field keys of each structured form observed for this turn, keyed by form id.
+    form_fields: Mutex<HashMap<String, Vec<String>>>,
     /// Handle that stops the stream reader once the turn is cancelled.
     abort: Mutex<Option<AbortHandle>>,
 }
@@ -114,6 +119,24 @@ impl TurnRuntime {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    /// Records the ordered field keys of a form so its reply can map answers back to them.
+    fn record_form(&self, form_id: &str, keys: Vec<String>) {
+        self.form_fields
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(form_id.to_owned(), keys);
+    }
+
+    /// Returns the recorded field keys of one form, empty when it was never observed.
+    fn form_fields(&self, form_id: &str) -> Vec<String> {
+        self.form_fields
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(form_id)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -248,10 +271,49 @@ impl OpenCodeAdapter {
         if let Some(server) = managed.as_ref() {
             return Ok(server.endpoint.clone());
         }
-        let server = self.spawn_managed(ctx).await?;
+        let server = self.spawn_managed(&ctx.cwd, &ctx.env).await?;
         let endpoint = server.endpoint.clone();
         *managed = Some(server);
         Ok(endpoint)
+    }
+
+    /// Resolves the server a catalog read talks to, starting the managed child when none runs yet.
+    ///
+    /// Discovery happens before any turn exists, so a managed child it starts has no turn workspace.
+    /// It is started in a neutral directory with an empty environment and then kept for later turns;
+    /// every session carries its own `location`, so the server's working directory never decides
+    /// where a turn runs.
+    async fn discovery_endpoint(&self) -> Result<Arc<ServerEndpoint>, AdapterError> {
+        if let Some(url) = &self.attached_url {
+            return Ok(Arc::new(ServerEndpoint {
+                base_url: url.clone(),
+                password: self.password.clone(),
+            }));
+        }
+        let mut managed = self.managed.lock().await;
+        if let Some(server) = managed.as_ref() {
+            return Ok(server.endpoint.clone());
+        }
+        let cwd = std::env::temp_dir();
+        let server = self.spawn_managed(&cwd, &[]).await?;
+        let endpoint = server.endpoint.clone();
+        *managed = Some(server);
+        Ok(endpoint)
+    }
+
+    /// Reads the server's model catalog, or reports why it is unavailable.
+    async fn read_catalog(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        let endpoint = self.discovery_endpoint().await?;
+        let response = self
+            .call(
+                &endpoint,
+                reqwest::Method::GET,
+                "/api/model",
+                None,
+                "model catalog",
+            )
+            .await?;
+        Ok(protocol::catalog_models(&response))
     }
 
     /// Resolves the endpoint of an already running server for calls without a turn context.
@@ -269,15 +331,19 @@ impl OpenCodeAdapter {
             .ok_or_else(|| AdapterError::Internal("opencode server is not running".to_owned()))
     }
 
-    /// Starts `opencode serve` and waits until it announces its URL and password.
-    async fn spawn_managed(&self, ctx: &TurnContext) -> Result<Arc<ManagedServer>, AdapterError> {
+    /// Starts `opencode serve` in `cwd` and waits until it announces its URL and password.
+    async fn spawn_managed(
+        &self,
+        cwd: &std::path::Path,
+        env: &[(String, String)],
+    ) -> Result<Arc<ManagedServer>, AdapterError> {
         let program = self
             .executable_program
             .as_ref()
             .ok_or_else(|| AdapterError::Spawn("`opencode` was not found on PATH".to_owned()))?;
         let program = program.to_string_lossy().into_owned();
         let args: Vec<String> = MANAGED_ARGS.iter().map(|arg| (*arg).to_owned()).collect();
-        let (process, io) = ManagedProcess::spawn(&program, &args, &ctx.cwd, &ctx.env)?;
+        let (process, io) = ManagedProcess::spawn(&program, &args, cwd, env)?;
         process::spawn_stderr_drain(io.stderr, "opencode", None);
         let mut stdout = io.stdout;
         let mut url = None;
@@ -374,18 +440,69 @@ impl OpenCodeAdapter {
             .map_err(|error| AdapterError::Protocol(format!("opencode {context}: {error}")))
     }
 
-    async fn create_session(&self, endpoint: &ServerEndpoint) -> Result<String, AdapterError> {
+    async fn create_session(
+        &self,
+        endpoint: &ServerEndpoint,
+        ctx: &TurnContext,
+    ) -> Result<String, AdapterError> {
+        let mut body = json!({
+            "location": { "directory": ctx.cwd.to_string_lossy() },
+            "permissions": protocol::permission_rules(ctx.permission_mode),
+        });
+        if let Some(reference) =
+            protocol::model_reference(&ctx.model, ctx.reasoning_effort.as_deref())
+        {
+            body["model"] = reference;
+        }
         let response = self
             .call(
                 endpoint,
                 reqwest::Method::POST,
                 "/api/session",
-                Some(&json!({})),
+                Some(&body),
                 "create session",
             )
             .await?;
         protocol::session_id_of(&response)
             .ok_or_else(|| AdapterError::Protocol("opencode session response has no id".to_owned()))
+    }
+
+    /// Applies the turn's permission mode to an existing session before its prompt.
+    async fn update_permissions(
+        &self,
+        endpoint: &ServerEndpoint,
+        session_id: &str,
+        mode: PermissionMode,
+    ) -> Result<(), AdapterError> {
+        let path = format!("/api/session/{session_id}");
+        self.call(
+            endpoint,
+            reqwest::Method::PATCH,
+            &path,
+            Some(&json!({ "permissions": protocol::permission_rules(mode) })),
+            "update session permissions",
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Applies a provider-qualified model selection to an existing session before its prompt.
+    async fn update_model(
+        &self,
+        endpoint: &ServerEndpoint,
+        session_id: &str,
+        reference: &Value,
+    ) -> Result<(), AdapterError> {
+        let path = format!("/api/session/{session_id}/model");
+        self.call(
+            endpoint,
+            reqwest::Method::POST,
+            &path,
+            Some(&json!({ "model": reference })),
+            "update session model",
+        )
+        .await?;
+        Ok(())
     }
 
     async fn send_prompt(
@@ -395,26 +512,16 @@ impl OpenCodeAdapter {
         ctx: &TurnContext,
     ) -> Result<(), AdapterError> {
         let mut body = json!({
-            "model": &ctx.model,
             "text": &ctx.user_message.text,
-            "parts": [{ "type": "text", "text": &ctx.user_message.text }],
         });
-        if let Some(effort) = ctx
-            .reasoning_effort
-            .as_deref()
-            .filter(|effort| !effort.is_empty())
-        {
-            body["reasoning_effort"] = json!(effort);
-        }
         if !ctx.resolved_attachments.is_empty() {
-            body["attachments"] = Value::Array(
+            body["files"] = Value::Array(
                 ctx.resolved_attachments
                     .iter()
                     .map(|attachment| {
                         json!({
-                            "filename": attachment.filename,
-                            "mime_type": attachment.mime_type,
-                            "path": attachment.path.to_string_lossy(),
+                            "uri": protocol::file_uri(&attachment.path),
+                            "name": &attachment.filename,
                         })
                     })
                     .collect(),
@@ -475,14 +582,13 @@ impl ProviderAdapter for OpenCodeAdapter {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
-        Ok(vec![ModelDescriptor {
-            // The server resolves a bare model name against its own configured provider list, so the
-            // adapter offers one neutral default instead of guessing what the operator installed.
-            model_id: "opencode/default".to_owned(),
-            display_name: "OpenCode default".to_owned(),
-            reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
-            default_reasoning_effort: Some("medium".to_owned()),
-        }])
+        // Discovery must never hang or fail: a slow, unreachable or malformed catalog degrades to the
+        // neutral default so thread creation still has a selectable model.
+        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, self.read_catalog()).await;
+        Ok(match catalog {
+            Ok(Ok(models)) if !models.is_empty() => models,
+            _ => vec![fallback_model()],
+        })
     }
 
     async fn start_turn(
@@ -535,8 +641,17 @@ impl ProviderAdapter for OpenCodeAdapter {
         }
 
         let session_id = match ctx.provider_session_id.clone() {
-            Some(session) => session,
-            None => self.create_session(&endpoint).await?,
+            Some(session) => {
+                self.update_permissions(&endpoint, &session, ctx.permission_mode)
+                    .await?;
+                if let Some(reference) =
+                    protocol::model_reference(&ctx.model, ctx.reasoning_effort.as_deref())
+                {
+                    self.update_model(&endpoint, &session, &reference).await?;
+                }
+                session
+            }
+            None => self.create_session(&endpoint, &ctx).await?,
         };
         let _ = tx
             .send(NormalizedAgentEvent::TurnStarted {
@@ -551,6 +666,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             monitor: Arc::new(ActivityMonitor::new()),
             streamed_text: Mutex::new(String::new()),
             last_usage: Mutex::new(None),
+            form_fields: Mutex::new(HashMap::new()),
             abort: Mutex::new(None),
         });
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
@@ -668,12 +784,13 @@ impl ProviderAdapter for OpenCodeAdapter {
             ));
         };
         let path = format!("/api/session/{session}/form/{request_id}/reply");
+        let fields = runtime.form_fields(request_id);
         let replied = self
             .call(
                 &runtime.endpoint,
                 reqwest::Method::POST,
                 &path,
-                Some(&protocol::form_reply(&answers)),
+                Some(&protocol::form_reply(&fields, &answers)),
                 "form reply",
             )
             .await;
@@ -802,6 +919,14 @@ async fn ingest(
     let Some(mut event) = protocol::translate(&frame, session_id) else {
         return false;
     };
+    if let NormalizedAgentEvent::ApprovalRequested {
+        request_id,
+        kind: ApprovalKind::UserInputQuestion,
+        request,
+    } = &event
+    {
+        runtime.record_form(request_id, protocol::form_field_keys(&request.payload));
+    }
     match &event {
         NormalizedAgentEvent::ToolStarted { .. } => {
             runtime.monitor.set_stage(ActivityStage::ToolRunning);
@@ -973,6 +1098,19 @@ async fn ensure_success(
     Err(AdapterError::Protocol(format!(
         "opencode {context} failed with {status}: {detail}"
     )))
+}
+
+/// The neutral descriptor offered when the server catalog cannot be read.
+///
+/// The server resolves a bare model name against its own configured provider list, so this default
+/// keeps the picker usable without guessing which providers or models the operator installed.
+fn fallback_model() -> ModelDescriptor {
+    ModelDescriptor {
+        model_id: "opencode/default".to_owned(),
+        display_name: "OpenCode default".to_owned(),
+        reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+        default_reasoning_effort: Some("medium".to_owned()),
+    }
 }
 
 /// Resolves the provider session a reply belongs to, preferring the live turn's own session.
