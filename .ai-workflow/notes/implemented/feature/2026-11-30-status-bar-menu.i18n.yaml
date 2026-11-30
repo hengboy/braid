@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-11-30-status-bar-menu.md
-2026-11-30-status-bar-menu.md: dbc3bb48a41f03e710027ba96befbba39136075d
-2026-11-30-status-bar-menu.zh.md: 2babdaf14203527ce5134d4ce5ff7d190831ffad
+2026-11-30-status-bar-menu.md: 535a6aad7df50a1bc5d17c33ddb957b63f5f6c88
+2026-11-30-status-bar-menu.zh.md: 1a50ac91b627a1983b8ecb6906702c29c6ce15e2
