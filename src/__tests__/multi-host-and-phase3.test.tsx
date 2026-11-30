@@ -680,6 +680,8 @@ describe("remote filesystem browsing and capability degradation", () => {
       openInExternalEditor: vi.fn(async () => undefined),
       windowControl: vi.fn(async () => undefined),
       updateTrayBadge: vi.fn(async () => undefined),
+      updateTrayMenu: vi.fn(async () => undefined),
+      onTrayAction: vi.fn(async () => () => undefined),
     }));
     const local = render(
       <ProjectSidebar {...baseProps} hostKind="local_embedded" />,

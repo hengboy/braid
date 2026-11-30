@@ -353,6 +353,18 @@ export class HttpClient {
     return response.threads;
   }
 
+  /**
+   * Recent threads across every project, newest first. The host clamps the
+   * limit to its own bound; omitting it lets the host apply its default.
+   */
+  async listRecentThreads(limit?: number): Promise<Thread[]> {
+    const response = await this.send<{ threads: Thread[] }>(
+      "GET",
+      `/api/recent-threads${queryString(limit === undefined ? {} : { limit })}`,
+    );
+    return response.threads;
+  }
+
   async listTurns(threadId: string): Promise<Turn[]> {
     const response = await this.send<{ turns: Turn[] }>(
       "GET",

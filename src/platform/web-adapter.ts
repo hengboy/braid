@@ -38,5 +38,12 @@ export function createWebAdapter(): Platform {
     async updateTrayBadge() {
       // No tray exists in browser mode.
     },
+    async updateTrayMenu() {
+      // No tray exists in browser mode.
+    },
+    async onTrayAction() {
+      // Browser mode never receives tray actions.
+      return () => {};
+    },
   };
 }
