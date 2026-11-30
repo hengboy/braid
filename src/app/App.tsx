@@ -422,13 +422,19 @@ export function App({ client, manager }: AppProps) {
 
   // A narrow viewport turns the sidebar into an overlay instead of a pane. The
   // media query is observed so a resize across the breakpoint re-lays out the
-  // shell without a reload.
+  // shell without a reload; widening restores the pane, whose `Show sidebar`
+  // control only exists below the breakpoint.
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) {
       return;
     }
     const query = window.matchMedia("(max-width: 900px)");
-    const update = () => setNarrow(query.matches);
+    const update = () => {
+      setNarrow(query.matches);
+      if (!query.matches) {
+        setSidebarOpen(true);
+      }
+    };
     update();
     query.addEventListener?.("change", update);
     return () => query.removeEventListener?.("change", update);
@@ -945,10 +951,15 @@ export function App({ client, manager }: AppProps) {
 
   // Escape dismisses the transient host popover, the narrow sidebar overlay and
   // the narrow review overlay, outermost surface first. The desktop drawer keeps
-  // its top-bar toggle and is not affected.
+  // its top-bar toggle and is not affected. A modal sheet or dialog owns its own
+  // dismissal, so this handler stays quiet while one is open.
   useEffect(() => {
     const reviewOverlayOpen = narrow && drawerOpen;
-    if (!hostsOpen && !(narrow && sidebarOpen) && !reviewOverlayOpen) {
+    const modalOpen = approvalsOpen || settingsOpen || hostDialog !== null;
+    if (
+      modalOpen ||
+      (!hostsOpen && !(narrow && sidebarOpen) && !reviewOverlayOpen)
+    ) {
       return;
     }
     const onKeyDown = (event: KeyboardEvent) => {
@@ -967,7 +978,17 @@ export function App({ client, manager }: AppProps) {
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [hostsOpen, narrow, sidebarOpen, drawerOpen, drawerTab, client]);
+  }, [
+    hostsOpen,
+    narrow,
+    sidebarOpen,
+    drawerOpen,
+    drawerTab,
+    approvalsOpen,
+    settingsOpen,
+    hostDialog,
+    client,
+  ]);
 
   const queuedCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -1231,8 +1252,8 @@ export function App({ client, manager }: AppProps) {
   ) : (
     <ThreadWorkspace
       // Inline title edits and the in-flight stop belong to one thread on
-      // one host; the component resets them when either identity changes.
-      key={client.hostId}
+      // one host, so a host or thread switch starts them fresh.
+      key={`${client.hostId}:${selectedThreadId ?? ""}`}
       descriptor={descriptor}
       thread={selectedThread}
       turns={turns}

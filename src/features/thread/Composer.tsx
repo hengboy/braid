@@ -17,7 +17,7 @@ import {
   Monitor,
   Paperclip,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -211,13 +211,50 @@ export function Composer({
   const [pathError, setPathError] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
-  const modelGroups = providers.map((provider) => ({
-    provider,
-    models:
-      modelsOfProvider(descriptor, provider.value).length > 0
-        ? modelsOfProvider(descriptor, provider.value)
-        : [{ value: thread.model, label: thread.model }],
-  }));
+  // Each popup tracks its own trigger and panel so a pointer press anywhere
+  // outside that region dismisses it without disturbing option clicks.
+  const hostMenuRef = useRef<HTMLDivElement | null>(null);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
+  const branchMenuRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const dismissOutside = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) {
+        return;
+      }
+      if (!hostMenuRef.current?.contains(target)) {
+        setMenu((current) => (current === "host" ? null : current));
+      }
+      if (!projectMenuRef.current?.contains(target)) {
+        setMenu((current) => (current === "project" ? null : current));
+      }
+      if (!branchMenuRef.current?.contains(target)) {
+        setMenu((current) => (current === "branch" ? null : current));
+      }
+      if (!modelMenuRef.current?.contains(target)) {
+        setModelOpen(false);
+      }
+      if (!contextMenuRef.current?.contains(target)) {
+        setContextOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", dismissOutside);
+    return () => document.removeEventListener("pointerdown", dismissOutside);
+  }, []);
+
+  const modelGroups = providers.map((provider) => {
+    const models = modelsOfProvider(descriptor, provider.value);
+    return {
+      provider,
+      models:
+        models.length > 0
+          ? models
+          : [{ value: thread.model, label: thread.model }],
+    };
+  });
   const efforts = reasoningOptions(thread, descriptor, providerId, modelId);
   const selectedModelLabel =
     modelGroups
@@ -417,7 +454,7 @@ export function Composer({
       ) : null}
 
       <div className="flex flex-wrap items-center gap-0.5 text-xs text-muted-foreground">
-        <div className="relative">
+        <div className="relative" ref={hostMenuRef}>
           {hostInteractive ? (
             <button
               type="button"
@@ -473,7 +510,7 @@ export function Composer({
           ) : null}
         </div>
 
-        <div className="relative">
+        <div className="relative" ref={projectMenuRef}>
           <button
             type="button"
             aria-label="Project"
@@ -526,7 +563,7 @@ export function Composer({
           ) : null}
         </div>
 
-        <div className="relative">
+        <div className="relative" ref={branchMenuRef}>
           <button
             type="button"
             aria-label="Branch"
@@ -705,7 +742,7 @@ export function Composer({
         <label className="sr-only" htmlFor="composer-model">
           Model
         </label>
-        <div className="relative">
+        <div className="relative" ref={modelMenuRef}>
           <button
             type="button"
             id="composer-model"
@@ -777,12 +814,14 @@ export function Composer({
             value={reasoning}
             onChange={(event) => setReasoning(event.target.value)}
           >
-            {reasoning === "" ? <option value="">Default</option> : null}
-            {efforts.map((effort) => (
-              <option key={effort} value={effort}>
-                {effort}
-              </option>
-            ))}
+            <option value="">Default</option>
+            {efforts
+              .filter((effort) => effort !== "")
+              .map((effort) => (
+                <option key={effort} value={effort}>
+                  {effort}
+                </option>
+              ))}
           </Select>
         ) : null}
 
@@ -869,7 +908,7 @@ export function Composer({
             </>
           ) : null}
           {showContext ? (
-            <div className="relative">
+            <div className="relative" ref={contextMenuRef}>
               <Button
                 size="sm"
                 variant="ghost"

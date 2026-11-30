@@ -10,7 +10,7 @@ export type HostHeaderProps = {
   pendingApprovals?: number;
   onOpenApprovals?: () => void;
   onOpenSettings?: () => void;
-  /** Opens the sidebar host switcher popover; present only with peers. */
+  /** Opens the sidebar host switcher popover; omitted when hosts cannot switch. */
   onToggleHosts?: () => void;
   /** Whether the host switcher popover is currently open. */
   hostsOpen?: boolean;

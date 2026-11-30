@@ -68,11 +68,13 @@ export function ProjectSidebar({
   const hasProjects = projects.length > 0;
   const [formOpen, setFormOpen] = useState(!hasProjects);
 
+  // The list landing collapses an untouched form, while a draft typed during
+  // the initial load keeps it open. An explicit toggle is left untouched.
   useEffect(() => {
-    if (hasProjects) {
+    if (hasProjects && name.trim() === "" && rootPath.trim() === "") {
       setFormOpen(false);
     }
-  }, [hasProjects]);
+  }, [hasProjects, name, rootPath]);
 
   const selectedProject =
     projects.find((project) => project.project_id === selectedProjectId) ??
@@ -124,6 +126,9 @@ export function ProjectSidebar({
       });
       setName("");
       setRootPath("");
+      // A completed registration collapses the form; only the initial project
+      // load keeps it open while no project exists yet.
+      setFormOpen(false);
     } catch (error) {
       // The host's rejection names the concrete policy failure, so it is shown
       // verbatim instead of a generic sentence the operator cannot act on.

@@ -341,7 +341,7 @@ export function ThreadWorkspace({
             >
               <input
                 aria-label="Thread title"
-                className="h-7 min-w-0 rounded-md border border-border bg-surface px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                className="h-7 min-w-0 rounded-md border border-border bg-surface px-2 text-sm text-foreground transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-invalid:border-danger aria-invalid:focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-45"
                 value={titleDraft}
                 onChange={(event) => setTitleDraft(event.target.value)}
                 onKeyDown={(event) => {

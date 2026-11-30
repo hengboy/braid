@@ -273,8 +273,11 @@ export function QueueBar({
                   <textarea
                     aria-label="Queued message"
                     className={cn(
-                      "min-h-16 w-full resize-y rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1.5 text-sm text-foreground",
-                      "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+                      "min-h-16 w-full resize-y rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1.5 text-sm text-foreground transition-colors",
+                      "hover:border-border-strong",
+                      "focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                      "aria-invalid:border-danger aria-invalid:focus-visible:outline-danger",
+                      "disabled:cursor-not-allowed disabled:opacity-45",
                     )}
                     value={draft.text}
                     onChange={(event) =>
