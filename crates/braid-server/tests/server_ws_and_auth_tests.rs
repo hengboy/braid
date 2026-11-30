@@ -3016,3 +3016,102 @@ async fn secure_cookie_flag_follows_https_signals_and_rejects_port_mismatch() {
         "an explicit :80 Host cannot match an https Origin's implicit :443"
     );
 }
+
+// REQ-006 / AC-006: seed `count` threads across two projects with strictly increasing update
+// times, so a route read is observably cross-project and newest-first. Returns the seeded
+// (thread_id, project_id) pairs in oldest-first insertion order.
+async fn seed_recent_threads(storage: &Storage, count: usize, base: i64) -> Vec<(String, String)> {
+    for project_index in 0..2 {
+        let project_id = format!("recent-project-{project_index}");
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_projects (project_id, name, root_path, default_branch, created_at, updated_at) \
+                 VALUES ('{project_id}', 'Recent {project_index}', '/repos/{project_id}', 'main', {base}, {base})"
+            ))
+            .await
+            .expect("insert recent project");
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_workspaces (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, updated_at) \
+                 VALUES ('recent-ws-{project_index}', '{project_id}', 'main', 'active', 'main', '/repos/{project_id}', {base}, {base})"
+            ))
+            .await
+            .expect("insert recent workspace");
+    }
+
+    let mut seeded = Vec::new();
+    for i in 0..count {
+        let project_index = i % 2;
+        let project_id = format!("recent-project-{project_index}");
+        let thread_id = format!("recent-thread-{i:02}");
+        let updated_at = base + i as i64 + 1;
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_threads (thread_id, project_id, workspace_id, title, status, provider, \
+                 provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
+                 queue_held, last_event_seq, updated_at) \
+                 VALUES ('{thread_id}', '{project_id}', 'recent-ws-{project_index}', 'Recent {i}', \
+                 'idle', 'claude', NULL, 'claude-sonnet-4', NULL, 'supervised', 'plan', 0, 0, {updated_at})"
+            ))
+            .await
+            .expect("insert recent thread");
+        seeded.push((thread_id, project_id));
+    }
+    seeded
+}
+
+// REQ-006 / AC-006, REQ-005 / AC-008: the protected route returns a bounded, credential-gated,
+// cross-project thread listing in the existing ThreadsResponse shape; the query limit is clamped.
+#[tokio::test]
+async fn recent_threads_route_is_authenticated_bounded_and_cross_project() {
+    let r = rig().await;
+    let router = build_router(r.state.clone());
+    let base = now_ms() + 10_000;
+    let seeded = seed_recent_threads(&r.storage, 20, base).await;
+    assert_eq!(seeded.len(), 20, "the fixture seeds twenty threads");
+
+    let first = http(
+        router.clone(),
+        with_bearer(request("GET", "/api/recent-threads?limit=2"), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        first.status(),
+        StatusCode::OK,
+        "an authenticated recent-threads read must be served"
+    );
+    let body = json_body(first).await;
+    let threads = body["threads"].as_array().expect("threads array");
+    assert_eq!(threads.len(), 2, "limit=2 returns exactly two threads");
+    assert_eq!(threads[0]["thread_id"], json!(seeded[19].0));
+    assert_eq!(threads[1]["thread_id"], json!(seeded[18].0));
+    assert_eq!(threads[0]["project_id"], json!(seeded[19].1));
+    assert_eq!(threads[1]["project_id"], json!(seeded[18].1));
+
+    for (limit, expected) in [("0", 1), ("99", 20)] {
+        let response = http(
+            router.clone(),
+            with_bearer(
+                request("GET", &format!("/api/recent-threads?limit={limit}")),
+                MEMORY_TOKEN,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "limit={limit}");
+        let body = json_body(response).await;
+        let threads = body["threads"].as_array().expect("threads array");
+        assert_eq!(
+            threads.len(),
+            expected,
+            "limit={limit} is clamped into 1..=20"
+        );
+    }
+
+    assert_eq!(
+        http(router, request("GET", "/api/recent-threads"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED,
+        "the recent-threads route must require authentication"
+    );
+}
