@@ -360,16 +360,22 @@ BRAID_REQUIRE_EMBEDDED_WEB_DIST=1 cargo build --release -p braid-cli --locked
 
 ### 桌面外壳
 
-桌面外壳通过 `src-tauri/tauri.conf.json` 加载 `../dist`，因此必须先构建前端。它会在随机的回环
-端口上启动同一套内嵌服务端，生成仅存在于本进程内存、从不落盘的令牌，注册基于系统钥匙串的密钥
-存储（`keyring-core`：Apple Keychain、Windows Credential Manager、Linux keyutils），拥有对等宿主
-注册表，并把聚合后的待决审批数量同步到托盘角标。自动化测试使用内存 mock 存储，因此不会触发钥匙串
-授权弹窗。
+桌面外壳读取 `src-tauri/tauri.conf.json`：调试构建从 `build.devUrl`（`http://localhost:5173`）加载
+Vite 开发服务器，因此必须在调试版 `cargo run` 旁边同时运行 `pnpm dev`；打包构建则内嵌
+`build.frontendDist` 指向的 `../dist`，因此 `cargo tauri build` 之前先执行 `pnpm build`。它会在
+随机的回环端口上启动同一套内嵌服务端，生成仅存在于本进程内存、从不落盘的令牌，注册基于系统
+钥匙串的密钥存储（`keyring-core`：Apple Keychain、Windows Credential Manager、Linux keyutils），
+拥有对等宿主注册表，并把聚合后的待决审批数量同步到托盘角标。自动化测试使用内存 mock 存储，
+因此不会触发钥匙串授权弹窗。
 
 ```bash
+# 调试：两个终端都必需
+pnpm dev                                         # 终端 1：提供 build.devUrl
+cargo run --manifest-path src-tauri/Cargo.toml   # 终端 2：调试版外壳
+
+# 打包：内嵌 ../dist
 pnpm build
-cargo run --manifest-path src-tauri/Cargo.toml   # 开发运行
-cargo tauri build                                # 打包（需要 Tauri CLI）
+cargo tauri build                                # 需要 Tauri CLI
 ```
 
 ## 数据目录
