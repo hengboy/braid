@@ -126,6 +126,17 @@
       "review_by": "2027-11-26"
     },
     {
+      "id": "build-frontend",
+      "kind": "command",
+      "tier": "full",
+      "command": ["pnpm", "build"],
+      "covers": "Production frontend bundle generation",
+      "blind": "Does not serve or exercise the built bundle at runtime.",
+      "owner": "frontend",
+      "invariant": "Vite produces the production bundle without an error.",
+      "review_by": "2027-11-26"
+    },
+    {
       "id": "rust-clippy",
       "kind": "command",
       "tier": "full",
@@ -193,17 +204,6 @@
       "blind": "Does not cover workbench tests or the browser end-to-end suite.",
       "owner": "frontend",
       "invariant": "Every client runtime test passes.",
-      "review_by": "2027-11-26"
-    },
-    {
-      "id": "build-frontend",
-      "kind": "command",
-      "tier": "full",
-      "command": ["pnpm", "build"],
-      "covers": "Production frontend bundle generation",
-      "blind": "Does not serve or exercise the built bundle at runtime.",
-      "owner": "frontend",
-      "invariant": "Vite produces the production bundle without an error.",
       "review_by": "2027-11-26"
     },
     {

@@ -38,6 +38,14 @@ const RECURSIVE_PNPM =
   /\b(?:pnpm|npm|yarn)\b[^\n]*\bverify(?::(?:fast|diff))?\b/;
 
 const GATE_COMMAND = /^pnpm\s+verify$/;
+const CHECK_ORDER_REQUIREMENTS = [
+  {
+    before: "build-frontend",
+    after: "test-rust",
+    message:
+      'check "build-frontend" must run before "test-rust" so cargo test embeds the built web client',
+  },
+];
 const DIRECT_GATE_COMMANDS = [
   /\bcargo\s+(?:(?:\+\S+|--\S+(?:\s+\S+)?)\s+)*(?:test|clippy|fmt)\b/,
   /\bpnpm\b[^\n]*\b(?:test|build|typecheck|lint)\b/,
@@ -51,6 +59,7 @@ const DIRECT_GATE_COMMANDS = [
 ];
 
 const CANARY_REQUIRED_COMMANDS = [
+  { label: "pnpm build", pattern: /\bpnpm\b[^\n]*\bbuild\b/ },
   { label: "cargo test", pattern: /\bcargo\s+test\b/ },
   { label: "biome", pattern: /\bbiome\b/ },
   { label: "check-registry.js", pattern: /\bcheck-registry\.js\b/ },
@@ -850,6 +859,24 @@ function validateCanaryWorkflow(canaryCiText, add) {
       );
     }
   }
+
+  const buildIndex = activeRuns.findIndex((run) =>
+    /\bpnpm\b[^\n]*\bbuild\b/.test(run),
+  );
+  const cargoTestIndex = activeRuns.findIndex((run) =>
+    /\bcargo\s+test\b/.test(run),
+  );
+  if (
+    buildIndex !== -1 &&
+    cargoTestIndex !== -1 &&
+    buildIndex > cargoTestIndex
+  ) {
+    add(
+      "registry",
+      "canary_ci",
+      'canary workflow must build the web client before "cargo test" so the compiled binary embeds it',
+    );
+  }
 }
 
 function validatePackageScripts(packageJson, add) {
@@ -1263,6 +1290,24 @@ export function validateRegistry({
       } else if (isRecursive([check.module])) {
         add(id, "module", "module must not re-enter the verification entry");
       }
+    }
+  }
+
+  const positions = new Map();
+  registry.checks.forEach((check, index) => {
+    if (
+      isPlainObject(check) &&
+      typeof check.id === "string" &&
+      !positions.has(check.id)
+    ) {
+      positions.set(check.id, index);
+    }
+  });
+  for (const requirement of CHECK_ORDER_REQUIREMENTS) {
+    const before = positions.get(requirement.before);
+    const after = positions.get(requirement.after);
+    if (before !== undefined && after !== undefined && before > after) {
+      add(requirement.after, "order", requirement.message);
     }
   }
 

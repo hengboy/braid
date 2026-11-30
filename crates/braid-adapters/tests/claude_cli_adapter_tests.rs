@@ -460,9 +460,11 @@ async fn session_id_resume_uses_resume_flag() {
 async fn supervised_control_request_round_trip_and_watchdog_pause() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("approval.log");
+    // Startup and init-frame latency count against the streaming silence clock, so the
+    // watchdog budget carries a startup margin; the wait below still exceeds that budget.
     let cli = adapter(&log)
         .with_env("FAKE_CLAUDE_APPROVAL", "1")
-        .with_streaming_timeout(Duration::from_millis(150));
+        .with_streaming_timeout(Duration::from_millis(2000));
     let (tx, mut rx) = mpsc::channel(64);
     let handle = cli
         .start_turn(ctx(dir.path(), None), tx)
@@ -497,7 +499,7 @@ async fn supervised_control_request_round_trip_and_watchdog_pause() {
         other => panic!("expected ApprovalRequested, got {other:?}"),
     }
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(2300)).await;
     let mut during_wait = Vec::new();
     while let Ok(event) = rx.try_recv() {
         during_wait.push(event);
@@ -734,10 +736,16 @@ async fn cancel_terminates_the_process_tree() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("cancel.log");
     let child_pid_file = dir.path().join("child.pid");
-    let cli = adapter(&log).with_env("FAKE_CLAUDE_CHILD", "1").with_env(
-        "FAKE_CLAUDE_CHILD_PID_FILE",
-        child_pid_file.to_string_lossy(),
-    );
+    let cli = adapter(&log)
+        .with_env("FAKE_CLAUDE_CHILD", "1")
+        .with_env(
+            "FAKE_CLAUDE_CHILD_PID_FILE",
+            child_pid_file.to_string_lossy(),
+        )
+        // Keep the turn open: a fixture that finishes on its own can emit a legitimate
+        // TurnCompleted after the pre-cancel drain, which would turn this cancellation test
+        // into a race with the provider instead of a check that cancel never completes a turn.
+        .with_env("FAKE_CLAUDE_STAGE", "tool");
     let (tx, mut rx) = mpsc::channel(64);
     let handle = cli
         .start_turn(ctx(dir.path(), None), tx)

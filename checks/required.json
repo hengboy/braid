@@ -77,6 +77,12 @@
       "command": ["node", "scripts/check-test-inventory.js", "--fast"]
     },
     {
+      "id": "build-frontend",
+      "kind": "command",
+      "tier": "full",
+      "command": ["pnpm", "build"]
+    },
+    {
       "id": "rust-clippy",
       "kind": "command",
       "tier": "full",
@@ -120,12 +126,6 @@
       "kind": "command",
       "tier": "full",
       "command": ["pnpm", "--filter", "@braid/client-runtime", "test"]
-    },
-    {
-      "id": "build-frontend",
-      "kind": "command",
-      "tier": "full",
-      "command": ["pnpm", "build"]
     },
     {
       "id": "protocol-drift",

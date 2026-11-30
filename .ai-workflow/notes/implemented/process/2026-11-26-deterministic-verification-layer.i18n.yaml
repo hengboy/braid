@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/process/2026-11-26-deterministic-verification-layer.md
-2026-11-26-deterministic-verification-layer.md: 6562d03c0d671b88e1091ec2de8e08439f78b7b6
-2026-11-26-deterministic-verification-layer.zh.md: 83dac471dec9b5594ea935ad18e102e6da940d67
+2026-11-26-deterministic-verification-layer.md: ee50a5e0225673b75015573565e045ab27e0ca93
+2026-11-26-deterministic-verification-layer.zh.md: 030acd0ebdf1ee43b2b12ea62774d3fb25e78921
