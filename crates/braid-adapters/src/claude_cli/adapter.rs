@@ -30,8 +30,9 @@ use braid_protocol::domain::{
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
 };
-use serde_json::Value;
-use tokio::process::ChildStdin;
+use serde_json::{Value, json};
+use tokio::io::BufReader;
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::executable;
@@ -52,6 +53,21 @@ const BASE_ARGS: [&str; 8] = [
     "--permission-prompt-tool",
     "stdio",
 ];
+
+/// Discovery flags: `--bare` keeps the installed CLI from loading user hooks and plugins while the
+/// model catalog is read over the control channel.
+const DISCOVERY_ARGS: [&str; 7] = [
+    "--bare",
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--input-format",
+    "stream-json",
+    "--verbose",
+];
+
+/// Upper bound on one catalog discovery, covering the model list plus every settings read.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which stream a partial delta belongs to.
 ///
@@ -302,6 +318,32 @@ impl ClaudeCliAdapter {
         }
     }
 
+    /// Loads the live model catalog from the installed CLI's control protocol.
+    ///
+    /// Discovery uses `--bare` so user hooks and plugins stay out of the exchange, and the child is
+    /// terminated on success, failure or timeout. Any failure is reported as `None` so the caller
+    /// can fall back to the neutral descriptor.
+    async fn discover_models(&self) -> Option<Vec<ModelDescriptor>> {
+        let program = self.program().ok()?;
+        let mut args = self.extra_args.clone();
+        args.extend(DISCOVERY_ARGS.iter().map(|arg| (*arg).to_owned()));
+        let (process, io) =
+            ManagedProcess::spawn(&program, &args, &std::env::temp_dir(), &self.env).ok()?;
+        process::spawn_stderr_drain(io.stderr, "claude", None);
+        let mut stdin = io.stdin;
+        let mut stdout = io.stdout;
+        let outcome = tokio::time::timeout(
+            DISCOVERY_TIMEOUT,
+            discover_through_control(&mut stdin, &mut stdout),
+        )
+        .await;
+        process.terminate().await;
+        match outcome {
+            Ok(Ok(models)) if !models.is_empty() => Some(models),
+            _ => None,
+        }
+    }
+
     fn program(&self) -> Result<String, AdapterError> {
         self.program
             .as_ref()
@@ -375,6 +417,166 @@ fn push_permission_args(
     }
 }
 
+/// One model row reported by `list_models`, before the effective settings are read.
+struct ModelRow {
+    value: String,
+    resolved: String,
+    display_name: String,
+    efforts: Vec<String>,
+}
+
+/// Reads the model catalog and each distinct model's effective effort over the control channel.
+///
+/// `list_models` returns every alias the CLI accepts, so rows are collapsed on the model they
+/// resolve to and the alias naming that model's family wins. `set_model` plus `get_settings` are
+/// how the CLI reports the effort it actually applies; the settings payload also carries user
+/// configuration and credentials, so only `applied.effort` is read from it and it is never logged.
+async fn discover_through_control(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+) -> Result<Vec<ModelDescriptor>, AdapterError> {
+    let list_id = "braid-models-list";
+    process::write_frame(
+        stdin,
+        &protocol::control_request(list_id, json!({ "subtype": "list_models" })),
+    )
+    .await?;
+    let listed = protocol::await_control_response(stdout, list_id).await?;
+    let Some(entries) = listed.get("models").and_then(Value::as_array) else {
+        return Err(AdapterError::Protocol(
+            "list_models response carried no models array".to_owned(),
+        ));
+    };
+
+    let mut groups: Vec<(String, Vec<ModelRow>)> = Vec::new();
+    for row in entries.iter().filter_map(model_row) {
+        match groups
+            .iter_mut()
+            .find(|(resolved, _)| *resolved == row.resolved)
+        {
+            Some((_, group)) => group.push(row),
+            None => groups.push((row.resolved.clone(), vec![row])),
+        }
+    }
+
+    let mut models = Vec::with_capacity(groups.len());
+    for (index, (resolved, mut group)) in groups.into_iter().enumerate() {
+        let family = model_family(&resolved);
+        let winner = match group.iter().position(|row| row.value == family) {
+            Some(position) => group.remove(position),
+            None => group.remove(0),
+        };
+
+        let model_id = format!("braid-models-set-{index}");
+        process::write_frame(
+            stdin,
+            &protocol::control_request(
+                &model_id,
+                json!({ "subtype": "set_model", "model": winner.value }),
+            ),
+        )
+        .await?;
+        protocol::await_control_response(stdout, &model_id).await?;
+
+        let settings_id = format!("braid-models-settings-{index}");
+        process::write_frame(
+            stdin,
+            &protocol::control_request(settings_id.as_str(), json!({ "subtype": "get_settings" })),
+        )
+        .await?;
+        let default_reasoning_effort = protocol::await_control_response(stdout, &settings_id)
+            .await
+            .ok()
+            .and_then(|settings| {
+                settings
+                    .pointer("/applied/effort")
+                    .and_then(Value::as_str)
+                    .filter(|effort| winner.efforts.iter().any(|level| level == effort))
+                    .map(str::to_owned)
+            });
+
+        models.push(ModelDescriptor {
+            model_id: resolved,
+            display_name: winner.display_name,
+            reasoning_efforts: winner.efforts,
+            default_reasoning_effort,
+        });
+    }
+    Ok(models)
+}
+
+/// Maps one catalog row, skipping disabled rows and rows without a model value.
+fn model_row(entry: &Value) -> Option<ModelRow> {
+    if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let value = entry
+        .get("value")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_owned();
+    let resolved = entry
+        .get("resolvedModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|resolved| !resolved.is_empty())
+        .unwrap_or(value.as_str())
+        .to_owned();
+    let display_name = entry
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(resolved.as_str())
+        .to_owned();
+    let efforts = entry
+        .get("supportedEffortLevels")
+        .and_then(Value::as_array)
+        .map(|levels| {
+            levels
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|level| !level.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ModelRow {
+        value,
+        resolved,
+        display_name,
+        efforts,
+    })
+}
+
+/// Family segment of a resolved model id, e.g. `claude-sonnet-5-5` -> `sonnet`.
+fn model_family(resolved: &str) -> &str {
+    resolved
+        .strip_prefix("claude-")
+        .unwrap_or(resolved)
+        .split('-')
+        .next()
+        .unwrap_or_default()
+}
+
+/// Neutral descriptor used when the installed CLI cannot report its own catalog.
+fn default_models() -> Vec<ModelDescriptor> {
+    vec![ModelDescriptor {
+        model_id: "default".to_owned(),
+        display_name: "Claude (default)".to_owned(),
+        reasoning_efforts: vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+            "max".to_owned(),
+        ],
+        default_reasoning_effort: None,
+    }]
+}
+
 #[async_trait]
 impl ProviderAdapter for ClaudeCliAdapter {
     fn provider_id(&self) -> &'static str {
@@ -425,21 +627,9 @@ impl ProviderAdapter for ClaudeCliAdapter {
         }
     }
 
+    /// Exposes the live local catalog, falling back to one neutral descriptor when discovery fails.
     async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
-        Ok(vec![
-            ModelDescriptor {
-                model_id: "claude-sonnet-4-5".to_owned(),
-                display_name: "Claude Sonnet 4.5".to_owned(),
-                reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
-                default_reasoning_effort: Some("medium".to_owned()),
-            },
-            ModelDescriptor {
-                model_id: "claude-opus-4-1".to_owned(),
-                display_name: "Claude Opus 4.1".to_owned(),
-                reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
-                default_reasoning_effort: Some("high".to_owned()),
-            },
-        ])
+        Ok(self.discover_models().await.unwrap_or_else(default_models))
     }
 
     async fn start_turn(

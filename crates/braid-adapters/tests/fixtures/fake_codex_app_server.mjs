@@ -187,6 +187,34 @@ lines.on("line", (line) => {
     case "initialize":
       reply(frame.id, { userAgent: "fake-codex" });
       break;
+    case "model/list":
+      reply(frame.id, {
+        data:
+          env.FAKE_CODEX_NO_MODEL_CATALOG === "1"
+            ? []
+            : [
+                {
+                  id: "gpt-6-luna",
+                  displayName: "GPT-6-Luna",
+                  hidden: false,
+                  defaultReasoningEffort: "medium",
+                  supportedReasoningEfforts: [
+                    { reasoningEffort: "low" },
+                    { reasoningEffort: "medium" },
+                    { reasoningEffort: "high" },
+                  ],
+                },
+                {
+                  id: "gpt-hidden",
+                  displayName: "Hidden",
+                  hidden: true,
+                  defaultReasoningEffort: "low",
+                  supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+                },
+              ],
+        nextCursor: null,
+      });
+      break;
     case "thread/start":
     case "thread/resume":
       reply(frame.id, {

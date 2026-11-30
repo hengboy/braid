@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use braid_core::ports::{AdapterError, ResolvedAttachment};
 use braid_protocol::domain::{ApprovalRequest, ToolCallStatus, TurnUsage};
+use braid_protocol::host::ModelDescriptor;
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::process::ChildStdout;
@@ -233,6 +234,75 @@ pub(crate) fn usage(value: Option<&Value>) -> Option<TurnUsage> {
         total_tokens: input + output,
         cost_usd: None,
     })
+}
+
+/// Maps the `model/list` payload of the installed `app-server` into model descriptors.
+///
+/// The current v2 method answers `{ "data": [...], "nextCursor": null }`; older payloads carry the
+/// same rows under `models`. Hidden rows and rows without an id are skipped, and an effort entry
+/// may be either `{ "reasoningEffort": "low" }` or a bare level string.
+pub(crate) fn model_catalog(result: &Value) -> Vec<ModelDescriptor> {
+    let rows = result
+        .get("data")
+        .or_else(|| result.get("models"))
+        .and_then(Value::as_array);
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
+    rows.iter().filter_map(model_descriptor).collect()
+}
+
+/// Maps one catalog row, returning `None` for a hidden row or a row without an identifier.
+fn model_descriptor(row: &Value) -> Option<ModelDescriptor> {
+    if row.get("hidden").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let model_id = ["id", "model"]
+        .iter()
+        .find_map(|key| row.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    let display_name = ["displayName", "display_name"]
+        .iter()
+        .find_map(|key| row.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(model_id.as_str())
+        .to_owned();
+    let default_reasoning_effort = ["defaultReasoningEffort", "default_reasoning_effort"]
+        .iter()
+        .find_map(|key| row.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+        .map(str::to_owned);
+    Some(ModelDescriptor {
+        model_id,
+        display_name,
+        reasoning_efforts: reasoning_efforts(row),
+        default_reasoning_effort,
+    })
+}
+
+/// Supported reasoning levels of one catalog row, in the order the provider reports them.
+fn reasoning_efforts(row: &Value) -> Vec<String> {
+    let Some(entries) = row
+        .get("supportedReasoningEfforts")
+        .or_else(|| row.get("supported_reasoning_efforts"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Value::String(level) => Some(level.as_str()),
+            entry => entry.get("reasoningEffort").and_then(Value::as_str),
+        })
+        .map(str::trim)
+        .filter(|level| !level.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether an error code or message indicates lost or missing credentials.

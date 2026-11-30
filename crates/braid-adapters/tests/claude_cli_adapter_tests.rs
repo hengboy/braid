@@ -1118,7 +1118,7 @@ async fn list_models_returns_complete_descriptors() {
         .await
         .expect("list models");
     assert!(!models.is_empty(), "model list must not be empty");
-    for model in models {
+    for model in &models {
         assert!(
             !model.model_id.trim().is_empty(),
             "empty model_id: {model:?}"
@@ -1139,6 +1139,85 @@ async fn list_models_returns_complete_descriptors() {
             "empty effort entry: {model:?}"
         );
     }
+
+    let sonnets: Vec<_> = models
+        .iter()
+        .filter(|model| model.model_id == "claude-sonnet-5-5")
+        .collect();
+    assert_eq!(
+        sonnets.len(),
+        1,
+        "aliases must collapse to one claude-sonnet-5-5 descriptor: {models:?}"
+    );
+    let sonnet = sonnets[0];
+    assert_eq!(
+        sonnet.display_name, "Sonnet",
+        "the family-matching alias must win: {sonnet:?}"
+    );
+    assert_eq!(
+        sonnet.default_reasoning_effort.as_deref(),
+        Some("high"),
+        "effective default effort must come from the CLI: {sonnet:?}"
+    );
+    assert_eq!(
+        sonnet
+            .reasoning_efforts
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["low", "medium", "high"],
+        "sonnet efforts must come from the CLI: {sonnet:?}"
+    );
+
+    let haiku = models
+        .iter()
+        .find(|model| model.model_id == "claude-haiku-5-5")
+        .unwrap_or_else(|| panic!("catalog must contain claude-haiku-5-5: {models:?}"));
+    assert_eq!(
+        haiku.display_name, "Haiku",
+        "haiku descriptor must carry the family display name: {haiku:?}"
+    );
+    assert_eq!(
+        haiku.default_reasoning_effort.as_deref(),
+        Some("medium"),
+        "claude-haiku-5-5 default effort must be medium: {haiku:?}"
+    );
+    assert_eq!(
+        haiku
+            .reasoning_efforts
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["low", "medium"],
+        "haiku efforts must come from the CLI: {haiku:?}"
+    );
+    assert!(
+        !models
+            .iter()
+            .any(|model| model.model_id == "claude-sonnet-4-5"),
+        "stale claude-sonnet-4-5 must not be reported: {models:?}"
+    );
+    assert!(
+        !models
+            .iter()
+            .any(|model| model.model_id == "claude-opus-4-1"),
+        "stale claude-opus-4-1 must not be reported: {models:?}"
+    );
+
+    let fallback_adapter =
+        adapter(&dir.path().join("fallback-models.log")).with_env("FAKE_CLAUDE_EMPTY_MODELS", "1");
+    let fallback = fallback_adapter
+        .list_models()
+        .await
+        .expect("fallback list models");
+    assert!(
+        !fallback.is_empty(),
+        "fallback list must not be empty when the CLI reports no models"
+    );
+    assert!(
+        fallback.iter().any(|model| model.model_id == "default"),
+        "fallback list must contain default: {fallback:?}"
+    );
 }
 
 #[tokio::test]

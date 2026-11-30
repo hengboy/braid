@@ -348,14 +348,75 @@ async fn run_suite<A: ProviderAdapter>(adapter: A, provider: &str, model: &str) 
 #[ignore = "requires BRAID_LIVE_CLI_SMOKE=1 and authenticated local CLI binaries"]
 async fn codex_live_streaming_and_supervised_approval() {
     require_live_opt_in();
-    run_suite(CodexAdapter::new(), "codex", "gpt-5.6-luna").await;
+    let adapter = CodexAdapter::new();
+    let models = adapter
+        .list_models()
+        .await
+        .unwrap_or_else(|error| panic!("codex list_models failed: {error}"));
+    let luna = models
+        .iter()
+        .find(|descriptor| descriptor.model_id == "gpt-6-luna")
+        .unwrap_or_else(|| {
+            panic!(
+                "codex catalog did not report gpt-6-luna: {:?}",
+                models
+                    .iter()
+                    .map(|descriptor| descriptor.model_id.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        luna.default_reasoning_effort.as_deref(),
+        Some("medium"),
+        "codex gpt-6-luna default effort: {luna:?}"
+    );
+    for effort in ["medium", "max"] {
+        assert!(
+            luna.reasoning_efforts
+                .iter()
+                .any(|value| value.as_str() == effort),
+            "codex gpt-6-luna must support {effort}: {luna:?}"
+        );
+    }
+    run_suite(adapter, "codex", "gpt-6-luna").await;
 }
 
 #[tokio::test]
 #[ignore = "requires BRAID_LIVE_CLI_SMOKE=1 and authenticated local CLI binaries"]
 async fn claude_live_streaming_and_supervised_approval() {
     require_live_opt_in();
-    run_suite(ClaudeCliAdapter::new(), "claude", "claude-haiku-5-5").await;
+    let adapter = ClaudeCliAdapter::new();
+    let models = adapter
+        .list_models()
+        .await
+        .unwrap_or_else(|error| panic!("claude list_models failed: {error}"));
+    let haiku = models
+        .iter()
+        .find(|descriptor| descriptor.model_id == "claude-haiku-5-5")
+        .unwrap_or_else(|| {
+            panic!(
+                "claude catalog did not report claude-haiku-5-5: {:?}",
+                models
+                    .iter()
+                    .map(|descriptor| descriptor.model_id.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        haiku.default_reasoning_effort.as_deref(),
+        Some("medium"),
+        "claude claude-haiku-5-5 default effort: {haiku:?}"
+    );
+    for effort in ["medium", "max"] {
+        assert!(
+            haiku
+                .reasoning_efforts
+                .iter()
+                .any(|value| value.as_str() == effort),
+            "claude claude-haiku-5-5 must support {effort}: {haiku:?}"
+        );
+    }
+    run_suite(adapter, "claude", "claude-haiku-5-5").await;
 }
 
 /// AC-016: the real `claude` CLI must accept Plan + Supervised as orthogonal flags and still

@@ -277,6 +277,27 @@ impl CodexAdapter {
         }
     }
 
+    /// Loads the live model catalog from the installed `app-server`'s `model/list` method.
+    ///
+    /// The local CLI is the catalog source, so the descriptors match what this installation and
+    /// the user's `~/.codex/config.toml` expose. Discovery runs in the system temp directory so no
+    /// project layer is attached, and a failed or empty discovery is reported as `None` so the
+    /// caller can use the neutral static fallback. The child is terminated on every path.
+    async fn discover_models(&self) -> Option<Vec<ModelDescriptor>> {
+        let AppServer {
+            process,
+            mut stdin,
+            mut stdout,
+            stderr,
+        } = self.open_app_server(&std::env::temp_dir()).await.ok()?;
+        process::spawn_stderr_drain(stderr, "codex", None);
+        let outcome = exchange_request(&mut stdin, &mut stdout, "model/list", json!({})).await;
+        // The catalog reply is the only thing this child was spawned for.
+        process.terminate().await;
+        let models = protocol::model_catalog(&outcome.ok()?);
+        (!models.is_empty()).then_some(models)
+    }
+
     fn program(&self) -> Result<String, AdapterError> {
         self.program
             .as_ref()
@@ -342,6 +363,24 @@ async fn exchange_request(
     )
     .await?;
     protocol::await_response(stdout, ONESHOT_REQUEST_ID).await
+}
+
+/// Neutral descriptors used when the installed CLI reports no usable catalog.
+fn static_models() -> Vec<ModelDescriptor> {
+    vec![
+        ModelDescriptor {
+            model_id: "gpt-5-codex".to_owned(),
+            display_name: "GPT-5 Codex".to_owned(),
+            reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+            default_reasoning_effort: Some("medium".to_owned()),
+        },
+        ModelDescriptor {
+            model_id: "gpt-5".to_owned(),
+            display_name: "GPT-5".to_owned(),
+            reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+            default_reasoning_effort: Some("medium".to_owned()),
+        },
+    ]
 }
 
 fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
@@ -418,21 +457,10 @@ impl ProviderAdapter for CodexAdapter {
         }
     }
 
+    /// Exposes the live local catalog, falling back to the neutral static descriptors only when
+    /// discovery fails or yields no usable rows.
     async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
-        Ok(vec![
-            ModelDescriptor {
-                model_id: "gpt-5-codex".to_owned(),
-                display_name: "GPT-5 Codex".to_owned(),
-                reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
-                default_reasoning_effort: Some("medium".to_owned()),
-            },
-            ModelDescriptor {
-                model_id: "gpt-5".to_owned(),
-                display_name: "GPT-5".to_owned(),
-                reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
-                default_reasoning_effort: Some("medium".to_owned()),
-            },
-        ])
+        Ok(self.discover_models().await.unwrap_or_else(static_models))
     }
 
     async fn start_turn(
