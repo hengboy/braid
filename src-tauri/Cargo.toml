@@ -26,7 +26,7 @@ keyring-core.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tauri = { workspace = true, features = ["tray-icon"] }
+tauri = { workspace = true, features = ["tray-icon", "image-png"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
