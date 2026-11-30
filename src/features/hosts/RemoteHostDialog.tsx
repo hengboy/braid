@@ -225,6 +225,7 @@ export function RemoteHostDialog({
       }}
       title={title}
       description={description}
+      className="w-[440px] max-w-[92vw]"
     >
       <form
         className="flex flex-col gap-3"

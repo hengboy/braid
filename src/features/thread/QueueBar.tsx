@@ -64,6 +64,13 @@ function placeholderAttachment(id: string): AttachmentInfo {
 }
 
 /**
+ * Compact muted styling shared by the queue row actions so every affordance
+ * reads as secondary metadata rather than another bordered control.
+ */
+const ROW_ACTION =
+  "h-6 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground";
+
+/**
  * The queue of a thread: every queued turn can be edited, cancelled, reordered
  * and promoted to a steer, and a held queue can be resumed. Attachments are
  * carried through inline edits by id and rendered as previewable chips.
@@ -216,15 +223,18 @@ export function QueueBar({
   return (
     <section
       aria-label="Queued turns"
-      className="flex flex-col gap-2 border-t border-border px-3 py-2"
+      className="flex flex-col gap-2 rounded-card border border-border/70 bg-surface-muted/40 px-3 py-2"
     >
       <div className="flex items-center gap-2">
-        <span className="text-xs font-semibold text-foreground">Queued</span>
+        <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
+          Queued
+        </span>
         <Badge tone="info">{queuedTurns.length}</Badge>
         {thread.queue_held ? (
           <Button
             size="sm"
-            variant="outline"
+            variant="ghost"
+            className={ROW_ACTION}
             onClick={() =>
               onCommand({
                 method: "queue_resume",
@@ -256,15 +266,18 @@ export function QueueBar({
                 event.preventDefault();
                 drop(index, event.dataTransfer);
               }}
-              className="flex flex-col gap-1 rounded-md bg-surface-muted px-2 py-1"
+              className="flex flex-col gap-1 rounded-lg px-2 py-1.5 transition-colors hover:bg-surface-muted/60"
             >
               {editing ? (
-                <div className="flex flex-col gap-1">
+                <div className="flex flex-col gap-1.5">
                   <textarea
                     aria-label="Queued message"
                     className={cn(
-                      "min-h-16 w-full resize-y rounded-md border border-border bg-surface px-2 py-1 text-sm text-foreground",
-                      "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+                      "min-h-16 w-full resize-y rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1.5 text-sm text-foreground transition-colors",
+                      "hover:border-border-strong",
+                      "focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                      "aria-invalid:border-danger aria-invalid:focus-visible:outline-danger",
+                      "disabled:cursor-not-allowed disabled:opacity-45",
                     )}
                     value={draft.text}
                     onChange={(event) =>
@@ -291,7 +304,12 @@ export function QueueBar({
                     >
                       Save
                     </Button>
-                    <Button size="sm" variant="ghost" onClick={stopEditing}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className={ROW_ACTION}
+                      onClick={stopEditing}
+                    >
                       Cancel editing
                     </Button>
                   </div>
@@ -309,6 +327,7 @@ export function QueueBar({
                           <Button
                             size="sm"
                             variant="ghost"
+                            className={ROW_ACTION}
                             onClick={() =>
                               setDraft((current) => ({
                                 ...current,
@@ -357,6 +376,7 @@ export function QueueBar({
                     <Button
                       size="sm"
                       variant="ghost"
+                      className={ROW_ACTION}
                       onClick={() => startEditing(turn)}
                     >
                       Edit
@@ -364,6 +384,7 @@ export function QueueBar({
                     <Button
                       size="sm"
                       variant="ghost"
+                      className={ROW_ACTION}
                       onClick={() =>
                         onCommand({
                           method: "queued_turn_cancel",
@@ -378,6 +399,7 @@ export function QueueBar({
                       <Button
                         size="sm"
                         variant="ghost"
+                        className={ROW_ACTION}
                         onClick={() => move(index, index - 1)}
                       >
                         Move up
@@ -387,6 +409,7 @@ export function QueueBar({
                       <Button
                         size="sm"
                         variant="ghost"
+                        className={ROW_ACTION}
                         onClick={() => move(index, index + 1)}
                       >
                         Move down
@@ -394,7 +417,8 @@ export function QueueBar({
                     ) : null}
                     <Button
                       size="sm"
-                      variant="outline"
+                      variant="ghost"
+                      className={ROW_ACTION}
                       onClick={() =>
                         onCommand({
                           method: "queued_turn_promote_to_steer",

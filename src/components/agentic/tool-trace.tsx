@@ -75,7 +75,7 @@ export function ToolTrace({ tools, getBlob }: ToolTraceProps) {
       {tools.map((tool) => (
         <li
           key={tool.tool_call_id}
-          className="rounded-lg border border-border bg-surface px-3 py-2"
+          className="border-l-2 border-border pl-2 py-0.5"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-mono text-xs text-foreground">

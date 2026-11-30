@@ -81,14 +81,15 @@ export function MessageBubble({
     !isAssistant && attachments && attachments.length > 0 && getAttachment;
   return (
     <article
+      data-message-author={author}
       className={cn(
-        "flex flex-col gap-1 rounded-card border px-3 py-2",
+        "flex flex-col gap-1",
         isAssistant
-          ? "border-border bg-surface"
-          : "border-accent/30 bg-accent/5",
+          ? "min-w-0"
+          : "ml-auto max-w-[85%] rounded-2xl border border-border/60 bg-surface-muted px-3.5 py-2.5",
       )}
     >
-      <span className="text-xs font-medium text-muted-foreground">
+      <span className="text-[0.6rem] font-medium tracking-[0.08em] text-muted-foreground/70 uppercase">
         {isAssistant ? "Agent" : "You"}
       </span>
       {text ? (
@@ -110,7 +111,7 @@ export function MessageBubble({
       {!isAssistant && checkpointId && onRestoreCheckpoint ? (
         <button
           type="button"
-          className="self-start text-xs text-accent underline"
+          className="self-start text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
           onClick={onRestoreCheckpoint}
         >
           Restore checkpoint

@@ -429,7 +429,7 @@ export function TerminalPane({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1 p-2">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-2 py-1.5">
         <span className="text-xs font-semibold text-foreground">Terminal</span>
         {sessions.length > 0 ? (
           <label className="flex items-center gap-1 text-xs text-muted-foreground">

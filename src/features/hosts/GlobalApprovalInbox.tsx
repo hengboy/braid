@@ -111,14 +111,9 @@ export function GlobalApprovalInbox({
   const empty = pendingApprovals === 0 && authRequiredThreads.length === 0;
 
   return (
-    <section
-      aria-label="Approval inbox"
-      className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3"
-    >
+    <section aria-label="Approval inbox" className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-foreground">
-          Approval inbox
-        </h2>
+        <h2 className="sr-only">Approval inbox</h2>
         <span className="text-xs text-muted-foreground">
           {pendingApprovals} approvals
         </span>

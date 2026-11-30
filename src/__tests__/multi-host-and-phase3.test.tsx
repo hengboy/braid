@@ -99,6 +99,11 @@ function callIdentifies(call: unknown[] | undefined, needle: string): boolean {
   );
 }
 
+/** Opens the sidebar host popover so its mounted switcher joins the a11y tree. */
+function openHostPopover(): void {
+  fireEvent.click(screen.getByRole("button", { name: /switch host:/i }));
+}
+
 function approval(approvalId: string): Approval {
   return {
     approval_id: approvalId,
@@ -430,6 +435,13 @@ describe("multi-host and phase 3 workbench", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
+    const settingsDialog = screen.getByRole("dialog");
+    expect(
+      within(settingsDialog).getByRole("heading", { name: "Devices" }),
+    ).toBeInTheDocument();
+    expect(
+      within(settingsDialog).getByRole("heading", { name: "Diagnostics" }),
+    ).toBeInTheDocument();
     expect(await screen.findByText("MacBook Pro")).toBeInTheDocument();
     expect(screen.getByText("iPhone")).toBeInTheDocument();
 
@@ -1514,6 +1526,28 @@ describe("real App workbench wiring", () => {
     const pane = screen.getByRole("region", { name: "Thread workspace" });
     expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
   });
+
+  it("host switcher opens from the sidebar host row and stays mounted", async () => {
+    const h = createWiredHarness("thread-2");
+    renderWiredApp(h);
+
+    const switcher = screen.getByTestId("host-switcher");
+    expect(switcher.closest("[hidden]")).not.toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Switch host: Local Workstation" }),
+    );
+    expect(switcher.closest("[hidden]")).toBeNull();
+    expect(within(switcher).getByText("Remote One")).toBeVisible();
+
+    fireEvent.click(
+      within(switcher).getByText("Remote One").closest("button") as HTMLElement,
+    );
+    expect(h.selectHost).toHaveBeenCalledWith("remote-1");
+
+    fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
+    expect(switcher.closest("[hidden]")).not.toBeNull();
+  });
 });
 
 // Desktop host administration: the real workbench against a fake registry
@@ -1796,6 +1830,7 @@ describe("desktop remote host administration", () => {
   it("disabled_and_credential_failed_rows_never_change_active_host_but_keep_controls", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
+    openHostPopover();
     const switcher = await screen.findByTestId("host-switcher");
 
     fireEvent.click(within(switcher).getByText("Disabled Peer"));
@@ -1839,6 +1874,7 @@ describe("desktop remote host administration", () => {
   it("add_host_with_pairing_code_posts_registry_and_refreshes", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
+    openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /add remote host|add host/i }),
     );
@@ -1859,6 +1895,7 @@ describe("desktop remote host administration", () => {
   it("add_host_with_token_posts_registry_and_refreshes", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
+    openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /add remote host|add host/i }),
     );
@@ -1879,6 +1916,7 @@ describe("desktop remote host administration", () => {
   it("same_origin_metadata_edit_patches_without_credential_fields", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
+    openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /edit same origin peer/i }),
     );
@@ -1906,6 +1944,7 @@ describe("desktop remote host administration", () => {
       ),
     );
     renderAdmin(h);
+    openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /edit failed peer/i }),
     );
@@ -1934,6 +1973,7 @@ describe("desktop remote host administration", () => {
   it("cross_origin_base_url_edit_requires_a_credential_and_sends_it", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
+    openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /edit cross origin peer/i }),
     );
@@ -1963,6 +2003,7 @@ describe("desktop remote host administration", () => {
     const h = createAdminHarness();
     h.setFailure("registry rejected the peer");
     renderAdmin(h);
+    openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /add remote host|add host/i }),
     );
@@ -1981,6 +2022,7 @@ describe("desktop remote host administration", () => {
   it("remove_requires_confirmation_before_deleting_the_peer", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
+    openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /remove removable peer/i }),
     );
@@ -2350,6 +2392,73 @@ describe("complete approval inbox and questionnaire answering", () => {
     ).toBeInTheDocument();
   });
 
+  it("approval sheet overlays the workspace and closes from close escape and backdrop", async () => {
+    const h = createInboxHarness({
+      tools: [
+        toolApproval(
+          "approval-sheet",
+          "local-host",
+          "shell",
+          "echo ok",
+          "thread-local",
+        ),
+      ],
+    });
+    render(<SwitchingApp harness={h} />);
+    expect((await screen.findAllByText("Local thread")).length).toBeGreaterThan(
+      0,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    const sheet = screen.getByRole("dialog", { name: /approval inbox/i });
+    const inbox = within(sheet).getByRole("region", {
+      name: /approval inbox/i,
+    });
+    fireEvent.click(
+      within(inbox).getByRole("button", { name: /approve approval-sheet/i }),
+    );
+    await waitFor(() =>
+      expect(
+        callIdentifies(h.respondApproval.mock.calls[0], "approval-sheet"),
+      ).toBe(true),
+    );
+
+    const pane = screen.getByRole("region", {
+      name: "Thread workspace",
+      hidden: true,
+    });
+    expect(within(pane).getAllByText("Local thread").length).toBeGreaterThan(0);
+
+    fireEvent.click(
+      within(sheet).getByRole("button", { name: "Close approvals" }),
+    );
+    expect(
+      screen.queryByRole("dialog", { name: /approval inbox/i }),
+    ).toBeNull();
+
+    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
+    expect(
+      screen.queryByRole("dialog", { name: /approval inbox/i }),
+    ).toBeNull();
+
+    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    const currentSheet = screen.getByRole("dialog", {
+      name: /approval inbox/i,
+    });
+    const backdrop = Array.from(
+      document.querySelectorAll('[role="presentation"]'),
+    ).find((node) => !currentSheet.contains(node));
+    if (!backdrop) {
+      throw new Error("approval sheet is missing its presentation backdrop");
+    }
+    fireEvent.pointerDown(backdrop, { button: 0 });
+    fireEvent.click(backdrop);
+    expect(
+      screen.queryByRole("dialog", { name: /approval inbox/i }),
+    ).toBeNull();
+  });
+
   it("ac012_inbox_previews_every_blocker_and_syncs_header_switcher_tray_counts", async () => {
     const h = createInboxHarness({
       tools: [
@@ -2375,6 +2484,7 @@ describe("complete approval inbox and questionnaire answering", () => {
       auth: [{ hostId: "remote-b", threadId: "thread-auth" }],
     });
     render(<SwitchingApp harness={h} />);
+    const approvalsTrigger = screen.getByRole("button", { name: /approvals/i });
     const inbox = await openInbox();
 
     expect(within(inbox).getAllByRole("listitem")).toHaveLength(5);
@@ -2399,9 +2509,7 @@ describe("complete approval inbox and questionnaire answering", () => {
     }
     expect(inbox.textContent).toMatch(/auth[_ -]?required/i);
 
-    expect(
-      screen.getByRole("button", { name: /approvals/i }).textContent,
-    ).toMatch(/4/);
+    expect(approvalsTrigger.textContent).toMatch(/4/);
     const switcher = screen.getByTestId("host-switcher");
     expect(within(switcher).getByText(/1\s*pending/i)).toBeInTheDocument();
     expect(within(switcher).getByText(/3\s*pending/i)).toBeInTheDocument();

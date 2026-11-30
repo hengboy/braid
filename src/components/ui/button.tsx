@@ -14,10 +14,11 @@ const VARIANTS: Record<ButtonVariant, string> = {
   default:
     "bg-accent text-accent-foreground hover:bg-accent/90 active:bg-accent/80",
   secondary:
-    "border border-border bg-surface text-foreground hover:bg-surface-muted",
+    "border border-border bg-surface-raised text-foreground hover:border-border-strong hover:bg-surface-muted",
   outline:
-    "border border-border bg-transparent text-foreground hover:bg-surface-muted",
-  ghost: "bg-transparent text-foreground hover:bg-surface-muted",
+    "border border-border bg-transparent text-foreground hover:border-border-strong hover:bg-surface-muted",
+  ghost:
+    "bg-transparent text-muted-foreground hover:bg-surface-muted hover:text-foreground",
   danger:
     "bg-danger text-accent-foreground hover:bg-danger/90 active:bg-danger/80",
 };
@@ -49,8 +50,8 @@ export function Button({
       type={type}
       className={cn(
         "inline-flex items-center justify-center rounded-md font-medium transition-colors",
-        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
-        "disabled:pointer-events-none disabled:opacity-50",
+        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+        "disabled:pointer-events-none disabled:opacity-45",
         VARIANTS[variant],
         SIZES[size],
         className,

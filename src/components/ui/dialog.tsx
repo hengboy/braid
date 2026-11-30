@@ -27,12 +27,12 @@ export function Dialog({
   return (
     <BaseDialog.Root open={open} onOpenChange={onOpenChange}>
       <BaseDialog.Portal>
-        <BaseDialog.Backdrop className="fixed inset-0 z-40 bg-foreground/20" />
+        <BaseDialog.Backdrop className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm" />
         <BaseDialog.Popup
           className={cn(
             "fixed top-1/2 left-1/2 z-50 w-80 -translate-x-1/2 -translate-y-1/2",
-            "rounded-card border border-border bg-surface p-4 shadow-lg",
-            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+            "rounded-card border border-border-strong bg-surface-raised p-4 text-foreground shadow-2xl",
+            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
             className,
           )}
         >

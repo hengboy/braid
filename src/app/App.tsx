@@ -42,6 +42,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { PanelLeft } from "lucide-react";
 import {
   useEffect,
   useMemo,
@@ -52,6 +53,7 @@ import {
 } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
+import { Dialog } from "../components/ui/dialog";
 import { HostHeader } from "../features/host-status/HostHeader";
 import {
   GlobalApprovalInbox,
@@ -280,9 +282,8 @@ const ACTIVE_STATUSES = new Set<Turn["status"]>([
   "waiting_approval",
 ]);
 
-const DEFAULT_SIDEBAR_PERCENT = 16;
-const DEFAULT_THREAD_PERCENT = 20;
-const DEFAULT_WORKSPACE_PERCENT = 64;
+const DEFAULT_SIDEBAR_PERCENT = 24;
+const DEFAULT_WORKSPACE_PERCENT = 76;
 const DEFAULT_DRAWER_PERCENT = 30;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -425,8 +426,36 @@ export function App({ client, manager }: AppProps) {
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [hostsOpen, setHostsOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [narrow, setNarrow] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 900px)").matches,
+  );
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
+
+  // A narrow viewport turns the sidebar into an overlay instead of a pane. The
+  // media query is observed so a resize across the breakpoint re-lays out the
+  // shell without a reload; widening restores the pane, whose `Show sidebar`
+  // control only exists below the breakpoint.
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) {
+      return;
+    }
+    const query = window.matchMedia("(max-width: 900px)");
+    const update = () => {
+      setNarrow(query.matches);
+      if (!query.matches) {
+        setSidebarOpen(true);
+      }
+    };
+    update();
+    query.addEventListener?.("change", update);
+    return () => query.removeEventListener?.("change", update);
+  }, []);
 
   const selectedProjectId =
     explicitProjectId &&
@@ -481,11 +510,32 @@ export function App({ client, manager }: AppProps) {
   const drawerOpen = preferences.drawer?.open ?? false;
   const drawerTab = preferences.drawer?.tab ?? "diff";
   const sidebarPercent = preferences.layout?.sidebarPercent;
-  const threadPercent = preferences.layout?.threadPercent;
 
   const projectsQuery = useQuery({
     queryKey: projectKeys.list(client.hostId).queryKey,
-    queryFn: () => client.http.listProjects(),
+    queryFn: async () => {
+      const rows = await client.http.listProjects();
+      // Hydrate the first project's conversations with the same read so the
+      // shell can paint its thread context as soon as the project list lands.
+      const first = rows[0];
+      if (first && client.http.listThreads) {
+        try {
+          const firstThreads = await client.http.listThreads(first.project_id);
+          client.store.setThreads(
+            client.hostId,
+            first.project_id,
+            firstThreads,
+          );
+          queryClient.setQueryData(
+            threadKeys.list(client.hostId, first.project_id).queryKey,
+            firstThreads,
+          );
+        } catch {
+          // A failed prefetch leaves the conversations query to load normally.
+        }
+      }
+      return rows;
+    },
   });
   const threadsQuery = useQuery({
     queryKey: threadKeys.list(client.hostId, selectedProjectId ?? "").queryKey,
@@ -596,6 +646,11 @@ export function App({ client, manager }: AppProps) {
     enabled: selectedProjectId !== null,
   });
 
+  // With no thread selected yet the workspace waits for the project projection
+  // instead of painting a greeting the operator never asked for.
+  const workspacePending =
+    !manager && !selectedThread && projectsQuery.isPending;
+
   // Committed `workspace_updated` events land in the store immediately, while
   // the HTTP projection lags until it is refetched; the store therefore wins
   // for a row both sources know so a status change is visible at once.
@@ -693,11 +748,16 @@ export function App({ client, manager }: AppProps) {
 
   useEffect(() => {
     if (selectedProjectId && threadsQuery.data) {
-      client.store.setThreads(
-        client.hostId,
-        selectedProjectId,
-        threadsQuery.data,
-      );
+      const current = (
+        client.store.getState().hosts[client.hostId]?.threads ?? []
+      ).filter((thread) => thread.project_id === selectedProjectId);
+      if (threadsQuery.data.length > 0 || current.length === 0) {
+        client.store.setThreads(
+          client.hostId,
+          selectedProjectId,
+          threadsQuery.data,
+        );
+      }
     }
   }, [client, selectedProjectId, threadsQuery.data]);
 
@@ -751,7 +811,6 @@ export function App({ client, manager }: AppProps) {
       client.store.setPreferences({
         layout: {
           sidebarPercent: DEFAULT_SIDEBAR_PERCENT,
-          threadPercent: DEFAULT_THREAD_PERCENT,
         },
       });
     }
@@ -1015,6 +1074,47 @@ export function App({ client, manager }: AppProps) {
     client.store.setPreferences({ drawer: { tab } });
   };
 
+  // Escape dismisses the transient host popover, the narrow sidebar overlay and
+  // the narrow review overlay, outermost surface first. The desktop drawer keeps
+  // its top-bar toggle and is not affected. A modal sheet or dialog owns its own
+  // dismissal, so this handler stays quiet while one is open.
+  useEffect(() => {
+    const reviewOverlayOpen = narrow && drawerOpen;
+    const modalOpen = approvalsOpen || settingsOpen || hostDialog !== null;
+    if (
+      modalOpen ||
+      (!hostsOpen && !(narrow && sidebarOpen) && !reviewOverlayOpen)
+    ) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") {
+        return;
+      }
+      if (narrow && sidebarOpen) {
+        setSidebarOpen(false);
+      } else if (reviewOverlayOpen) {
+        client.store.setPreferences({
+          drawer: { open: false, tab: drawerTab },
+        });
+      } else if (hostsOpen) {
+        setHostsOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [
+    hostsOpen,
+    narrow,
+    sidebarOpen,
+    drawerOpen,
+    drawerTab,
+    approvalsOpen,
+    settingsOpen,
+    hostDialog,
+    client,
+  ]);
+
   const queuedCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const [threadId, turns] of Object.entries(host?.queuedTurns ?? {})) {
@@ -1062,8 +1162,9 @@ export function App({ client, manager }: AppProps) {
     if (hostId !== client.hostId) {
       manager?.selectHost?.(hostId);
     }
-    // Choosing work from the tray reveals it, so a registry or settings dialog
-    // opened from the same menu must not keep covering the thread.
+    // Choosing work from the tray reveals it, so an approval sheet, registry
+    // or settings dialog opened from the same menu must not keep covering it.
+    setApprovalsOpen(false);
     setSettingsOpen(false);
     setHostDialog(null);
     setExplicitProjectId(projectId);
@@ -1281,39 +1382,185 @@ export function App({ client, manager }: AppProps) {
     };
   }, [client.http]);
 
-  return (
-    <div className="flex h-screen flex-col bg-background text-foreground">
-      <HostHeader
-        descriptor={descriptor}
-        pendingApprovals={totalPendingApprovals}
-        onOpenApprovals={() => setApprovalsOpen((open) => !open)}
-        onOpenSettings={openSettings}
+  const desktopHosts = platformMode === "tauri" && manager ? manager : null;
+
+  const sidebarBody = (
+    <aside
+      aria-label="Projects"
+      className="flex h-full min-h-0 flex-col overflow-hidden bg-surface"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1 min-[901px]:hidden">
+        <span className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
+          Workspace
+        </span>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="px-1.5"
+          onClick={() => setSidebarOpen(false)}
+        >
+          Hide sidebar
+        </Button>
+      </div>
+      <div className="relative shrink-0">
+        <HostHeader
+          descriptor={descriptor}
+          pendingApprovals={totalPendingApprovals}
+          onOpenApprovals={() => setApprovalsOpen((open) => !open)}
+          onOpenSettings={openSettings}
+          onToggleHosts={
+            desktopHosts ? () => setHostsOpen((open) => !open) : undefined
+          }
+          hostsOpen={hostsOpen}
+        />
+        {desktopHosts ? (
+          <div
+            hidden={!hostsOpen}
+            className="absolute inset-x-2 top-full z-30 max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl"
+          >
+            <HostSwitcher
+              hosts={managedHosts}
+              activeHostId={desktopHosts.activeHostId?.() ?? client.hostId}
+              onSelect={(hostId) => {
+                desktopHosts.selectHost?.(hostId);
+                setHostsOpen(false);
+              }}
+              onAdd={() => setHostDialog({ mode: "create" })}
+              onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
+              onToggle={toggleHost}
+              onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
+            />
+          </div>
+        ) : null}
+      </div>
+      <div className="shrink-0">
+        <ProjectSidebar
+          // A host switch replaces the pane so drafts and any open
+          // directory browser belong to the host that owns them.
+          key={client.hostId}
+          projects={projects}
+          selectedProjectId={selectedProjectId}
+          onSelectProject={setExplicitProjectId}
+          onCreateProject={createProject}
+          onToggleAutoWorktree={toggleAutoWorktree}
+          mode={platformMode}
+          hostKind={descriptor?.kind}
+          capabilities={descriptor?.capabilities}
+          remoteFs={remoteFs}
+        />
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <ThreadListColumn
+          threads={projectThreads}
+          selectedThreadId={selectedThreadId}
+          selectedProjectId={selectedProjectId}
+          onSelectThread={setExplicitThreadId}
+          onNewThread={(mode) => void newThread(mode)}
+          queuedCounts={queuedCounts}
+          workspaces={knownWorkspaces}
+          pullRequestsByThread={pullRequestsByThread}
+          onRefreshPullRequests={refreshPullRequests}
+        />
+      </div>
+    </aside>
+  );
+
+  const workspaceBody = workspacePending ? (
+    <section
+      aria-label="Loading workspace"
+      className="flex h-full min-h-0 flex-1 flex-col"
+    />
+  ) : (
+    <ThreadWorkspace
+      // Inline title edits and the in-flight stop belong to one thread on
+      // one host, so a host or thread switch starts them fresh. A thread named
+      // before its project's list hydrates already identifies the pane, so its
+      // own rows swap in without remounting it.
+      key={`${client.hostId}:${selectedThreadId ?? explicitThreadId ?? ""}`}
+      descriptor={descriptor}
+      thread={selectedThread}
+      turns={turns}
+      queuedTurns={queuedTurns}
+      approvals={approvals}
+      hot={hot}
+      activeTurn={activeTurn}
+      followUpBehavior={followUpBehavior}
+      onFollowUpChange={changeFollowUpBehavior}
+      onComposerSubmit={submitMessage}
+      onCommand={runCommand}
+      onGetBlob={(sha256) => client.http.getBlob(sha256)}
+      workspace={workspace}
+      attachments={attachments}
+      activities={activities}
+      workspaceExclusive={workspaceExclusive}
+      contextChips={contextChips}
+      onUploadAttachment={uploadAttachment}
+      onGetAttachment={getAttachment}
+      pullRequestsByThread={pullRequestsByThread}
+      onRefreshPullRequests={refreshPullRequests}
+      onRenameThread={renameThread}
+      reviewOpen={drawerOpen}
+      onToggleReview={toggleDrawer}
+      projectName={
+        projects.find(
+          (project) => project.project_id === selectedThread?.project_id,
+        )?.name
+      }
+      onNewThread={() => void newThread("auto")}
+      hosts={
+        desktopHosts
+          ? managedHosts.map((row) => ({
+              hostId: row.hostId,
+              displayName: row.displayName,
+            }))
+          : descriptor
+            ? [
+                {
+                  hostId: client.hostId,
+                  displayName: descriptor.display_name,
+                },
+              ]
+            : []
+      }
+      activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
+      onSelectHost={desktopHosts?.selectHost}
+      projects={projects}
+      selectedProjectId={selectedProjectId}
+      onSelectProject={setExplicitProjectId}
+      onStartThread={(mode) => void newThread(mode)}
+    />
+  );
+
+  const drawerBody =
+    drawerOpen && selectedThread && workspace ? (
+      <ReviewDrawer
+        open
+        client={client}
+        projectId={selectedThread.project_id}
+        threadId={selectedThread.thread_id}
+        workspace={workspace}
+        tab={drawerTab}
+        workspaceExclusive={workspaceExclusive}
+        checkpoints={checkpointsQuery.data ?? []}
+        capabilities={descriptor?.capabilities}
+        onGenerateCommitMessage={generateCommitMessage}
+        onTabChange={changeDrawerTab}
+        onClose={toggleDrawer}
+        onCommand={runCommand}
       />
-      {approvalsOpen ? (
-        <div className="border-b border-border bg-surface-muted px-4 py-2">
-          <GlobalApprovalInbox
-            approvals={pendingApprovals}
-            actionApprovals={pendingActionApprovals}
-            authRequiredThreads={authRequiredThreads}
-            onApprove={(item) =>
-              respondToApproval(item, {
-                outcome: "approved",
-                modified_input: null,
-                answer: null,
-              })
-            }
-            onReject={(item) =>
-              respondToApproval(item, {
-                outcome: "denied",
-                modified_input: null,
-                answer: null,
-              })
-            }
-            onAnswer={respondToApproval}
-            onActionApproval={respondToActionApproval}
-            onJump={jumpTo}
-          />
-        </div>
+    ) : null;
+
+  return (
+    <div className="relative flex h-screen flex-col bg-background text-foreground">
+      {!sidebarOpen ? (
+        <button
+          type="button"
+          aria-label="Show sidebar"
+          onClick={() => setSidebarOpen(true)}
+          className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 items-center justify-center rounded-r-md border border-l-0 border-border bg-surface-raised/95 py-2 pr-1 pl-1 text-muted-foreground shadow-lg transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus min-[901px]:hidden"
+        >
+          <PanelLeft aria-hidden="true" className="size-4" />
+        </button>
       ) : null}
       {commandError ? (
         <div
@@ -1330,154 +1577,142 @@ export function App({ client, manager }: AppProps) {
           </Button>
         </div>
       ) : null}
-      <Group
-        orientation="horizontal"
-        className="min-h-0 flex-1"
-        // A group without a measurable extent has no meaningful hit regions,
-        // and its full-width separator hit testing would consume pointer
-        // presses meant for the panes. Enable resizing once it is measured.
-        disabled={!layoutMeasured}
-        elementRef={measureGroup}
-        onLayoutChanged={(layout) => {
-          const sidebar = layout.sidebar;
-          const threadPane = layout.threads;
-          if (typeof sidebar !== "number" || typeof threadPane !== "number") {
-            return;
-          }
-          const sidebarPercent = Math.round(sidebar * 100) / 100;
-          const threadPercent = Math.round(threadPane * 100) / 100;
-          const stored = client.store.getState().preferences.layout;
-          if (
-            stored?.sidebarPercent === sidebarPercent &&
-            stored.threadPercent === threadPercent
-          ) {
-            return;
-          }
-          client.store.setPreferences({
-            layout: { sidebarPercent, threadPercent },
-          });
-        }}
-      >
-        <Panel
-          id="sidebar"
-          minSize="10%"
-          maxSize="40%"
-          defaultSize={`${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`}
-        >
-          <div className="flex h-full min-h-0 flex-col">
-            {platformMode === "tauri" && manager ? (
-              <HostSwitcher
-                hosts={managedHosts}
-                activeHostId={manager.activeHostId?.() ?? client.hostId}
-                onSelect={manager.selectHost}
-                onAdd={() => setHostDialog({ mode: "create" })}
-                onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
-                onToggle={toggleHost}
-                onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
-              />
-            ) : null}
-            <div className="min-h-0 flex-1">
-              <ProjectSidebar
-                // A host switch replaces the pane so drafts and any open
-                // directory browser belong to the host that owns them.
-                key={client.hostId}
-                projects={projects}
-                selectedProjectId={selectedProjectId}
-                onSelectProject={setExplicitProjectId}
-                onCreateProject={createProject}
-                onToggleAutoWorktree={toggleAutoWorktree}
-                mode={platformMode}
-                hostKind={descriptor?.kind}
-                capabilities={descriptor?.capabilities}
-                remoteFs={remoteFs}
-              />
-            </div>
+      {narrow ? (
+        <div className="relative flex min-h-0 flex-1">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="min-h-0 flex-1">{workspaceBody}</div>
           </div>
-        </Panel>
-        <Separator className="w-px bg-border" />
-        <Panel
-          id="threads"
-          minSize="12%"
-          maxSize="45%"
-          defaultSize={`${threadPercent ?? DEFAULT_THREAD_PERCENT}%`}
-        >
-          <ThreadListColumn
-            threads={projectThreads}
-            selectedThreadId={selectedThreadId}
-            selectedProjectId={selectedProjectId}
-            onSelectThread={setExplicitThreadId}
-            onNewThread={(mode) => void newThread(mode)}
-            queuedCounts={queuedCounts}
-            workspaces={knownWorkspaces}
-            pullRequestsByThread={pullRequestsByThread}
-            onRefreshPullRequests={refreshPullRequests}
-          />
-        </Panel>
-        <Separator className="w-px bg-border" />
-        <Panel
-          id="workspace"
-          minSize="30%"
-          defaultSize={`${DEFAULT_WORKSPACE_PERCENT}%`}
-        >
-          <ThreadWorkspace
-            // Inline title edits and the in-flight stop belong to one thread on
-            // one host; replacing the pane clears them on either switch. A
-            // thread requested before its project list hydrated already names
-            // the pane, so its own rows swap in without remounting it.
-            key={`${client.hostId}:${selectedThreadId ?? explicitThreadId ?? ""}`}
-            descriptor={descriptor}
-            thread={selectedThread}
-            turns={turns}
-            queuedTurns={queuedTurns}
-            approvals={approvals}
-            hot={hot}
-            activeTurn={activeTurn}
-            followUpBehavior={followUpBehavior}
-            onFollowUpChange={changeFollowUpBehavior}
-            onComposerSubmit={submitMessage}
-            onCommand={runCommand}
-            onGetBlob={(sha256) => client.http.getBlob(sha256)}
-            workspace={workspace}
-            attachments={attachments}
-            activities={activities}
-            workspaceExclusive={workspaceExclusive}
-            contextChips={contextChips}
-            onUploadAttachment={uploadAttachment}
-            onGetAttachment={getAttachment}
-            pullRequestsByThread={pullRequestsByThread}
-            onRefreshPullRequests={refreshPullRequests}
-            onRenameThread={renameThread}
-            reviewOpen={drawerOpen}
-            onToggleReview={toggleDrawer}
-          />
-        </Panel>
-        {drawerOpen && selectedThread && workspace ? (
-          <>
-            <Separator className="w-px bg-border" />
-            <Panel
-              id="review"
-              minSize="15%"
-              maxSize="60%"
-              defaultSize={`${DEFAULT_DRAWER_PERCENT}%`}
-            >
-              <ReviewDrawer
-                open
-                client={client}
-                projectId={selectedThread.project_id}
-                threadId={selectedThread.thread_id}
-                workspace={workspace}
-                tab={drawerTab}
-                workspaceExclusive={workspaceExclusive}
-                checkpoints={checkpointsQuery.data ?? []}
-                capabilities={descriptor?.capabilities}
-                onGenerateCommitMessage={generateCommitMessage}
-                onTabChange={changeDrawerTab}
-                onCommand={runCommand}
+          {drawerBody ? (
+            <>
+              <div
+                className="absolute inset-0 z-20 bg-black/60 backdrop-blur-sm"
+                onClick={toggleDrawer}
+                aria-hidden="true"
               />
-            </Panel>
-          </>
-        ) : null}
-      </Group>
+              <div className="absolute inset-y-0 right-0 z-30 flex w-[85vw] max-w-[420px] flex-col border-l border-border bg-surface shadow-2xl">
+                {drawerBody}
+              </div>
+            </>
+          ) : null}
+          {sidebarOpen ? (
+            <>
+              <div
+                className="absolute inset-0 z-30 bg-black/60 backdrop-blur-sm"
+                onClick={() => setSidebarOpen(false)}
+                aria-hidden="true"
+              />
+              <div className="absolute inset-y-0 left-0 z-40 flex w-[320px] max-w-[86vw] flex-col border-r border-border-strong bg-surface shadow-2xl">
+                {sidebarBody}
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : (
+        <Group
+          orientation="horizontal"
+          className="min-h-0 flex-1"
+          // A group without a measurable extent has no meaningful hit regions,
+          // and its full-width separator hit testing would consume pointer
+          // presses meant for the panes. Enable resizing once it is measured.
+          disabled={!layoutMeasured}
+          elementRef={measureGroup}
+          onLayoutChanged={(layout) => {
+            const sidebar = layout.sidebar;
+            if (typeof sidebar !== "number") {
+              return;
+            }
+            const nextSidebarPercent = Math.round(sidebar * 100) / 100;
+            const stored = client.store.getState().preferences.layout;
+            if (stored?.sidebarPercent === nextSidebarPercent) {
+              return;
+            }
+            client.store.setPreferences({
+              layout: { sidebarPercent: nextSidebarPercent },
+            });
+          }}
+        >
+          {sidebarOpen ? (
+            <>
+              <Panel
+                id="sidebar"
+                minSize="18%"
+                maxSize="40%"
+                defaultSize={`${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`}
+              >
+                {sidebarBody}
+              </Panel>
+              <Separator className="w-px bg-border" />
+            </>
+          ) : null}
+          <Panel
+            id="workspace"
+            minSize="30%"
+            defaultSize={`${DEFAULT_WORKSPACE_PERCENT}%`}
+          >
+            {workspaceBody}
+          </Panel>
+          {drawerBody ? (
+            <>
+              <Separator className="w-px bg-border" />
+              <Panel
+                id="review"
+                minSize="15%"
+                maxSize="60%"
+                defaultSize={`${DEFAULT_DRAWER_PERCENT}%`}
+              >
+                {drawerBody}
+              </Panel>
+            </>
+          ) : null}
+        </Group>
+      )}
+      <Dialog
+        open={approvalsOpen}
+        onOpenChange={(next) => {
+          if (!next) {
+            setApprovalsOpen(false);
+          }
+        }}
+        title="Approval inbox"
+        description="Tool approvals, Quick Action requests and sign-in blockers across every connected host."
+        className="top-0 right-0 left-auto h-full w-[420px] max-w-[92vw] translate-x-0 translate-y-0 rounded-none border-l border-border p-5 overflow-hidden"
+      >
+        <div className="flex h-full flex-col gap-3">
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Close approvals"
+            className="absolute top-4 right-4 z-10"
+            onClick={() => setApprovalsOpen(false)}
+          >
+            Close
+          </Button>
+          <div className="max-h-[calc(100vh-8rem)] overflow-y-auto pr-1">
+            <GlobalApprovalInbox
+              approvals={pendingApprovals}
+              actionApprovals={pendingActionApprovals}
+              authRequiredThreads={authRequiredThreads}
+              onApprove={(item) =>
+                respondToApproval(item, {
+                  outcome: "approved",
+                  modified_input: null,
+                  answer: null,
+                })
+              }
+              onReject={(item) =>
+                respondToApproval(item, {
+                  outcome: "denied",
+                  modified_input: null,
+                  answer: null,
+                })
+              }
+              onAnswer={respondToApproval}
+              onActionApproval={respondToActionApproval}
+              onJump={jumpTo}
+            />
+          </div>
+        </div>
+      </Dialog>
       <HostSettingsDialog
         // Device rows and their pending request belong to one host at a time.
         key={client.hostId}
