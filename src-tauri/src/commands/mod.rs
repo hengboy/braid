@@ -91,6 +91,15 @@ pub fn update_tray_badge(app: AppHandle, count: Option<u32>) -> Result<(), Strin
         .map_err(|error| error.to_string())
 }
 
+/// Apply the status-menu snapshot the workbench publishes.
+///
+/// The tray module owns bounding, signature comparison and the native rebuild, so this command
+/// only forwards the model.
+#[tauri::command]
+pub fn update_tray_menu(app: AppHandle, model: crate::tray::TrayMenuState) -> Result<(), String> {
+    crate::tray::apply_menu(&app, model).map_err(|error| error.to_string())
+}
+
 /// Snapshot the endpoint without requiring any desktop state.
 pub fn endpoint_snapshot(handle: &LocalHostHandle) -> crate::LocalHostEndpoint {
     handle.endpoint()
