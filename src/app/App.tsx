@@ -434,25 +434,6 @@ export function App({ client, manager }: AppProps) {
     return () => query.removeEventListener?.("change", update);
   }, []);
 
-  // Escape dismisses the transient host popover and the narrow sidebar overlay.
-  useEffect(() => {
-    if (!hostsOpen && !(narrow && sidebarOpen)) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") {
-        return;
-      }
-      if (narrow && sidebarOpen) {
-        setSidebarOpen(false);
-      } else if (hostsOpen) {
-        setHostsOpen(false);
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [hostsOpen, narrow, sidebarOpen]);
-
   const selectedProjectId =
     explicitProjectId &&
     projects.some((project) => project.project_id === explicitProjectId)
@@ -962,6 +943,32 @@ export function App({ client, manager }: AppProps) {
     client.store.setPreferences({ drawer: { tab } });
   };
 
+  // Escape dismisses the transient host popover, the narrow sidebar overlay and
+  // the narrow review overlay, outermost surface first. The desktop drawer keeps
+  // its top-bar toggle and is not affected.
+  useEffect(() => {
+    const reviewOverlayOpen = narrow && drawerOpen;
+    if (!hostsOpen && !(narrow && sidebarOpen) && !reviewOverlayOpen) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") {
+        return;
+      }
+      if (narrow && sidebarOpen) {
+        setSidebarOpen(false);
+      } else if (reviewOverlayOpen) {
+        client.store.setPreferences({
+          drawer: { open: false, tab: drawerTab },
+        });
+      } else if (hostsOpen) {
+        setHostsOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [hostsOpen, narrow, sidebarOpen, drawerOpen, drawerTab, client]);
+
   const queuedCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const [threadId, turns] of Object.entries(host?.queuedTurns ?? {})) {
@@ -1294,6 +1301,7 @@ export function App({ client, manager }: AppProps) {
         capabilities={descriptor?.capabilities}
         onGenerateCommitMessage={generateCommitMessage}
         onTabChange={changeDrawerTab}
+        onClose={toggleDrawer}
         onCommand={runCommand}
       />
     ) : null;
@@ -1331,9 +1339,16 @@ export function App({ client, manager }: AppProps) {
             <div className="min-h-0 flex-1">{workspaceBody}</div>
           </div>
           {drawerBody ? (
-            <div className="absolute inset-y-0 right-0 z-30 flex w-[85vw] max-w-[420px] flex-col border-l border-border bg-surface shadow-2xl">
-              {drawerBody}
-            </div>
+            <>
+              <div
+                className="absolute inset-0 z-20 bg-black/60 backdrop-blur-sm"
+                onClick={toggleDrawer}
+                aria-hidden="true"
+              />
+              <div className="absolute inset-y-0 right-0 z-30 flex w-[85vw] max-w-[420px] flex-col border-l border-border bg-surface shadow-2xl">
+                {drawerBody}
+              </div>
+            </>
           ) : null}
           {sidebarOpen ? (
             <>

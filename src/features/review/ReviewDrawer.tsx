@@ -5,6 +5,7 @@ import type {
   HostCapabilities,
   Workspace,
 } from "@braid/protocol-ts";
+import { X } from "lucide-react";
 import { useCallback, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -33,6 +34,8 @@ export type ReviewDrawerProps = {
   checkpoints?: CheckpointRecord[];
   makeSocket?: MakePtySocket;
   onTabChange?: (tab: ReviewTab) => void;
+  /** Closes the whole drawer; when omitted no close control is rendered. */
+  onClose?: () => void;
   onCommand?: (command: Record<string, unknown>) => unknown;
   /** Capabilities of the active host; `supports_pty = false` hides Terminal. */
   capabilities?: HostCapabilities;
@@ -95,6 +98,7 @@ export function ReviewDrawer({
   checkpoints = [],
   makeSocket,
   onTabChange,
+  onClose,
   onCommand,
   capabilities,
   onGenerateCommitMessage,
@@ -209,29 +213,42 @@ export function ReviewDrawer({
           </Button>
         </div>
       ) : null}
-      <div
-        role="tablist"
-        aria-label="Review tabs"
-        className="mx-2 mt-2 flex items-center gap-0.5 rounded-lg bg-surface-muted p-0.5"
-      >
-        {tabs.map((candidate) => (
-          <button
-            key={candidate.id}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === candidate.id}
-            className={cn(
-              "flex-1 rounded-md px-2 py-1 text-xs transition-colors",
-              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
-              activeTab === candidate.id
-                ? "bg-surface-raised font-medium text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            onClick={() => onTabChange?.(candidate.id)}
+      <div className="mx-2 mt-2 flex items-center gap-1">
+        <div
+          role="tablist"
+          aria-label="Review tabs"
+          className="flex min-w-0 flex-1 items-center gap-0.5 rounded-lg bg-surface-muted p-0.5"
+        >
+          {tabs.map((candidate) => (
+            <button
+              key={candidate.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === candidate.id}
+              className={cn(
+                "flex-1 rounded-md px-2 py-1 text-xs whitespace-nowrap transition-colors",
+                "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+                activeTab === candidate.id
+                  ? "bg-surface-raised font-medium text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              onClick={() => onTabChange?.(candidate.id)}
+            >
+              {candidate.label}
+            </button>
+          ))}
+        </div>
+        {onClose ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Close review"
+            className="shrink-0 px-1.5"
+            onClick={onClose}
           >
-            {candidate.label}
-          </button>
-        ))}
+            <X aria-hidden="true" className="size-4" />
+          </Button>
+        ) : null}
       </div>
 
       {activeTab === "diff" ? (
