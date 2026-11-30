@@ -419,5 +419,34 @@ async fn claude_live_plan_and_supervised_flags_are_accepted() {
 #[ignore = "requires BRAID_LIVE_CLI_SMOKE=1 and authenticated local opencode CLI"]
 async fn opencode_live_streaming_and_supervised_approval() {
     require_live_opt_in();
-    run_suite(OpenCodeAdapter::new(), "opencode", "claude-sonnet-4-5").await;
+    let adapter = OpenCodeAdapter::new();
+    let models = adapter
+        .list_models()
+        .await
+        .unwrap_or_else(|e| panic!("opencode list_models failed: {e}"));
+    let model = models
+        .iter()
+        .find(|descriptor| descriptor.model_id == "gateway/deepseek-v4.1-flash")
+        .unwrap_or_else(|| {
+            panic!(
+                "opencode catalog did not report gateway/deepseek-v4.1-flash; ids: {:?}",
+                models
+                    .iter()
+                    .map(|descriptor| descriptor.model_id.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert!(
+        !model.display_name.trim().is_empty(),
+        "opencode deepseek catalog entry has an empty display name"
+    );
+    assert!(
+        !model.reasoning_efforts.is_empty(),
+        "opencode deepseek catalog entry has no variant ids as reasoning efforts"
+    );
+    eprintln!(
+        "[live:opencode] catalog model={} display={} efforts={:?}",
+        model.model_id, model.display_name, model.reasoning_efforts
+    );
+    run_suite(adapter, "opencode", "gateway/deepseek-v4.1-flash").await;
 }
