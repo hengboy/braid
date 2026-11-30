@@ -184,6 +184,7 @@ const GOOD_CANARY_CI = [
   "      - run: node scripts/check-registry.js",
   "      - run: node scripts/check-suite.js",
   "      - run: node --test checks/tests",
+  "      - run: pnpm build",
   "      - run: cargo test --locked",
   "",
 ].join("\n");
@@ -883,6 +884,7 @@ test("canary CI workflow validates triggers, no bypasses, no pnpm verify, and al
   );
 
   const requiredSnippets = [
+    ["pnpm build", "pnpm build"],
     ["cargo test --locked", "cargo test"],
     ["pnpm exec biome check .", "biome"],
     ["node scripts/check-registry.js", "check-registry.js"],
@@ -902,6 +904,73 @@ test("canary CI workflow validates triggers, no bypasses, no pnpm verify, and al
       `canary missing direct command ${label}`,
     );
   }
+});
+
+test("canary CI workflow must build the web client before cargo test", () => {
+  const missingBuild = fullValidInput();
+  missingBuild.canaryCiText = GOOD_CANARY_CI.replace(
+    "      - run: pnpm build\n",
+    "",
+  );
+  hasError(
+    expectErrors(missingBuild),
+    (error) =>
+      error.field === "canary_ci" && error.message.includes("pnpm build"),
+    "canary missing pnpm build",
+  );
+
+  const misordered = fullValidInput();
+  misordered.canaryCiText = GOOD_CANARY_CI.replace(
+    "      - run: pnpm build\n      - run: cargo test --locked\n",
+    "      - run: cargo test --locked\n      - run: pnpm build\n",
+  );
+  hasError(
+    expectErrors(misordered),
+    (error) =>
+      error.field === "canary_ci" &&
+      error.message.includes("build the web client before"),
+    "canary builds the web client after cargo test",
+  );
+});
+
+test("build-frontend must run before test-rust", () => {
+  const ordered = validRegistry();
+  ordered.checks.push(
+    commandCheck("build-frontend", {
+      tier: "full",
+      command: ["pnpm", "build"],
+    }),
+    commandCheck("test-rust", {
+      tier: "full",
+      command: ["cargo", "test", "--locked"],
+    }),
+  );
+  expectValid({
+    registry: ordered,
+    fixtureIds: ["rule-with-fixture"],
+    ciText: GOOD_CI,
+  });
+
+  const misordered = validRegistry();
+  misordered.checks.push(
+    commandCheck("test-rust", {
+      tier: "full",
+      command: ["cargo", "test", "--locked"],
+    }),
+    commandCheck("build-frontend", {
+      tier: "full",
+      command: ["pnpm", "build"],
+    }),
+  );
+  hasError(
+    expectErrors({
+      registry: misordered,
+      fixtureIds: ["rule-with-fixture"],
+      ciText: GOOD_CI,
+    }),
+    (error) => error.id === "test-rust" && error.field === "order",
+    "test-rust before build-frontend",
+  );
 });
 
 test("CLI exits 0 when all wiring files exist and 1 when required files or executable bits are missing", () => {

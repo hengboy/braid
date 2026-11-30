@@ -149,7 +149,7 @@ async fn embedded_dist_serves_spa_without_a_dist_directory() {
     assert_eq!(
         root.status(),
         StatusCode::OK,
-        "the embedded SPA index must be served at / without --web-dist"
+        "the embedded SPA index must be served at / without --web-dist; build the client with `pnpm build` before `cargo test`"
     );
     assert!(
         content_type(&root).contains("text/html"),
