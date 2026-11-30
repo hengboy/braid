@@ -1068,9 +1068,9 @@ async fn non_default_model_is_forwarded_verbatim() {
 #[tokio::test]
 async fn list_models_returns_non_empty_valid_descriptors() {
     let dir = temp_dir("models");
-    let adapter = adapter(&dir.join("models.log"));
+    let catalog_adapter = adapter(&dir.join("models.log"));
 
-    let models = adapter
+    let models = catalog_adapter
         .list_models()
         .await
         .expect("list_models should succeed");
@@ -1092,6 +1092,47 @@ async fn list_models_returns_non_empty_valid_descriptors() {
             model.model_id
         );
     }
+
+    let luna = models
+        .iter()
+        .find(|model| model.model_id == "gpt-6-luna")
+        .unwrap_or_else(|| panic!("real catalog must contain gpt-6-luna: {models:?}"));
+    assert_eq!(
+        luna.display_name, "GPT-6-Luna",
+        "gpt-6-luna display name must come from the real catalog: {luna:?}"
+    );
+    assert_eq!(
+        luna.default_reasoning_effort.as_deref(),
+        Some("medium"),
+        "gpt-6-luna default effort must come from the real catalog: {luna:?}"
+    );
+    assert_eq!(
+        luna.reasoning_efforts
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["low", "medium", "high"],
+        "gpt-6-luna efforts must come from the real catalog: {luna:?}"
+    );
+    assert!(
+        !models.iter().any(|model| model.model_id == "gpt-hidden"),
+        "hidden models must be excluded from the catalog: {models:?}"
+    );
+
+    let fallback_adapter =
+        adapter(&dir.join("fallback-models.log")).with_env("FAKE_CODEX_NO_MODEL_CATALOG", "1");
+    let fallback = fallback_adapter
+        .list_models()
+        .await
+        .expect("fallback list_models should succeed");
+    assert!(
+        !fallback.is_empty(),
+        "fallback list must not be empty when the CLI has no catalog"
+    );
+    assert!(
+        fallback.iter().any(|model| model.model_id == "gpt-5-codex"),
+        "fallback list must retain gpt-5-codex: {fallback:?}"
+    );
 }
 
 #[cfg(unix)]

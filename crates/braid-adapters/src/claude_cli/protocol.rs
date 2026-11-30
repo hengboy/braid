@@ -6,6 +6,10 @@
 use braid_core::ports::{AdapterError, ResolvedAttachment};
 use braid_protocol::domain::TurnUsage;
 use serde_json::{Value, json};
+use tokio::io::BufReader;
+use tokio::process::ChildStdout;
+
+use crate::process;
 
 /// Whether an attachment media type can be inlined as an Anthropic base64 image block.
 pub(crate) fn is_inline_image(mime_type: &str) -> bool {
@@ -85,6 +89,52 @@ pub(crate) fn control_response(request_id: &str, allow: bool, answer: Option<&st
         response["response"]["response"]["message"] = Value::String(answer.to_owned());
     }
     response
+}
+
+/// Builds a `control_request` frame for the CLI's control channel.
+pub(crate) fn control_request(request_id: &str, request: Value) -> Value {
+    json!({ "type": "control_request", "request_id": request_id, "request": request })
+}
+
+/// Waits for the `control_response` matching `request_id` and returns its payload.
+///
+/// The CLI wraps every answer as `{ "type": "control_response", "response": { "request_id": ...,
+/// "response": <payload> } }`; unrelated frames on the same stream are skipped.
+pub(crate) async fn await_control_response(
+    reader: &mut BufReader<ChildStdout>,
+    request_id: &str,
+) -> Result<Value, AdapterError> {
+    loop {
+        let Some(line) = process::read_line(reader)
+            .await
+            .map_err(|error| AdapterError::Io(error.to_string()))?
+        else {
+            return Err(AdapterError::Io(
+                "claude closed stdout during the control exchange".to_owned(),
+            ));
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if frame.get("type").and_then(Value::as_str) != Some("control_response") {
+            continue;
+        }
+        let Some(response) = frame.get("response") else {
+            continue;
+        };
+        if response.get("request_id").and_then(Value::as_str) != Some(request_id) {
+            continue;
+        }
+        if response.get("subtype").and_then(Value::as_str) == Some("error") {
+            return Err(AdapterError::Protocol(
+                "claude rejected the control request".to_owned(),
+            ));
+        }
+        return Ok(response.get("response").cloned().unwrap_or(Value::Null));
+    }
 }
 
 /// Extracts a command string from a tool input object.

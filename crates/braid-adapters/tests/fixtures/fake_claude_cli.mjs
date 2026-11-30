@@ -102,6 +102,49 @@ process.on("SIGINT", shutdown);
 
 let firstUserSeen = false;
 let resolveControl = null;
+let selectedModel = "claude-sonnet-5-5";
+
+const MODEL_ROWS = [
+  {
+    value: "default",
+    resolvedModel: "claude-sonnet-5-5",
+    displayName: "Default (recommended)",
+    description: "Default Claude model",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high"],
+  },
+  {
+    value: "opus",
+    resolvedModel: "claude-sonnet-5-5",
+    displayName: "Opus",
+    description: "Opus alias",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high"],
+  },
+  {
+    value: "sonnet",
+    resolvedModel: "claude-sonnet-5-5",
+    displayName: "Sonnet",
+    description: "Sonnet alias",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high"],
+  },
+  {
+    value: "haiku",
+    resolvedModel: "claude-haiku-5-5",
+    displayName: "Haiku",
+    description: "Haiku alias",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium"],
+  },
+];
+
+function controlSuccess(requestId, response) {
+  emit({
+    type: "control_response",
+    response: { subtype: "success", request_id: requestId, response },
+  });
+}
 
 async function runFirstTurn() {
   emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
@@ -260,6 +303,30 @@ lines.on("line", (line) => {
     frame = JSON.parse(line);
   } catch {
     return;
+  }
+
+  // Model catalog control requests are served independently of the turn stream so the adapter
+  // can discover models before any user turn starts.
+  if (frame?.type === "control_request") {
+    const subtype = frame?.request?.subtype;
+    const requestId = frame.request_id;
+    if (subtype === "list_models") {
+      controlSuccess(requestId, {
+        models: process.env.FAKE_CLAUDE_EMPTY_MODELS === "1" ? [] : MODEL_ROWS,
+      });
+      return;
+    }
+    if (subtype === "set_model") {
+      const value = frame.request.model ?? frame.request.value;
+      selectedModel = value === "haiku" ? "claude-haiku-5-5" : "claude-sonnet-5-5";
+      controlSuccess(requestId, { model: selectedModel });
+      return;
+    }
+    if (subtype === "get_settings") {
+      const effort = selectedModel === "claude-haiku-5-5" ? "medium" : "high";
+      controlSuccess(requestId, { applied: { model: selectedModel, effort } });
+      return;
+    }
   }
 
   if (frame?.type === "user") {

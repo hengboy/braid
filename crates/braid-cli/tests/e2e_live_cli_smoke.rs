@@ -21,7 +21,7 @@ use tokio::time::{sleep, timeout};
 
 const TURN_DEADLINE: Duration = Duration::from_secs(180);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(15);
-const CODEX_MODEL: &str = "gpt-5.6-luna";
+const CODEX_MODEL: &str = "gpt-6-luna";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 
 fn require_live_opt_in() {
@@ -806,7 +806,45 @@ async fn live_end_to_end_codex_and_claude() {
         .to_owned();
     eprintln!("[e2e] paired host={host_id} origin={origin}");
 
+    let providers = hello["host"]["available_providers"]
+        .as_array()
+        .expect("session.hello provider summaries");
+    let default_effort_for = |provider_id: &str, model_id: &str| -> String {
+        let provider = providers
+            .iter()
+            .find(|entry| entry["provider_id"].as_str() == Some(provider_id))
+            .unwrap_or_else(|| panic!("session.hello omitted {provider_id}: {providers:?}"));
+        let model = provider["models"]
+            .as_array()
+            .and_then(|models| {
+                models
+                    .iter()
+                    .find(|entry| entry["model_id"].as_str() == Some(model_id))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "session.hello {provider_id} omitted {model_id}: {:?}",
+                    provider["models"]
+                )
+            });
+        assert_eq!(
+            model["default_reasoning_effort"].as_str(),
+            Some("medium"),
+            "session.hello {provider_id} {model_id} default effort: {model}"
+        );
+        assert!(
+            model["reasoning_efforts"]
+                .as_array()
+                .is_some_and(|efforts| efforts
+                    .iter()
+                    .any(|effort| effort.as_str() == Some("medium"))),
+            "session.hello {provider_id} {model_id} must support medium: {model}"
+        );
+        "medium".to_owned()
+    };
+
     for (provider, model) in [("codex", CODEX_MODEL), ("claude", CLAUDE_MODEL)] {
+        let effort = default_effort_for(provider, model);
         let thread = rpc
             .request(
                 "thread_create",
@@ -815,7 +853,7 @@ async fn live_end_to_end_codex_and_claude() {
                     "title": format!("Live {provider}"),
                     "provider": provider,
                     "model": model,
-                    "reasoning_effort": null,
+                    "reasoning_effort": effort.clone(),
                     "permission_mode": "supervised",
                     "interaction_mode": "normal",
                 }),
@@ -943,7 +981,7 @@ async fn live_end_to_end_codex_and_claude() {
                     "title": format!("Live {provider} cancel"),
                     "provider": provider,
                     "model": model,
-                    "reasoning_effort": null,
+                    "reasoning_effort": effort,
                     "permission_mode": "supervised",
                     "interaction_mode": "normal",
                 }),
