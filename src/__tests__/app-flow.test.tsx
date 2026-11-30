@@ -1740,6 +1740,8 @@ async function importWorkbench(h: BootstrapHarness): Promise<void> {
       openInExternalEditor: vi.fn(async () => undefined),
       windowControl: vi.fn(async () => undefined),
       updateTrayBadge: vi.fn(async () => undefined),
+      updateTrayMenu: vi.fn(async () => undefined),
+      onTrayAction: vi.fn(async () => () => undefined),
     })),
   }));
   vi.doMock("@braid/client-runtime", async (importOriginal) => {
