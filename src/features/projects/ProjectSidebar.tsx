@@ -20,8 +20,6 @@ export type ProjectSidebarProps = {
   projects: Project[];
   onSelectProject?: (projectId: string) => void;
   onCreateProject: (request: CreateProjectRequest) => Promise<void>;
-  /** Persists the project's isolated-worktree default on the host. */
-  onToggleAutoWorktree?: (projectId: string, enabled: boolean) => void;
   mode: PlatformMode;
   /** Host the sidebar is acting on; an omitted kind is treated as local. */
   hostKind?: HostKind;
@@ -64,7 +62,6 @@ export function ProjectSidebar({
   projects,
   onSelectProject,
   onCreateProject,
-  onToggleAutoWorktree,
   mode,
   hostKind,
   capabilities,
@@ -248,7 +245,6 @@ export function ProjectSidebar({
           onSelectProject={onSelectProject}
           onSelectThread={onSelectThread}
           onNewThread={onNewThread}
-          onToggleAutoWorktree={onToggleAutoWorktree}
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={onToggleProjectCollapsed}
           hideHeading

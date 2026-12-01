@@ -754,6 +754,63 @@ describe("Braid workbench app flow", () => {
     expect(within(sidebar).queryByText("claude")).not.toBeInTheDocument();
   });
 
+  it("removes workspace mode, sidebar approvals, host switch and the workspace strip in browser mode", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+
+    expect(document.getElementById("sidebar-workspace-mode")).toBeNull();
+    expect(
+      within(sidebar).queryByRole("checkbox", { name: /auto worktree/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(sidebar).queryByRole("button", { name: /approvals/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(sidebar).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: /settings/i }),
+    ).toBeInTheDocument();
+
+    const hide = within(sidebar).getByRole("button", { name: "Hide sidebar" });
+    const strip = hide.parentElement as HTMLElement;
+    expect(within(strip).queryByText("Workspace")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({ workspace_mode: "auto" }),
+      ]),
+    );
+  });
+
+  it("keeps the browser host capsule a static readiness display", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const header = sidebar.querySelector("header") as HTMLElement | null;
+    expect(header).not.toBeNull();
+    expect(within(header!).getByText("Local Host")).toBeInTheDocument();
+    expect(within(header!).getByText("Ready")).toBeInTheDocument();
+    expect(within(header!).queryByRole("button")).not.toBeInTheDocument();
+    expect(header!.querySelector(".lucide-chevron-down")).toBeNull();
+    expect(
+      within(sidebar).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
+  });
+
   it("renders one grouped sidebar beside the workspace", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
@@ -861,10 +918,10 @@ describe("Braid workbench app flow", () => {
     expect(otherRow).toHaveTextContent("1");
     expect(braidRow).toHaveAttribute("aria-current", "true");
     expect(
-      within(sidebar).getByRole("checkbox", {
-        name: "Auto worktree for braid",
+      within(sidebar).queryByRole("checkbox", {
+        name: /auto worktree/i,
       }),
-    ).toBeInTheDocument();
+    ).not.toBeInTheDocument();
 
     // Every project starts expanded, so both groups contribute cards.
     let cards = sidebar.querySelectorAll("[data-thread-card]");
@@ -891,15 +948,12 @@ describe("Braid workbench app flow", () => {
     expect(within(sidebar).getByText("Alpha one")).toBeInTheDocument();
     expect(within(sidebar).getByText("Beta one")).toBeInTheDocument();
 
-    // Settings precedes the host footer in DOM order.
+    // The footer keeps Settings and no host-switch control.
     const settings = within(sidebar).getByRole("button", { name: /settings/i });
-    const hostTrigger = within(sidebar).getByRole("button", {
-      name: /switch host:/i,
-    });
+    expect(settings).toBeInTheDocument();
     expect(
-      settings.compareDocumentPosition(hostTrigger) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+      within(sidebar).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("lets one project collapse without changing selection and expands on a second click", async () => {
@@ -3103,7 +3157,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     const h = createSwitchHarness({ "host-a": clientA, "host-b": clientB });
     renderSwitching(h);
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
     await screen.findByRole("button", { name: "braid", hidden: true });
     fireEvent.click(
       await screen.findByRole("button", {
@@ -3133,8 +3187,9 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
 
     h.select("host-b");
 
+    const currentDialog = screen.getByRole("dialog");
     expect(
-      screen.getByRole("region", { name: /approval inbox/i }),
+      within(currentDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("region", {
@@ -3181,7 +3236,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     });
     renderSwitching(h);
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
     fireEvent.click(
       screen.getByRole("button", { name: "Cancel", hidden: true }),
     );
@@ -3198,8 +3253,9 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
 
     h.select("host-b");
 
+    const currentDialog = screen.getByRole("dialog");
     expect(
-      screen.getByRole("region", { name: /approval inbox/i }),
+      within(currentDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();
     expect(screen.queryByLabelText("Thread title")).not.toBeInTheDocument();
     expect(

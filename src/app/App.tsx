@@ -42,7 +42,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Inbox, PanelLeft, Plus, Settings } from "lucide-react";
+import { PanelLeft, Plus, Settings } from "lucide-react";
 import {
   useEffect,
   useMemo,
@@ -52,7 +52,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
-import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { HostHeader } from "../features/host-status/HostHeader";
@@ -72,7 +71,6 @@ import { PairDialog } from "../features/pairing/PairDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
-import type { NewThreadWorkspaceMode } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import type {
   TrayAction,
@@ -429,8 +427,6 @@ export function App({ client, manager }: AppProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hostsOpen, setHostsOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [workspaceMode, setWorkspaceMode] =
-    useState<NewThreadWorkspaceMode>("auto");
   const [narrow, setNarrow] = useState(
     () =>
       typeof window !== "undefined" &&
@@ -442,6 +438,9 @@ export function App({ client, manager }: AppProps) {
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<
     Record<string, boolean>
   >({});
+  // The header capsule and the panel beneath it; a pointer press outside one
+  // of them dismisses the popover.
+  const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
 
   /** Expands a project group so a target conversation becomes visible. */
   const revealProject = (projectId: string) => {
@@ -964,25 +963,23 @@ export function App({ client, manager }: AppProps) {
     ]);
   };
 
-  const toggleAutoWorktree = (projectId: string, enabled: boolean) => {
+  const toggleAutoWorktree = async (
+    projectId: string,
+    enabled: boolean,
+  ): Promise<void> => {
     const update = client.http.updateProject?.bind(client.http);
     if (!update) {
-      return;
+      throw new Error("project updates are unavailable");
     }
-    void update(projectId, { auto_worktree: enabled })
-      .then((updated) => {
-        const current =
-          client.store.getState().hosts[client.hostId]?.projects ?? [];
-        client.store.setProjects(
-          client.hostId,
-          current.map((project) =>
-            project.project_id === projectId ? updated : project,
-          ),
-        );
-      })
-      .catch(() => {
-        // The failure is reported by the host; the checkbox keeps its value.
-      });
+    const updated = await update(projectId, { auto_worktree: enabled });
+    const current =
+      client.store.getState().hosts[client.hostId]?.projects ?? [];
+    client.store.setProjects(
+      client.hostId,
+      current.map((project) =>
+        project.project_id === projectId ? updated : project,
+      ),
+    );
   };
 
   const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
@@ -1122,6 +1119,22 @@ export function App({ client, manager }: AppProps) {
   const changeDrawerTab = (tab: string) => {
     client.store.setPreferences({ drawer: { tab } });
   };
+
+  // A pointer press outside the capsule and its panel dismisses the popover.
+  useEffect(() => {
+    if (!hostsOpen) {
+      return;
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && hostSwitcherRef.current?.contains(target)) {
+        return;
+      }
+      setHostsOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [hostsOpen]);
 
   // Escape dismisses the transient host popover, the narrow sidebar overlay and
   // the narrow review overlay, outermost surface first. The desktop drawer keeps
@@ -1427,19 +1440,12 @@ export function App({ client, manager }: AppProps) {
 
   const desktopHosts = platformMode === "tauri" && manager ? manager : null;
 
-  const footerHostName = descriptor?.display_name ?? client.hostId;
-  const footerHostKind =
-    descriptor?.kind === "local_embedded" ? "Local host" : "Remote host";
-
   const sidebarBody = (
     <aside
       aria-label="Projects"
       className="flex h-full min-h-0 flex-col overflow-hidden bg-surface"
     >
-      <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1 min-[901px]:hidden">
-        <span className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
-          Workspace
-        </span>
+      <div className="flex items-center justify-end border-b border-border px-3 py-1 min-[901px]:hidden">
         <Button
           size="sm"
           variant="ghost"
@@ -1449,59 +1455,48 @@ export function App({ client, manager }: AppProps) {
           Hide sidebar
         </Button>
       </div>
-      <div className="shrink-0">
-        <HostHeader descriptor={descriptor} />
+      <div className="relative shrink-0" ref={hostSwitcherRef}>
+        <HostHeader
+          descriptor={descriptor}
+          interactive={desktopHosts !== null}
+          open={hostsOpen}
+          pendingApprovals={totalPendingApprovals}
+          onToggleHosts={() => setHostsOpen((open) => !open)}
+        />
+        {desktopHosts ? (
+          <div
+            hidden={!hostsOpen}
+            className="absolute inset-x-2 top-full z-30 mt-1 max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl"
+          >
+            <HostSwitcher
+              hosts={managedHosts}
+              activeHostId={desktopHosts.activeHostId?.() ?? client.hostId}
+              onSelect={(hostId) => {
+                desktopHosts.selectHost?.(hostId);
+                setHostsOpen(false);
+              }}
+              onAdd={() => setHostDialog({ mode: "create" })}
+              onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
+              onToggle={toggleHost}
+              onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
+              totalPendingApprovals={totalPendingApprovals}
+              onOpenApprovals={() => {
+                setHostsOpen(false);
+                setApprovalsOpen(true);
+              }}
+            />
+          </div>
+        ) : null}
       </div>
       <div className="flex shrink-0 flex-col gap-1.5 px-3 pb-2">
         <Button
           variant="secondary"
           className="w-full justify-center gap-1.5 shadow-sm"
           disabled={!selectedProjectId}
-          onClick={() => void newThread(workspaceMode)}
+          onClick={() => void newThread("auto")}
         >
           <Plus aria-hidden="true" className="size-4" />
           New Thread
-        </Button>
-        <div className="relative flex items-center">
-          <label className="sr-only" htmlFor="sidebar-workspace-mode">
-            Workspace mode
-          </label>
-          <select
-            id="sidebar-workspace-mode"
-            aria-label="Workspace mode"
-            className="h-7 w-full appearance-none rounded-md border border-transparent bg-transparent pr-6 pl-2 text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-            value={workspaceMode}
-            onChange={(event) =>
-              setWorkspaceMode(event.target.value as NewThreadWorkspaceMode)
-            }
-          >
-            <option value="auto">Workspace: Auto (project policy)</option>
-            <option value="worktree">Workspace: Isolated worktree</option>
-            <option value="main">Workspace: Main checkout</option>
-          </select>
-          <ChevronDown
-            aria-hidden="true"
-            className="pointer-events-none absolute right-2 size-3 text-muted-foreground"
-          />
-        </div>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="w-full justify-start"
-          aria-label={
-            totalPendingApprovals > 0
-              ? `Approvals, ${totalPendingApprovals} pending`
-              : "Approvals"
-          }
-          onClick={() => setApprovalsOpen((open) => !open)}
-        >
-          <Inbox aria-hidden="true" className="size-3.5" />
-          <span>Approvals</span>
-          {totalPendingApprovals > 0 ? (
-            <Badge tone="info" aria-hidden="true">
-              {totalPendingApprovals}
-            </Badge>
-          ) : null}
         </Button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
@@ -1522,14 +1517,13 @@ export function App({ client, manager }: AppProps) {
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={toggleProjectCollapsed}
           onCreateProject={createProject}
-          onToggleAutoWorktree={toggleAutoWorktree}
           mode={platformMode}
           hostKind={descriptor?.kind}
           capabilities={descriptor?.capabilities}
           remoteFs={remoteFs}
         />
       </div>
-      <div className="relative shrink-0 border-t border-border px-2 py-2">
+      <div className="shrink-0 border-t border-border px-2 py-2">
         <Button
           size="sm"
           variant="ghost"
@@ -1540,53 +1534,6 @@ export function App({ client, manager }: AppProps) {
           <Settings aria-hidden="true" className="size-3.5" />
           <span>Settings</span>
         </Button>
-        <button
-          type="button"
-          aria-label={`Switch host: ${footerHostName}`}
-          aria-haspopup={desktopHosts ? "dialog" : undefined}
-          aria-expanded={desktopHosts ? hostsOpen : undefined}
-          disabled={!desktopHosts}
-          onClick={() => setHostsOpen((open) => !open)}
-          className="mt-0.5 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:hover:bg-transparent"
-        >
-          <span
-            aria-hidden="true"
-            className="flex size-6 shrink-0 items-center justify-center rounded-full bg-surface-muted text-xs font-semibold text-foreground uppercase"
-          >
-            {footerHostName.slice(0, 1)}
-          </span>
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate text-xs font-medium text-foreground">
-              {footerHostName}
-            </span>
-            <span className="truncate text-[0.65rem] text-muted-foreground">
-              {footerHostKind}
-            </span>
-          </span>
-          <ChevronDown
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-muted-foreground"
-          />
-        </button>
-        {desktopHosts ? (
-          <div
-            hidden={!hostsOpen}
-            className="absolute inset-x-2 bottom-full z-30 max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl"
-          >
-            <HostSwitcher
-              hosts={managedHosts}
-              activeHostId={desktopHosts.activeHostId?.() ?? client.hostId}
-              onSelect={(hostId) => {
-                desktopHosts.selectHost?.(hostId);
-                setHostsOpen(false);
-              }}
-              onAdd={() => setHostDialog({ mode: "create" })}
-              onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
-              onToggle={toggleHost}
-              onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
-            />
-          </div>
-        ) : null}
       </div>
     </aside>
   );
@@ -1850,6 +1797,8 @@ export function App({ client, manager }: AppProps) {
         loadTokens={deviceSettings.loadTokens}
         onRevoke={deviceSettings.revokeToken}
         downloadDiagnostics={deviceSettings.downloadDiagnostics}
+        projects={knownProjects}
+        onToggleAutoWorktree={toggleAutoWorktree}
         onClose={() => setSettingsOpen(false)}
       />
       {hostDialog ? (

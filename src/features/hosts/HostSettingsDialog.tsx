@@ -1,5 +1,6 @@
-import type { AuthTokenInfo } from "@braid/protocol-ts";
+import type { AuthTokenInfo, Project } from "@braid/protocol-ts";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 
@@ -18,6 +19,13 @@ export type HostSettingsDialogProps = {
   onClose?: () => void;
   /** Active host; switching it drops the previous host's devices and errors. */
   hostId?: string;
+  /** Projects of the active host whose auto-worktree policy can be edited. */
+  projects?: Project[];
+  /** Persists one project's isolated-worktree default. */
+  onToggleAutoWorktree?: (
+    projectId: string,
+    enabled: boolean,
+  ) => Promise<void> | void;
 };
 
 /** Human-readable text for a failed device or diagnostics request. */
@@ -71,6 +79,8 @@ export function HostSettingsDialog({
   onExportDiagnostics,
   onClose,
   hostId,
+  projects = [],
+  onToggleAutoWorktree,
 }: HostSettingsDialogProps) {
   const [loaded, setLoaded] = useState<AuthTokenInfo[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -79,6 +89,12 @@ export function HostSettingsDialog({
   const [exportError, setExportError] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [updatingProjects, setUpdatingProjects] = useState<
+    Record<string, true>
+  >({});
+  const [projectErrors, setProjectErrors] = useState<Record<string, string>>(
+    {},
+  );
   // Each request carries a sequence number; only the newest one may write, so
   // an answer for a superseded host or a closed dialog is discarded.
   const sequence = useRef(0);
@@ -114,12 +130,14 @@ export function HostSettingsDialog({
   }, []);
 
   useEffect(() => {
-    // A different host owns a different device list and different failures.
+    // A different host owns a different device list, project list and failures.
     sequence.current += 1;
     setLoaded(null);
     setLoadError(null);
     setRevokeError(null);
     setExportError(null);
+    setUpdatingProjects({});
+    setProjectErrors({});
   }, [hostId]);
 
   useEffect(() => {
@@ -170,6 +188,38 @@ export function HostSettingsDialog({
     }
   };
 
+  /**
+   * Persists one project's auto-worktree policy. Only the toggled project is
+   * marked pending, and a rejection stays inside that project's own card.
+   */
+  const toggleProject = async (project: Project, enabled: boolean) => {
+    const toggle = onToggleAutoWorktree;
+    if (!toggle) {
+      return;
+    }
+    const projectId = project.project_id;
+    setProjectErrors((current) => {
+      const next = { ...current };
+      delete next[projectId];
+      return next;
+    });
+    setUpdatingProjects((current) => ({ ...current, [projectId]: true }));
+    try {
+      await toggle(projectId, enabled);
+    } catch (error) {
+      setProjectErrors((current) => ({
+        ...current,
+        [projectId]: describeError(error),
+      }));
+    } finally {
+      setUpdatingProjects((current) => {
+        const next = { ...current };
+        delete next[projectId];
+        return next;
+      });
+    }
+  };
+
   const devices = loaded ?? tokens ?? [];
   const activeDevices = devices.filter((token) => token.revoked_at === null);
   const revokedDevices = devices.filter((token) => token.revoked_at !== null);
@@ -215,10 +265,73 @@ export function HostSettingsDialog({
         }
       }}
       title="Settings"
-      description="Paired devices and host diagnostics."
+      description="Projects, paired devices and host diagnostics."
       className="w-[640px] max-w-[92vw] max-h-[85vh] overflow-y-auto"
     >
       <div className="flex flex-col gap-4">
+        <section className="flex flex-col gap-2">
+          <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+            Projects
+          </h3>
+          {projects.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              No projects registered on this host.
+            </p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {projects.map((project) => {
+                const projectId = project.project_id;
+                return (
+                  <li
+                    key={projectId}
+                    className="flex flex-col gap-1 rounded-md border border-border p-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 flex-col">
+                        <span className="truncate text-sm font-medium text-foreground">
+                          {project.name}
+                        </span>
+                        <span
+                          className="truncate text-xs text-muted-foreground"
+                          title={project.root_path}
+                        >
+                          {project.root_path}
+                        </span>
+                      </div>
+                      <Badge tone="neutral">{project.default_branch}</Badge>
+                    </div>
+                    <label
+                      className="flex items-center gap-1.5 text-xs text-muted-foreground"
+                      htmlFor={`project-auto-worktree-${projectId}`}
+                    >
+                      <input
+                        type="checkbox"
+                        id={`project-auto-worktree-${projectId}`}
+                        aria-label={`Auto worktree for ${project.name}`}
+                        className="size-4 shrink-0 accent-accent"
+                        checked={project.auto_worktree === true}
+                        disabled={projectId in updatingProjects}
+                        onChange={(event) =>
+                          void toggleProject(project, event.target.checked)
+                        }
+                      />
+                      <span>Auto worktree</span>
+                    </label>
+                    <p className="text-[0.65rem] text-muted-foreground">
+                      Automatically create an isolated Git worktree for new
+                      threads
+                    </p>
+                    {projectErrors[projectId] ? (
+                      <p className="text-xs text-danger" role="alert">
+                        {projectErrors[projectId]}
+                      </p>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
         <section className="flex flex-col gap-2">
           <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
             Devices

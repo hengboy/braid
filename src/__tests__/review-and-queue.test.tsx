@@ -642,6 +642,7 @@ describe("review workbench, queue and attachments", () => {
     seed(client);
 
     renderApp(client);
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
     const toggle = await screen.findByRole("checkbox", {
       name: /auto worktree/i,
     });

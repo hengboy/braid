@@ -1,7 +1,6 @@
 import type { Project, Thread } from "@braid/protocol-ts";
 import { ChevronDown, ChevronRight, Folder } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Checkbox } from "@/components/ui/checkbox";
 import { cn } from "@/lib/utils";
 
 /** How a new thread selects its checkout. */
@@ -19,8 +18,6 @@ export type ThreadListColumnProps = {
   onSelectProject?: (projectId: string) => void;
   onSelectThread?: (threadId: string, projectId: string) => void;
   onNewThread?: (mode: NewThreadWorkspaceMode) => void;
-  /** Persists the project's isolated-worktree default. */
-  onToggleAutoWorktree?: (projectId: string, enabled: boolean) => void;
   /** Collapsed project ids; an absent id renders expanded. */
   collapsedProjectIds?: Record<string, boolean>;
   /** Persists one project's collapsed state. */
@@ -107,7 +104,6 @@ export function ThreadListColumn({
   selectedThreadId,
   onSelectProject,
   onSelectThread,
-  onToggleAutoWorktree,
   collapsedProjectIds,
   onToggleProjectCollapsed,
   hideHeading = false,
@@ -221,22 +217,6 @@ export function ThreadListColumn({
                 </button>
                 {collapsed ? null : (
                   <div className="mt-1 mb-1 ml-4 flex flex-col gap-1 border-l border-border pl-2">
-                    {selected ? (
-                      <label
-                        className="flex items-center gap-1.5 px-1 py-0.5 text-xs text-muted-foreground"
-                        htmlFor={`auto-worktree-${project.project_id}`}
-                      >
-                        <Checkbox
-                          id={`auto-worktree-${project.project_id}`}
-                          aria-label={`Auto worktree for ${project.name}`}
-                          checked={project.auto_worktree === true}
-                          onCheckedChange={(checked) =>
-                            onToggleAutoWorktree?.(project.project_id, checked)
-                          }
-                        />
-                        <span className="truncate">Auto worktree</span>
-                      </label>
-                    ) : null}
                     {projectThreads.length === 0 ? (
                       <p className="px-1 text-xs text-muted-foreground">
                         No conversations yet.

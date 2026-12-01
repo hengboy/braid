@@ -483,7 +483,13 @@ describe("multi-host and phase 3 workbench", () => {
       </AppProviders>,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /switch host:/i }),
+    );
+    const switcher = screen.getByTestId("host-switcher");
+    fireEvent.click(
+      await within(switcher).findByRole("button", { name: /approvals/i }),
+    );
     expect(await screen.findByText(/remote-1/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /approve/i }));
@@ -984,8 +990,8 @@ describe("remote filesystem browsing and capability degradation", () => {
     expect(document.querySelector('[data-project-id="proj-1"]')).not.toBeNull();
     expect(document.querySelectorAll("[data-thread-card]")).toHaveLength(1);
     expect(
-      screen.getByRole("checkbox", { name: /auto worktree/i }),
-    ).toBeInTheDocument();
+      screen.queryByRole("checkbox", { name: /auto worktree/i }),
+    ).not.toBeInTheDocument();
     grouped.unmount();
   });
 
@@ -1566,7 +1572,13 @@ describe("real App workbench wiring", () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /switch host:/i }),
+    );
+    const switcher = screen.getByTestId("host-switcher");
+    fireEvent.click(
+      await within(switcher).findByRole("button", { name: /approvals/i }),
+    );
     fireEvent.click(
       await screen.findByRole("button", {
         name: /jump approval-jump/i,
@@ -1593,7 +1605,13 @@ describe("real App workbench wiring", () => {
       within(sidebar).queryByText("Approval thread"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /switch host:/i }),
+    );
+    const switcher = screen.getByTestId("host-switcher");
+    fireEvent.click(
+      await within(switcher).findByRole("button", { name: /approvals/i }),
+    );
     fireEvent.click(
       await screen.findByRole("button", { name: /jump approval-jump/i }),
     );
@@ -1607,16 +1625,22 @@ describe("real App workbench wiring", () => {
     expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
   });
 
-  it("host switcher opens from the sidebar host row and stays mounted", async () => {
+  it("host capsule opens the mounted switcher and closes on escape or outside pointer", async () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
 
     const switcher = screen.getByTestId("host-switcher");
     expect(switcher.closest("[hidden]")).not.toBeNull();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Switch host: Local Workstation" }),
-    );
+    const capsule = screen.getByRole("button", {
+      name: "Switch host: Local Workstation",
+    });
+    expect(capsule).toHaveAttribute("aria-haspopup", "dialog");
+    expect(capsule).toHaveAttribute("aria-expanded", "false");
+    expect(capsule).toHaveTextContent("1");
+
+    fireEvent.click(capsule);
+    expect(capsule).toHaveAttribute("aria-expanded", "true");
     expect(switcher.closest("[hidden]")).toBeNull();
     expect(within(switcher).getByText("Remote One")).toBeVisible();
 
@@ -1624,9 +1648,59 @@ describe("real App workbench wiring", () => {
       within(switcher).getByText("Remote One").closest("button") as HTMLElement,
     );
     expect(h.selectHost).toHaveBeenCalledWith("remote-1");
+    expect(switcher.closest("[hidden]")).not.toBeNull();
 
+    fireEvent.click(capsule);
+    expect(switcher.closest("[hidden]")).toBeNull();
+    fireEvent.pointerDown(document.body, { button: 0 });
+    expect(switcher.closest("[hidden]")).not.toBeNull();
+    expect(capsule).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(capsule);
+    expect(switcher.closest("[hidden]")).toBeNull();
     fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
     expect(switcher.closest("[hidden]")).not.toBeNull();
+  });
+
+  it("switcher approvals entry closes the panel and opens the approval inbox", async () => {
+    const h = createInboxHarness({
+      tools: [
+        toolApproval(
+          "approval-switcher",
+          "local-host",
+          "shell",
+          "echo ok",
+          "thread-local",
+        ),
+      ],
+    });
+    render(<SwitchingApp harness={h} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /switch host:/i }),
+    );
+    const switcher = screen.getByTestId("host-switcher");
+    fireEvent.click(
+      within(switcher).getByRole("button", { name: /approvals, 1 pending/i }),
+    );
+
+    expect(switcher.closest("[hidden]")).not.toBeNull();
+    expect(
+      await screen.findByRole("region", { name: "Approval inbox" }),
+    ).toBeInTheDocument();
+  });
+
+  it("switcher approvals entry reads Approvals when nothing is pending", async () => {
+    const h = createInboxHarness();
+    render(<SwitchingApp harness={h} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /switch host:/i }),
+    );
+    const switcher = screen.getByTestId("host-switcher");
+    expect(
+      within(switcher).getByRole("button", { name: "Approvals" }),
+    ).toBeInTheDocument();
   });
 });
 
@@ -2366,8 +2440,17 @@ function SwitchingApp({ harness }: { harness: InboxHarness }) {
   );
 }
 
+/** Opens the host switcher and activates its Approvals shortcut. */
+async function openApprovals(): Promise<void> {
+  fireEvent.click(await screen.findByRole("button", { name: /switch host:/i }));
+  const switcher = await screen.findByTestId("host-switcher");
+  fireEvent.click(
+    await within(switcher).findByRole("button", { name: /approvals/i }),
+  );
+}
+
 async function openInbox(): Promise<HTMLElement> {
-  fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+  await openApprovals();
   const inbox = document.querySelector('section[aria-label="Approval inbox"]');
   if (!inbox) {
     throw new Error('inbox section[aria-label="Approval inbox"] is missing');
@@ -2489,7 +2572,7 @@ describe("complete approval inbox and questionnaire answering", () => {
       0,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    await openApprovals();
     const sheet = screen.getByRole("dialog", { name: /approval inbox/i });
     const inbox = within(sheet).getByRole("region", {
       name: /approval inbox/i,
@@ -2516,13 +2599,13 @@ describe("complete approval inbox and questionnaire answering", () => {
       screen.queryByRole("dialog", { name: /approval inbox/i }),
     ).toBeNull();
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    await openApprovals();
     fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
     expect(
       screen.queryByRole("dialog", { name: /approval inbox/i }),
     ).toBeNull();
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    await openApprovals();
     const currentSheet = screen.getByRole("dialog", {
       name: /approval inbox/i,
     });
@@ -2564,8 +2647,15 @@ describe("complete approval inbox and questionnaire answering", () => {
       auth: [{ hostId: "remote-b", threadId: "thread-auth" }],
     });
     render(<SwitchingApp harness={h} />);
-    const approvalsTrigger = screen.getByRole("button", { name: /approvals/i });
-    const inbox = await openInbox();
+    openHostPopover();
+    const switcher = screen.getByTestId("host-switcher");
+    const approvalsTrigger = within(switcher).getByRole("button", {
+      name: /approvals, 4 pending/i,
+    });
+    fireEvent.click(approvalsTrigger);
+    const inbox = document.querySelector(
+      'section[aria-label="Approval inbox"]',
+    ) as HTMLElement;
 
     expect(within(inbox).getAllByRole("listitem")).toHaveLength(5);
     for (const text of [
@@ -2590,10 +2680,11 @@ describe("complete approval inbox and questionnaire answering", () => {
     expect(inbox.textContent).toMatch(/auth[_ -]?required/i);
 
     expect(approvalsTrigger.textContent).toMatch(/4/);
-    const switcher = screen.getByTestId("host-switcher");
     expect(within(switcher).getByText(/1\s*pending/i)).toBeInTheDocument();
     expect(within(switcher).getByText(/3\s*pending/i)).toBeInTheDocument();
-    expect(platformHarness.updateTrayBadge).toHaveBeenCalledWith(4);
+    await waitFor(() =>
+      expect(platformHarness.updateTrayBadge).toHaveBeenCalledWith(4),
+    );
 
     fireEvent.click(
       within(inboxRow(inbox, "act-build")).getByRole("button", {
@@ -3081,5 +3172,130 @@ describe("REQ-007 scoped device settings and diagnostics download", () => {
     append.mockRestore();
     create.mockRestore();
     revoke.mockRestore();
+  });
+});
+
+describe("settings project policy", () => {
+  type ProjectPolicyDialogProps = {
+    open: boolean;
+    hostId?: string;
+    projects?: Project[];
+    onToggleAutoWorktree?: (
+      projectId: string,
+      enabled: boolean,
+    ) => Promise<void>;
+  };
+
+  async function renderProjectSettings(
+    overrides: Partial<ProjectPolicyDialogProps> = {},
+  ) {
+    const { HostSettingsDialog } = await loadHosts();
+    const Dialog =
+      HostSettingsDialog as unknown as ComponentType<ProjectPolicyDialogProps>;
+    const props: ProjectPolicyDialogProps = {
+      open: true,
+      hostId: "host-a",
+      projects: [
+        { ...trayProject("proj-a", "Project A"), auto_worktree: false },
+        { ...trayProject("proj-b", "Project B"), auto_worktree: true },
+      ],
+      onToggleAutoWorktree: vi.fn(async () => undefined),
+      ...overrides,
+    };
+    const view = render(<Dialog {...props} />);
+    return { Dialog, view, dialog: screen.getByRole("dialog") };
+  }
+
+  it("ac009_settings_toggles_one_project_without_touching_another", async () => {
+    const pending = deferred<void>();
+    const onToggleAutoWorktree = vi.fn(() => pending.promise);
+    const { dialog } = await renderProjectSettings({ onToggleAutoWorktree });
+
+    expect(
+      within(dialog).getByRole("heading", { name: /projects/i }),
+    ).toBeInTheDocument();
+    const a = within(dialog).getByRole("checkbox", {
+      name: /project a/i,
+    });
+    const b = within(dialog).getByRole("checkbox", {
+      name: /project b/i,
+    });
+    expect(a).not.toBeChecked();
+    expect(b).toBeChecked();
+
+    fireEvent.click(a);
+    expect(onToggleAutoWorktree).toHaveBeenCalledWith("proj-a", true);
+    expect(a).toBeDisabled();
+    expect(b).toBeEnabled();
+    expect(b).toBeChecked();
+
+    await act(async () => {
+      pending.resolve();
+      await pending.promise;
+    });
+    expect(a).toBeEnabled();
+  });
+
+  it("ac009_settings_failure_alerts_only_the_failed_project", async () => {
+    const onToggleAutoWorktree = vi.fn(async () => {
+      throw new Error("policy rejected");
+    });
+    const { dialog } = await renderProjectSettings({ onToggleAutoWorktree });
+    const a = within(dialog).getByRole("checkbox", {
+      name: /project a/i,
+    });
+    const b = within(dialog).getByRole("checkbox", {
+      name: /project b/i,
+    });
+
+    fireEvent.click(a);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "policy rejected",
+    );
+    expect(
+      within(dialog).getByRole("checkbox", { name: /project a/i }),
+    ).not.toBeChecked();
+    expect(b).toBeChecked();
+    expect(a).toBeEnabled();
+  });
+
+  it("ac009_settings_clears_projects_and_errors_on_host_switch", async () => {
+    const onToggleAutoWorktree = vi.fn(async () => {
+      throw new Error("policy rejected");
+    });
+    const { Dialog, view } = await renderProjectSettings({
+      projects: [
+        { ...trayProject("proj-a", "Project A"), auto_worktree: false },
+      ],
+      onToggleAutoWorktree,
+    });
+
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("checkbox", {
+        name: /project a/i,
+      }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "policy rejected",
+    );
+
+    view.rerender(
+      <Dialog
+        open
+        hostId="host-b"
+        projects={[
+          { ...trayProject("proj-b", "Project B"), auto_worktree: true },
+        ]}
+        onToggleAutoWorktree={vi.fn(async () => undefined)}
+      />,
+    );
+
+    expect(screen.queryByText("Project A")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      within(screen.getByRole("dialog")).getByRole("checkbox", {
+        name: /project b/i,
+      }),
+    ).toBeChecked();
   });
 });
