@@ -10,7 +10,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { getPlatform, type PlatformMode } from "@/platform";
-import { ThreadListColumn } from "../thread/ThreadListColumn";
+import { ThreadListColumn } from "../thread";
 import {
   RemoteDirectoryBrowser,
   type RemoteFsListing,
