@@ -754,6 +754,9 @@ pub enum ServerEvent {
     ThreadDeleted {
         thread_id: String,
     },
+    ProjectDeleted {
+        project_id: String,
+    },
     PullRequestsUpdated {
         thread_id: String,
         pull_requests: Vec<PullRequestRecord>,
@@ -795,6 +798,7 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "quick_actions_updated",
     "thread_renamed",
     "thread_deleted",
+    "project_deleted",
     "pull_requests_updated",
     "remote_hosts_updated",
 ];
@@ -912,6 +916,9 @@ enum KnownServerEvent {
     },
     ThreadDeleted {
         thread_id: String,
+    },
+    ProjectDeleted {
+        project_id: String,
     },
     PullRequestsUpdated {
         thread_id: String,
@@ -1052,6 +1059,7 @@ impl From<KnownServerEvent> for ServerEvent {
             }
             KnownServerEvent::ThreadRenamed { thread } => Self::ThreadRenamed { thread },
             KnownServerEvent::ThreadDeleted { thread_id } => Self::ThreadDeleted { thread_id },
+            KnownServerEvent::ProjectDeleted { project_id } => Self::ProjectDeleted { project_id },
             KnownServerEvent::PullRequestsUpdated {
                 thread_id,
                 pull_requests,

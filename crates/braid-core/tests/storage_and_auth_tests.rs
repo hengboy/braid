@@ -3185,3 +3185,213 @@ async fn delete_thread_removes_thread_turns_queue_and_approvals_but_keeps_projec
         "workspace rows must remain untouched"
     );
 }
+
+// REQ-009 / AC-016: deleting a project removes only Braid rows and never the checkout on disk.
+#[tokio::test]
+async fn delete_project_removes_only_braid_rows_and_preserves_project_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let root = dir.path().join("project-root");
+    std::fs::create_dir_all(&root).expect("project root");
+    let kept = root.join("keep.txt");
+    std::fs::write(&kept, "operator file\n").expect("write project file");
+    let root_text = root.to_string_lossy().into_owned();
+    let base = now_ms();
+
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_projects (project_id, name, root_path, default_branch, created_at, updated_at) \
+             VALUES ({}, {}, {}, 'main', {base}, {base})",
+            sql_text("p-delete"),
+            sql_text("Delete me"),
+            sql_text(&root_text)
+        ))
+        .await
+        .expect("insert project");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_workspaces (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, updated_at) \
+             VALUES ({}, {}, 'main', 'active', 'main', {}, {base}, {base})",
+            sql_text("ws-delete-main"),
+            sql_text("p-delete"),
+            sql_text(&root_text)
+        ))
+        .await
+        .expect("insert main workspace");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_workspaces (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, updated_at) \
+             VALUES ({}, {}, 'worktree', 'active', 'braid/work', {}, {base}, {base})",
+            sql_text("ws-delete-worktree"),
+            sql_text("p-delete"),
+            sql_text(&dir.path().join("worktree").to_string_lossy())
+        ))
+        .await
+        .expect("insert worktree workspace");
+    insert_thread_row(
+        &storage,
+        "t-delete-a",
+        "p-delete",
+        "ws-delete-main",
+        "Delete A",
+        "idle",
+        base,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "t-delete-b",
+        "p-delete",
+        "ws-delete-worktree",
+        "Delete B",
+        "idle",
+        base,
+    )
+    .await;
+    for (turn, status, queue) in [
+        ("turn-delete-done", "completed", "NULL"),
+        ("turn-delete-queued", "queued", "0"),
+    ] {
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_turns (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at, queue_position) \
+                 VALUES ({}, {}, 0, {}, 'codex', 'gpt-5', '{{}}', {base}, {queue})",
+                sql_text(turn),
+                sql_text("t-delete-a"),
+                sql_text(status)
+            ))
+            .await
+            .expect("insert turn");
+    }
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+             VALUES ({}, {}, {}, 'tool', 'pending', '{{}}', {base})",
+            sql_text("ap-delete"),
+            sql_text("t-delete-a"),
+            sql_text("turn-delete-done")
+        ))
+        .await
+        .expect("insert tool approval");
+    let action = ActionApprovalRecord {
+        approval_id: "action-delete".to_owned(),
+        project_id: "p-delete".to_owned(),
+        workspace_id: "ws-delete-main".to_owned(),
+        thread_id: Some("t-delete-a".to_owned()),
+        action_id: "fmt".to_owned(),
+        canonical_commands_json: "[]".to_owned(),
+        command_sha256: "a".repeat(64),
+        status: ActionApprovalStatus::Pending,
+        outcome: None,
+        created_at: base,
+        resolved_at: None,
+    };
+    storage
+        .insert_action_approval(&action)
+        .await
+        .expect("insert action approval");
+    seed_checkpoint(
+        &storage,
+        "cp-delete",
+        "t-delete-a",
+        "turn-delete-done",
+        "turn",
+        None,
+        base,
+    )
+    .await;
+    let sha = storage
+        .blob_store()
+        .put(b"delete-project attachment")
+        .await
+        .expect("put attachment blob");
+    storage
+        .insert_attachment(
+            "at-delete",
+            Some("t-delete-a"),
+            &sha,
+            "note.txt",
+            "text/plain",
+            25,
+            base,
+        )
+        .await
+        .expect("insert attachment");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_pull_requests (pr_id, thread_id, number, url, state, base_branch, head_branch, synced_at) \
+             VALUES ({}, {}, 1, {}, 'open', 'main', 'braid/work', {base})",
+            sql_text("pr-delete"),
+            sql_text("t-delete-a"),
+            sql_text("https://example.invalid/pr/1")
+        ))
+        .await
+        .expect("insert pull request");
+    insert_project_row(&storage, "p-keep", "Keep", base).await;
+    insert_workspace_row(&storage, "ws-keep", "p-keep", base).await;
+    insert_thread_row(
+        &storage, "t-keep", "p-keep", "ws-keep", "Keep", "idle", base,
+    )
+    .await;
+
+    storage
+        .delete_project("p-delete")
+        .await
+        .expect("delete_project must remove only the target project");
+
+    for (table, column, id) in [
+        ("proj_projects", "project_id", "p-delete"),
+        ("proj_workspaces", "project_id", "p-delete"),
+        ("proj_threads", "project_id", "p-delete"),
+        ("proj_approvals", "thread_id", "t-delete-a"),
+        ("proj_action_approvals", "project_id", "p-delete"),
+        ("checkpoints", "thread_id", "t-delete-a"),
+        ("attachments", "thread_id", "t-delete-a"),
+        ("proj_pull_requests", "thread_id", "t-delete-a"),
+    ] {
+        assert_eq!(
+            storage
+                .read_scalar_i64(&format!(
+                    "SELECT COUNT(*) FROM {table} WHERE {column} = {}",
+                    sql_text(id)
+                ))
+                .await
+                .expect("count deleted rows"),
+            0,
+            "{table} rows for {id} must be removed"
+        );
+    }
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM proj_turns WHERE thread_id IN ('t-delete-a','t-delete-b')"
+            )
+            .await
+            .expect("deleted project turn count"),
+        0,
+        "completed and queued turns must be removed"
+    );
+    assert_eq!(
+        storage
+            .get_project("p-keep")
+            .await
+            .expect("get kept project")
+            .map(|project| project.project_id),
+        Some("p-keep".to_owned()),
+        "another project must remain"
+    );
+    assert_eq!(
+        storage
+            .get_thread("t-keep")
+            .await
+            .expect("get kept thread")
+            .map(|thread| thread.thread_id),
+        Some("t-keep".to_owned()),
+        "another project's thread must remain"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&kept).expect("project file must survive"),
+        "operator file\n",
+        "deleting Braid rows must never delete files in the project root"
+    );
+}

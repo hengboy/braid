@@ -1983,6 +1983,35 @@ fn thread_delete_event_and_lifecycle_commands_round_trip_on_the_wire() {
 }
 
 #[test]
+fn project_delete_event_and_command_round_trip_on_the_wire() {
+    let deleted: ServerEvent = serde_json::from_value(json!({
+        "type": "project_deleted",
+        "project_id": "p-deleted",
+        "future_flag": true
+    }))
+    .expect("project_deleted must be a known server event");
+    let value = serde_json::to_value(&deleted).unwrap();
+    assert_eq!(value["type"], json!("project_deleted"));
+    assert_eq!(value["project_id"], json!("p-deleted"));
+    assert!(value.get("future_flag").is_none());
+
+    let command: Command = serde_json::from_value(json!({
+        "method": "project_delete",
+        "project_id": "p-lifecycle",
+        "future_flag": true
+    }))
+    .expect("project_delete must accept a project_id");
+    assert!(
+        !matches!(command, Command::Unknown),
+        "project_delete must decode to a known command variant"
+    );
+    let value = serde_json::to_value(&command).unwrap();
+    assert_eq!(value["method"], json!("project_delete"));
+    assert_eq!(value["project_id"], json!("p-lifecycle"));
+    assert!(value.get("future_flag").is_none());
+}
+
+#[test]
 fn thread_deleted_stays_known_while_a_future_event_is_unknown() {
     assert!(
         event_type_is_known("thread_deleted"),

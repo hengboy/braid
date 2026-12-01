@@ -4062,7 +4062,309 @@ mod slice_b1 {
         handle.shutdown().await;
     }
 
-    // REQ-008 / AC-014: resolved attachments reach the provider on start and on a promoted steer.
+    // REQ-009 / AC-016: project_delete removes only Braid rows, emits a host-wide summary,
+    // closes every project thread provider session, cancels pending Quick Action approvals,
+    // and leaves no mutation on hidden, busy, running-pty, or unknown projects.
+    #[tokio::test]
+    async fn b1_project_delete_happy_path_emits_summary_and_cleans_project_state() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        let mut events = rig.handle.events();
+        let tid2 = "thread-delete-project-second".to_owned();
+        add_thread(&rig.storage, &rig.pid, &rig.wt_ws, &tid2).await;
+        add_approval(&rig.storage, "approval-main", &rig.pid, &rig.main_ws).await;
+        add_approval(&rig.storage, "approval-wt", &rig.pid, &rig.wt_ws).await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "turn-project-done",
+            1,
+            TurnStatus::Completed,
+            None,
+            None,
+            "done",
+            &[],
+        )
+        .await;
+        insert_turn(
+            &rig.storage,
+            &tid2,
+            "turn-project-queued",
+            1,
+            TurnStatus::Completed,
+            Some(1),
+            None,
+            "queued",
+            &[],
+        )
+        .await;
+        let session_a = "session-project-a";
+        let session_b = "session-project-b";
+        for (tid, session) in [(&rig.tid, session_a), (&tid2, session_b)] {
+            sqlx::query("UPDATE proj_threads SET provider_session_id = ? WHERE thread_id = ?")
+                .bind(session)
+                .bind(tid)
+                .execute(rig.storage.write_pool())
+                .await
+                .expect("set provider session");
+        }
+
+        let response = rig
+            .submit(
+                "project-delete-ok",
+                Command::ProjectDelete {
+                    project_id: rig.pid.clone(),
+                },
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+
+        let deleted = recv_event(&mut events, |event| {
+            matches!(
+                &event.event,
+                ServerEvent::ProjectDeleted { project_id } if project_id == &rig.pid
+            )
+        })
+        .await;
+        assert!(
+            deleted.stream_id.starts_with("thread:"),
+            "ProjectDeleted must still be broadcast on an event stream: {}",
+            deleted.stream_id
+        );
+
+        let mut cancelled = Vec::new();
+        for _ in 0..20 {
+            if cancelled.len() == 2 {
+                break;
+            }
+            if let Ok(Ok(event)) =
+                tokio::time::timeout(Duration::from_millis(50), events.recv()).await
+            {
+                if let ServerEvent::ActionApprovalResolved { approval, .. } = event.event {
+                    assert_eq!(
+                        approval.status,
+                        ActionApprovalStatus::Cancelled,
+                        "a cancelled project approval must carry Cancelled in its summary event"
+                    );
+                    cancelled.push(approval.approval_id);
+                }
+            }
+        }
+        cancelled.sort();
+        assert_eq!(
+            cancelled,
+            vec!["approval-main".to_owned(), "approval-wt".to_owned()],
+            "every project pending Quick Action approval must be cancelled"
+        );
+
+        let closed = rig.provider.close_session_calls();
+        assert!(closed.contains(&session_a.to_owned()));
+        assert!(closed.contains(&session_b.to_owned()));
+
+        assert!(
+            rig.storage
+                .get_project(&rig.pid)
+                .await
+                .expect("get project")
+                .is_none(),
+            "project row must be removed"
+        );
+        assert!(
+            rig.storage
+                .list_workspaces(&rig.pid)
+                .await
+                .expect("list workspaces")
+                .is_empty(),
+            "workspace rows must be removed"
+        );
+        for tid in [&rig.tid, &tid2] {
+            assert!(
+                rig.storage
+                    .get_thread(tid)
+                    .await
+                    .expect("get thread")
+                    .is_none(),
+                "project thread {tid} must be removed"
+            );
+        }
+        assert_eq!(
+            rig.storage
+                .read_scalar_i64(&format!(
+                    "SELECT COUNT(*) FROM proj_turns WHERE thread_id IN ({}, {})",
+                    sql_text(&rig.tid),
+                    sql_text(&tid2)
+                ))
+                .await
+                .expect("turn count"),
+            0,
+            "project turns are removed"
+        );
+        assert_eq!(
+            rig.storage
+                .read_scalar_i64(&format!(
+                    "SELECT COUNT(*) FROM proj_action_approvals WHERE project_id = {}",
+                    sql_text(&rig.pid)
+                ))
+                .await
+                .expect("action approval count"),
+            0,
+            "project Quick Action approval rows must be removed"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    fn sql_text(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+
+    // REQ-009 / AC-016: queued work is not deletable project state; a project whose thread owns a
+    // queued turn must reject project_delete with invalid_state and keep its project and thread.
+    #[tokio::test]
+    async fn b1_project_delete_rejects_queued_work_without_mutation() {
+        let rig = PortsRig::new(caps(true, true, true), None).await;
+        insert_turn(
+            &rig.storage,
+            &rig.tid,
+            "turn-project-queued-only",
+            1,
+            TurnStatus::Queued,
+            Some(1),
+            None,
+            "queued work",
+            &[],
+        )
+        .await;
+
+        let response = rig
+            .submit(
+                "project-delete-queued",
+                Command::ProjectDelete {
+                    project_id: rig.pid.clone(),
+                },
+            )
+            .await;
+        assert_code(&response, ErrorCode::InvalidState);
+        assert!(
+            rig.storage
+                .get_project(&rig.pid)
+                .await
+                .expect("get project")
+                .is_some(),
+            "queued-work rejection must keep the project row"
+        );
+        assert!(
+            rig.storage
+                .get_thread(&rig.tid)
+                .await
+                .expect("get thread")
+                .is_some(),
+            "queued-work rejection must keep the thread row"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn b1_project_delete_rejects_hidden_active_running_pty_and_unknown_without_mutation() {
+        let rig = PortsRig::new(caps(true, true, true), Some(gated_hold())).await;
+        let hidden_pid = NO_PROJECT_ID.to_owned();
+        rig.storage
+            .execute_write(
+                "INSERT OR IGNORE INTO proj_projects \
+                 (project_id, name, root_path, default_branch, created_at, updated_at, hidden) \
+                 VALUES ('no-project', 'No Project', '/tmp/no-project', 'main', 0, 0, 1)",
+            )
+            .await
+            .expect("insert hidden project");
+
+        let hidden_resp = rig
+            .submit(
+                "project-delete-hidden",
+                Command::ProjectDelete {
+                    project_id: hidden_pid.clone(),
+                },
+            )
+            .await;
+        assert_code(&hidden_resp, ErrorCode::InvalidState);
+        assert!(
+            rig.storage
+                .get_project(&hidden_pid)
+                .await
+                .expect("hidden project")
+                .is_some(),
+            "hidden no-project must remain"
+        );
+
+        let active = rig
+            .submit(
+                "project-delete-active-msg",
+                Command::MessageSubmit(MessageSubmitParams {
+                    thread_id: rig.tid.clone(),
+                    message: UserMessage {
+                        text: "hold".to_owned(),
+                        attachments: vec![],
+                    },
+                    dispatch_mode: DispatchMode::StartImmediately,
+                    delivery_intent: DeliveryIntent::Explicit,
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                    interaction_mode: None,
+                }),
+            )
+            .await;
+        let turn_id = active.data["turn_id"].as_str().expect("turn id").to_owned();
+        rig.provider.release_start();
+        assert!(wait_status(&rig.storage, &turn_id, TurnStatus::Running).await);
+
+        rig.ports.set_running(&rig.wt_ws);
+        let running_resp = rig
+            .submit(
+                "project-delete-running",
+                Command::ProjectDelete {
+                    project_id: rig.pid.clone(),
+                },
+            )
+            .await;
+        assert_code(&running_resp, ErrorCode::InvalidState);
+        assert!(
+            rig.storage
+                .get_project(&rig.pid)
+                .await
+                .expect("project exists")
+                .is_some(),
+            "running-pty rejection must not mutate project"
+        );
+        rig.ports.calls.lock().unwrap().running.remove(&rig.wt_ws);
+
+        let active_resp = rig
+            .submit(
+                "project-delete-busy",
+                Command::ProjectDelete {
+                    project_id: rig.pid.clone(),
+                },
+            )
+            .await;
+        assert_code(&active_resp, ErrorCode::InvalidState);
+        assert!(
+            rig.storage
+                .get_thread(&rig.tid)
+                .await
+                .expect("thread exists")
+                .is_some(),
+            "active-turn rejection must not mutate project threads"
+        );
+
+        let unknown = rig
+            .submit(
+                "project-delete-missing",
+                Command::ProjectDelete {
+                    project_id: "missing-project".to_owned(),
+                },
+            )
+            .await;
+        assert_code(&unknown, ErrorCode::NotFound);
+        rig.handle.shutdown().await;
+    }
     #[tokio::test]
     async fn b1_provider_receives_resolved_attachments_on_start_and_promoted_steer() {
         let rig = PortsRig::new(caps(true, true, true), Some(gated_hold())).await;

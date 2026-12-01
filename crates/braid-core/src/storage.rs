@@ -897,7 +897,54 @@ impl Storage {
         Ok(())
     }
 
-    /// Thread identifiers bound to one workspace, in the same order as the durable thread list.
+    /// Permanently remove every Braid row of one project in a single transaction.
+    ///
+    /// Child rows are deleted before their parents: tool approvals, checkpoints, pull requests and
+    /// attachment metadata for the project's threads, then turns (queued ones included), threads,
+    /// Quick Action approvals, workspaces and finally the project row. Only this host's metadata is
+    /// removed; the project root, its worktrees, checkouts and blob files on disk stay untouched.
+    /// An unknown project is [`CoreError::NotFound`].
+    pub async fn delete_project(&self, project_id: &str) -> Result<(), CoreError> {
+        let mut transaction = self.write_pool.begin().await?;
+        for statement in [
+            "DELETE FROM proj_approvals WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM checkpoints WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_pull_requests WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM attachments WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_turns WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_action_approvals WHERE project_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(project_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        for statement in [
+            "DELETE FROM proj_threads WHERE project_id = ?",
+            "DELETE FROM proj_workspaces WHERE project_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(project_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        let affected = sqlx::query("DELETE FROM proj_projects WHERE project_id = ?")
+            .bind(project_id)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
     pub async fn list_thread_ids_by_workspace(
         &self,
         workspace_id: &str,

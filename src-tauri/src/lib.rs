@@ -769,6 +769,7 @@ pub fn run() {
             commands::get_local_host_endpoint,
             commands::pick_directory,
             commands::open_in_external_editor,
+            commands::reveal_in_file_manager,
             commands::window_control,
             commands::update_tray_badge,
             commands::update_tray_menu

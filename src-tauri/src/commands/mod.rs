@@ -56,6 +56,19 @@ pub fn open_in_external_editor(
     launch_editor(&path, editor.as_deref(), &allowed_project_roots, &data_dir)
 }
 
+/// Reveal `path` in the platform file manager.
+///
+/// The same sandbox and validation as an editor launch apply, and the handler is spawned directly
+/// without a shell, so the webview can never turn this command into arbitrary process execution.
+#[tauri::command]
+pub fn reveal_in_file_manager(
+    handle: State<'_, LocalHostHandle>,
+    path: String,
+) -> Result<(), String> {
+    let (allowed_project_roots, data_dir) = handle.editor_sandbox();
+    launch_reveal(&path, &allowed_project_roots, &data_dir)
+}
+
 /// Apply a window control action from the custom title bar.
 #[tauri::command]
 pub fn window_control(window: Window, action: String) -> Result<(), String> {
@@ -365,6 +378,49 @@ pub fn launch_editor(
         .args(&spec.args)
         .spawn()
         .map_err(|error| format!("failed to launch editor: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Build the shell-free command that reveals `path` in the platform file manager.
+///
+/// The path is validated exactly like an editor target: a canonical, existing absolute path with no
+/// control characters, no leading `-`, no URL scheme, inside one of `allowed_project_roots` and
+/// outside `data_dir`. The single argument is the validated path, so the handler never runs through
+/// a shell and never receives an option.
+pub fn reveal_in_file_manager_spec(
+    path: &str,
+    allowed_project_roots: &[PathBuf],
+    data_dir: &Path,
+) -> Result<(String, Vec<String>), String> {
+    let canonical = canonical_editor_target(path, allowed_project_roots, data_dir)?;
+    let target = canonical.to_string_lossy().into_owned();
+
+    #[cfg(target_os = "macos")]
+    let program = "open";
+
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let program = "xdg-open";
+
+    Ok((program.to_owned(), vec![target]))
+}
+
+/// Build the reveal command for `path` and spawn it without waiting for the handler to exit.
+pub fn launch_reveal(
+    path: &str,
+    allowed_project_roots: &[PathBuf],
+    data_dir: &Path,
+) -> Result<(), String> {
+    let (program, args) = reveal_in_file_manager_spec(path, allowed_project_roots, data_dir)?;
+    let mut child = Command::new(&program)
+        .args(&args)
+        .spawn()
+        .map_err(|error| format!("failed to reveal the path: {error}"))?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });

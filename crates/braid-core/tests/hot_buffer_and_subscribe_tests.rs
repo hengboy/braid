@@ -1399,3 +1399,36 @@ async fn global_subscription_receives_thread_deleted_summary() {
         .expect("broadcast frame should arrive");
     assert_eq!(received, expected);
 }
+
+#[tokio::test]
+async fn global_subscription_receives_project_deleted_summary() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let bus = EventBus::new();
+    let mut global = bus
+        .open_global_subscription(&storage)
+        .await
+        .expect("global subscription should open");
+
+    let event: ServerEvent = serde_json::from_value(serde_json::json!({
+        "type": "project_deleted",
+        "project_id": "p-deleted"
+    }))
+    .expect("project_deleted must decode");
+    let expected = EventEnvelope {
+        seq: 1,
+        stream_id: "global".to_owned(),
+        event,
+    };
+    assert!(
+        global.should_deliver(&expected),
+        "ProjectDeleted must be selected as a host-wide summary event"
+    );
+
+    bus.broadcast(expected.clone());
+    let received = tokio::time::timeout(Duration::from_secs(2), global.rx.recv())
+        .await
+        .expect("global receiver should not time out")
+        .expect("broadcast frame should arrive");
+    assert_eq!(received, expected);
+}
