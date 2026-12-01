@@ -205,6 +205,18 @@ lines.on("line", (line) => {
                   ],
                 },
                 {
+                  id: "gpt-6-codex-max-preview",
+                  displayName:
+                    "GPT-6 Codex Max Preview (2026-11-15, long-context agentic reasoning build)",
+                  hidden: false,
+                  defaultReasoningEffort: "medium",
+                  supportedReasoningEfforts: [
+                    { reasoningEffort: "low" },
+                    { reasoningEffort: "medium" },
+                    { reasoningEffort: "high" },
+                  ],
+                },
+                {
                   id: "gpt-hidden",
                   displayName: "Hidden",
                   hidden: true,

@@ -1101,6 +1101,62 @@ async function runPureBrowserProfile({
       `PASS pure-browser-mobile-390x844-pair-and-approval-round-trip-${Math.round(measured.ms)}ms`,
     );
 
+    // ------------------------------------------------ desktop cascade stability
+    // The model cascade keeps one panel height while the pointer crosses the
+    // agent, model and effort columns, and a long model name stays fully
+    // readable and selectable instead of clipping.
+    await page.reload({ waitUntil: "networkidle" });
+    await waitForBodyText(page, "Projects");
+    await selectProject(page, "Mobile Project");
+    await selectThread(page, 0);
+    const cascadeTrigger = page.locator("#composer-model");
+    await cascadeTrigger.click();
+    const cascadeAgents = page.getByRole("listbox", { name: "Agents" });
+    await cascadeAgents.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (page.viewportSize()?.width ?? 0) >= 640,
+      "The cascade stability check must run at desktop width.",
+    );
+    const cascadePanel = cascadeAgents.locator("xpath=../..");
+    const cascadeHeight = async () => {
+      const box = await cascadePanel.boundingBox();
+      check(box, "The cascade panel has no bounding box.");
+      return Math.round(box.height);
+    };
+    const heightAtOpen = await cascadeHeight();
+    await cascadeAgents.getByRole("option", { name: /favorites/i }).hover();
+    const heightOverFavorites = await cascadeHeight();
+    await cascadeAgents
+      .getByRole("option", { name: "Codex", exact: true })
+      .hover();
+    const heightOverAgent = await cascadeHeight();
+    check(
+      heightAtOpen === heightOverFavorites &&
+        heightOverFavorites === heightOverAgent,
+      `Cascade panel height changed across hovers: ${heightAtOpen} / ${heightOverFavorites} / ${heightOverAgent}.`,
+    );
+    const longModelLabel =
+      "GPT-6 Codex Max Preview (2026-11-15, long-context agentic reasoning build)";
+    const longModel = page
+      .getByRole("listbox", { name: "Models" })
+      .getByRole("option", { name: longModelLabel, exact: true });
+    await longModel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      ((await longModel.textContent()) ?? "").includes(longModelLabel),
+      "The long model row does not render its full visible label.",
+    );
+    check(
+      (await longModel.getAttribute("title")) === longModelLabel,
+      "The long model row does not expose its full label through title.",
+    );
+    await screenshot(page, screenshotDir, "p6-model-cascade-stable");
+    await longModel.click();
+    check(
+      ((await cascadeTrigger.textContent()) ?? "").includes(longModelLabel),
+      "Selecting the long model did not reach the composer trigger.",
+    );
+    console.log("PASS pure-browser-model-cascade-stable-height-and-long-label");
+
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();
     await browser.close();

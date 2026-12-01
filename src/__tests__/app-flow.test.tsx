@@ -1430,6 +1430,89 @@ describe("Braid workbench app flow", () => {
     );
   });
 
+  it("model cascade keeps its three regions mounted and steady across hovers", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const longLabel =
+      "Claude Sonnet 4.5 extended thinking with a very long display name for cascade";
+    const descriptor = cascadeDescriptor();
+    const claude = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!claude) {
+      throw new Error("fixture claude provider missing");
+    }
+    claude.models = [
+      {
+        model_id: "claude-model-long",
+        display_name: longLabel,
+        reasoning_efforts: ["minimal", "high"],
+        default_reasoning_effort: "minimal",
+      },
+    ];
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client);
+
+    renderApp(client);
+
+    const modelTrigger = screen.getByRole("button", { name: "Models" });
+    await user.click(modelTrigger);
+
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+    const models = screen.getByRole("listbox", { name: "Models" });
+    const panel = agents.parentElement?.parentElement as HTMLElement;
+    expect(panel).toBeTruthy();
+
+    const effortPresent = () =>
+      Boolean(
+        within(panel).queryByRole("listbox", { name: "Thinking effort" }) ??
+          within(panel).queryByRole("group", { name: "Thinking effort" }) ??
+          within(panel).queryByText("Thinking effort"),
+      );
+    const heightDeclaration = () => {
+      const inline = panel.style.height || "";
+      const fixedClass =
+        [...panel.classList].find((token) => /^h-(\d+|\[)/.test(token)) ?? "";
+      return `${inline}|${fixedClass}`;
+    };
+
+    expect(
+      effortPresent(),
+      "Thinking effort region must be mounted when the picker opens with no model hovered",
+    ).toBe(true);
+    const heightAtOpen = heightDeclaration();
+
+    await user.hover(within(agents).getByRole("option", { name: /Favorites/ }));
+    expect(
+      effortPresent(),
+      "all three regions must stay mounted after hovering Favorites",
+    ).toBe(true);
+    expect(heightDeclaration()).toBe(heightAtOpen);
+
+    await user.hover(
+      within(agents).getByRole("option", { name: /Claude Code/ }),
+    );
+    expect(
+      effortPresent(),
+      "all three regions must stay mounted after hovering another agent row",
+    ).toBe(true);
+    expect(heightDeclaration()).toBe(heightAtOpen);
+
+    const longRow = within(models).getByRole("option", { name: longLabel });
+    expect(longRow).toHaveTextContent(longLabel);
+    const exposesFullLabel = [
+      longRow,
+      ...Array.from(longRow.querySelectorAll("*")),
+    ].some((element) => element.getAttribute("title") === longLabel);
+    expect(
+      exposesFullLabel,
+      "the long model row must expose its complete label through a title attribute",
+    ).toBe(true);
+
+    await user.click(longRow);
+    expect(modelTrigger).toHaveTextContent(longLabel);
+  });
+
   it("workspace top bar shows the breadcrumb and actions without provider context", async () => {
     const client = createFakeClient();
     const longTitle =
