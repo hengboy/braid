@@ -13,13 +13,13 @@ use braid_core::runtime::dispatch_policy::{ActiveTurn, DispatchDecision, Dispatc
 use braid_core::runtime::event_bus::EventBus;
 use braid_core::runtime::supervisor::{ActiveRunSupervisor, ReconcileReport};
 use braid_core::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
-use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
-use braid_core::storage::{Storage, StorageConfig};
+use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
+use braid_core::storage::{NO_PROJECT_ID, Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
     DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, ThreadStatus,
-    ToolCallStatus, TurnStatus, UserMessage,
+    ToolCallStatus, TurnStatus, UserMessage, WorkspaceMode,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
@@ -9965,4 +9965,139 @@ mod pr_sync {
         assert!(port.thread_ids().contains(&rig.tid));
         rig.handle.shutdown().await;
     }
+}
+
+// Hidden "No Project" space: an explicit worktree mode must stay on the existing main workspace,
+// and a completed turn must skip checkpoints and pull-request sync entirely.
+#[tokio::test]
+async fn hidden_space_worktree_thread_skips_worktrees_checkpoints_and_pr_sync() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home directory");
+    let scratch = dir.path().join("no-project-scratch");
+    let storage = open_storage(&dir.path().join("db")).await;
+    let space = storage
+        .ensure_no_project_space(&home, &scratch)
+        .await
+        .expect("hidden space");
+    assert_eq!(space.project_id, NO_PROJECT_ID);
+    let mains = storage
+        .list_workspaces(NO_PROJECT_ID)
+        .await
+        .expect("hidden workspaces");
+    assert_eq!(
+        mains.len(),
+        1,
+        "hidden space starts with one main workspace"
+    );
+    let main_ws = &mains[0];
+
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        fast_runtime_config(),
+        RuntimePorts::default(),
+    )
+    .await
+    .expect("runtime with default ports");
+
+    let response = handle
+        .submit(envelope(
+            "hidden-thread-create",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: NO_PROJECT_ID.to_owned(),
+                title: "Scratch".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+            }),
+        ))
+        .await
+        .expect("submit hidden thread create");
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let tid = response.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let thread = storage
+        .get_thread(&tid)
+        .await
+        .expect("get hidden thread")
+        .expect("hidden thread persisted");
+    assert_eq!(
+        thread.workspace_id, main_ws.workspace_id,
+        "a hidden thread stays bound to the existing main workspace"
+    );
+    let workspaces = storage
+        .list_workspaces(NO_PROJECT_ID)
+        .await
+        .expect("workspaces after create");
+    assert_eq!(
+        workspaces.len(),
+        1,
+        "no worktree workspace row may be created for the hidden space"
+    );
+
+    let turn = handle
+        .submit(envelope(
+            "hidden-message",
+            message(
+                &tid,
+                "answer me",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("submit hidden message");
+    assert_eq!(turn.status, CommandStatus::Accepted, "{turn:?}");
+    let turn_id = turn.data["turn_id"].as_str().expect("turn id").to_owned();
+    let storage_for_wait = storage.clone();
+    let expected_turn = turn_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_for_wait.clone();
+            let turn_id = expected_turn.clone();
+            async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Completed) }
+        })
+        .await,
+        "the hidden turn must complete"
+    );
+    handle.run_outbox_once().await.expect("drive outbox once");
+
+    let checkpoints: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM checkpoints WHERE thread_id = ?")
+            .bind(&tid)
+            .fetch_one(storage.write_pool())
+            .await
+            .expect("checkpoint count");
+    assert_eq!(checkpoints, 0, "a hidden turn must create no checkpoints");
+    let pr_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM proj_pull_requests WHERE thread_id = ?")
+            .bind(&tid)
+            .fetch_one(storage.write_pool())
+            .await
+            .expect("pull request row count");
+    assert_eq!(pr_rows, 0, "a hidden turn must create no pull-request rows");
+    let pr_effects: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_effects WHERE effect_type = 'sync_pr' AND payload_json LIKE ?",
+    )
+    .bind(format!("%{tid}%"))
+    .fetch_one(storage.write_pool())
+    .await
+    .expect("sync effect count");
+    assert_eq!(
+        pr_effects, 0,
+        "a hidden turn must enqueue no pull-request sync effect"
+    );
+    handle.shutdown().await;
 }

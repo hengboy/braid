@@ -6,7 +6,7 @@ use braid_core::blob_store::BlobStore;
 use braid_core::config::HostConfig;
 use braid_core::error::CoreError;
 use braid_core::host_identity::HostIdentity;
-use braid_core::storage::{Storage, StorageConfig};
+use braid_core::storage::{NO_PROJECT_ID, Storage, StorageConfig};
 use braid_protocol::domain::{
     InteractionMode, PermissionMode, ThreadStatus, ToolCallProgress, ToolCallStatus, TurnStatus,
     WorkspaceKind, WorkspaceStatus,
@@ -1088,8 +1088,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 4,
-        "all four additive migrations must be recorded once"
+        applied, 5,
+        "all five additive migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1101,9 +1101,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "1".to_string(),
             "2".to_string(),
             "3".to_string(),
-            "4".to_string()
+            "4".to_string(),
+            "5".to_string()
         ],
-        "all four additive migrations must be recorded once"
+        "all five additive migrations must be recorded once"
     );
 
     let decoded = second
@@ -1533,8 +1534,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        4,
-        "all four additive migrations must be recorded"
+        5,
+        "all five additive migrations must be recorded"
     );
 }
 
@@ -2807,5 +2808,198 @@ async fn list_recent_threads_orders_across_projects_and_respects_limit() {
         all.iter().map(|t| t.thread_id.as_str()).collect::<Vec<_>>(),
         vec!["t-b2", "t-a2", "t-c1", "t-b1", "t-a1"],
         "a larger limit returns every row in the same newest-first order"
+    );
+}
+
+// Hidden "No Project" space: additive migration columns.
+#[tokio::test]
+async fn migration_adds_defaulted_hidden_project_and_nullable_archived_thread_columns() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+
+    let project_columns = columns_of(&storage, "proj_projects").await;
+    assert!(
+        project_columns.iter().any(|name| name == "hidden"),
+        "proj_projects must expose a hidden column"
+    );
+    let thread_columns = columns_of(&storage, "proj_threads").await;
+    assert!(
+        thread_columns.iter().any(|name| name == "archived_at"),
+        "proj_threads must expose an archived_at column"
+    );
+
+    // The new column is defaulted: an ordinary registration stays visible.
+    let visible = storage
+        .create_project("Visible", "/tmp/braid-visible", "main")
+        .await
+        .expect("ordinary project");
+    let hidden = storage
+        .read_scalar_i64(&format!(
+            "SELECT hidden FROM proj_projects WHERE project_id = {}",
+            sql_text(&visible.project_id)
+        ))
+        .await
+        .expect("default hidden flag");
+    assert_eq!(hidden, 0, "an ordinary project must not be hidden");
+}
+
+#[tokio::test]
+async fn ensure_no_project_space_is_idempotent_and_stays_out_of_listings() {
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("existing home directory");
+    let scratch = root.path().join("no-project-scratch");
+    assert!(!scratch.exists(), "scratch path must start absent");
+    let storage = open_storage(&root.path().join("db")).await;
+
+    assert!(
+        storage
+            .get_no_project_space()
+            .await
+            .expect("get before ensure")
+            .is_none(),
+        "no hidden space exists until it is ensured"
+    );
+
+    let first = storage
+        .ensure_no_project_space(&home, &scratch)
+        .await
+        .expect("first ensure");
+    assert_eq!(
+        first.project_id, NO_PROJECT_ID,
+        "the hidden id must be stable"
+    );
+    assert_eq!(first.name, "No Project");
+    let canonical_home = home.canonicalize().expect("canonical home");
+    assert_eq!(
+        first.root_path,
+        canonical_home.to_string_lossy(),
+        "the hidden root must be the canonical home when it is free"
+    );
+    let workspaces = storage
+        .list_workspaces(NO_PROJECT_ID)
+        .await
+        .expect("hidden workspaces");
+    assert_eq!(workspaces.len(), 1, "exactly one main workspace");
+    assert_eq!(workspaces[0].worktree_path, first.root_path);
+
+    let fetched = storage
+        .get_no_project_space()
+        .await
+        .expect("get after ensure")
+        .expect("hidden space exists");
+    assert_eq!(fetched.project_id, NO_PROJECT_ID);
+
+    let second = storage
+        .ensure_no_project_space(&home, &scratch)
+        .await
+        .expect("second ensure");
+    assert_eq!(second, first, "ensure must be idempotent");
+    let projects = storage.list_projects().await.expect("list projects");
+    assert!(
+        projects
+            .iter()
+            .all(|project| project.project_id != NO_PROJECT_ID),
+        "list_projects must exclude the hidden space"
+    );
+    assert_eq!(
+        storage
+            .get_project(NO_PROJECT_ID)
+            .await
+            .expect("get hidden project")
+            .expect("hidden project is directly readable")
+            .project_id,
+        NO_PROJECT_ID
+    );
+    assert!(
+        storage
+            .list_threads(NO_PROJECT_ID)
+            .await
+            .expect("hidden threads")
+            .is_empty(),
+        "a fresh hidden space has no threads"
+    );
+}
+
+#[tokio::test]
+async fn ensure_no_project_space_falls_back_to_a_created_scratch_root() {
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home directory");
+    let scratch = root.path().join("no-project-scratch");
+    let storage = open_storage(&root.path().join("db")).await;
+    storage
+        .create_project("Home", home.to_str().expect("utf8 home"), "main")
+        .await
+        .expect("register home as a normal project");
+
+    let space = storage
+        .ensure_no_project_space(&home, &scratch)
+        .await
+        .expect("fallback ensure");
+    assert_eq!(space.project_id, NO_PROJECT_ID);
+    assert!(
+        scratch.is_dir(),
+        "the scratch directory must be created by ensure"
+    );
+    assert_eq!(
+        space.root_path,
+        scratch
+            .canonicalize()
+            .expect("canonical scratch")
+            .to_string_lossy(),
+        "the hidden root must fall back to the scratch path"
+    );
+    let workspaces = storage
+        .list_workspaces(NO_PROJECT_ID)
+        .await
+        .expect("hidden workspaces");
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].worktree_path, space.root_path);
+}
+
+#[tokio::test]
+async fn ensure_no_project_space_rejects_taken_roots_and_a_non_directory_home() {
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home directory");
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir_all(&scratch).expect("scratch directory");
+    let storage = open_storage(&root.path().join("db")).await;
+    storage
+        .create_project("Home", home.to_str().expect("utf8 home"), "main")
+        .await
+        .expect("register home");
+    storage
+        .create_project("Scratch", scratch.to_str().expect("utf8 scratch"), "main")
+        .await
+        .expect("register scratch");
+
+    let conflict = storage
+        .ensure_no_project_space(&home, &scratch)
+        .await
+        .expect_err("both candidate roots are already registered");
+    assert!(
+        matches!(&conflict, CoreError::InvalidState(_)),
+        "a root conflict must be InvalidState: {conflict}"
+    );
+    assert!(
+        storage
+            .get_no_project_space()
+            .await
+            .expect("get after failure")
+            .is_none(),
+        "a failed ensure must not leave a hidden project behind"
+    );
+
+    let file_home = root.path().join("home-file");
+    std::fs::write(&file_home, b"not a directory").expect("home file");
+    let error = storage
+        .ensure_no_project_space(&file_home, &scratch)
+        .await
+        .expect_err("home is not a directory");
+    assert!(
+        matches!(&error, CoreError::InvalidState(_)),
+        "a non-directory home must be InvalidState: {error}"
     );
 }

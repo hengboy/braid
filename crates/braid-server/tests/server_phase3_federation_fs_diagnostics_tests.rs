@@ -257,6 +257,75 @@ async fn new_rig(host_kind: HostKind, roots: Vec<PathBuf>, data_dir: Option<Path
     }
 }
 
+/// Hidden-space rig confined to a temp tree: the home path is already a normal project, so the
+/// hidden root can only be a scratch directory created inside this same temp tree.
+async fn new_no_project_rig() -> Rig {
+    let dir = TempDir::new().expect("temp dir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home directory");
+    let data_dir = dir.path().to_path_buf();
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.path().join("db"),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+    })
+    .await
+    .expect("storage should open");
+    storage
+        .create_project("Home", home.to_str().expect("utf8 home"), "main")
+        .await
+        .expect("normal project at home");
+    let tokens = TokenService::with_memory_token(storage.clone(), MEMORY_TOKEN);
+    let pairing = PairingStore::new(dir.path().join("pairing_codes.json"));
+    let identity = HostIdentity::load_or_create(&dir.path().join("host.json")).expect("identity");
+    let provider = Arc::new(MockProvider::new("codex", Default::default()));
+    let providers: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let runtime = Runtime::spawn(
+        storage.clone(),
+        providers.clone(),
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig::default(),
+    )
+    .await
+    .expect("runtime should spawn");
+    let secrets = Arc::new(MemorySecretStore::default());
+    let registry = Arc::new(HostRegistry::new(storage.clone(), secrets.clone()));
+    let state = ServerState::with_collaborators(
+        storage.clone(),
+        tokens.clone(),
+        pairing.clone(),
+        BlobStore::new(dir.path().join("blobs")),
+        runtime.clone(),
+        providers.clone(),
+        identity.clone(),
+        ServerConfig {
+            host_kind: HostKind::LocalEmbedded,
+            ..ServerConfig::loopback()
+        },
+        ServerCollaborators {
+            host_registry: Some(registry.clone()),
+            allowed_project_roots: vec![data_dir.clone()],
+            data_dir: data_dir.clone(),
+            supports_sdk_bridge: true,
+            ..Default::default()
+        },
+    );
+    Rig {
+        dir,
+        state,
+        storage,
+        tokens,
+        pairing,
+        registry,
+        secrets,
+        runtime,
+        providers,
+        identity,
+        data_dir,
+        thread_id: String::new(),
+    }
+}
+
 fn request(method: &str, path: &str) -> Request<Body> {
     Request::builder()
         .method(method)
@@ -2523,4 +2592,118 @@ async fn host_credentials_are_post_only_bearer_only_and_never_cached() {
     let credentials: RemoteHostCredentialsResponse =
         serde_json::from_value(body_json(allowed).await).expect("credentials");
     assert_eq!(credentials.token, token);
+}
+
+// Hidden "No Project" space routes: additive schema plus a hidden-space lifecycle that never
+// leaks into the ordinary project listing.
+#[tokio::test]
+async fn no_project_routes_require_additive_hidden_schema_columns() {
+    let r = new_no_project_rig().await;
+    let projects = r
+        .storage
+        .read_string_column("SELECT name FROM pragma_table_info('proj_projects')")
+        .await
+        .expect("project columns");
+    assert!(
+        projects.iter().any(|name| name == "hidden"),
+        "proj_projects must expose a hidden column"
+    );
+    let threads = r
+        .storage
+        .read_string_column("SELECT name FROM pragma_table_info('proj_threads')")
+        .await
+        .expect("thread columns");
+    assert!(
+        threads.iter().any(|name| name == "archived_at"),
+        "proj_threads must expose an archived_at column"
+    );
+}
+
+#[tokio::test]
+async fn no_project_get_is_404_before_the_space_is_ensured() {
+    let r = new_no_project_rig().await;
+    let router = build_router(r.state.clone());
+    let response = http(
+        router,
+        with_bearer(request("GET", "/api/no-project"), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "the hidden space must not exist before POST"
+    );
+}
+
+#[tokio::test]
+async fn no_project_post_is_idempotent_and_its_threads_route_is_not_404() {
+    let r = new_no_project_rig().await;
+    let router = build_router(r.state.clone());
+
+    let created = http(
+        router.clone(),
+        with_bearer(request("POST", "/api/no-project"), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        created.status(),
+        StatusCode::OK,
+        "POST /api/no-project must create the hidden space"
+    );
+    let created: Value = body_json(created).await;
+    assert_eq!(
+        created["project_id"],
+        json!("no-project"),
+        "the hidden project must carry the stable id"
+    );
+    assert_eq!(created["name"], json!("No Project"));
+
+    let again = http(
+        router.clone(),
+        with_bearer(request("POST", "/api/no-project"), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::OK, "a second POST must succeed");
+    let again: Value = body_json(again).await;
+    assert_eq!(
+        again["project_id"],
+        json!("no-project"),
+        "a second POST must keep the same hidden id"
+    );
+
+    let listed = http(
+        router.clone(),
+        with_bearer(request("GET", "/api/projects"), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed: Value = body_json(listed).await;
+    assert!(
+        listed["projects"]
+            .as_array()
+            .expect("project array")
+            .iter()
+            .all(|project| project["project_id"] != json!("no-project")),
+        "GET /api/projects must never list the hidden space"
+    );
+
+    let threads = http(
+        router,
+        with_bearer(
+            request("GET", "/api/projects/no-project/threads"),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(
+        threads.status(),
+        StatusCode::OK,
+        "the hidden project's thread list must be readable instead of 404"
+    );
+    let threads: Value = body_json(threads).await;
+    assert_eq!(
+        threads["threads"],
+        json!([]),
+        "a fresh hidden space has no threads"
+    );
 }

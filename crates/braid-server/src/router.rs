@@ -129,6 +129,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             get(api_projects::list_projects).post(api_projects::create_project),
         )
         .route(
+            "/no-project",
+            get(api_projects::get_no_project).post(api_projects::create_no_project),
+        )
+        .route(
             "/projects/{project_id}",
             patch(api_projects::update_project),
         )

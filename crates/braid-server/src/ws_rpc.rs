@@ -440,10 +440,17 @@ async fn open_subscription(
         action_approvals,
         attachments,
     };
-    if let Some(workspace) = state
+    // The hidden "No Project" space runs in a shared scratch root, so its threads never attach a
+    // workspace watcher for that root.
+    let hidden_project = state
         .storage
-        .get_workspace(&result.thread.workspace_id)
-        .await?
+        .project_is_hidden(&result.thread.project_id)
+        .await?;
+    if !hidden_project
+        && let Some(workspace) = state
+            .storage
+            .get_workspace(&result.thread.workspace_id)
+            .await?
         && let Err(error) = state
             .ports
             .watcher

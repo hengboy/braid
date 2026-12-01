@@ -1895,3 +1895,30 @@ fn host_capabilities_expose_federation_flags_with_legacy_defaults() {
     assert_eq!(value["supports_sdk_bridge"], json!(true));
     assert!(value.get("future").is_none());
 }
+
+#[test]
+fn hidden_project_json_stays_additive_on_the_project_dto() {
+    let hidden: Project = serde_json::from_value(json!({
+        "project_id": "p-hidden",
+        "name": "No Project",
+        "hidden": 1,
+        "future_flag": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&hidden).unwrap();
+    assert_eq!(value["project_id"], json!("p-hidden"));
+    assert_eq!(value["name"], json!("No Project"));
+    assert!(
+        value.get("future_flag").is_none(),
+        "an unknown field must stay ignored"
+    );
+
+    let legacy: Project = serde_json::from_value(json!({ "project_id": "p-legacy" })).unwrap();
+    let legacy_value = serde_json::to_value(legacy).unwrap();
+    assert_eq!(legacy_value["project_id"], json!("p-legacy"));
+    assert!(
+        legacy_value.get("auto_worktree").is_some(),
+        "a missing optional auto_worktree must still round-trip"
+    );
+    assert_eq!(legacy_value["auto_worktree"], json!(null));
+}

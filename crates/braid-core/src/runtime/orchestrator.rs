@@ -1331,7 +1331,7 @@ impl Actor {
         now: i64,
     ) -> Result<Outcome, CoreError> {
         let project = sqlx::query(
-            "SELECT root_path, default_branch, auto_worktree FROM proj_projects \
+            "SELECT root_path, default_branch, auto_worktree, hidden FROM proj_projects \
              WHERE project_id = ?",
         )
         .bind(&params.project_id)
@@ -1346,6 +1346,7 @@ impl Actor {
         let project_root: String = project.try_get("root_path")?;
         let default_branch: String = project.try_get("default_branch")?;
         let auto_worktree: i64 = project.try_get("auto_worktree")?;
+        let hidden: i64 = project.try_get("hidden")?;
         let main_workspace = main_workspace_id(transaction, &params.project_id)
             .await?
             .ok_or_else(|| CoreError::InvalidState("project has no main workspace".to_owned()))?;
@@ -1354,7 +1355,7 @@ impl Actor {
         // worktree request then fails closed instead of silently creating the thread on `main`.
         let root_usable = Path::new(&project_root).is_dir();
         let requested = params.workspace_mode.unwrap_or(WorkspaceMode::Auto);
-        let use_worktree = match requested {
+        let requested_worktree = match requested {
             WorkspaceMode::Main => false,
             WorkspaceMode::Worktree => {
                 if !root_usable {
@@ -1371,6 +1372,9 @@ impl Actor {
             }
             WorkspaceMode::Auto | WorkspaceMode::Unknown => root_usable && auto_worktree != 0,
         };
+        // The hidden space always binds its single main workspace: its root is a shared scratch
+        // directory, so an explicit worktree request never forks or fails a checkout there.
+        let use_worktree = requested_worktree && hidden == 0;
 
         let thread_id = uuid::Uuid::now_v7().to_string();
         let mut created_workspace: Option<Workspace> = None;
@@ -4536,32 +4540,44 @@ impl Actor {
         if claimed.rows_affected() == 0 {
             return Ok(());
         }
-        // One deduped snapshot per completed turn. The checkpoint id is fixed here so a retried
-        // outbox pass reuses the same reference instead of leaving an orphan behind.
-        self.outbox
-            .enqueue_in_tx(
-                &mut transaction,
-                "create_checkpoint",
-                Some(&turn_id),
-                json!({
-                    "thread_id": &thread_id,
-                    "turn_id": &turn_id,
-                    "checkpoint_id": uuid::Uuid::now_v7().to_string(),
-                }),
-                3,
-            )
-            .await?;
-        // The stack above the thread's branch may have changed while the turn ran, so the same
-        // transaction schedules a read-only refresh that can never fail the completed turn.
-        self.outbox
-            .enqueue_in_tx(
-                &mut transaction,
-                "sync_pr",
-                Some(&format!("thread:{thread_id}")),
-                json!({ "thread_id": &thread_id }),
-                PR_SYNC_RETRIES,
-            )
-            .await?;
+        // A hidden-space turn runs in the shared scratch root rather than a Git checkout, so it
+        // captures no checkpoint and refreshes no pull-request stack.
+        let hidden_project: i64 = sqlx::query_scalar(
+            "SELECT p.hidden FROM proj_threads t \
+             JOIN proj_projects p ON p.project_id = t.project_id WHERE t.thread_id = ?",
+        )
+        .bind(&thread_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .unwrap_or(0);
+        if hidden_project == 0 {
+            // One deduped snapshot per completed turn. The checkpoint id is fixed here so a retried
+            // outbox pass reuses the same reference instead of leaving an orphan behind.
+            self.outbox
+                .enqueue_in_tx(
+                    &mut transaction,
+                    "create_checkpoint",
+                    Some(&turn_id),
+                    json!({
+                        "thread_id": &thread_id,
+                        "turn_id": &turn_id,
+                        "checkpoint_id": uuid::Uuid::now_v7().to_string(),
+                    }),
+                    3,
+                )
+                .await?;
+            // The stack above the thread's branch may have changed while the turn ran, so the same
+            // transaction schedules a read-only refresh that can never fail the completed turn.
+            self.outbox
+                .enqueue_in_tx(
+                    &mut transaction,
+                    "sync_pr",
+                    Some(&format!("thread:{thread_id}")),
+                    json!({ "thread_id": &thread_id }),
+                    PR_SYNC_RETRIES,
+                )
+                .await?;
+        }
         let completed = Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,
