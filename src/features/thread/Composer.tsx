@@ -1,4 +1,7 @@
-import type { FollowUpBehavior } from "@braid/client-runtime";
+import type {
+  FavoriteModelPreference,
+  FollowUpBehavior,
+} from "@braid/client-runtime";
 import type {
   AttachmentInfo,
   DeliveryIntent,
@@ -12,17 +15,19 @@ import type {
 } from "@braid/protocol-ts";
 import {
   ArrowUp,
+  Check,
   ChevronDown,
+  ChevronRight,
   Folder,
   GitBranch,
   Monitor,
   Paperclip,
   Plus,
+  Star,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
-import { Select } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 
 /** A `[label](braid-ctx://v1/...)` reference offered by the host or a plugin. */
@@ -64,41 +69,69 @@ export type ComposerProps = {
   onSelectProject?: (projectId: string) => void;
   /** Creates a thread for the selected project in the requested checkout mode. */
   onStartThread?: (mode: "auto" | "worktree" | "main") => void;
+  /** Persisted favorite model pairs, complete rather than host-filtered. */
+  favoriteModels?: FavoriteModelPreference[];
+  /** Adds or removes one favorite pair without selecting the model. */
+  onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
 };
 
-type Option = { value: string; label: string };
+/** One selectable model of an agent provider in the composer cascade. */
+type AgentModel = {
+  id: string;
+  label: string;
+  efforts: string[];
+  defaultEffort: string | null;
+};
+
+/** One agent provider column entry; `health` is the probe status words. */
+type AgentGroup = {
+  id: string;
+  label: string;
+  health: string;
+  models: AgentModel[];
+};
 
 type ContextMenu = "host" | "project" | "branch" | null;
 
-const MODEL_VALUE_SEPARATOR = "|";
-
-function providerOptions(
+/**
+ * Providers and their models as the cascade renders them. A host that never
+ * probed its providers still offers the thread's own provider and model, so
+ * model selection keeps working on such a host.
+ */
+function agentGroups(
   thread: Thread,
   descriptor?: HostDescriptor,
-): Option[] {
+): AgentGroup[] {
   const providers = descriptor?.available_providers ?? [];
+  const fallbackModel = (): AgentModel => ({
+    id: thread.model,
+    label: thread.model,
+    efforts: thread.reasoning_effort ? [thread.reasoning_effort] : [],
+    defaultEffort: thread.reasoning_effort,
+  });
   if (providers.length === 0) {
-    return [{ value: thread.provider, label: thread.provider }];
+    return [
+      {
+        id: thread.provider,
+        label: thread.provider,
+        health: "unknown",
+        models: [fallbackModel()],
+      },
+    ];
   }
   return providers.map((provider) => ({
-    value: provider.provider_id,
+    id: provider.provider_id,
     label: provider.display_name,
-  }));
-}
-
-function modelsOfProvider(
-  descriptor: HostDescriptor | undefined,
-  providerId: string,
-): Option[] {
-  const provider = descriptor?.available_providers.find(
-    (candidate) => candidate.provider_id === providerId,
-  );
-  if (!provider || provider.models.length === 0) {
-    return [];
-  }
-  return provider.models.map((model) => ({
-    value: model.model_id,
-    label: model.display_name,
+    health: provider.health.status,
+    models:
+      provider.models.length > 0
+        ? provider.models.map((model) => ({
+            id: model.model_id,
+            label: model.display_name,
+            efforts: model.reasoning_efforts,
+            defaultEffort: model.default_reasoning_effort,
+          }))
+        : [fallbackModel()],
   }));
 }
 
@@ -140,24 +173,41 @@ function providerCapabilities(
   )?.capabilities;
 }
 
-function modelValue(providerId: string, modelId: string): string {
-  return `${providerId}${MODEL_VALUE_SEPARATOR}${modelId}`;
+/**
+ * Reads `(max-width: 639px)`, the width where the cascade stops rendering a
+ * third column and inlines the effort list under the hovered model instead.
+ */
+function useCompactViewport(): boolean {
+  const query = "(max-width: 639px)";
+  const [compact, setCompact] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(query).matches
+      : false,
+  );
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const list = window.matchMedia(query);
+    setCompact(list.matches);
+    const onChange = (event: MediaQueryListEvent) => setCompact(event.matches);
+    list.addEventListener("change", onChange);
+    return () => list.removeEventListener("change", onChange);
+  }, []);
+  return compact;
 }
 
-function splitModelValue(
-  value: string,
-  fallbackProvider: string,
-  fallbackModel: string,
-): { providerId: string; modelId: string } {
-  const separator = value.indexOf(MODEL_VALUE_SEPARATOR);
-  if (separator < 0) {
-    return { providerId: fallbackProvider, modelId: fallbackModel };
-  }
-  return {
-    providerId: value.slice(0, separator),
-    modelId: value.slice(separator + MODEL_VALUE_SEPARATOR.length),
-  };
-}
+const CASCADE_PANEL =
+  "absolute bottom-full left-0 z-30 mb-1.5 flex max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-border-strong bg-surface-raised shadow-2xl";
+
+const CASCADE_HEADING =
+  "px-2 pt-1 pb-1.5 mb-1 border-b border-border text-[10px] font-semibold tracking-wider text-muted-foreground uppercase";
+
+const CASCADE_OPTION =
+  "flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-left text-xs text-foreground hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none";
 
 const CONTEXT_BUTTON =
   "inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
@@ -192,8 +242,9 @@ export function Composer({
   selectedProjectId,
   onSelectProject,
   onStartThread,
+  favoriteModels = [],
+  onToggleFavoriteModel,
 }: ComposerProps) {
-  const providers = providerOptions(thread, descriptor);
   const [providerId, setProviderId] = useState(thread.provider);
   const [modelId, setModelId] = useState(thread.model);
   const [reasoning, setReasoning] = useState(thread.reasoning_effort ?? "");
@@ -207,11 +258,22 @@ export function Composer({
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
   const [contextOpen, setContextOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+  const [reasoningOpen, setReasoningOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
   const [pathInput, setPathInput] = useState("");
   const [pathError, setPathError] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [modelGroup, setModelGroup] = useState(thread.provider);
+  const [hoveredModel, setHoveredModel] = useState<{
+    providerId: string;
+    modelId: string;
+  } | null>(null);
+  const [focusRequest, setFocusRequest] = useState<{
+    column: "agent" | "model" | "effort";
+    nonce: number;
+  } | null>(null);
+  const compact = useCompactViewport();
 
   // Each popup tracks its own trigger and panel so a pointer press anywhere
   // outside that region dismisses it without disturbing option clicks.
@@ -220,7 +282,12 @@ export function Composer({
   const branchMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const reasoningMenuRef = useRef<HTMLDivElement | null>(null);
   const permissionsMenuRef = useRef<HTMLDivElement | null>(null);
+  const agentsRef = useRef<HTMLDivElement | null>(null);
+  const modelsRef = useRef<HTMLDivElement | null>(null);
+  const effortsRef = useRef<HTMLDivElement | null>(null);
+  const leaveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const dismissOutside = (event: PointerEvent) => {
@@ -239,9 +306,13 @@ export function Composer({
       }
       if (!modelMenuRef.current?.contains(target)) {
         setModelOpen(false);
+        setHoveredModel(null);
       }
       if (!contextMenuRef.current?.contains(target)) {
         setContextOpen(false);
+      }
+      if (!reasoningMenuRef.current?.contains(target)) {
+        setReasoningOpen(false);
       }
       if (!permissionsMenuRef.current?.contains(target)) {
         setPermissionsOpen(false);
@@ -251,24 +322,67 @@ export function Composer({
     return () => document.removeEventListener("pointerdown", dismissOutside);
   }, []);
 
-  const modelGroups = providers.map((provider) => {
-    const models = modelsOfProvider(descriptor, provider.value);
-    return {
-      provider,
-      models:
-        models.length > 0
-          ? models
-          : [{ value: thread.model, label: thread.model }],
+  // The hover column clears on a short delay so crossing the gap between the
+  // model and effort columns does not flicker it away.
+  useEffect(() => {
+    return () => {
+      if (leaveTimerRef.current !== null) {
+        window.clearTimeout(leaveTimerRef.current);
+      }
     };
-  });
-  const efforts = reasoningOptions(thread, descriptor, providerId, modelId);
+  }, []);
+
+  // Column traversal focuses the first option of the requested column after the
+  // state update has rendered that column.
+  useEffect(() => {
+    if (!focusRequest) {
+      return;
+    }
+    const container =
+      focusRequest.column === "agent"
+        ? agentsRef.current
+        : focusRequest.column === "model"
+          ? modelsRef.current
+          : effortsRef.current;
+    container?.querySelector<HTMLElement>('[role="option"]')?.focus();
+  }, [focusRequest]);
+
+  const agents = agentGroups(thread, descriptor);
   const selectedProvider =
-    providers.find((provider) => provider.value === providerId)?.label ??
-    providerId;
+    agents.find((agent) => agent.id === providerId)?.label ?? providerId;
   const selectedModelLabel =
-    modelGroups
-      .flatMap((group) => group.models)
-      .find((model) => model.value === modelId)?.label ?? modelId;
+    agents
+      .find((agent) => agent.id === providerId)
+      ?.models.find((model) => model.id === modelId)?.label ??
+    agents
+      .flatMap((agent) => agent.models)
+      .find((model) => model.id === modelId)?.label ??
+    modelId;
+  const favoriteRows = favoriteModels
+    .map((favorite) => {
+      const agent = agents.find((item) => item.id === favorite.providerId);
+      const model = agent?.models.find((item) => item.id === favorite.modelId);
+      return agent && model ? { agent, model } : null;
+    })
+    .filter(
+      (row): row is { agent: AgentGroup; model: AgentModel } => row !== null,
+    );
+  const activeAgent = agents.find((agent) => agent.id === modelGroup);
+  const groupRows: { agent: AgentGroup; model: AgentModel }[] =
+    modelGroup === "favorites"
+      ? favoriteRows
+      : (activeAgent?.models ?? []).map((model) => ({
+          agent: activeAgent as AgentGroup,
+          model,
+        }));
+  const hoveredAgent = agents.find(
+    (agent) => agent.id === hoveredModel?.providerId,
+  );
+  const hoveredModelRow = hoveredAgent?.models.find(
+    (model) => model.id === hoveredModel?.modelId,
+  );
+  const hoveredEfforts = hoveredModelRow?.efforts ?? [];
+  const efforts = reasoningOptions(thread, descriptor, providerId, modelId);
   const capabilities = providerCapabilities(descriptor, providerId);
   const steerable = canSteer(descriptor, providerId);
   const reasoningSupported = capabilities?.supports_reasoning_effort !== false;
@@ -321,22 +435,60 @@ export function Composer({
     contextChips.filter((chip) => chip.uri.includes("braid-ctx://v1/file/"))
       .length;
 
-  const changeProvider = (nextProvider: string) => {
-    setProviderId(nextProvider);
-    const nextModel = modelsOfProvider(descriptor, nextProvider)[0];
-    if (nextModel) {
-      setModelId(nextModel.value);
+  const clearLeaveTimer = () => {
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
     }
-    setReasoning("");
   };
 
-  const changeModel = (value: string) => {
-    const next = splitModelValue(value, providerId, modelId);
-    if (next.providerId !== providerId) {
-      changeProvider(next.providerId);
+  const requestFocus = (column: "agent" | "model" | "effort") => {
+    setFocusRequest({ column, nonce: Date.now() });
+  };
+
+  const closeModelPicker = () => {
+    clearLeaveTimer();
+    setModelOpen(false);
+    setHoveredModel(null);
+  };
+
+  const selectModelGroup = (group: string) => {
+    setModelGroup(group);
+    setHoveredModel(null);
+    clearLeaveTimer();
+  };
+
+  const applyModel = (
+    nextProviderId: string,
+    model: AgentModel,
+    effort?: string,
+  ) => {
+    setProviderId(nextProviderId);
+    setModelId(model.id);
+    setReasoning(effort !== undefined ? effort : (model.defaultEffort ?? ""));
+    closeModelPicker();
+  };
+
+  const isSelectedModel = (agent: AgentGroup, model: AgentModel) =>
+    agent.id === providerId && model.id === modelId;
+
+  const isFavorite = (agent: AgentGroup, model: AgentModel) =>
+    favoriteModels.some(
+      (favorite) =>
+        favorite.providerId === agent.id && favorite.modelId === model.id,
+    );
+
+  const openModels = () => {
+    const next = !modelOpen;
+    setModelOpen(next);
+    setReasoningOpen(false);
+    setPermissionsOpen(false);
+    if (next) {
+      selectModelGroup(providerId);
+    } else {
+      clearLeaveTimer();
+      setHoveredModel(null);
     }
-    setModelId(next.modelId);
-    setReasoning("");
   };
 
   const upload = (files: FileList | null) => {
@@ -456,6 +608,210 @@ export function Composer({
     setPermissionsOpen(false);
   };
 
+  const renderAgentOption = (options: {
+    id: string;
+    label: string;
+    health?: string;
+    favorites?: boolean;
+  }) => {
+    const selected = options.id === modelGroup;
+    return (
+      <div
+        key={options.id}
+        role="option"
+        aria-selected={selected}
+        tabIndex={0}
+        className={CASCADE_OPTION}
+        onMouseEnter={() => selectModelGroup(options.id)}
+        onClick={() => selectModelGroup(options.id)}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            selectModelGroup(options.id);
+            requestFocus("model");
+          } else if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            selectModelGroup(options.id);
+          }
+        }}
+      >
+        {options.favorites ? (
+          <Star
+            aria-hidden="true"
+            className="size-3 shrink-0 text-amber-400"
+            fill="currentColor"
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              options.health === "ready"
+                ? "bg-success"
+                : options.health === "unauthenticated" ||
+                    options.health === "error"
+                  ? "bg-danger"
+                  : "bg-muted-foreground",
+            )}
+          />
+        )}
+        <span className="min-w-0 flex-1 truncate">{options.label}</span>
+        {options.favorites ? (
+          <span className="shrink-0 text-[10px] text-muted-foreground">
+            {favoriteRows.length}
+          </span>
+        ) : null}
+      </div>
+    );
+  };
+
+  const renderEffortList = (agent: AgentGroup, model: AgentModel) => {
+    const modelSelected = isSelectedModel(agent, model);
+    const entries = ["", ...model.efforts.filter((effort) => effort !== "")];
+    return (
+      <div
+        ref={effortsRef}
+        role="listbox"
+        aria-label="Thinking effort"
+        className="py-1"
+      >
+        {entries.map((value) => {
+          const active = modelSelected && reasoning === value;
+          return (
+            <div
+              key={value === "" ? "default" : value}
+              role="option"
+              aria-selected={active}
+              tabIndex={0}
+              className={CASCADE_OPTION}
+              onClick={() => applyModel(agent.id, model, value)}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowLeft") {
+                  event.preventDefault();
+                  setHoveredModel({ providerId: agent.id, modelId: model.id });
+                  requestFocus("model");
+                } else if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  applyModel(agent.id, model, value);
+                }
+              }}
+            >
+              <span className="w-3 shrink-0">
+                {active ? (
+                  <Check aria-hidden="true" className="size-3 text-accent" />
+                ) : null}
+              </span>
+              <span className="truncate">
+                {value === "" ? "Default" : value}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderModelRow = (
+    agent: AgentGroup,
+    model: AgentModel,
+    showProvider: boolean,
+  ) => {
+    const selected = isSelectedModel(agent, model);
+    const saved = isFavorite(agent, model);
+    const pair = { providerId: agent.id, modelId: model.id };
+    const inlineEfforts =
+      compact &&
+      hoveredModel?.providerId === agent.id &&
+      hoveredModel.modelId === model.id &&
+      model.efforts.length > 0;
+    return (
+      <fieldset
+        key={`${agent.id}|${model.id}`}
+        className="m-0 flex flex-col border-0 p-0"
+        onMouseEnter={() => {
+          clearLeaveTimer();
+          setHoveredModel(pair);
+        }}
+        onMouseLeave={() => {
+          clearLeaveTimer();
+          leaveTimerRef.current = window.setTimeout(() => {
+            setHoveredModel(null);
+            leaveTimerRef.current = null;
+          }, 120);
+        }}
+      >
+        <div className="flex items-center">
+          <div
+            role="option"
+            aria-selected={selected}
+            tabIndex={0}
+            className={cn(CASCADE_OPTION, "min-w-0 flex-1")}
+            onClick={() =>
+              applyModel(agent.id, model, model.defaultEffort ?? "")
+            }
+            onKeyDown={(event) => {
+              if (event.key === "ArrowRight" && model.efforts.length > 0) {
+                event.preventDefault();
+                setHoveredModel(pair);
+                requestFocus("effort");
+              } else if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                requestFocus("agent");
+              } else if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                applyModel(agent.id, model, model.defaultEffort ?? "");
+              }
+            }}
+          >
+            <span className="w-3 shrink-0">
+              {selected ? (
+                <Check aria-hidden="true" className="size-3 text-accent" />
+              ) : null}
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate">{model.label}</span>
+              {showProvider ? (
+                <span className="truncate text-[10px] text-muted-foreground">
+                  {agent.label}
+                </span>
+              ) : null}
+            </span>
+            {model.efforts.length > 0 ? (
+              <ChevronRight
+                aria-hidden="true"
+                className="size-3 shrink-0 text-muted-foreground"
+              />
+            ) : null}
+          </div>
+          <button
+            type="button"
+            aria-label={`${saved ? "Unfavorite" : "Favorite"} ${agent.label} ${model.label}`}
+            aria-pressed={saved}
+            disabled={!onToggleFavoriteModel}
+            className="shrink-0 rounded-sm p-1 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggleFavoriteModel?.(agent.id, model.id);
+            }}
+          >
+            <Star
+              aria-hidden="true"
+              className={cn("size-3", saved && "text-amber-400")}
+              fill={saved ? "currentColor" : "none"}
+            />
+          </button>
+        </div>
+        {inlineEfforts ? renderEffortList(agent, model) : null}
+      </fieldset>
+    );
+  };
+
+  const showEffortColumn =
+    !compact &&
+    modelOpen &&
+    hoveredModelRow !== undefined &&
+    hoveredEfforts.length > 0;
+
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-1">
       <form
@@ -468,7 +824,9 @@ export function Composer({
           if (event.key === "Escape") {
             setMenu(null);
             setModelOpen(false);
+            setHoveredModel(null);
             setContextOpen(false);
+            setReasoningOpen(false);
             setPermissionsOpen(false);
           }
         }}
@@ -872,15 +1230,16 @@ export function Composer({
             <button
               type="button"
               id="composer-model"
-              aria-label="Model"
+              aria-label="Models"
+              title="Models"
               aria-haspopup="listbox"
               aria-expanded={modelOpen}
               className={cn(CONTEXT_BUTTON, "max-w-64 text-foreground")}
-              onClick={() => setModelOpen((open) => !open)}
+              onClick={openModels}
               onKeyDown={(event) => {
                 if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
-                  setModelOpen((open) => !open);
+                  openModels();
                 }
               }}
             >
@@ -890,85 +1249,166 @@ export function Composer({
               <ChevronDown aria-hidden="true" className="size-3" />
             </button>
             {modelOpen ? (
-              <div className={CONTEXT_POPUP}>
-                <div role="listbox" aria-label="Models">
-                  {modelGroups.map((group) => (
-                    <fieldset
-                      key={group.provider.value}
-                      aria-label={String(group.provider.label)}
-                      className="m-0 border-0 p-0 py-0.5"
-                    >
-                      <div className="px-2 pt-1 pb-1 text-[0.65rem] font-medium tracking-wide text-muted-foreground uppercase">
-                        {group.provider.label}
-                      </div>
-                      {group.models.map((model) => (
-                        <div
-                          key={modelValue(group.provider.value, model.value)}
-                          role="option"
-                          aria-selected={model.value === modelId}
-                          tabIndex={0}
-                          className={CONTEXT_OPTION}
-                          onClick={() => {
-                            changeModel(
-                              modelValue(group.provider.value, model.value),
-                            );
-                            setModelOpen(false);
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" || event.key === " ") {
-                              event.preventDefault();
-                              changeModel(
-                                modelValue(group.provider.value, model.value),
-                              );
-                              setModelOpen(false);
-                            }
-                          }}
-                        >
-                          <span className="truncate">{model.label}</span>
-                        </div>
-                      ))}
-                    </fieldset>
-                  ))}
+              <div className={CASCADE_PANEL}>
+                <div className="w-32 shrink-0 border-r border-border sm:w-40">
+                  <div className={CASCADE_HEADING}>Agents</div>
+                  <div
+                    ref={agentsRef}
+                    role="listbox"
+                    aria-label="Agents"
+                    className="py-1"
+                  >
+                    {renderAgentOption({
+                      id: "favorites",
+                      label: "Favorites",
+                      favorites: true,
+                    })}
+                    {agents.map((agent) =>
+                      renderAgentOption({
+                        id: agent.id,
+                        label: agent.label,
+                        health: agent.health,
+                      }),
+                    )}
+                  </div>
                 </div>
+                <div className="w-44 shrink-0 sm:w-56">
+                  <div className={CASCADE_HEADING}>
+                    {modelGroup === "favorites" ? "Favorite Models" : "Models"}
+                  </div>
+                  <div
+                    ref={modelsRef}
+                    role="listbox"
+                    aria-label="Models"
+                    className="max-h-72 overflow-y-auto py-1"
+                  >
+                    {groupRows.length === 0 && modelGroup === "favorites" ? (
+                      <p className="px-2 py-1 text-[11px] leading-snug text-muted-foreground">
+                        No favorite models yet. Click the star next to any model
+                        to pin it here.
+                      </p>
+                    ) : (
+                      groupRows.map((row) =>
+                        renderModelRow(
+                          row.agent,
+                          row.model,
+                          modelGroup === "favorites",
+                        ),
+                      )
+                    )}
+                  </div>
+                </div>
+                {showEffortColumn && hoveredAgent && hoveredModelRow ? (
+                  <fieldset
+                    className="m-0 w-40 shrink-0 border-0 border-l border-border p-0"
+                    onMouseEnter={clearLeaveTimer}
+                  >
+                    <div className={CASCADE_HEADING}>Thinking effort</div>
+                    {renderEffortList(hoveredAgent, hoveredModelRow)}
+                  </fieldset>
+                ) : null}
               </div>
             ) : null}
           </div>
 
           {reasoningSupported ? (
-            <>
-              <label className="sr-only" htmlFor="composer-reasoning">
-                Reasoning
-              </label>
-              <Select
+            <div className="relative" ref={reasoningMenuRef}>
+              <button
+                type="button"
                 id="composer-reasoning"
-                variant="ghost"
-                value={reasoning}
-                onChange={(event) => setReasoning(event.target.value)}
+                aria-label="Thinking effort"
+                title="Thinking effort"
+                aria-haspopup="listbox"
+                aria-expanded={reasoningOpen}
+                className={CONTEXT_BUTTON}
+                onClick={() => {
+                  const next = !reasoningOpen;
+                  setReasoningOpen(next);
+                  setModelOpen(false);
+                  setHoveredModel(null);
+                  setPermissionsOpen(false);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    const next = !reasoningOpen;
+                    setReasoningOpen(next);
+                    setModelOpen(false);
+                    setHoveredModel(null);
+                    setPermissionsOpen(false);
+                  }
+                }}
               >
-                <option value="">Default</option>
-                {efforts
-                  .filter((effort) => effort !== "")
-                  .map((effort) => (
-                    <option key={effort} value={effort}>
-                      {effort}
-                    </option>
-                  ))}
-              </Select>
-            </>
+                <span>{reasoning || "Default"}</span>
+                <ChevronDown aria-hidden="true" className="size-3" />
+              </button>
+              {reasoningOpen ? (
+                <div className={CONTEXT_POPUP}>
+                  <div className={CASCADE_HEADING}>Thinking effort</div>
+                  <div role="listbox" aria-label="Thinking effort">
+                    {["", ...efforts.filter((effort) => effort !== "")].map(
+                      (value) => (
+                        <div
+                          key={value === "" ? "default" : value}
+                          role="option"
+                          aria-selected={reasoning === value}
+                          tabIndex={0}
+                          className={CASCADE_OPTION}
+                          onClick={() => {
+                            setReasoning(value);
+                            setReasoningOpen(false);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setReasoning(value);
+                              setReasoningOpen(false);
+                            }
+                          }}
+                        >
+                          <span className="w-3 shrink-0">
+                            {reasoning === value ? (
+                              <Check
+                                aria-hidden="true"
+                                className="size-3 text-accent"
+                              />
+                            ) : null}
+                          </span>
+                          <span className="truncate">
+                            {value === "" ? "Default" : value}
+                          </span>
+                        </div>
+                      ),
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </div>
           ) : null}
 
           <div className="relative" ref={permissionsMenuRef}>
             <button
               type="button"
-              aria-label="Permissions"
+              aria-label="Local Permissions"
+              title="Local Permissions"
               aria-haspopup="menu"
               aria-expanded={permissionsOpen}
               className={CONTEXT_BUTTON}
-              onClick={() => setPermissionsOpen((open) => !open)}
+              onClick={() => {
+                const next = !permissionsOpen;
+                setPermissionsOpen(next);
+                setModelOpen(false);
+                setHoveredModel(null);
+                setReasoningOpen(false);
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
-                  setPermissionsOpen((open) => !open);
+                  const next = !permissionsOpen;
+                  setPermissionsOpen(next);
+                  setModelOpen(false);
+                  setHoveredModel(null);
+                  setReasoningOpen(false);
                 }
               }}
             >
@@ -980,11 +1420,13 @@ export function Composer({
                 )}
               />
               <span>{permissionLabel}</span>
+              {plan ? <span>· Plan</span> : null}
               <ChevronDown aria-hidden="true" className="size-3" />
             </button>
             {permissionsOpen ? (
               <div className={CONTEXT_POPUP}>
-                <div role="menu" aria-label="Permissions">
+                <div className={CASCADE_HEADING}>Local Permissions</div>
+                <div role="menu" aria-label="Local Permissions">
                   <div
                     role="menuitemradio"
                     aria-checked={!fullAccess}

@@ -1028,7 +1028,7 @@ describe("remote filesystem browsing and capability degradation", () => {
       screen.queryByRole("button", { name: /^steer$/i }),
     ).not.toBeInTheDocument();
     expect(screen.getAllByText(/queue/i).length).toBeGreaterThan(0);
-    expect(screen.queryByLabelText(/reasoning/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/thinking effort/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /permissions/i }));
     expect(
       screen.queryByRole("menuitem", { name: /plan mode/i }),

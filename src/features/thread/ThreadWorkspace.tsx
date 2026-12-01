@@ -1,4 +1,7 @@
-import type { FollowUpBehavior } from "@braid/client-runtime";
+import type {
+  FavoriteModelPreference,
+  FollowUpBehavior,
+} from "@braid/client-runtime";
 import type {
   Activity,
   Approval,
@@ -60,6 +63,9 @@ export type ThreadWorkspaceProps = {
   selectedProjectId?: string | null;
   onSelectProject?: (projectId: string) => void;
   onStartThread?: (mode: "auto" | "worktree" | "main") => void;
+  /** Persisted favorite model pairs forwarded to the composer cascade. */
+  favoriteModels?: FavoriteModelPreference[];
+  onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
   /** Known pull request stacks per thread id; absent or empty stays silent. */
   pullRequestsByThread?: Record<string, PullRequestRecord[]>;
   /** Requests a manual PR re-sync for the given thread. */
@@ -209,6 +215,8 @@ export function ThreadWorkspace({
   selectedProjectId,
   onSelectProject,
   onStartThread,
+  favoriteModels,
+  onToggleFavoriteModel,
   pullRequestsByThread,
   onRefreshPullRequests,
   onRenameThread,
@@ -527,6 +535,8 @@ export function ThreadWorkspace({
           selectedProjectId={selectedProjectId}
           onSelectProject={onSelectProject}
           onStartThread={onStartThread}
+          favoriteModels={favoriteModels}
+          onToggleFavoriteModel={onToggleFavoriteModel}
         />
       </div>
     </section>

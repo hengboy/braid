@@ -119,6 +119,30 @@ function hostDescriptor(): HostDescriptor {
   };
 }
 
+/**
+ * Descriptor for cascade tests: distinct provider and model labels make the
+ * three columns and the composite selection key independently observable.
+ */
+function cascadeDescriptor(): HostDescriptor {
+  const descriptor = hostDescriptor();
+  const claude = descriptor.available_providers.find(
+    (provider) => provider.provider_id === "claude",
+  );
+  if (!claude) {
+    throw new Error("fixture claude provider missing");
+  }
+  claude.display_name = "Claude Code";
+  claude.models = [
+    {
+      model_id: "claude-model-1",
+      display_name: "Sonnet",
+      reasoning_efforts: ["minimal", "high"],
+      default_reasoning_effort: "minimal",
+    },
+  ];
+  return descriptor;
+}
+
 function project(): Project {
   return {
     project_id: "proj-1",
@@ -1337,63 +1361,50 @@ describe("Braid workbench app flow", () => {
   it("composer model list groups by agent tool and keeps the submit payload", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
-    const descriptor = hostDescriptor();
-    const claude = descriptor.available_providers.find(
-      (provider) => provider.provider_id === "claude",
-    );
-    if (!claude || claude.models.length === 0) {
-      throw new Error("fixture claude model missing");
-    }
-    // Distinct display names make it observable that the composer trigger
-    // carries both the provider and the model label.
-    claude.display_name = "Claude Code";
-    claude.models[0]!.display_name = "Sonnet";
-    claude.models[0]!.reasoning_efforts = ["minimal", "high"];
-    claude.models[0]!.default_reasoning_effort = "minimal";
+    const descriptor = cascadeDescriptor();
     client.store.setHostDescriptor(client.hostId, descriptor);
     seedThread(client);
 
     renderApp(client);
 
-    const modelTrigger = screen.getByLabelText("Model");
-    expect(modelTrigger).toHaveTextContent("codex");
-    expect(modelTrigger).toHaveTextContent("codex model");
-    modelTrigger.focus();
-    await user.keyboard("{Enter}");
-    const modelListbox = await screen.findByRole("listbox");
-    expect(
-      within(modelListbox).getByRole("group", { name: "codex" }),
-    ).toBeInTheDocument();
-    expect(
-      within(modelListbox).getByRole("group", { name: "Claude Code" }),
-    ).toBeInTheDocument();
+    const modelTrigger = screen.getByRole("button", { name: "Models" });
+    expect(modelTrigger).toHaveTextContent("codex · codex model");
+    await user.click(modelTrigger);
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+    const models = screen.getByRole("listbox", { name: "Models" });
+    // The Claude Code agent is a column-1 option, not a heading in a flat list.
     await user.click(
-      within(
-        within(modelListbox).getByRole("group", { name: "Claude Code" }),
-      ).getByRole("option", { name: "Sonnet" }),
+      within(agents).getByRole("option", { name: "Claude Code" }),
     );
-    expect(modelTrigger).toHaveTextContent("Claude Code");
-    expect(modelTrigger).toHaveTextContent("Sonnet");
-
-    const reasoningTrigger = screen.getByLabelText("Reasoning");
-    reasoningTrigger.focus();
-    await user.keyboard("{Enter}");
-    const reasoningListbox = await screen.findByRole("listbox");
     expect(
-      within(reasoningListbox).getByRole("option", { name: "minimal" }),
+      within(models).getByRole("option", { name: "Sonnet" }),
     ).toBeInTheDocument();
+    await user.click(within(models).getByRole("option", { name: "Sonnet" }));
+    expect(modelTrigger).toHaveTextContent("Claude Code · Sonnet");
     expect(
-      within(reasoningListbox).getByRole("option", { name: "high" }),
-    ).toBeInTheDocument();
-    expect(
-      within(reasoningListbox).queryByRole("option", { name: "medium" }),
+      screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
-    await user.click(
-      within(reasoningListbox).getByRole("option", { name: "high" }),
-    );
+
+    // Applying the model also applied its default effort in one step.
+    const reasoningTrigger = document.getElementById("composer-reasoning");
+    expect(reasoningTrigger).toHaveTextContent("minimal");
+    await user.click(reasoningTrigger as HTMLElement);
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    expect(
+      within(efforts).getByRole("option", { name: "minimal" }),
+    ).toBeInTheDocument();
+    expect(
+      within(efforts).getByRole("option", { name: "high" }),
+    ).toBeInTheDocument();
+    expect(
+      within(efforts).queryByRole("option", { name: "medium" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(efforts).getByRole("option", { name: "high" }));
 
     const permissionsTrigger = screen.getByRole("button", {
-      name: /permissions/i,
+      name: "Local Permissions",
     });
     expect(permissionsTrigger).toHaveTextContent("Supervised");
     await choosePermissions(user, "Plan mode");
@@ -2529,6 +2540,465 @@ describe("Braid workbench app flow", () => {
     expect(alert).toHaveTextContent(/host rejected the follow-up/i);
     await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+});
+
+describe("composer model cascade", () => {
+  type User = ReturnType<typeof userEvent.setup>;
+
+  let restoreMatchMedia: (() => void) | null = null;
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    restoreMatchMedia?.();
+    restoreMatchMedia = null;
+  });
+
+  function renderCascade(
+    options: {
+      descriptor?: HostDescriptor;
+      threadOverrides?: Partial<Thread>;
+      favorites?: AnyRecord[];
+    } = {},
+  ): FakeClient {
+    if (options.favorites) {
+      const raw = localStorage.getItem("braid.preferences");
+      const parsed = raw ? (JSON.parse(raw) as AnyRecord) : {};
+      localStorage.setItem(
+        "braid.preferences",
+        JSON.stringify({ ...parsed, favoriteModels: options.favorites }),
+      );
+    }
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      options.descriptor ?? cascadeDescriptor(),
+    );
+    seedThread(client, options.threadOverrides);
+    renderApp(client);
+    return client;
+  }
+
+  function modelTrigger(): HTMLElement {
+    return screen.getByRole("button", { name: "Models" });
+  }
+
+  function reasoningTrigger(): HTMLElement {
+    const element = document.getElementById("composer-reasoning");
+    if (!element) {
+      throw new Error("composer reasoning trigger is missing");
+    }
+    return element;
+  }
+
+  function permissionsTrigger(): HTMLElement {
+    return screen.getByRole("button", { name: "Local Permissions" });
+  }
+
+  async function openModels(user: User): Promise<{
+    agents: HTMLElement;
+    models: HTMLElement;
+  }> {
+    await user.click(modelTrigger());
+    return {
+      agents: await screen.findByRole("listbox", { name: "Agents" }),
+      models: screen.getByRole("listbox", { name: "Models" }),
+    };
+  }
+
+  function favoritesOption(agents: HTMLElement): HTMLElement {
+    return within(agents).getByRole("option", { name: /favorites/i });
+  }
+
+  function readFavorites(): AnyRecord[] {
+    const raw = localStorage.getItem("braid.preferences");
+    const parsed = raw ? (JSON.parse(raw) as AnyRecord) : {};
+    return Array.isArray(parsed.favoriteModels)
+      ? (parsed.favoriteModels as AnyRecord[])
+      : [];
+  }
+
+  it("shows compact trigger values and popover titles only while open", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+
+    const model = document.getElementById("composer-model");
+    expect(model?.tagName).toBe("BUTTON");
+    expect(model).toHaveAttribute("aria-label", "Models");
+    expect(model).toHaveAttribute("title", "Models");
+    expect(model?.textContent?.trim()).toBe("codex · codex model");
+    const reasoning = document.getElementById("composer-reasoning");
+    expect(reasoning?.tagName).toBe("BUTTON");
+    expect(reasoning).toHaveAttribute("aria-label", "Thinking effort");
+    expect(reasoning).toHaveAttribute("title", "Thinking effort");
+    expect(reasoning?.textContent?.trim()).toBe("medium");
+    expect(permissionsTrigger().textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "Supervised",
+    );
+
+    for (const title of [
+      "Agents",
+      "Models",
+      "Favorite Models",
+      "Thinking effort",
+      "Local Permissions",
+    ]) {
+      expect(screen.queryByText(title)).not.toBeInTheDocument();
+    }
+
+    await user.click(modelTrigger());
+    expect(screen.getByText("Agents")).toBeInTheDocument();
+    expect(screen.getByText("Models")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByText("Agents")).not.toBeInTheDocument();
+
+    await user.click(reasoningTrigger());
+    expect(screen.getByText("Thinking effort")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    await user.click(permissionsTrigger());
+    expect(screen.getByText("Local Permissions")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    await choosePermissions(user, "Plan mode");
+    expect(permissionsTrigger().textContent).toContain("· Plan");
+  });
+
+  it("shows the empty-favorites hint when no favorite is available", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { agents } = await openModels(user);
+    await user.click(favoritesOption(agents));
+
+    const models = screen.getByRole("listbox", { name: "Models" });
+    expect(within(models).queryAllByRole("option")).toHaveLength(0);
+    expect(
+      screen.getByText(
+        "No favorite models yet. Click the star next to any model to pin it here.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+  });
+
+  it("stars and unstars a model without selecting it or closing the picker", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    await openModels(user);
+    const trigger = modelTrigger();
+    expect(trigger).toHaveTextContent("codex · codex model");
+
+    expect(
+      screen.getByRole("button", { name: "Favorite codex codex model" }),
+    ).toHaveAttribute("aria-pressed", "false");
+    await user.click(
+      screen.getByRole("button", { name: "Favorite codex codex model" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Unfavorite codex codex model" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(trigger).toHaveTextContent("codex · codex model");
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+    expect(readFavorites()).toEqual([
+      { providerId: "codex", modelId: "codex-model-1" },
+    ]);
+
+    await user.click(
+      screen.getByRole("button", { name: "Unfavorite codex codex model" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Favorite codex codex model" }),
+    ).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+    expect(readFavorites()).toEqual([]);
+  });
+
+  it("lists a favorite with its provider label in the Favorites group", async () => {
+    const user = userEvent.setup();
+    renderCascade({
+      favorites: [{ providerId: "codex", modelId: "codex-model-1" }],
+    });
+    const { agents } = await openModels(user);
+    await user.click(favoritesOption(agents));
+
+    const models = screen.getByRole("listbox", { name: "Models" });
+    const row = within(models)
+      .getByText("codex model")
+      .closest('[role="option"]') as HTMLElement | null;
+    expect(row).not.toBeNull();
+    expect(row).toHaveTextContent("codex");
+    expect(
+      within(models).getByRole("button", {
+        name: "Unfavorite codex codex model",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps a favorite from an absent provider when another favorite is toggled off", async () => {
+    const user = userEvent.setup();
+    const ghost = { providerId: "ghost-provider", modelId: "ghost-model" };
+    renderCascade({
+      favorites: [ghost, { providerId: "codex", modelId: "codex-model-1" }],
+    });
+    const { agents } = await openModels(user);
+    await user.click(favoritesOption(agents));
+
+    expect(screen.queryByText("ghost-model")).not.toBeInTheDocument();
+    const models = screen.getByRole("listbox", { name: "Models" });
+    expect(within(models).getByText("codex model")).toBeInTheDocument();
+
+    await user.click(within(agents).getByRole("option", { name: "codex" }));
+    await user.click(
+      screen.getByRole("button", { name: "Unfavorite codex codex model" }),
+    );
+    expect(readFavorites()).toEqual([ghost]);
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+  });
+
+  it("opens on the active agent and switches models without closing the picker", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { agents } = await openModels(user);
+
+    expect(
+      within(agents).getByRole("option", { name: "codex" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(favoritesOption(agents)).not.toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      within(screen.getByRole("listbox", { name: "Models" })).getByRole(
+        "option",
+        { name: "codex model" },
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(agents).getByRole("option", { name: "Claude Code" }),
+    );
+    expect(
+      within(screen.getByRole("listbox", { name: "Models" })).getByRole(
+        "option",
+        { name: "Sonnet" },
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+  });
+
+  it("compares the selection by provider and model", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    const claude = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!codex || !claude) {
+      throw new Error("fixture providers missing");
+    }
+    codex.models = [
+      {
+        model_id: "shared-model",
+        display_name: "Shared Alpha",
+        reasoning_efforts: ["low"],
+        default_reasoning_effort: "low",
+      },
+    ];
+    claude.models = [
+      {
+        model_id: "shared-model",
+        display_name: "Shared Beta",
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+      },
+    ];
+    renderCascade({
+      descriptor,
+      threadOverrides: { model: "shared-model", reasoning_effort: "low" },
+    });
+
+    const first = await openModels(user);
+    expect(
+      within(first.models).getByRole("option", { name: "Shared Alpha" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await user.click(
+      within(first.models).getByRole("option", { name: "Shared Alpha" }),
+    );
+    expect(modelTrigger()).toHaveTextContent("codex · Shared Alpha");
+
+    const second = await openModels(user);
+    await user.click(
+      within(second.agents).getByRole("option", { name: "Claude Code" }),
+    );
+    const models = screen.getByRole("listbox", { name: "Models" });
+    expect(
+      within(models).getByRole("option", { name: "Shared Beta" }),
+    ).toHaveAttribute("aria-selected", "false");
+    await user.click(
+      within(models).getByRole("option", { name: "Shared Beta" }),
+    );
+    expect(modelTrigger()).toHaveTextContent("Claude Code · Shared Beta");
+  });
+
+  it("applies a model's default reasoning effort when selecting it", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { agents } = await openModels(user);
+    await user.click(
+      within(agents).getByRole("option", { name: "Claude Code" }),
+    );
+    const models = screen.getByRole("listbox", { name: "Models" });
+    await user.click(within(models).getByRole("option", { name: "Sonnet" }));
+
+    expect(modelTrigger()).toHaveTextContent("Claude Code · Sonnet");
+    expect(reasoningTrigger()).toHaveTextContent("minimal");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("opens a third effort column on hover and applies an effort in one step", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { models } = await openModels(user);
+    await user.hover(
+      within(models).getByRole("option", { name: "codex model" }),
+    );
+
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    expect(
+      within(efforts).getByRole("option", { name: "Default" }),
+    ).toBeInTheDocument();
+    for (const effort of ["low", "medium", "high"]) {
+      expect(
+        within(efforts).getByRole("option", { name: effort }),
+      ).toBeInTheDocument();
+    }
+    expect(
+      within(efforts).getByRole("option", { name: "medium" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    await user.click(within(efforts).getByRole("option", { name: "high" }));
+    expect(reasoningTrigger()).toHaveTextContent("high");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("opens no effort column for a model without reasoning efforts", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex || codex.models.length === 0) {
+      throw new Error("fixture codex model missing");
+    }
+    codex.capabilities.supports_reasoning_effort = false;
+    codex.models[0]!.reasoning_efforts = [];
+    codex.models[0]!.default_reasoning_effort = null;
+
+    renderCascade({ descriptor, threadOverrides: { reasoning_effort: null } });
+    expect(document.getElementById("composer-reasoning")).toBeNull();
+
+    const { models } = await openModels(user);
+    await user.hover(
+      within(models).getByRole("option", { name: "codex model" }),
+    );
+    expect(
+      screen.queryByRole("listbox", { name: "Thinking effort" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("supports arrow traversal, Enter and Space confirmation, and Escape", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { agents, models } = await openModels(user);
+
+    within(agents).getByRole("option", { name: "codex" }).focus();
+    await user.keyboard("{ArrowRight}");
+    expect(models.contains(document.activeElement)).toBe(true);
+
+    const modelRow = within(models).getByRole("option", {
+      name: "codex model",
+    });
+    await user.hover(modelRow);
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    await user.keyboard("{ArrowRight}");
+    expect(efforts.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{ArrowLeft}");
+    expect(models.contains(document.activeElement)).toBe(true);
+
+    await user.keyboard("{ArrowRight}");
+    within(efforts).getByRole("option", { name: "high" }).focus();
+    await user.keyboard("{Enter}");
+    expect(reasoningTrigger()).toHaveTextContent("high");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+
+    await openModels(user);
+    const modelsAgain = screen.getByRole("listbox", { name: "Models" });
+    within(modelsAgain).getByRole("option", { name: "codex model" }).focus();
+    await user.keyboard(" ");
+    expect(modelTrigger()).toHaveTextContent("codex · codex model");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+
+    await openModels(user);
+    await user.keyboard("{Escape}");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders efforts inline under the hovered model in a 390px viewport", async () => {
+    if (typeof window.matchMedia !== "function") {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: () => ({ matches: false }) as MediaQueryList,
+      });
+      restoreMatchMedia = () => {
+        delete (window as unknown as { matchMedia?: unknown }).matchMedia;
+      };
+    }
+    const matchMedia = vi.spyOn(window, "matchMedia");
+    matchMedia.mockImplementation(
+      (query) =>
+        ({
+          matches: query.includes("max-width: 639px"),
+          media: query,
+          onchange: null,
+          addListener: () => undefined,
+          removeListener: () => undefined,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+          dispatchEvent: () => false,
+        }) as MediaQueryList,
+    );
+
+    const user = userEvent.setup();
+    renderCascade();
+    const { models } = await openModels(user);
+    await user.hover(
+      within(models).getByRole("option", { name: "codex model" }),
+    );
+
+    const efforts = screen.getAllByRole("listbox", { name: "Thinking effort" });
+    expect(efforts).toHaveLength(1);
+    expect(models.contains(efforts[0]!)).toBe(true);
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
   });
 });
 

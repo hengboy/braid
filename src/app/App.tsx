@@ -1120,6 +1120,24 @@ export function App({ client, manager }: AppProps) {
     client.store.setPreferences({ drawer: { tab } });
   };
 
+  // A star only adds or removes its own pair. The next list is rebuilt from the
+  // complete stored array, so favorites whose provider is absent on this host
+  // survive a toggle instead of being dropped with the filtered display list.
+  const toggleFavoriteModel = (providerId: string, modelId: string) => {
+    const stored = client.store.getState().preferences.favoriteModels ?? [];
+    const exists = stored.some(
+      (favorite) =>
+        favorite.providerId === providerId && favorite.modelId === modelId,
+    );
+    const favoriteModels = exists
+      ? stored.filter(
+          (favorite) =>
+            favorite.providerId !== providerId || favorite.modelId !== modelId,
+        )
+      : [...stored, { providerId, modelId }];
+    client.store.setPreferences({ favoriteModels });
+  };
+
   // A pointer press outside the capsule and its panel dismisses the popover.
   useEffect(() => {
     if (!hostsOpen) {
@@ -1599,6 +1617,8 @@ export function App({ client, manager }: AppProps) {
         selectedProjectId={selectedProjectId}
         onSelectProject={setExplicitProjectId}
         onStartThread={(mode) => void newThread(mode)}
+        favoriteModels={preferences.favoriteModels}
+        onToggleFavoriteModel={toggleFavoriteModel}
       />
     ) : (
       <section
