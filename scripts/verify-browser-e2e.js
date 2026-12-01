@@ -19,6 +19,9 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
 
+/** Whether new legacy threads must switch to the fake Codex model. */
+let useDeterministicCodex = false;
+
 const DEFAULT_TIMEOUT = 30_000;
 const LONG_TIMEOUT = 90_000;
 
@@ -766,6 +769,29 @@ async function openDeviceSettings(page) {
   return dialog;
 }
 
+/** Sets one project's auto-worktree policy through the Settings dialog. */
+async function setAutoWorktree(page, projectName, enabled) {
+  const dialog = await openDeviceSettings(page);
+  const label = `Auto worktree for ${projectName}`;
+  const checkbox = dialog.getByRole("checkbox", { name: label, exact: true });
+  await checkbox.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  if ((await checkbox.isChecked()) !== enabled) {
+    await checkbox.click();
+  }
+  await page.waitForFunction(
+    ({ label, wanted }) => {
+      const input = Array.from(
+        document.querySelectorAll('input[type="checkbox"]'),
+      ).find((candidate) => candidate.getAttribute("aria-label") === label);
+      return input !== undefined && input.checked === wanted;
+    },
+    { label, wanted: enabled },
+    { timeout: DEFAULT_TIMEOUT },
+  );
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await dialog.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+}
+
 /** Waits until one directory listing shows the named entry. */
 async function navigateRemoteDirectory(page, name) {
   const entry = page
@@ -1045,6 +1071,11 @@ async function runPureBrowserProfile({
     // against the fake codex shim instead.
     await mobile.locator("#composer-model").click();
     await mobile
+      .getByRole("listbox", { name: "Agents" })
+      .getByRole("option", { name: "Codex", exact: true })
+      .click();
+    await mobile
+      .getByRole("listbox", { name: "Models" })
       .getByRole("option", { name: "GPT-6-Luna", exact: true })
       .click();
     setCodexMode("approval");
@@ -1399,9 +1430,7 @@ async function runDesktopBridgeProfile({
         interaction_mode: "normal",
       },
     );
-    await page.getByRole("button", { name: /^Approvals/ }).click();
-    const approvalSheet = page.getByRole("dialog", { name: /approval inbox/i });
-    await approvalSheet.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const approvalSheet = await openApprovalInbox(page);
     const inbox = approvalSheet.locator('section[aria-label="Approval inbox"]');
     await inbox.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     const inboxRow = inbox
@@ -1450,9 +1479,8 @@ async function runDesktopBridgeProfile({
     // A backdrop click left of the right-side sheet dismisses it.
     await page.mouse.click(20, 400);
     await approvalSheet.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
-    await page.getByRole("button", { name: /^Approvals/ }).click();
-    await approvalSheet.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    const reopenedInbox = approvalSheet.locator(
+    const reopenedSheet = await openApprovalInbox(page);
+    const reopenedInbox = reopenedSheet.locator(
       'section[aria-label="Approval inbox"]',
     );
     const reopenedRow = reopenedInbox
@@ -1751,35 +1779,46 @@ async function waitForBadge(page, label, timeout = DEFAULT_TIMEOUT) {
   );
 }
 
-async function waitForCheckbox(
-  page,
-  ariaLabel,
-  expected,
-  timeout = DEFAULT_TIMEOUT,
-) {
-  await page.waitForFunction(
-    ({ label, wanted }) => {
-      const element = document.querySelector(
-        `[role="checkbox"][aria-label="${label}"]`,
-      );
-      return (
-        element !== null &&
-        element.getAttribute("aria-checked") === String(wanted)
-      );
-    },
-    { label: ariaLabel, wanted: expected },
-    { timeout },
-  );
-}
-
 /** Opens the composer Permissions menu and returns the matching entry. */
 async function openPermissionEntry(page, label) {
   await page
-    .getByRole("button", { name: /^permissions/i })
+    .getByRole("button", { name: /permissions/i })
     .first()
     .click();
   const role = label === "Plan mode" ? "menuitemcheckbox" : "menuitemradio";
   return page.getByRole(role, { name: label, exact: true });
+}
+
+/** Opens the Approvals entry in the host switcher, which lives in desktop mode. */
+async function openApprovalInbox(page) {
+  const approvalSheet = page.getByRole("dialog", { name: /approval inbox/i });
+  if ((await approvalSheet.count()) > 0 && (await approvalSheet.isVisible())) {
+    return approvalSheet;
+  }
+  const switcher = page.locator('section[data-testid="host-switcher"]');
+  if (!(await switcher.isVisible())) {
+    await page.locator('[aria-label^="Switch host:"]').click();
+  }
+  await switcher.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await switcher.getByRole("button", { name: /^Approvals/i }).click();
+  await approvalSheet.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  return approvalSheet;
+}
+
+/**
+ * Picks the deterministic fake Codex model in the composer cascade. Hosts may
+ * advertise another ready provider first, while the legacy scenarios script the
+ * fake Codex CLI; the explicit choice keeps those turns deterministic.
+ */
+async function selectCodexModel(page) {
+  await page.locator("#composer-model").click();
+  const agents = page.getByRole("listbox", { name: "Agents" });
+  await agents.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await agents.getByRole("option", { name: "Codex", exact: true }).click();
+  await page
+    .getByRole("listbox", { name: "Models" })
+    .getByRole("option", { name: "GPT-6-Luna", exact: true })
+    .click();
 }
 
 async function readPermission(page, label) {
@@ -1790,6 +1829,15 @@ async function readPermission(page, label) {
 }
 
 async function setPermission(page, label, checked) {
+  if (label === "Full access") {
+    // Full access is a radio pair: leaving it means choosing Supervised.
+    const entry = await openPermissionEntry(
+      page,
+      checked ? "Full access" : "Supervised",
+    );
+    await entry.click();
+    return;
+  }
   const entry = await openPermissionEntry(page, label);
   if (((await entry.getAttribute("aria-checked")) === "true") !== checked) {
     await entry.click();
@@ -1804,18 +1852,22 @@ async function waitForPermission(
   checked,
   timeout = DEFAULT_TIMEOUT,
 ) {
+  const role = label === "Plan mode" ? "menuitemcheckbox" : "menuitemradio";
+  // Choosing a permission closes the popover, so the menu is reopened to
+  // observe the committed checked state.
+  await openPermissionEntry(page, label);
   await page.waitForFunction(
-    ({ label, wanted }) => {
-      const role = label === "Plan mode" ? "menuitemcheckbox" : "menuitemradio";
+    ({ role, label, wanted }) => {
       return Array.from(document.querySelectorAll(`[role="${role}"]`)).some(
         (entry) =>
           entry.textContent?.trim() === label &&
           entry.getAttribute("aria-checked") === String(wanted),
       );
     },
-    { label, wanted: checked },
+    { role, label, wanted: checked },
     { timeout },
   );
+  await page.keyboard.press("Escape");
 }
 
 async function waitForBodyText(page, text, timeout = LONG_TIMEOUT) {
@@ -1973,13 +2025,22 @@ async function openAddProjectForm(page) {
 }
 
 async function selectProject(page, name) {
-  await page.getByRole("button", { name, exact: true }).click();
+  const row = page.locator(`[data-project-id][aria-label="${name}"]`);
+  await row.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  const expanded = (await row.getAttribute("aria-expanded")) === "true";
+  const selected = (await row.getAttribute("aria-current")) === "true";
+  if (expanded && !selected) {
+    await row.click();
+    await row.click();
+  } else if (!expanded) {
+    await row.click();
+  }
   await page.waitForFunction(
     (projectName) =>
       Array.from(document.querySelectorAll("[data-project-id]")).some(
-        (row) =>
-          row.getAttribute("aria-label") === projectName &&
-          row.getAttribute("aria-current") === "true",
+        (candidate) =>
+          candidate.getAttribute("aria-label") === projectName &&
+          candidate.getAttribute("aria-current") === "true",
       ),
     name,
     { timeout: DEFAULT_TIMEOUT },
@@ -1987,13 +2048,34 @@ async function selectProject(page, name) {
 }
 
 async function createThreadThroughUi(page, workspaceMode = "auto") {
-  const selector = page.getByLabel("Workspace mode");
-  if ((await selector.count()) > 0) {
-    await selector.selectOption(workspaceMode);
-  }
-  await page.getByRole("button", { name: "New Thread", exact: true }).click();
   const textbox = page.getByRole("textbox", { name: "Message" });
+  if (workspaceMode === "worktree") {
+    // An isolated worktree is the explicit override on the composer Branch menu;
+    // there is no Workspace mode selector to drive it.
+    if (!(await textbox.isVisible())) {
+      await page
+        .getByRole("button", { name: "New Thread", exact: true })
+        .click();
+      await textbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    }
+    const cardsBefore = await page.locator("[data-thread-card]").count();
+    await page.getByRole("button", { name: "Branch", exact: true }).click();
+    await page
+      .getByRole("menuitem", { name: "Start new thread in isolated worktree" })
+      .click();
+    await page.waitForFunction(
+      (before) =>
+        document.querySelectorAll("[data-thread-card]").length > before,
+      cardsBefore,
+      { timeout: LONG_TIMEOUT },
+    );
+  } else {
+    await page.getByRole("button", { name: "New Thread", exact: true }).click();
+  }
   await textbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+  if (useDeterministicCodex) {
+    await selectCodexModel(page);
+  }
   return textbox;
 }
 
@@ -2016,12 +2098,21 @@ async function reloadWorkspace(page, projectName) {
   await selectThread(page, 0);
 }
 
+/** Thread cards inside the expanded group of the currently selected project. */
+function selectedProjectThreadButtons(page) {
+  const row = page.locator('[data-project-id][aria-current="true"]');
+  return row.locator("xpath=..").locator("[data-thread-card] > button");
+}
+
 async function selectThread(page, index = 0) {
-  const buttons = threadButtons(page);
+  const buttons = selectedProjectThreadButtons(page);
   await buttons
     .nth(index)
     .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   await buttons.nth(index).click();
+  if (useDeterministicCodex) {
+    await selectCodexModel(page);
+  }
 }
 
 async function openReview(page, tab = "diff") {
@@ -2080,13 +2171,19 @@ async function runLegacyProfile({
   braidBin,
 }) {
   const useLiveCli = process.env.BRAID_E2E_LIVE === "1";
+  useDeterministicCodex = !useLiveCli;
   const isolatedHome = mkdtempSync(path.join(tmpdir(), "braid-e2e-home-"));
   mkdirSync(path.join(isolatedHome, ".braid"), { recursive: true });
   // A small snapshot budget makes the skipped-files path deterministic without
-  // disturbing ordinary small text fixtures.
+  // disturbing ordinary small text fixtures. The temporary Git fixtures live
+  // beside the isolated home, outside it, so both roots are explicitly listed.
   writeFileSync(
     path.join(isolatedHome, ".braid", "config.toml"),
-    "checkpoint_max_file_bytes = 1024\n",
+    [
+      "checkpoint_max_file_bytes = 1024",
+      `allowed_project_roots = ${JSON.stringify([isolatedHome, tmpdir()]).replace(/,/g, ", ")}`,
+      "",
+    ].join("\n"),
   );
 
   const { childPath, setCodexMode } = createFakeCliEnvironment(
@@ -2290,13 +2387,12 @@ async function runLegacyProfile({
     console.log("PASS host-ready-and-provider-dots");
 
     // ---------------------------------------------------------------- initial flow
+    // Let the pool finish its initial local reconnect before the first thread is
+    // selected, so the thread subscription lives on the final RPC socket.
+    await page.waitForTimeout(2500);
     const initialProjectRoot = useLiveCli ? repoRoot : isolatedHome;
     await createProjectThroughUi(page, "E2E Project", initialProjectRoot);
-    const modeCheckbox = page.getByLabel("Workspace mode");
-    await modeCheckbox.selectOption("main");
-    await page.getByRole("button", { name: "New Thread", exact: true }).click();
-    const firstTextbox = page.getByRole("textbox", { name: "Message" });
-    await firstTextbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await createThreadThroughUi(page, "main");
 
     const planBefore = await readPermission(page, "Plan mode");
     await setPermission(page, "Plan mode", !planBefore);
@@ -2380,18 +2476,26 @@ async function runLegacyProfile({
 
     // ---------------------------------------------------------------- concurrent worktrees
     await createProjectThroughUi(page, "Concurrency Project", concurrencyRoot);
-    const autoWorktree = page.getByRole("checkbox", {
+    await setAutoWorktree(page, "Concurrency Project", true);
+    await page.reload({ waitUntil: "networkidle" });
+    const projectSettings = await openDeviceSettings(page);
+    const persistedAutoWorktree = projectSettings.getByRole("checkbox", {
       name: "Auto worktree for Concurrency Project",
       exact: true,
     });
-    await autoWorktree.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    if (!(await autoWorktree.isChecked())) await autoWorktree.click();
-    await waitForCheckbox(page, "Auto worktree for Concurrency Project", true);
-    await page.reload({ waitUntil: "networkidle" });
-    await page
-      .getByRole("button", { name: "Concurrency Project", exact: true })
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    await waitForCheckbox(page, "Auto worktree for Concurrency Project", true);
+    await persistedAutoWorktree.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    check(
+      await persistedAutoWorktree.isChecked(),
+      "Auto worktree did not stay checked after reload.",
+    );
+    await projectSettings.getByRole("button", { name: "Done" }).click();
+    await projectSettings.waitFor({
+      state: "hidden",
+      timeout: DEFAULT_TIMEOUT,
+    });
     await selectProject(page, "Concurrency Project");
 
     // Two untitled worktree threads created in one browser task.
@@ -2407,7 +2511,7 @@ async function runLegacyProfile({
       () =>
         Array.from(
           document.querySelectorAll("[data-thread-card] > button"),
-        ).filter((button) => button.textContent?.trim() === "New thread")
+        ).filter((button) => button.getAttribute("aria-label") === "New thread")
           .length >= 2,
       { timeout: LONG_TIMEOUT },
     );
@@ -2437,7 +2541,9 @@ async function runLegacyProfile({
       new Set(paths).size === paths.length,
       "Worktree directories collided.",
     );
-    const titles = await threadButtons(page).allTextContents();
+    const titles = await threadButtons(page).evaluateAll((buttons) =>
+      buttons.map((button) => button.getAttribute("aria-label")),
+    );
     check(
       titles.filter((title) => title.trim() === "New thread").length >= 2,
       "Untitled threads must display 'New thread'.",
@@ -2648,10 +2754,8 @@ async function runLegacyProfile({
       !holdResult?.error,
       `Hold command failed: ${JSON.stringify(holdResult)}`,
     );
-    await page.waitForFunction(
-      () => (document.body?.textContent ?? "").includes("Queue held"),
-      { timeout: DEFAULT_TIMEOUT },
-    );
+    const resumeQueue = page.getByRole("button", { name: "Resume queue" });
+    await resumeQueue.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     const heldQueueCount = await page
       .locator('section[aria-label="Queued turns"] ul li')
       .count();
@@ -2661,16 +2765,22 @@ async function runLegacyProfile({
     );
     await screenshot(page, screenshotDir, "08-queue-held");
     setCodexMode("fast");
-    await page.getByRole("button", { name: "Resume queue" }).click();
-    await page.waitForFunction(
-      () => !(document.body?.textContent ?? "").includes("Queue held"),
-      { timeout: DEFAULT_TIMEOUT },
-    );
+    await resumeQueue.click();
+    await resumeQueue.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
     await waitHello(page, queueBefore + 2, LONG_TIMEOUT);
     console.log("PASS queue-edit-promote-reorder-hold-resume");
 
     // ---------------------------------------------------------------- attachments
     await selectThread(page, 0);
+    await waitForBadge(page, "Idle", LONG_TIMEOUT);
+    // Drain every turn the queue workflow left behind before this thread is
+    // reused for the attachment round.
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('section[aria-label="Queued turns"] ul li')
+          .length === 0,
+      { timeout: LONG_TIMEOUT },
+    );
     await closeReview(page);
     const pngBuffer = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
@@ -3323,12 +3433,7 @@ async function runLegacyProfile({
     await selectProject(page, "E2E Project");
     await selectThread(page, 0);
     // A second thread bound to the same (main) workspace via the public create surface.
-    await page.getByLabel("Workspace mode").selectOption("main");
-    await page.getByRole("button", { name: "New Thread", exact: true }).click();
-    await page.getByRole("textbox", { name: "Message" }).waitFor({
-      state: "visible",
-      timeout: LONG_TIMEOUT,
-    });
+    await createThreadThroughUi(page, "main");
     await openReview(page, "diff");
     await waitForBodyText(
       page,

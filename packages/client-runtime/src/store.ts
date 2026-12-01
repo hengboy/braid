@@ -61,6 +61,12 @@ export type DiffPreferences = {
   wrap?: boolean;
 };
 
+/** One saved model choice, identified by its provider and model ids. */
+export type FavoriteModelPreference = {
+  providerId: string;
+  modelId: string;
+};
+
 /**
  * Non-sensitive display preferences. They never contain credentials, and the
  * store drops any field it does not recognize before persisting.
@@ -69,6 +75,7 @@ export type UiPreferences = {
   layout?: LayoutPreferences;
   drawer?: DrawerPreferences;
   diff?: DiffPreferences;
+  favoriteModels?: FavoriteModelPreference[];
 };
 
 /**
@@ -241,6 +248,47 @@ function readDiff(value: unknown): DiffPreferences | undefined {
   return Object.keys(diff).length > 0 ? diff : undefined;
 }
 
+/** Upper bound on persisted favorite models, keeping the first seen. */
+const FAVORITE_MODELS_LIMIT = 100;
+
+function isModelId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+/**
+ * Reads a stored favorites list, keeping only entries with non-empty string
+ * identifiers, deduplicating by the composite provider/model pair in
+ * first-seen order and keeping at most {@link FAVORITE_MODELS_LIMIT}. A
+ * non-array value yields no list; an array yields a list even when empty.
+ */
+function readFavoriteModels(
+  value: unknown,
+): FavoriteModelPreference[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const favorites: FavoriteModelPreference[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (favorites.length >= FAVORITE_MODELS_LIMIT) {
+      break;
+    }
+    if (!isRecord(entry) || !isModelId(entry.providerId)) {
+      continue;
+    }
+    if (!isModelId(entry.modelId)) {
+      continue;
+    }
+    const composite = `${entry.providerId}\u0000${entry.modelId}`;
+    if (seen.has(composite)) {
+      continue;
+    }
+    seen.add(composite);
+    favorites.push({ providerId: entry.providerId, modelId: entry.modelId });
+  }
+  return favorites;
+}
+
 function getPreferencesStorage(): Storage | null {
   if (typeof window === "undefined") {
     return null;
@@ -290,6 +338,10 @@ function readPreferences(): StoredPreferences {
   if (diff) {
     preferences.diff = diff;
   }
+  const favoriteModels = readFavoriteModels(parsed.favoriteModels);
+  if (favoriteModels) {
+    preferences.favoriteModels = favoriteModels;
+  }
   return preferences;
 }
 
@@ -311,6 +363,11 @@ function writePreferences(preferences: StoredPreferences): void {
   if (preferences.diff) {
     serialized.diff = preferences.diff;
   }
+  // Revalidate so duplicates, invalid ids and overflow never reach storage.
+  const favoriteModels = readFavoriteModels(preferences.favoriteModels);
+  if (favoriteModels) {
+    serialized.favoriteModels = favoriteModels;
+  }
   storage.setItem(PREFERENCES_KEY, JSON.stringify(serialized));
 }
 
@@ -327,6 +384,10 @@ function mergePreferences(
       ? { ...current.drawer, ...patch.drawer }
       : current.drawer,
     diff: patch.diff ? { ...current.diff, ...patch.diff } : current.diff,
+    favoriteModels:
+      patch.favoriteModels !== undefined
+        ? (readFavoriteModels(patch.favoriteModels) ?? [])
+        : current.favoriteModels,
   };
 }
 

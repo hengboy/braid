@@ -14,6 +14,7 @@ import type {
   PromoteToSteerResult,
   ProviderSummary,
   PtySessionInfo,
+  PullRequestRecord,
   QueueReorderResult,
   QuickActionRunResult,
   QuickActionsResponse,
@@ -116,6 +117,30 @@ function hostDescriptor(): HostDescriptor {
       supports_handoff: false,
     },
   };
+}
+
+/**
+ * Descriptor for cascade tests: distinct provider and model labels make the
+ * three columns and the composite selection key independently observable.
+ */
+function cascadeDescriptor(): HostDescriptor {
+  const descriptor = hostDescriptor();
+  const claude = descriptor.available_providers.find(
+    (provider) => provider.provider_id === "claude",
+  );
+  if (!claude) {
+    throw new Error("fixture claude provider missing");
+  }
+  claude.display_name = "Claude Code";
+  claude.models = [
+    {
+      model_id: "claude-model-1",
+      display_name: "Sonnet",
+      reasoning_efforts: ["minimal", "high"],
+      default_reasoning_effort: "minimal",
+    },
+  ];
+  return descriptor;
 }
 
 function project(): Project {
@@ -693,6 +718,44 @@ function checkedCurrentBranch(): HTMLElement | null {
   );
 }
 
+describe("relative activity labels", () => {
+  it("formats every boundary bucket with local-time dates", async () => {
+    // A dynamic import keeps this module loadable while the helper is still
+    // missing; an absent named export becomes the intended assertion failure.
+    const { formatRelativeActivity } = (await import(
+      "../features/thread/ThreadListColumn"
+    )) as unknown as {
+      formatRelativeActivity: (updatedAt: number, nowMs: number) => string;
+    };
+    expect(typeof formatRelativeActivity).toBe("function");
+
+    const now = new Date(2026, 0, 15, 12, 0, 0).getTime();
+    const at = (
+      year: number,
+      month: number,
+      day: number,
+      hour = 12,
+      minute = 0,
+    ) => new Date(year, month, day, hour, minute, 0).getTime();
+
+    expect(formatRelativeActivity(0, now)).toBe("");
+    expect(formatRelativeActivity(-1, now)).toBe("");
+    expect(formatRelativeActivity(now + 30_000, now)).toBe("now");
+    expect(formatRelativeActivity(now - 59_999, now)).toBe("now");
+    expect(formatRelativeActivity(now - 60_000, now)).toBe("1m");
+    expect(formatRelativeActivity(now - 5 * 60_000, now)).toBe("5m");
+    expect(formatRelativeActivity(now - 3 * 3_600_000, now)).toBe("3h");
+    expect(formatRelativeActivity(now - 2 * 86_400_000, now)).toBe("2d");
+    expect(formatRelativeActivity(now - 6 * 86_400_000, now)).toBe("6d");
+    expect(formatRelativeActivity(at(2026, 0, 5), at(2026, 0, 15))).toBe(
+      "Jan 5",
+    );
+    expect(formatRelativeActivity(at(2025, 11, 31), at(2026, 0, 15))).toBe(
+      "Dec 31, 2025",
+    );
+  });
+});
+
 describe("Braid workbench app flow", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -713,6 +776,63 @@ describe("Braid workbench app flow", () => {
     expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
     expect(within(sidebar).queryByText("codex")).not.toBeInTheDocument();
     expect(within(sidebar).queryByText("claude")).not.toBeInTheDocument();
+  });
+
+  it("removes workspace mode, sidebar approvals, host switch and the workspace strip in browser mode", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+
+    expect(document.getElementById("sidebar-workspace-mode")).toBeNull();
+    expect(
+      within(sidebar).queryByRole("checkbox", { name: /auto worktree/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(sidebar).queryByRole("button", { name: /approvals/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(sidebar).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: /settings/i }),
+    ).toBeInTheDocument();
+
+    const hide = within(sidebar).getByRole("button", { name: "Hide sidebar" });
+    const strip = hide.parentElement as HTMLElement;
+    expect(within(strip).queryByText("Workspace")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({ workspace_mode: "auto" }),
+      ]),
+    );
+  });
+
+  it("keeps the browser host capsule a static readiness display", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const header = sidebar.querySelector("header") as HTMLElement | null;
+    expect(header).not.toBeNull();
+    expect(within(header!).getByText("Local Host")).toBeInTheDocument();
+    expect(within(header!).getByText("Ready")).toBeInTheDocument();
+    expect(within(header!).queryByRole("button")).not.toBeInTheDocument();
+    expect(header!.querySelector(".lucide-chevron-down")).toBeNull();
+    expect(
+      within(sidebar).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("renders one grouped sidebar beside the workspace", async () => {
@@ -759,15 +879,23 @@ describe("Braid workbench app flow", () => {
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
 
-    await user.click(
-      within(sidebar).getByRole("button", { name: /^other\b/i }),
-    );
+    const otherRow = within(sidebar).getByRole("button", {
+      name: /^other\b/i,
+    });
+    // Every project starts expanded: the first press collapses the row and the
+    // second expands it and selects the project.
+    await user.click(otherRow);
+    expect(otherRow).toHaveAttribute("aria-expanded", "false");
+    await user.click(otherRow);
+    expect(otherRow).toHaveAttribute("aria-expanded", "true");
+    expect(otherRow).toHaveAttribute("aria-current", "true");
     expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        within(sidebar).queryByText("Alpha thread"),
-      ).not.toBeInTheDocument(),
-    );
+    expect(within(sidebar).getByText("Alpha thread")).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("region", { name: /thread workspace/i }),
+      ).getByText("Beta thread"),
+    ).toBeInTheDocument();
   });
 
   it("groups threads under projects with one card per thread", async () => {
@@ -814,51 +942,340 @@ describe("Braid workbench app flow", () => {
     expect(otherRow).toHaveTextContent("1");
     expect(braidRow).toHaveAttribute("aria-current", "true");
     expect(
-      within(sidebar).getByRole("checkbox", {
-        name: "Auto worktree for braid",
+      within(sidebar).queryByRole("checkbox", {
+        name: /auto worktree/i,
       }),
-    ).toBeInTheDocument();
+    ).not.toBeInTheDocument();
 
-    // Only the selected project contributes thread cards.
+    // Every project starts expanded, so both groups contribute cards.
     let cards = sidebar.querySelectorAll("[data-thread-card]");
-    expect(cards).toHaveLength(2);
-    expect(cards[0]).toHaveAttribute("aria-label", "Alpha one");
-    expect(cards[1]).toHaveAttribute("aria-label", "Alpha two");
-    expect(within(sidebar).queryByText("Beta one")).not.toBeInTheDocument();
+    expect(cards).toHaveLength(3);
+    expect([...cards].map((card) => card.getAttribute("aria-label"))).toEqual([
+      "Alpha one",
+      "Alpha two",
+      "Beta one",
+    ]);
 
-    // One card element holds the title and all of its tag badges.
-    const selectedCard = cards[0] as HTMLElement;
-    expect(selectedCard).toHaveAttribute("aria-current", "true");
-    expect(selectedCard).toHaveTextContent("Alpha one");
-    expect(selectedCard).toHaveTextContent("Idle");
-    expect(selectedCard).toHaveTextContent("braid/review");
-
-    // Selecting the other project swaps the visible cards.
-    await user.click(otherRow);
-    await waitFor(() => {
-      cards = sidebar.querySelectorAll("[data-thread-card]");
-      expect(cards).toHaveLength(1);
-    });
+    // Collapsing the selected project hides only its cards and keeps selection.
+    await user.click(braidRow);
+    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    cards = sidebar.querySelectorAll("[data-thread-card]");
+    expect(cards).toHaveLength(1);
     expect(cards[0]).toHaveAttribute("aria-label", "Beta one");
     expect(within(sidebar).queryByText("Alpha one")).not.toBeInTheDocument();
-    expect(otherRow).toHaveAttribute("aria-current", "true");
 
-    // Bottom actions precede the host footer trigger in DOM order.
-    const addProject = within(sidebar).getByRole("button", {
-      name: /add project/i,
-    });
+    // Expanding it again restores its cards without changing the selection.
+    await user.click(braidRow);
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(within(sidebar).getByText("Alpha one")).toBeInTheDocument();
+    expect(within(sidebar).getByText("Beta one")).toBeInTheDocument();
+
+    // The footer keeps Settings and no host-switch control.
     const settings = within(sidebar).getByRole("button", { name: /settings/i });
-    const hostTrigger = within(sidebar).getByRole("button", {
-      name: /switch host:/i,
+    expect(settings).toBeInTheDocument();
+    expect(
+      within(sidebar).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("lets one project collapse without changing selection and expands on a second click", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const other: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project(), other]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1"
+        ? [thread({ thread_id: "thread-a", title: "Alpha" })]
+        : [
+            thread({
+              thread_id: "thread-b",
+              project_id: "proj-2",
+              title: "Beta",
+            }),
+          ],
+    );
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const braidRow = await within(sidebar).findByRole("button", {
+      name: "braid",
+    });
+    const otherRow = await within(sidebar).findByRole("button", {
+      name: "other",
+    });
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    expect(otherRow).toHaveAttribute("aria-expanded", "true");
+    expect(within(sidebar).getByText("Alpha")).toBeInTheDocument();
+    expect(within(sidebar).getByText("Beta")).toBeInTheDocument();
+
+    // Collapsing the selected row hides only its cards; braid stays selected.
+    await user.click(braidRow);
+    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(within(sidebar).queryByText("Alpha")).not.toBeInTheDocument();
+    expect(within(sidebar).getByText("Beta")).toBeInTheDocument();
+
+    // Collapsing an unselected expanded row also leaves selection untouched.
+    await user.click(otherRow);
+    expect(otherRow).toHaveAttribute("aria-expanded", "false");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(within(sidebar).queryByText("Beta")).not.toBeInTheDocument();
+
+    // A collapsed row expands and selects when activated.
+    await user.click(otherRow);
+    expect(otherRow).toHaveAttribute("aria-expanded", "true");
+    expect(otherRow).toHaveAttribute("aria-current", "true");
+    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(within(sidebar).getByText("Beta")).toBeInTheDocument();
+  });
+
+  it("selects both project and conversation from a card in another project", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const other: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project(), other]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1"
+        ? [thread({ thread_id: "thread-a", title: "Alpha" })]
+        : [
+            thread({
+              thread_id: "thread-b",
+              project_id: "proj-2",
+              title: "Beta",
+            }),
+          ],
+    );
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const otherRow = await within(sidebar).findByRole("button", {
+      name: "other",
+    });
+    const betaCard = within(sidebar)
+      .getByText("Beta")
+      .closest("[data-thread-card]") as HTMLElement | null;
+    expect(betaCard).not.toBeNull();
+    const betaButton = within(betaCard!).getByRole("button", { name: "Beta" });
+    expect(betaButton).toHaveAttribute("aria-label", "Beta");
+
+    await user.click(betaButton);
+
+    expect(otherRow).toHaveAttribute("aria-current", "true");
+    expect(betaCard).toHaveAttribute("aria-current", "true");
+    const pane = screen.getByRole("region", { name: /thread workspace/i });
+    expect(within(pane).getByText("Beta")).toBeInTheDocument();
+  });
+
+  it("renders only the title and activity time even on a decorated conversation", async () => {
+    const client = createFakeClient();
+    const decorated = thread({
+      thread_id: "thread-decorated",
+      title: "Decorated",
+      status: "working",
+      queue_held: true,
+      updated_at: Date.now(),
+    });
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([decorated]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ branch_name: "braid/decorated", status: "cleaned" }),
+    ]);
+    seedThread(client, decorated, {
+      queued: [turn({ turn_id: "turn-queued", thread_id: "thread-decorated" })],
+    });
+    client.store.applyEvent(client.hostId, {
+      seq: 2,
+      stream_id: "thread-decorated",
+      event: {
+        type: "pull_requests_updated",
+        thread_id: "thread-decorated",
+        pull_requests: [
+          {
+            number: 7,
+            title: "Decorated stack",
+            state: "open",
+            head_branch: "feat/a",
+            base_branch: "main",
+            stack_order: 1,
+            url: "https://github.com/org/repo/pull/7",
+          } satisfies PullRequestRecord,
+        ],
+      },
+    });
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const card = within(sidebar)
+      .getByText("Decorated")
+      .closest("[data-thread-card]") as HTMLElement | null;
+    expect(card).not.toBeNull();
+    expect(
+      within(card!).getByRole("button", { name: "Decorated" }),
+    ).toHaveAttribute("aria-label", "Decorated");
+    expect(card).toHaveTextContent("now");
+    expect(card!.textContent).not.toMatch(
+      /working|queue held|queued|braid\/decorated|cleaned|#7|refresh/i,
+    );
+  });
+
+  it("renders conversations newest first and selects the newest by default", async () => {
+    const oldest = thread({
+      thread_id: "thread-old",
+      title: "Oldest",
+      updated_at: 100,
+    });
+    const middle = thread({
+      thread_id: "thread-middle",
+      title: "Middle",
+      updated_at: 200,
+    });
+    const newest = thread({
+      thread_id: "thread-newest",
+      title: "Newest",
+      updated_at: 300,
+    });
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([oldest, middle, newest]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const cards = sidebar.querySelectorAll("[data-thread-card]");
+    expect([...cards].map((card) => card.getAttribute("aria-label"))).toEqual([
+      "Newest",
+      "Middle",
+      "Oldest",
+    ]);
+    expect(cards[0]).toHaveAttribute("aria-current", "true");
+
+    const pane = screen.getByRole("region", { name: /thread workspace/i });
+    expect(within(pane).getByText("Newest")).toBeInTheDocument();
+  });
+
+  it("expands a collapsed selected project before showing a New Thread card", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-existing", title: "Existing" }),
+    ]);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const braidRow = await within(sidebar).findByRole("button", {
+      name: "braid",
+    });
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    await user.click(braidRow);
+    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(within(sidebar).queryByText("Existing")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(
+      await within(sidebar).findByText("Auth refactor"),
+    ).toBeInTheDocument();
+    expect(within(sidebar).getByText("Existing")).toBeInTheDocument();
+  });
+
+  it("places the add-project icon in the PROJECTS header with its form below", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const heading = within(sidebar).getByRole("heading", { name: "Projects" });
+    const headerRow = heading.parentElement as HTMLElement;
+    const addButton = within(headerRow).getByRole("button", {
+      name: "Add project",
+    });
+    expect(addButton).toHaveAttribute("aria-controls", "add-project-form");
+    // The form starts open until the project list resolves, so wait for the
+    // hydrated closed state instead of asserting synchronously.
+    await waitFor(() => {
+      expect(addButton).toHaveAttribute("aria-expanded", "false");
+      expect(document.getElementById("add-project-form")).toBeNull();
     });
     expect(
-      addProject.compareDocumentPosition(settings) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+      within(sidebar).queryByLabelText("Project name"),
+    ).not.toBeInTheDocument();
+
+    await user.click(addButton);
+    const form = document.getElementById("add-project-form");
+    expect(form).not.toBeNull();
+    expect(form!.parentElement).toBe(headerRow.parentElement);
+    expect(form!.previousElementSibling).toBe(headerRow);
+    expect(addButton).toHaveAttribute("aria-expanded", "true");
     expect(
-      settings.compareDocumentPosition(hostTrigger) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+      within(sidebar).getAllByRole("button", { name: /add project/i }),
+    ).toEqual([addButton]);
+  });
+
+  it("advances the relative label on the 60-second tick", async () => {
+    const startMs = new Date(2026, 0, 15, 12, 0, 0).getTime();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(startMs);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const client = createFakeClient();
+      client.store.setHostDescriptor(client.hostId, hostDescriptor());
+      client.http.listProjects.mockResolvedValue([project()]);
+      client.http.listThreads.mockResolvedValue([
+        thread({ updated_at: startMs }),
+      ]);
+
+      renderApp(client);
+      const sidebar = await screen.findByRole("complementary", {
+        name: /projects/i,
+      });
+      const card = (await within(sidebar).findByText("Auth refactor")).closest(
+        "[data-thread-card]",
+      ) as HTMLElement | null;
+      expect(card).not.toBeNull();
+      expect(within(card!).getByText("now")).toBeInTheDocument();
+
+      act(() => {
+        nowSpy.mockReturnValue(startMs + 60_000);
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(within(card!).getByText("1m")).toBeInTheDocument();
+      expect(within(card!).queryByText("now")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+      nowSpy.mockRestore();
+    }
   });
 
   it("sidebar toggle hides and restores navigation", async () => {
@@ -892,6 +1309,7 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
+    expect(await screen.findByLabelText("Project name")).toBeInTheDocument();
     await user.type(screen.getByLabelText("Project name"), "braid");
     await user.type(screen.getByLabelText("Root path"), "/work/braid");
     await user.click(screen.getByRole("button", { name: "Create Project" }));
@@ -903,6 +1321,7 @@ describe("Braid workbench app flow", () => {
         default_branch: "main",
       }),
     );
+    expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
 
     await user.click(await screen.findByRole("button", { name: "New Thread" }));
     await waitFor(() =>
@@ -942,63 +1361,50 @@ describe("Braid workbench app flow", () => {
   it("composer model list groups by agent tool and keeps the submit payload", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
-    const descriptor = hostDescriptor();
-    const claude = descriptor.available_providers.find(
-      (provider) => provider.provider_id === "claude",
-    );
-    if (!claude || claude.models.length === 0) {
-      throw new Error("fixture claude model missing");
-    }
-    // Distinct display names make it observable that the composer trigger
-    // carries both the provider and the model label.
-    claude.display_name = "Claude Code";
-    claude.models[0]!.display_name = "Sonnet";
-    claude.models[0]!.reasoning_efforts = ["minimal", "high"];
-    claude.models[0]!.default_reasoning_effort = "minimal";
+    const descriptor = cascadeDescriptor();
     client.store.setHostDescriptor(client.hostId, descriptor);
     seedThread(client);
 
     renderApp(client);
 
-    const modelTrigger = screen.getByLabelText("Model");
-    expect(modelTrigger).toHaveTextContent("codex");
-    expect(modelTrigger).toHaveTextContent("codex model");
-    modelTrigger.focus();
-    await user.keyboard("{Enter}");
-    const modelListbox = await screen.findByRole("listbox");
-    expect(
-      within(modelListbox).getByRole("group", { name: "codex" }),
-    ).toBeInTheDocument();
-    expect(
-      within(modelListbox).getByRole("group", { name: "Claude Code" }),
-    ).toBeInTheDocument();
+    const modelTrigger = screen.getByRole("button", { name: "Models" });
+    expect(modelTrigger).toHaveTextContent("codex · codex model");
+    await user.click(modelTrigger);
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+    const models = screen.getByRole("listbox", { name: "Models" });
+    // The Claude Code agent is a column-1 option, not a heading in a flat list.
     await user.click(
-      within(
-        within(modelListbox).getByRole("group", { name: "Claude Code" }),
-      ).getByRole("option", { name: "Sonnet" }),
+      within(agents).getByRole("option", { name: "Claude Code" }),
     );
-    expect(modelTrigger).toHaveTextContent("Claude Code");
-    expect(modelTrigger).toHaveTextContent("Sonnet");
-
-    const reasoningTrigger = screen.getByLabelText("Reasoning");
-    reasoningTrigger.focus();
-    await user.keyboard("{Enter}");
-    const reasoningListbox = await screen.findByRole("listbox");
     expect(
-      within(reasoningListbox).getByRole("option", { name: "minimal" }),
+      within(models).getByRole("option", { name: "Sonnet" }),
     ).toBeInTheDocument();
+    await user.click(within(models).getByRole("option", { name: "Sonnet" }));
+    expect(modelTrigger).toHaveTextContent("Claude Code · Sonnet");
     expect(
-      within(reasoningListbox).getByRole("option", { name: "high" }),
-    ).toBeInTheDocument();
-    expect(
-      within(reasoningListbox).queryByRole("option", { name: "medium" }),
+      screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
-    await user.click(
-      within(reasoningListbox).getByRole("option", { name: "high" }),
-    );
+
+    // Applying the model also applied its default effort in one step.
+    const reasoningTrigger = document.getElementById("composer-reasoning");
+    expect(reasoningTrigger).toHaveTextContent("minimal");
+    await user.click(reasoningTrigger as HTMLElement);
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    expect(
+      within(efforts).getByRole("option", { name: "minimal" }),
+    ).toBeInTheDocument();
+    expect(
+      within(efforts).getByRole("option", { name: "high" }),
+    ).toBeInTheDocument();
+    expect(
+      within(efforts).queryByRole("option", { name: "medium" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(efforts).getByRole("option", { name: "high" }));
 
     const permissionsTrigger = screen.getByRole("button", {
-      name: /permissions/i,
+      name: "Local Permissions",
     });
     expect(permissionsTrigger).toHaveTextContent("Supervised");
     await choosePermissions(user, "Plan mode");
@@ -1200,23 +1606,34 @@ describe("Braid workbench app flow", () => {
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
 
+    const projectContext = (): string => {
+      const control =
+        screen.queryByRole("combobox", { name: /^project$/i }) ??
+        screen.queryByRole("button", { name: /^project$/i }) ??
+        screen.queryByLabelText(/^project$/i);
+      if (!control) throw new Error("composer Project control is missing");
+      return control instanceof HTMLSelectElement
+        ? (control.selectedOptions[0]?.textContent ?? "")
+        : (control.textContent ?? "");
+    };
+
     await chooseLabelledOption(user, /^project$/i, /other/i);
     expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        within(sidebar).queryByText("Alpha thread"),
-      ).not.toBeInTheDocument(),
-    );
+    expect(within(sidebar).getByText("Alpha thread")).toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: /^other\b/i }),
+    ).toHaveAttribute("aria-current", "true");
+    expect(projectContext()).toContain("other");
 
     await chooseLabelledOption(user, /^project$/i, /braid/i);
     expect(
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        within(sidebar).queryByText("Beta thread"),
-      ).not.toBeInTheDocument(),
-    );
+    expect(within(sidebar).getByText("Beta thread")).toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: /^braid\b/i }),
+    ).toHaveAttribute("aria-current", "true");
+    expect(projectContext()).toContain("braid");
 
     const commands = client.submit.mock.calls.map(
       ([command]) => asRecord(command) ?? {},
@@ -1366,6 +1783,7 @@ describe("Braid workbench app flow", () => {
   });
 
   it("queue_held_and_interrupted_and_auth_alerts_render", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(
@@ -1406,8 +1824,25 @@ describe("Braid workbench app flow", () => {
     expect(
       screen.getByRole("button", { name: "Resume queue" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Interrupted")).toBeInTheDocument();
-    expect(screen.getByText("Authentication required")).toBeInTheDocument();
+
+    // Thread status now lives in the workspace top bar, not the sidebar card.
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Stopped work" }),
+    );
+    expect(
+      within(
+        screen.getByRole("region", { name: /thread workspace/i }),
+      ).getByText("Interrupted"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Auth work" }),
+    );
+    expect(
+      within(
+        screen.getByRole("region", { name: /thread workspace/i }),
+      ).getByText("Authentication required"),
+    ).toBeInTheDocument();
   });
 
   it("expands_spilled_blob_output", async () => {
@@ -1502,8 +1937,8 @@ describe("Braid workbench app flow", () => {
       await screen.findByRole("button", { name: "Alpha thread" }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Beta thread" }),
-    ).not.toBeInTheDocument();
+      await screen.findByRole("button", { name: "Beta thread" }),
+    ).toBeInTheDocument();
 
     const projectFetches = client.http.listProjects.mock.calls.length;
     const threadFetches = client.http.listThreads.mock.calls.length;
@@ -1863,22 +2298,24 @@ describe("Braid workbench app flow", () => {
     await waitFor(() =>
       expect(client.http.listWorkspaces).toHaveBeenCalledTimes(1),
     );
-    await user.selectOptions(
-      screen.getByLabelText("Workspace mode"),
-      "worktree",
-    );
     await user.click(screen.getByRole("button", { name: "New Thread" }));
 
     expect(dispatched(client, "thread_create")).toEqual([
-      expect.objectContaining({ workspace_mode: "worktree" }),
+      expect.objectContaining({ workspace_mode: "auto" }),
     ]);
 
     // The project's workspace projection must refetch after creation, with no
-    // manual page reload, so the newly created branch becomes visible.
+    // manual page reload, so the newly created branch appears in the composer.
     await waitFor(() =>
       expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(1),
     );
-    expect(await screen.findByText("braid/fresh-thread")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Branch")).toHaveTextContent(
+      "braid/fresh-thread",
+    );
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      within(sidebar).queryByText("braid/fresh-thread"),
+    ).not.toBeInTheDocument();
   });
 
   it("uploaded attachments appear immediately without refetching threads", async () => {
@@ -2103,6 +2540,465 @@ describe("Braid workbench app flow", () => {
     expect(alert).toHaveTextContent(/host rejected the follow-up/i);
     await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+});
+
+describe("composer model cascade", () => {
+  type User = ReturnType<typeof userEvent.setup>;
+
+  let restoreMatchMedia: (() => void) | null = null;
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    restoreMatchMedia?.();
+    restoreMatchMedia = null;
+  });
+
+  function renderCascade(
+    options: {
+      descriptor?: HostDescriptor;
+      threadOverrides?: Partial<Thread>;
+      favorites?: AnyRecord[];
+    } = {},
+  ): FakeClient {
+    if (options.favorites) {
+      const raw = localStorage.getItem("braid.preferences");
+      const parsed = raw ? (JSON.parse(raw) as AnyRecord) : {};
+      localStorage.setItem(
+        "braid.preferences",
+        JSON.stringify({ ...parsed, favoriteModels: options.favorites }),
+      );
+    }
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      options.descriptor ?? cascadeDescriptor(),
+    );
+    seedThread(client, options.threadOverrides);
+    renderApp(client);
+    return client;
+  }
+
+  function modelTrigger(): HTMLElement {
+    return screen.getByRole("button", { name: "Models" });
+  }
+
+  function reasoningTrigger(): HTMLElement {
+    const element = document.getElementById("composer-reasoning");
+    if (!element) {
+      throw new Error("composer reasoning trigger is missing");
+    }
+    return element;
+  }
+
+  function permissionsTrigger(): HTMLElement {
+    return screen.getByRole("button", { name: "Local Permissions" });
+  }
+
+  async function openModels(user: User): Promise<{
+    agents: HTMLElement;
+    models: HTMLElement;
+  }> {
+    await user.click(modelTrigger());
+    return {
+      agents: await screen.findByRole("listbox", { name: "Agents" }),
+      models: screen.getByRole("listbox", { name: "Models" }),
+    };
+  }
+
+  function favoritesOption(agents: HTMLElement): HTMLElement {
+    return within(agents).getByRole("option", { name: /favorites/i });
+  }
+
+  function readFavorites(): AnyRecord[] {
+    const raw = localStorage.getItem("braid.preferences");
+    const parsed = raw ? (JSON.parse(raw) as AnyRecord) : {};
+    return Array.isArray(parsed.favoriteModels)
+      ? (parsed.favoriteModels as AnyRecord[])
+      : [];
+  }
+
+  it("shows compact trigger values and popover titles only while open", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+
+    const model = document.getElementById("composer-model");
+    expect(model?.tagName).toBe("BUTTON");
+    expect(model).toHaveAttribute("aria-label", "Models");
+    expect(model).toHaveAttribute("title", "Models");
+    expect(model?.textContent?.trim()).toBe("codex · codex model");
+    const reasoning = document.getElementById("composer-reasoning");
+    expect(reasoning?.tagName).toBe("BUTTON");
+    expect(reasoning).toHaveAttribute("aria-label", "Thinking effort");
+    expect(reasoning).toHaveAttribute("title", "Thinking effort");
+    expect(reasoning?.textContent?.trim()).toBe("medium");
+    expect(permissionsTrigger().textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "Supervised",
+    );
+
+    for (const title of [
+      "Agents",
+      "Models",
+      "Favorite Models",
+      "Thinking effort",
+      "Local Permissions",
+    ]) {
+      expect(screen.queryByText(title)).not.toBeInTheDocument();
+    }
+
+    await user.click(modelTrigger());
+    expect(screen.getByText("Agents")).toBeInTheDocument();
+    expect(screen.getByText("Models")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByText("Agents")).not.toBeInTheDocument();
+
+    await user.click(reasoningTrigger());
+    expect(screen.getByText("Thinking effort")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    await user.click(permissionsTrigger());
+    expect(screen.getByText("Local Permissions")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    await choosePermissions(user, "Plan mode");
+    expect(permissionsTrigger().textContent).toContain("· Plan");
+  });
+
+  it("shows the empty-favorites hint when no favorite is available", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { agents } = await openModels(user);
+    await user.click(favoritesOption(agents));
+
+    const models = screen.getByRole("listbox", { name: "Models" });
+    expect(within(models).queryAllByRole("option")).toHaveLength(0);
+    expect(
+      screen.getByText(
+        "No favorite models yet. Click the star next to any model to pin it here.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+  });
+
+  it("stars and unstars a model without selecting it or closing the picker", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    await openModels(user);
+    const trigger = modelTrigger();
+    expect(trigger).toHaveTextContent("codex · codex model");
+
+    expect(
+      screen.getByRole("button", { name: "Favorite codex codex model" }),
+    ).toHaveAttribute("aria-pressed", "false");
+    await user.click(
+      screen.getByRole("button", { name: "Favorite codex codex model" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Unfavorite codex codex model" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(trigger).toHaveTextContent("codex · codex model");
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+    expect(readFavorites()).toEqual([
+      { providerId: "codex", modelId: "codex-model-1" },
+    ]);
+
+    await user.click(
+      screen.getByRole("button", { name: "Unfavorite codex codex model" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Favorite codex codex model" }),
+    ).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+    expect(readFavorites()).toEqual([]);
+  });
+
+  it("lists a favorite with its provider label in the Favorites group", async () => {
+    const user = userEvent.setup();
+    renderCascade({
+      favorites: [{ providerId: "codex", modelId: "codex-model-1" }],
+    });
+    const { agents } = await openModels(user);
+    await user.click(favoritesOption(agents));
+
+    const models = screen.getByRole("listbox", { name: "Models" });
+    const row = within(models)
+      .getByText("codex model")
+      .closest('[role="option"]') as HTMLElement | null;
+    expect(row).not.toBeNull();
+    expect(row).toHaveTextContent("codex");
+    expect(
+      within(models).getByRole("button", {
+        name: "Unfavorite codex codex model",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps a favorite from an absent provider when another favorite is toggled off", async () => {
+    const user = userEvent.setup();
+    const ghost = { providerId: "ghost-provider", modelId: "ghost-model" };
+    renderCascade({
+      favorites: [ghost, { providerId: "codex", modelId: "codex-model-1" }],
+    });
+    const { agents } = await openModels(user);
+    await user.click(favoritesOption(agents));
+
+    expect(screen.queryByText("ghost-model")).not.toBeInTheDocument();
+    const models = screen.getByRole("listbox", { name: "Models" });
+    expect(within(models).getByText("codex model")).toBeInTheDocument();
+
+    await user.click(within(agents).getByRole("option", { name: "codex" }));
+    await user.click(
+      screen.getByRole("button", { name: "Unfavorite codex codex model" }),
+    );
+    expect(readFavorites()).toEqual([ghost]);
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+  });
+
+  it("opens on the active agent and switches models without closing the picker", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { agents } = await openModels(user);
+
+    expect(
+      within(agents).getByRole("option", { name: "codex" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(favoritesOption(agents)).not.toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      within(screen.getByRole("listbox", { name: "Models" })).getByRole(
+        "option",
+        { name: "codex model" },
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(agents).getByRole("option", { name: "Claude Code" }),
+    );
+    expect(
+      within(screen.getByRole("listbox", { name: "Models" })).getByRole(
+        "option",
+        { name: "Sonnet" },
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+  });
+
+  it("compares the selection by provider and model", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    const claude = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!codex || !claude) {
+      throw new Error("fixture providers missing");
+    }
+    codex.models = [
+      {
+        model_id: "shared-model",
+        display_name: "Shared Alpha",
+        reasoning_efforts: ["low"],
+        default_reasoning_effort: "low",
+      },
+    ];
+    claude.models = [
+      {
+        model_id: "shared-model",
+        display_name: "Shared Beta",
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+      },
+    ];
+    renderCascade({
+      descriptor,
+      threadOverrides: { model: "shared-model", reasoning_effort: "low" },
+    });
+
+    const first = await openModels(user);
+    expect(
+      within(first.models).getByRole("option", { name: "Shared Alpha" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await user.click(
+      within(first.models).getByRole("option", { name: "Shared Alpha" }),
+    );
+    expect(modelTrigger()).toHaveTextContent("codex · Shared Alpha");
+
+    const second = await openModels(user);
+    await user.click(
+      within(second.agents).getByRole("option", { name: "Claude Code" }),
+    );
+    const models = screen.getByRole("listbox", { name: "Models" });
+    expect(
+      within(models).getByRole("option", { name: "Shared Beta" }),
+    ).toHaveAttribute("aria-selected", "false");
+    await user.click(
+      within(models).getByRole("option", { name: "Shared Beta" }),
+    );
+    expect(modelTrigger()).toHaveTextContent("Claude Code · Shared Beta");
+  });
+
+  it("applies a model's default reasoning effort when selecting it", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { agents } = await openModels(user);
+    await user.click(
+      within(agents).getByRole("option", { name: "Claude Code" }),
+    );
+    const models = screen.getByRole("listbox", { name: "Models" });
+    await user.click(within(models).getByRole("option", { name: "Sonnet" }));
+
+    expect(modelTrigger()).toHaveTextContent("Claude Code · Sonnet");
+    expect(reasoningTrigger()).toHaveTextContent("minimal");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("opens a third effort column on hover and applies an effort in one step", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { models } = await openModels(user);
+    await user.hover(
+      within(models).getByRole("option", { name: "codex model" }),
+    );
+
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    expect(
+      within(efforts).getByRole("option", { name: "Default" }),
+    ).toBeInTheDocument();
+    for (const effort of ["low", "medium", "high"]) {
+      expect(
+        within(efforts).getByRole("option", { name: effort }),
+      ).toBeInTheDocument();
+    }
+    expect(
+      within(efforts).getByRole("option", { name: "medium" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    await user.click(within(efforts).getByRole("option", { name: "high" }));
+    expect(reasoningTrigger()).toHaveTextContent("high");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("opens no effort column for a model without reasoning efforts", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex || codex.models.length === 0) {
+      throw new Error("fixture codex model missing");
+    }
+    codex.capabilities.supports_reasoning_effort = false;
+    codex.models[0]!.reasoning_efforts = [];
+    codex.models[0]!.default_reasoning_effort = null;
+
+    renderCascade({ descriptor, threadOverrides: { reasoning_effort: null } });
+    expect(document.getElementById("composer-reasoning")).toBeNull();
+
+    const { models } = await openModels(user);
+    await user.hover(
+      within(models).getByRole("option", { name: "codex model" }),
+    );
+    expect(
+      screen.queryByRole("listbox", { name: "Thinking effort" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("supports arrow traversal, Enter and Space confirmation, and Escape", async () => {
+    const user = userEvent.setup();
+    renderCascade();
+    const { agents, models } = await openModels(user);
+
+    within(agents).getByRole("option", { name: "codex" }).focus();
+    await user.keyboard("{ArrowRight}");
+    expect(models.contains(document.activeElement)).toBe(true);
+
+    const modelRow = within(models).getByRole("option", {
+      name: "codex model",
+    });
+    await user.hover(modelRow);
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    await user.keyboard("{ArrowRight}");
+    expect(efforts.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{ArrowLeft}");
+    expect(models.contains(document.activeElement)).toBe(true);
+
+    await user.keyboard("{ArrowRight}");
+    within(efforts).getByRole("option", { name: "high" }).focus();
+    await user.keyboard("{Enter}");
+    expect(reasoningTrigger()).toHaveTextContent("high");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+
+    await openModels(user);
+    const modelsAgain = screen.getByRole("listbox", { name: "Models" });
+    within(modelsAgain).getByRole("option", { name: "codex model" }).focus();
+    await user.keyboard(" ");
+    expect(modelTrigger()).toHaveTextContent("codex · codex model");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+
+    await openModels(user);
+    await user.keyboard("{Escape}");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders efforts inline under the hovered model in a 390px viewport", async () => {
+    if (typeof window.matchMedia !== "function") {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: () => ({ matches: false }) as MediaQueryList,
+      });
+      restoreMatchMedia = () => {
+        delete (window as unknown as { matchMedia?: unknown }).matchMedia;
+      };
+    }
+    const matchMedia = vi.spyOn(window, "matchMedia");
+    matchMedia.mockImplementation(
+      (query) =>
+        ({
+          matches: query.includes("max-width: 639px"),
+          media: query,
+          onchange: null,
+          addListener: () => undefined,
+          removeListener: () => undefined,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+          dispatchEvent: () => false,
+        }) as MediaQueryList,
+    );
+
+    const user = userEvent.setup();
+    renderCascade();
+    const { models } = await openModels(user);
+    await user.hover(
+      within(models).getByRole("option", { name: "codex model" }),
+    );
+
+    const efforts = screen.getAllByRole("listbox", { name: "Thinking effort" });
+    expect(efforts).toHaveLength(1);
+    expect(models.contains(efforts[0]!)).toBe(true);
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
   });
 });
 
@@ -2452,7 +3348,9 @@ describe("desktop bootstrap and per-host event isolation", () => {
     const applySnapshot = vi.spyOn(store, "applySnapshot");
     const button = screen
       .getAllByRole("button")
-      .find((candidate) => candidate.textContent === "Local thread");
+      .find(
+        (candidate) => candidate.getAttribute("aria-label") === "Local thread",
+      );
     if (!button) {
       throw new Error("missing Local thread button for subscription");
     }
@@ -2729,7 +3627,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     const h = createSwitchHarness({ "host-a": clientA, "host-b": clientB });
     renderSwitching(h);
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
     await screen.findByRole("button", { name: "braid", hidden: true });
     fireEvent.click(
       await screen.findByRole("button", {
@@ -2759,8 +3657,9 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
 
     h.select("host-b");
 
+    const currentDialog = screen.getByRole("dialog");
     expect(
-      screen.getByRole("region", { name: /approval inbox/i }),
+      within(currentDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("region", {
@@ -2807,7 +3706,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     });
     renderSwitching(h);
 
-    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
     fireEvent.click(
       screen.getByRole("button", { name: "Cancel", hidden: true }),
     );
@@ -2824,8 +3723,9 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
 
     h.select("host-b");
 
+    const currentDialog = screen.getByRole("dialog");
     expect(
-      screen.getByRole("region", { name: /approval inbox/i }),
+      within(currentDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();
     expect(screen.queryByLabelText("Thread title")).not.toBeInTheDocument();
     expect(
