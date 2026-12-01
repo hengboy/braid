@@ -154,6 +154,15 @@ function project(): Project {
   };
 }
 
+function noProjectProject(): Project {
+  return {
+    ...project(),
+    project_id: "no-project",
+    name: "No Project",
+    root_path: "/work/no-project",
+  };
+}
+
 function workspaceFixture(overrides: Partial<Workspace> = {}): Workspace {
   return {
     workspace_id: "ws-1",
@@ -340,6 +349,8 @@ type FakeClient = {
     health: ReturnType<typeof vi.fn>;
     listProjects: ReturnType<typeof vi.fn>;
     createProject: ReturnType<typeof vi.fn>;
+    getNoProject: ReturnType<typeof vi.fn>;
+    ensureNoProject: ReturnType<typeof vi.fn>;
     updateProject: ReturnType<typeof vi.fn>;
     listThreads: ReturnType<typeof vi.fn>;
     listWorkspaces: ReturnType<typeof vi.fn>;
@@ -469,6 +480,8 @@ function createFakeClient(): FakeClient {
       })),
       listProjects: vi.fn(async () => [] as Project[]),
       createProject: vi.fn(async () => project()),
+      getNoProject: vi.fn(async () => null as Project | null),
+      ensureNoProject: vi.fn(async () => noProjectProject()),
       updateProject: vi.fn(async (id: string, patch: AnyRecord) => ({
         ...project(),
         project_id: id,
@@ -3827,6 +3840,185 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
         name: /stop\s*&\s*hold queue/i,
         hidden: true,
       }),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("composer project registration and No Project context", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function fixtureClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "no-project"
+        ? []
+        : [thread({ thread_id: "thread-existing", title: "Existing work" })],
+    );
+    client.http.getNoProject.mockResolvedValue(null);
+    client.http.ensureNoProject.mockResolvedValue(noProjectProject());
+    return client;
+  }
+
+  function projectTriggerText(): string {
+    const control = screen.getByRole("button", { name: /^project$/i });
+    return control.textContent ?? "";
+  }
+
+  async function composerProjectOptions(
+    user: ReturnType<typeof userEvent.setup>,
+  ): Promise<HTMLElement> {
+    const trigger = await screen.findByRole("button", { name: /^project$/i });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("aria-haspopup", "listbox"),
+    );
+    await user.click(trigger);
+    return screen.findByRole("listbox");
+  }
+
+  async function selectNoProject(
+    user: ReturnType<typeof userEvent.setup>,
+  ): Promise<void> {
+    const listbox = await composerProjectOptions(user);
+    await user.click(
+      within(listbox).getByRole("option", { name: /^No Project$/i }),
+    );
+  }
+
+  it("offers New Project and No Project options and selecting No Project ensures the hidden project", async () => {
+    const user = userEvent.setup();
+    const client = fixtureClient();
+    renderApp(client);
+
+    const listbox = await composerProjectOptions(user);
+    const optionNames = within(listbox)
+      .queryAllByRole("option")
+      .map((option) => (option.textContent ?? "").trim());
+    expect(
+      optionNames.some((name) => name.includes("New Project")),
+      "composer project listbox offers New Project",
+    ).toBe(true);
+    expect(
+      optionNames.some((name) => name.includes("No Project")),
+      "composer project listbox offers No Project",
+    ).toBe(true);
+
+    await user.click(
+      within(listbox).getByRole("option", { name: /^No Project$/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
+    );
+    expect(client.http.getNoProject).toHaveBeenCalled();
+    expect(projectTriggerText()).toContain("No Project");
+
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    await waitFor(() =>
+      expect(
+        within(sidebar).getAllByText(/^No Project$/i),
+        "exactly one No Project group and no hidden row under Projects",
+      ).toHaveLength(1),
+    );
+    expect(within(sidebar).getByText("braid")).toBeInTheDocument();
+  });
+
+  it("creates No Project threads with the hidden project id and hides Review and Branch", async () => {
+    const user = userEvent.setup();
+    const client = fixtureClient();
+    renderApp(client);
+
+    await selectNoProject(user);
+    await waitFor(() =>
+      expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
+    );
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")[0]).toEqual(
+      expect.objectContaining({ project_id: "no-project" }),
+    );
+
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      await within(sidebar).findByText("Auth refactor"),
+    ).toBeInTheDocument();
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    await waitFor(() =>
+      expect(within(workspace).getByText("Auth refactor")).toBeInTheDocument(),
+    );
+    expect(
+      within(workspace).queryByRole("button", { name: /^Review$/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Branch")).not.toBeInTheDocument();
+  });
+
+  it("registers a project from the New Project dialog and reports rejection without adding it", async () => {
+    const user = userEvent.setup();
+    const client = fixtureClient();
+    client.http.createProject.mockResolvedValue({
+      ...project(),
+      project_id: "proj-new",
+      name: "newproj",
+      root_path: "/work/newproj",
+    });
+    const mounted = renderApp(client);
+
+    const listbox = await composerProjectOptions(user);
+    await user.click(
+      within(listbox).getByRole("option", { name: /^New Project$/i }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: /new project/i,
+    });
+    await user.type(
+      within(dialog).getByLabelText(/Directory path/i),
+      "/work/newproj",
+    );
+    await user.click(within(dialog).getByRole("button", { name: /create/i }));
+
+    await waitFor(() =>
+      expect(client.http.createProject).toHaveBeenCalledWith({
+        name: "newproj",
+        root_path: "/work/newproj",
+      }),
+    );
+    await waitFor(() => expect(projectTriggerText()).toContain("newproj"));
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      await within(sidebar).findByRole("button", { name: /^newproj$/i }),
+    ).toBeInTheDocument();
+    mounted.unmount();
+
+    const rejected = fixtureClient();
+    rejected.http.createProject.mockRejectedValue(new Error("403 Forbidden"));
+    renderApp(rejected);
+    const rejectedListbox = await composerProjectOptions(user);
+    await user.click(
+      within(rejectedListbox).getByRole("option", { name: /^New Project$/i }),
+    );
+    const rejectedDialog = await screen.findByRole("dialog", {
+      name: /new project/i,
+    });
+    await user.type(
+      within(rejectedDialog).getByLabelText(/Directory path/i),
+      "/work/rejected",
+    );
+    await user.click(
+      within(rejectedDialog).getByRole("button", { name: /create/i }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/403 Forbidden/i);
+    const rejectedSidebar = screen.getByRole("complementary", {
+      name: /projects/i,
+    });
+    expect(
+      within(rejectedSidebar).queryByRole("button", { name: /^rejected$/i }),
     ).not.toBeInTheDocument();
   });
 });

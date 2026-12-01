@@ -1,6 +1,7 @@
-import type {
-  FavoriteModelPreference,
-  FollowUpBehavior,
+import {
+  type FavoriteModelPreference,
+  type FollowUpBehavior,
+  NO_PROJECT_ID,
 } from "@braid/client-runtime";
 import type {
   AttachmentInfo,
@@ -67,6 +68,10 @@ export type ComposerProps = {
   projects?: Project[];
   selectedProjectId?: string | null;
   onSelectProject?: (projectId: string) => void;
+  /** Selects the hidden "No Project" scratch space, ensuring it exists. */
+  onSelectNoProject?: () => void;
+  /** Opens the project registration flow (native picker or dialog). */
+  onNewProject?: () => void;
   /** Creates a thread for the selected project in the requested checkout mode. */
   onStartThread?: (mode: "auto" | "worktree" | "main") => void;
   /** Persisted favorite model pairs, complete rather than host-filtered. */
@@ -257,6 +262,8 @@ export function Composer({
   selectedProjectId,
   onSelectProject,
   onStartThread,
+  onSelectNoProject,
+  onNewProject,
   favoriteModels = [],
   onToggleFavoriteModel,
 }: ComposerProps) {
@@ -431,9 +438,12 @@ export function Composer({
   const hostInteractive = hostRows.length > 1 && Boolean(onSelectHost);
   const projectRows = projects ?? [];
   const projectInteractive = projectRows.length > 0 && Boolean(onSelectProject);
+  const hiddenSpace = thread.project_id === NO_PROJECT_ID;
   const selectedProjectName =
-    projectRows.find((row) => row.project_id === selectedProjectId)?.name ??
-    "Project";
+    selectedProjectId === NO_PROJECT_ID
+      ? "No Project"
+      : (projectRows.find((row) => row.project_id === selectedProjectId)
+          ?.name ?? "Project");
   const branchLabel =
     workspace?.branch_name?.trim() ||
     (workspace?.kind && workspace.kind !== "unknown"
@@ -955,115 +965,161 @@ export function Composer({
                       <span className="truncate">{row.name}</span>
                     </div>
                   ))}
+                  <div
+                    className="my-1 border-t border-border"
+                    aria-hidden="true"
+                  />
+                  <div
+                    role="option"
+                    aria-selected={false}
+                    tabIndex={0}
+                    className={CONTEXT_OPTION}
+                    onClick={() => {
+                      setMenu(null);
+                      onNewProject?.();
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setMenu(null);
+                        onNewProject?.();
+                      }
+                    }}
+                  >
+                    <Plus aria-hidden="true" className="size-3" />
+                    <span className="truncate">New Project</span>
+                  </div>
+                  <div
+                    role="option"
+                    aria-selected={selectedProjectId === NO_PROJECT_ID}
+                    tabIndex={0}
+                    className={CONTEXT_OPTION}
+                    onClick={() => {
+                      setMenu(null);
+                      onSelectNoProject?.();
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setMenu(null);
+                        onSelectNoProject?.();
+                      }
+                    }}
+                  >
+                    <Folder aria-hidden="true" className="size-3" />
+                    <span className="truncate">No Project</span>
+                  </div>
                 </div>
               </div>
             ) : null}
           </div>
 
-          <div className="relative" ref={branchMenuRef}>
-            <button
-              type="button"
-              aria-label="Branch"
-              aria-haspopup="menu"
-              aria-expanded={menu === "branch"}
-              className={CONTEXT_BUTTON}
-              onClick={() => toggleMenu("branch")}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  toggleMenu("branch");
-                }
-              }}
-            >
-              <GitBranch aria-hidden="true" className="size-3.5" />
-              <span className="max-w-48 truncate font-mono">
-                {branchTriggerLabel}
-              </span>
-              <ChevronDown aria-hidden="true" className="size-3" />
-            </button>
-            {menu === "branch" ? (
-              <div className={CONTEXT_POPUP}>
-                <div role="menu" aria-label="Branch actions">
-                  <div
-                    role="menuitemradio"
-                    aria-checked="true"
-                    tabIndex={0}
-                    className={CONTEXT_OPTION}
-                    onClick={() => setMenu(null)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        setMenu(null);
-                      }
-                    }}
-                  >
-                    <span className="flex-1 truncate">Current branch</span>
-                    <span className="font-mono text-[0.65rem] text-muted-foreground">
-                      {branchLabel}
-                    </span>
-                  </div>
-                  {onStartThread ? (
-                    <>
-                      <div
-                        role="menuitem"
-                        tabIndex={0}
-                        className={CONTEXT_OPTION}
-                        onClick={() => {
+          {hiddenSpace ? null : (
+            <div className="relative" ref={branchMenuRef}>
+              <button
+                type="button"
+                aria-label="Branch"
+                aria-haspopup="menu"
+                aria-expanded={menu === "branch"}
+                className={CONTEXT_BUTTON}
+                onClick={() => toggleMenu("branch")}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    toggleMenu("branch");
+                  }
+                }}
+              >
+                <GitBranch aria-hidden="true" className="size-3.5" />
+                <span className="max-w-48 truncate font-mono">
+                  {branchTriggerLabel}
+                </span>
+                <ChevronDown aria-hidden="true" className="size-3" />
+              </button>
+              {menu === "branch" ? (
+                <div className={CONTEXT_POPUP}>
+                  <div role="menu" aria-label="Branch actions">
+                    <div
+                      role="menuitemradio"
+                      aria-checked="true"
+                      tabIndex={0}
+                      className={CONTEXT_OPTION}
+                      onClick={() => setMenu(null)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
                           setMenu(null);
-                          onStartThread("auto");
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
+                        }
+                      }}
+                    >
+                      <span className="flex-1 truncate">Current branch</span>
+                      <span className="font-mono text-[0.65rem] text-muted-foreground">
+                        {branchLabel}
+                      </span>
+                    </div>
+                    {onStartThread ? (
+                      <>
+                        <div
+                          role="menuitem"
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => {
                             setMenu(null);
                             onStartThread("auto");
-                          }
-                        }}
-                      >
-                        Start new thread in project default
-                      </div>
-                      <div
-                        role="menuitem"
-                        tabIndex={0}
-                        className={CONTEXT_OPTION}
-                        onClick={() => {
-                          setMenu(null);
-                          onStartThread("worktree");
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setMenu(null);
+                              onStartThread("auto");
+                            }
+                          }}
+                        >
+                          Start new thread in project default
+                        </div>
+                        <div
+                          role="menuitem"
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => {
                             setMenu(null);
                             onStartThread("worktree");
-                          }
-                        }}
-                      >
-                        Start new thread in isolated worktree
-                      </div>
-                      <div
-                        role="menuitem"
-                        tabIndex={0}
-                        className={CONTEXT_OPTION}
-                        onClick={() => {
-                          setMenu(null);
-                          onStartThread("main");
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setMenu(null);
+                              onStartThread("worktree");
+                            }
+                          }}
+                        >
+                          Start new thread in isolated worktree
+                        </div>
+                        <div
+                          role="menuitem"
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => {
                             setMenu(null);
                             onStartThread("main");
-                          }
-                        }}
-                      >
-                        Start new thread in main checkout
-                      </div>
-                    </>
-                  ) : null}
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setMenu(null);
+                              onStartThread("main");
+                            }
+                          }}
+                        >
+                          Start new thread in main checkout
+                        </div>
+                      </>
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-            ) : null}
-          </div>
+              ) : null}
+            </div>
+          )}
         </div>
 
         {attachments.length > 0 ? (

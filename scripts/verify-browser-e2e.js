@@ -1216,6 +1216,90 @@ async function runPureBrowserProfile({
     await screenshot(page, screenshotDir, "p7-markdown-output");
     console.log("PASS pure-browser-markdown-semantic-output");
 
+    // ------------------------------------------- composer project registration
+    // The composer project control registers a directory as a project without
+    // leaving the pane, and the hidden "No Project" space offers a scratch
+    // session whose thread hides the review and branch affordances.
+    const composerProjectPath = path.join(home, "projects", "composer-project");
+    mkdirSync(composerProjectPath, { recursive: true });
+    const composerProject = page.getByRole("button", {
+      name: "Project",
+      exact: true,
+    });
+    await composerProject.click();
+    await page
+      .getByRole("listbox", { name: "Projects" })
+      .getByRole("option", { name: "New Project", exact: true })
+      .click();
+    const newProjectDialog = page.getByRole("dialog", {
+      name: /new project/i,
+    });
+    await newProjectDialog.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await newProjectDialog
+      .getByLabel(/directory path/i)
+      .fill(composerProjectPath);
+    await newProjectDialog.getByRole("button", { name: /create/i }).click();
+    await page
+      .locator('[data-project-id][aria-label="composer-project"]')
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page.waitForFunction(
+      () => {
+        const trigger = document.querySelector('[aria-label="Project"]');
+        return Boolean(trigger?.textContent?.includes("composer-project"));
+      },
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await screenshot(page, screenshotDir, "p8-composer-new-project");
+    console.log("PASS pure-browser-composer-new-project");
+
+    // --------------------------------------------------- hidden No Project space
+    await composerProject.click();
+    await page
+      .getByRole("listbox", { name: "Projects" })
+      .getByRole("option", { name: "No Project", exact: true })
+      .click();
+    await page.waitForFunction(
+      () => {
+        const trigger = document.querySelector('[aria-label="Project"]');
+        return Boolean(trigger?.textContent?.includes("No Project"));
+      },
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page.getByRole("button", { name: "New Thread", exact: true }).click();
+    const noProjectTextbox = page.getByRole("textbox", { name: "Message" });
+    await noProjectTextbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await selectCodexModel(page);
+    await submitViaForm(page, "hello no project");
+    await waitForBodyText(page, "hello from fake");
+    const noProjectGroup = page.locator('section[aria-label="No Project"]');
+    await noProjectGroup.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    check(
+      (await noProjectGroup.locator("[data-thread-card]").count()) >= 1,
+      "The No Project thread is not listed under the No Project group.",
+    );
+    check(
+      (await page
+        .getByRole("button", { name: "Review", exact: true })
+        .count()) === 0,
+      "The Review control is still present on a No Project thread.",
+    );
+    check(
+      (await page
+        .getByRole("button", { name: "Branch", exact: true })
+        .count()) === 0,
+      "The Branch control is still present on a No Project thread.",
+    );
+    await screenshot(page, screenshotDir, "p9-no-project-session");
+    console.log("PASS pure-browser-no-project-session");
+
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();
     await browser.close();

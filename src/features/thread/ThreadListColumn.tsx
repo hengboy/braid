@@ -1,3 +1,4 @@
+import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type { Project, Thread } from "@braid/protocol-ts";
 import { ChevronDown, ChevronRight, Folder } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -24,6 +25,8 @@ export type ThreadListColumnProps = {
   onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
   /** Hides the section heading when a parent header already names the list. */
   hideHeading?: boolean;
+  /** Threads of the hidden "No Project" space, shown as their own group. */
+  noProjectThreads?: Thread[];
 };
 
 const MONTHS = [
@@ -107,6 +110,7 @@ export function ThreadListColumn({
   collapsedProjectIds,
   onToggleProjectCollapsed,
   hideHeading = false,
+  noProjectThreads,
 }: ThreadListColumnProps) {
   const grouped = threadsByProject ?? groupByProject(threads);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -146,6 +150,48 @@ export function ThreadListColumn({
           created_at: 0,
           updated_at: 0,
         }));
+
+  /** One conversation card: title plus its minute-refreshing activity age. */
+  const renderThreadCard = (thread: Thread, projectId: string) => {
+    const threadSelected = thread.thread_id === selectedThreadId;
+    const title = thread.title.trim() || "New thread";
+    const activity = formatRelativeActivity(thread.updated_at, nowMs);
+    return (
+      <article
+        key={thread.thread_id}
+        data-thread-card
+        aria-label={title}
+        aria-current={threadSelected ? "true" : undefined}
+        className={cn(
+          "rounded-md transition-colors",
+          threadSelected ? "bg-surface-muted" : "hover:bg-surface-muted/50",
+        )}
+      >
+        <button
+          type="button"
+          aria-label={title}
+          onClick={() => onSelectThread?.(thread.thread_id, projectId)}
+          className={cn(
+            "flex w-full items-center gap-2 px-2 py-1.5 text-left text-sm",
+            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            threadSelected
+              ? "font-medium text-foreground"
+              : "text-muted-foreground",
+          )}
+        >
+          <span className="min-w-0 flex-1 truncate">{title}</span>
+          {activity ? (
+            <span
+              className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
+              title={new Date(thread.updated_at).toLocaleString()}
+            >
+              {activity}
+            </span>
+          ) : null}
+        </button>
+      </article>
+    );
+  };
 
   return (
     <section aria-label="Threads" className="flex w-full flex-col gap-1.5">
@@ -222,61 +268,9 @@ export function ThreadListColumn({
                         No conversations yet.
                       </p>
                     ) : (
-                      projectThreads.map((thread) => {
-                        const threadSelected =
-                          thread.thread_id === selectedThreadId;
-                        const title = thread.title.trim() || "New thread";
-                        const activity = formatRelativeActivity(
-                          thread.updated_at,
-                          nowMs,
-                        );
-                        return (
-                          <article
-                            key={thread.thread_id}
-                            data-thread-card
-                            aria-label={title}
-                            aria-current={threadSelected ? "true" : undefined}
-                            className={cn(
-                              "rounded-md transition-colors",
-                              threadSelected
-                                ? "bg-surface-muted"
-                                : "hover:bg-surface-muted/50",
-                            )}
-                          >
-                            <button
-                              type="button"
-                              aria-label={title}
-                              onClick={() =>
-                                onSelectThread?.(
-                                  thread.thread_id,
-                                  project.project_id,
-                                )
-                              }
-                              className={cn(
-                                "flex w-full items-center gap-2 px-2 py-1.5 text-left text-sm",
-                                "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                                threadSelected
-                                  ? "font-medium text-foreground"
-                                  : "text-muted-foreground",
-                              )}
-                            >
-                              <span className="min-w-0 flex-1 truncate">
-                                {title}
-                              </span>
-                              {activity ? (
-                                <span
-                                  className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
-                                  title={new Date(
-                                    thread.updated_at,
-                                  ).toLocaleString()}
-                                >
-                                  {activity}
-                                </span>
-                              ) : null}
-                            </button>
-                          </article>
-                        );
-                      })
+                      projectThreads.map((thread) =>
+                        renderThreadCard(thread, project.project_id),
+                      )
                     )}
                   </div>
                 )}
@@ -285,6 +279,19 @@ export function ThreadListColumn({
           })}
         </ul>
       )}
+      {noProjectThreads !== undefined ? (
+        <section
+          aria-label="No Project"
+          className="mt-2 flex flex-col gap-1 border-t border-border pt-2"
+        >
+          <h2 className="px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+            No Project
+          </h2>
+          {[...noProjectThreads]
+            .sort((left, right) => right.updated_at - left.updated_at)
+            .map((thread) => renderThreadCard(thread, NO_PROJECT_ID))}
+        </section>
+      ) : null}
     </section>
   );
 }

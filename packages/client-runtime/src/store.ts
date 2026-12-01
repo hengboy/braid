@@ -22,6 +22,13 @@ import { createStore, type StoreApi } from "zustand/vanilla";
 /** Stable identifier of one connected host. */
 export type HostId = string;
 
+/**
+ * Fixed identifier of the hidden "No Project" scratch space. The host stores it
+ * as an ordinary project row but the workbench keeps it out of the visible
+ * project list and the settings/action surfaces.
+ */
+export const NO_PROJECT_ID = "no-project";
+
 /** How a message submitted during an active turn is dispatched by default. */
 export type FollowUpBehavior = "steer" | "queue";
 

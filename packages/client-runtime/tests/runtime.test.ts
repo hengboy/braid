@@ -3168,3 +3168,83 @@ describe("favorite model preferences", () => {
     expect(favoritesOf(createBraidStore())).toEqual([c]);
   });
 });
+
+// --- hidden No Project registration ----------------------------------------
+
+/** Structural view of the REST methods a hidden No Project context needs. */
+type NoProjectHttp = {
+  getNoProject?: () => Promise<Project | null>;
+  ensureNoProject?: () => Promise<Project>;
+};
+
+function noProjectHttp(client: HttpClient): NoProjectHttp {
+  return client as unknown as NoProjectHttp;
+}
+
+describe("no project registration", () => {
+  // The hidden project is read with a GET whose 404 means "not registered".
+  it("http_client_get_no_project_maps_200_to_project_and_404_to_null", async () => {
+    const hidden = project("no-project");
+    const found = captureHttp(hidden);
+    const reader = noProjectHttp(found.client);
+    expect(typeof reader.getNoProject, "HttpClient.getNoProject").toBe(
+      "function",
+    );
+    await expect(reader.getNoProject?.()).resolves.toEqual(hidden);
+    expect(pathOf(found.calls[0]?.url)).toBe("/api/no-project");
+    expect(found.calls[0]?.init.method).toBe("GET");
+
+    const missing = captureHttpStatus(404, {
+      code: "not_found",
+      message: "not found",
+      detail: null,
+    });
+    await expect(
+      noProjectHttp(missing.client).getNoProject?.(),
+    ).resolves.toBeNull();
+  });
+
+  // Creation is a POST; a duplicate registration carries the server message.
+  it("http_client_ensure_no_project_posts_and_carries_conflict_message", async () => {
+    const hidden = project("no-project");
+    const created = captureHttp(hidden);
+    const creator = noProjectHttp(created.client);
+    expect(typeof creator.ensureNoProject, "HttpClient.ensureNoProject").toBe(
+      "function",
+    );
+    await expect(creator.ensureNoProject?.()).resolves.toEqual(hidden);
+    expect(pathOf(created.calls[0]?.url)).toBe("/api/no-project");
+    expect(created.calls[0]?.init.method).toBe("POST");
+
+    const conflict = captureHttpStatus(409, {
+      code: "invalid_state",
+      message: "No Project already exists",
+      detail: null,
+    });
+    const error = await noProjectHttp(conflict.client)
+      .ensureNoProject?.()
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    expect(String((error as { message?: unknown })?.message)).toContain(
+      "No Project already exists",
+    );
+  });
+
+  // The descriptor must run its query through the same getNoProject REST read.
+  it("project_keys_no_project_reads_through_get_no_project", async () => {
+    const hidden = project("no-project");
+    const { client, calls } = captureHttp(hidden);
+    const group = projectKeys as unknown as Record<string, unknown>;
+    const factory = group.noProject;
+    expect(typeof factory, "projectKeys.noProject").toBe("function");
+    const definition = (
+      factory as (
+        hostId: string,
+        http: HttpClient,
+      ) => { queryKey: unknown[]; queryFn: () => Promise<Project | null> }
+    )("hostA", client);
+    expect(definition.queryKey[0]).toBe("hostA");
+    await expect(definition.queryFn()).resolves.toEqual(hidden);
+    expect(pathOf(calls[0]?.url)).toBe("/api/no-project");
+  });
+});

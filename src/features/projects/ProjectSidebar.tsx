@@ -30,6 +30,8 @@ export type ProjectSidebarProps = {
   onSelectRemotePath?: (path: string) => void;
   /** Threads of every project, keyed by project id. */
   threadsByProject?: Record<string, Thread[]>;
+  /** Threads of the hidden "No Project" space, shown as their own group. */
+  noProjectThreads?: Thread[];
   /** Flat thread list used when `threadsByProject` is not supplied. */
   threads?: Thread[];
   selectedProjectId: string | null;
@@ -69,6 +71,7 @@ export function ProjectSidebar({
   onSelectRemotePath,
   threadsByProject,
   threads,
+  noProjectThreads,
   selectedProjectId,
   selectedThreadId,
   onSelectThread,
@@ -247,6 +250,7 @@ export function ProjectSidebar({
           onNewThread={onNewThread}
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={onToggleProjectCollapsed}
+          noProjectThreads={noProjectThreads}
           hideHeading
         />
       </div>

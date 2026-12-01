@@ -6,6 +6,7 @@ import {
   type FollowUpBehavior,
   type HostState,
   HttpError,
+  NO_PROJECT_ID,
   projectKeys,
   pullRequestKeys,
   threadKeys,
@@ -68,6 +69,7 @@ import {
   type RemoteHostDialogMode,
 } from "../features/hosts";
 import { PairDialog } from "../features/pairing/PairDialog";
+import { NewProjectDialog } from "../features/projects/NewProjectDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
@@ -90,6 +92,10 @@ export type AppHttp = {
   health: () => Promise<HealthResponse>;
   listProjects: () => Promise<Project[]>;
   createProject: (request: CreateProjectRequest) => Promise<Project>;
+  /** Reads the hidden "No Project" scratch space; absent until registered. */
+  getNoProject?: () => Promise<Project | null>;
+  /** Ensures the hidden "No Project" scratch space exists. */
+  ensureNoProject?: () => Promise<Project>;
   /** Persists a project policy, including its isolated-worktree default. */
   updateProject?: (
     projectId: string,
@@ -434,6 +440,7 @@ export function App({ client, manager }: AppProps) {
       window.matchMedia("(max-width: 900px)").matches,
   );
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<
     Record<string, boolean>
@@ -536,17 +543,44 @@ export function App({ client, manager }: AppProps) {
     staleTime: Number.POSITIVE_INFINITY,
   });
 
+  // The hidden "No Project" space is loaded through its own query and kept out
+  // of the visible project list; its threads merge into the store like any
+  // other project so selection and grouping stay consistent.
+  const noProjectKey = projectKeys.noProject(client.hostId).queryKey;
+  const noProjectQuery = useQuery({
+    queryKey: noProjectKey,
+    queryFn: async () => client.http.getNoProject?.() ?? null,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  const noProjectProject = noProjectQuery.data ?? null;
+  const noProjectThreadsQuery = useQuery({
+    queryKey: threadKeys.list(client.hostId, NO_PROJECT_ID).queryKey,
+    queryFn: async () => {
+      try {
+        return await client.http.listThreads(NO_PROJECT_ID);
+      } catch {
+        return [] as Thread[];
+      }
+    },
+    enabled: noProjectProject !== null,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+
   const knownProjects =
     projects.length > 0 ? projects : (projectsQuery.data ?? []);
   const selectedProjectId =
-    explicitProjectId &&
-    knownProjects.some((project) => project.project_id === explicitProjectId)
-      ? explicitProjectId
-      : (knownProjects[0]?.project_id ??
-        (explicitThreadId
-          ? (threads.find((thread) => thread.thread_id === explicitThreadId)
-              ?.project_id ?? null)
-          : (threads[0]?.project_id ?? null)));
+    explicitProjectId === NO_PROJECT_ID
+      ? NO_PROJECT_ID
+      : explicitProjectId &&
+          knownProjects.some(
+            (project) => project.project_id === explicitProjectId,
+          )
+        ? explicitProjectId
+        : (knownProjects[0]?.project_id ??
+          (explicitThreadId
+            ? (threads.find((thread) => thread.thread_id === explicitThreadId)
+                ?.project_id ?? null)
+            : (threads[0]?.project_id ?? null)));
   const projectThreads = selectedProjectId
     ? (threadsByProject[selectedProjectId] ?? [])
     : [];
@@ -807,6 +841,19 @@ export function App({ client, manager }: AppProps) {
   }, [client, threadsQuery.data]);
 
   useEffect(() => {
+    const rows = noProjectThreadsQuery.data;
+    if (!rows) {
+      return;
+    }
+    const current = (
+      client.store.getState().hosts[client.hostId]?.threads ?? []
+    ).filter((thread) => thread.project_id === NO_PROJECT_ID);
+    if (rows.length > 0 || current.length === 0) {
+      client.store.setThreads(client.hostId, NO_PROJECT_ID, rows);
+    }
+  }, [client, noProjectThreadsQuery.data]);
+
+  useEffect(() => {
     if (selectedThreadId && pullRequestsQuery.data) {
       client.store.setPullRequests(
         client.hostId,
@@ -961,6 +1008,74 @@ export function App({ client, manager }: AppProps) {
           .queryKey,
       }),
     ]);
+  };
+
+  /**
+   * Selects the hidden "No Project" scratch space, ensuring it exists on a host
+   * that has not created it yet. It never joins the visible project list.
+   */
+  const selectNoProject = async () => {
+    try {
+      const existing = await client.http.getNoProject?.();
+      const hidden = existing ?? (await client.http.ensureNoProject?.());
+      if (!hidden) {
+        setCommandError("This host cannot open the No Project space.");
+        return;
+      }
+      queryClient.setQueryData(noProjectKey, hidden);
+      setExplicitProjectId(NO_PROJECT_ID);
+    } catch (error) {
+      setCommandError(describeError(error));
+    }
+  };
+
+  /**
+   * Opens project registration. A local desktop host uses its native directory
+   * picker; every other host opens the dialog, which offers the host directory
+   * browser when that capability exists.
+   */
+  const openNewProject = async () => {
+    const localDesktop =
+      platformMode === "tauri" && descriptor?.kind === "local_embedded";
+    if (!localDesktop) {
+      setNewProjectOpen(true);
+      return;
+    }
+    try {
+      const platform = await getPlatform();
+      const picked = await platform.pickDirectory();
+      if (!picked) {
+        return;
+      }
+      const name =
+        picked
+          .replace(/[\\/]+$/, "")
+          .split(/[\\/]/)
+          .filter(Boolean)
+          .pop() ?? "";
+      if (!name) {
+        return;
+      }
+      await createProject({ name, root_path: picked } as CreateProjectRequest);
+    } catch (error) {
+      setCommandError(describeError(error));
+    }
+  };
+
+  /** Registers a directory chosen in the dialog and selects the new project. */
+  const createProjectFromDialog = async (request: {
+    name: string;
+    root_path: string;
+  }) => {
+    try {
+      await createProject(request as CreateProjectRequest);
+    } catch (error) {
+      // The dialog closes so the rejection is visible in the workbench banner
+      // instead of being trapped behind a modal backdrop.
+      setNewProjectOpen(false);
+      setCommandError(describeError(error));
+      throw error;
+    }
   };
 
   const toggleAutoWorktree = async (
@@ -1539,6 +1654,11 @@ export function App({ client, manager }: AppProps) {
           hostKind={descriptor?.kind}
           capabilities={descriptor?.capabilities}
           remoteFs={remoteFs}
+          noProjectThreads={
+            noProjectProject
+              ? (threadsByProject[NO_PROJECT_ID] ?? [])
+              : undefined
+          }
         />
       </div>
       <div className="shrink-0 border-t border-border px-2 py-2">
@@ -1616,6 +1736,8 @@ export function App({ client, manager }: AppProps) {
         projects={knownProjects}
         selectedProjectId={selectedProjectId}
         onSelectProject={setExplicitProjectId}
+        onSelectNoProject={() => void selectNoProject()}
+        onNewProject={() => void openNewProject()}
         onStartThread={(mode) => void newThread(mode)}
         favoriteModels={preferences.favoriteModels}
         onToggleFavoriteModel={toggleFavoriteModel}
@@ -1628,7 +1750,10 @@ export function App({ client, manager }: AppProps) {
     );
 
   const drawerBody =
-    drawerOpen && selectedThread && workspace ? (
+    drawerOpen &&
+    selectedThread &&
+    workspace &&
+    selectedThread.project_id !== NO_PROJECT_ID ? (
       <ReviewDrawer
         open
         client={client}
@@ -1833,6 +1958,13 @@ export function App({ client, manager }: AppProps) {
           onRemove={manager?.removeHost}
         />
       ) : null}
+      <NewProjectDialog
+        open={newProjectOpen}
+        onOpenChange={setNewProjectOpen}
+        onCreate={createProjectFromDialog}
+        capabilities={descriptor?.capabilities}
+        remoteFs={remoteFs}
+      />
       <PairDialog
         open={platformMode === "web" && !descriptor && !paired}
         onPair={pair}

@@ -1,6 +1,7 @@
-import type {
-  FavoriteModelPreference,
-  FollowUpBehavior,
+import {
+  type FavoriteModelPreference,
+  type FollowUpBehavior,
+  NO_PROJECT_ID,
 } from "@braid/client-runtime";
 import type {
   Activity,
@@ -62,6 +63,10 @@ export type ThreadWorkspaceProps = {
   projects?: Project[];
   selectedProjectId?: string | null;
   onSelectProject?: (projectId: string) => void;
+  /** Selects the hidden "No Project" scratch space, ensuring it exists. */
+  onSelectNoProject?: () => void;
+  /** Opens the project registration flow for the composer control. */
+  onNewProject?: () => void;
   onStartThread?: (mode: "auto" | "worktree" | "main") => void;
   /** Persisted favorite model pairs forwarded to the composer cascade. */
   favoriteModels?: FavoriteModelPreference[];
@@ -214,6 +219,8 @@ export function ThreadWorkspace({
   projects,
   selectedProjectId,
   onSelectProject,
+  onSelectNoProject,
+  onNewProject,
   onStartThread,
   favoriteModels,
   onToggleFavoriteModel,
@@ -234,7 +241,33 @@ export function ThreadWorkspace({
     setTitleDraft(null);
   }, [threadId]);
 
+  // The hidden "No Project" space may hold no thread yet, but its composer
+  // project control must stay reachable so the operator can pick a project or
+  // start composing before the first thread exists.
+  const draftProvider =
+    descriptor?.available_providers.find(
+      (provider) => provider.health.status === "ready",
+    ) ?? descriptor?.available_providers[0];
+  const draftModel = draftProvider?.models[0];
+  const draftThread: Thread = {
+    thread_id: "",
+    project_id: selectedProjectId ?? "",
+    workspace_id: "",
+    title: "",
+    status: "idle",
+    provider: draftProvider?.provider_id ?? "codex",
+    provider_session_id: null,
+    model: draftModel?.model_id ?? "",
+    reasoning_effort: draftModel?.default_reasoning_effort ?? null,
+    permission_mode: "supervised",
+    interaction_mode: "normal",
+    queue_held: false,
+    last_event_seq: 0,
+    updated_at: 0,
+  };
+
   if (!thread) {
+    const showDraftComposer = selectedProjectId !== null;
     return (
       <section
         aria-label="Thread workspace"
@@ -279,6 +312,33 @@ export function ThreadWorkspace({
             </Button>
           ) : null}
         </div>
+        {showDraftComposer ? (
+          <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+            <Composer
+              key="no-project-draft"
+              thread={draftThread}
+              descriptor={descriptor}
+              running={false}
+              followUpBehavior={followUpBehavior}
+              onFollowUpChange={onFollowUpChange}
+              onSubmit={onComposerSubmit}
+              onUploadAttachment={onUploadAttachment}
+              onGetAttachment={onGetAttachment}
+              contextChips={contextChips}
+              hosts={hosts}
+              activeHostId={activeHostId}
+              onSelectHost={onSelectHost}
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              onSelectProject={onSelectProject}
+              onSelectNoProject={onSelectNoProject}
+              onNewProject={onNewProject}
+              onStartThread={onStartThread}
+              favoriteModels={favoriteModels}
+              onToggleFavoriteModel={onToggleFavoriteModel}
+            />
+          </div>
+        ) : null}
       </section>
     );
   }
@@ -290,6 +350,7 @@ export function ThreadWorkspace({
       thread.status === "waiting_approval",
   );
   const cleaned = workspace?.status === "cleaned";
+  const hiddenSpace = thread.project_id === NO_PROJECT_ID;
 
   const cancelCommand = (holdQueue: boolean) => {
     if (!activeTurn) {
@@ -384,15 +445,17 @@ export function ThreadWorkspace({
           )}
         </div>
         <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label="Review"
-            aria-expanded={reviewOpen}
-            onClick={onToggleReview}
-          >
-            <PanelRight aria-hidden="true" className="size-3.5" />
-          </Button>
+          {hiddenSpace ? null : (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label="Review"
+              aria-expanded={reviewOpen}
+              onClick={onToggleReview}
+            >
+              <PanelRight aria-hidden="true" className="size-3.5" />
+            </Button>
+          )}
           {titleDraft === null && onRenameThread ? (
             <Button
               size="sm"
@@ -534,6 +597,8 @@ export function ThreadWorkspace({
           projects={projects}
           selectedProjectId={selectedProjectId}
           onSelectProject={onSelectProject}
+          onSelectNoProject={onSelectNoProject}
+          onNewProject={onNewProject}
           onStartThread={onStartThread}
           favoriteModels={favoriteModels}
           onToggleFavoriteModel={onToggleFavoriteModel}
