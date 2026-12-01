@@ -4138,15 +4138,14 @@ mod slice_b1 {
             }
             if let Ok(Ok(event)) =
                 tokio::time::timeout(Duration::from_millis(50), events.recv()).await
+                && let ServerEvent::ActionApprovalResolved { approval, .. } = event.event
             {
-                if let ServerEvent::ActionApprovalResolved { approval, .. } = event.event {
-                    assert_eq!(
-                        approval.status,
-                        ActionApprovalStatus::Cancelled,
-                        "a cancelled project approval must carry Cancelled in its summary event"
-                    );
-                    cancelled.push(approval.approval_id);
-                }
+                assert_eq!(
+                    approval.status,
+                    ActionApprovalStatus::Cancelled,
+                    "a cancelled project approval must carry Cancelled in its summary event"
+                );
+                cancelled.push(approval.approval_id);
             }
         }
         cancelled.sort();
