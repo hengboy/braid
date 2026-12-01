@@ -34,6 +34,8 @@ export type ProjectSidebarProps = {
   noProjectThreads?: Thread[];
   /** The hidden scratch project, supplying copy values for its rows. */
   noProjectProject?: Project | null;
+  /** Archived threads across every project and the hidden scratch space. */
+  archivedThreads?: Thread[];
   /** Flat thread list used when `threadsByProject` is not supplied. */
   threads?: Thread[];
   selectedProjectId: string | null;
@@ -87,6 +89,7 @@ export function ProjectSidebar({
   threads,
   noProjectThreads,
   noProjectProject,
+  archivedThreads,
   selectedProjectId,
   selectedThreadId,
   onSelectThread,
@@ -284,6 +287,7 @@ export function ProjectSidebar({
           onToggleProjectCollapsed={onToggleProjectCollapsed}
           noProjectThreads={noProjectThreads}
           noProjectProject={noProjectProject}
+          archivedThreads={archivedThreads}
           onArchiveThread={onArchiveThread}
           onUnarchiveThread={onUnarchiveThread}
           onRenameThread={onRenameThread}

@@ -102,6 +102,10 @@ export const threadKeys = {
     descriptor([hostId, "thread", "recent", limit], async () =>
       requireClient(client).listRecentThreads(limit),
     ),
+  archived: (hostId: HostId, client?: HttpClient): QueryDescriptor<Thread[]> =>
+    descriptor([hostId, "thread", "archived"], async () =>
+      requireClient(client).listArchivedThreads(),
+    ),
 };
 
 /** Turn list queries for one thread on one host. */

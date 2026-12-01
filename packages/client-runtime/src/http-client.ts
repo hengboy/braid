@@ -374,6 +374,15 @@ export class HttpClient {
     return response.threads;
   }
 
+  /** Archived threads across every project, including the hidden scratch space. */
+  async listArchivedThreads(): Promise<Thread[]> {
+    const response = await this.send<{ threads: Thread[] }>(
+      "GET",
+      "/api/archived-threads",
+    );
+    return response.threads;
+  }
+
   /**
    * Recent threads across every project, newest first. The host clamps the
    * limit to its own bound; omitting it lets the host apply its default.

@@ -1378,10 +1378,19 @@ async function runPureBrowserProfile({
       .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     await screenshot(page, screenshotDir, "p10-thread-actions");
     await archiveButton.click();
+    // Archiving removes the row from its project group; the host-wide Archived
+    // group may still list it, so the wait is scoped to the selected project.
     await page.waitForFunction(
-      (id) =>
-        document.querySelector(`[data-thread-card][data-thread-id="${id}"]`) ===
-        null,
+      (id) => {
+        const selectedProject = document.querySelector(
+          '[data-project-id][aria-current="true"]',
+        );
+        return (
+          selectedProject?.parentElement?.querySelector(
+            `[data-thread-card][data-thread-id="${id}"]`,
+          ) === null
+        );
+      },
       archiveId,
       { timeout: DEFAULT_TIMEOUT },
     );
@@ -1606,6 +1615,217 @@ async function runPureBrowserProfile({
       { timeout: DEFAULT_TIMEOUT },
     );
     console.log("PASS pure-browser-project-delete");
+
+    // ------------------------------------------------- archived thread section
+    // One host-wide Archived group collects archived rows from every project and
+    // the hidden scratch space, sits below the project groups and above the
+    // Settings footer, and collapses without losing a row.
+    const archivedSection = page.locator('section[aria-label="Archived"]');
+    await archivedSection.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    const archivedHeader = archivedSection.getByRole("button", {
+      name: "Archived",
+      exact: true,
+    });
+    const archiveFromGroup = async (groupId, threadId) => {
+      const inArchive = archivedSection.locator(
+        `[data-thread-card][data-thread-id="${threadId}"]`,
+      );
+      if ((await inArchive.count()) > 0) {
+        return;
+      }
+      const card = groupId
+        ? page
+            .locator(`[data-project-id="${groupId}"]`)
+            .locator("xpath=..")
+            .locator(`[data-thread-card][data-thread-id="${threadId}"]`)
+        : noProjectGroup.locator(
+            `[data-thread-card][data-thread-id="${threadId}"]`,
+          );
+      await card.hover();
+      await card
+        .getByRole("button", { name: "Archive thread", exact: true })
+        .click();
+      await inArchive.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    };
+
+    await archiveFromGroup(lifecycleProjectId, copyId);
+    const noProjectActiveCard = noProjectGroup
+      .locator("[data-thread-card]")
+      .first();
+    const noProjectActiveId =
+      await noProjectActiveCard.getAttribute("data-thread-id");
+    check(
+      typeof noProjectActiveId === "string" && noProjectActiveId.length > 0,
+      "The No Project group must expose an active thread to archive.",
+    );
+    await archiveFromGroup(null, noProjectActiveId);
+
+    await archivedSection.scrollIntoViewIfNeeded();
+    const layout = await page.evaluate(() => {
+      const box = (element) => {
+        const rect = element.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom };
+      };
+      const archived = document.querySelector('section[aria-label="Archived"]');
+      const noProject = document.querySelector(
+        'section[aria-label="No Project"]',
+      );
+      const settings = document.querySelector('button[aria-label="Settings"]');
+      return {
+        archived: box(archived),
+        projects: [...document.querySelectorAll("[data-project-id]")].map(box),
+        noProject: box(noProject),
+        settings: box(settings),
+      };
+    });
+    check(
+      layout.projects.every((project) => layout.archived.top >= project.bottom),
+      "The Archived group does not sit below every project row.",
+    );
+    check(
+      layout.archived.top >= layout.noProject.bottom,
+      "The Archived group does not sit below the No Project group.",
+    );
+    check(
+      layout.settings.top >= layout.archived.bottom,
+      "The Archived group does not sit above the Settings footer.",
+    );
+
+    const archivedBefore = await archivedSection
+      .locator("[data-thread-card]")
+      .count();
+    check(
+      archivedBefore >= 3,
+      `The Archived group should list the project and scratch rows, saw ${archivedBefore}.`,
+    );
+    await archivedHeader.click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('section[aria-label="Archived"] button')
+          ?.getAttribute("aria-expanded") === "false",
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    check(
+      (await archivedSection.locator("[data-thread-card]").count()) === 0,
+      "Collapsing the Archived group left archived rows mounted.",
+    );
+    await archivedHeader.click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('section[aria-label="Archived"] button')
+          ?.getAttribute("aria-expanded") === "true",
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const archivedAfter = await archivedSection
+      .locator("[data-thread-card]")
+      .count();
+    check(
+      archivedAfter === archivedBefore,
+      `Expanding the Archived group restored ${archivedAfter} of ${archivedBefore} rows.`,
+    );
+    await screenshot(page, screenshotDir, "p13-archived-section");
+
+    const archivedCopyCard = archivedSection.locator(
+      `[data-thread-card][data-thread-id="${copyId}"]`,
+    );
+    await archivedCopyCard.hover();
+    await archivedCopyCard
+      .getByRole("button", { name: "Unarchive thread", exact: true })
+      .click();
+    await page.waitForFunction(
+      (id) =>
+        document.querySelector(
+          `section[aria-label="Archived"] [data-thread-card][data-thread-id="${id}"]`,
+        ) === null,
+      copyId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page
+      .locator(`[data-project-id="${lifecycleProjectId}"]`)
+      .locator("xpath=..")
+      .locator(`[data-thread-card][data-thread-id="${copyId}"]`)
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    console.log("PASS pure-browser-archived-section-unarchive");
+
+    const archivedActionCard = archivedSection.locator(
+      `[data-thread-card][data-thread-id="${archiveId}"]`,
+    );
+    await archivedActionCard.hover();
+    await archivedActionCard
+      .getByRole("button", { name: "Thread actions", exact: true })
+      .click();
+    await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+    const archivedTitleInput = archivedActionCard.getByRole("textbox", {
+      name: "Thread title",
+    });
+    await archivedTitleInput.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    const archivedRenamedTitle = "Archived lifecycle renamed";
+    await archivedTitleInput.fill(archivedRenamedTitle);
+    await archivedTitleInput.press("Enter");
+    await page.waitForFunction(
+      ({ id, title }) =>
+        document
+          .querySelector(
+            `section[aria-label="Archived"] [data-thread-card][data-thread-id="${id}"]`,
+          )
+          ?.getAttribute("aria-label") === title,
+      { id: archiveId, title: archivedRenamedTitle },
+      { timeout: DEFAULT_TIMEOUT },
+    );
+
+    await archivedActionCard.hover();
+    await archivedActionCard
+      .getByRole("button", { name: "Thread actions", exact: true })
+      .click();
+    await page.getByRole("menuitem", { name: "Copy", exact: true }).click();
+    await page
+      .getByRole("menuitem", { name: "Thread name", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page
+      .getByRole("menuitem", { name: "Thread name", exact: true })
+      .click();
+    const archivedCopiedName = await page.evaluate(() =>
+      navigator.clipboard.readText(),
+    );
+    check(
+      archivedCopiedName === archivedRenamedTitle,
+      `Copy Thread name from an archived row copied "${archivedCopiedName}".`,
+    );
+
+    await archivedActionCard.hover();
+    await archivedActionCard
+      .getByRole("button", { name: "Thread actions", exact: true })
+      .click();
+    await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+    const archivedDeleteDialog = page.getByRole("dialog", {
+      name: "Delete thread",
+    });
+    await archivedDeleteDialog.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await archivedDeleteDialog
+      .getByRole("button", { name: "Delete thread", exact: true })
+      .click();
+    await page.waitForFunction(
+      (id) =>
+        document.querySelector(
+          `section[aria-label="Archived"] [data-thread-card][data-thread-id="${id}"]`,
+        ) === null,
+      archiveId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    console.log("PASS pure-browser-archived-section-actions");
 
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();

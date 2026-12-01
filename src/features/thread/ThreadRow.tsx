@@ -173,7 +173,7 @@ export function ThreadRow({
       ) : (
         <button
           type="button"
-          aria-label={title}
+          aria-label={archived ? "Select thread" : title}
           onClick={() => onSelect?.(thread.thread_id, projectId)}
           className={cn(
             "flex w-full items-center gap-2 px-2 py-1.5 pr-12 text-left text-sm",

@@ -3336,4 +3336,39 @@ describe("no project registration", () => {
     await expect(definition.queryFn()).resolves.toEqual(hidden);
     expect(pathOf(calls[0]?.url)).toBe("/api/no-project");
   });
+
+  it("lists archived threads from the archive endpoint and exposes an archived query descriptor", async () => {
+    const threads = [
+      thread("t-archived-1", "p1"),
+      thread("t-archived-2", "p2"),
+    ];
+    const archive = captureHttp({ threads });
+    type ArchivedReader = {
+      listArchivedThreads?: () => Promise<Thread[]>;
+    };
+    const reader = archive.client as unknown as ArchivedReader;
+    expect(
+      typeof reader.listArchivedThreads,
+      "HttpClient.listArchivedThreads",
+    ).toBe("function");
+    await expect(reader.listArchivedThreads?.()).resolves.toEqual(threads);
+    expect(pathOf(archive.calls[0]?.url)).toBe("/api/archived-threads");
+    expect(archive.calls[0]?.init.method).toBe("GET");
+
+    const group = clientQueries.threadKeys as unknown as Record<
+      string,
+      unknown
+    >;
+    const factory = group.archived;
+    expect(typeof factory, "threadKeys.archived").toBe("function");
+    const definition = (
+      factory as (
+        hostId: string,
+        http: HttpClient,
+      ) => { queryKey: unknown[]; queryFn: () => Promise<Thread[]> }
+    )("hostA", archive.client);
+    expect(definition.queryKey).toEqual(["hostA", "thread", "archived"]);
+    await expect(definition.queryFn()).resolves.toEqual(threads);
+    expect(pathOf(archive.calls[1]?.url)).toBe("/api/archived-threads");
+  });
 });

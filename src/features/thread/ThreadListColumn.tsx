@@ -47,6 +47,8 @@ export type ThreadListColumnProps = {
   noProjectThreads?: Thread[];
   /** The hidden scratch project, supplying copy values for its rows. */
   noProjectProject?: Project | null;
+  /** Archived threads across every project and the hidden scratch space. */
+  archivedThreads?: Thread[];
   onArchiveThread?: (threadId: string) => void;
   onUnarchiveThread?: (threadId: string) => void;
   onRenameThread?: (threadId: string, title: string) => void;
@@ -324,6 +326,7 @@ export function ThreadListColumn({
   hideHeading = false,
   noProjectThreads,
   noProjectProject,
+  archivedThreads,
   onArchiveThread,
   onUnarchiveThread,
   onRenameThread,
@@ -334,6 +337,7 @@ export function ThreadListColumn({
   const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>(
     {},
   );
+  const [archivedCollapsed, setArchivedCollapsed] = useState(false);
 
   // The relative ages advance without a reload, so one shared minute tick is
   // enough for every visible row.
@@ -383,6 +387,29 @@ export function ThreadListColumn({
       onRename={onRenameThread}
       onDelete={onDeleteThread}
     />
+  );
+
+  // An archived row keeps its project grouping for the copy actions and the
+  // rows it returns to; a project the sidebar does not list still resolves to a
+  // stable named placeholder instead of disappearing.
+  const projectForThread = (thread: Thread): Project =>
+    projects.find((project) => project.project_id === thread.project_id) ??
+    (thread.project_id === NO_PROJECT_ID && noProjectProject
+      ? noProjectProject
+      : {
+          project_id: thread.project_id,
+          name:
+            thread.project_id === NO_PROJECT_ID
+              ? "No Project"
+              : thread.project_id,
+          root_path: "",
+          default_branch: "main",
+          created_at: 0,
+          updated_at: 0,
+        });
+
+  const archivedRows = [...(archivedThreads ?? [])].sort(
+    (left, right) => right.updated_at - left.updated_at,
   );
 
   return (
@@ -449,6 +476,52 @@ export function ThreadListColumn({
             )}
         </section>
       ) : null}
+      {archivedThreads === undefined ? null : (
+        <section
+          aria-label="Archived"
+          className="mt-2 flex flex-col gap-1 border-t border-border pt-2"
+        >
+          <button
+            type="button"
+            aria-label="Archived"
+            aria-expanded={!archivedCollapsed}
+            onClick={() => setArchivedCollapsed((collapsed) => !collapsed)}
+            className={cn(
+              "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors",
+              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+              "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
+            )}
+          >
+            {archivedCollapsed ? (
+              <ChevronRight
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+            ) : (
+              <ChevronDown
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+            )}
+            <span className="min-w-0 flex-1 truncate">Archived</span>
+            <span
+              aria-hidden="true"
+              className="shrink-0 text-xs text-muted-foreground"
+            >
+              {archivedRows.length}
+            </span>
+          </button>
+          {archivedCollapsed ? null : archivedRows.length === 0 ? (
+            <p className="px-2 text-xs text-muted-foreground">
+              No archived threads.
+            </p>
+          ) : (
+            archivedRows.map((thread) =>
+              renderThreadRow(thread, projectForThread(thread)),
+            )
+          )}
+        </section>
+      )}
     </section>
   );
 }

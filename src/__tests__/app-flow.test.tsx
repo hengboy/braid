@@ -4625,3 +4625,413 @@ describe("project row lifecycle actions", () => {
     expect(menuEntry(/reveal in finder/i)).toBeNull();
   });
 });
+
+describe("global archived sidebar section", () => {
+  type ArchivedHttp = FakeClient["http"] & {
+    listArchivedThreads?: () => Promise<Thread[]>;
+  };
+
+  function archivedThread(
+    threadId: string,
+    title: string,
+    projectId: string,
+    updatedAt: number,
+  ): Thread {
+    return thread({
+      thread_id: threadId,
+      title,
+      project_id: projectId,
+      workspace_id: `ws-${threadId}`,
+      updated_at: updatedAt,
+      archived_at: updatedAt,
+    });
+  }
+
+  function defaultArchivedRows(): Thread[] {
+    return [
+      archivedThread(
+        "thread-archived-project",
+        "Archived braid thread",
+        "proj-1",
+        30,
+      ),
+      archivedThread(
+        "thread-archived-scratch",
+        "Archived scratch thread",
+        "no-project",
+        20,
+      ),
+      archivedThread(
+        "thread-archived-extra",
+        "Archived extra thread",
+        "proj-1",
+        10,
+      ),
+    ];
+  }
+
+  function archivedClient(rows: Thread[] = defaultArchivedRows()): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    client.http.listThreads.mockImplementation(async (projectId: string) =>
+      projectId === "no-project"
+        ? [
+            thread({
+              thread_id: "thread-scratch-active",
+              title: "Active scratch thread",
+              project_id: "no-project",
+              updated_at: 40,
+            }),
+          ]
+        : [
+            thread({
+              thread_id: "thread-braid-active",
+              title: "Active braid thread",
+              updated_at: 50,
+            }),
+          ],
+    );
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    (client.http as ArchivedHttp).listArchivedThreads = vi.fn(async () => rows);
+    return client;
+  }
+
+  async function archivedGroup(sidebar: HTMLElement): Promise<{
+    header: HTMLElement;
+    section: HTMLElement;
+  }> {
+    const header = await within(sidebar).findByRole("button", {
+      name: /archived/i,
+    });
+    expect(header, "Archived group header").toHaveAttribute("aria-expanded");
+    const section =
+      (header.closest("section") as HTMLElement | null) ??
+      (within(sidebar).queryByRole("region", {
+        name: /archived/i,
+      }) as HTMLElement | null);
+    expect(section, "Archived group section").not.toBeNull();
+    return { header, section: section as HTMLElement };
+  }
+
+  function archivedCard(section: HTMLElement, title: string): HTMLElement {
+    const card = within(section).getByText(title).closest("[data-thread-card]");
+    expect(card, `${title} archived row`).not.toBeNull();
+    return card as HTMLElement;
+  }
+
+  async function rowControls(
+    user: ReturnType<typeof userEvent.setup>,
+    card: HTMLElement,
+    title: string,
+  ): Promise<{ unarchive: HTMLElement; actions: HTMLElement }> {
+    await user.hover(card);
+    const titleButton = within(card).queryByRole("button", { name: title });
+    titleButton?.focus();
+    const unarchive = within(card).getByRole("button", {
+      name: "Unarchive thread",
+    });
+    const actions = within(card).getByRole("button", {
+      name: "Thread actions",
+    });
+    return { unarchive, actions };
+  }
+
+  function menuEntry(name: string): HTMLElement | null {
+    return (
+      screen.queryByRole("menuitem", { name }) ??
+      screen.queryByRole("option", { name }) ??
+      screen.queryByRole("button", { name }) ??
+      screen.queryByText(name)
+    );
+  }
+
+  async function chooseEntry(
+    user: ReturnType<typeof userEvent.setup>,
+    name: string,
+  ): Promise<void> {
+    const entry = menuEntry(name);
+    expect(entry, `${name} menu entry`).not.toBeNull();
+    await user.click(entry as HTMLElement);
+  }
+
+  function archivedIds(section: HTMLElement): string[] {
+    return [...section.querySelectorAll("[data-thread-card]")].map((card) =>
+      String(card.getAttribute("data-thread-id")),
+    );
+  }
+
+  it("places one Archived group below projects and No Project and above Settings with archived scratch-space rows", async () => {
+    renderApp(archivedClient());
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { section } = await archivedGroup(sidebar);
+    const projectRows = [...sidebar.querySelectorAll("[data-project-id]")];
+    const noProject = sidebar.querySelector(
+      '[aria-label="No Project"]',
+    ) as HTMLElement | null;
+    const settings = within(sidebar).getByRole("button", {
+      name: /settings/i,
+    });
+    expect(projectRows.length).toBeGreaterThan(0);
+    expect(noProject).not.toBeNull();
+    for (const row of projectRows) {
+      expect(
+        row.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    expect(
+      noProject!.compareDocumentPosition(section) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      section.compareDocumentPosition(settings) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    expect(
+      within(section).getByText("Archived braid thread"),
+    ).toBeInTheDocument();
+    expect(
+      within(section).getByText("Archived scratch thread"),
+    ).toBeInTheDocument();
+    expect(
+      within(noProject!).queryByText("Archived scratch thread"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("collapses and expands Archived rows without losing or duplicating them", async () => {
+    const user = userEvent.setup();
+    renderApp(archivedClient());
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { header, section } = await archivedGroup(sidebar);
+    const before = archivedIds(section).sort();
+    expect(before).toEqual([
+      "thread-archived-extra",
+      "thread-archived-project",
+      "thread-archived-scratch",
+    ]);
+    expect(header).toHaveAttribute("aria-expanded", "true");
+
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(archivedIds(section)).toEqual([]);
+    expect(
+      within(sidebar).queryByText("Archived braid thread"),
+    ).not.toBeInTheDocument();
+
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "true");
+    const after = archivedIds(section).sort();
+    expect(after).toEqual(before);
+    expect(new Set(after).size).toBe(after.length);
+  });
+
+  it("reuses thread row actions on archived rows for unarchive rename delete and copy", async () => {
+    const user = userEvent.setup();
+    const client = archivedClient();
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      renderApp(client);
+      const sidebar = await screen.findByRole("complementary", {
+        name: /projects/i,
+      });
+      const { section } = await archivedGroup(sidebar);
+
+      const first = archivedCard(section, "Archived braid thread");
+      const controls = await rowControls(user, first, "Archived braid thread");
+      expect(controls.unarchive).toBeInTheDocument();
+      expect(controls.actions).toBeInTheDocument();
+
+      const scratch = archivedCard(section, "Archived scratch thread");
+      const scratchControls = await rowControls(
+        user,
+        scratch,
+        "Archived scratch thread",
+      );
+      await user.click(scratchControls.actions);
+      expect(menuEntry("Rename")).not.toBeNull();
+      expect(menuEntry("Copy")).not.toBeNull();
+      expect(menuEntry("Delete")).not.toBeNull();
+      await chooseEntry(user, "Copy");
+      await chooseEntry(user, "Thread name");
+      expect(writeText).toHaveBeenCalledWith("Archived scratch thread");
+
+      await user.click(controls.actions);
+      await chooseEntry(user, "Rename");
+      const titleInput = screen.getByRole("textbox", {
+        name: "Thread title",
+      });
+      await user.clear(titleInput);
+      await user.type(titleInput, "Renamed archived thread{Enter}");
+      await waitFor(() =>
+        expect(dispatched(client, "thread_rename")).toEqual([
+          expect.objectContaining({
+            method: "thread_rename",
+            thread_id: "thread-archived-project",
+            title: "Renamed archived thread",
+          }),
+        ]),
+      );
+      act(() => {
+        client.emit({
+          seq: 100,
+          stream_id: "thread:thread-archived-project",
+          event: {
+            type: "thread_renamed",
+            thread: archivedThread(
+              "thread-archived-project",
+              "Renamed archived thread",
+              "proj-1",
+              30,
+            ),
+          } as unknown as EventEnvelope["event"],
+        });
+      });
+      expect(
+        await within(section).findByText("Renamed archived thread"),
+      ).toBeInTheDocument();
+
+      const renamedScratch = archivedCard(section, "Archived scratch thread");
+      const unarchive = (
+        await rowControls(user, renamedScratch, "Archived scratch thread")
+      ).unarchive;
+      await user.click(unarchive);
+      await waitFor(() =>
+        expect(dispatched(client, "thread_unarchive")).toEqual([
+          expect.objectContaining({
+            method: "thread_unarchive",
+            thread_id: "thread-archived-scratch",
+          }),
+        ]),
+      );
+      act(() => {
+        client.emit({
+          seq: 101,
+          stream_id: "thread:thread-archived-scratch",
+          event: {
+            type: "thread_updated",
+            thread: {
+              ...archivedThread(
+                "thread-archived-scratch",
+                "Archived scratch thread",
+                "no-project",
+                20,
+              ),
+              archived_at: null,
+            },
+          } as unknown as EventEnvelope["event"],
+        });
+      });
+      await waitFor(() =>
+        expect(
+          within(section).queryByText("Archived scratch thread"),
+        ).not.toBeInTheDocument(),
+      );
+      const noProject = sidebar.querySelector(
+        '[aria-label="No Project"]',
+      ) as HTMLElement;
+      expect(
+        within(noProject).getByText("Archived scratch thread"),
+      ).toBeInTheDocument();
+
+      const extra = archivedCard(section, "Archived extra thread");
+      await user.click(
+        (await rowControls(user, extra, "Archived extra thread")).actions,
+      );
+      await chooseEntry(user, "Delete");
+      const dialog = await screen.findByRole("dialog", {
+        name: "Delete thread",
+      });
+      await user.click(
+        within(dialog).getByRole("button", { name: /^delete thread$/i }),
+      );
+      await waitFor(() =>
+        expect(dispatched(client, "thread_delete")).toEqual([
+          expect.objectContaining({
+            method: "thread_delete",
+            thread_id: "thread-archived-extra",
+          }),
+        ]),
+      );
+      act(() => {
+        client.emit({
+          seq: 102,
+          stream_id: "thread:thread-archived-extra",
+          event: {
+            type: "thread_deleted",
+            thread_id: "thread-archived-extra",
+          } as unknown as EventEnvelope["event"],
+        });
+      });
+      await waitFor(() =>
+        expect(
+          within(section).queryByText("Archived extra thread"),
+        ).not.toBeInTheDocument(),
+      );
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("shows an empty state when the archive is empty", async () => {
+    renderApp(archivedClient([]));
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { section } = await archivedGroup(sidebar);
+    expect(archivedIds(section)).toEqual([]);
+    expect(
+      within(section).getByText(
+        /no archived|nothing archived|empty archive|archive is empty/i,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps archived rows after a project and thread refetch", async () => {
+    const user = userEvent.setup();
+    const client = archivedClient();
+    renderApp(client);
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { section } = await archivedGroup(sidebar);
+    const before = archivedIds(section).sort();
+    const beforeFetches = client.http.listThreads.mock.calls.length;
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await waitFor(() =>
+      expect(client.http.listThreads.mock.calls.length).toBeGreaterThan(
+        beforeFetches,
+      ),
+    );
+    await waitFor(() => expect(archivedIds(section).sort()).toEqual(before));
+    for (const title of [
+      "Archived braid thread",
+      "Archived scratch thread",
+      "Archived extra thread",
+    ]) {
+      expect(within(section).getByText(title)).toBeInTheDocument();
+    }
+  });
+});

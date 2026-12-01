@@ -102,6 +102,8 @@ export type AppHttp = {
     request: UpdateProjectRequest,
   ) => Promise<Project>;
   listThreads: (projectId: string) => Promise<Thread[]>;
+  /** Archived threads across every project, including the hidden scratch space. */
+  listArchivedThreads?: () => Promise<Thread[]>;
   /** Most recent threads across every project of this host, newest first. */
   listRecentThreads?: (limit?: number) => Promise<Thread[]>;
   listTurns: (threadId: string) => Promise<Turn[]>;
@@ -570,6 +572,31 @@ export function App({ client, manager }: AppProps) {
     enabled: noProjectProject !== null,
     staleTime: Number.POSITIVE_INFINITY,
   });
+
+  // Archived threads are one host-wide projection: they include rows from every
+  // project and the hidden scratch space, so they never join a project group.
+  const archiveEnabled = Boolean(client.http.listArchivedThreads);
+  const archivedThreadsQuery = useQuery({
+    queryKey: threadKeys.archived(client.hostId).queryKey,
+    queryFn: async () => {
+      const rows = (await client.http.listArchivedThreads?.()) ?? [];
+      // Merge the host projection through the same committed row shape so the
+      // archive slice survives later project and thread refetches.
+      for (const thread of rows) {
+        client.store.applyEvent(client.hostId, {
+          seq: 0,
+          stream_id: `thread:${thread.thread_id}`,
+          event: { type: "thread_updated", thread },
+        });
+      }
+      return rows;
+    },
+    enabled: archiveEnabled,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  const archivedThreads = archivedThreadsQuery.data
+    ? Object.values(host?.archivedThreads ?? {})
+    : undefined;
 
   const knownProjects =
     projects.length > 0 ? projects : (projectsQuery.data ?? []);
@@ -1717,6 +1744,7 @@ export function App({ client, manager }: AppProps) {
               : undefined
           }
           noProjectProject={noProjectProject}
+          archivedThreads={archivedThreads}
           onArchiveThread={archiveThread}
           onUnarchiveThread={unarchiveThread}
           onRenameThread={renameThread}
