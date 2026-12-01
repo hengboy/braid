@@ -908,9 +908,11 @@ describe("remote filesystem browsing and capability degradation", () => {
     );
     const baseProps = {
       projects: [],
+      threadsByProject: {},
       selectedProjectId: null,
       onSelectProject: vi.fn(),
       onCreateProject: vi.fn(async () => undefined),
+      onToggleAutoWorktree: vi.fn(),
       mode: "tauri" as const,
     };
 
@@ -969,6 +971,22 @@ describe("remote filesystem browsing and capability degradation", () => {
       (screen.getByLabelText(/root path/i) as HTMLInputElement).value,
     ).toBe("/local/checkout");
     local.unmount();
+
+    const grouped = render(
+      <ProjectSidebar
+        {...baseProps}
+        projects={[trayProject("proj-1", "braid")]}
+        threadsByProject={{ "proj-1": [phase3Thread()] }}
+        selectedProjectId="proj-1"
+        hostKind="local_embedded"
+      />,
+    );
+    expect(document.querySelector('[data-project-id="proj-1"]')).not.toBeNull();
+    expect(document.querySelectorAll("[data-thread-card]")).toHaveLength(1);
+    expect(
+      screen.getByRole("checkbox", { name: /auto worktree/i }),
+    ).toBeInTheDocument();
+    grouped.unmount();
   });
 
   it("composer_degrades_unavailable_provider_capabilities", () => {
@@ -1005,8 +1023,12 @@ describe("remote filesystem browsing and capability degradation", () => {
     ).not.toBeInTheDocument();
     expect(screen.getAllByText(/queue/i).length).toBeGreaterThan(0);
     expect(screen.queryByLabelText(/reasoning/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /permissions/i }));
     expect(
-      screen.queryByRole("checkbox", { name: /plan mode/i }),
+      screen.queryByRole("menuitem", { name: /plan mode/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitemcheckbox", { name: /plan mode/i }),
     ).not.toBeInTheDocument();
   });
 });
@@ -1105,9 +1127,12 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
     const onRenameThread = vi.fn();
     type ListProps = {
       threads: Thread[];
+      threadsByProject?: Record<string, Thread[]>;
+      projects?: Project[];
       selectedThreadId: string | null;
       selectedProjectId: string | null;
       onSelectThread: (id: string) => void;
+      onSelectProject?: (id: string) => void;
       onNewThread: (mode: string) => void;
       workspaces?: Workspace[];
       pullRequestsByThread?: Record<string, PullRequestRecord[]>;
@@ -1133,18 +1158,36 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
     const WorkspacePane =
       ThreadWorkspace as unknown as ComponentType<WorkspaceProps>;
 
+    const project: Project = {
+      project_id: "proj-1",
+      name: "braid",
+      root_path: "/work/braid",
+      default_branch: "main",
+      created_at: 1,
+      updated_at: 1,
+    };
     const list = render(
       <List
         threads={[thread]}
+        threadsByProject={{ "proj-1": [thread] }}
+        projects={[project]}
         selectedThreadId="thread-1"
         selectedProjectId="proj-1"
         onSelectThread={vi.fn()}
+        onSelectProject={vi.fn()}
         onNewThread={vi.fn()}
         workspaces={[phase3Workspace()]}
         pullRequestsByThread={pullRequestsByThread}
         onRefreshPullRequests={onRefreshPullRequests}
       />,
     );
+
+    // One card element per thread carries the title and its badges.
+    const card = document.querySelector("[data-thread-card]");
+    expect(card).not.toBeNull();
+    expect(card).toHaveTextContent("Original thread");
+    expect(document.querySelectorAll("[data-thread-card]")).toHaveLength(1);
+    expect(document.querySelector('[data-project-id="proj-1"]')).not.toBeNull();
 
     expect(screen.getByText("#7")).toBeInTheDocument();
     expect(screen.getByText("#6")).toBeInTheDocument();

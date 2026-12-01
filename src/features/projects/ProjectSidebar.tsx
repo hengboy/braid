@@ -3,14 +3,16 @@ import type {
   HostCapabilities,
   HostKind,
   Project,
+  PullRequestRecord,
+  Thread,
+  Workspace,
 } from "@braid/protocol-ts";
 import { Plus } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
 import { getPlatform, type PlatformMode } from "@/platform";
+import { ThreadListColumn } from "../thread/ThreadListColumn";
 import {
   RemoteDirectoryBrowser,
   type RemoteFsListing,
@@ -18,8 +20,7 @@ import {
 
 export type ProjectSidebarProps = {
   projects: Project[];
-  selectedProjectId: string | null;
-  onSelectProject: (projectId: string) => void;
+  onSelectProject?: (projectId: string) => void;
   onCreateProject: (request: CreateProjectRequest) => Promise<void>;
   /** Persists the project's isolated-worktree default on the host. */
   onToggleAutoWorktree?: (projectId: string, enabled: boolean) => void;
@@ -31,6 +32,21 @@ export type ProjectSidebarProps = {
   /** Remote listing surface; present only when the host exposes `/api/fs/list`. */
   remoteFs?: RemoteFsListing;
   onSelectRemotePath?: (path: string) => void;
+  /** Threads of every project, keyed by project id. */
+  threadsByProject?: Record<string, Thread[]>;
+  /** Flat thread list used when `threadsByProject` is not supplied. */
+  threads?: Thread[];
+  selectedProjectId: string | null;
+  selectedThreadId?: string | null;
+  onSelectThread?: (threadId: string) => void;
+  onNewThread?: (mode: "auto" | "worktree" | "main") => void;
+  /** Queued turn count per thread id. */
+  queuedCounts?: Record<string, number>;
+  /** Workspaces of the selected project, used for branch badges. */
+  workspaces?: Workspace[];
+  /** Known pull request stacks per thread id. */
+  pullRequestsByThread?: Record<string, PullRequestRecord[]>;
+  onRefreshPullRequests?: (threadId: string) => void;
 };
 
 /** Human-readable text for a rejected project registration. */
@@ -44,13 +60,12 @@ function projectErrorText(error: unknown): string {
 }
 
 /**
- * Project navigation plus registration of a local checkout. The registration
- * form stays behind an Add project disclosure: it is open by default while the
- * host has no projects, and collapsed once a project exists.
+ * Sidebar navigation: grouped projects with their threads, followed by the
+ * pinned Add project row and its collapsible registration form. The form is
+ * open while the host has no projects and collapses once a project exists.
  */
 export function ProjectSidebar({
   projects,
-  selectedProjectId,
   onSelectProject,
   onCreateProject,
   onToggleAutoWorktree,
@@ -59,6 +74,16 @@ export function ProjectSidebar({
   capabilities,
   remoteFs,
   onSelectRemotePath,
+  threadsByProject,
+  threads,
+  selectedProjectId,
+  selectedThreadId,
+  onSelectThread,
+  onNewThread,
+  queuedCounts,
+  workspaces,
+  pullRequestsByThread,
+  onRefreshPullRequests,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
@@ -75,10 +100,6 @@ export function ProjectSidebar({
       setFormOpen(false);
     }
   }, [hasProjects, name, rootPath]);
-
-  const selectedProject =
-    projects.find((project) => project.project_id === selectedProjectId) ??
-    projects[0];
 
   // A remote headless host can only browse through its sandboxed listing
   // endpoint; without that capability the manual path stays the only input.
@@ -140,65 +161,82 @@ export function ProjectSidebar({
   return (
     <section
       aria-label="Projects"
-      className="flex w-full flex-col gap-3 px-3 py-3"
+      className="flex h-full min-h-0 w-full flex-col gap-2 px-3 py-3"
     >
-      <section className="flex flex-col gap-2">
-        <h2 className="text-[0.65rem] font-semibold tracking-wide text-muted-foreground uppercase">
-          Projects
-        </h2>
-        {projects.length === 0 ? (
-          <p className="text-xs text-muted-foreground">No projects yet.</p>
-        ) : (
-          <ul className="flex max-h-56 flex-col gap-0.5 overflow-y-auto pr-0.5">
-            {projects.map((project) => {
-              const selected = project.project_id === selectedProjectId;
-              return (
-                <li key={project.project_id}>
-                  <button
-                    type="button"
-                    onClick={() => onSelectProject(project.project_id)}
-                    aria-current={selected ? "true" : undefined}
-                    className={cn(
-                      "w-full truncate rounded-md px-2 py-1.5 text-left text-sm transition-colors",
-                      "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                      selected
-                        ? "bg-surface-muted font-medium text-foreground"
-                        : "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
-                    )}
-                  >
-                    {project.name}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
+      <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+        <ThreadListColumn
+          projects={projects}
+          threadsByProject={threadsByProject}
+          threads={threads}
+          selectedProjectId={selectedProjectId}
+          selectedThreadId={selectedThreadId}
+          onSelectProject={onSelectProject}
+          onSelectThread={onSelectThread}
+          onNewThread={onNewThread}
+          onToggleAutoWorktree={onToggleAutoWorktree}
+          queuedCounts={queuedCounts}
+          workspaces={workspaces}
+          pullRequestsByThread={pullRequestsByThread}
+          onRefreshPullRequests={onRefreshPullRequests}
+        />
+      </div>
 
-        {selectedProject ? (
-          <div className="rounded-md border border-border bg-surface-raised/60 px-2 py-2">
-            <p className="truncate text-xs text-muted-foreground">
-              {selectedProject.root_path}
-            </p>
+      <div className="flex shrink-0 flex-col gap-2">
+        {formOpen ? (
+          <form
+            id="add-project-form"
+            className="flex flex-col gap-2 rounded-md border border-border bg-surface-raised/60 p-2"
+            onSubmit={(event) => void submit(event)}
+          >
             <label
-              className="mt-1.5 flex items-center gap-2 text-xs text-muted-foreground"
-              htmlFor={`auto-worktree-${selectedProject.project_id}`}
+              className="text-xs text-muted-foreground"
+              htmlFor="project-name"
             >
-              <Checkbox
-                id={`auto-worktree-${selectedProject.project_id}`}
-                aria-label={`Auto worktree for ${selectedProject.name}`}
-                checked={selectedProject.auto_worktree === true}
-                onCheckedChange={(checked) => {
-                  if (!onToggleAutoWorktree) {
-                    return;
-                  }
-                  onToggleAutoWorktree(selectedProject.project_id, checked);
-                }}
-              />
-              <span>Auto worktree</span>
+              Project name
             </label>
-          </div>
+            <Input
+              id="project-name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              autoComplete="off"
+            />
+            <label
+              className="text-xs text-muted-foreground"
+              htmlFor="root-path"
+            >
+              Root path
+            </label>
+            <div className="flex gap-1">
+              <Input
+                id="root-path"
+                value={rootPath}
+                onChange={(event) => setRootPath(event.target.value)}
+                placeholder="/path/to/project"
+                autoComplete="off"
+              />
+              {remoteBrowsing || nativeBrowsing ? (
+                <Button variant="outline" onClick={() => void browse()}>
+                  Browse
+                </Button>
+              ) : null}
+            </div>
+            {browsing && remoteFs ? (
+              <RemoteDirectoryBrowser
+                http={remoteFs}
+                onSelect={selectRemotePath}
+                onClose={() => setBrowsing(false)}
+              />
+            ) : null}
+            <Button type="submit" disabled={busy}>
+              Create Project
+            </Button>
+            {error ? (
+              <p className="text-xs text-danger" role="alert">
+                {error}
+              </p>
+            ) : null}
+          </form>
         ) : null}
-
         <Button
           size="sm"
           variant="ghost"
@@ -210,60 +248,7 @@ export function ProjectSidebar({
           <Plus aria-hidden="true" className="size-3.5" />
           Add project
         </Button>
-      </section>
-
-      {formOpen ? (
-        <form
-          id="add-project-form"
-          className="flex flex-col gap-2 rounded-md border border-border bg-surface-raised/60 p-2"
-          onSubmit={(event) => void submit(event)}
-        >
-          <label
-            className="text-xs text-muted-foreground"
-            htmlFor="project-name"
-          >
-            Project name
-          </label>
-          <Input
-            id="project-name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            autoComplete="off"
-          />
-          <label className="text-xs text-muted-foreground" htmlFor="root-path">
-            Root path
-          </label>
-          <div className="flex gap-1">
-            <Input
-              id="root-path"
-              value={rootPath}
-              onChange={(event) => setRootPath(event.target.value)}
-              placeholder="/path/to/project"
-              autoComplete="off"
-            />
-            {remoteBrowsing || nativeBrowsing ? (
-              <Button variant="outline" onClick={() => void browse()}>
-                Browse
-              </Button>
-            ) : null}
-          </div>
-          {browsing && remoteFs ? (
-            <RemoteDirectoryBrowser
-              http={remoteFs}
-              onSelect={selectRemotePath}
-              onClose={() => setBrowsing(false)}
-            />
-          ) : null}
-          <Button type="submit" disabled={busy}>
-            Create Project
-          </Button>
-          {error ? (
-            <p className="text-xs text-danger" role="alert">
-              {error}
-            </p>
-          ) : null}
-        </form>
-      ) : null}
+      </div>
     </section>
   );
 }

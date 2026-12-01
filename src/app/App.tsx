@@ -42,7 +42,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { PanelLeft } from "lucide-react";
+import { ChevronDown, Inbox, PanelLeft, Plus, Settings } from "lucide-react";
 import {
   useEffect,
   useMemo,
@@ -52,6 +52,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
+import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { HostHeader } from "../features/host-status/HostHeader";
@@ -71,7 +72,7 @@ import { PairDialog } from "../features/pairing/PairDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
-import { ThreadListColumn } from "../features/thread/ThreadListColumn";
+import type { NewThreadWorkspaceMode } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import type {
   TrayAction,
@@ -282,7 +283,7 @@ const ACTIVE_STATUSES = new Set<Turn["status"]>([
   "waiting_approval",
 ]);
 
-const DEFAULT_SIDEBAR_PERCENT = 24;
+const DEFAULT_SIDEBAR_PERCENT = 19;
 const DEFAULT_WORKSPACE_PERCENT = 76;
 const DEFAULT_DRAWER_PERCENT = 30;
 
@@ -428,6 +429,8 @@ export function App({ client, manager }: AppProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hostsOpen, setHostsOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [workspaceMode, setWorkspaceMode] =
+    useState<NewThreadWorkspaceMode>("auto");
   const [narrow, setNarrow] = useState(
     () =>
       typeof window !== "undefined" &&
@@ -457,25 +460,85 @@ export function App({ client, manager }: AppProps) {
     return () => query.removeEventListener?.("change", update);
   }, []);
 
+  // Every project's threads live in the store so the grouped sidebar can show
+  // accurate counts and nested lists without a per-project selection query.
+  const threadsByProject = useMemo(() => {
+    const grouped: Record<string, Thread[]> = {};
+    for (const thread of threads) {
+      const rows = grouped[thread.project_id] ?? [];
+      rows.push(thread);
+      grouped[thread.project_id] = rows;
+    }
+    return grouped;
+  }, [threads]);
+
+  const [commandError, setCommandError] = useState<string | null>(null);
+
+  const drawerOpen = preferences.drawer?.open ?? false;
+  const drawerTab = preferences.drawer?.tab ?? "diff";
+  const sidebarPercent = preferences.layout?.sidebarPercent;
+
+  const threadsQueryKey = [...threadKeys.all(client.hostId), "composite"];
+  const projectsQuery = useQuery({
+    queryKey: projectKeys.list(client.hostId).queryKey,
+    queryFn: async () => {
+      const rows = await client.http.listProjects();
+      // Hydrate every project's conversations with the same read so the
+      // grouped sidebar and the selected thread paint without a second round.
+      const lists = await Promise.all(
+        rows.map((project) => client.http.listThreads(project.project_id)),
+      );
+      const entries = rows.map(
+        (project, index) => [project.project_id, lists[index]] as const,
+      );
+      for (const [projectId, projectRows] of entries) {
+        const current = (
+          client.store.getState().hosts[client.hostId]?.threads ?? []
+        ).filter((thread) => thread.project_id === projectId);
+        if (projectRows.length > 0 || current.length === 0) {
+          client.store.setThreads(client.hostId, projectId, projectRows);
+        }
+      }
+      queryClient.setQueryData(threadsQueryKey, entries);
+      return rows;
+    },
+  });
+  // One composite read covers every project, and its key stays under the
+  // host's thread prefix so a single invalidation refreshes all projects.
+  const threadsQuery = useQuery({
+    queryKey: threadsQueryKey,
+    queryFn: async () => {
+      const rows = projectsQuery.data ?? [];
+      const lists = await Promise.all(
+        rows.map((project) => client.http.listThreads(project.project_id)),
+      );
+      return rows.map(
+        (project, index) => [project.project_id, lists[index]] as const,
+      );
+    },
+    enabled: (projectsQuery.data?.length ?? 0) > 0,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+
+  const knownProjects =
+    projects.length > 0 ? projects : (projectsQuery.data ?? []);
   const selectedProjectId =
     explicitProjectId &&
-    projects.some((project) => project.project_id === explicitProjectId)
+    knownProjects.some((project) => project.project_id === explicitProjectId)
       ? explicitProjectId
-      : (projects[0]?.project_id ??
+      : (knownProjects[0]?.project_id ??
         (explicitThreadId
           ? (threads.find((thread) => thread.thread_id === explicitThreadId)
               ?.project_id ?? null)
           : (threads[0]?.project_id ?? null)));
   const projectThreads = selectedProjectId
-    ? threads.filter((thread) => thread.project_id === selectedProjectId)
-    : threads;
-
+    ? (threadsByProject[selectedProjectId] ?? [])
+    : [];
   const selectedThreadId =
     explicitThreadId &&
     projectThreads.some((thread) => thread.thread_id === explicitThreadId)
       ? explicitThreadId
       : (projectThreads[0]?.thread_id ?? null);
-
   const selectedThread = useMemo(
     () =>
       projectThreads.find((thread) => thread.thread_id === selectedThreadId),
@@ -504,44 +567,6 @@ export function App({ client, manager }: AppProps) {
   const pullRequestsByThread = host?.pullRequestsByThread ?? {};
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
-
-  const [commandError, setCommandError] = useState<string | null>(null);
-
-  const drawerOpen = preferences.drawer?.open ?? false;
-  const drawerTab = preferences.drawer?.tab ?? "diff";
-  const sidebarPercent = preferences.layout?.sidebarPercent;
-
-  const projectsQuery = useQuery({
-    queryKey: projectKeys.list(client.hostId).queryKey,
-    queryFn: async () => {
-      const rows = await client.http.listProjects();
-      // Hydrate the first project's conversations with the same read so the
-      // shell can paint its thread context as soon as the project list lands.
-      const first = rows[0];
-      if (first && client.http.listThreads) {
-        try {
-          const firstThreads = await client.http.listThreads(first.project_id);
-          client.store.setThreads(
-            client.hostId,
-            first.project_id,
-            firstThreads,
-          );
-          queryClient.setQueryData(
-            threadKeys.list(client.hostId, first.project_id).queryKey,
-            firstThreads,
-          );
-        } catch {
-          // A failed prefetch leaves the conversations query to load normally.
-        }
-      }
-      return rows;
-    },
-  });
-  const threadsQuery = useQuery({
-    queryKey: threadKeys.list(client.hostId, selectedProjectId ?? "").queryKey,
-    queryFn: () => client.http.listThreads(selectedProjectId ?? ""),
-    enabled: selectedProjectId !== null,
-  });
   // The tray status menu lists recent work across every project. Browser mode
   // has no tray, and a peer that predates the route reads as an empty section
   // instead of an error, so the read never surfaces a banner.
@@ -646,11 +671,6 @@ export function App({ client, manager }: AppProps) {
     enabled: selectedProjectId !== null,
   });
 
-  // With no thread selected yet the workspace waits for the project projection
-  // instead of painting a greeting the operator never asked for.
-  const workspacePending =
-    !manager && !selectedThread && projectsQuery.isPending;
-
   // Committed `workspace_updated` events land in the store immediately, while
   // the HTTP projection lags until it is refetched; the store therefore wins
   // for a row both sources know so a status change is visible at once.
@@ -747,19 +767,19 @@ export function App({ client, manager }: AppProps) {
   }, [client, projectsQuery.data]);
 
   useEffect(() => {
-    if (selectedProjectId && threadsQuery.data) {
+    const rows = threadsQuery.data;
+    if (!rows) {
+      return;
+    }
+    for (const [projectId, projectRows] of rows) {
       const current = (
         client.store.getState().hosts[client.hostId]?.threads ?? []
-      ).filter((thread) => thread.project_id === selectedProjectId);
-      if (threadsQuery.data.length > 0 || current.length === 0) {
-        client.store.setThreads(
-          client.hostId,
-          selectedProjectId,
-          threadsQuery.data,
-        );
+      ).filter((thread) => thread.project_id === projectId);
+      if (projectRows.length > 0 || current.length === 0) {
+        client.store.setThreads(client.hostId, projectId, projectRows);
       }
     }
-  }, [client, selectedProjectId, threadsQuery.data]);
+  }, [client, threadsQuery.data]);
 
   useEffect(() => {
     if (selectedThreadId && pullRequestsQuery.data) {
@@ -904,16 +924,17 @@ export function App({ client, manager }: AppProps) {
       client.store.setProjects(client.hostId, [...current, created]);
     }
     setExplicitProjectId(created.project_id);
-    // A fresh project has no cached thread page, so the selected-project query
-    // loads the committed rows once the new id becomes the active key.
-    await queryClient.prefetchQuery({
-      queryKey: threadKeys.list(client.hostId, created.project_id).queryKey,
-      queryFn: () => client.http.listThreads(created.project_id),
-    });
-    await queryClient.invalidateQueries({
-      queryKey: workspaceKeys.byProject(client.hostId, created.project_id)
-        .queryKey,
-    });
+    // The composite thread read now covers a project that did not exist when it
+    // last ran, so refresh it and the new project's workspace projection.
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: [...threadKeys.all(client.hostId), "composite"],
+      }),
+      queryClient.invalidateQueries({
+        queryKey: workspaceKeys.byProject(client.hostId, created.project_id)
+          .queryKey,
+      }),
+    ]);
   };
 
   const toggleAutoWorktree = (projectId: string, enabled: boolean) => {
@@ -981,7 +1002,7 @@ export function App({ client, manager }: AppProps) {
     // committed projection.
     await Promise.all([
       queryClient.invalidateQueries({
-        queryKey: threadKeys.list(client.hostId, selectedProjectId).queryKey,
+        queryKey: threadKeys.all(client.hostId),
       }),
       // An isolated worktree row is persisted together with the thread, but the
       // command result carries only the thread, so the project's workspace
@@ -1384,6 +1405,10 @@ export function App({ client, manager }: AppProps) {
 
   const desktopHosts = platformMode === "tauri" && manager ? manager : null;
 
+  const footerHostName = descriptor?.display_name ?? client.hostId;
+  const footerHostKind =
+    descriptor?.kind === "local_embedded" ? "Local host" : "Remote host";
+
   const sidebarBody = (
     <aside
       aria-label="Projects"
@@ -1402,21 +1427,127 @@ export function App({ client, manager }: AppProps) {
           Hide sidebar
         </Button>
       </div>
-      <div className="relative shrink-0">
-        <HostHeader
-          descriptor={descriptor}
-          pendingApprovals={totalPendingApprovals}
-          onOpenApprovals={() => setApprovalsOpen((open) => !open)}
-          onOpenSettings={openSettings}
-          onToggleHosts={
-            desktopHosts ? () => setHostsOpen((open) => !open) : undefined
+      <div className="shrink-0">
+        <HostHeader descriptor={descriptor} />
+      </div>
+      <div className="flex shrink-0 flex-col gap-1.5 px-3 pb-2">
+        <Button
+          variant="secondary"
+          className="w-full justify-center gap-1.5 shadow-sm"
+          disabled={!selectedProjectId}
+          onClick={() => void newThread(workspaceMode)}
+        >
+          <Plus aria-hidden="true" className="size-4" />
+          New Thread
+        </Button>
+        <div className="relative flex items-center">
+          <label className="sr-only" htmlFor="sidebar-workspace-mode">
+            Workspace mode
+          </label>
+          <select
+            id="sidebar-workspace-mode"
+            aria-label="Workspace mode"
+            className="h-7 w-full appearance-none rounded-md border border-transparent bg-transparent pr-6 pl-2 text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+            value={workspaceMode}
+            onChange={(event) =>
+              setWorkspaceMode(event.target.value as NewThreadWorkspaceMode)
+            }
+          >
+            <option value="auto">Workspace: Auto (project policy)</option>
+            <option value="worktree">Workspace: Isolated worktree</option>
+            <option value="main">Workspace: Main checkout</option>
+          </select>
+          <ChevronDown
+            aria-hidden="true"
+            className="pointer-events-none absolute right-2 size-3 text-muted-foreground"
+          />
+        </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="w-full justify-start"
+          aria-label={
+            totalPendingApprovals > 0
+              ? `Approvals, ${totalPendingApprovals} pending`
+              : "Approvals"
           }
-          hostsOpen={hostsOpen}
+          onClick={() => setApprovalsOpen((open) => !open)}
+        >
+          <Inbox aria-hidden="true" className="size-3.5" />
+          <span>Approvals</span>
+          {totalPendingApprovals > 0 ? (
+            <Badge tone="info" aria-hidden="true">
+              {totalPendingApprovals}
+            </Badge>
+          ) : null}
+        </Button>
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <ProjectSidebar
+          // A host switch replaces the pane so drafts and any open
+          // directory browser belong to the host that owns them.
+          key={client.hostId}
+          projects={projects}
+          selectedProjectId={selectedProjectId}
+          selectedThreadId={selectedThreadId}
+          threadsByProject={threadsByProject}
+          onSelectProject={setExplicitProjectId}
+          onSelectThread={setExplicitThreadId}
+          onCreateProject={createProject}
+          onToggleAutoWorktree={toggleAutoWorktree}
+          queuedCounts={queuedCounts}
+          workspaces={knownWorkspaces}
+          pullRequestsByThread={pullRequestsByThread}
+          onRefreshPullRequests={refreshPullRequests}
+          mode={platformMode}
+          hostKind={descriptor?.kind}
+          capabilities={descriptor?.capabilities}
+          remoteFs={remoteFs}
         />
+      </div>
+      <div className="relative shrink-0 border-t border-border px-2 py-2">
+        <Button
+          size="sm"
+          variant="ghost"
+          className="w-full justify-start"
+          aria-label="Settings"
+          onClick={openSettings}
+        >
+          <Settings aria-hidden="true" className="size-3.5" />
+          <span>Settings</span>
+        </Button>
+        <button
+          type="button"
+          aria-label={`Switch host: ${footerHostName}`}
+          aria-haspopup={desktopHosts ? "dialog" : undefined}
+          aria-expanded={desktopHosts ? hostsOpen : undefined}
+          disabled={!desktopHosts}
+          onClick={() => setHostsOpen((open) => !open)}
+          className="mt-0.5 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:hover:bg-transparent"
+        >
+          <span
+            aria-hidden="true"
+            className="flex size-6 shrink-0 items-center justify-center rounded-full bg-surface-muted text-xs font-semibold text-foreground uppercase"
+          >
+            {footerHostName.slice(0, 1)}
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="truncate text-xs font-medium text-foreground">
+              {footerHostName}
+            </span>
+            <span className="truncate text-[0.65rem] text-muted-foreground">
+              {footerHostKind}
+            </span>
+          </span>
+          <ChevronDown
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+        </button>
         {desktopHosts ? (
           <div
             hidden={!hostsOpen}
-            className="absolute inset-x-2 top-full z-30 max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl"
+            className="absolute inset-x-2 bottom-full z-30 max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl"
           >
             <HostSwitcher
               hosts={managedHosts}
@@ -1433,103 +1564,77 @@ export function App({ client, manager }: AppProps) {
           </div>
         ) : null}
       </div>
-      <div className="shrink-0">
-        <ProjectSidebar
-          // A host switch replaces the pane so drafts and any open
-          // directory browser belong to the host that owns them.
-          key={client.hostId}
-          projects={projects}
-          selectedProjectId={selectedProjectId}
-          onSelectProject={setExplicitProjectId}
-          onCreateProject={createProject}
-          onToggleAutoWorktree={toggleAutoWorktree}
-          mode={platformMode}
-          hostKind={descriptor?.kind}
-          capabilities={descriptor?.capabilities}
-          remoteFs={remoteFs}
-        />
-      </div>
-      <div className="flex min-h-0 flex-1 flex-col">
-        <ThreadListColumn
-          threads={projectThreads}
-          selectedThreadId={selectedThreadId}
-          selectedProjectId={selectedProjectId}
-          onSelectThread={setExplicitThreadId}
-          onNewThread={(mode) => void newThread(mode)}
-          queuedCounts={queuedCounts}
-          workspaces={knownWorkspaces}
-          pullRequestsByThread={pullRequestsByThread}
-          onRefreshPullRequests={refreshPullRequests}
-        />
-      </div>
     </aside>
   );
 
-  const workspaceBody = workspacePending ? (
-    <section
-      aria-label="Loading workspace"
-      className="flex h-full min-h-0 flex-1 flex-col"
-    />
-  ) : (
-    <ThreadWorkspace
-      // Inline title edits and the in-flight stop belong to one thread on
-      // one host, so a host or thread switch starts them fresh. A thread named
-      // before its project's list hydrates already identifies the pane, so its
-      // own rows swap in without remounting it.
-      key={`${client.hostId}:${selectedThreadId ?? explicitThreadId ?? ""}`}
-      descriptor={descriptor}
-      thread={selectedThread}
-      turns={turns}
-      queuedTurns={queuedTurns}
-      approvals={approvals}
-      hot={hot}
-      activeTurn={activeTurn}
-      followUpBehavior={followUpBehavior}
-      onFollowUpChange={changeFollowUpBehavior}
-      onComposerSubmit={submitMessage}
-      onCommand={runCommand}
-      onGetBlob={(sha256) => client.http.getBlob(sha256)}
-      workspace={workspace}
-      attachments={attachments}
-      activities={activities}
-      workspaceExclusive={workspaceExclusive}
-      contextChips={contextChips}
-      onUploadAttachment={uploadAttachment}
-      onGetAttachment={getAttachment}
-      pullRequestsByThread={pullRequestsByThread}
-      onRefreshPullRequests={refreshPullRequests}
-      onRenameThread={renameThread}
-      reviewOpen={drawerOpen}
-      onToggleReview={toggleDrawer}
-      projectName={
-        projects.find(
-          (project) => project.project_id === selectedThread?.project_id,
-        )?.name
-      }
-      onNewThread={() => void newThread("auto")}
-      hosts={
-        desktopHosts
-          ? managedHosts.map((row) => ({
-              hostId: row.hostId,
-              displayName: row.displayName,
-            }))
-          : descriptor
-            ? [
-                {
-                  hostId: client.hostId,
-                  displayName: descriptor.display_name,
-                },
-              ]
-            : []
-      }
-      activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
-      onSelectHost={desktopHosts?.selectHost}
-      projects={projects}
-      selectedProjectId={selectedProjectId}
-      onSelectProject={setExplicitProjectId}
-      onStartThread={(mode) => void newThread(mode)}
-    />
-  );
+  const workspaceBody =
+    knownProjects.length > 0 || threads.length > 0 ? (
+      <ThreadWorkspace
+        // Inline title edits and the in-flight stop belong to one thread on
+        // one host, so a host or thread switch starts them fresh. A thread named
+        // before its project's list hydrates already identifies the pane, so its
+        // own rows swap in without remounting it.
+        key={`${client.hostId}:${selectedThreadId ?? explicitThreadId ?? ""}`}
+        descriptor={descriptor}
+        thread={selectedThread}
+        turns={turns}
+        queuedTurns={queuedTurns}
+        approvals={approvals}
+        hot={hot}
+        activeTurn={activeTurn}
+        followUpBehavior={followUpBehavior}
+        onFollowUpChange={changeFollowUpBehavior}
+        onComposerSubmit={submitMessage}
+        onCommand={runCommand}
+        onGetBlob={(sha256) => client.http.getBlob(sha256)}
+        workspace={workspace}
+        attachments={attachments}
+        activities={activities}
+        workspaceExclusive={workspaceExclusive}
+        contextChips={contextChips}
+        onUploadAttachment={uploadAttachment}
+        onGetAttachment={getAttachment}
+        pullRequestsByThread={pullRequestsByThread}
+        onRefreshPullRequests={refreshPullRequests}
+        onRenameThread={renameThread}
+        reviewOpen={drawerOpen}
+        onToggleReview={toggleDrawer}
+        projectName={
+          knownProjects.find(
+            (project) =>
+              project.project_id ===
+              (selectedThread?.project_id ?? selectedProjectId),
+          )?.name
+        }
+        onNewThread={() => void newThread("auto")}
+        hosts={
+          desktopHosts
+            ? managedHosts.map((row) => ({
+                hostId: row.hostId,
+                displayName: row.displayName,
+              }))
+            : descriptor
+              ? [
+                  {
+                    hostId: client.hostId,
+                    displayName: descriptor.display_name,
+                  },
+                ]
+              : []
+        }
+        activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
+        onSelectHost={desktopHosts?.selectHost}
+        projects={knownProjects}
+        selectedProjectId={selectedProjectId}
+        onSelectProject={setExplicitProjectId}
+        onStartThread={(mode) => void newThread(mode)}
+      />
+    ) : (
+      <section
+        aria-label="Workspace"
+        className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
+      />
+    );
 
   const drawerBody =
     drawerOpen && selectedThread && workspace ? (
