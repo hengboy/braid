@@ -1827,6 +1827,50 @@ async function runPureBrowserProfile({
     );
     console.log("PASS pure-browser-archived-section-actions");
 
+    // --------------------------------------------------------- agent brand marks
+    // Every provider row carries its brand mark in the Agents column, and the
+    // model trigger shows the selected model's name beside its own labeled mark
+    // instead of repeating the provider display name.
+    const brandTrigger = page.locator("#composer-model");
+    await brandTrigger.click();
+    const brandAgents = page.getByRole("listbox", { name: "Agents" });
+    await brandAgents.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await brandAgents.locator('[data-agent-logo="codex"]').count()) >= 1,
+      "The Agents column does not show the Codex brand mark.",
+    );
+    check(
+      (await brandAgents.locator('[data-agent-logo="claude"]').count()) >= 1,
+      "The Agents column does not show the Claude brand mark.",
+    );
+    await brandAgents
+      .getByRole("option", { name: "Codex", exact: true })
+      .click();
+    await page
+      .getByRole("listbox", { name: "Models" })
+      .getByRole("option", { name: "GPT-6-Luna", exact: true })
+      .click();
+    const brandTriggerText = ((await brandTrigger.textContent()) ?? "").trim();
+    check(
+      brandTriggerText.includes("GPT-6-Luna"),
+      `The model trigger lost the selected model name: "${brandTriggerText}".`,
+    );
+    check(
+      !brandTriggerText.includes("Codex"),
+      `The model trigger still repeats the provider display name: "${brandTriggerText}".`,
+    );
+    check(
+      (await brandTrigger.getByRole("img", { name: "Codex" }).count()) === 1,
+      "The model trigger does not expose a labeled Codex brand mark.",
+    );
+    // Reopen the cascade so the screenshot captures both the brand marks and
+    // the model-only trigger they belong to.
+    await brandTrigger.click();
+    await brandAgents.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "p14-agent-logos");
+    await page.keyboard.press("Escape");
+    console.log("PASS pure-browser-agent-brand-marks");
+
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();
     await browser.close();

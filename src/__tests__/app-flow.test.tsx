@@ -93,6 +93,12 @@ function providerSummary(providerId: string): ProviderSummary {
 }
 
 function hostDescriptor(): HostDescriptor {
+  // Additive provider fixture: OpenCode and a generic ACP agent join Codex and
+  // Claude so brand marks and the generic fallback are independently visible.
+  const opencode = providerSummary("opencode");
+  opencode.display_name = "OpenCode";
+  const acp = providerSummary("acp-custom");
+  acp.display_name = "My ACP Agent";
   return {
     host_id: HOST_ID,
     display_name: "Local Host",
@@ -102,7 +108,12 @@ function hostDescriptor(): HostDescriptor {
     server_version: "0.1.0",
     protocol_version: 1,
     min_compatible_protocol: 1,
-    available_providers: [providerSummary("codex"), providerSummary("claude")],
+    available_providers: [
+      providerSummary("codex"),
+      providerSummary("claude"),
+      opencode,
+      acp,
+    ],
     capabilities: {
       supports_pty: false,
       supports_steering: true,
@@ -1391,7 +1402,10 @@ describe("Braid workbench app flow", () => {
     renderApp(client);
 
     const modelTrigger = screen.getByRole("button", { name: "Models" });
-    expect(modelTrigger).toHaveTextContent("codex · codex model");
+    expect(
+      within(modelTrigger).getByRole("img", { name: "Codex" }),
+    ).toBeInTheDocument();
+    expect(modelTrigger).toHaveTextContent("codex model");
     await user.click(modelTrigger);
     const agents = await screen.findByRole("listbox", { name: "Agents" });
     const models = screen.getByRole("listbox", { name: "Models" });
@@ -1403,7 +1417,11 @@ describe("Braid workbench app flow", () => {
       within(models).getByRole("option", { name: "Sonnet" }),
     ).toBeInTheDocument();
     await user.click(within(models).getByRole("option", { name: "Sonnet" }));
-    expect(modelTrigger).toHaveTextContent("Claude Code · Sonnet");
+    expect(
+      within(modelTrigger).getByRole("img", { name: "Claude" }),
+    ).toBeInTheDocument();
+    expect(modelTrigger).toHaveTextContent("Sonnet");
+    expect(modelTrigger).not.toHaveTextContent("Claude Code");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
@@ -1451,6 +1469,83 @@ describe("Braid workbench app flow", () => {
         permission_mode: "full_access",
       }),
     );
+  });
+
+  it("Agents column shows a brand mark per provider and a generic mark for ACP agents", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client);
+
+    renderApp(client);
+    await user.click(screen.getByRole("button", { name: "Models" }));
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+
+    const logoOf = (optionName: string): Element => {
+      const option = within(agents).getByRole("option", { name: optionName });
+      const mark = option.querySelector("[data-agent-logo]");
+      expect(
+        mark,
+        `${optionName} must expose a decorative brand mark`,
+      ).not.toBeNull();
+      return mark!;
+    };
+
+    const codex = logoOf("codex");
+    expect(codex).toHaveAttribute("data-agent-logo", "codex");
+    expect(codex).toHaveAttribute("aria-hidden", "true");
+    expect(logoOf("claude")).toHaveAttribute("data-agent-logo", "claude");
+    expect(logoOf("OpenCode")).toHaveAttribute("data-agent-logo", "opencode");
+    const acp = logoOf("My ACP Agent");
+    expect(acp).toHaveAttribute("data-agent-logo", "generic");
+    expect(acp).toHaveAttribute("aria-hidden", "true");
+  });
+
+  it("composer trigger shows a labeled brand mark with the model name and follows provider changes", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = cascadeDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) {
+      throw new Error("fixture codex provider missing");
+    }
+    codex.display_name = "Codex";
+    codex.models = [
+      {
+        model_id: "codex-model-1",
+        display_name: "GPT-6-Luna",
+        reasoning_efforts: ["medium"],
+        default_reasoning_effort: "medium",
+      },
+    ];
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client);
+
+    renderApp(client);
+    const trigger = document.getElementById("composer-model") as HTMLElement;
+
+    expect(
+      within(trigger).getByRole("img", { name: "Codex" }),
+    ).toBeInTheDocument();
+    expect(trigger).toHaveTextContent("GPT-6-Luna");
+    expect(trigger).not.toHaveTextContent("Codex");
+
+    await user.click(trigger);
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+    await user.click(
+      within(agents).getByRole("option", { name: "Claude Code" }),
+    );
+    const models = screen.getByRole("listbox", { name: "Models" });
+    await user.click(within(models).getByRole("option", { name: "Sonnet" }));
+
+    expect(
+      within(trigger).getByRole("img", { name: "Claude" }),
+    ).toBeInTheDocument();
+    expect(trigger).toHaveTextContent("Sonnet");
+    expect(trigger).not.toHaveTextContent("GPT-6-Luna");
+    expect(trigger).not.toHaveTextContent("Claude Code");
   });
 
   it("model cascade keeps its three regions mounted and steady across hovers", async () => {
@@ -2736,7 +2831,7 @@ describe("composer model cascade", () => {
     expect(model?.tagName).toBe("BUTTON");
     expect(model).toHaveAttribute("aria-label", "Models");
     expect(model).toHaveAttribute("title", "Models");
-    expect(model?.textContent?.trim()).toBe("codex · codex model");
+    expect(model?.textContent?.trim()).toBe("codex model");
     const reasoning = document.getElementById("composer-reasoning");
     expect(reasoning?.tagName).toBe("BUTTON");
     expect(reasoning).toHaveAttribute("aria-label", "Thinking effort");
@@ -2795,7 +2890,7 @@ describe("composer model cascade", () => {
     renderCascade();
     await openModels(user);
     const trigger = modelTrigger();
-    expect(trigger).toHaveTextContent("codex · codex model");
+    expect(trigger).toHaveTextContent("codex model");
 
     expect(
       screen.getByRole("button", { name: "Favorite codex codex model" }),
@@ -2806,7 +2901,7 @@ describe("composer model cascade", () => {
     expect(
       screen.getByRole("button", { name: "Unfavorite codex codex model" }),
     ).toHaveAttribute("aria-pressed", "true");
-    expect(trigger).toHaveTextContent("codex · codex model");
+    expect(trigger).toHaveTextContent("codex model");
     expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
     expect(readFavorites()).toEqual([
       { providerId: "codex", modelId: "codex-model-1" },
@@ -2935,7 +3030,7 @@ describe("composer model cascade", () => {
     await user.click(
       within(first.models).getByRole("option", { name: "Shared Alpha" }),
     );
-    expect(modelTrigger()).toHaveTextContent("codex · Shared Alpha");
+    expect(modelTrigger()).toHaveTextContent("Shared Alpha");
 
     const second = await openModels(user);
     await user.click(
@@ -2948,7 +3043,7 @@ describe("composer model cascade", () => {
     await user.click(
       within(models).getByRole("option", { name: "Shared Beta" }),
     );
-    expect(modelTrigger()).toHaveTextContent("Claude Code · Shared Beta");
+    expect(modelTrigger()).toHaveTextContent("Shared Beta");
   });
 
   it("applies a model's default reasoning effort when selecting it", async () => {
@@ -2961,7 +3056,7 @@ describe("composer model cascade", () => {
     const models = screen.getByRole("listbox", { name: "Models" });
     await user.click(within(models).getByRole("option", { name: "Sonnet" }));
 
-    expect(modelTrigger()).toHaveTextContent("Claude Code · Sonnet");
+    expect(modelTrigger()).toHaveTextContent("Sonnet");
     expect(reasoningTrigger()).toHaveTextContent("minimal");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
@@ -3056,7 +3151,7 @@ describe("composer model cascade", () => {
     const modelsAgain = screen.getByRole("listbox", { name: "Models" });
     within(modelsAgain).getByRole("option", { name: "codex model" }).focus();
     await user.keyboard(" ");
-    expect(modelTrigger()).toHaveTextContent("codex · codex model");
+    expect(modelTrigger()).toHaveTextContent("codex model");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();

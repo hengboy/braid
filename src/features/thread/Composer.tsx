@@ -27,6 +27,7 @@ import {
   Star,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -370,8 +371,6 @@ export function Composer({
   }, [focusRequest]);
 
   const agents = agentGroups(thread, descriptor);
-  const selectedProvider =
-    agents.find((agent) => agent.id === providerId)?.label ?? providerId;
   const selectedModelLabel =
     agents
       .find((agent) => agent.id === providerId)
@@ -667,16 +666,18 @@ export function Composer({
             fill="currentColor"
           />
         ) : (
-          <span
-            aria-hidden="true"
+          // The brand mark occupies the leading slot; its tint keeps the probe
+          // status visible without a second glyph.
+          <AgentLogo
+            providerId={options.id}
             className={cn(
-              "size-1.5 shrink-0 rounded-full",
+              "size-3 shrink-0",
               options.health === "ready"
-                ? "bg-success"
+                ? "text-foreground"
                 : options.health === "unauthenticated" ||
                     options.health === "error"
-                  ? "bg-danger"
-                  : "bg-muted-foreground",
+                  ? "text-danger"
+                  : "text-muted-foreground",
             )}
           />
         )}
@@ -1309,9 +1310,12 @@ export function Composer({
                 }
               }}
             >
-              <span className="truncate">
-                {selectedProvider} · {selectedModelLabel}
-              </span>
+              <AgentLogo
+                providerId={providerId}
+                labeled
+                className="size-3.5 shrink-0"
+              />
+              <span className="truncate">{selectedModelLabel}</span>
               <ChevronDown aria-hidden="true" className="size-3" />
             </button>
             {modelOpen ? (
