@@ -3052,3 +3052,119 @@ describe("pull request sync acknowledgment", () => {
     expect(calls[0]?.init.method).toBe("POST");
   });
 });
+
+// REQ-014/AC-014: favorites are validated, deduplicated, capped and replaced as one list.
+describe("favorite model preferences", () => {
+  type FavoritePair = { providerId: string; modelId: string };
+  const preferencesKey = "braid.preferences";
+
+  function favoritePair(providerId: string, modelId: string): FavoritePair {
+    return { providerId, modelId };
+  }
+
+  function favoritesOf(store: BraidStoreApi): unknown {
+    const state = store.getState() as {
+      preferences?: { favoriteModels?: unknown };
+    };
+    return state.preferences?.favoriteModels;
+  }
+
+  function rawFavorites(): unknown {
+    const raw = window.localStorage.getItem(preferencesKey);
+    if (!raw) {
+      return undefined;
+    }
+    return (JSON.parse(raw) as { favoriteModels?: unknown }).favoriteModels;
+  }
+
+  it("favorite_models_persist_restore_and_never_store_token_like_values", () => {
+    const tokenLike = "a".repeat(64);
+    window.localStorage.setItem(
+      preferencesKey,
+      JSON.stringify({ token: tokenLike }),
+    );
+    const first = favoritePair("codex", "gpt-5");
+    const second = favoritePair("claude", "sonnet-4");
+    const store = createBraidStore();
+
+    store.setPreferences({ favoriteModels: [first, second] });
+
+    const raw = window.localStorage.getItem(preferencesKey) ?? "";
+    expect(JSON.parse(raw)).toMatchObject({ favoriteModels: [first, second] });
+    expect(raw).not.toContain(tokenLike);
+    expect(raw).not.toMatch(/[A-Za-z0-9_-]{64,}/);
+    expect(favoritesOf(store)).toEqual([first, second]);
+    expect(favoritesOf(createBraidStore())).toEqual([first, second]);
+  });
+
+  it("favorite_models_filter_invalid_entries_on_read_and_write", () => {
+    const valid = favoritePair("codex", "gpt-5");
+    window.localStorage.setItem(
+      preferencesKey,
+      JSON.stringify({
+        favoriteModels: [
+          "not-an-object",
+          { providerId: 7, modelId: "numeric-provider" },
+          { providerId: "claude", modelId: "" },
+          { providerId: "claude" },
+          valid,
+        ],
+      }),
+    );
+    const store = createBraidStore();
+
+    expect(favoritesOf(store)).toEqual([valid]);
+
+    store.setPreferences({
+      favoriteModels: favoritesOf(store) as FavoritePair[],
+    });
+    expect(rawFavorites()).toEqual([valid]);
+  });
+
+  it("favorite_models_collapse_duplicates_and_cap_at_one_hundred", () => {
+    const repeated = favoritePair("codex", "repeated");
+    const distinct = Array.from({ length: 115 }, (_, index) =>
+      favoritePair(`provider-${index}`, `model-${index}`),
+    );
+    const expected = [repeated, ...distinct].slice(0, 100);
+    const store = createBraidStore();
+
+    store.setPreferences({
+      favoriteModels: [
+        repeated,
+        repeated,
+        repeated,
+        repeated,
+        repeated,
+        ...distinct,
+      ],
+    });
+
+    const rawList = rawFavorites();
+    expect(Array.isArray(rawList)).toBe(true);
+    const list = (rawList ?? []) as FavoritePair[];
+    expect(list.length).toBeLessThanOrEqual(100);
+    expect(list).toEqual(expected);
+    const composites = list.map(
+      (item) => `${item.providerId}\u0000${item.modelId}`,
+    );
+    expect(new Set(composites).size).toBe(list.length);
+    expect(favoritesOf(store)).toEqual(expected);
+  });
+
+  it("favorite_models_explicit_patch_replaces_the_whole_list", () => {
+    const a = favoritePair("codex", "gpt-5");
+    const b = favoritePair("claude", "sonnet-4");
+    const c = favoritePair("opencode", "zen");
+    const store = createBraidStore();
+
+    store.setPreferences({ favoriteModels: [a, b] });
+    expect(favoritesOf(store)).toEqual([a, b]);
+    expect(rawFavorites()).toEqual([a, b]);
+
+    store.setPreferences({ favoriteModels: [c] });
+    expect(favoritesOf(store)).toEqual([c]);
+    expect(rawFavorites()).toEqual([c]);
+    expect(favoritesOf(createBraidStore())).toEqual([c]);
+  });
+});
