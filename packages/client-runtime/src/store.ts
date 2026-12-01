@@ -516,6 +516,30 @@ function withoutThread(host: HostState, threadId: string): HostState {
 }
 
 /**
+ * Drops a deleted project row and every thread it owned. Each thread leaves
+ * with its turns, queued turns, approvals and hot snapshot through the same
+ * pruning a single thread deletion uses.
+ */
+function withoutProject(host: HostState, projectId: string): HostState {
+  const threadIds = [...host.threads, ...Object.values(host.archivedThreads)]
+    .filter((thread) => thread.project_id === projectId)
+    .map((thread) => thread.thread_id);
+  let next = host;
+  for (const threadId of threadIds) {
+    next = withoutThread(next, threadId);
+  }
+  const workspacesByProject = { ...next.workspacesByProject };
+  delete workspacesByProject[projectId];
+  return {
+    ...next,
+    projects: next.projects.filter(
+      (project) => project.project_id !== projectId,
+    ),
+    workspacesByProject,
+  };
+}
+
+/**
  * Updates only the thread row's status, leaving its committed sequence
  * watermark and every other field intact.
  */
@@ -1012,6 +1036,8 @@ function reduceEvent(
       return withThread(applied, event.thread);
     case "thread_deleted":
       return withoutThread(applied, normalizeThreadKey(event.thread_id));
+    case "project_deleted":
+      return withoutProject(applied, event.project_id);
     case "turn_queued":
     case "turn_started":
       return syncTurnCollections(applied, event.turn.thread_id, event.turn);

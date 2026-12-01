@@ -404,6 +404,16 @@ function createFakeClient(): FakeClient {
         error: null,
       };
     }
+    if (method === "project_delete") {
+      store.applyEvent(HOST_ID, {
+        seq: seq++,
+        stream_id: HOST_ID,
+        event: {
+          type: "project_deleted",
+          project_id: String(record?.project_id ?? ""),
+        } as unknown as EventEnvelope["event"],
+      });
+    }
     if (method === "approval_respond") {
       store.applyEvent(HOST_ID, {
         seq: seq++,
@@ -3321,6 +3331,7 @@ async function importWorkbench(h: BootstrapHarness): Promise<void> {
       })),
       pickDirectory: vi.fn(async () => null),
       openInExternalEditor: vi.fn(async () => undefined),
+      revealInFileManager: vi.fn(async () => undefined),
       windowControl: vi.fn(async () => undefined),
       updateTrayBadge: vi.fn(async () => undefined),
       updateTrayMenu: vi.fn(async () => undefined),
@@ -4324,5 +4335,293 @@ describe("thread row lifecycle actions", () => {
     );
     expect(dispatched(client, "thread_delete")).toHaveLength(1);
     expect(within(sidebar).getByText("Fallback thread")).toBeInTheDocument();
+  });
+});
+
+describe("project row lifecycle actions", () => {
+  function twoProjectClient(): FakeClient {
+    const client = createFakeClient();
+    const other: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project(), other]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1"
+        ? [
+            thread({
+              thread_id: "thread-1",
+              title: "Auth refactor",
+              updated_at: 30,
+            }),
+          ]
+        : [
+            thread({
+              thread_id: "thread-b",
+              project_id: "proj-2",
+              title: "Beta thread",
+              updated_at: 20,
+            }),
+          ],
+    );
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    return client;
+  }
+
+  async function projectRow(name: string): Promise<HTMLElement> {
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    const button = await within(sidebar).findByRole("button", { name });
+    const row = button.closest("li") as HTMLElement | null;
+    expect(row, `${name} project row`).not.toBeNull();
+    return row as HTMLElement;
+  }
+
+  async function projectControls(
+    user: ReturnType<typeof userEvent.setup>,
+    row: HTMLElement,
+    name: string,
+  ): Promise<{ newThread: HTMLElement; actions: HTMLElement }> {
+    await user.hover(row);
+    within(row).getByRole("button", { name }).focus();
+    const newThread = within(row).queryByRole("button", { name: "New Thread" });
+    const actions = within(row).queryByRole("button", {
+      name: "Project actions",
+    });
+    expect(newThread, "New Thread control on the project row").not.toBeNull();
+    expect(
+      actions,
+      "Project actions control on the project row",
+    ).not.toBeNull();
+    expect(newThread?.parentElement).toBe(actions?.parentElement);
+    expect(newThread?.querySelector("button")).toBeNull();
+    return {
+      newThread: newThread as HTMLElement,
+      actions: actions as HTMLElement,
+    };
+  }
+
+  async function openProjectActions(
+    user: ReturnType<typeof userEvent.setup>,
+    name: string,
+  ): Promise<void> {
+    const row = await projectRow(name);
+    const { actions } = await projectControls(user, row, name);
+    await user.click(actions);
+  }
+
+  function menuEntry(name: RegExp | string): HTMLElement | null {
+    return (
+      screen.queryByRole("menuitem", { name }) ??
+      screen.queryByRole("option", { name }) ??
+      screen.queryByRole("button", { name }) ??
+      screen.queryByText(name)
+    );
+  }
+
+  async function chooseEntry(
+    user: ReturnType<typeof userEvent.setup>,
+    name: RegExp | string,
+  ): Promise<void> {
+    const entry = menuEntry(name);
+    expect(entry, `${String(name)} project menu entry`).not.toBeNull();
+    await user.click(entry as HTMLElement);
+  }
+
+  function deleteConfirm(dialog: HTMLElement): HTMLElement | null {
+    return (
+      within(dialog).queryByRole("button", { name: /^delete project$/i }) ??
+      within(dialog).queryByRole("button", { name: /^delete$/i }) ??
+      within(dialog).queryByRole("button", { name: /^confirm/i }) ??
+      within(dialog).queryByRole("button", { name: /^remove/i })
+    );
+  }
+
+  it("project_row_exposes_new_thread_and_project_actions_on_hover_and_focus", async () => {
+    const user = userEvent.setup();
+    renderApp(twoProjectClient());
+    await projectControls(user, await projectRow("braid"), "braid");
+  });
+
+  it("project_row_new_thread_targets_that_project_and_selects_created_thread", async () => {
+    const user = userEvent.setup();
+    const client = twoProjectClient();
+    renderApp(client);
+    const row = await projectRow("other");
+    const { newThread } = await projectControls(user, row, "other");
+
+    await user.click(newThread);
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({
+          project_id: "proj-2",
+          workspace_mode: "auto",
+        }),
+      ]),
+    );
+    const pane = screen.getByRole("region", { name: /thread workspace/i });
+    expect(await within(pane).findByText("Auth refactor")).toBeInTheDocument();
+  });
+
+  it("project_actions_menu_groups_copy_settings_and_delete_and_alerts_copy_failure", async () => {
+    const user = userEvent.setup();
+    renderApp(twoProjectClient());
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      await openProjectActions(user, "other");
+      const copy = menuEntry(/copy project name/i);
+      const settings = menuEntry(/project settings/i);
+      const remove = menuEntry(/delete project/i);
+      expect(copy, "Copy Project Name menu entry").not.toBeNull();
+      expect(settings, "Project Settings menu entry").not.toBeNull();
+      expect(remove, "Delete Project menu entry").not.toBeNull();
+
+      const groupOf = (entry: HTMLElement) =>
+        entry.closest('[role="group"]') ?? entry.parentElement;
+      const menuRoot =
+        copy!.closest('[role="menu"]') ?? copy!.parentElement?.parentElement;
+      const separator = menuRoot?.querySelector(
+        '[role="separator"], hr, [data-separator]',
+      );
+      expect(groupOf(settings!)).toBe(groupOf(copy!));
+      expect(
+        groupOf(remove!) !== groupOf(copy!) || separator !== null,
+        "Delete Project must be in a separate menu group",
+      ).toBe(true);
+
+      await user.click(copy as HTMLElement);
+      expect(writeText).toHaveBeenCalledWith("other");
+
+      writeText.mockRejectedValueOnce(new Error("clipboard denied"));
+      await openProjectActions(user, "other");
+      await user.click(menuEntry(/copy project name/i) as HTMLElement);
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toMatch(/clipboard|copy|failed|could not/i);
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("project_settings_focuses_the_chosen_project_card", async () => {
+    const user = userEvent.setup();
+    renderApp(twoProjectClient());
+    await openProjectActions(user, "other");
+    await chooseEntry(user, /project settings/i);
+
+    const dialog = await screen.findByRole("dialog", { name: /settings/i });
+    const label = within(dialog).getByText("other");
+    const card = label.closest("li") ?? label.closest("[data-project-id]");
+    expect(card, "chosen project card in settings").not.toBeNull();
+    await waitFor(() => {
+      const active = document.activeElement;
+      expect(card === active || card!.contains(active)).toBe(true);
+    });
+  });
+
+  it("project_delete_confirmation_sends_payload_removes_rows_and_falls_back", async () => {
+    const user = userEvent.setup();
+    const client = twoProjectClient();
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    await openProjectActions(user, "braid");
+    await chooseEntry(user, /delete project/i);
+    const firstDialog = await screen.findByRole("dialog", {
+      name: "Delete project",
+    });
+    await user.click(
+      within(firstDialog).getByRole("button", { name: /cancel/i }),
+    );
+    expect(dispatched(client, "project_delete")).toHaveLength(0);
+    expect(
+      within(sidebar).getByRole("button", { name: "braid" }),
+    ).toBeInTheDocument();
+
+    await openProjectActions(user, "braid");
+    await chooseEntry(user, /delete project/i);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete project",
+    });
+    const confirm = deleteConfirm(dialog);
+    expect(confirm, "confirmed Delete project action").not.toBeNull();
+    await user.click(confirm as HTMLElement);
+
+    await waitFor(() =>
+      expect(dispatched(client, "project_delete")).toEqual([
+        expect.objectContaining({
+          method: "project_delete",
+          project_id: "proj-1",
+        }),
+      ]),
+    );
+    await waitFor(() => {
+      expect(
+        within(sidebar).queryByRole("button", { name: "braid" }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(sidebar).queryByText("Auth refactor"),
+      ).not.toBeInTheDocument();
+    });
+    const host = client.store.getState().hosts[client.hostId];
+    expect(host?.projects.map((item) => item.project_id)).not.toContain(
+      "proj-1",
+    );
+    expect(host?.threads.map((item) => item.thread_id)).not.toContain(
+      "thread-1",
+    );
+    expect(
+      within(sidebar).getByRole("button", { name: "other" }),
+    ).toHaveAttribute("aria-current", "true");
+    const pane = screen.getByRole("region", { name: /thread workspace/i });
+    expect(await within(pane).findByText("Beta thread")).toBeInTheDocument();
+  });
+
+  it("rejected_project_delete_alerts_and_keeps_rows", async () => {
+    const user = userEvent.setup();
+    const client = twoProjectClient();
+    client.failMethod = "project_delete";
+    client.failMessage = "project delete refused";
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    await openProjectActions(user, "braid");
+    await chooseEntry(user, /delete project/i);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete project",
+    });
+    await user.click(deleteConfirm(dialog) as HTMLElement);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "project delete refused",
+    );
+    expect(
+      within(sidebar).getByRole("button", { name: "braid" }),
+    ).toBeInTheDocument();
+    const host = client.store.getState().hosts[client.hostId];
+    expect(host?.projects.map((item) => item.project_id)).toContain("proj-1");
+    expect(host?.threads.map((item) => item.thread_id)).toContain("thread-1");
+  });
+
+  it("project_actions_hides_reveal_in_finder_in_browser_mode", async () => {
+    const user = userEvent.setup();
+    renderApp(twoProjectClient());
+    await openProjectActions(user, "braid");
+    expect(menuEntry(/copy project name/i)).not.toBeNull();
+    expect(menuEntry(/project settings/i)).not.toBeNull();
+    expect(menuEntry(/reveal in finder/i)).toBeNull();
   });
 });

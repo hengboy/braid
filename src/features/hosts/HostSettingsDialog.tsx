@@ -26,6 +26,8 @@ export type HostSettingsDialogProps = {
     projectId: string,
     enabled: boolean,
   ) => Promise<void> | void;
+  /** Moves focus to this project's card when the dialog opens. */
+  focusedProjectId?: string | null;
 };
 
 /** Human-readable text for a failed device or diagnostics request. */
@@ -81,6 +83,7 @@ export function HostSettingsDialog({
   hostId,
   projects = [],
   onToggleAutoWorktree,
+  focusedProjectId,
 }: HostSettingsDialogProps) {
   const [loaded, setLoaded] = useState<AuthTokenInfo[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -98,6 +101,7 @@ export function HostSettingsDialog({
   // Each request carries a sequence number; only the newest one may write, so
   // an answer for a superseded host or a closed dialog is discarded.
   const sequence = useRef(0);
+  const projectCards = useRef(new Map<string, HTMLLIElement>());
   // Callbacks are read through a ref so their identity never re-triggers a load.
   const latest = useRef({ loadTokens, downloadDiagnostics });
   useEffect(() => {
@@ -149,6 +153,18 @@ export function HostSettingsDialog({
       sequence.current += 1;
     };
   }, [open, hostId, reload]);
+
+  // The dialog's own open-focus pass runs in the same commit, so the project
+  // card claims focus on the next frame to win over the popup itself.
+  useEffect(() => {
+    if (!open || !focusedProjectId) {
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      projectCards.current.get(focusedProjectId)?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [open, focusedProjectId]);
 
   const revoke = async (tokenId: string) => {
     if (revokingId) {
@@ -284,7 +300,16 @@ export function HostSettingsDialog({
                 return (
                   <li
                     key={projectId}
-                    className="flex flex-col gap-1 rounded-md border border-border p-2"
+                    ref={(element) => {
+                      if (element) {
+                        projectCards.current.set(projectId, element);
+                      } else {
+                        projectCards.current.delete(projectId);
+                      }
+                    }}
+                    data-project-card={projectId}
+                    tabIndex={-1}
+                    className="flex flex-col gap-1 rounded-md border border-border p-2 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex min-w-0 flex-col">

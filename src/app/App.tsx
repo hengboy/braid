@@ -434,6 +434,8 @@ export function App({ client, manager }: AppProps) {
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Project card the settings dialog focuses when opened from its row. */
+  const [focusedProjectId, setFocusedProjectId] = useState<string | null>(null);
   const [hostsOpen, setHostsOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [narrow, setNarrow] = useState(
@@ -1100,11 +1102,11 @@ export function App({ client, manager }: AppProps) {
     );
   };
 
-  const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
-    if (!selectedProjectId) {
-      return;
-    }
-    revealProject(selectedProjectId);
+  const newThreadForProject = async (
+    projectId: string,
+    workspaceMode: "auto" | "worktree" | "main",
+  ) => {
+    revealProject(projectId);
     const provider =
       descriptor?.available_providers.find(
         (candidate) => candidate.health.status === "ready",
@@ -1114,7 +1116,7 @@ export function App({ client, manager }: AppProps) {
     try {
       result = await client.submit({
         method: "thread_create",
-        project_id: selectedProjectId,
+        project_id: projectId,
         provider: provider?.provider_id ?? "codex",
         model: model?.model_id ?? "",
         reasoning_effort: model?.default_reasoning_effort ?? null,
@@ -1133,11 +1135,9 @@ export function App({ client, manager }: AppProps) {
     }
     const current = client.store.getState().hosts[client.hostId]?.threads ?? [];
     if (!current.some((thread) => thread.thread_id === created.thread_id)) {
-      client.store.setThreads(client.hostId, selectedProjectId, [
-        ...current,
-        created,
-      ]);
+      client.store.setThreads(client.hostId, projectId, [...current, created]);
     }
+    setExplicitProjectId(projectId);
     setExplicitThreadId(created.thread_id);
     // `thread_created` is committed to the new thread's own stream, which this
     // client subscribes to only after selecting the thread. Merging the command
@@ -1152,10 +1152,35 @@ export function App({ client, manager }: AppProps) {
       // projection must refetch for the new branch badge to appear without a
       // reload.
       queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId)
-          .queryKey,
+        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
       }),
     ]);
+  };
+
+  const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
+    if (!selectedProjectId) {
+      return;
+    }
+    await newThreadForProject(selectedProjectId, workspaceMode);
+  };
+
+  /** Deletes a project; its committed event drops the rows and their threads. */
+  const deleteProject = async (projectId: string) => {
+    await client.submit({
+      method: "project_delete",
+      project_id: projectId,
+      command_id: nextCommandId(),
+    });
+  };
+
+  /** Reveals a local checkout through the desktop shell's file manager. */
+  const revealProjectInFileManager = async (project: Project) => {
+    try {
+      const platform = await getPlatform();
+      await platform.revealInFileManager(project.root_path);
+    } catch (error) {
+      setCommandError(describeError(error));
+    }
   };
 
   const submitMessage = (draft: ComposerDraft) => {
@@ -1350,6 +1375,12 @@ export function App({ client, manager }: AppProps) {
   };
 
   const openSettings = () => {
+    setFocusedProjectId(null);
+    setSettingsOpen(true);
+  };
+
+  const openProjectSettings = (projectId: string) => {
+    setFocusedProjectId(projectId);
     setSettingsOpen(true);
   };
 
@@ -1665,6 +1696,14 @@ export function App({ client, manager }: AppProps) {
             setExplicitProjectId(projectId);
             setExplicitThreadId(threadId);
           }}
+          onCreateThread={(projectId) =>
+            void newThreadForProject(projectId, "auto")
+          }
+          onOpenProjectSettings={openProjectSettings}
+          onDeleteProject={deleteProject}
+          onRevealProject={(project) =>
+            void revealProjectInFileManager(project)
+          }
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={toggleProjectCollapsed}
           onCreateProject={createProject}
@@ -1966,8 +2005,12 @@ export function App({ client, manager }: AppProps) {
         onRevoke={deviceSettings.revokeToken}
         downloadDiagnostics={deviceSettings.downloadDiagnostics}
         projects={knownProjects}
+        focusedProjectId={focusedProjectId}
         onToggleAutoWorktree={toggleAutoWorktree}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          setSettingsOpen(false);
+          setFocusedProjectId(null);
+        }}
       />
       {hostDialog ? (
         <RemoteHostDialog

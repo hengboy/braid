@@ -1242,6 +1242,36 @@ describe("client runtime", () => {
     expect(host?.hotByThread.t1).toBeUndefined();
   });
 
+  it("store_project_deleted_event_removes_project_and_its_threads", () => {
+    const store = createBraidStore();
+    store.setProjects("hostA", [project("p1"), project("p2")]);
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "thread_created",
+        thread: thread("t1", "p1"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t2", {
+        type: "thread_created",
+        thread: thread("t2", "p2"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(3, "p1", {
+        type: "project_deleted",
+        project_id: "p1",
+      } as unknown as ServerEvent),
+    );
+
+    const host = hostState(store);
+    expect(host?.projects.map((item) => item.project_id)).toEqual(["p2"]);
+    expect(host?.threads.map((item) => item.thread_id)).toEqual(["t2"]);
+  });
+
   it("store_writes_only_preferences_and_no_auth_tokens", async () => {
     const store = createBraidStore();
     expect(readBehavior(store)).toBe("steer");

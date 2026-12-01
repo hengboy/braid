@@ -1485,6 +1485,128 @@ async function runPureBrowserProfile({
     await screenshot(page, screenshotDir, "p12-thread-deleted");
     console.log("PASS pure-browser-thread-lifecycle-actions");
 
+    // ------------------------------------------------- project lifecycle actions
+    // A project row reveals its New Thread and actions controls beside the
+    // select button. The actions menu copies the project name, opens its
+    // settings card and deletes the project behind a confirmation; a browser
+    // host never renders the desktop-only Reveal in Finder entry.
+    const lifecycleProjectId = await projectIdByName(page, "Lifecycle Project");
+    const projectRowFor = (projectId) =>
+      page
+        .locator(`[data-project-id="${projectId}"]`)
+        .locator("xpath=ancestor::li[1]");
+    const revealProjectControls = async (projectId) => {
+      const row = projectRowFor(projectId);
+      await row.hover();
+      await page.waitForFunction(
+        (id) => {
+          const rowElement = document
+            .querySelector(`[data-project-id="${id}"]`)
+            ?.closest("li");
+          const controls = rowElement?.querySelector("[data-project-controls]");
+          return (
+            controls !== null &&
+            controls !== undefined &&
+            getComputedStyle(controls).opacity === "1"
+          );
+        },
+        projectId,
+        { timeout: DEFAULT_TIMEOUT },
+      );
+      return row;
+    };
+    const lifecycleRow = await revealProjectControls(lifecycleProjectId);
+    await lifecycleRow
+      .getByRole("button", { name: "New Thread", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await lifecycleRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "p12-project-actions");
+
+    await lifecycleRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "Copy Project Name", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await page
+        .getByRole("menuitem", { name: "Reveal in Finder", exact: true })
+        .count()) === 0,
+      "A browser host must not offer Reveal in Finder.",
+    );
+    await page
+      .getByRole("menuitem", { name: "Copy Project Name", exact: true })
+      .click();
+    const copiedProjectName = await page.evaluate(() =>
+      navigator.clipboard.readText(),
+    );
+    check(
+      copiedProjectName === "Lifecycle Project",
+      `Copy Project Name copied "${copiedProjectName}".`,
+    );
+    console.log("PASS pure-browser-project-copy-and-reveal-visibility");
+
+    await revealProjectControls(lifecycleProjectId);
+    await lifecycleRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "Project Settings", exact: true })
+      .click();
+    const projectSettings = page.getByRole("dialog", { name: "Settings" });
+    await projectSettings.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await page.waitForFunction(
+      (projectId) =>
+        document.activeElement?.getAttribute("data-project-card") === projectId,
+      lifecycleProjectId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await projectSettings.getByRole("button", { name: "Done" }).click();
+    await projectSettings.waitFor({
+      state: "hidden",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    console.log("PASS pure-browser-project-settings-focus");
+
+    const disposableRoot = path.join(home, "projects", "disposable");
+    mkdirSync(disposableRoot, { recursive: true });
+    await createProjectThroughUi(page, "Disposable Project", disposableRoot);
+    const disposableProjectId = await projectIdByName(
+      page,
+      "Disposable Project",
+    );
+    const disposableRow = await revealProjectControls(disposableProjectId);
+    await disposableRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "Delete Project", exact: true })
+      .click();
+    const deleteProjectDialog = page.getByRole("dialog", {
+      name: "Delete project",
+    });
+    await deleteProjectDialog.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await deleteProjectDialog
+      .getByRole("button", { name: "Delete project", exact: true })
+      .click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector(
+          '[data-project-id][aria-label="Disposable Project"]',
+        ) === null,
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    console.log("PASS pure-browser-project-delete");
+
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();
     await browser.close();
@@ -1620,6 +1742,7 @@ async function runDesktopBridgeProfile({
       ({ endpoint }) => {
         window.__trayCalls = [];
         window.__trayMenuCalls = [];
+        window.__revealCalls = [];
         window.__eventCallbacks = new Map();
         window.__eventListeners = new Map();
         let nextCallbackId = 1;
@@ -1645,6 +1768,10 @@ async function runDesktopBridgeProfile({
               return null;
             }
             if (command === "pick_directory") return null;
+            if (command === "reveal_in_file_manager") {
+              window.__revealCalls.push(args?.path ?? null);
+              return null;
+            }
             if (
               command === "open_in_external_editor" ||
               command === "window_control"
@@ -1931,6 +2058,61 @@ async function runDesktopBridgeProfile({
     await waitForHostStatus(page, "Remote Two", "Connected", LONG_TIMEOUT);
     await screenshot(page, screenshotDir, "d5-remote-two-reconnected");
     console.log("PASS desktop-remote-two-reconnect");
+
+    // ---------------------------------------------------------- project reveal
+    // The local embedded host owns the checkout on this machine, so its project
+    // menu reveals the exact root path through the native bridge.
+    await selectHost(page, "Local Workbench");
+    await page
+      .getByRole("button", { name: "Local Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const localProjects = await harnessJson(
+      localBase,
+      localToken,
+      "GET",
+      "/api/projects",
+    );
+    const localProject = (localProjects.projects ?? []).find(
+      (project) => project.name === "Local Project",
+    );
+    check(localProject, "The local host persisted no Local Project row.");
+    const localProjectRow = page
+      .locator('[data-project-id][aria-label="Local Project"]')
+      .locator("xpath=ancestor::li[1]");
+    await localProjectRow.hover();
+    await page.waitForFunction(
+      () => {
+        const row = document
+          .querySelector('[data-project-id][aria-label="Local Project"]')
+          ?.closest("li");
+        const controls = row?.querySelector("[data-project-controls]");
+        return (
+          controls !== null &&
+          controls !== undefined &&
+          getComputedStyle(controls).opacity === "1"
+        );
+      },
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await localProjectRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "Reveal in Finder", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "d6-project-reveal");
+    await page
+      .getByRole("menuitem", { name: "Reveal in Finder", exact: true })
+      .click();
+    await page.waitForFunction(
+      (rootPath) =>
+        Array.isArray(window.__revealCalls) &&
+        window.__revealCalls.includes(rootPath),
+      localProject.root_path,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    console.log("PASS desktop-project-reveal-in-file-manager");
 
     await waitForHostStatus(
       page,

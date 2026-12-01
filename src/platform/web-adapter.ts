@@ -32,6 +32,11 @@ export function createWebAdapter(): Platform {
         "opening an external editor is not available in browser mode",
       );
     },
+    async revealInFileManager() {
+      throw new Error(
+        "revealing a path in the file manager is not available in browser mode",
+      );
+    },
     async windowControl() {
       // Browsers own their window chrome; nothing to delegate.
     },

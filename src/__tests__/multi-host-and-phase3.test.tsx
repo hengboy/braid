@@ -36,6 +36,8 @@ import { ThreadListColumn } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
 import { getPlatform, type TrayAction, type TrayMenuModel } from "../platform";
+import { createTauriAdapter } from "../platform/tauri-adapter";
+import { createWebAdapter } from "../platform/web-adapter";
 
 type AppProps = Parameters<typeof App>[0];
 type HostsModule = typeof import("../features/hosts");
@@ -67,6 +69,15 @@ const platformHarness = vi.hoisted(() => ({
   trayListener: null as ((action: TrayAction) => void) | null,
 }));
 
+const revealHarness = vi.hoisted(() => ({
+  invoke: vi.fn(async (_command: string, _args?: unknown) => undefined),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: revealHarness.invoke }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async () => () => undefined),
+}));
+
 vi.mock("../platform", () => ({
   get platformMode() {
     return platformHarness.mode;
@@ -79,6 +90,7 @@ vi.mock("../platform", () => ({
     })),
     pickDirectory: vi.fn(async () => null),
     openInExternalEditor: vi.fn(async () => undefined),
+    revealInFileManager: vi.fn(async () => undefined),
     windowControl: vi.fn(async () => undefined),
     updateTrayBadge: platformHarness.updateTrayBadge,
     updateTrayMenu: platformHarness.updateTrayMenu,
@@ -963,6 +975,7 @@ describe("remote filesystem browsing and capability degradation", () => {
       })),
       pickDirectory,
       openInExternalEditor: vi.fn(async () => undefined),
+      revealInFileManager: vi.fn(async () => undefined),
       windowControl: vi.fn(async () => undefined),
       updateTrayBadge: vi.fn(async () => undefined),
       updateTrayMenu: vi.fn(async () => undefined),
@@ -3297,5 +3310,85 @@ describe("settings project policy", () => {
         name: /project b/i,
       }),
     ).toBeChecked();
+  });
+});
+
+describe("platform file manager reveal", () => {
+  it("reveal_in_file_manager_invokes_native_reveal_and_rejects_in_browser", async () => {
+    const tauri = createTauriAdapter() as unknown as Record<string, unknown>;
+    expect(
+      typeof tauri.revealInFileManager,
+      "Platform.revealInFileManager",
+    ).toBe("function");
+    const reveal = tauri.revealInFileManager as (path: string) => Promise<void>;
+    await reveal("/work/braid");
+    expect(revealHarness.invoke).toHaveBeenCalledWith(
+      "reveal_in_file_manager",
+      { path: "/work/braid" },
+    );
+
+    const web = createWebAdapter() as unknown as Record<string, unknown>;
+    expect(typeof web.revealInFileManager, "Platform.revealInFileManager").toBe(
+      "function",
+    );
+    const webReveal = web.revealInFileManager as (
+      path: string,
+    ) => Promise<void>;
+    await expect(webReveal("/work/braid")).rejects.toThrow();
+  });
+});
+
+describe("project actions reveal visibility by host", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+  });
+
+  function menuHas(name: RegExp): boolean {
+    return (
+      screen.queryByRole("menuitem", { name }) !== null ||
+      screen.queryByRole("option", { name }) !== null ||
+      screen.queryByRole("button", { name }) !== null ||
+      screen.queryByText(name) !== null
+    );
+  }
+
+  async function openActions(): Promise<void> {
+    const toggle = document.querySelector('[data-project-id="proj-1"]');
+    const row = toggle?.closest("li") as HTMLElement | null;
+    expect(row, "project row").not.toBeNull();
+    fireEvent.mouseEnter(row as HTMLElement);
+    const trigger = within(row as HTMLElement).queryByRole("button", {
+      name: "Project actions",
+    });
+    expect(
+      trigger,
+      "Project actions control on the project row",
+    ).not.toBeNull();
+    fireEvent.click(trigger as HTMLElement);
+  }
+
+  it("reveal_in_finder_is_shown_only_for_local_desktop_hosts", async () => {
+    const Sidebar = ProjectSidebar as unknown as ComponentType<
+      Record<string, unknown>
+    >;
+    const props: Record<string, unknown> = {
+      projects: [trayProject("proj-1", "braid")],
+      threadsByProject: { "proj-1": [] },
+      selectedProjectId: "proj-1",
+      mode: "tauri",
+      onCreateProject: vi.fn(async () => undefined),
+    };
+
+    const local = render(<Sidebar {...props} hostKind="local_embedded" />);
+    await openActions();
+    expect(menuHas(/copy project name/i)).toBe(true);
+    expect(menuHas(/reveal in finder/i)).toBe(true);
+    local.unmount();
+
+    render(<Sidebar {...props} hostKind="remote_headless" />);
+    await openActions();
+    expect(menuHas(/copy project name/i)).toBe(true);
+    expect(menuHas(/reveal in finder/i)).toBe(false);
   });
 });
