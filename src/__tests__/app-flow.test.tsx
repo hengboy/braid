@@ -636,6 +636,31 @@ async function chooseLabelledOption(
   await user.click(within(listbox).getByRole("option", { name: optionName }));
 }
 
+/** Opens the composer Permissions menu and clicks one of its three choices. */
+async function choosePermissions(
+  user: ReturnType<typeof userEvent.setup>,
+  optionName: RegExp | string,
+): Promise<void> {
+  const trigger =
+    screen.queryByRole("button", { name: /permissions/i }) ??
+    screen.queryByRole("combobox", { name: /permissions/i }) ??
+    screen.queryByLabelText(/permissions/i);
+  if (!trigger) {
+    throw new Error("composer Permissions trigger is missing");
+  }
+  await user.click(trigger as HTMLElement);
+  const entry =
+    screen.queryByRole("menuitemcheckbox", { name: optionName }) ??
+    screen.queryByRole("menuitemradio", { name: optionName }) ??
+    screen.queryByRole("menuitem", { name: optionName }) ??
+    screen.queryByRole("option", { name: optionName }) ??
+    screen.queryByText(optionName);
+  if (!entry) {
+    throw new Error(`Permissions entry ${String(optionName)} is missing`);
+  }
+  await user.click(entry as HTMLElement);
+}
+
 /** Clicks an action-menu entry regardless of the primitive that renders it. */
 async function clickActionEntry(
   user: ReturnType<typeof userEvent.setup>,
@@ -673,18 +698,24 @@ describe("Braid workbench app flow", () => {
     localStorage.clear();
   });
 
-  it("renders_host_providers_and_status", async () => {
+  it("renders host identity and readiness without provider names in the sidebar", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
 
     renderApp(client);
 
-    expect(await screen.findByText("Ready")).toBeInTheDocument();
-    expect(screen.getAllByText("codex").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("claude").length).toBeGreaterThan(0);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    expect(within(sidebar).getAllByText("Local Host").length).toBeGreaterThan(
+      0,
+    );
+    expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
+    expect(within(sidebar).queryByText("codex")).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText("claude")).not.toBeInTheDocument();
   });
 
-  it("renders one sidebar holding Projects and Conversations beside the workspace", async () => {
+  it("renders one grouped sidebar beside the workspace", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const projectB: Project = {
@@ -714,39 +745,120 @@ describe("Braid workbench app flow", () => {
     expect(screen.getByRole("complementary", { name: /projects/i })).toBe(
       sidebar,
     );
-    const conversations = within(sidebar).getByRole("region", {
-      name: /threads/i,
-    });
+    expect(within(sidebar).getAllByText("Local Host").length).toBeGreaterThan(
+      0,
+    );
     expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
-    expect(within(sidebar).getAllByText("codex").length).toBeGreaterThan(0);
-    expect(within(sidebar).getAllByText("claude").length).toBeGreaterThan(0);
+    expect(within(sidebar).queryByText("codex")).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText("claude")).not.toBeInTheDocument();
     const workspace = screen.getByRole("region", {
       name: /thread workspace/i,
     });
     expect(sidebar).not.toContainElement(workspace);
     expect(
-      await within(conversations).findByRole("button", {
-        name: "Alpha thread",
+      await within(sidebar).findByText("Alpha thread"),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(sidebar).getByRole("button", { name: /^other\b/i }),
+    );
+    expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(sidebar).queryByText("Alpha thread"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("groups threads under projects with one card per thread", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const other: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
+    const alphaThreads = [
+      thread({ thread_id: "thread-a1", title: "Alpha one", status: "idle" }),
+      thread({ thread_id: "thread-a2", title: "Alpha two", status: "working" }),
+    ];
+    const betaThreads = [
+      thread({
+        thread_id: "thread-b1",
+        project_id: "proj-2",
+        title: "Beta one",
+      }),
+    ];
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project(), other]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1" ? alphaThreads : betaThreads,
+    );
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+
+    renderApp(client);
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+
+    const braidRow = await within(sidebar).findByRole("button", {
+      name: /braid/i,
+    });
+    const otherRow = await within(sidebar).findByRole("button", {
+      name: /^other\b/i,
+    });
+    expect(braidRow).toHaveAttribute("data-project-id", "proj-1");
+    expect(otherRow).toHaveAttribute("data-project-id", "proj-2");
+    expect(braidRow).toHaveTextContent("2");
+    expect(otherRow).toHaveTextContent("1");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(
+      within(sidebar).getByRole("checkbox", {
+        name: "Auto worktree for braid",
       }),
     ).toBeInTheDocument();
 
-    await user.click(within(sidebar).getByRole("button", { name: "other" }));
-    const updatedSidebar = (await screen.findAllByRole("complementary"))[0]!;
-    const updatedConversations = within(updatedSidebar).getByRole("region", {
-      name: /threads/i,
+    // Only the selected project contributes thread cards.
+    let cards = sidebar.querySelectorAll("[data-thread-card]");
+    expect(cards).toHaveLength(2);
+    expect(cards[0]).toHaveAttribute("aria-label", "Alpha one");
+    expect(cards[1]).toHaveAttribute("aria-label", "Alpha two");
+    expect(within(sidebar).queryByText("Beta one")).not.toBeInTheDocument();
+
+    // One card element holds the title and all of its tag badges.
+    const selectedCard = cards[0] as HTMLElement;
+    expect(selectedCard).toHaveAttribute("aria-current", "true");
+    expect(selectedCard).toHaveTextContent("Alpha one");
+    expect(selectedCard).toHaveTextContent("Idle");
+    expect(selectedCard).toHaveTextContent("braid/review");
+
+    // Selecting the other project swaps the visible cards.
+    await user.click(otherRow);
+    await waitFor(() => {
+      cards = sidebar.querySelectorAll("[data-thread-card]");
+      expect(cards).toHaveLength(1);
+    });
+    expect(cards[0]).toHaveAttribute("aria-label", "Beta one");
+    expect(within(sidebar).queryByText("Alpha one")).not.toBeInTheDocument();
+    expect(otherRow).toHaveAttribute("aria-current", "true");
+
+    // Bottom actions precede the host footer trigger in DOM order.
+    const addProject = within(sidebar).getByRole("button", {
+      name: /add project/i,
+    });
+    const settings = within(sidebar).getByRole("button", { name: /settings/i });
+    const hostTrigger = within(sidebar).getByRole("button", {
+      name: /switch host:/i,
     });
     expect(
-      await within(updatedConversations).findByRole("button", {
-        name: "Beta thread",
-      }),
-    ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        within(updatedConversations).queryByRole("button", {
-          name: "Alpha thread",
-        }),
-      ).not.toBeInTheDocument(),
-    );
+      addProject.compareDocumentPosition(settings) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      settings.compareDocumentPosition(hostTrigger) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   it("sidebar toggle hides and restores navigation", async () => {
@@ -837,8 +949,10 @@ describe("Braid workbench app flow", () => {
     if (!claude || claude.models.length === 0) {
       throw new Error("fixture claude model missing");
     }
-    // A local descriptor where claude advertises different efforts than codex,
-    // so recomputation for the chosen model is observable.
+    // Distinct display names make it observable that the composer trigger
+    // carries both the provider and the model label.
+    claude.display_name = "Claude Code";
+    claude.models[0]!.display_name = "Sonnet";
     claude.models[0]!.reasoning_efforts = ["minimal", "high"];
     claude.models[0]!.default_reasoning_effort = "minimal";
     client.store.setHostDescriptor(client.hostId, descriptor);
@@ -846,8 +960,9 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    expect(screen.queryByLabelText("Provider")).not.toBeInTheDocument();
     const modelTrigger = screen.getByLabelText("Model");
+    expect(modelTrigger).toHaveTextContent("codex");
+    expect(modelTrigger).toHaveTextContent("codex model");
     modelTrigger.focus();
     await user.keyboard("{Enter}");
     const modelListbox = await screen.findByRole("listbox");
@@ -855,13 +970,15 @@ describe("Braid workbench app flow", () => {
       within(modelListbox).getByRole("group", { name: "codex" }),
     ).toBeInTheDocument();
     expect(
-      within(modelListbox).getByRole("group", { name: "claude" }),
+      within(modelListbox).getByRole("group", { name: "Claude Code" }),
     ).toBeInTheDocument();
     await user.click(
       within(
-        within(modelListbox).getByRole("group", { name: "claude" }),
-      ).getByRole("option", { name: "claude model" }),
+        within(modelListbox).getByRole("group", { name: "Claude Code" }),
+      ).getByRole("option", { name: "Sonnet" }),
     );
+    expect(modelTrigger).toHaveTextContent("Claude Code");
+    expect(modelTrigger).toHaveTextContent("Sonnet");
 
     const reasoningTrigger = screen.getByLabelText("Reasoning");
     reasoningTrigger.focus();
@@ -880,10 +997,15 @@ describe("Braid workbench app flow", () => {
       within(reasoningListbox).getByRole("option", { name: "high" }),
     );
 
-    await user.click(screen.getByLabelText("Plan mode"));
-    await user.click(screen.getByLabelText("Full access"));
+    const permissionsTrigger = screen.getByRole("button", {
+      name: /permissions/i,
+    });
+    expect(permissionsTrigger).toHaveTextContent("Supervised");
+    await choosePermissions(user, "Plan mode");
+    await choosePermissions(user, "Full access");
+    expect(permissionsTrigger).toHaveTextContent("Full access");
     await user.type(
-      screen.getByPlaceholderText("Message the agent"),
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "explain the change",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -902,7 +1024,7 @@ describe("Braid workbench app flow", () => {
     );
   });
 
-  it("workspace top bar shows project, thread, status, model context and actions", async () => {
+  it("workspace top bar shows the breadcrumb and actions without provider context", async () => {
     const client = createFakeClient();
     const longTitle =
       "Refactor every shared module and keep the rollback path intact";
@@ -928,21 +1050,30 @@ describe("Braid workbench app flow", () => {
     const workspace = await screen.findByRole("region", {
       name: /thread workspace/i,
     });
-    expect(within(workspace).getByText("braid")).toBeInTheDocument();
-    expect(within(workspace).getByText("Auth refactor")).toBeInTheDocument();
-    expect(within(workspace).getByText("Idle")).toBeInTheDocument();
-    expect(within(workspace).getAllByText("codex").length).toBeGreaterThan(0);
+    const breadcrumbProject = within(workspace).getAllByText("braid")[0]!;
+    const breadcrumbTitle = within(workspace).getByText("Auth refactor");
+    const status = within(workspace).getByText("Idle");
     expect(
-      within(workspace).getAllByText(/codex-model-1|codex model/i).length,
-    ).toBeGreaterThan(0);
+      breadcrumbProject.compareDocumentPosition(breadcrumbTitle) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(
-      within(workspace).getByRole("button", { name: /review/i }),
+      breadcrumbTitle.compareDocumentPosition(status) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      within(workspace).queryByText("codex-model-1"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(workspace).getByRole("button", { name: "Review" }),
     ).toBeInTheDocument();
     expect(
       within(workspace).getByRole("button", { name: /rename/i }),
     ).toBeInTheDocument();
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
-    expect(within(sidebar).getByText("Local Host")).toBeInTheDocument();
+    expect(within(sidebar).getAllByText("Local Host").length).toBeGreaterThan(
+      0,
+    );
     expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
 
     mounted.unmount();
@@ -1065,34 +1196,25 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
-    const conversations = within(sidebar).getByRole("region", {
-      name: /threads/i,
-    });
     expect(
-      await within(conversations).findByRole("button", {
-        name: "Alpha thread",
-      }),
+      await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
 
     await chooseLabelledOption(user, /^project$/i, /other/i);
-    expect(
-      await within(conversations).findByRole("button", { name: "Beta thread" }),
-    ).toBeInTheDocument();
+    expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
     await waitFor(() =>
       expect(
-        within(conversations).queryByRole("button", { name: "Alpha thread" }),
+        within(sidebar).queryByText("Alpha thread"),
       ).not.toBeInTheDocument(),
     );
 
     await chooseLabelledOption(user, /^project$/i, /braid/i);
     expect(
-      await within(conversations).findByRole("button", {
-        name: "Alpha thread",
-      }),
+      await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
     await waitFor(() =>
       expect(
-        within(conversations).queryByRole("button", { name: "Beta thread" }),
+        within(sidebar).queryByText("Beta thread"),
       ).not.toBeInTheDocument(),
     );
 
@@ -1185,7 +1307,7 @@ describe("Braid workbench app flow", () => {
     expect(steer).toBeDefined();
     expect(steer?.textContent).toBe("Steer");
     await user.type(
-      screen.getByPlaceholderText("Message the agent"),
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "first follow up",
     );
     await user.click(steer as HTMLElement);
@@ -1199,7 +1321,9 @@ describe("Braid workbench app flow", () => {
       }),
     );
 
-    const composer = screen.getByPlaceholderText("Message the agent");
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
     await user.type(composer, "second follow up");
     fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
     await waitFor(() =>
@@ -1520,9 +1644,9 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    await user.click(screen.getByLabelText("Plan mode"));
+    await choosePermissions(user, "Plan mode");
     await user.type(
-      screen.getByPlaceholderText("Message the agent"),
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "first message",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -1536,10 +1660,10 @@ describe("Braid workbench app flow", () => {
       }),
     );
 
-    await user.click(screen.getByLabelText("Plan mode"));
-    await user.click(screen.getByLabelText("Full access"));
+    await choosePermissions(user, "Plan mode");
+    await choosePermissions(user, "Full access");
     await user.type(
-      screen.getByPlaceholderText("Message the agent"),
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "second message",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -1576,7 +1700,9 @@ describe("Braid workbench app flow", () => {
       JSON.parse(localStorage.getItem("braid.preferences") ?? "{}"),
     ).toEqual(expect.objectContaining({ followUpBehavior: "queue" }));
 
-    const composer = screen.getByPlaceholderText("Message the agent");
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
     await user.type(composer, "queue this follow up");
     fireEvent.keyDown(composer, { key: "Enter" });
     await waitFor(() =>
@@ -1610,7 +1736,9 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    const composer = screen.getByPlaceholderText("Message the agent");
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
     await user.type(composer, "fallback submission");
     fireEvent.keyDown(composer, { key: "Enter" });
     await waitFor(() =>
@@ -1791,6 +1919,7 @@ describe("Braid workbench app flow", () => {
         within(timeline).getByRole("button", { name: /preview/i }),
       ).toBeInTheDocument(),
     );
+    expect(screen.getByText(/files in context/i)).toBeInTheDocument();
     expect(client.http.listThreads).toHaveBeenCalledTimes(before);
   });
 
@@ -1964,7 +2093,9 @@ describe("Braid workbench app flow", () => {
     client.failMessage = "host rejected the follow-up";
 
     renderApp(client);
-    const composer = await screen.findByPlaceholderText("Message the agent");
+    const composer = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
     await user.type(composer, "this will fail");
     fireEvent.keyDown(composer, { key: "Enter" });
 

@@ -11,16 +11,17 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import {
+  ArrowUp,
   ChevronDown,
   Folder,
   GitBranch,
   Monitor,
   Paperclip,
+  Plus,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Select } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 
@@ -168,10 +169,10 @@ const CONTEXT_OPTION =
   "flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-left text-xs text-foreground hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none";
 
 /**
- * Composer for a thread: an Agent-tool-grouped model list, effort, orthogonal
- * modes, attachments, the host/project/branch context and context references.
- * A workspace that is not active turns the composer read-only instead of
- * silently accepting a message the host would reject.
+ * Composer for a thread: context chips, a borderless message field and one
+ * grouped model list, effort, permission and follow-up controls. A workspace
+ * that is not active turns the composer read-only instead of silently
+ * accepting a message the host would reject.
  */
 export function Composer({
   thread,
@@ -206,6 +207,7 @@ export function Composer({
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
   const [contextOpen, setContextOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+  const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
   const [pathInput, setPathInput] = useState("");
   const [pathError, setPathError] = useState<string | null>(null);
@@ -218,6 +220,7 @@ export function Composer({
   const branchMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const permissionsMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const dismissOutside = (event: PointerEvent) => {
@@ -240,6 +243,9 @@ export function Composer({
       if (!contextMenuRef.current?.contains(target)) {
         setContextOpen(false);
       }
+      if (!permissionsMenuRef.current?.contains(target)) {
+        setPermissionsOpen(false);
+      }
     };
     document.addEventListener("pointerdown", dismissOutside);
     return () => document.removeEventListener("pointerdown", dismissOutside);
@@ -256,6 +262,9 @@ export function Composer({
     };
   });
   const efforts = reasoningOptions(thread, descriptor, providerId, modelId);
+  const selectedProvider =
+    providers.find((provider) => provider.value === providerId)?.label ??
+    providerId;
   const selectedModelLabel =
     modelGroups
       .flatMap((group) => group.models)
@@ -266,6 +275,7 @@ export function Composer({
   const planSupported = capabilities?.supports_plan_mode !== false;
   const plan = interactionMode === "plan";
   const fullAccess = permissionMode === "full_access";
+  const permissionLabel = fullAccess ? "Full access" : "Supervised";
   const readOnly =
     workspace !== undefined &&
     workspace !== null &&
@@ -292,6 +302,9 @@ export function Composer({
   const hostInteractive = hostRows.length > 1 && Boolean(onSelectHost);
   const projectRows = projects ?? [];
   const projectInteractive = projectRows.length > 0 && Boolean(onSelectProject);
+  const selectedProjectName =
+    projectRows.find((row) => row.project_id === selectedProjectId)?.name ??
+    "Project";
   const branchLabel =
     workspace?.branch_name?.trim() ||
     (workspace?.kind && workspace.kind !== "unknown"
@@ -303,6 +316,10 @@ export function Composer({
     workspace?.kind === "worktree" && workspace.branch_name?.trim()
       ? `worktree · ${branchLabel}`
       : branchLabel;
+  const fileContextCount =
+    attachments.length +
+    contextChips.filter((chip) => chip.uri.includes("braid-ctx://v1/file/"))
+      .length;
 
   const changeProvider = (nextProvider: string) => {
     setProviderId(nextProvider);
@@ -429,563 +446,644 @@ export function Composer({
     setMenu((current) => (current === next ? null : next));
   };
 
-  return (
-    <form
-      className="mx-auto flex w-full max-w-3xl flex-col gap-1 rounded-card border border-border bg-surface-raised/95 px-3 py-2 shadow-2xl backdrop-blur"
-      onSubmit={(event) => {
-        event.preventDefault();
-        send(false);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          setMenu(null);
-          setModelOpen(false);
-          setContextOpen(false);
-        }
-      }}
-    >
-      {readOnly ? (
-        <p
-          role="status"
-          className="rounded-md border border-warning/60 bg-warning-surface px-2 py-1 text-xs text-warning"
-        >
-          This workspace is read-only, so new messages are disabled.
-        </p>
-      ) : null}
+  const selectPermissions = (next: "supervised" | "full_access") => {
+    setPermissionMode(next);
+    setPermissionsOpen(false);
+  };
 
-      <div className="flex flex-wrap items-center gap-0.5 text-xs text-muted-foreground">
-        <div className="relative" ref={hostMenuRef}>
-          {hostInteractive ? (
+  const togglePlan = () => {
+    setInteractionMode(plan ? "normal" : "plan");
+    setPermissionsOpen(false);
+  };
+
+  return (
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-1">
+      <form
+        className="flex w-full flex-col gap-2 rounded-xl border border-border bg-surface-raised/95 px-3 py-2.5 shadow-2xl backdrop-blur"
+        onSubmit={(event) => {
+          event.preventDefault();
+          send(false);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            setMenu(null);
+            setModelOpen(false);
+            setContextOpen(false);
+            setPermissionsOpen(false);
+          }
+        }}
+      >
+        {readOnly ? (
+          <p
+            role="status"
+            className="rounded-md border border-warning/60 bg-warning-surface px-2 py-1 text-xs text-warning"
+          >
+            This workspace is read-only, so new messages are disabled.
+          </p>
+        ) : null}
+
+        <div className="flex flex-wrap items-center gap-0.5 text-xs text-muted-foreground">
+          <div className="relative" ref={hostMenuRef}>
+            {hostInteractive ? (
+              <button
+                type="button"
+                aria-label="Host"
+                aria-haspopup="listbox"
+                aria-expanded={menu === "host"}
+                className={CONTEXT_BUTTON}
+                onClick={() => toggleMenu("host")}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    toggleMenu("host");
+                  }
+                }}
+              >
+                <Monitor aria-hidden="true" className="size-3.5" />
+                <span className="max-w-40 truncate">{activeHostName}</span>
+                <ChevronDown aria-hidden="true" className="size-3" />
+              </button>
+            ) : (
+              <span className={cn(CONTEXT_BUTTON, "cursor-default")}>
+                <Monitor aria-hidden="true" className="size-3.5" />
+                <span className="max-w-40 truncate">{activeHostName}</span>
+              </span>
+            )}
+            {menu === "host" ? (
+              <div className={CONTEXT_POPUP}>
+                <div role="listbox" aria-label="Hosts">
+                  {hostRows.map((row) => (
+                    <div
+                      key={row.hostId}
+                      role="option"
+                      aria-selected={row.hostId === activeHostId}
+                      tabIndex={0}
+                      className={CONTEXT_OPTION}
+                      onClick={() => {
+                        setMenu(null);
+                        onSelectHost?.(row.hostId);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          setMenu(null);
+                          onSelectHost?.(row.hostId);
+                        }
+                      }}
+                    >
+                      <span className="truncate">{row.displayName}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="relative" ref={projectMenuRef}>
             <button
               type="button"
-              aria-label="Host"
-              aria-haspopup="listbox"
-              aria-expanded={menu === "host"}
+              aria-label="Project"
+              aria-haspopup={projectInteractive ? "listbox" : undefined}
+              aria-expanded={projectInteractive && menu === "project"}
               className={CONTEXT_BUTTON}
-              onClick={() => toggleMenu("host")}
+              disabled={!projectInteractive}
+              onClick={() => toggleMenu("project")}
               onKeyDown={(event) => {
-                if (event.key === "Enter") {
+                if (event.key === "Enter" && projectInteractive) {
                   event.preventDefault();
-                  toggleMenu("host");
+                  toggleMenu("project");
                 }
               }}
             >
-              <Monitor aria-hidden="true" className="size-3.5" />
-              <span className="max-w-40 truncate">{activeHostName}</span>
-              <ChevronDown aria-hidden="true" className="size-3" />
+              <Folder aria-hidden="true" className="size-3.5" />
+              <span className="max-w-40 truncate">{selectedProjectName}</span>
+              {projectInteractive ? (
+                <ChevronDown aria-hidden="true" className="size-3" />
+              ) : null}
             </button>
-          ) : (
-            <span className={cn(CONTEXT_BUTTON, "cursor-default")}>
-              <Monitor aria-hidden="true" className="size-3.5" />
-              <span className="max-w-40 truncate">{activeHostName}</span>
-            </span>
-          )}
-          {menu === "host" ? (
-            <div className={CONTEXT_POPUP}>
-              <div role="listbox" aria-label="Hosts">
-                {hostRows.map((row) => (
-                  <div
-                    key={row.hostId}
-                    role="option"
-                    aria-selected={row.hostId === activeHostId}
-                    tabIndex={0}
-                    className={CONTEXT_OPTION}
-                    onClick={() => {
-                      setMenu(null);
-                      onSelectHost?.(row.hostId);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        setMenu(null);
-                        onSelectHost?.(row.hostId);
-                      }
-                    }}
-                  >
-                    <span className="truncate">{row.displayName}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-        </div>
-
-        <div className="relative" ref={projectMenuRef}>
-          <button
-            type="button"
-            aria-label="Project"
-            aria-haspopup={projectInteractive ? "listbox" : undefined}
-            aria-expanded={projectInteractive && menu === "project"}
-            className={CONTEXT_BUTTON}
-            disabled={!projectInteractive}
-            onClick={() => toggleMenu("project")}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && projectInteractive) {
-                event.preventDefault();
-                toggleMenu("project");
-              }
-            }}
-          >
-            <Folder aria-hidden="true" className="size-3.5" />
-            <span>Project</span>
-            {projectInteractive ? (
-              <ChevronDown aria-hidden="true" className="size-3" />
-            ) : null}
-          </button>
-          {projectInteractive && menu === "project" ? (
-            <div className={CONTEXT_POPUP}>
-              <div role="listbox" aria-label="Projects">
-                {projectRows.map((row) => (
-                  <div
-                    key={row.project_id}
-                    role="option"
-                    aria-selected={row.project_id === selectedProjectId}
-                    tabIndex={0}
-                    className={CONTEXT_OPTION}
-                    onClick={() => {
-                      setMenu(null);
-                      onSelectProject?.(row.project_id);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
+            {projectInteractive && menu === "project" ? (
+              <div className={CONTEXT_POPUP}>
+                <div role="listbox" aria-label="Projects">
+                  {projectRows.map((row) => (
+                    <div
+                      key={row.project_id}
+                      role="option"
+                      aria-selected={row.project_id === selectedProjectId}
+                      tabIndex={0}
+                      className={CONTEXT_OPTION}
+                      onClick={() => {
                         setMenu(null);
                         onSelectProject?.(row.project_id);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          setMenu(null);
+                          onSelectProject?.(row.project_id);
+                        }
+                      }}
+                    >
+                      <Folder aria-hidden="true" className="size-3" />
+                      <span className="truncate">{row.name}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="relative" ref={branchMenuRef}>
+            <button
+              type="button"
+              aria-label="Branch"
+              aria-haspopup="menu"
+              aria-expanded={menu === "branch"}
+              className={CONTEXT_BUTTON}
+              onClick={() => toggleMenu("branch")}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  toggleMenu("branch");
+                }
+              }}
+            >
+              <GitBranch aria-hidden="true" className="size-3.5" />
+              <span className="max-w-48 truncate font-mono">
+                {branchTriggerLabel}
+              </span>
+              <ChevronDown aria-hidden="true" className="size-3" />
+            </button>
+            {menu === "branch" ? (
+              <div className={CONTEXT_POPUP}>
+                <div role="menu" aria-label="Branch actions">
+                  <div
+                    role="menuitemradio"
+                    aria-checked="true"
+                    tabIndex={0}
+                    className={CONTEXT_OPTION}
+                    onClick={() => setMenu(null)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setMenu(null);
                       }
                     }}
                   >
-                    <Folder aria-hidden="true" className="size-3" />
-                    <span className="truncate">{row.name}</span>
+                    <span className="flex-1 truncate">Current branch</span>
+                    <span className="font-mono text-[0.65rem] text-muted-foreground">
+                      {branchLabel}
+                    </span>
                   </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-        </div>
-
-        <div className="relative" ref={branchMenuRef}>
-          <button
-            type="button"
-            aria-label="Branch"
-            aria-haspopup="menu"
-            aria-expanded={menu === "branch"}
-            className={CONTEXT_BUTTON}
-            onClick={() => toggleMenu("branch")}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                toggleMenu("branch");
-              }
-            }}
-          >
-            <GitBranch aria-hidden="true" className="size-3.5" />
-            <span className="max-w-48 truncate font-mono">
-              {branchTriggerLabel}
-            </span>
-            <ChevronDown aria-hidden="true" className="size-3" />
-          </button>
-          {menu === "branch" ? (
-            <div className={CONTEXT_POPUP}>
-              <div role="menu" aria-label="Branch actions">
-                <div
-                  role="menuitemradio"
-                  aria-checked="true"
-                  tabIndex={0}
-                  className={CONTEXT_OPTION}
-                  onClick={() => setMenu(null)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      setMenu(null);
-                    }
-                  }}
-                >
-                  <span className="flex-1 truncate">Current branch</span>
-                  <span className="font-mono text-[0.65rem] text-muted-foreground">
-                    {branchLabel}
-                  </span>
-                </div>
-                {onStartThread ? (
-                  <>
-                    <div
-                      role="menuitem"
-                      tabIndex={0}
-                      className={CONTEXT_OPTION}
-                      onClick={() => {
-                        setMenu(null);
-                        onStartThread("auto");
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          setMenu(null);
-                          onStartThread("auto");
-                        }
-                      }}
-                    >
-                      Start new thread in project default
-                    </div>
-                    <div
-                      role="menuitem"
-                      tabIndex={0}
-                      className={CONTEXT_OPTION}
-                      onClick={() => {
-                        setMenu(null);
-                        onStartThread("worktree");
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          setMenu(null);
-                          onStartThread("worktree");
-                        }
-                      }}
-                    >
-                      Start new thread in isolated worktree
-                    </div>
-                    <div
-                      role="menuitem"
-                      tabIndex={0}
-                      className={CONTEXT_OPTION}
-                      onClick={() => {
-                        setMenu(null);
-                        onStartThread("main");
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          setMenu(null);
-                          onStartThread("main");
-                        }
-                      }}
-                    >
-                      Start new thread in main checkout
-                    </div>
-                  </>
-                ) : null}
-              </div>
-            </div>
-          ) : null}
-        </div>
-      </div>
-
-      {attachments.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-2">
-          {attachments.map((attachment) => (
-            <span
-              key={attachment.attachment_id}
-              className="flex items-center gap-1"
-            >
-              {onGetAttachment ? (
-                <AttachmentChip
-                  attachment={attachment}
-                  getBlob={onGetAttachment}
-                />
-              ) : (
-                <span className="text-xs text-foreground">
-                  {attachment.name}
-                </span>
-              )}
-              <Button
-                size="sm"
-                variant="ghost"
-                aria-label={`Remove ${attachment.name}`}
-                onClick={() =>
-                  setAttachments((current) =>
-                    current.filter(
-                      (candidate) =>
-                        candidate.attachment_id !== attachment.attachment_id,
-                    ),
-                  )
-                }
-              >
-                Remove
-              </Button>
-            </span>
-          ))}
-        </div>
-      ) : null}
-      {uploadError ? (
-        <p className="text-xs text-danger" role="alert">
-          {uploadError}
-        </p>
-      ) : null}
-
-      <textarea
-        className={cn(
-          "field-sizing-content max-h-48 min-h-10 w-full resize-none border-0 bg-transparent px-1 py-2 text-sm text-foreground",
-          "placeholder:text-muted-foreground",
-          "focus-visible:outline-none",
-        )}
-        placeholder="Message the agent"
-        value={text}
-        aria-label="Message"
-        disabled={readOnly}
-        onChange={(event) => setText(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key !== "Enter") {
-            return;
-          }
-          if (event.ctrlKey || event.metaKey) {
-            event.preventDefault();
-            send(true);
-            return;
-          }
-          if (!event.shiftKey) {
-            event.preventDefault();
-            send(false);
-          }
-        }}
-      />
-
-      <div className="flex flex-wrap items-center gap-1.5">
-        <label className="sr-only" htmlFor="composer-model">
-          Model
-        </label>
-        <div className="relative" ref={modelMenuRef}>
-          <button
-            type="button"
-            id="composer-model"
-            aria-haspopup="listbox"
-            aria-expanded={modelOpen}
-            className={cn(CONTEXT_BUTTON, "text-foreground")}
-            onClick={() => setModelOpen((open) => !open)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                setModelOpen((open) => !open);
-              }
-            }}
-          >
-            <span className="max-w-48 truncate">{selectedModelLabel}</span>
-            <ChevronDown aria-hidden="true" className="size-3" />
-          </button>
-          {modelOpen ? (
-            <div className={CONTEXT_POPUP}>
-              <div role="listbox" aria-label="Models">
-                {modelGroups.map((group) => (
-                  <fieldset
-                    key={group.provider.value}
-                    aria-label={String(group.provider.label)}
-                    className="m-0 border-0 p-0 py-0.5"
-                  >
-                    <div className="px-2 pt-1 pb-1 text-[0.65rem] font-medium tracking-wide text-muted-foreground uppercase">
-                      {group.provider.label}
-                    </div>
-                    {group.models.map((model) => (
+                  {onStartThread ? (
+                    <>
                       <div
-                        key={modelValue(group.provider.value, model.value)}
-                        role="option"
-                        aria-selected={model.value === modelId}
+                        role="menuitem"
                         tabIndex={0}
                         className={CONTEXT_OPTION}
                         onClick={() => {
-                          changeModel(
-                            modelValue(group.provider.value, model.value),
-                          );
-                          setModelOpen(false);
+                          setMenu(null);
+                          onStartThread("auto");
                         }}
                         onKeyDown={(event) => {
                           if (event.key === "Enter" || event.key === " ") {
                             event.preventDefault();
+                            setMenu(null);
+                            onStartThread("auto");
+                          }
+                        }}
+                      >
+                        Start new thread in project default
+                      </div>
+                      <div
+                        role="menuitem"
+                        tabIndex={0}
+                        className={CONTEXT_OPTION}
+                        onClick={() => {
+                          setMenu(null);
+                          onStartThread("worktree");
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            setMenu(null);
+                            onStartThread("worktree");
+                          }
+                        }}
+                      >
+                        Start new thread in isolated worktree
+                      </div>
+                      <div
+                        role="menuitem"
+                        tabIndex={0}
+                        className={CONTEXT_OPTION}
+                        onClick={() => {
+                          setMenu(null);
+                          onStartThread("main");
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            setMenu(null);
+                            onStartThread("main");
+                          }
+                        }}
+                      >
+                        Start new thread in main checkout
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {attachments.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {attachments.map((attachment) => (
+              <span
+                key={attachment.attachment_id}
+                className="flex items-center gap-1"
+              >
+                {onGetAttachment ? (
+                  <AttachmentChip
+                    attachment={attachment}
+                    getBlob={onGetAttachment}
+                  />
+                ) : (
+                  <span className="text-xs text-foreground">
+                    {attachment.name}
+                  </span>
+                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={`Remove ${attachment.name}`}
+                  onClick={() =>
+                    setAttachments((current) =>
+                      current.filter(
+                        (candidate) =>
+                          candidate.attachment_id !== attachment.attachment_id,
+                      ),
+                    )
+                  }
+                >
+                  Remove
+                </Button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        {uploadError ? (
+          <p className="text-xs text-danger" role="alert">
+            {uploadError}
+          </p>
+        ) : null}
+
+        <textarea
+          className={cn(
+            "field-sizing-content max-h-48 min-h-12 w-full resize-none border-0 bg-transparent px-1 py-2 text-sm text-foreground",
+            "placeholder:text-muted-foreground",
+            "focus-visible:outline-none",
+          )}
+          placeholder="Ask anything, @ to mention, / for actions"
+          value={text}
+          aria-label="Message"
+          disabled={readOnly}
+          onChange={(event) => setText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter") {
+              return;
+            }
+            if (event.ctrlKey || event.metaKey) {
+              event.preventDefault();
+              send(true);
+              return;
+            }
+            if (!event.shiftKey) {
+              event.preventDefault();
+              send(false);
+            }
+          }}
+        />
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-0.5">
+            {canAttach ? (
+              <>
+                <label
+                  htmlFor="composer-attach"
+                  className={cn(
+                    CONTEXT_BUTTON,
+                    "w-6 justify-center px-0",
+                    readOnly && "pointer-events-none opacity-45",
+                  )}
+                >
+                  <Paperclip aria-hidden="true" className="size-3.5" />
+                  <span className="sr-only">Attach</span>
+                </label>
+                <input
+                  id="composer-attach"
+                  type="file"
+                  aria-label="Attach file to message"
+                  className="sr-only"
+                  disabled={readOnly}
+                  onChange={(event) => {
+                    upload(event.target.files);
+                    event.target.value = "";
+                  }}
+                />
+              </>
+            ) : null}
+            {showContext ? (
+              <div className="relative" ref={contextMenuRef}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={readOnly}
+                  aria-label="Add context"
+                  className="size-6 justify-center px-0"
+                  aria-haspopup="listbox"
+                  aria-expanded={contextOpen}
+                  onClick={() => setContextOpen((current) => !current)}
+                >
+                  <Plus aria-hidden="true" className="size-3.5" />
+                  <span className="sr-only">Add context</span>
+                </Button>
+                {contextOpen ? (
+                  <div className={CONTEXT_POPUP}>
+                    <div role="listbox" aria-label="Context references">
+                      {contextChips.map((chip) => (
+                        <div
+                          key={chip.uri}
+                          role="option"
+                          aria-selected={false}
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => addContext(chip)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              addContext(chip);
+                            }
+                          }}
+                        >
+                          {chip.label}
+                        </div>
+                      ))}
+                    </div>
+                    <div className="mt-1 flex items-center gap-1 border-t border-border pt-1">
+                      <input
+                        aria-label="Relative path"
+                        placeholder="src/file.ts"
+                        className={cn(
+                          "h-7 min-w-0 flex-1 rounded-sm border border-border bg-surface px-1 text-xs text-foreground",
+                          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                        )}
+                        value={pathInput}
+                        disabled={readOnly}
+                        onChange={(event) => {
+                          setPathInput(event.target.value);
+                          setPathError(null);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key !== "Enter") {
+                            return;
+                          }
+                          // The picker lives inside the composer form, so a bare
+                          // Enter must add the path instead of sending a message.
+                          event.preventDefault();
+                          addManualPath();
+                        }}
+                      />
+                    </div>
+                    {pathError ? (
+                      <p role="alert" className="px-2 py-1 text-xs text-danger">
+                        {pathError}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="relative" ref={modelMenuRef}>
+            <button
+              type="button"
+              id="composer-model"
+              aria-label="Model"
+              aria-haspopup="listbox"
+              aria-expanded={modelOpen}
+              className={cn(CONTEXT_BUTTON, "max-w-64 text-foreground")}
+              onClick={() => setModelOpen((open) => !open)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  setModelOpen((open) => !open);
+                }
+              }}
+            >
+              <span className="truncate">
+                {selectedProvider} · {selectedModelLabel}
+              </span>
+              <ChevronDown aria-hidden="true" className="size-3" />
+            </button>
+            {modelOpen ? (
+              <div className={CONTEXT_POPUP}>
+                <div role="listbox" aria-label="Models">
+                  {modelGroups.map((group) => (
+                    <fieldset
+                      key={group.provider.value}
+                      aria-label={String(group.provider.label)}
+                      className="m-0 border-0 p-0 py-0.5"
+                    >
+                      <div className="px-2 pt-1 pb-1 text-[0.65rem] font-medium tracking-wide text-muted-foreground uppercase">
+                        {group.provider.label}
+                      </div>
+                      {group.models.map((model) => (
+                        <div
+                          key={modelValue(group.provider.value, model.value)}
+                          role="option"
+                          aria-selected={model.value === modelId}
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => {
                             changeModel(
                               modelValue(group.provider.value, model.value),
                             );
                             setModelOpen(false);
-                          }
-                        }}
-                      >
-                        <span className="truncate">{model.label}</span>
-                      </div>
-                    ))}
-                  </fieldset>
-                ))}
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              changeModel(
+                                modelValue(group.provider.value, model.value),
+                              );
+                              setModelOpen(false);
+                            }
+                          }}
+                        >
+                          <span className="truncate">{model.label}</span>
+                        </div>
+                      ))}
+                    </fieldset>
+                  ))}
+                </div>
               </div>
-            </div>
-          ) : null}
-        </div>
-        <label className="sr-only" htmlFor="composer-reasoning">
-          Reasoning
-        </label>
-        {reasoningSupported ? (
-          <Select
-            id="composer-reasoning"
-            variant="ghost"
-            value={reasoning}
-            onChange={(event) => setReasoning(event.target.value)}
-          >
-            <option value="">Default</option>
-            {efforts
-              .filter((effort) => effort !== "")
-              .map((effort) => (
-                <option key={effort} value={effort}>
-                  {effort}
-                </option>
-              ))}
-          </Select>
-        ) : null}
-
-        {planSupported ? (
-          <div className="flex items-center gap-1 text-xs text-foreground">
-            <Checkbox
-              aria-label="Plan mode"
-              checked={plan}
-              disabled={readOnly}
-              onCheckedChange={(checked) =>
-                setInteractionMode(checked ? "plan" : "normal")
-              }
-            />
-            <span>Plan</span>
+            ) : null}
           </div>
-        ) : null}
-        <div className="flex items-center gap-1 text-xs text-foreground">
-          <Checkbox
-            aria-label="Full access"
-            checked={fullAccess}
-            disabled={readOnly}
-            onCheckedChange={(checked) =>
-              setPermissionMode(checked ? "full_access" : "supervised")
-            }
-          />
-          <span>Full access</span>
-        </div>
 
-        <div className="flex items-center gap-1 text-xs text-muted-foreground">
-          <span className="text-[0.65rem] text-muted-foreground">
-            Follow-up
-          </span>
-          {steerable ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-pressed={followUpBehavior === "queue"}
-              title="Toggle between steering a running turn and queuing the message. Ctrl/Cmd+Enter inverts for one submission."
-              onClick={() =>
-                onFollowUpChange(
-                  followUpBehavior === "steer" ? "queue" : "steer",
-                )
-              }
-            >
-              {followUpBehavior === "steer" ? "Steer" : "Queue"}
-            </Button>
-          ) : (
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled
-              aria-pressed
-              title="This agent cannot steer a running turn, so follow-ups are queued."
-            >
-              Queue
-            </Button>
-          )}
-        </div>
-
-        <div className="ml-auto flex items-center gap-1">
-          {canAttach ? (
+          {reasoningSupported ? (
             <>
-              <label
-                htmlFor="composer-attach"
-                className={cn(
-                  CONTEXT_BUTTON,
-                  readOnly && "pointer-events-none opacity-45",
-                )}
-              >
-                <Paperclip aria-hidden="true" className="size-3.5" />
-                <span className="sr-only">Attach</span>
+              <label className="sr-only" htmlFor="composer-reasoning">
+                Reasoning
               </label>
-              <input
-                id="composer-attach"
-                type="file"
-                aria-label="Attach file to message"
-                className="sr-only"
-                disabled={readOnly}
-                onChange={(event) => {
-                  upload(event.target.files);
-                  event.target.value = "";
-                }}
-              />
+              <Select
+                id="composer-reasoning"
+                variant="ghost"
+                value={reasoning}
+                onChange={(event) => setReasoning(event.target.value)}
+              >
+                <option value="">Default</option>
+                {efforts
+                  .filter((effort) => effort !== "")
+                  .map((effort) => (
+                    <option key={effort} value={effort}>
+                      {effort}
+                    </option>
+                  ))}
+              </Select>
             </>
           ) : null}
-          {showContext ? (
-            <div className="relative" ref={contextMenuRef}>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={readOnly}
-                aria-haspopup="listbox"
-                aria-expanded={contextOpen}
-                onClick={() => setContextOpen((current) => !current)}
-              >
-                Add context
-              </Button>
-              {contextOpen ? (
-                <div className={CONTEXT_POPUP}>
-                  <div role="listbox" aria-label="Context references">
-                    {contextChips.map((chip) => (
-                      <div
-                        key={chip.uri}
-                        role="option"
-                        aria-selected={false}
-                        tabIndex={0}
-                        className={CONTEXT_OPTION}
-                        onClick={() => addContext(chip)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
-                            addContext(chip);
-                          }
-                        }}
-                      >
-                        {chip.label}
-                      </div>
-                    ))}
-                  </div>
-                  <div className="mt-1 flex items-center gap-1 border-t border-border pt-1">
-                    <input
-                      aria-label="Relative path"
-                      placeholder="src/file.ts"
-                      className={cn(
-                        "h-7 min-w-0 flex-1 rounded-sm border border-border bg-surface px-1 text-xs text-foreground",
-                        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                      )}
-                      value={pathInput}
-                      disabled={readOnly}
-                      onChange={(event) => {
-                        setPathInput(event.target.value);
-                        setPathError(null);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key !== "Enter") {
-                          return;
-                        }
-                        // The picker lives inside the composer form, so a bare
-                        // Enter must add the path instead of sending a message.
+
+          <div className="relative" ref={permissionsMenuRef}>
+            <button
+              type="button"
+              aria-label="Permissions"
+              aria-haspopup="menu"
+              aria-expanded={permissionsOpen}
+              className={CONTEXT_BUTTON}
+              onClick={() => setPermissionsOpen((open) => !open)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  setPermissionsOpen((open) => !open);
+                }
+              }}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 rounded-full",
+                  fullAccess ? "bg-success" : "bg-warning",
+                )}
+              />
+              <span>{permissionLabel}</span>
+              <ChevronDown aria-hidden="true" className="size-3" />
+            </button>
+            {permissionsOpen ? (
+              <div className={CONTEXT_POPUP}>
+                <div role="menu" aria-label="Permissions">
+                  <div
+                    role="menuitemradio"
+                    aria-checked={!fullAccess}
+                    tabIndex={0}
+                    className={CONTEXT_OPTION}
+                    onClick={() => selectPermissions("supervised")}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
                         event.preventDefault();
-                        addManualPath();
-                      }}
-                    />
+                        selectPermissions("supervised");
+                      }
+                    }}
+                  >
+                    Supervised
                   </div>
-                  {pathError ? (
-                    <p role="alert" className="px-2 py-1 text-xs text-danger">
-                      {pathError}
-                    </p>
+                  <div
+                    role="menuitemradio"
+                    aria-checked={fullAccess}
+                    tabIndex={0}
+                    className={CONTEXT_OPTION}
+                    onClick={() => selectPermissions("full_access")}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        selectPermissions("full_access");
+                      }
+                    }}
+                  >
+                    Full access
+                  </div>
+                  {planSupported ? (
+                    <div
+                      role="menuitemcheckbox"
+                      aria-checked={plan}
+                      tabIndex={0}
+                      className={CONTEXT_OPTION}
+                      onClick={() => togglePlan()}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          togglePlan();
+                        }
+                      }}
+                    >
+                      Plan mode
+                    </div>
                   ) : null}
                 </div>
-              ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="ml-auto flex items-center gap-1">
+            <div className="flex items-center gap-1 text-xs text-muted-foreground">
+              {steerable ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={followUpBehavior === "queue"}
+                  title="Toggle between steering a running turn and queuing the message. Ctrl/Cmd+Enter inverts for one submission."
+                  onClick={() =>
+                    onFollowUpChange(
+                      followUpBehavior === "steer" ? "queue" : "steer",
+                    )
+                  }
+                >
+                  {followUpBehavior === "steer" ? "Steer" : "Queue"}
+                </Button>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled
+                  aria-pressed
+                  title="This agent cannot steer a running turn, so follow-ups are queued."
+                >
+                  Queue
+                </Button>
+              )}
             </div>
-          ) : null}
-          <Button
-            type="submit"
-            size="sm"
-            aria-label={submitLabel}
-            disabled={readOnly}
-            className="h-8 rounded-full px-3"
-          >
-            {submitLabel}
-          </Button>
+            <Button
+              type="submit"
+              size="sm"
+              aria-label={submitLabel}
+              disabled={readOnly}
+              className="size-8 shrink-0 rounded-full bg-foreground px-0 text-background hover:bg-foreground/90 active:bg-foreground/80"
+            >
+              <ArrowUp aria-hidden="true" className="size-4" />
+              <span className="sr-only">{submitLabel}</span>
+            </Button>
+          </div>
         </div>
+      </form>
+      <div className="flex items-center justify-between px-1 text-[0.65rem] text-muted-foreground">
+        <span>Enter to send · Shift+Enter for a new line</span>
+        {fileContextCount > 0 ? (
+          <span>{fileContextCount} files in context</span>
+        ) : null}
       </div>
-    </form>
+    </div>
   );
 }

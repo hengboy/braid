@@ -13,7 +13,7 @@ import type {
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { Folder, Pencil } from "lucide-react";
+import { Folder, PanelRight, Pencil } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -232,19 +232,38 @@ export function ThreadWorkspace({
         aria-label="Thread workspace"
         className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       >
+        {projectName ? (
+          <div className="flex items-center gap-1.5 border-b border-border px-4 py-2">
+            <Folder
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+            <span className="max-w-40 truncate text-xs text-muted-foreground">
+              {projectName}
+            </span>
+            <span aria-hidden="true" className="text-xs text-muted-foreground">
+              /
+            </span>
+            <span className="min-w-0 truncate text-sm font-semibold">
+              New thread
+            </span>
+          </div>
+        ) : null}
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
-          <span
-            role="img"
-            aria-label="Braid"
-            className="flex size-14 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-2xl font-semibold text-accent"
-          >
-            B
-          </span>
+          <img
+            src="/favicon.svg"
+            alt="Braid"
+            className="size-14 shrink-0 invert opacity-80"
+          />
           <p className="text-lg font-medium tracking-tight text-foreground">
             Hey, what should we build today?
           </p>
+          <p className="text-sm text-muted-foreground">
+            Pick a project, describe the task, and let the agents work.
+          </p>
           {onNewThread ? (
             <Button
+              variant="secondary"
               aria-label="Start a new thread"
               onClick={() => onNewThread()}
             >
@@ -316,20 +335,9 @@ export function ThreadWorkspace({
               <h1 className="min-w-0 truncate text-sm font-semibold">
                 {thread.title.trim() || "New thread"}
               </h1>
-              {onRenameThread ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label="Rename thread"
-                  onClick={() => setTitleDraft(thread.title)}
-                >
-                  <Pencil
-                    aria-hidden="true"
-                    className="size-3.5 min-[901px]:hidden"
-                  />
-                  <span className="hidden min-[901px]:inline">Rename</span>
-                </Button>
-              ) : null}
+              <span className="shrink-0 text-xs text-muted-foreground">
+                {THREAD_STATUS[thread.status]?.label ?? "Unknown"}
+              </span>
             </>
           ) : (
             <form
@@ -366,24 +374,27 @@ export function ThreadWorkspace({
               </Button>
             </form>
           )}
-          <ThreadStatusBadge status={thread.status} />
         </div>
-        <div className="ml-auto flex min-w-0 shrink-0 items-center gap-2 text-xs text-muted-foreground">
-          <span className="hidden min-w-0 items-center gap-1 sm:flex">
-            <span className="font-mono text-foreground/80">
-              {thread.provider}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className="max-w-36 truncate">{thread.model}</span>
-          </span>
+        <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
           <Button
             size="sm"
-            variant={reviewOpen ? "secondary" : "outline"}
+            variant="ghost"
+            aria-label="Review"
             aria-expanded={reviewOpen}
             onClick={onToggleReview}
           >
-            Review
+            <PanelRight aria-hidden="true" className="size-3.5" />
           </Button>
+          {titleDraft === null && onRenameThread ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label="Rename thread"
+              onClick={() => setTitleDraft(thread.title)}
+            >
+              <Pencil aria-hidden="true" className="size-3.5" />
+            </Button>
+          ) : null}
           {/* Holding the queue is offered once a stop is in flight. */}
           {activeTurn ? (
             stoppingTurnId === activeTurn.turn_id ? (
@@ -398,6 +409,7 @@ export function ThreadWorkspace({
               <Button
                 size="sm"
                 variant="danger"
+                className="h-6 px-2 text-[0.7rem]"
                 onClick={() => {
                   setStoppingTurnId(activeTurn.turn_id);
                   cancelCommand(false);
@@ -456,15 +468,16 @@ export function ThreadWorkspace({
       approvals.length === 0 &&
       (activities ?? []).length === 0 ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
-          <span
-            role="img"
-            aria-label="Braid"
-            className="flex size-12 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-xl font-semibold text-accent"
-          >
-            B
-          </span>
+          <img
+            src="/favicon.svg"
+            alt="Braid"
+            className="size-14 shrink-0 invert opacity-80"
+          />
           <p className="text-base font-medium tracking-tight text-foreground">
             Hey, what should we build today?
+          </p>
+          <p className="text-sm text-muted-foreground">
+            Pick a project, describe the task, and let the agents work.
           </p>
         </div>
       ) : (

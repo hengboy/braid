@@ -7,12 +7,12 @@
  * resolve to, and the foreground/muted pairs stay legible on every surface.
  */
 @theme {
-  --color-background: oklch(0.145 0.004 260);
-  --color-surface: oklch(0.185 0.005 260);
-  --color-surface-muted: oklch(0.225 0.006 260);
-  --color-surface-raised: oklch(0.245 0.007 260);
-  --color-border: oklch(0.3 0.008 260);
-  --color-border-strong: oklch(0.4 0.01 260);
+  --color-background: oklch(0.125 0.004 260);
+  --color-surface: oklch(0.165 0.005 260);
+  --color-surface-muted: oklch(0.205 0.006 260);
+  --color-surface-raised: oklch(0.225 0.007 260);
+  --color-border: oklch(0.285 0.008 260);
+  --color-border-strong: oklch(0.39 0.01 260);
   --color-foreground: oklch(0.95 0.003 260);
   --color-muted-foreground: oklch(0.72 0.008 260);
   --color-accent: oklch(0.7 0.12 255);

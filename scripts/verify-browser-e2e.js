@@ -1772,6 +1772,52 @@ async function waitForCheckbox(
   );
 }
 
+/** Opens the composer Permissions menu and returns the matching entry. */
+async function openPermissionEntry(page, label) {
+  await page
+    .getByRole("button", { name: /^permissions/i })
+    .first()
+    .click();
+  const role = label === "Plan mode" ? "menuitemcheckbox" : "menuitemradio";
+  return page.getByRole(role, { name: label, exact: true });
+}
+
+async function readPermission(page, label) {
+  const entry = await openPermissionEntry(page, label);
+  const checked = (await entry.getAttribute("aria-checked")) === "true";
+  await page.keyboard.press("Escape");
+  return checked;
+}
+
+async function setPermission(page, label, checked) {
+  const entry = await openPermissionEntry(page, label);
+  if (((await entry.getAttribute("aria-checked")) === "true") !== checked) {
+    await entry.click();
+  } else {
+    await page.keyboard.press("Escape");
+  }
+}
+
+async function waitForPermission(
+  page,
+  label,
+  checked,
+  timeout = DEFAULT_TIMEOUT,
+) {
+  await page.waitForFunction(
+    ({ label, wanted }) => {
+      const role = label === "Plan mode" ? "menuitemcheckbox" : "menuitemradio";
+      return Array.from(document.querySelectorAll(`[role="${role}"]`)).some(
+        (entry) =>
+          entry.textContent?.trim() === label &&
+          entry.getAttribute("aria-checked") === String(wanted),
+      );
+    },
+    { label, wanted: checked },
+    { timeout },
+  );
+}
+
 async function waitForBodyText(page, text, timeout = LONG_TIMEOUT) {
   await page.waitForFunction(
     (needle) => {
@@ -1930,10 +1976,10 @@ async function selectProject(page, name) {
   await page.getByRole("button", { name, exact: true }).click();
   await page.waitForFunction(
     (projectName) =>
-      Array.from(document.querySelectorAll("button")).some(
-        (button) =>
-          button.textContent?.trim() === projectName &&
-          button.getAttribute("aria-current") === "true",
+      Array.from(document.querySelectorAll("[data-project-id]")).some(
+        (row) =>
+          row.getAttribute("aria-label") === projectName &&
+          row.getAttribute("aria-current") === "true",
       ),
     name,
     { timeout: DEFAULT_TIMEOUT },
@@ -1945,17 +1991,14 @@ async function createThreadThroughUi(page, workspaceMode = "auto") {
   if ((await selector.count()) > 0) {
     await selector.selectOption(workspaceMode);
   }
-  await page
-    .locator('section[aria-label="Threads"]')
-    .getByRole("button", { name: "New Thread", exact: true })
-    .click();
+  await page.getByRole("button", { name: "New Thread", exact: true }).click();
   const textbox = page.getByRole("textbox", { name: "Message" });
   await textbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
   return textbox;
 }
 
 function threadButtons(page) {
-  return page.locator('section[aria-label="Threads"] ul li > button');
+  return page.locator("[data-thread-card] > button");
 }
 
 /** Reloads so workspace queries reflect a just-created worktree thread. */
@@ -2233,16 +2276,14 @@ async function runLegacyProfile({
     );
     const dotStates = await page.evaluate(() =>
       Array.from(
-        document.querySelectorAll(
-          'ul[aria-label="Providers"] li span[aria-hidden="true"]',
-        ),
+        document.querySelectorAll('[data-testid="host-readiness-dot"]'),
       ).map((dot) => window.getComputedStyle(dot).backgroundColor),
     );
-    check(dotStates.length > 0, "Expected provider readiness dots.");
+    check(dotStates.length > 0, "Expected a host readiness dot.");
     for (const background of dotStates) {
       check(
         isOpaqueColor(background),
-        `Transparent provider dot: ${background}`,
+        `Transparent readiness dot: ${background}`,
       );
     }
     await screenshot(page, screenshotDir, "02-ready");
@@ -2253,28 +2294,21 @@ async function runLegacyProfile({
     await createProjectThroughUi(page, "E2E Project", initialProjectRoot);
     const modeCheckbox = page.getByLabel("Workspace mode");
     await modeCheckbox.selectOption("main");
-    await page
-      .locator('section[aria-label="Threads"]')
-      .getByRole("button", { name: "New Thread", exact: true })
-      .click();
+    await page.getByRole("button", { name: "New Thread", exact: true }).click();
     const firstTextbox = page.getByRole("textbox", { name: "Message" });
     await firstTextbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
 
-    const planMode = page.getByRole("checkbox", { name: "Plan mode" });
-    const fullAccess = page.getByRole("checkbox", { name: "Full access" });
-    await planMode.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    await fullAccess.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    const planBefore = await planMode.isChecked();
-    await planMode.click();
-    await waitForCheckbox(page, "Plan mode", !planBefore);
-    await planMode.click();
-    await waitForCheckbox(page, "Plan mode", planBefore);
-    const fullBefore = await fullAccess.isChecked();
-    await fullAccess.click();
-    await waitForCheckbox(page, "Full access", !fullBefore);
-    await waitForCheckbox(page, "Plan mode", planBefore);
-    await fullAccess.click();
-    await waitForCheckbox(page, "Full access", fullBefore);
+    const planBefore = await readPermission(page, "Plan mode");
+    await setPermission(page, "Plan mode", !planBefore);
+    await waitForPermission(page, "Plan mode", !planBefore);
+    await setPermission(page, "Plan mode", planBefore);
+    await waitForPermission(page, "Plan mode", planBefore);
+    const fullBefore = await readPermission(page, "Full access");
+    await setPermission(page, "Full access", !fullBefore);
+    await waitForPermission(page, "Full access", !fullBefore);
+    await waitForPermission(page, "Plan mode", planBefore);
+    await setPermission(page, "Full access", fullBefore);
+    await waitForPermission(page, "Full access", fullBefore);
 
     setCodexMode("approval");
     const beforeApprovalHello = await helloCount(page);
@@ -2362,9 +2396,9 @@ async function runLegacyProfile({
 
     // Two untitled worktree threads created in one browser task.
     await page.evaluate(() => {
-      const button = Array.from(
-        document.querySelectorAll('section[aria-label="Threads"] button'),
-      ).find((candidate) => candidate.textContent?.trim() === "New Thread");
+      const button = Array.from(document.querySelectorAll("button")).find(
+        (candidate) => candidate.textContent?.trim() === "New Thread",
+      );
       if (!button) throw new Error("New Thread button missing");
       button.click();
       button.click();
@@ -2372,9 +2406,7 @@ async function runLegacyProfile({
     await page.waitForFunction(
       () =>
         Array.from(
-          document.querySelectorAll(
-            'section[aria-label="Threads"] ul li > button',
-          ),
+          document.querySelectorAll("[data-thread-card] > button"),
         ).filter((button) => button.textContent?.trim() === "New thread")
           .length >= 2,
       { timeout: LONG_TIMEOUT },
@@ -3292,10 +3324,7 @@ async function runLegacyProfile({
     await selectThread(page, 0);
     // A second thread bound to the same (main) workspace via the public create surface.
     await page.getByLabel("Workspace mode").selectOption("main");
-    await page
-      .locator('section[aria-label="Threads"]')
-      .getByRole("button", { name: "New Thread", exact: true })
-      .click();
+    await page.getByRole("button", { name: "New Thread", exact: true }).click();
     await page.getByRole("textbox", { name: "Message" }).waitFor({
       state: "visible",
       timeout: LONG_TIMEOUT,

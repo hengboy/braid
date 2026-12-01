@@ -610,9 +610,8 @@ describe("review workbench, queue and attachments", () => {
     expect(screen.getByRole("complementary", { name: /projects/i })).toBe(
       sidebar,
     );
-    expect(
-      within(sidebar).getByRole("region", { name: /threads/i }),
-    ).toBeInTheDocument();
+    expect(sidebar.querySelectorAll("[data-thread-card]")).toHaveLength(1);
+    expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /review/i }));
     await user.click(await screen.findByRole("tab", { name: /diff/i }));
@@ -1301,7 +1300,9 @@ describe("review workbench, queue and attachments", () => {
     client.http.getDiff.mockResolvedValue(diffPage(null));
 
     renderApp(client);
-    const composer = await screen.findByPlaceholderText("Message the agent");
+    const composer = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
     const insert = async (pattern: RegExp) => {
       await user.click(screen.getByRole("button", { name: /add context/i }));
       const option = (await screen.findAllByRole("option")).find((candidate) =>
@@ -1332,7 +1333,9 @@ describe("review workbench, queue and attachments", () => {
     client.http.getDiff.mockResolvedValue(diffPage(null));
 
     const mounted = renderApp(client);
-    await screen.findByPlaceholderText("Message the agent");
+    await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
     await user.click(
       await screen.findByRole("button", { name: /add context/i }),
     );
@@ -1354,8 +1357,11 @@ describe("review workbench, queue and attachments", () => {
     await user.type(pathInput, "src/custom.ts");
     fireEvent.keyDown(pathInput, { key: "Enter" });
     expect(
-      (screen.getByPlaceholderText("Message the agent") as HTMLTextAreaElement)
-        .value,
+      (
+        screen.getByPlaceholderText(
+          "Ask anything, @ to mention, / for actions",
+        ) as HTMLTextAreaElement
+      ).value,
     ).toContain("[src/custom.ts](braid-ctx://v1/file/src/custom.ts)");
 
     mounted.unmount();
@@ -1491,6 +1497,9 @@ describe("review workbench, queue and attachments", () => {
       />,
     );
 
+    expect(
+      screen.getByRole("button", { name: /^project$/i }),
+    ).toHaveTextContent("braid");
     await chooseContextOption(user, /^host$/i, /peer/i);
     expect(onSelectHost).toHaveBeenCalledWith("peer");
     await chooseContextOption(user, /^project$/i, /other/i);
@@ -1538,7 +1547,13 @@ describe("review workbench, queue and attachments", () => {
         onSubmit={onSubmit}
       />,
     );
-    const composer = screen.getByPlaceholderText("Message the agent");
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    expect(screen.getByText(/enter to send/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/shift\+enter for a new line/i),
+    ).toBeInTheDocument();
     await user.type(composer, "first line{Shift>}{Enter}{/Shift}second line");
     expect(composer).toHaveValue("first line\nsecond line");
     expect(onSubmit).not.toHaveBeenCalled();
@@ -1563,7 +1578,9 @@ describe("review workbench, queue and attachments", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    const composer = screen.getByPlaceholderText("Message the agent");
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
     fireEvent.keyDown(composer, { key: "Enter" });
     expect(onSubmit).not.toHaveBeenCalled();
   });
