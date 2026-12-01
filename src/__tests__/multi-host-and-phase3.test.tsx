@@ -1182,28 +1182,27 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
       />,
     );
 
-    // One card element per thread carries the title and its badges.
-    const card = document.querySelector("[data-thread-card]");
+    // One card element per thread carries only its title in the sidebar.
+    const card = document.querySelector(
+      "[data-thread-card]",
+    ) as HTMLElement | null;
     expect(card).not.toBeNull();
     expect(card).toHaveTextContent("Original thread");
     expect(document.querySelectorAll("[data-thread-card]")).toHaveLength(1);
     expect(document.querySelector('[data-project-id="proj-1"]')).not.toBeNull();
 
-    expect(screen.getByText("#7")).toBeInTheDocument();
-    expect(screen.getByText("#6")).toBeInTheDocument();
-    expect(screen.getAllByText(/open/i).length).toBeGreaterThan(0);
-    expect(screen.getByRole("link", { name: /#7/ })).toHaveAttribute(
-      "href",
-      "https://github.com/org/repo/pull/7",
-    );
-    expect(screen.getByRole("link", { name: /#6/ })).toHaveAttribute(
-      "href",
-      "https://github.com/org/repo/pull/6",
-    );
-    expect(document.body.textContent).toMatch(/stack\s*(order\s*)?2/i);
-    expect(document.body.textContent).toMatch(/stack\s*(order\s*)?1/i);
-    fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
-    expect(onRefreshPullRequests).toHaveBeenCalledWith("thread-1");
+    // The sidebar card carries no stack links, stack orders or refresh control.
+    expect(within(card!).queryByText("#7")).not.toBeInTheDocument();
+    expect(within(card!).queryByText("#6")).not.toBeInTheDocument();
+    expect(
+      within(card!).queryByRole("link", { name: /#7/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(card!).queryByRole("link", { name: /#6/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(card!).queryByRole("button", { name: /refresh/i }),
+    ).not.toBeInTheDocument();
     list.unmount();
 
     render(
@@ -1227,10 +1226,19 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
 
     expect(screen.getByText("#7")).toBeInTheDocument();
     expect(screen.getByText("#6")).toBeInTheDocument();
+    expect(screen.getAllByText(/open/i).length).toBeGreaterThan(0);
     expect(screen.getByRole("link", { name: /#7/ })).toHaveAttribute(
       "href",
       "https://github.com/org/repo/pull/7",
     );
+    expect(screen.getByRole("link", { name: /#6/ })).toHaveAttribute(
+      "href",
+      "https://github.com/org/repo/pull/6",
+    );
+    expect(document.body.textContent).toMatch(/stack\s*(order\s*)?2/i);
+    expect(document.body.textContent).toMatch(/stack\s*(order\s*)?1/i);
+    fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
+    expect(onRefreshPullRequests).toHaveBeenCalledWith("thread-1");
 
     fireEvent.click(screen.getByRole("button", { name: /rename/i }));
     const input = screen.getByRole("textbox", { name: /title/i });
@@ -1566,6 +1574,35 @@ describe("real App workbench wiring", () => {
     );
     expect(h.selectHost).toHaveBeenCalledWith("remote-1");
 
+    const pane = screen.getByRole("region", { name: "Thread workspace" });
+    expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
+  });
+
+  it("approval_inbox_jump_expands_a_collapsed_target_project", async () => {
+    const h = createWiredHarness("thread-2");
+    renderWiredApp(h);
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const braidRow = within(sidebar).getByRole("button", { name: "braid" });
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(braidRow);
+    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(
+      within(sidebar).queryByText("Approval thread"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole("button", { name: /approvals/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /jump approval-jump/i }),
+    );
+
+    expect(
+      await within(sidebar).findByText("Approval thread"),
+    ).toBeInTheDocument();
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
     const pane = screen.getByRole("region", { name: "Thread workspace" });
     expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
   });

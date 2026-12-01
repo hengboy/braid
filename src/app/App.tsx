@@ -439,6 +439,23 @@ export function App({ client, manager }: AppProps) {
   );
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
+  const [collapsedProjectIds, setCollapsedProjectIds] = useState<
+    Record<string, boolean>
+  >({});
+
+  /** Expands a project group so a target conversation becomes visible. */
+  const revealProject = (projectId: string) => {
+    setCollapsedProjectIds((current) =>
+      current[projectId] ? { ...current, [projectId]: false } : current,
+    );
+  };
+
+  const toggleProjectCollapsed = (projectId: string, collapsed: boolean) => {
+    setCollapsedProjectIds((current) => ({
+      ...current,
+      [projectId]: collapsed,
+    }));
+  };
 
   // A narrow viewport turns the sidebar into an overlay instead of a pane. The
   // media query is observed so a resize across the breakpoint re-lays out the
@@ -534,11 +551,20 @@ export function App({ client, manager }: AppProps) {
   const projectThreads = selectedProjectId
     ? (threadsByProject[selectedProjectId] ?? [])
     : [];
+  // With no explicit selection the newest activity wins, so the pane and the
+  // sidebar's newest-first order agree.
+  const newestProjectThread = projectThreads.reduce<Thread | null>(
+    (newest, thread) =>
+      newest === null || thread.updated_at > newest.updated_at
+        ? thread
+        : newest,
+    null,
+  );
   const selectedThreadId =
     explicitThreadId &&
     projectThreads.some((thread) => thread.thread_id === explicitThreadId)
       ? explicitThreadId
-      : (projectThreads[0]?.thread_id ?? null);
+      : (newestProjectThread?.thread_id ?? null);
   const selectedThread = useMemo(
     () =>
       projectThreads.find((thread) => thread.thread_id === selectedThreadId),
@@ -818,6 +844,7 @@ export function App({ client, manager }: AppProps) {
     }
     setExplicitProjectId(target.project_id);
     setExplicitThreadId(target.thread_id);
+    revealProject(target.project_id);
     if (pendingJump.tab) {
       client.store.setPreferences({
         drawer: { open: true, tab: pendingJump.tab },
@@ -962,6 +989,7 @@ export function App({ client, manager }: AppProps) {
     if (!selectedProjectId) {
       return;
     }
+    revealProject(selectedProjectId);
     const provider =
       descriptor?.available_providers.find(
         (candidate) => candidate.health.status === "ready",
@@ -1136,14 +1164,6 @@ export function App({ client, manager }: AppProps) {
     client,
   ]);
 
-  const queuedCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const [threadId, turns] of Object.entries(host?.queuedTurns ?? {})) {
-      counts[threadId] = turns.length;
-    }
-    return counts;
-  }, [host?.queuedTurns]);
-
   const pair = async (pairingCode: string) => {
     const response = await client.http.pair({
       pairing_code: pairingCode,
@@ -1188,6 +1208,7 @@ export function App({ client, manager }: AppProps) {
     setApprovalsOpen(false);
     setSettingsOpen(false);
     setHostDialog(null);
+    revealProject(projectId);
     setExplicitProjectId(projectId);
     setExplicitThreadId(threadId);
     const known = threads.some(
@@ -1299,6 +1320,7 @@ export function App({ client, manager }: AppProps) {
     }
     const known = jumpThread(target, threads);
     if (known) {
+      revealProject(known.project_id);
       setExplicitProjectId(known.project_id);
       setExplicitThreadId(known.thread_id);
       if (target.tab) {
@@ -1492,13 +1514,15 @@ export function App({ client, manager }: AppProps) {
           selectedThreadId={selectedThreadId}
           threadsByProject={threadsByProject}
           onSelectProject={setExplicitProjectId}
-          onSelectThread={setExplicitThreadId}
+          onSelectThread={(threadId, projectId) => {
+            revealProject(projectId);
+            setExplicitProjectId(projectId);
+            setExplicitThreadId(threadId);
+          }}
+          collapsedProjectIds={collapsedProjectIds}
+          onToggleProjectCollapsed={toggleProjectCollapsed}
           onCreateProject={createProject}
           onToggleAutoWorktree={toggleAutoWorktree}
-          queuedCounts={queuedCounts}
-          workspaces={knownWorkspaces}
-          pullRequestsByThread={pullRequestsByThread}
-          onRefreshPullRequests={refreshPullRequests}
           mode={platformMode}
           hostKind={descriptor?.kind}
           capabilities={descriptor?.capabilities}

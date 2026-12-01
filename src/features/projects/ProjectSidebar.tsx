@@ -3,9 +3,7 @@ import type {
   HostCapabilities,
   HostKind,
   Project,
-  PullRequestRecord,
   Thread,
-  Workspace,
 } from "@braid/protocol-ts";
 import { Plus } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
@@ -38,15 +36,12 @@ export type ProjectSidebarProps = {
   threads?: Thread[];
   selectedProjectId: string | null;
   selectedThreadId?: string | null;
-  onSelectThread?: (threadId: string) => void;
+  onSelectThread?: (threadId: string, projectId: string) => void;
   onNewThread?: (mode: "auto" | "worktree" | "main") => void;
-  /** Queued turn count per thread id. */
-  queuedCounts?: Record<string, number>;
-  /** Workspaces of the selected project, used for branch badges. */
-  workspaces?: Workspace[];
-  /** Known pull request stacks per thread id. */
-  pullRequestsByThread?: Record<string, PullRequestRecord[]>;
-  onRefreshPullRequests?: (threadId: string) => void;
+  /** Collapsed project ids; an absent id renders expanded. */
+  collapsedProjectIds?: Record<string, boolean>;
+  /** Persists one project's collapsed state. */
+  onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
 };
 
 /** Human-readable text for a rejected project registration. */
@@ -60,9 +55,10 @@ function projectErrorText(error: unknown): string {
 }
 
 /**
- * Sidebar navigation: grouped projects with their threads, followed by the
- * pinned Add project row and its collapsible registration form. The form is
- * open while the host has no projects and collapses once a project exists.
+ * Sidebar navigation: the PROJECTS header with its icon add control, the
+ * collapsible registration form directly below it, then the grouped projects.
+ * The form is open while the host has no projects and collapses once a project
+ * exists.
  */
 export function ProjectSidebar({
   projects,
@@ -80,10 +76,8 @@ export function ProjectSidebar({
   selectedThreadId,
   onSelectThread,
   onNewThread,
-  queuedCounts,
-  workspaces,
-  pullRequestsByThread,
-  onRefreshPullRequests,
+  collapsedProjectIds,
+  onToggleProjectCollapsed,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
@@ -92,6 +86,13 @@ export function ProjectSidebar({
   const [browsing, setBrowsing] = useState(false);
   const hasProjects = projects.length > 0;
   const [formOpen, setFormOpen] = useState(!hasProjects);
+  const [formTouched, setFormTouched] = useState(false);
+  const formVisible =
+    formOpen &&
+    (formTouched ||
+      !hasProjects ||
+      name.trim() !== "" ||
+      rootPath.trim() !== "");
 
   // The list landing collapses an untouched form, while a draft typed during
   // the initial load keeps it open. An explicit toggle is left untouched.
@@ -163,6 +164,80 @@ export function ProjectSidebar({
       aria-label="Projects"
       className="flex h-full min-h-0 w-full flex-col gap-2 px-3 py-3"
     >
+      <div className="flex shrink-0 items-center justify-between gap-2 px-2">
+        <h2 className="text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+          Projects
+        </h2>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="size-6 shrink-0 p-0"
+          aria-label="Add project"
+          title="Add project"
+          aria-expanded={formVisible}
+          aria-controls="add-project-form"
+          onClick={() => {
+            setFormOpen(!formVisible);
+            setFormTouched(true);
+          }}
+        >
+          <Plus aria-hidden="true" className="size-3.5" />
+        </Button>
+      </div>
+
+      {formVisible ? (
+        <form
+          id="add-project-form"
+          className="flex shrink-0 flex-col gap-2 rounded-md border border-border bg-surface-raised/60 p-2"
+          onSubmit={(event) => void submit(event)}
+        >
+          <label
+            className="text-xs text-muted-foreground"
+            htmlFor="project-name"
+          >
+            Project name
+          </label>
+          <Input
+            id="project-name"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            autoComplete="off"
+          />
+          <label className="text-xs text-muted-foreground" htmlFor="root-path">
+            Root path
+          </label>
+          <div className="flex gap-1">
+            <Input
+              id="root-path"
+              value={rootPath}
+              onChange={(event) => setRootPath(event.target.value)}
+              placeholder="/path/to/project"
+              autoComplete="off"
+            />
+            {remoteBrowsing || nativeBrowsing ? (
+              <Button variant="outline" onClick={() => void browse()}>
+                Browse
+              </Button>
+            ) : null}
+          </div>
+          {browsing && remoteFs ? (
+            <RemoteDirectoryBrowser
+              http={remoteFs}
+              onSelect={selectRemotePath}
+              onClose={() => setBrowsing(false)}
+            />
+          ) : null}
+          <Button type="submit" disabled={busy}>
+            Create Project
+          </Button>
+          {error ? (
+            <p className="text-xs text-danger" role="alert">
+              {error}
+            </p>
+          ) : null}
+        </form>
+      ) : null}
+
       <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
         <ThreadListColumn
           projects={projects}
@@ -174,80 +249,10 @@ export function ProjectSidebar({
           onSelectThread={onSelectThread}
           onNewThread={onNewThread}
           onToggleAutoWorktree={onToggleAutoWorktree}
-          queuedCounts={queuedCounts}
-          workspaces={workspaces}
-          pullRequestsByThread={pullRequestsByThread}
-          onRefreshPullRequests={onRefreshPullRequests}
+          collapsedProjectIds={collapsedProjectIds}
+          onToggleProjectCollapsed={onToggleProjectCollapsed}
+          hideHeading
         />
-      </div>
-
-      <div className="flex shrink-0 flex-col gap-2">
-        {formOpen ? (
-          <form
-            id="add-project-form"
-            className="flex flex-col gap-2 rounded-md border border-border bg-surface-raised/60 p-2"
-            onSubmit={(event) => void submit(event)}
-          >
-            <label
-              className="text-xs text-muted-foreground"
-              htmlFor="project-name"
-            >
-              Project name
-            </label>
-            <Input
-              id="project-name"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              autoComplete="off"
-            />
-            <label
-              className="text-xs text-muted-foreground"
-              htmlFor="root-path"
-            >
-              Root path
-            </label>
-            <div className="flex gap-1">
-              <Input
-                id="root-path"
-                value={rootPath}
-                onChange={(event) => setRootPath(event.target.value)}
-                placeholder="/path/to/project"
-                autoComplete="off"
-              />
-              {remoteBrowsing || nativeBrowsing ? (
-                <Button variant="outline" onClick={() => void browse()}>
-                  Browse
-                </Button>
-              ) : null}
-            </div>
-            {browsing && remoteFs ? (
-              <RemoteDirectoryBrowser
-                http={remoteFs}
-                onSelect={selectRemotePath}
-                onClose={() => setBrowsing(false)}
-              />
-            ) : null}
-            <Button type="submit" disabled={busy}>
-              Create Project
-            </Button>
-            {error ? (
-              <p className="text-xs text-danger" role="alert">
-                {error}
-              </p>
-            ) : null}
-          </form>
-        ) : null}
-        <Button
-          size="sm"
-          variant="ghost"
-          className="w-full justify-start"
-          aria-expanded={formOpen}
-          aria-controls="add-project-form"
-          onClick={() => setFormOpen((open) => !open)}
-        >
-          <Plus aria-hidden="true" className="size-3.5" />
-          Add project
-        </Button>
       </div>
     </section>
   );

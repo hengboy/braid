@@ -14,6 +14,7 @@ import type {
   PromoteToSteerResult,
   ProviderSummary,
   PtySessionInfo,
+  PullRequestRecord,
   QueueReorderResult,
   QuickActionRunResult,
   QuickActionsResponse,
@@ -693,6 +694,44 @@ function checkedCurrentBranch(): HTMLElement | null {
   );
 }
 
+describe("relative activity labels", () => {
+  it("formats every boundary bucket with local-time dates", async () => {
+    // A dynamic import keeps this module loadable while the helper is still
+    // missing; an absent named export becomes the intended assertion failure.
+    const { formatRelativeActivity } = (await import(
+      "../features/thread/ThreadListColumn"
+    )) as unknown as {
+      formatRelativeActivity: (updatedAt: number, nowMs: number) => string;
+    };
+    expect(typeof formatRelativeActivity).toBe("function");
+
+    const now = new Date(2026, 0, 15, 12, 0, 0).getTime();
+    const at = (
+      year: number,
+      month: number,
+      day: number,
+      hour = 12,
+      minute = 0,
+    ) => new Date(year, month, day, hour, minute, 0).getTime();
+
+    expect(formatRelativeActivity(0, now)).toBe("");
+    expect(formatRelativeActivity(-1, now)).toBe("");
+    expect(formatRelativeActivity(now + 30_000, now)).toBe("now");
+    expect(formatRelativeActivity(now - 59_999, now)).toBe("now");
+    expect(formatRelativeActivity(now - 60_000, now)).toBe("1m");
+    expect(formatRelativeActivity(now - 5 * 60_000, now)).toBe("5m");
+    expect(formatRelativeActivity(now - 3 * 3_600_000, now)).toBe("3h");
+    expect(formatRelativeActivity(now - 2 * 86_400_000, now)).toBe("2d");
+    expect(formatRelativeActivity(now - 6 * 86_400_000, now)).toBe("6d");
+    expect(formatRelativeActivity(at(2026, 0, 5), at(2026, 0, 15))).toBe(
+      "Jan 5",
+    );
+    expect(formatRelativeActivity(at(2025, 11, 31), at(2026, 0, 15))).toBe(
+      "Dec 31, 2025",
+    );
+  });
+});
+
 describe("Braid workbench app flow", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -759,15 +798,23 @@ describe("Braid workbench app flow", () => {
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
 
-    await user.click(
-      within(sidebar).getByRole("button", { name: /^other\b/i }),
-    );
+    const otherRow = within(sidebar).getByRole("button", {
+      name: /^other\b/i,
+    });
+    // Every project starts expanded: the first press collapses the row and the
+    // second expands it and selects the project.
+    await user.click(otherRow);
+    expect(otherRow).toHaveAttribute("aria-expanded", "false");
+    await user.click(otherRow);
+    expect(otherRow).toHaveAttribute("aria-expanded", "true");
+    expect(otherRow).toHaveAttribute("aria-current", "true");
     expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        within(sidebar).queryByText("Alpha thread"),
-      ).not.toBeInTheDocument(),
-    );
+    expect(within(sidebar).getByText("Alpha thread")).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("region", { name: /thread workspace/i }),
+      ).getByText("Beta thread"),
+    ).toBeInTheDocument();
   });
 
   it("groups threads under projects with one card per thread", async () => {
@@ -819,46 +866,338 @@ describe("Braid workbench app flow", () => {
       }),
     ).toBeInTheDocument();
 
-    // Only the selected project contributes thread cards.
+    // Every project starts expanded, so both groups contribute cards.
     let cards = sidebar.querySelectorAll("[data-thread-card]");
-    expect(cards).toHaveLength(2);
-    expect(cards[0]).toHaveAttribute("aria-label", "Alpha one");
-    expect(cards[1]).toHaveAttribute("aria-label", "Alpha two");
-    expect(within(sidebar).queryByText("Beta one")).not.toBeInTheDocument();
+    expect(cards).toHaveLength(3);
+    expect([...cards].map((card) => card.getAttribute("aria-label"))).toEqual([
+      "Alpha one",
+      "Alpha two",
+      "Beta one",
+    ]);
 
-    // One card element holds the title and all of its tag badges.
-    const selectedCard = cards[0] as HTMLElement;
-    expect(selectedCard).toHaveAttribute("aria-current", "true");
-    expect(selectedCard).toHaveTextContent("Alpha one");
-    expect(selectedCard).toHaveTextContent("Idle");
-    expect(selectedCard).toHaveTextContent("braid/review");
-
-    // Selecting the other project swaps the visible cards.
-    await user.click(otherRow);
-    await waitFor(() => {
-      cards = sidebar.querySelectorAll("[data-thread-card]");
-      expect(cards).toHaveLength(1);
-    });
+    // Collapsing the selected project hides only its cards and keeps selection.
+    await user.click(braidRow);
+    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    cards = sidebar.querySelectorAll("[data-thread-card]");
+    expect(cards).toHaveLength(1);
     expect(cards[0]).toHaveAttribute("aria-label", "Beta one");
     expect(within(sidebar).queryByText("Alpha one")).not.toBeInTheDocument();
-    expect(otherRow).toHaveAttribute("aria-current", "true");
 
-    // Bottom actions precede the host footer trigger in DOM order.
-    const addProject = within(sidebar).getByRole("button", {
-      name: /add project/i,
-    });
+    // Expanding it again restores its cards without changing the selection.
+    await user.click(braidRow);
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(within(sidebar).getByText("Alpha one")).toBeInTheDocument();
+    expect(within(sidebar).getByText("Beta one")).toBeInTheDocument();
+
+    // Settings precedes the host footer in DOM order.
     const settings = within(sidebar).getByRole("button", { name: /settings/i });
     const hostTrigger = within(sidebar).getByRole("button", {
       name: /switch host:/i,
     });
     expect(
-      addProject.compareDocumentPosition(settings) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(
       settings.compareDocumentPosition(hostTrigger) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+
+  it("lets one project collapse without changing selection and expands on a second click", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const other: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project(), other]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1"
+        ? [thread({ thread_id: "thread-a", title: "Alpha" })]
+        : [
+            thread({
+              thread_id: "thread-b",
+              project_id: "proj-2",
+              title: "Beta",
+            }),
+          ],
+    );
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const braidRow = await within(sidebar).findByRole("button", {
+      name: "braid",
+    });
+    const otherRow = await within(sidebar).findByRole("button", {
+      name: "other",
+    });
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    expect(otherRow).toHaveAttribute("aria-expanded", "true");
+    expect(within(sidebar).getByText("Alpha")).toBeInTheDocument();
+    expect(within(sidebar).getByText("Beta")).toBeInTheDocument();
+
+    // Collapsing the selected row hides only its cards; braid stays selected.
+    await user.click(braidRow);
+    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(within(sidebar).queryByText("Alpha")).not.toBeInTheDocument();
+    expect(within(sidebar).getByText("Beta")).toBeInTheDocument();
+
+    // Collapsing an unselected expanded row also leaves selection untouched.
+    await user.click(otherRow);
+    expect(otherRow).toHaveAttribute("aria-expanded", "false");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(within(sidebar).queryByText("Beta")).not.toBeInTheDocument();
+
+    // A collapsed row expands and selects when activated.
+    await user.click(otherRow);
+    expect(otherRow).toHaveAttribute("aria-expanded", "true");
+    expect(otherRow).toHaveAttribute("aria-current", "true");
+    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(within(sidebar).getByText("Beta")).toBeInTheDocument();
+  });
+
+  it("selects both project and conversation from a card in another project", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const other: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project(), other]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1"
+        ? [thread({ thread_id: "thread-a", title: "Alpha" })]
+        : [
+            thread({
+              thread_id: "thread-b",
+              project_id: "proj-2",
+              title: "Beta",
+            }),
+          ],
+    );
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const otherRow = await within(sidebar).findByRole("button", {
+      name: "other",
+    });
+    const betaCard = within(sidebar)
+      .getByText("Beta")
+      .closest("[data-thread-card]") as HTMLElement | null;
+    expect(betaCard).not.toBeNull();
+    const betaButton = within(betaCard!).getByRole("button", { name: "Beta" });
+    expect(betaButton).toHaveAttribute("aria-label", "Beta");
+
+    await user.click(betaButton);
+
+    expect(otherRow).toHaveAttribute("aria-current", "true");
+    expect(betaCard).toHaveAttribute("aria-current", "true");
+    const pane = screen.getByRole("region", { name: /thread workspace/i });
+    expect(within(pane).getByText("Beta")).toBeInTheDocument();
+  });
+
+  it("renders only the title and activity time even on a decorated conversation", async () => {
+    const client = createFakeClient();
+    const decorated = thread({
+      thread_id: "thread-decorated",
+      title: "Decorated",
+      status: "working",
+      queue_held: true,
+      updated_at: Date.now(),
+    });
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([decorated]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({ branch_name: "braid/decorated", status: "cleaned" }),
+    ]);
+    seedThread(client, decorated, {
+      queued: [turn({ turn_id: "turn-queued", thread_id: "thread-decorated" })],
+    });
+    client.store.applyEvent(client.hostId, {
+      seq: 2,
+      stream_id: "thread-decorated",
+      event: {
+        type: "pull_requests_updated",
+        thread_id: "thread-decorated",
+        pull_requests: [
+          {
+            number: 7,
+            title: "Decorated stack",
+            state: "open",
+            head_branch: "feat/a",
+            base_branch: "main",
+            stack_order: 1,
+            url: "https://github.com/org/repo/pull/7",
+          } satisfies PullRequestRecord,
+        ],
+      },
+    });
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const card = within(sidebar)
+      .getByText("Decorated")
+      .closest("[data-thread-card]") as HTMLElement | null;
+    expect(card).not.toBeNull();
+    expect(
+      within(card!).getByRole("button", { name: "Decorated" }),
+    ).toHaveAttribute("aria-label", "Decorated");
+    expect(card).toHaveTextContent("now");
+    expect(card!.textContent).not.toMatch(
+      /working|queue held|queued|braid\/decorated|cleaned|#7|refresh/i,
+    );
+  });
+
+  it("renders conversations newest first and selects the newest by default", async () => {
+    const oldest = thread({
+      thread_id: "thread-old",
+      title: "Oldest",
+      updated_at: 100,
+    });
+    const middle = thread({
+      thread_id: "thread-middle",
+      title: "Middle",
+      updated_at: 200,
+    });
+    const newest = thread({
+      thread_id: "thread-newest",
+      title: "Newest",
+      updated_at: 300,
+    });
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([oldest, middle, newest]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const cards = sidebar.querySelectorAll("[data-thread-card]");
+    expect([...cards].map((card) => card.getAttribute("aria-label"))).toEqual([
+      "Newest",
+      "Middle",
+      "Oldest",
+    ]);
+    expect(cards[0]).toHaveAttribute("aria-current", "true");
+
+    const pane = screen.getByRole("region", { name: /thread workspace/i });
+    expect(within(pane).getByText("Newest")).toBeInTheDocument();
+  });
+
+  it("expands a collapsed selected project before showing a New Thread card", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-existing", title: "Existing" }),
+    ]);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const braidRow = await within(sidebar).findByRole("button", {
+      name: "braid",
+    });
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    await user.click(braidRow);
+    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(within(sidebar).queryByText("Existing")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+
+    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(
+      await within(sidebar).findByText("Auth refactor"),
+    ).toBeInTheDocument();
+    expect(within(sidebar).getByText("Existing")).toBeInTheDocument();
+  });
+
+  it("places the add-project icon in the PROJECTS header with its form below", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const heading = within(sidebar).getByRole("heading", { name: "Projects" });
+    const headerRow = heading.parentElement as HTMLElement;
+    const addButton = within(headerRow).getByRole("button", {
+      name: "Add project",
+    });
+    expect(addButton).toHaveAttribute("aria-controls", "add-project-form");
+    // The form starts open until the project list resolves, so wait for the
+    // hydrated closed state instead of asserting synchronously.
+    await waitFor(() => {
+      expect(addButton).toHaveAttribute("aria-expanded", "false");
+      expect(document.getElementById("add-project-form")).toBeNull();
+    });
+    expect(
+      within(sidebar).queryByLabelText("Project name"),
+    ).not.toBeInTheDocument();
+
+    await user.click(addButton);
+    const form = document.getElementById("add-project-form");
+    expect(form).not.toBeNull();
+    expect(form!.parentElement).toBe(headerRow.parentElement);
+    expect(form!.previousElementSibling).toBe(headerRow);
+    expect(addButton).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(sidebar).getAllByRole("button", { name: /add project/i }),
+    ).toEqual([addButton]);
+  });
+
+  it("advances the relative label on the 60-second tick", async () => {
+    const startMs = new Date(2026, 0, 15, 12, 0, 0).getTime();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(startMs);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const client = createFakeClient();
+      client.store.setHostDescriptor(client.hostId, hostDescriptor());
+      client.http.listProjects.mockResolvedValue([project()]);
+      client.http.listThreads.mockResolvedValue([
+        thread({ updated_at: startMs }),
+      ]);
+
+      renderApp(client);
+      const sidebar = await screen.findByRole("complementary", {
+        name: /projects/i,
+      });
+      const card = (await within(sidebar).findByText("Auth refactor")).closest(
+        "[data-thread-card]",
+      ) as HTMLElement | null;
+      expect(card).not.toBeNull();
+      expect(within(card!).getByText("now")).toBeInTheDocument();
+
+      act(() => {
+        nowSpy.mockReturnValue(startMs + 60_000);
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(within(card!).getByText("1m")).toBeInTheDocument();
+      expect(within(card!).queryByText("now")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+      nowSpy.mockRestore();
+    }
   });
 
   it("sidebar toggle hides and restores navigation", async () => {
@@ -892,6 +1231,7 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
+    expect(await screen.findByLabelText("Project name")).toBeInTheDocument();
     await user.type(screen.getByLabelText("Project name"), "braid");
     await user.type(screen.getByLabelText("Root path"), "/work/braid");
     await user.click(screen.getByRole("button", { name: "Create Project" }));
@@ -903,6 +1243,7 @@ describe("Braid workbench app flow", () => {
         default_branch: "main",
       }),
     );
+    expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
 
     await user.click(await screen.findByRole("button", { name: "New Thread" }));
     await waitFor(() =>
@@ -1200,23 +1541,34 @@ describe("Braid workbench app flow", () => {
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
 
+    const projectContext = (): string => {
+      const control =
+        screen.queryByRole("combobox", { name: /^project$/i }) ??
+        screen.queryByRole("button", { name: /^project$/i }) ??
+        screen.queryByLabelText(/^project$/i);
+      if (!control) throw new Error("composer Project control is missing");
+      return control instanceof HTMLSelectElement
+        ? (control.selectedOptions[0]?.textContent ?? "")
+        : (control.textContent ?? "");
+    };
+
     await chooseLabelledOption(user, /^project$/i, /other/i);
     expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        within(sidebar).queryByText("Alpha thread"),
-      ).not.toBeInTheDocument(),
-    );
+    expect(within(sidebar).getByText("Alpha thread")).toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: /^other\b/i }),
+    ).toHaveAttribute("aria-current", "true");
+    expect(projectContext()).toContain("other");
 
     await chooseLabelledOption(user, /^project$/i, /braid/i);
     expect(
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        within(sidebar).queryByText("Beta thread"),
-      ).not.toBeInTheDocument(),
-    );
+    expect(within(sidebar).getByText("Beta thread")).toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: /^braid\b/i }),
+    ).toHaveAttribute("aria-current", "true");
+    expect(projectContext()).toContain("braid");
 
     const commands = client.submit.mock.calls.map(
       ([command]) => asRecord(command) ?? {},
@@ -1366,6 +1718,7 @@ describe("Braid workbench app flow", () => {
   });
 
   it("queue_held_and_interrupted_and_auth_alerts_render", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(
@@ -1406,8 +1759,25 @@ describe("Braid workbench app flow", () => {
     expect(
       screen.getByRole("button", { name: "Resume queue" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Interrupted")).toBeInTheDocument();
-    expect(screen.getByText("Authentication required")).toBeInTheDocument();
+
+    // Thread status now lives in the workspace top bar, not the sidebar card.
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Stopped work" }),
+    );
+    expect(
+      within(
+        screen.getByRole("region", { name: /thread workspace/i }),
+      ).getByText("Interrupted"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Auth work" }),
+    );
+    expect(
+      within(
+        screen.getByRole("region", { name: /thread workspace/i }),
+      ).getByText("Authentication required"),
+    ).toBeInTheDocument();
   });
 
   it("expands_spilled_blob_output", async () => {
@@ -1502,8 +1872,8 @@ describe("Braid workbench app flow", () => {
       await screen.findByRole("button", { name: "Alpha thread" }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Beta thread" }),
-    ).not.toBeInTheDocument();
+      await screen.findByRole("button", { name: "Beta thread" }),
+    ).toBeInTheDocument();
 
     const projectFetches = client.http.listProjects.mock.calls.length;
     const threadFetches = client.http.listThreads.mock.calls.length;
@@ -1863,22 +2233,24 @@ describe("Braid workbench app flow", () => {
     await waitFor(() =>
       expect(client.http.listWorkspaces).toHaveBeenCalledTimes(1),
     );
-    await user.selectOptions(
-      screen.getByLabelText("Workspace mode"),
-      "worktree",
-    );
     await user.click(screen.getByRole("button", { name: "New Thread" }));
 
     expect(dispatched(client, "thread_create")).toEqual([
-      expect.objectContaining({ workspace_mode: "worktree" }),
+      expect.objectContaining({ workspace_mode: "auto" }),
     ]);
 
     // The project's workspace projection must refetch after creation, with no
-    // manual page reload, so the newly created branch becomes visible.
+    // manual page reload, so the newly created branch appears in the composer.
     await waitFor(() =>
       expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(1),
     );
-    expect(await screen.findByText("braid/fresh-thread")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Branch")).toHaveTextContent(
+      "braid/fresh-thread",
+    );
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      within(sidebar).queryByText("braid/fresh-thread"),
+    ).not.toBeInTheDocument();
   });
 
   it("uploaded attachments appear immediately without refetching threads", async () => {
@@ -2452,7 +2824,9 @@ describe("desktop bootstrap and per-host event isolation", () => {
     const applySnapshot = vi.spyOn(store, "applySnapshot");
     const button = screen
       .getAllByRole("button")
-      .find((candidate) => candidate.textContent === "Local thread");
+      .find(
+        (candidate) => candidate.getAttribute("aria-label") === "Local thread",
+      );
     if (!button) {
       throw new Error("missing Local thread button for subscription");
     }
