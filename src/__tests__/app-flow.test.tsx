@@ -4022,3 +4022,307 @@ describe("composer project registration and No Project context", () => {
     ).not.toBeInTheDocument();
   });
 });
+
+describe("thread row lifecycle actions", () => {
+  function lifecycleClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-1", title: "Auth refactor", updated_at: 30 }),
+      thread({
+        thread_id: "thread-2",
+        title: "Fallback thread",
+        updated_at: 20,
+      }),
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(client, {
+      thread_id: "thread-1",
+      title: "Auth refactor",
+      updated_at: 30,
+    });
+    seedThread(client, {
+      thread_id: "thread-2",
+      title: "Fallback thread",
+      updated_at: 20,
+    });
+    return client;
+  }
+
+  function threadCard(title: string): HTMLElement {
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    const card = within(sidebar).getByText(title).closest("[data-thread-card]");
+    expect(card, `${title} sidebar row`).not.toBeNull();
+    return card as HTMLElement;
+  }
+
+  async function rowControls(
+    user: ReturnType<typeof userEvent.setup>,
+    card: HTMLElement,
+    title: string,
+  ): Promise<{ archive: HTMLElement; actions: HTMLElement }> {
+    await user.hover(card);
+    const titleButton = within(card).queryByRole("button", { name: title });
+    if (titleButton) {
+      titleButton.focus();
+    }
+    const archive =
+      within(card).queryByRole("button", { name: "Archive thread" }) ??
+      screen.queryByRole("button", { name: "Archive thread" });
+    const actions =
+      within(card).queryByRole("button", { name: "Thread actions" }) ??
+      screen.queryByRole("button", { name: "Thread actions" });
+    expect(archive, "Archive thread control on the hovered row").not.toBeNull();
+    expect(actions, "Thread actions control on the hovered row").not.toBeNull();
+    expect(archive?.parentElement).toBe(actions?.parentElement);
+    expect(archive?.querySelector("button")).toBeNull();
+    return { archive: archive as HTMLElement, actions: actions as HTMLElement };
+  }
+
+  function menuEntry(name: string): HTMLElement | null {
+    return (
+      screen.queryByRole("menuitem", { name }) ??
+      screen.queryByRole("option", { name }) ??
+      screen.queryByRole("button", { name }) ??
+      screen.queryByText(name)
+    );
+  }
+
+  async function chooseEntry(
+    user: ReturnType<typeof userEvent.setup>,
+    name: string,
+  ): Promise<void> {
+    const entry = menuEntry(name);
+    expect(entry, `${name} menu entry`).not.toBeNull();
+    await user.click(entry as HTMLElement);
+  }
+
+  async function openActions(
+    user: ReturnType<typeof userEvent.setup>,
+    card: HTMLElement,
+    title: string,
+  ): Promise<void> {
+    const { actions } = await rowControls(user, card, title);
+    await user.click(actions);
+  }
+
+  function inlineTitle(): HTMLElement | null {
+    return (
+      screen.queryByRole("textbox", { name: "Thread title" }) ??
+      screen.queryByLabelText("Thread title")
+    );
+  }
+
+  it("hovered thread rows reveal archive and actions controls, and archive handles rejection", async () => {
+    const user = userEvent.setup();
+    const client = lifecycleClient();
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    const { archive } = await rowControls(
+      user,
+      threadCard("Auth refactor"),
+      "Auth refactor",
+    );
+    await user.click(archive);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_archive")).toEqual([
+        expect.objectContaining({
+          method: "thread_archive",
+          thread_id: "thread-1",
+        }),
+      ]),
+    );
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "thread_updated",
+          thread: {
+            ...thread({ thread_id: "thread-1", title: "Auth refactor" }),
+            archived_at: 20,
+          },
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).queryByText("Auth refactor"),
+      ).not.toBeInTheDocument(),
+    );
+
+    const rejectedRow = threadCard("Fallback thread");
+    const rejected = await rowControls(user, rejectedRow, "Fallback thread");
+    client.failMethod = "thread_archive";
+    client.failMessage = "invalid_state: active work";
+    await user.click(rejected.archive);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /invalid_state/i,
+    );
+    expect(within(sidebar).getByText("Fallback thread")).toBeInTheDocument();
+  });
+
+  it("thread actions rename submits inline, cancels on Escape and refuses blank titles", async () => {
+    const user = userEvent.setup();
+    const client = lifecycleClient();
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    await openActions(user, threadCard("Auth refactor"), "Auth refactor");
+    await chooseEntry(user, "Rename");
+    const textbox = inlineTitle();
+    expect(textbox, "inline Thread title textbox").not.toBeNull();
+    expect(textbox).toHaveValue("Auth refactor");
+    await user.clear(textbox as HTMLElement);
+    await user.type(textbox as HTMLElement, "Renamed title{Enter}");
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_rename")).toEqual([
+        expect.objectContaining({
+          method: "thread_rename",
+          thread_id: "thread-1",
+          title: "Renamed title",
+        }),
+      ]),
+    );
+    act(() => {
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "thread_renamed",
+          thread: {
+            ...thread({ thread_id: "thread-1", title: "Renamed title" }),
+          },
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    expect(
+      await within(sidebar).findByText("Renamed title"),
+    ).toBeInTheDocument();
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    expect(within(workspace).getByText("Renamed title")).toBeInTheDocument();
+
+    const renamedCard = threadCard("Renamed title");
+    await openActions(user, renamedCard, "Renamed title");
+    await chooseEntry(user, "Rename");
+    const cancelled = inlineTitle();
+    expect(cancelled, "inline Thread title textbox").not.toBeNull();
+    await user.clear(cancelled as HTMLElement);
+    await user.type(cancelled as HTMLElement, "Discarded{Escape}");
+    expect(dispatched(client, "thread_rename")).toHaveLength(1);
+    expect(within(sidebar).getByText("Renamed title")).toBeInTheDocument();
+
+    await openActions(user, threadCard("Renamed title"), "Renamed title");
+    await chooseEntry(user, "Rename");
+    const blank = inlineTitle();
+    expect(blank, "inline Thread title textbox").not.toBeNull();
+    await user.clear(blank as HTMLElement);
+    await user.type(blank as HTMLElement, "   {Enter}");
+    expect(dispatched(client, "thread_rename")).toHaveLength(1);
+  });
+
+  it("thread actions copy submenu copies exact values and reports clipboard failures", async () => {
+    const user = userEvent.setup();
+    const client = lifecycleClient();
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      renderApp(client);
+      const row = threadCard("Auth refactor");
+
+      async function copyEntry(label: string): Promise<void> {
+        if (!menuEntry(label)) {
+          await openActions(user, row, "Auth refactor");
+          await chooseEntry(user, "Copy");
+        }
+        await chooseEntry(user, label);
+      }
+
+      await copyEntry("Thread name");
+      expect(writeText).toHaveBeenCalledWith("Auth refactor");
+      await copyEntry("Thread ID");
+      expect(writeText).toHaveBeenCalledWith("thread-1");
+      await copyEntry("Project name");
+      expect(writeText).toHaveBeenCalledWith("braid");
+      await copyEntry("Project path");
+      expect(writeText).toHaveBeenCalledWith("/work/braid");
+
+      writeText.mockRejectedValueOnce(new Error("clipboard denied"));
+      await copyEntry("Thread name");
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toMatch(/clipboard|copy|failed|could not/i);
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("thread actions delete requires confirmation and falls back to another thread", async () => {
+    const user = userEvent.setup();
+    const client = lifecycleClient();
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    await openActions(user, threadCard("Auth refactor"), "Auth refactor");
+    await chooseEntry(user, "Delete");
+    const dialog = await screen.findByRole("dialog", { name: "Delete thread" });
+    const confirm =
+      within(dialog).queryByRole("button", { name: /^delete thread$/i }) ??
+      within(dialog).queryByRole("button", { name: /^delete$/i }) ??
+      within(dialog).queryByRole("button", { name: /^confirm/i }) ??
+      within(dialog).queryByRole("button", { name: /^remove/i });
+    expect(confirm, "confirmed Delete thread action").not.toBeNull();
+    await user.click(confirm as HTMLElement);
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_delete")).toEqual([
+        expect.objectContaining({
+          method: "thread_delete",
+          thread_id: "thread-1",
+        }),
+      ]),
+    );
+    act(() => {
+      client.emit({
+        seq: 22,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "thread_deleted",
+          thread_id: "thread-1",
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).queryByText("Auth refactor"),
+      ).not.toBeInTheDocument(),
+    );
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    expect(within(workspace).getByText("Fallback thread")).toBeInTheDocument();
+
+    await openActions(user, threadCard("Fallback thread"), "Fallback thread");
+    await chooseEntry(user, "Delete");
+    const secondDialog = await screen.findByRole("dialog", {
+      name: "Delete thread",
+    });
+    await user.click(
+      within(secondDialog).getByRole("button", { name: /cancel/i }),
+    );
+    expect(dispatched(client, "thread_delete")).toHaveLength(1);
+    expect(within(sidebar).getByText("Fallback thread")).toBeInTheDocument();
+  });
+});

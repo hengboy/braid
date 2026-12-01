@@ -368,7 +368,10 @@ export function App({ client, manager }: AppProps) {
   const host: HostState | undefined = state.hosts[client.hostId];
   const descriptor: HostDescriptor | undefined = host?.descriptor;
   const projects = host?.projects ?? [];
-  const threads = host?.threads ?? [];
+  // An archived row never reaches the visible groups or the selection fallback.
+  const threads = (host?.threads ?? []).filter(
+    (thread) => thread.archived_at === null || thread.archived_at === undefined,
+  );
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
 
@@ -1178,7 +1181,22 @@ export function App({ client, manager }: AppProps) {
   };
 
   const renameThread = (threadId: string, title: string) => {
+    // Renaming acts on a row, so that row stays the visible thread even when
+    // the committed row's timestamp is not the newest in its project.
+    setExplicitThreadId(threadId);
     void runCommand({ method: "thread_rename", thread_id: threadId, title });
+  };
+
+  const archiveThread = (threadId: string) => {
+    void runCommand({ method: "thread_archive", thread_id: threadId });
+  };
+
+  const unarchiveThread = (threadId: string) => {
+    void runCommand({ method: "thread_unarchive", thread_id: threadId });
+  };
+
+  const deleteThread = (threadId: string) => {
+    void runCommand({ method: "thread_delete", thread_id: threadId });
   };
 
   /** Enqueues a host-side PR re-read, then refetches the cached stack. */
@@ -1659,6 +1677,11 @@ export function App({ client, manager }: AppProps) {
               ? (threadsByProject[NO_PROJECT_ID] ?? [])
               : undefined
           }
+          noProjectProject={noProjectProject}
+          onArchiveThread={archiveThread}
+          onUnarchiveThread={unarchiveThread}
+          onRenameThread={renameThread}
+          onDeleteThread={deleteThread}
         />
       </div>
       <div className="shrink-0 border-t border-border px-2 py-2">

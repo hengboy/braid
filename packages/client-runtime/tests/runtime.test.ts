@@ -1183,6 +1183,65 @@ describe("client runtime", () => {
     expect(saved?.tool_calls).toEqual([toolCall]);
   });
 
+  it("store_thread_updated_archived_at_removes_thread_from_project_list", () => {
+    const store = createBraidStore();
+    store.setProjects("hostA", [project("p1")]);
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t-active", {
+        type: "thread_created",
+        thread: thread("t-active", "p1"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t-archived", {
+        type: "thread_created",
+        thread: thread("t-archived", "p1"),
+      }),
+    );
+    const archivedUpdate = {
+      type: "thread_updated",
+      thread: { ...thread("t-archived", "p1"), archived_at: 1234 },
+    } as unknown as ServerEvent;
+    store.applyEvent("hostA", envelope(3, "t-archived", archivedUpdate));
+
+    const host = hostState(store);
+    expect(host?.threads.map((item) => item.thread_id)).not.toContain(
+      "t-archived",
+    );
+    expect(host?.threads.map((item) => item.thread_id)).toContain("t-active");
+    expect(JSON.stringify(host ?? {})).toContain('"archived_at":1234');
+  });
+
+  it("store_thread_deleted_event_clears_thread_and_its_slices", () => {
+    const store = createBraidStore();
+    store.applySnapshot("hostA", "t1", {
+      thread: thread("t1"),
+      turns: [turn("turn-done", "t1", 1, "completed")],
+      queued_turns: [turn("turn-queued", "t1", 2, "queued")],
+      approvals: [approval("appr-1", "t1", "turn-done")],
+      committed_seq: 1,
+      hot: hotSnapshot("turn-queued", 1, "draft"),
+    });
+    expect(hostState(store)?.hotByThread.t1).toBeDefined();
+
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", {
+        type: "thread_deleted",
+        thread_id: "t1",
+      } as unknown as ServerEvent),
+    );
+
+    const host = hostState(store);
+    expect(host?.threads.map((item) => item.thread_id)).not.toContain("t1");
+    expect(host?.turnsByThread.t1 ?? []).toEqual([]);
+    expect(host?.queuedTurns.t1 ?? []).toEqual([]);
+    expect(host?.approvalsByThread.t1 ?? []).toEqual([]);
+    expect(host?.hotByThread.t1).toBeUndefined();
+  });
+
   it("store_writes_only_preferences_and_no_auth_tokens", async () => {
     const store = createBraidStore();
     expect(readBehavior(store)).toBe("steer");

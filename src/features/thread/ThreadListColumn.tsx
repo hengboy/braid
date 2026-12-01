@@ -3,6 +3,11 @@ import type { Project, Thread } from "@braid/protocol-ts";
 import { ChevronDown, ChevronRight, Folder } from "lucide-react";
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
+import { ThreadRow } from "./ThreadRow";
+
+export { formatRelativeActivity } from "./ThreadRow";
+
+const MINUTE_MS = 60_000;
 
 /** How a new thread selects its checkout. */
 export type NewThreadWorkspaceMode = "auto" | "worktree" | "main";
@@ -27,59 +32,13 @@ export type ThreadListColumnProps = {
   hideHeading?: boolean;
   /** Threads of the hidden "No Project" space, shown as their own group. */
   noProjectThreads?: Thread[];
+  /** The hidden scratch project, supplying copy values for its rows. */
+  noProjectProject?: Project | null;
+  onArchiveThread?: (threadId: string) => void;
+  onUnarchiveThread?: (threadId: string) => void;
+  onRenameThread?: (threadId: string, title: string) => void;
+  onDeleteThread?: (threadId: string) => void;
 };
-
-const MONTHS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-] as const;
-
-const MINUTE_MS = 60_000;
-const HOUR_MS = 3_600_000;
-const DAY_MS = 86_400_000;
-
-/**
- * Formats a thread's last activity as a compact age. A missing timestamp
- * renders nothing, a future or sub-minute one renders `now`, and anything older
- * than a week renders its local calendar date.
- */
-export function formatRelativeActivity(
-  updatedAt: number,
-  nowMs: number,
-): string {
-  if (!Number.isFinite(updatedAt) || updatedAt <= 0) {
-    return "";
-  }
-  const diff = nowMs - updatedAt;
-  if (diff < MINUTE_MS) {
-    return "now";
-  }
-  if (diff < HOUR_MS) {
-    return `${Math.floor(diff / MINUTE_MS)}m`;
-  }
-  if (diff < DAY_MS) {
-    return `${Math.floor(diff / HOUR_MS)}h`;
-  }
-  if (diff < 7 * DAY_MS) {
-    return `${Math.floor(diff / DAY_MS)}d`;
-  }
-  const updated = new Date(updatedAt);
-  const now = new Date(nowMs);
-  const label = `${MONTHS[updated.getMonth()]} ${updated.getDate()}`;
-  return updated.getFullYear() === now.getFullYear()
-    ? label
-    : `${label}, ${updated.getFullYear()}`;
-}
 
 /** Groups a flat thread list by project id. */
 function groupByProject(
@@ -96,8 +55,8 @@ function groupByProject(
 
 /**
  * Grouped projects region of the sidebar. Each project row reports its thread
- * count and toggles independently, revealing one compact card per conversation
- * that carries only its title and last-activity age.
+ * count and toggles independently, revealing one compact conversation row per
+ * thread with its title and last-activity age.
  */
 export function ThreadListColumn({
   projects = [],
@@ -111,6 +70,11 @@ export function ThreadListColumn({
   onToggleProjectCollapsed,
   hideHeading = false,
   noProjectThreads,
+  noProjectProject,
+  onArchiveThread,
+  onUnarchiveThread,
+  onRenameThread,
+  onDeleteThread,
 }: ThreadListColumnProps) {
   const grouped = threadsByProject ?? groupByProject(threads);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -119,7 +83,7 @@ export function ThreadListColumn({
   );
 
   // The relative ages advance without a reload, so one shared minute tick is
-  // enough for every visible card.
+  // enough for every visible row.
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), MINUTE_MS);
     return () => clearInterval(timer);
@@ -151,47 +115,22 @@ export function ThreadListColumn({
           updated_at: 0,
         }));
 
-  /** One conversation card: title plus its minute-refreshing activity age. */
-  const renderThreadCard = (thread: Thread, projectId: string) => {
-    const threadSelected = thread.thread_id === selectedThreadId;
-    const title = thread.title.trim() || "New thread";
-    const activity = formatRelativeActivity(thread.updated_at, nowMs);
-    return (
-      <article
-        key={thread.thread_id}
-        data-thread-card
-        aria-label={title}
-        aria-current={threadSelected ? "true" : undefined}
-        className={cn(
-          "rounded-md transition-colors",
-          threadSelected ? "bg-surface-muted" : "hover:bg-surface-muted/50",
-        )}
-      >
-        <button
-          type="button"
-          aria-label={title}
-          onClick={() => onSelectThread?.(thread.thread_id, projectId)}
-          className={cn(
-            "flex w-full items-center gap-2 px-2 py-1.5 text-left text-sm",
-            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-            threadSelected
-              ? "font-medium text-foreground"
-              : "text-muted-foreground",
-          )}
-        >
-          <span className="min-w-0 flex-1 truncate">{title}</span>
-          {activity ? (
-            <span
-              className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
-              title={new Date(thread.updated_at).toLocaleString()}
-            >
-              {activity}
-            </span>
-          ) : null}
-        </button>
-      </article>
-    );
-  };
+  const renderThreadRow = (thread: Thread, project: Project) => (
+    <ThreadRow
+      key={thread.thread_id}
+      thread={thread}
+      projectId={project.project_id}
+      projectName={project.name}
+      projectPath={project.root_path}
+      selected={thread.thread_id === selectedThreadId}
+      nowMs={nowMs}
+      onSelect={onSelectThread}
+      onArchive={onArchiveThread}
+      onUnarchive={onUnarchiveThread}
+      onRename={onRenameThread}
+      onDelete={onDeleteThread}
+    />
+  );
 
   return (
     <section aria-label="Threads" className="flex w-full flex-col gap-1.5">
@@ -269,7 +208,7 @@ export function ThreadListColumn({
                       </p>
                     ) : (
                       projectThreads.map((thread) =>
-                        renderThreadCard(thread, project.project_id),
+                        renderThreadRow(thread, project),
                       )
                     )}
                   </div>
@@ -289,7 +228,19 @@ export function ThreadListColumn({
           </h2>
           {[...noProjectThreads]
             .sort((left, right) => right.updated_at - left.updated_at)
-            .map((thread) => renderThreadCard(thread, NO_PROJECT_ID))}
+            .map((thread) =>
+              renderThreadRow(
+                thread,
+                noProjectProject ?? {
+                  project_id: NO_PROJECT_ID,
+                  name: "No Project",
+                  root_path: "",
+                  default_branch: "main",
+                  created_at: 0,
+                  updated_at: 0,
+                },
+              ),
+            )}
         </section>
       ) : null}
     </section>

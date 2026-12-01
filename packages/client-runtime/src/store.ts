@@ -92,7 +92,10 @@ export type UiPreferences = {
 export type HostState = {
   descriptor?: HostDescriptor;
   projects: Project[];
+  /** Visible threads; an archived row lives only in `archivedThreads`. */
   threads: Thread[];
+  /** Archived threads keyed by id, kept out of the visible project lists. */
+  archivedThreads: Record<string, Thread>;
   turnsByThread: Record<string, Turn[]>;
   queuedTurns: Record<string, Turn[]>;
   activeTurns: Record<string, Turn[]>;
@@ -402,6 +405,7 @@ function emptyHostState(): HostState {
   return {
     projects: [],
     threads: [],
+    archivedThreads: {},
     turnsByThread: {},
     queuedTurns: {},
     activeTurns: {},
@@ -454,10 +458,60 @@ function upsertById<T>(items: T[], item: T, id: (candidate: T) => string): T[] {
   return next;
 }
 
+/**
+ * Upserts one thread row. An archived row leaves the visible project lists and
+ * is retained separately; clearing its archive marker moves it back.
+ */
 function withThread(host: HostState, thread: Thread): HostState {
+  const archivedThreads = { ...host.archivedThreads };
+  const index = host.threads.findIndex(
+    (item) => item.thread_id === thread.thread_id,
+  );
+  const threads =
+    index === -1
+      ? [...host.threads, thread]
+      : host.threads.map((item) =>
+          item.thread_id === thread.thread_id ? thread : item,
+        );
+  if (thread.archived_at !== null && thread.archived_at !== undefined) {
+    archivedThreads[thread.thread_id] = thread;
+    return {
+      ...host,
+      threads: threads.filter((item) => item.thread_id !== thread.thread_id),
+      archivedThreads,
+    };
+  }
+  delete archivedThreads[thread.thread_id];
+  return { ...host, threads, archivedThreads };
+}
+
+/** Drops a deleted thread row and every per-thread slice it owned. */
+function withoutThread(host: HostState, threadId: string): HostState {
+  const omit = <T>(record: Record<string, T>): Record<string, T> => {
+    if (!(threadId in record)) {
+      return record;
+    }
+    const next = { ...record };
+    delete next[threadId];
+    return next;
+  };
+  const archivedThreads = { ...host.archivedThreads };
+  delete archivedThreads[threadId];
   return {
     ...host,
-    threads: upsertById(host.threads, thread, (item) => item.thread_id),
+    threads: host.threads.filter((thread) => thread.thread_id !== threadId),
+    archivedThreads,
+    turnsByThread: omit(host.turnsByThread),
+    queuedTurns: omit(host.queuedTurns),
+    activeTurns: omit(host.activeTurns),
+    approvalsByThread: omit(host.approvalsByThread),
+    activitiesByThread: omit(host.activitiesByThread),
+    checkpointByThread: omit(host.checkpointByThread),
+    checkpointsByThread: omit(host.checkpointsByThread),
+    hotByThread: omit(host.hotByThread),
+    attachmentsByThread: omit(host.attachmentsByThread),
+    pullRequestsByThread: omit(host.pullRequestsByThread),
+    lastSeqByThread: omit(host.lastSeqByThread),
   };
 }
 
@@ -545,7 +599,11 @@ function mergeThreadSnapshot(
     }
   }
   threads.push(...pending.values());
-  return { ...host, threads };
+  const archivedThreads = { ...host.archivedThreads };
+  for (const thread of incoming) {
+    delete archivedThreads[thread.thread_id];
+  }
+  return { ...host, threads, archivedThreads };
 }
 
 function withApproval(host: HostState, approval: Approval): HostState {
@@ -952,6 +1010,8 @@ function reduceEvent(
     case "thread_updated":
     case "thread_renamed":
       return withThread(applied, event.thread);
+    case "thread_deleted":
+      return withoutThread(applied, normalizeThreadKey(event.thread_id));
     case "turn_queued":
     case "turn_started":
       return syncTurnCollections(applied, event.turn.thread_id, event.turn);

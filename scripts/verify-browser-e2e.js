@@ -1300,6 +1300,191 @@ async function runPureBrowserProfile({
     await screenshot(page, screenshotDir, "p9-no-project-session");
     console.log("PASS pure-browser-no-project-session");
 
+    // ------------------------------------------------- thread lifecycle actions
+    // Hovering a conversation row reveals its archive and overflow controls. The
+    // overflow menu renames the thread, copies its identifying values and deletes
+    // it behind a confirmation; the archived row leaves the project listing and
+    // appears only in the archived-thread projection.
+    const lifecycleRoot = path.join(home, "projects", "lifecycle");
+    mkdirSync(lifecycleRoot, { recursive: true });
+    await createProjectThroughUi(page, "Lifecycle Project", lifecycleRoot);
+    for (let index = 0; index < 4; index += 1) {
+      const before = await page.locator("[data-thread-card]").count();
+      await page
+        .getByRole("button", { name: "New Thread", exact: true })
+        .click();
+      await page.waitForFunction(
+        (expected) =>
+          document.querySelectorAll("[data-thread-card]").length === expected,
+        before + 1,
+        { timeout: LONG_TIMEOUT },
+      );
+    }
+    await selectProject(page, "Lifecycle Project");
+    const lifecycleCards = page
+      .locator('[data-project-id][aria-current="true"]')
+      .locator("xpath=..")
+      .locator("[data-thread-card]");
+    const lifecycleCount = await lifecycleCards.count();
+    check(
+      lifecycleCount === 4,
+      `Lifecycle Project should list four threads, saw ${lifecycleCount}.`,
+    );
+    const lifecycleIds = await lifecycleCards.evaluateAll((cards) =>
+      cards.map((card) => card.getAttribute("data-thread-id")),
+    );
+    check(
+      lifecycleIds.every((id) => typeof id === "string" && id.length > 0),
+      "Every lifecycle thread card must expose data-thread-id.",
+    );
+    const [archiveId, copyId, renameId, deleteId] = lifecycleIds;
+    const threadCard = (id) =>
+      page.locator(`[data-thread-card][data-thread-id="${id}"]`);
+    const openActions = async (id) => {
+      const card = threadCard(id);
+      await card.hover();
+      await card.getByRole("button", { name: "Thread actions" }).click();
+      await page
+        .getByRole("menuitem", { name: "Rename", exact: true })
+        .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      return card;
+    };
+
+    const archiveCard = threadCard(archiveId);
+    await archiveCard.hover();
+    await page.waitForFunction(
+      (id) => {
+        const card = document.querySelector(
+          `[data-thread-card][data-thread-id="${id}"]`,
+        );
+        const launcher = card?.querySelector('[aria-label="Archive thread"]');
+        const container = launcher?.parentElement;
+        return (
+          container !== null &&
+          container !== undefined &&
+          getComputedStyle(container).opacity === "1"
+        );
+      },
+      archiveId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const archiveButton = archiveCard.getByRole("button", {
+      name: "Archive thread",
+      exact: true,
+    });
+    await archiveButton.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await archiveCard
+      .getByRole("button", { name: "Thread actions", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "p10-thread-actions");
+    await archiveButton.click();
+    await page.waitForFunction(
+      (id) =>
+        document.querySelector(`[data-thread-card][data-thread-id="${id}"]`) ===
+        null,
+      archiveId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const archived = await apiJson(page, "/api/archived-threads");
+    const archivedThreads = Array.isArray(archived)
+      ? archived
+      : archived.threads;
+    check(
+      archivedThreads.some((thread) => thread.thread_id === archiveId),
+      `Archived thread ${archiveId} is missing from /api/archived-threads.`,
+    );
+
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], {
+      origin: baseUrl,
+    });
+    await page.bringToFront();
+    const copyOptions = [
+      "Thread name",
+      "Thread ID",
+      "Project name",
+      "Project path",
+    ];
+    const copyExpectations = [
+      ["Thread name", await threadCard(copyId).getAttribute("aria-label")],
+      ["Thread ID", copyId],
+      ["Project name", "Lifecycle Project"],
+      ["Project path", realpathSync(lifecycleRoot)],
+    ];
+    for (const [index, [label, expected]] of copyExpectations.entries()) {
+      await openActions(copyId);
+      await page.getByRole("menuitem", { name: "Copy", exact: true }).click();
+      if (index === 0) {
+        for (const option of copyOptions) {
+          await page
+            .getByRole("menuitem", { name: option, exact: true })
+            .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+        }
+        await screenshot(page, screenshotDir, "p11-thread-copy");
+      }
+      await page.getByRole("menuitem", { name: label, exact: true }).click();
+      const clipboardText = await page.evaluate(() =>
+        navigator.clipboard.readText(),
+      );
+      check(
+        clipboardText === expected,
+        `Copy ${label} put "${clipboardText}" on the clipboard instead of "${expected}".`,
+      );
+    }
+
+    const renameCard = await openActions(renameId);
+    await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+    const inlineTitle = renameCard.getByRole("textbox", {
+      name: "Thread title",
+    });
+    await inlineTitle.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const renamedTitle = "Lifecycle renamed thread";
+    await inlineTitle.fill(renamedTitle);
+    await inlineTitle.press("Enter");
+    await page.waitForFunction(
+      ({ id, title }) =>
+        document
+          .querySelector(`[data-thread-card][data-thread-id="${id}"]`)
+          ?.getAttribute("aria-label") === title,
+      { id: renameId, title: renamedTitle },
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const workspaceHeading = page.locator(
+      'section[aria-label="Thread workspace"] h1',
+    );
+    await workspaceHeading.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    const headingText = (await workspaceHeading.textContent())?.trim();
+    check(
+      headingText === renamedTitle,
+      `The thread header shows "${headingText}" after renaming to "${renamedTitle}".`,
+    );
+
+    await openActions(deleteId);
+    await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+    const deleteDialog = page.getByRole("dialog", { name: "Delete thread" });
+    await deleteDialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await deleteDialog
+      .getByRole("button", { name: "Delete thread", exact: true })
+      .click();
+    await page.waitForFunction(
+      (id) =>
+        document.querySelector(`[data-thread-card][data-thread-id="${id}"]`) ===
+        null,
+      deleteId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('[data-thread-card][aria-current="true"]')
+          .length === 1,
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await screenshot(page, screenshotDir, "p12-thread-deleted");
+    console.log("PASS pure-browser-thread-lifecycle-actions");
+
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();
     await browser.close();

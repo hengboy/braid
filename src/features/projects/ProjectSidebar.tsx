@@ -32,6 +32,8 @@ export type ProjectSidebarProps = {
   threadsByProject?: Record<string, Thread[]>;
   /** Threads of the hidden "No Project" space, shown as their own group. */
   noProjectThreads?: Thread[];
+  /** The hidden scratch project, supplying copy values for its rows. */
+  noProjectProject?: Project | null;
   /** Flat thread list used when `threadsByProject` is not supplied. */
   threads?: Thread[];
   selectedProjectId: string | null;
@@ -42,6 +44,10 @@ export type ProjectSidebarProps = {
   collapsedProjectIds?: Record<string, boolean>;
   /** Persists one project's collapsed state. */
   onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
+  onArchiveThread?: (threadId: string) => void;
+  onUnarchiveThread?: (threadId: string) => void;
+  onRenameThread?: (threadId: string, title: string) => void;
+  onDeleteThread?: (threadId: string) => void;
 };
 
 /** Human-readable text for a rejected project registration. */
@@ -72,12 +78,17 @@ export function ProjectSidebar({
   threadsByProject,
   threads,
   noProjectThreads,
+  noProjectProject,
   selectedProjectId,
   selectedThreadId,
   onSelectThread,
   onNewThread,
   collapsedProjectIds,
   onToggleProjectCollapsed,
+  onArchiveThread,
+  onUnarchiveThread,
+  onRenameThread,
+  onDeleteThread,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
@@ -251,6 +262,11 @@ export function ProjectSidebar({
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={onToggleProjectCollapsed}
           noProjectThreads={noProjectThreads}
+          noProjectProject={noProjectProject}
+          onArchiveThread={onArchiveThread}
+          onUnarchiveThread={onUnarchiveThread}
+          onRenameThread={onRenameThread}
+          onDeleteThread={onDeleteThread}
           hideHeading
         />
       </div>
