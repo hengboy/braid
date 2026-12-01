@@ -3003,3 +3003,185 @@ async fn ensure_no_project_space_rejects_taken_roots_and_a_non_directory_home() 
         "a non-directory home must be InvalidState: {error}"
     );
 }
+
+// Thread lifecycle: archive/unarchive/delete are new public storage APIs.
+#[tokio::test]
+async fn archive_and_unarchive_thread_update_archived_at_and_exclude_listings() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "p-archive", "Archive", base).await;
+    insert_workspace_row(&storage, "ws-archive", "p-archive", base).await;
+    insert_thread_row(
+        &storage,
+        "t-archive",
+        "p-archive",
+        "ws-archive",
+        "Archive me",
+        "idle",
+        base,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "t-plain",
+        "p-archive",
+        "ws-archive",
+        "Plain",
+        "idle",
+        base + 1,
+    )
+    .await;
+
+    let archived = storage
+        .archive_thread("t-archive")
+        .await
+        .expect("archive_thread must exist");
+    assert!(
+        archived.archived_at.is_some(),
+        "archive must set archived_at"
+    );
+    assert!(
+        archived.updated_at >= base,
+        "archive must refresh updated_at"
+    );
+
+    let project_ids: Vec<String> = storage
+        .list_threads("p-archive")
+        .await
+        .expect("list_threads")
+        .into_iter()
+        .map(|t| t.thread_id)
+        .collect();
+    assert_eq!(
+        project_ids,
+        vec!["t-plain".to_string()],
+        "list_threads must exclude archived threads"
+    );
+    let recent_ids: Vec<String> = storage
+        .list_recent_threads(20)
+        .await
+        .expect("list_recent_threads")
+        .into_iter()
+        .map(|t| t.thread_id)
+        .collect();
+    assert!(
+        !recent_ids.contains(&"t-archive".to_string()),
+        "list_recent_threads must exclude archived threads"
+    );
+    let archived_list = storage
+        .list_archived_threads()
+        .await
+        .expect("list_archived_threads");
+    assert_eq!(archived_list.len(), 1);
+    assert_eq!(archived_list[0].thread_id, "t-archive");
+    let direct = storage
+        .get_thread("t-archive")
+        .await
+        .expect("get_thread")
+        .expect("archived thread remains readable directly");
+    assert!(direct.archived_at.is_some());
+    assert_eq!(direct.thread_id, "t-archive");
+
+    let unarchived = storage
+        .unarchive_thread("t-archive")
+        .await
+        .expect("unarchive_thread must exist");
+    assert!(
+        unarchived.archived_at.is_none(),
+        "unarchive must clear archived_at"
+    );
+    let project_ids: Vec<String> = storage
+        .list_threads("p-archive")
+        .await
+        .expect("list_threads after unarchive")
+        .into_iter()
+        .map(|t| t.thread_id)
+        .collect();
+    assert!(
+        project_ids.contains(&"t-archive".to_string()),
+        "unarchived thread must reappear in list_threads"
+    );
+    assert!(
+        storage
+            .list_archived_threads()
+            .await
+            .expect("list_archived_threads")
+            .into_iter()
+            .all(|t| t.thread_id != "t-archive"),
+        "unarchived thread must leave the archive list"
+    );
+}
+
+#[tokio::test]
+async fn delete_thread_removes_thread_turns_queue_and_approvals_but_keeps_project_state() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "p-del", "Delete", base).await;
+    insert_workspace_row(&storage, "ws-del", "p-del", base).await;
+    insert_thread_row(&storage, "t-del", "p-del", "ws-del", "Delete", "idle", base).await;
+    insert_turn_row(&storage, "turn-del", "t-del", 0, "completed", base, None).await;
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at, queue_position) \
+             VALUES ({}, {}, 1, 'queued', 'codex', 'gpt-5', '{}', {base}, 1)",
+            sql_text("turn-q"), sql_text("t-del"), r#"{"text":"q","attachments":[]}"#
+        ))
+        .await
+        .expect("insert queued turn");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+             VALUES ({}, {}, {}, 'tool', 'pending', '{{}}', {base})",
+            sql_text("ap-del"), sql_text("t-del"), sql_text("turn-del")
+        ))
+        .await
+        .expect("insert approval");
+
+    storage
+        .delete_thread("t-del")
+        .await
+        .expect("delete_thread must exist");
+
+    assert!(
+        storage
+            .get_thread("t-del")
+            .await
+            .expect("get_thread")
+            .is_none(),
+        "deleted thread row must be gone"
+    );
+    assert!(
+        storage
+            .list_turns("t-del")
+            .await
+            .expect("list_turns")
+            .is_empty(),
+        "deleted thread turns must be gone"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64("SELECT COUNT(*) FROM proj_approvals WHERE thread_id = 't-del'")
+            .await
+            .expect("approval count"),
+        0,
+        "thread approvals must be removed"
+    );
+    assert!(
+        storage
+            .get_project("p-del")
+            .await
+            .expect("get_project")
+            .is_some(),
+        "project files/workspace ownership must remain untouched"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64("SELECT COUNT(*) FROM proj_workspaces WHERE project_id = 'p-del'")
+            .await
+            .expect("workspace count"),
+        1,
+        "workspace rows must remain untouched"
+    );
+}

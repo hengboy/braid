@@ -2707,3 +2707,81 @@ async fn no_project_post_is_idempotent_and_its_threads_route_is_not_404() {
         "a fresh hidden space has no threads"
     );
 }
+
+#[tokio::test]
+async fn archived_threads_route_lists_archives_and_excludes_them_from_normal_lists() {
+    let rig = new_rig(HostKind::LocalEmbedded, vec![], None).await;
+    let router = build_router(rig.state.clone());
+    let project_id = rig
+        .storage
+        .list_projects()
+        .await
+        .expect("projects")
+        .into_iter()
+        .next()
+        .expect("seeded project")
+        .project_id;
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET archived_at = {} WHERE thread_id = '{}'",
+            now_ms(),
+            rig.thread_id
+        ))
+        .await
+        .expect("archive thread row");
+
+    let archived = http(
+        router.clone(),
+        with_bearer(request("GET", "/api/archived-threads"), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        archived.status(),
+        StatusCode::OK,
+        "GET /api/archived-threads must be a real route"
+    );
+    let archived: Value = body_json(archived).await;
+    assert!(
+        archived["threads"]
+            .as_array()
+            .expect("archived threads array")
+            .iter()
+            .any(|t| t["thread_id"] == json!(rig.thread_id)),
+        "the archived thread must appear in ThreadsResponse"
+    );
+
+    let project_threads = http(
+        router.clone(),
+        with_bearer(
+            request("GET", &format!("/api/projects/{project_id}/threads")),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(project_threads.status(), StatusCode::OK);
+    let project_threads: Value = body_json(project_threads).await;
+    assert!(
+        project_threads["threads"]
+            .as_array()
+            .expect("threads array")
+            .iter()
+            .all(|t| t["thread_id"] != json!(rig.thread_id)),
+        "project thread listing must exclude archived threads"
+    );
+
+    let recent = http(
+        router,
+        with_bearer(request("GET", "/api/recent-threads"), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(recent.status(), StatusCode::OK);
+    let recent: Value = body_json(recent).await;
+    assert!(
+        recent["threads"]
+            .as_array()
+            .expect("recent threads array")
+            .iter()
+            .all(|t| t["thread_id"] != json!(rig.thread_id)),
+        "recent thread listing must exclude archived threads"
+    );
+}

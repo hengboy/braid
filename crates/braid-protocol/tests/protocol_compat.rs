@@ -1226,6 +1226,9 @@ fn additive_commands_are_recognized_instead_of_falling_back_to_unknown() {
         "checkpoint_undo_restore",
         "quick_action_run",
         "action_approval_respond",
+        "thread_archive",
+        "thread_unarchive",
+        "thread_delete",
     ] {
         assert!(command_method_is_known(method), "{method} must be known");
     }
@@ -1921,4 +1924,72 @@ fn hidden_project_json_stays_additive_on_the_project_dto() {
         "a missing optional auto_worktree must still round-trip"
     );
     assert_eq!(legacy_value["auto_worktree"], json!(null));
+}
+
+// Thread lifecycle: archived_at is additive and optional on the wire.
+#[test]
+fn thread_archived_at_is_additive_and_round_trips() {
+    let legacy: Thread = serde_json::from_value(json!({
+        "thread_id": "t-archive-1",
+        "title": "Legacy thread",
+        "future_flag": true
+    }))
+    .expect("a thread without archived_at and with an unknown field must deserialize");
+    let legacy_value = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(legacy_value["thread_id"], json!("t-archive-1"));
+    assert!(
+        legacy_value.get("archived_at").is_some(),
+        "archived_at must be a declared nullable field"
+    );
+    assert_eq!(legacy_value["archived_at"], json!(null));
+    assert!(legacy_value.get("future_flag").is_none());
+
+    let archived: Thread = serde_json::from_value(json!({
+        "thread_id": "t-archive-2",
+        "archived_at": 1_700_000_000_123i64,
+        "future_flag": true
+    }))
+    .expect("a thread with archived_at and an unknown field must deserialize");
+    let value = serde_json::to_value(&archived).unwrap();
+    assert_eq!(value["archived_at"], json!(1_700_000_000_123i64));
+    assert!(value.get("future_flag").is_none());
+}
+
+#[test]
+fn thread_delete_event_and_lifecycle_commands_round_trip_on_the_wire() {
+    let deleted: ServerEvent = serde_json::from_value(json!({
+        "type": "thread_deleted",
+        "thread_id": "t-deleted",
+        "future_flag": true
+    }))
+    .expect("thread_deleted must be a known server event");
+    let value = serde_json::to_value(&deleted).unwrap();
+    assert_eq!(value["type"], json!("thread_deleted"));
+    assert_eq!(value["thread_id"], json!("t-deleted"));
+    assert!(value.get("future_flag").is_none());
+
+    for method in ["thread_archive", "thread_unarchive", "thread_delete"] {
+        let command: Command =
+            serde_json::from_value(json!({ "method": method, "thread_id": "t-lifecycle" }))
+                .unwrap_or_else(|_| panic!("{method} must accept a thread_id"));
+        assert!(
+            !matches!(command, Command::Unknown),
+            "{method} must decode to a known command variant"
+        );
+        let value = serde_json::to_value(&command).unwrap();
+        assert_eq!(value["method"], json!(method));
+        assert_eq!(value["thread_id"], json!("t-lifecycle"));
+    }
+}
+
+#[test]
+fn thread_deleted_stays_known_while_a_future_event_is_unknown() {
+    assert!(
+        event_type_is_known("thread_deleted"),
+        "thread_deleted must be a known event type"
+    );
+    assert!(
+        !event_type_is_known("future_thread_lifecycle_event"),
+        "an unrecognized event type must still degrade to Unknown"
+    );
 }

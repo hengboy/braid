@@ -222,6 +222,17 @@ pub(crate) async fn list_recent_threads(
     Ok(Json(ThreadsResponse { threads }))
 }
 
+/// List every archived thread across each project, newest archived first.
+///
+/// Archiving is an explicit separate listing: the ordinary project and recent-thread listings never
+/// return an archived row, so this route is the only way to discover one.
+pub(crate) async fn list_archived_threads(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<ThreadsResponse>, ApiError> {
+    let threads = state.storage.list_archived_threads().await?;
+    Ok(Json(ThreadsResponse { threads }))
+}
+
 /// Whether `value` has the URL-safe token shape a stored project identifier uses.
 fn is_project_identifier(value: &str) -> bool {
     !value.is_empty()

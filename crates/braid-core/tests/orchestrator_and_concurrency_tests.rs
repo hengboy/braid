@@ -10101,3 +10101,220 @@ async fn hidden_space_worktree_thread_skips_worktrees_checkpoints_and_pr_sync() 
     );
     handle.shutdown().await;
 }
+
+// Thread lifecycle: archive/unarchive/delete command handling.
+#[tokio::test]
+async fn thread_archive_and_unarchive_emit_thread_updated_with_archived_at() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let archived = rig
+        .submit(
+            "archive-1",
+            Command::ThreadArchive {
+                thread_id: rig.tid.clone(),
+            },
+        )
+        .await;
+    assert_eq!(archived.status, CommandStatus::Accepted);
+    let thread: braid_protocol::domain::Thread =
+        serde_json::from_value(archived.data.clone()).expect("archived thread");
+    assert_eq!(thread.thread_id, rig.tid);
+    assert!(
+        thread.archived_at.is_some(),
+        "archive must return an archived thread"
+    );
+    let stored = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("get_thread")
+        .expect("thread exists");
+    assert!(stored.archived_at.is_some());
+
+    let unarchived = rig
+        .submit(
+            "unarchive-1",
+            Command::ThreadUnarchive {
+                thread_id: rig.tid.clone(),
+            },
+        )
+        .await;
+    assert_eq!(unarchived.status, CommandStatus::Accepted);
+    let thread: braid_protocol::domain::Thread =
+        serde_json::from_value(unarchived.data.clone()).expect("unarchived thread");
+    assert!(
+        thread.archived_at.is_none(),
+        "unarchive must clear archived_at"
+    );
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.event,
+            ServerEvent::ThreadUpdated { thread } if thread.thread_id == rig.tid && thread.archived_at.is_some()
+        )),
+        "archive must commit ThreadUpdated with archived_at"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.event,
+            ServerEvent::ThreadUpdated { thread } if thread.thread_id == rig.tid && thread.archived_at.is_none()
+        )),
+        "unarchive must commit ThreadUpdated with cleared archived_at"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_delete_commits_deleted_event_and_closes_provider_session() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let first = rig.send("m-del", "hold").await;
+    let turn_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.active(&turn_id).await);
+    rig.provider.release_start();
+    let storage = rig.storage.clone();
+    let tid = rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.provider_session_id)
+                    .is_some()
+            }
+        })
+        .await
+    );
+    rig.handle
+        .submit(envelope(
+            "cancel-del",
+            Command::TurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("cancel");
+    assert!(rig.status(&turn_id, TurnStatus::Cancelled).await);
+
+    let session_before_delete = rig.provider.close_session_calls().len();
+    let deleted = rig
+        .submit(
+            "delete-1",
+            Command::ThreadDelete {
+                thread_id: rig.tid.clone(),
+            },
+        )
+        .await;
+    assert_eq!(deleted.status, CommandStatus::Accepted);
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.event,
+            ServerEvent::ThreadDeleted { thread_id } if thread_id == &rig.tid
+        )),
+        "delete must commit ThreadDeleted"
+    );
+    let closed = rig.provider.close_session_calls();
+    assert!(
+        closed.len() > session_before_delete,
+        "delete must close the thread provider session, not merely reuse an earlier close"
+    );
+    assert!(
+        closed.iter().any(|id| id.starts_with("mock-session-")),
+        "delete must close the session that belonged to the deleted thread"
+    );
+    assert!(
+        rig.storage
+            .get_thread(&rig.tid)
+            .await
+            .expect("get_thread")
+            .is_none(),
+        "deleted thread row must be removed"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_lifecycle_commands_reject_active_turns_without_mutation() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let first = rig.send("m-active", "hold").await;
+    let turn_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.active(&turn_id).await);
+
+    for (id, command) in [
+        (
+            "archive-active",
+            Command::ThreadArchive {
+                thread_id: rig.tid.clone(),
+            },
+        ),
+        (
+            "unarchive-active",
+            Command::ThreadUnarchive {
+                thread_id: rig.tid.clone(),
+            },
+        ),
+        (
+            "delete-active",
+            Command::ThreadDelete {
+                thread_id: rig.tid.clone(),
+            },
+        ),
+    ] {
+        let response = rig.submit(id, command).await;
+        assert_eq!(
+            response.status,
+            CommandStatus::Rejected,
+            "{id} must be rejected while a turn is active"
+        );
+        assert_eq!(
+            response
+                .error
+                .as_ref()
+                .expect("rejected command carries error")
+                .code,
+            braid_protocol::error::ErrorCode::InvalidState,
+            "{id} must report invalid_state"
+        );
+    }
+    let stored = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("get_thread")
+        .expect("thread exists");
+    assert!(
+        stored.archived_at.is_none(),
+        "rejected lifecycle commands must not mutate the thread"
+    );
+    rig.handle.shutdown().await;
+}

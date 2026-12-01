@@ -280,6 +280,9 @@ pub struct Thread {
     pub queue_held: bool,
     pub last_event_seq: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub archived_at: Option<i64>,
 }
 
 /// One user-agent exchange, including first-class queued turns.
@@ -748,6 +751,9 @@ pub enum ServerEvent {
     ThreadRenamed {
         thread: Thread,
     },
+    ThreadDeleted {
+        thread_id: String,
+    },
     PullRequestsUpdated {
         thread_id: String,
         pull_requests: Vec<PullRequestRecord>,
@@ -788,6 +794,7 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "action_approval_resolved",
     "quick_actions_updated",
     "thread_renamed",
+    "thread_deleted",
     "pull_requests_updated",
     "remote_hosts_updated",
 ];
@@ -902,6 +909,9 @@ enum KnownServerEvent {
     },
     ThreadRenamed {
         thread: Thread,
+    },
+    ThreadDeleted {
+        thread_id: String,
     },
     PullRequestsUpdated {
         thread_id: String,
@@ -1041,6 +1051,7 @@ impl From<KnownServerEvent> for ServerEvent {
                 Self::QuickActionsUpdated { workspace_id }
             }
             KnownServerEvent::ThreadRenamed { thread } => Self::ThreadRenamed { thread },
+            KnownServerEvent::ThreadDeleted { thread_id } => Self::ThreadDeleted { thread_id },
             KnownServerEvent::PullRequestsUpdated {
                 thread_id,
                 pull_requests,

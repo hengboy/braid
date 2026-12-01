@@ -676,6 +676,11 @@ impl Actor {
             Command::MessageSubmit(params) => self.prepare_handoff(params).await?,
             _ => None,
         };
+        // Deleting a thread releases its provider session before the row disappears, and the close
+        // happens outside the write transaction so a slow provider shutdown never holds the writer.
+        if let Command::ThreadDelete { thread_id } = &envelope.command {
+            self.close_thread_session_for_delete(thread_id).await;
+        }
         let mut transaction = self.storage.write_pool().begin().await?;
         let mut responded_approval: Option<String> = None;
         let mut outcome = match envelope.command {
@@ -732,6 +737,18 @@ impl Actor {
             | Command::Unknown => not_handled_by_runtime(),
             Command::ThreadRename { thread_id, title } => {
                 self.plan_thread_rename(&mut transaction, &thread_id, title, now)
+                    .await?
+            }
+            Command::ThreadArchive { thread_id } => {
+                self.plan_thread_archive(&mut transaction, &thread_id, now)
+                    .await?
+            }
+            Command::ThreadUnarchive { thread_id } => {
+                self.plan_thread_unarchive(&mut transaction, &thread_id, now)
+                    .await?
+            }
+            Command::ThreadDelete { thread_id } => {
+                self.plan_thread_delete(&mut transaction, &thread_id)
                     .await?
             }
             Command::QueuedTurnEdit {
@@ -1059,6 +1076,157 @@ impl Actor {
             .push(("thread_renamed", ServerEvent::ThreadRenamed { thread }));
         outcome.data = json!({ "thread_id": thread_id, "title": title });
         Ok(outcome)
+    }
+
+    /// Stamp a thread archived and commit its refreshed projection.
+    ///
+    /// A thread with a queued, preparing, running or approval-waiting turn is rejected without any
+    /// mutation: archiving a live conversation would hide it from the listings that drive it.
+    async fn plan_thread_archive(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        if thread_has_active_turns(transaction, thread_id).await? {
+            return Ok(thread_lifecycle_busy(thread_id, "archived"));
+        }
+        sqlx::query("UPDATE proj_threads SET archived_at = ?, updated_at = ? WHERE thread_id = ?")
+            .bind(now)
+            .bind(now)
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+        thread.archived_at = Some(now);
+        thread.updated_at = now;
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread.clone(),
+            },
+        ));
+        outcome.data = serde_json::to_value(&thread)?;
+        Ok(outcome)
+    }
+
+    /// Clear a thread's archive marker and commit its refreshed projection.
+    async fn plan_thread_unarchive(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        if thread_has_active_turns(transaction, thread_id).await? {
+            return Ok(thread_lifecycle_busy(thread_id, "unarchived"));
+        }
+        sqlx::query(
+            "UPDATE proj_threads SET archived_at = NULL, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        thread.archived_at = None;
+        thread.updated_at = now;
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread.clone(),
+            },
+        ));
+        outcome.data = serde_json::to_value(&thread)?;
+        Ok(outcome)
+    }
+
+    /// Remove a thread and every row that belongs to it, committing one deletion event.
+    ///
+    /// Turns (queued ones included), approvals, checkpoints and pull-request rows go first, then
+    /// the thread row. Project, workspace and filesystem state stay untouched. The provider session
+    /// was already closed before this transaction opened.
+    async fn plan_thread_delete(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+    ) -> Result<Outcome, CoreError> {
+        if load_thread(transaction, thread_id).await?.is_none() {
+            return Ok(thread_not_found(thread_id));
+        }
+        if thread_has_active_turns(transaction, thread_id).await? {
+            return Ok(thread_lifecycle_busy(thread_id, "deleted"));
+        }
+        for statement in [
+            "DELETE FROM proj_approvals WHERE thread_id = ?",
+            "DELETE FROM proj_turns WHERE thread_id = ?",
+            "DELETE FROM checkpoints WHERE thread_id = ?",
+            "DELETE FROM proj_pull_requests WHERE thread_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(thread_id)
+                .execute(&mut **transaction)
+                .await?;
+        }
+        sqlx::query("DELETE FROM proj_threads WHERE thread_id = ?")
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events.push((
+            "thread_deleted",
+            ServerEvent::ThreadDeleted {
+                thread_id: thread_id.to_owned(),
+            },
+        ));
+        outcome.data = json!({ "thread_id": thread_id });
+        Ok(outcome)
+    }
+
+    /// Close the provider session of a thread that is about to be deleted.
+    ///
+    /// Best-effort: the delete transaction decides whether the command is accepted, so a failure or
+    /// a busy thread here must not become a command error. A thread with an active or queued turn is
+    /// skipped so its delete rejection leaves a usable session behind.
+    async fn close_thread_session_for_delete(&self, thread_id: &str) {
+        let Ok(Some(thread)) = self.storage.get_thread(thread_id).await else {
+            return;
+        };
+        let Some(session_id) = thread.provider_session_id.clone() else {
+            return;
+        };
+        let busy = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM proj_turns WHERE thread_id = ? \
+             AND status IN ('preparing', 'running', 'waiting_approval', 'queued')",
+        )
+        .bind(thread_id)
+        .fetch_one(self.storage.read_pool())
+        .await;
+        if !matches!(busy, Ok(0)) {
+            return;
+        }
+        match self.providers.get(&thread.provider) {
+            Some(adapter) => {
+                if let Err(error) = adapter.close_session(&session_id).await {
+                    tracing::warn!(
+                        provider = %thread.provider,
+                        %session_id,
+                        %error,
+                        "closing the deleted thread's provider session failed"
+                    );
+                }
+            }
+            None => tracing::warn!(
+                provider = %thread.provider,
+                %session_id,
+                "no adapter registered to close the deleted thread's provider session"
+            ),
+        }
     }
 
     /// Persist a derived title as the thread projection, commit one update event and publish it.
@@ -1447,6 +1615,7 @@ impl Actor {
             queue_held: false,
             last_event_seq: 0,
             updated_at: now,
+            archived_at: None,
         };
         insert_thread(transaction, &thread).await?;
 
@@ -5336,6 +5505,27 @@ fn setup_warning_activity(thread: &Thread, warning: &TrustWarning, now: i64) -> 
         payload: json!({ "action_id": warning.action_id }),
         created_at: now,
     }
+}
+
+/// Rejection for a lifecycle command that addresses a thread this host does not know.
+fn thread_not_found(thread_id: &str) -> Outcome {
+    Outcome::rejected_with(
+        thread_id,
+        ErrorCode::NotFound,
+        format!("thread `{thread_id}` does not exist"),
+    )
+}
+
+/// Rejection for a lifecycle command whose thread still owns a turn.
+fn thread_lifecycle_busy(thread_id: &str, action: &str) -> Outcome {
+    Outcome::rejected_with(
+        thread_id,
+        ErrorCode::InvalidState,
+        format!(
+            "a thread with an active or queued turn cannot be {action}; cancel or finish the \
+             turn first"
+        ),
+    )
 }
 
 /// Rejection returned by a command this runtime build does not execute.

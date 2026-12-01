@@ -37,7 +37,7 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, stat
 /// Selected columns of a persisted thread, in the order [`thread_from_row`] reads them.
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
      provider, provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
-     queue_held, last_event_seq, updated_at";
+     queue_held, last_event_seq, updated_at, archived_at";
 
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
@@ -786,10 +786,13 @@ impl Storage {
     }
 
     /// List the threads of a project, most recently updated first.
+    ///
+    /// Archived threads are an explicit separate listing, so an ordinary project listing never
+    /// returns them; [`Storage::get_thread`] still reads one directly.
     pub async fn list_threads(&self, project_id: &str) -> Result<Vec<Thread>, CoreError> {
         let sql = format!(
             "SELECT {THREAD_COLUMNS} FROM proj_threads WHERE project_id = ? \
-             ORDER BY updated_at DESC, thread_id"
+             AND archived_at IS NULL ORDER BY updated_at DESC, thread_id"
         );
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
@@ -800,16 +803,98 @@ impl Storage {
     /// List the most recently updated threads across every project, newest first.
     ///
     /// The bound is caller-supplied and read exactly as given, so the route exposing this listing
-    /// owns the request limit. Ties fall back to the identifier to keep the order stable.
+    /// owns the request limit. Ties fall back to the identifier to keep the order stable. Archived
+    /// threads are excluded, matching the project listing.
     pub async fn list_recent_threads(&self, limit: i64) -> Result<Vec<Thread>, CoreError> {
         let sql = format!(
-            "SELECT {THREAD_COLUMNS} FROM proj_threads ORDER BY updated_at DESC, thread_id \
-             LIMIT ?"
+            "SELECT {THREAD_COLUMNS} FROM proj_threads WHERE archived_at IS NULL \
+             ORDER BY updated_at DESC, thread_id LIMIT ?"
         );
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(limit))
             .await?;
         rows.iter().map(thread_from_row).collect()
+    }
+
+    /// List every archived thread, most recently archived first.
+    pub async fn list_archived_threads(&self) -> Result<Vec<Thread>, CoreError> {
+        let sql = format!(
+            "SELECT {THREAD_COLUMNS} FROM proj_threads WHERE archived_at IS NOT NULL \
+             ORDER BY archived_at DESC, thread_id"
+        );
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
+        rows.iter().map(thread_from_row).collect()
+    }
+
+    /// Mark a thread archived and return its refreshed projection.
+    ///
+    /// Archiving stamps `archived_at` with the current time and refreshes `updated_at`, so the
+    /// archive listing sorts by when the operator archived it. Re-archiving keeps working and
+    /// simply reports the new stamp.
+    pub async fn archive_thread(&self, thread_id: &str) -> Result<Thread, CoreError> {
+        let now = crate::now_ms();
+        let affected = sqlx::query(
+            "UPDATE proj_threads SET archived_at = ?, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(thread_id)
+        .execute(&self.write_pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        self.get_thread(thread_id).await?.ok_or(CoreError::NotFound)
+    }
+
+    /// Clear a thread's archive marker and return its refreshed projection.
+    pub async fn unarchive_thread(&self, thread_id: &str) -> Result<Thread, CoreError> {
+        let now = crate::now_ms();
+        let affected = sqlx::query(
+            "UPDATE proj_threads SET archived_at = NULL, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(thread_id)
+        .execute(&self.write_pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        self.get_thread(thread_id).await?.ok_or(CoreError::NotFound)
+    }
+
+    /// Permanently remove a thread and every row that belongs to it.
+    ///
+    /// One transaction deletes the thread's turns (queued turns included), approvals, checkpoints
+    /// and pull-request rows before the thread row itself. Project, workspace and on-disk state are
+    /// never touched: deleting a conversation must not remove the checkout it ran in. Attachment
+    /// metadata survives with its thread reference cleared so a shared blob stays collectable by
+    /// the ordinary blob maintenance path.
+    pub async fn delete_thread(&self, thread_id: &str) -> Result<(), CoreError> {
+        let mut transaction = self.write_pool.begin().await?;
+        for statement in [
+            "DELETE FROM proj_approvals WHERE thread_id = ?",
+            "DELETE FROM proj_turns WHERE thread_id = ?",
+            "DELETE FROM checkpoints WHERE thread_id = ?",
+            "DELETE FROM proj_pull_requests WHERE thread_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(thread_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        let affected = sqlx::query("DELETE FROM proj_threads WHERE thread_id = ?")
+            .bind(thread_id)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Thread identifiers bound to one workspace, in the same order as the durable thread list.
@@ -1707,6 +1792,7 @@ pub(crate) fn thread_from_row(row: &SqliteRow) -> Result<Thread, CoreError> {
         queue_held: row.try_get::<i64, _>("queue_held")? != 0,
         last_event_seq: row.try_get("last_event_seq")?,
         updated_at: row.try_get("updated_at")?,
+        archived_at: row.try_get("archived_at")?,
     })
 }
 
