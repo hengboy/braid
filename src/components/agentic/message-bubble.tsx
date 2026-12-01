@@ -2,6 +2,7 @@ import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
 import type { ReactNode } from "react";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
+import { MarkdownText } from "./markdown-text";
 import { BlobOutput, ToolTrace } from "./tool-trace";
 
 export type MessageAuthor = "user" | "assistant";
@@ -93,9 +94,13 @@ export function MessageBubble({
         {isAssistant ? "Agent" : "You"}
       </span>
       {text ? (
-        <p className="text-sm whitespace-pre-wrap text-foreground">
-          {renderContextLinks(text)}
-        </p>
+        isAssistant ? (
+          <MarkdownText text={text} />
+        ) : (
+          <p className="text-sm whitespace-pre-wrap text-foreground">
+            {renderContextLinks(text)}
+          </p>
+        )
       ) : null}
       {showsAttachments ? (
         <div className="flex flex-wrap gap-2">

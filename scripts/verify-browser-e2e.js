@@ -250,8 +250,8 @@ function createFakeCliEnvironment(repoRoot, useLiveCli) {
   const delayedCodex = path.join(binDir, "fake_codex_delayed.mjs");
   const delayedSource = readFileSync(fakeCodexScript, "utf8")
     .replace(
-      "function handleTurnStart(id) {",
-      "async function handleTurnStart(id) {",
+      "function handleTurnStart(id, params) {",
+      "async function handleTurnStart(id, params) {",
     )
     .replace(
       '  if (env.FAKE_CODEX_APPROVAL === "1") {',
@@ -1156,6 +1156,65 @@ async function runPureBrowserProfile({
       "Selecting the long model did not reach the composer trigger.",
     );
     console.log("PASS pure-browser-model-cascade-stable-height-and-long-label");
+
+    // ---------------------------------------------------------- markdown output
+    // Assistant replies render Markdown as semantic elements instead of literal
+    // text: one GFM document with a heading, list, table and fenced code block.
+    await createThreadThroughUi(page, "main");
+    await selectCodexModel(page);
+    await submitViaForm(page, "markdown showcase");
+    const markdownHeading = page.getByRole("heading", {
+      name: "Release notes",
+      exact: true,
+    });
+    await markdownHeading.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await page.waitForFunction(
+      () => {
+        const section = document.querySelector(
+          'section[aria-label="Thread workspace"]',
+        );
+        return Boolean(
+          section &&
+            Array.from(section.querySelectorAll("span")).some(
+              (element) => element.textContent?.trim() === "Idle",
+            ),
+        );
+      },
+      undefined,
+      { timeout: LONG_TIMEOUT },
+    );
+    const assistantMessage = page.locator('[data-message-author="assistant"]');
+    check(
+      (await assistantMessage.locator("li").count()) === 3,
+      "The assistant Markdown reply did not render three list items.",
+    );
+    const markdownTable = page.getByRole("table");
+    check(
+      (await markdownTable
+        .getByRole("columnheader", { name: "Area", exact: true })
+        .count()) === 1,
+      "The assistant Markdown table is missing the Area header.",
+    );
+    check(
+      (await markdownTable
+        .getByRole("columnheader", { name: "Status", exact: true })
+        .count()) === 1,
+      "The assistant Markdown table is missing the Status header.",
+    );
+    check(
+      (
+        (await assistantMessage.locator("pre code").first().textContent()) ?? ""
+      ).includes("const answer = 42;"),
+      "The assistant Markdown code block lost its content.",
+    );
+    check(
+      !((await assistantMessage.textContent()) ?? "").includes(
+        "## Release notes",
+      ),
+      "A literal Markdown heading survived in the assistant reply.",
+    );
+    await screenshot(page, screenshotDir, "p7-markdown-output");
+    console.log("PASS pure-browser-markdown-semantic-output");
 
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();

@@ -46,9 +46,32 @@ function notify(method, params) {
   send({ jsonrpc: "2.0", method, params });
 }
 
+const MARKDOWN_SHOWCASE = [
+  "## Release notes",
+  "",
+  "This release ships **important changes** to the workbench.",
+  "",
+  "- Faster startup",
+  "- Safer indexing",
+  "- Clearer diagnostics",
+  "",
+  "| Area | Status |",
+  "| --- | --- |",
+  "| Composer | Ready |",
+  "| Timeline | Ready |",
+  "",
+  "```ts",
+  "const answer = 42;",
+  "```",
+].join("\n");
+
+// The agent message body for the current turn: the deterministic Markdown
+// showcase when the prompt asks for it, otherwise the plain greeting.
+let turnText = "hello from fake";
+
 function completeTurn() {
   notify("item/completed", {
-    item: { id: ITEM_ID, type: "agentMessage", text: "hello from fake" },
+    item: { id: ITEM_ID, type: "agentMessage", text: turnText },
   });
   notify("turn/completed", {
     threadId: THREAD_ID,
@@ -60,13 +83,16 @@ function completeTurn() {
 // (`Item/commandExecution/requestApproval`) server-request method names are supported.
 let pendingApproval = null;
 
-function handleTurnStart(id) {
+function handleTurnStart(id, params) {
+  turnText = steerText(params).toLowerCase().includes("markdown showcase")
+    ? MARKDOWN_SHOWCASE
+    : "hello from fake";
   notify("turn/started", { threadId: THREAD_ID });
   notify("item/started", { item: { id: ITEM_ID, type: "agentMessage" } });
   notify("item/agentMessage/delta", {
     threadId: THREAD_ID,
     itemId: ITEM_ID,
-    delta: "hello from fake",
+    delta: turnText,
   });
 
   if (env.FAKE_CODEX_AUTH_ERROR === "1") {
@@ -250,7 +276,7 @@ lines.on("line", (line) => {
       }
       break;
     case "turn/start":
-      handleTurnStart(frame.id);
+      handleTurnStart(frame.id, frame.params);
       break;
     case "turn/steer":
       reply(frame.id, { accepted: true });

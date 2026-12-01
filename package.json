@@ -30,7 +30,9 @@
     "lucide-react": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",
+    "react-markdown": "catalog:",
     "react-resizable-panels": "catalog:",
+    "remark-gfm": "catalog:",
     "shiki": "catalog:",
     "zustand": "catalog:"
   },
