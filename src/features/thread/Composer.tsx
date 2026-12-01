@@ -103,12 +103,15 @@ function agentGroups(
   descriptor?: HostDescriptor,
 ): AgentGroup[] {
   const providers = descriptor?.available_providers ?? [];
-  const fallbackModel = (): AgentModel => ({
-    id: thread.model,
-    label: thread.model,
-    efforts: thread.reasoning_effort ? [thread.reasoning_effort] : [],
-    defaultEffort: thread.reasoning_effort,
-  });
+  const fallbackModel = (supportsReasoning = true): AgentModel => {
+    const effort = supportsReasoning ? thread.reasoning_effort : null;
+    return {
+      id: thread.model,
+      label: thread.model,
+      efforts: effort ? [effort] : [],
+      defaultEffort: effort,
+    };
+  };
   if (providers.length === 0) {
     return [
       {
@@ -119,20 +122,26 @@ function agentGroups(
       },
     ];
   }
-  return providers.map((provider) => ({
-    id: provider.provider_id,
-    label: provider.display_name,
-    health: provider.health.status,
-    models:
-      provider.models.length > 0
-        ? provider.models.map((model) => ({
-            id: model.model_id,
-            label: model.display_name,
-            efforts: model.reasoning_efforts,
-            defaultEffort: model.default_reasoning_effort,
-          }))
-        : [fallbackModel()],
-  }));
+  return providers.map((provider) => {
+    const reasoningSupported =
+      provider.capabilities.supports_reasoning_effort !== false;
+    return {
+      id: provider.provider_id,
+      label: provider.display_name,
+      health: provider.health.status,
+      models:
+        provider.models.length > 0
+          ? provider.models.map((model) => ({
+              id: model.model_id,
+              label: model.display_name,
+              efforts: reasoningSupported ? model.reasoning_efforts : [],
+              defaultEffort: reasoningSupported
+                ? model.default_reasoning_effort
+                : null,
+            }))
+          : [fallbackModel(reasoningSupported)],
+    };
+  });
 }
 
 function reasoningOptions(
