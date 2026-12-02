@@ -797,6 +797,7 @@ function hostCapabilities(
     supports_diagnostics: false,
     supports_pr_sync: false,
     supports_handoff: false,
+    supports_issue_sync: false,
     ...overrides,
   };
 }
