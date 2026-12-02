@@ -52,7 +52,11 @@ const SDK_BRIDGE_RELATIVE_PATH: &str = "tools/sdk-bridge/braid-sdk-bridge";
 
 /// Command-line surface of the host.
 #[derive(Debug, Parser)]
-#[command(name = "braid", version, about = "Local multi-agent workbench host")]
+#[command(
+    name = "braid",
+    version,
+    about = "Local cross-harness orchestration host"
+)]
 struct Cli {
     /// Subcommand to run.
     #[command(subcommand)]
