@@ -5,7 +5,7 @@
 //! per-turn runtime keeps the child's stdin, pending approval ids and activity monitor so steering,
 //! approval responses and cancellation can reach the same process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,6 +42,13 @@ const ONESHOT_REQUEST_ID: u64 = 2;
 
 /// How long a request the adapter awaits a reply for may stay unanswered.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Upper bound on `model/list` pages one discovery reads, so a hostile or buggy provider cannot
+/// keep pagination running forever.
+const MAX_MODEL_PAGES: usize = 64;
+
+/// Model id of the neutral descriptor used when the CLI reports no model at all.
+const DEFAULT_MODEL_ID: &str = "codex/default";
 
 /// Per-turn state shared by the reader, watchdog and public adapter calls.
 struct TurnRuntime {
@@ -279,10 +286,12 @@ impl CodexAdapter {
 
     /// Loads the live model catalog from the installed `app-server`'s `model/list` method.
     ///
-    /// The local CLI is the catalog source, so the descriptors match what this installation and
-    /// the user's `~/.codex/config.toml` expose. Discovery runs in the system temp directory so no
-    /// project layer is attached, and a failed or empty discovery is reported as `None` so the
-    /// caller can use the neutral static fallback. The child is terminated on every path.
+    /// Discovery follows each non-empty `nextCursor` until the catalog ends. When no page yields a
+    /// row, the CLI's active configuration supplies the single selectable model, and only a failed
+    /// or empty configuration read falls back to the neutral sentinel. The local CLI is the catalog
+    /// source, so the descriptors match what this installation and the user's `~/.codex/config.toml`
+    /// expose. Discovery runs in the system temp directory so no project layer is attached, and the
+    /// child is terminated on every path.
     async fn discover_models(&self) -> Option<Vec<ModelDescriptor>> {
         let AppServer {
             process,
@@ -291,11 +300,15 @@ impl CodexAdapter {
             stderr,
         } = self.open_app_server(&std::env::temp_dir()).await.ok()?;
         process::spawn_stderr_drain(stderr, "codex", None);
-        let outcome = exchange_request(&mut stdin, &mut stdout, "model/list", json!({})).await;
-        // The catalog reply is the only thing this child was spawned for.
+        let catalog = collect_catalog(&mut stdin, &mut stdout).await;
+        let models = if catalog.is_empty() {
+            configured_or_neutral(&mut stdin, &mut stdout).await
+        } else {
+            catalog
+        };
+        // The catalog and configuration replies are the only things this child was spawned for.
         process.terminate().await;
-        let models = protocol::model_catalog(&outcome.ok()?);
-        (!models.is_empty()).then_some(models)
+        Some(models)
     }
 
     fn program(&self) -> Result<String, AdapterError> {
@@ -365,22 +378,61 @@ async fn exchange_request(
     protocol::await_response(stdout, ONESHOT_REQUEST_ID).await
 }
 
-/// Neutral descriptors used when the installed CLI reports no usable catalog.
-fn static_models() -> Vec<ModelDescriptor> {
-    vec![
-        ModelDescriptor {
-            model_id: "gpt-5-codex".to_owned(),
-            display_name: "GPT-5 Codex".to_owned(),
-            reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
-            default_reasoning_effort: Some("medium".to_owned()),
-        },
-        ModelDescriptor {
-            model_id: "gpt-5".to_owned(),
-            display_name: "GPT-5".to_owned(),
-            reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
-            default_reasoning_effort: Some("medium".to_owned()),
-        },
-    ]
+/// Reads every `model/list` page, stopping on an absent, repeated or over-budget cursor.
+///
+/// Rows keep the provider's order and each `model_id` appears once, so a page that repeats an
+/// earlier row never duplicates a selectable model.
+async fn collect_catalog(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+) -> Vec<ModelDescriptor> {
+    let mut models = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_cursors = HashSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_MODEL_PAGES {
+        let params = match cursor.as_deref() {
+            Some(cursor) => json!({ "cursor": cursor }),
+            None => json!({}),
+        };
+        let Ok(result) = exchange_request(stdin, stdout, "model/list", params).await else {
+            break;
+        };
+        for descriptor in protocol::model_catalog(&result) {
+            if seen_ids.insert(descriptor.model_id.clone()) {
+                models.push(descriptor);
+            }
+        }
+        match protocol::next_cursor(&result) {
+            Some(next) if seen_cursors.insert(next.clone()) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    models
+}
+
+/// Resolves the CLI's configured model, falling back to the neutral sentinel only when the
+/// configuration read fails or names no model.
+async fn configured_or_neutral(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+) -> Vec<ModelDescriptor> {
+    match exchange_request(stdin, stdout, "config/read", json!({})).await {
+        Ok(result) => {
+            protocol::configured_model(&result).map_or_else(neutral_models, |model| vec![model])
+        }
+        Err(_) => neutral_models(),
+    }
+}
+
+/// The neutral descriptor used when neither the catalog nor the CLI configuration names a model.
+fn neutral_models() -> Vec<ModelDescriptor> {
+    vec![ModelDescriptor {
+        model_id: DEFAULT_MODEL_ID.to_owned(),
+        display_name: "Codex (default)".to_owned(),
+        reasoning_efforts: Vec::new(),
+        default_reasoning_effort: None,
+    }]
 }
 
 fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
@@ -396,11 +448,15 @@ fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
     };
     let mut params = json!({
         "cwd": ctx.cwd.to_string_lossy(),
-        "model": ctx.model,
-        "effort": ctx.reasoning_effort,
         "approvalPolicy": approval_policy,
         "sandbox": sandbox,
     });
+    // The neutral sentinel means "let the CLI use its own configured defaults", so the request
+    // must carry neither a model id nor an effort.
+    if ctx.model != DEFAULT_MODEL_ID {
+        params["model"] = json!(ctx.model);
+        params["effort"] = json!(ctx.reasoning_effort);
+    }
     if let Some(session) = session {
         params["threadId"] = Value::String(session.to_owned());
     }
@@ -457,10 +513,11 @@ impl ProviderAdapter for CodexAdapter {
         }
     }
 
-    /// Exposes the live local catalog, falling back to the neutral static descriptors only when
-    /// discovery fails or yields no usable rows.
+    /// Exposes the live local catalog: every catalog page, then the CLI's configured model when
+    /// the catalog is empty, and the neutral sentinel only when configuration is unavailable too.
+    /// The result is never empty.
     async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
-        Ok(self.discover_models().await.unwrap_or_else(static_models))
+        Ok(self.discover_models().await.unwrap_or_else(neutral_models))
     }
 
     async fn start_turn(
@@ -527,19 +584,16 @@ impl ProviderAdapter for CodexAdapter {
         });
 
         let turn_start_id = runtime.next_request_id();
+        let mut turn_params = json!({
+            "threadId": runtime.thread_id,
+            "input": protocol::turn_input(&ctx.user_message.text, &ctx.resolved_attachments),
+        });
+        // The neutral sentinel leaves effort unset so the CLI applies its own default.
+        if ctx.model != DEFAULT_MODEL_ID {
+            turn_params["effort"] = json!(ctx.reasoning_effort);
+        }
         runtime
-            .write(&protocol::request(
-                turn_start_id,
-                "turn/start",
-                json!({
-                    "threadId": runtime.thread_id,
-                    "input": protocol::turn_input(
-                        &ctx.user_message.text,
-                        &ctx.resolved_attachments,
-                    ),
-                    "effort": ctx.reasoning_effort,
-                }),
-            ))
+            .write(&protocol::request(turn_start_id, "turn/start", turn_params))
             .await?;
 
         let reader_runtime = runtime.clone();

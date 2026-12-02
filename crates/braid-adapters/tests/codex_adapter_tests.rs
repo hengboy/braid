@@ -1119,19 +1119,21 @@ async fn list_models_returns_non_empty_valid_descriptors() {
         "hidden models must be excluded from the catalog: {models:?}"
     );
 
-    let fallback_adapter =
-        adapter(&dir.join("fallback-models.log")).with_env("FAKE_CODEX_NO_MODEL_CATALOG", "1");
+    let fallback_adapter = adapter(&dir.join("fallback-models.log"))
+        .with_env("FAKE_CODEX_NO_MODEL_CATALOG", "1")
+        .with_env("FAKE_CODEX_CONFIG_READ_ERROR", "1");
     let fallback = fallback_adapter
         .list_models()
         .await
         .expect("fallback list_models should succeed");
-    assert!(
-        !fallback.is_empty(),
-        "fallback list must not be empty when the CLI has no catalog"
+    assert_eq!(
+        fallback.len(),
+        1,
+        "unavailable catalog and config/read should fall back to one neutral sentinel: {fallback:?}"
     );
-    assert!(
-        fallback.iter().any(|model| model.model_id == "gpt-5-codex"),
-        "fallback list must retain gpt-5-codex: {fallback:?}"
+    assert_eq!(
+        fallback[0].model_id, "codex/default",
+        "neutral fallback must use the codex/default sentinel: {fallback:?}"
     );
 }
 
@@ -1202,5 +1204,235 @@ async fn close_session_terminates_tracked_session_processes() {
     assert!(
         process_gone(server_pid),
         "adapter subprocess must be gone after close_session without waiting for an idle timeout"
+    );
+}
+
+fn model_list_frames(path: &Path) -> Vec<Value> {
+    log_frames(path)
+        .into_iter()
+        .filter(|frame| frame.get("method").and_then(Value::as_str) == Some("model/list"))
+        .collect()
+}
+
+#[tokio::test]
+async fn ac004_model_list_follows_pagination_and_returns_each_model_once() {
+    let dir = temp_dir("ac004-pagination");
+    let log = dir.join("frames.log");
+    let page1 = serde_json::json!({
+        "data": [{
+            "id": "model-a",
+            "displayName": "Model A",
+            "hidden": false,
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [
+                { "reasoningEffort": "low" },
+                { "reasoningEffort": "medium" },
+                { "reasoningEffort": "high" }
+            ]
+        }],
+        "nextCursor": "cursor-2"
+    });
+    let page2 = serde_json::json!({
+        "data": [{
+            "id": "model-b",
+            "displayName": "Model B",
+            "hidden": false,
+            "defaultReasoningEffort": "high",
+            "supportedReasoningEfforts": [
+                { "reasoningEffort": "low" },
+                { "reasoningEffort": "medium" },
+                { "reasoningEffort": "high" }
+            ]
+        }],
+        "nextCursor": null
+    });
+    let adapter = adapter(&log)
+        .with_env("FAKE_CODEX_MODEL_PAGE1", page1.to_string())
+        .with_env("FAKE_CODEX_MODEL_PAGE2", page2.to_string());
+
+    let models = adapter
+        .list_models()
+        .await
+        .expect("list_models should succeed");
+
+    let ids: Vec<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["model-a", "model-b"],
+        "discovery must include both pages exactly once: {models:?}"
+    );
+
+    let requests = model_list_frames(&log);
+    assert!(
+        requests.len() >= 2,
+        "discovery must request the next page: {requests:?}"
+    );
+    assert_eq!(
+        requests[0].pointer("/params/cursor"),
+        None,
+        "first model/list request must not carry a cursor: {}",
+        requests[0]
+    );
+    assert_eq!(
+        requests[1]
+            .pointer("/params/cursor")
+            .and_then(Value::as_str),
+        Some("cursor-2"),
+        "second model/list request must carry the next cursor: {}",
+        requests[1]
+    );
+}
+
+#[tokio::test]
+async fn ac004_repeated_cursor_stops_without_duplicate_models() {
+    let dir = temp_dir("ac004-repeated-cursor");
+    let log = dir.join("frames.log");
+    let page1 = serde_json::json!({
+        "data": [{
+            "id": "model-a",
+            "displayName": "Model A",
+            "hidden": false,
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }]
+        }],
+        "nextCursor": "cursor-2"
+    });
+    let page2 = serde_json::json!({
+        "data": [{
+            "id": "model-b",
+            "displayName": "Model B",
+            "hidden": false,
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }]
+        }],
+        "nextCursor": "cursor-2"
+    });
+    let adapter = adapter(&log)
+        .with_env("FAKE_CODEX_MODEL_PAGE1", page1.to_string())
+        .with_env("FAKE_CODEX_MODEL_PAGE2", page2.to_string());
+
+    let models = adapter
+        .list_models()
+        .await
+        .expect("list_models should succeed");
+
+    let ids: Vec<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["model-a", "model-b"],
+        "repeated cursor must stop discovery without duplicating models: {models:?}"
+    );
+    let requests = model_list_frames(&log);
+    assert!(
+        requests.len() <= 2,
+        "repeated cursor must not cause unbounded pagination: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn ac005_model_list_falls_back_to_configured_model_and_effort() {
+    let dir = temp_dir("ac005-config-fallback");
+    let log = dir.join("frames.log");
+    let config = serde_json::json!({
+        "config": {
+            "model": "gpt-6-luna",
+            "model_reasoning_effort": "high"
+        }
+    });
+    let adapter = adapter(&log)
+        .with_env("FAKE_CODEX_MODEL_LIST_ERROR", "1")
+        .with_env("FAKE_CODEX_CONFIG_READ_RESULT", config.to_string());
+
+    let models = adapter
+        .list_models()
+        .await
+        .expect("list_models should succeed");
+
+    assert_eq!(
+        models.len(),
+        1,
+        "configured fallback should return exactly one descriptor: {models:?}"
+    );
+    assert_eq!(models[0].model_id, "gpt-6-luna");
+    assert_eq!(
+        models[0].default_reasoning_effort.as_deref(),
+        Some("high"),
+        "configured fallback must preserve the configured reasoning effort: {:?}",
+        models[0]
+    );
+}
+
+#[tokio::test]
+async fn ac005_neutral_sentinel_omits_model_and_effort_from_turn_requests() {
+    let dir = temp_dir("ac005-neutral-sentinel");
+    let discovery_log = dir.join("discovery.log");
+    let discovery_adapter = adapter(&discovery_log)
+        .with_env("FAKE_CODEX_MODEL_LIST_ERROR", "1")
+        .with_env("FAKE_CODEX_CONFIG_READ_ERROR", "1");
+
+    let models = discovery_adapter
+        .list_models()
+        .await
+        .expect("list_models should succeed");
+
+    assert_eq!(
+        models.len(),
+        1,
+        "neutral fallback should return exactly one descriptor: {models:?}"
+    );
+    assert_eq!(
+        models[0].model_id, "codex/default",
+        "neutral fallback must use the codex/default sentinel: {:?}",
+        models[0]
+    );
+
+    let turn_log = dir.join("turn.log");
+    let turn_input_log = dir.join("turn-input.log");
+    let turn_adapter = adapter(&turn_log).with_env(
+        "FAKE_CODEX_INPUT_LOG",
+        turn_input_log.to_string_lossy().into_owned(),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let mut turn_ctx = ctx(&dir, None);
+    turn_ctx.model = "codex/default".to_owned();
+    turn_ctx.reasoning_effort = None;
+    turn_adapter
+        .start_turn(turn_ctx, tx)
+        .await
+        .expect("start_turn should succeed with the neutral sentinel");
+
+    assert!(
+        next_until(&mut rx, Duration::from_secs(10), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "neutral sentinel turn should complete"
+    );
+
+    let frames = log_frames(&turn_log);
+    let thread_start = frame_for(&frames, "thread/start")
+        .expect("thread/start frame should be logged for the neutral sentinel turn");
+    let thread_params = thread_start
+        .get("params")
+        .unwrap_or(thread_start)
+        .as_object()
+        .expect("thread/start params should be an object");
+    assert!(
+        !thread_params.contains_key("model"),
+        "neutral sentinel must omit model from thread/start: {thread_start}"
+    );
+    assert!(
+        !thread_params.contains_key("effort"),
+        "neutral sentinel must omit effort from thread/start: {thread_start}"
+    );
+
+    let input_frames = input_frames(&turn_input_log);
+    let turn_start = params_for(&input_frames, "turn/start")
+        .as_object()
+        .expect("turn/start params should be an object");
+    assert!(
+        !turn_start.contains_key("effort"),
+        "neutral sentinel must omit effort from turn/start: {turn_start:?}"
     );
 }

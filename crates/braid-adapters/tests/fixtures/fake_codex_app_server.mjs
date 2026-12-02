@@ -213,7 +213,27 @@ lines.on("line", (line) => {
     case "initialize":
       reply(frame.id, { userAgent: "fake-codex" });
       break;
-    case "model/list":
+    case "model/list": {
+      if (env.FAKE_CODEX_MODEL_LIST_ERROR === "1") {
+        send({
+          jsonrpc: "2.0",
+          id: frame.id,
+          error: { code: -32000, message: "model list unavailable" },
+        });
+        break;
+      }
+      if (env.FAKE_CODEX_MODEL_PAGE1) {
+        const page1 = JSON.parse(env.FAKE_CODEX_MODEL_PAGE1);
+        const cursor = frame.params?.cursor;
+        if (cursor === undefined || cursor === null) {
+          reply(frame.id, page1);
+        } else if (env.FAKE_CODEX_MODEL_PAGE2) {
+          reply(frame.id, JSON.parse(env.FAKE_CODEX_MODEL_PAGE2));
+        } else {
+          reply(frame.id, { data: [], nextCursor: null });
+        }
+        break;
+      }
       reply(frame.id, {
         data:
           env.FAKE_CODEX_NO_MODEL_CATALOG === "1"
@@ -253,6 +273,27 @@ lines.on("line", (line) => {
         nextCursor: null,
       });
       break;
+    }
+    case "config/read": {
+      if (env.FAKE_CODEX_CONFIG_READ_ERROR === "1") {
+        send({
+          jsonrpc: "2.0",
+          id: frame.id,
+          error: { code: -32000, message: "config read unavailable" },
+        });
+        break;
+      }
+      if (env.FAKE_CODEX_CONFIG_READ_RESULT) {
+        reply(frame.id, JSON.parse(env.FAKE_CODEX_CONFIG_READ_RESULT));
+        break;
+      }
+      send({
+        jsonrpc: "2.0",
+        id: frame.id,
+        error: { code: -32601, message: "Method not found" },
+      });
+      break;
+    }
     case "thread/start":
     case "thread/resume":
       reply(frame.id, {

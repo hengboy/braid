@@ -236,6 +236,46 @@ pub(crate) fn usage(value: Option<&Value>) -> Option<TurnUsage> {
     })
 }
 
+/// The non-empty page cursor a `model/list` reply reports for the next page.
+///
+/// Both the current camelCase spelling and an older snake_case spelling are accepted; an absent,
+/// empty or non-string cursor means the catalog ended.
+pub(crate) fn next_cursor(result: &Value) -> Option<String> {
+    ["nextCursor", "next_cursor"]
+        .iter()
+        .find_map(|key| result.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_owned)
+}
+
+/// Builds the single descriptor for the model and effort the CLI reports as configured.
+///
+/// The configuration carries no label, so the display name mirrors the model id. A configured
+/// effort stays in `reasoning_efforts` so the picker can keep offering it, while a configuration
+/// without an effort contributes no invented level.
+pub(crate) fn configured_model(result: &Value) -> Option<ModelDescriptor> {
+    let config = result.get("config")?;
+    let model_id = config
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    let default_reasoning_effort = ["model_reasoning_effort", "modelReasoningEffort"]
+        .iter()
+        .find_map(|key| config.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+        .map(str::to_owned);
+    Some(ModelDescriptor {
+        display_name: model_id.clone(),
+        model_id,
+        reasoning_efforts: default_reasoning_effort.iter().cloned().collect(),
+        default_reasoning_effort,
+    })
+}
+
 /// Maps the `model/list` payload of the installed `app-server` into model descriptors.
 ///
 /// The current v2 method answers `{ "data": [...], "nextCursor": null }`; older payloads carry the
