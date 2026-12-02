@@ -21,11 +21,19 @@
       "expires_on": "2027-05-26"
     },
     {
+      "path": "crates/braid-core/src/ports.rs",
+      "kind": "rust-allow",
+      "max_count": 1,
+      "owner": "backend",
+      "reason": "Every tool-completion frame carries its typed evidence inline on the same broadcast and persisted decode path; boxing the heterogeneous variants would split that single frame identity.",
+      "expires_on": "2027-05-26"
+    },
+    {
       "path": "crates/braid-core/src/runtime/orchestrator.rs",
       "kind": "rust-allow",
-      "max_count": 2,
+      "max_count": 3,
       "owner": "backend",
-      "reason": "Restore planning threads explicit persistence and rollback handles, and turn construction binds every persisted field; structs would hide those call sites.",
+      "reason": "Restore planning threads explicit persistence and rollback handles, turn construction binds every persisted field, and the serial actor consumes each RuntimeRequest immediately so the heterogeneous variants stay inline; structs or boxing would hide those call sites.",
       "expires_on": "2027-05-26"
     },
     {

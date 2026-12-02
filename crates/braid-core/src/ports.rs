@@ -26,9 +26,12 @@ use serde::{Deserialize, Serialize};
 ///
 /// The tagged representation is shared by the in-flight broadcast path and the persisted event
 /// log, so a resumed client decodes both through the same type. `Unknown` keeps a frame from a
-/// newer adapter from failing the whole decode.
+/// newer adapter from failing the whole decode. Every tool-completion frame carries its typed
+/// evidence inline because that evidence travels the same broadcast and persisted path and is
+/// decoded on every replay, so a boxed field would only add an allocation to each decode.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum NormalizedAgentEvent {
     /// The provider accepted the turn and, when it has one, its resumable session id.
     TurnStarted { provider_session_id: Option<String> },

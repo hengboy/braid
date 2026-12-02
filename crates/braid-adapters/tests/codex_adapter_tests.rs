@@ -1547,7 +1547,7 @@ rl.on("line", (line) => {
                 ..
             } => Some((
                 tool_call_id.clone(),
-                status.clone(),
+                *status,
                 output_preview.clone(),
                 *exit_code,
                 metadata.clone(),

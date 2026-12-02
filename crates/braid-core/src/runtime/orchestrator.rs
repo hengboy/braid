@@ -404,6 +404,10 @@ impl RuntimeHandle {
 }
 
 /// One unit of work serialised by the actor.
+///
+/// The actor consumes each request immediately, so boxing the largest payload would add an
+/// allocation and a dereference on every request without avoiding a retained allocation.
+#[allow(clippy::large_enum_variant)]
 enum RuntimeRequest {
     /// A client command and the channel its receipt is sent on.
     Command {
@@ -574,6 +578,14 @@ struct PreparedHandoff {
     next_provider: String,
     summary: String,
     source: TextGenerationSource,
+}
+
+/// The terminal evidence an adapter attached to one tool result.
+struct ToolCompletion {
+    status: ToolCallStatus,
+    output_preview: Option<String>,
+    exit_code: Option<i32>,
+    metadata: Option<ToolCallMetadata>,
 }
 
 /// The one loop that applies commands and provider events in arrival order.
@@ -4548,17 +4560,14 @@ impl Actor {
                 exit_code,
                 metadata,
             } => {
-                self.agent_tool_completed(
-                    &thread_id,
-                    &turn_id,
-                    tool_call_id,
+                let completion = ToolCompletion {
                     status,
                     output_preview,
                     exit_code,
                     metadata,
-                    now,
-                )
-                .await
+                };
+                self.agent_tool_completed(&thread_id, &turn_id, tool_call_id, completion, now)
+                    .await
             }
             NormalizedAgentEvent::ApprovalRequested {
                 request_id,
@@ -4807,12 +4816,15 @@ impl Actor {
         thread_id: &str,
         turn_id: &str,
         tool_call_id: String,
-        status: ToolCallStatus,
-        output_preview: Option<String>,
-        exit_code: Option<i32>,
-        metadata: Option<ToolCallMetadata>,
+        completion: ToolCompletion,
         now: i64,
     ) -> Result<(), CoreError> {
+        let ToolCompletion {
+            status,
+            output_preview,
+            exit_code,
+            metadata,
+        } = completion;
         let Some(buffer) = self.bus.buffer_for(thread_id) else {
             return Ok(());
         };

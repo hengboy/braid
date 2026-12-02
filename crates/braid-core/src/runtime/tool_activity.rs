@@ -158,10 +158,10 @@ fn display_input(
     input: &Value,
     command: Option<&str>,
 ) -> Option<String> {
-    if matches!(category, ToolCallCategory::Command) {
-        if let Some(command) = command {
-            return Some(command.to_owned());
-        }
+    if matches!(category, ToolCallCategory::Command)
+        && let Some(command) = command
+    {
+        return Some(command.to_owned());
     }
     if let Some(text) = input.as_str() {
         return Some(text.to_owned());
