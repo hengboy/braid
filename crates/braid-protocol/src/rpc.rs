@@ -672,6 +672,120 @@ pub struct ProviderRefreshResult {
     pub providers: Vec<ProviderSummary>,
 }
 
+/// Whether an installed built-in provider can be updated, or why it cannot be checked.
+///
+/// A value introduced by a newer host degrades to `Unknown` instead of failing, because an older
+/// client can still render the other providers of the same result.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub enum UpdateAvailability {
+    /// A newer version is published and the compiled update command is available.
+    Available,
+    /// The installed version is at least the published version.
+    UpToDate,
+    /// The installed or latest version could not be determined.
+    #[default]
+    Unknown,
+    /// The provider has no compiled update descriptor or is not ready to update.
+    Unsupported,
+}
+
+impl UpdateAvailability {
+    /// Wire text this build recognizes, excluding the forward-compatibility fallback.
+    const KNOWN: &'static [(&'static str, Self)] = &[
+        ("available", Self::Available),
+        ("up_to_date", Self::UpToDate),
+        ("unsupported", Self::Unsupported),
+        ("unknown", Self::Unknown),
+    ];
+}
+
+impl<'de> Deserialize<'de> for UpdateAvailability {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <std::string::String as Deserialize>::deserialize(deserializer)?;
+        Ok(Self::KNOWN
+            .iter()
+            .find_map(|(text, availability)| (*text == raw).then_some(*availability))
+            .unwrap_or(Self::Unknown))
+    }
+}
+
+wire_enum! {
+    /// Lifecycle of one provider update job.
+    #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+    UpdateJobStatus {
+        Running => "running",
+        Succeeded => "succeeded",
+        Failed => "failed",
+    }
+}
+
+/// One provider's installed and published versions with the compiled update action.
+///
+/// `command` and `command_digest` are present only while an update is actually available, so a
+/// client confirms the exact command before starting anything.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ProviderUpdateCheck {
+    pub provider_id: String,
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub availability: UpdateAvailability,
+    pub command: Option<String>,
+    pub command_digest: Option<String>,
+}
+
+/// The provider update report returned by `provider_update_check`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ProviderUpdateCheckResult {
+    pub providers: Vec<ProviderUpdateCheck>,
+}
+
+/// One provider update job with its bounded trailing output.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct UpdateJob {
+    pub job_id: String,
+    pub provider_id: String,
+    pub status: UpdateJobStatus,
+    pub output_tail: String,
+    pub restart_advisory: Option<String>,
+}
+
+/// Outcome of `provider_update_start`: the job id, or the reason nothing ran.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, TS)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub enum ProviderUpdateStart {
+    Accepted { job_id: String },
+    Rejected { reason: String },
+}
+
+/// Parameters for starting one provider update.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ProviderUpdateStartParams {
+    pub provider_id: String,
+    pub command_digest: String,
+}
+
+/// Parameters for reading one provider update job.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ProviderUpdateStatusParams {
+    pub job_id: String,
+}
+
 /// The heartbeat reply returned by `session_ping`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

@@ -41,8 +41,10 @@ use braid_protocol::http::{
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, GlobalSubscribeResult,
     HelloParams, HelloResult, MessageSubmitParams, PongResult, ProviderRefreshResult,
-    RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, ThreadCreateParams,
-    ThreadSubscribeParams, ThreadSubscribeResult, TurnHotSnapshot,
+    ProviderUpdateCheck, ProviderUpdateCheckResult, ProviderUpdateStart, ProviderUpdateStartParams,
+    ProviderUpdateStatusParams, RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess,
+    ThreadCreateParams, ThreadSubscribeParams, ThreadSubscribeResult, TurnHotSnapshot,
+    UpdateAvailability, UpdateJob, UpdateJobStatus,
 };
 
 /// Header written at the top of every generated file.
@@ -176,6 +178,11 @@ fn rpc_module(cfg: &Config) -> String {
         chunk::<MessageSubmitParams>(cfg),
         chunk::<PongResult>(cfg),
         chunk::<ProviderRefreshResult>(cfg),
+        chunk::<ProviderUpdateCheck>(cfg),
+        chunk::<ProviderUpdateCheckResult>(cfg),
+        chunk::<ProviderUpdateStart>(cfg),
+        chunk::<ProviderUpdateStartParams>(cfg),
+        chunk::<ProviderUpdateStatusParams>(cfg),
         chunk::<RpcErrorObject>(cfg),
         chunk::<RpcErrorResponse>(cfg),
         chunk::<RpcId>(cfg),
@@ -185,6 +192,9 @@ fn rpc_module(cfg: &Config) -> String {
         chunk::<ThreadSubscribeParams>(cfg),
         chunk::<ThreadSubscribeResult>(cfg),
         chunk::<TurnHotSnapshot>(cfg),
+        chunk::<UpdateAvailability>(cfg),
+        chunk::<UpdateJob>(cfg),
+        chunk::<UpdateJobStatus>(cfg),
     ])
 }
 

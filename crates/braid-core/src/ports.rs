@@ -20,6 +20,7 @@ use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
 };
 use braid_protocol::http::{IssueSummary, PullRequestRecord, PullRequestSummary};
+use braid_protocol::rpc::{ProviderUpdateCheck, ProviderUpdateStart, UpdateJob};
 use serde::{Deserialize, Serialize};
 
 /// An agent event normalised from a provider-specific wire format.
@@ -350,6 +351,29 @@ pub trait ProviderRegistry: Send + Sync {
     /// leaves turns that are still active alone. Registries without process state keep the default
     /// no-op.
     fn start_maintenance(&self) {}
+}
+
+/// Host-local maintenance of the installed provider CLIs.
+///
+/// The boxed futures keep the trait usable as `Arc<dyn ProviderMaintenance>` from the server, which
+/// answers update checks off its serialized runtime command path. Implementations own the latest
+/// version probe, the confined set of compiled update commands and the single running job slot.
+pub trait ProviderMaintenance: Send + Sync {
+    /// Report every registered provider's installed and published versions.
+    fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = Vec<ProviderUpdateCheck>> + Send + 'a>>;
+
+    /// Start one update after confirming `command_digest`, or report why nothing ran.
+    fn start<'a>(
+        &'a self,
+        provider_id: &'a str,
+        command_digest: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ProviderUpdateStart> + Send + 'a>>;
+
+    /// Read one update job, returning `None` for an unknown id.
+    fn status<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<UpdateJob>> + Send + 'a>>;
 }
 
 /// Failure returned by a secret backend.

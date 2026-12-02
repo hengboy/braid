@@ -1,12 +1,24 @@
 //! Behavior coverage for the server's HTTP auth boundary, pairing, blob validation and
-//! WebSocket control channel. Traceability: REQ-002 / AC-002, REQ-003 / AC-006, REQ-005 / AC-010.
+//! WebSocket control channel. Traceability: REQ-002 / AC-002, REQ-003 / AC-006, REQ-005 / AC-010,
+//! REQ-013 / AC-016 (provider maintenance RPC).
+//!
+//! Assumed additive surface for the appended provider tests: `braid_core::ports::ProviderMaintenance`
+//! is a dyn-compatible port with `check() -> Vec<ProviderUpdateCheck>`,
+//! `start(provider_id, command_digest) -> ProviderUpdateStart` and `status(job_id) -> Option<UpdateJob>`.
+//! `ServerCollaborators.provider_maintenance: Option<Arc<dyn ProviderMaintenance>>` injects it.
+//! Wire DTOs live in `braid_protocol::rpc`: `ProviderUpdateCheck { provider_id, installed_version,
+//! latest_version, availability, command, command_digest }`, `UpdateAvailability { Available,
+//! UpToDate, Unknown, Unsupported }`, `UpdateJob { job_id, provider_id, status, output_tail,
+//! restart_advisory }`, `UpdateJobStatus { Running, Succeeded, Failed }` and
+//! `ProviderUpdateStart::Accepted { job_id } | Rejected { reason }`. Enums serialize snake_case.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -16,7 +28,9 @@ use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
 use braid_core::now_ms;
-use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, ProviderRegistry};
+use braid_core::ports::{
+    NormalizedAgentEvent, ProviderAdapter, ProviderMaintenance, ProviderRegistry,
+};
 use braid_core::runtime::event_bus::thread_stream_id;
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig};
@@ -30,13 +44,15 @@ use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
 };
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, CommandStatus, MessageSubmitParams, ThreadCreateParams,
+    Command, CommandEnvelope, CommandStatus, MessageSubmitParams, ProviderUpdateCheck,
+    ProviderUpdateStart, ThreadCreateParams, UpdateAvailability, UpdateJob, UpdateJobStatus,
 };
 use braid_server::{ServerConfig, ServerHandle, ServerState, build_router, serve};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::connect_async;
@@ -3263,5 +3279,286 @@ async fn provider_refresh_returns_registry_summaries_off_the_command_path() {
         1,
         "the server must call the registry's refresh, not only summaries"
     );
+    handle.shutdown().await;
+}
+
+// ---- Provider maintenance RPC over the control channel ----------------------------------------
+
+/// Fake maintenance port: every check/start/status answer is an independent expected value, and a
+/// check can be gated so a runtime command can be observed while a check is still in flight.
+struct FakeMaintenance {
+    checks: Vec<ProviderUpdateCheck>,
+    accepted_digest: String,
+    unsupported: Vec<String>,
+    jobs: std::sync::Mutex<HashMap<String, UpdateJob>>,
+    gate: std::sync::Mutex<Option<Arc<Notify>>>,
+    check_calls: AtomicUsize,
+}
+
+impl FakeMaintenance {
+    fn new(checks: Vec<ProviderUpdateCheck>) -> Arc<Self> {
+        Arc::new(Self {
+            checks,
+            accepted_digest: "d".repeat(64),
+            unsupported: vec!["acp-agent".to_owned(), "claude_sdk".to_owned()],
+            jobs: std::sync::Mutex::new(
+                [(
+                    "job-provider-update".to_owned(),
+                    UpdateJob {
+                        job_id: "job-provider-update".to_owned(),
+                        provider_id: "codex".to_owned(),
+                        status: UpdateJobStatus::Succeeded,
+                        output_tail: "updated to 2.0.0".to_owned(),
+                        restart_advisory: None,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            gate: std::sync::Mutex::new(None),
+            check_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn gated(self: &Arc<Self>, gate: Arc<Notify>) -> Arc<Self> {
+        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+        self.clone()
+    }
+
+    fn check_calls(&self) -> usize {
+        self.check_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl ProviderMaintenance for FakeMaintenance {
+    fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = Vec<ProviderUpdateCheck>> + Send + 'a>> {
+        Box::pin(async move {
+            self.check_calls.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            self.checks.clone()
+        })
+    }
+
+    fn start<'a>(
+        &'a self,
+        provider_id: &'a str,
+        command_digest: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ProviderUpdateStart> + Send + 'a>> {
+        Box::pin(async move {
+            if self.unsupported.iter().any(|id| id == provider_id) {
+                return ProviderUpdateStart::Rejected {
+                    reason: "unsupported".to_owned(),
+                };
+            }
+            if command_digest != self.accepted_digest {
+                return ProviderUpdateStart::Rejected {
+                    reason: "digest_mismatch".to_owned(),
+                };
+            }
+            ProviderUpdateStart::Accepted {
+                job_id: "job-provider-update".to_owned(),
+            }
+        })
+    }
+
+    fn status<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<UpdateJob>> + Send + 'a>> {
+        Box::pin(async move {
+            self.jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(job_id)
+                .cloned()
+        })
+    }
+}
+
+fn maintenance_state_with(
+    rig: &Rig,
+    maintenance: Arc<dyn ProviderMaintenance>,
+) -> Arc<ServerState> {
+    state_with(
+        rig,
+        rig.state.config.clone(),
+        braid_server::ServerCollaborators {
+            provider_maintenance: Some(maintenance),
+            ..Default::default()
+        },
+    )
+}
+
+fn available_check(provider_id: &str, command: &str) -> ProviderUpdateCheck {
+    ProviderUpdateCheck {
+        provider_id: provider_id.to_owned(),
+        installed_version: Some("1.0.0".to_owned()),
+        latest_version: Some("2.0.0".to_owned()),
+        availability: UpdateAvailability::Available,
+        command: Some(command.to_owned()),
+        command_digest: Some("d".repeat(64)),
+    }
+}
+
+// AC-016: the three provider-update methods answer over the control channel with additive shapes.
+#[tokio::test]
+async fn ws_provider_update_methods_answer_with_expected_result_shapes() {
+    let r = rig().await;
+    let maintenance = FakeMaintenance::new(vec![
+        available_check("codex", "codex update"),
+        ProviderUpdateCheck {
+            provider_id: "acp-agent".to_owned(),
+            installed_version: Some("1.0.0".to_owned()),
+            latest_version: None,
+            availability: UpdateAvailability::Unsupported,
+            command: None,
+            command_digest: None,
+        },
+    ]);
+    let state = maintenance_state_with(&r, maintenance.clone());
+    let handle = serve(state).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+
+    let checked = rpc(&mut ws, 1, "provider_update_check", json!({})).await;
+    let providers = checked["providers"]
+        .as_array()
+        .expect("check must answer with a providers array");
+    assert_eq!(providers.len(), 2);
+    let codex = &providers[0];
+    assert_eq!(codex["provider_id"], json!("codex"));
+    assert_eq!(codex["availability"], json!("available"));
+    assert_eq!(codex["command"], json!("codex update"));
+    assert_eq!(codex["installed_version"], json!("1.0.0"));
+    assert_eq!(codex["latest_version"], json!("2.0.0"));
+    assert!(codex["command_digest"].as_str().is_some());
+    let acp = &providers[1];
+    assert_eq!(acp["availability"], json!("unsupported"));
+    assert!(acp["command"].is_null() && acp["command_digest"].is_null());
+
+    let digest = codex["command_digest"].as_str().expect("digest").to_owned();
+    let started = rpc(
+        &mut ws,
+        2,
+        "provider_update_start",
+        json!({ "provider_id": "codex", "command_digest": digest }),
+    )
+    .await;
+    assert_eq!(started["status"], json!("accepted"), "{started}");
+    let job_id = started["job_id"].as_str().expect("job id").to_owned();
+
+    let status = rpc(
+        &mut ws,
+        3,
+        "provider_update_status",
+        json!({ "job_id": job_id }),
+    )
+    .await;
+    assert_eq!(status["job_id"], json!(job_id));
+    assert_eq!(status["status"], json!("succeeded"), "{status}");
+    assert_eq!(status["output_tail"], json!("updated to 2.0.0"));
+    assert_eq!(maintenance.check_calls(), 1);
+    handle.shutdown().await;
+}
+
+// AC-016: digest mismatch and unsupported starts are rejected over the control channel.
+#[tokio::test]
+async fn ws_provider_update_start_rejects_digest_mismatch_and_unsupported() {
+    let r = rig().await;
+    let maintenance = FakeMaintenance::new(vec![available_check("codex", "codex update")]);
+    let state = maintenance_state_with(&r, maintenance);
+    let handle = serve(state).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+
+    let mismatch = rpc(
+        &mut ws,
+        1,
+        "provider_update_start",
+        json!({ "provider_id": "codex", "command_digest": "0".repeat(64) }),
+    )
+    .await;
+    assert_eq!(mismatch["status"], json!("rejected"), "{mismatch}");
+    assert_eq!(mismatch["reason"], json!("digest_mismatch"));
+    assert!(mismatch.get("job_id").is_none());
+
+    let unsupported = rpc(
+        &mut ws,
+        2,
+        "provider_update_start",
+        json!({ "provider_id": "acp-agent", "command_digest": "d".repeat(64) }),
+    )
+    .await;
+    assert_eq!(unsupported["status"], json!("rejected"), "{unsupported}");
+    assert_eq!(unsupported["reason"], json!("unsupported"));
+    handle.shutdown().await;
+}
+
+// AC-016: a provider check is answered off the serialized runtime command path.
+#[tokio::test]
+async fn provider_update_check_does_not_block_the_runtime_command_path() {
+    let r = rig().await;
+    let gate = Arc::new(Notify::new());
+    let maintenance =
+        FakeMaintenance::new(vec![available_check("codex", "codex update")]).gated(gate.clone());
+    let state = maintenance_state_with(&r, maintenance.clone());
+    let handle = serve(state).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+
+    let check_task = tokio::spawn(async move {
+        let result = rpc(&mut ws, 11, "provider_update_check", json!({})).await;
+        (ws, result)
+    });
+    for _ in 0..300 {
+        if maintenance.check_calls() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(maintenance.check_calls() > 0, "the check must be in flight");
+
+    let started = Instant::now();
+    let submitted = r
+        .runtime
+        .submit(envelope(
+            "runtime-during-check".to_owned(),
+            Command::ThreadRename {
+                thread_id: r.thread_id.clone(),
+                title: "renamed during check".to_owned(),
+            },
+        ))
+        .await
+        .expect("runtime command should be accepted while a check is pending");
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a provider check must not block the runtime command path"
+    );
+
+    gate.notify_one();
+    let (_ws, checked) = check_task.await.expect("check task must finish");
+    assert!(checked["providers"].is_array(), "{checked}");
     handle.shutdown().await;
 }

@@ -73,6 +73,34 @@ export type PongResult = { server_time: number, };
 export type ProviderRefreshResult = { providers: Array<ProviderSummary>, };
 
 /**
+ * One provider's installed and published versions with the compiled update action.
+ *
+ * `command` and `command_digest` are present only while an update is actually available, so a
+ * client confirms the exact command before starting anything.
+ */
+export type ProviderUpdateCheck = { provider_id: string, installed_version: string | null, latest_version: string | null, availability: UpdateAvailability, command: string | null, command_digest: string | null, };
+
+/**
+ * The provider update report returned by `provider_update_check`.
+ */
+export type ProviderUpdateCheckResult = { providers: Array<ProviderUpdateCheck>, };
+
+/**
+ * Outcome of `provider_update_start`: the job id, or the reason nothing ran.
+ */
+export type ProviderUpdateStart = { "status": "accepted", job_id: string, } | { "status": "rejected", reason: string, };
+
+/**
+ * Parameters for starting one provider update.
+ */
+export type ProviderUpdateStartParams = { provider_id: string, command_digest: string, };
+
+/**
+ * Parameters for reading one provider update job.
+ */
+export type ProviderUpdateStatusParams = { job_id: string, };
+
+/**
  * The structured error object carried by a JSON-RPC error frame.
  */
 export type RpcErrorObject = { code: number, message: string, data: unknown, };
@@ -116,3 +144,21 @@ export type ThreadSubscribeResult = { thread: Thread, turns: Array<Turn>, queued
  * The active-turn hot buffer snapshot returned when subscribing mid-stream.
  */
 export type TurnHotSnapshot = { turn_id: string, delta_seq: number, base_seq: number, text: string, reasoning: string, active_tools: Array<ToolCallProgress>, approx_bytes: number, overflow_blob_sha256: string | null, overflow_truncated: boolean, };
+
+/**
+ * Whether an installed built-in provider can be updated, or why it cannot be checked.
+ *
+ * A value introduced by a newer host degrades to `Unknown` instead of failing, because an older
+ * client can still render the other providers of the same result.
+ */
+export type UpdateAvailability = "available" | "up_to_date" | "unknown" | "unsupported";
+
+/**
+ * One provider update job with its bounded trailing output.
+ */
+export type UpdateJob = { job_id: string, provider_id: string, status: UpdateJobStatus, output_tail: string, restart_advisory: string | null, };
+
+/**
+ * Lifecycle of one provider update job.
+ */
+export type UpdateJobStatus = "running" | "succeeded" | "failed" | "unknown";

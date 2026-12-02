@@ -11,6 +11,7 @@ pub mod bridge;
 pub mod claude_cli;
 pub mod codex;
 pub mod executable;
+pub mod maintenance;
 pub mod opencode;
 pub mod process;
 pub mod registry;

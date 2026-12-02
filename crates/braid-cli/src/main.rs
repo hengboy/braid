@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use braid_adapters::acp::AcpAdapter;
+use braid_adapters::maintenance::ProviderMaintenanceService;
 use braid_adapters::opencode::OpenCodeAdapter;
 use braid_adapters::process::WatchdogTimeouts;
 use braid_adapters::registry::{AdapterRegistry, RuntimeLimits};
@@ -25,7 +26,7 @@ use braid_core::blob_store::BlobStore;
 use braid_core::config::HostConfig;
 use braid_core::host_identity::HostIdentity;
 use braid_core::host_registry::HostRegistry;
-use braid_core::ports::{ProviderAdapter, ProviderRegistry, SecretStore};
+use braid_core::ports::{ProviderAdapter, ProviderMaintenance, ProviderRegistry, SecretStore};
 use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
 use braid_git::{
@@ -264,6 +265,12 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     }
     let providers: Arc<dyn ProviderRegistry> = registry;
 
+    // Provider maintenance shares the same registry the runtime dispatches through, so a
+    // post-update probe observes the CLI that was just replaced.
+    let provider_maintenance: Arc<dyn ProviderMaintenance> = Arc::new(
+        ProviderMaintenanceService::production(Arc::clone(&providers)),
+    );
+
     let trust_store_path = data_dir.join("trusted_actions.json");
     let pty = Arc::new(PtyManager::new(PtyManagerConfig {
         max_sessions: usize::try_from(config.max_pty_sessions)
@@ -377,6 +384,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
                 config.lightweight_generation_timeout_secs,
             ),
             embedded_web,
+            provider_maintenance: Some(provider_maintenance),
             ..ServerCollaborators::default()
         },
     );

@@ -1,0 +1,738 @@
+//! Provider CLI update maintenance.
+//!
+//! The service checks the installed built-in Codex, Claude Code and OpenCode CLIs against their
+//! published versions, then runs the one compiled update command a client confirms by digest. Only
+//! these compiled descriptors can execute; ACP agents and the Claude SDK bridge report an
+//! unsupported state and never reach a process. A single host-wide slot serializes updates, output
+//! is bounded to a trailing window, and success is reported only after the registry re-probe shows
+//! the fetched latest version.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use braid_core::ports::{ProviderMaintenance, ProviderRegistry};
+use braid_protocol::host::ProviderHealthStatus;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+pub use braid_protocol::rpc::{
+    ProviderUpdateCheck, ProviderUpdateStart, UpdateAvailability, UpdateJob, UpdateJobStatus,
+};
+
+/// Budget one latest-version lookup gets before the provider reports an unknown state.
+const LOOKUP_BUDGET: Duration = Duration::from_secs(4);
+/// How long a fetched latest version is reused for the same provider.
+const LATEST_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Ceiling on one update command's wall clock.
+const JOB_BOUND: Duration = Duration::from_secs(15 * 60);
+/// Trailing output window reported for one job.
+const OUTPUT_TAIL: usize = 16 * 1024;
+/// Per-stream capture window kept while the command runs; larger than the reported tail.
+const STREAM_CAPTURE: usize = 64 * 1024;
+/// Update jobs retained for status reads, newest last.
+const JOB_HISTORY: usize = 64;
+/// Advisory shown after OpenCode's CLI changes under a running server.
+const OPENCODE_RESTART_ADVISORY: &str =
+    "Restart OpenCode so the running server uses the updated CLI.";
+
+/// Why a latest version could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupError {
+    /// The request or the answer failed at the transport or status level.
+    Failed,
+    /// The answer did not carry a usable version.
+    Invalid,
+    /// The lookup exceeded its four-second budget.
+    Timeout,
+}
+
+/// Result of running one update command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutcome {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Why an update start was refused before anything ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartError {
+    /// The provider has no compiled update descriptor.
+    Unsupported,
+    /// The provider is not installed, healthy and ready.
+    NotReady,
+    /// The confirmed digest is not this provider's compiled command digest.
+    DigestMismatch,
+    /// Another provider update is already running on this host.
+    Busy,
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Unsupported => "unsupported",
+            Self::NotReady => "not_ready",
+            Self::DigestMismatch => "digest_mismatch",
+            Self::Busy => "busy",
+        })
+    }
+}
+
+/// Reads the latest published version of one provider.
+#[async_trait]
+pub trait LatestVersionLookup: Send + Sync {
+    async fn latest_version(&self, provider_id: &str) -> Result<String, LookupError>;
+}
+
+/// Runs one compiled update command and returns its bounded outcome.
+#[async_trait]
+pub trait UpdateCommandRunner: Send + Sync {
+    async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutcome, String>;
+}
+
+/// Monotonic time source for the latest-version cache.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+/// Clock backed by the system's monotonic timer.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// One provider's compiled update command.
+struct Descriptor {
+    provider_id: &'static str,
+    program: &'static str,
+    args: &'static [&'static str],
+}
+
+impl Descriptor {
+    /// The exact command text a client confirms.
+    fn command(&self) -> String {
+        let mut command = self.program.to_owned();
+        for arg in self.args {
+            command.push(' ');
+            command.push_str(arg);
+        }
+        command
+    }
+}
+
+/// The complete set of providers this build can update.
+const DESCRIPTORS: &[Descriptor] = &[
+    Descriptor {
+        provider_id: "codex",
+        program: "codex",
+        args: &["update"],
+    },
+    Descriptor {
+        provider_id: "claude",
+        program: "claude",
+        args: &["update"],
+    },
+    Descriptor {
+        provider_id: "opencode",
+        program: "opencode",
+        args: &["upgrade"],
+    },
+];
+
+fn descriptor_for(provider_id: &str) -> Option<&'static Descriptor> {
+    DESCRIPTORS
+        .iter()
+        .find(|descriptor| descriptor.provider_id == provider_id)
+}
+
+/// Lowercase hexadecimal SHA-256 of the exact command text.
+fn command_digest(command: &str) -> String {
+    hex::encode(Sha256::digest(command.as_bytes()))
+}
+
+/// Splits a version-bearing string into comparable numeric segments.
+///
+/// CLI probes prefix or suffix their version (`codex-cli 0.52.0`, `2.1.45 (Claude Code)`), so the
+/// first dotted numeric run is used and a string without one is unparseable.
+fn parse_version(value: &str) -> Option<Vec<u64>> {
+    let bytes = value.as_bytes();
+    let start = bytes.iter().position(u8::is_ascii_digit)?;
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut dots = 0usize;
+    for byte in &bytes[start..] {
+        match byte {
+            b'0'..=b'9' => current.push(char::from(*byte)),
+            b'.' if !current.is_empty() => {
+                segments.push(current.parse().ok()?);
+                current.clear();
+                dots += 1;
+            }
+            _ => break,
+        }
+    }
+    if current.is_empty() {
+        return None;
+    }
+    segments.push(current.parse().ok()?);
+    (dots > 0 || segments.len() > 1).then_some(segments)
+}
+
+/// Ordering of two parsed versions with missing segments treated as zero.
+fn is_newer(candidate: &[u64], baseline: &[u64]) -> bool {
+    let length = candidate.len().max(baseline.len());
+    for index in 0..length {
+        let candidate = candidate.get(index).copied().unwrap_or_default();
+        let baseline = baseline.get(index).copied().unwrap_or_default();
+        if candidate != baseline {
+            return candidate > baseline;
+        }
+    }
+    false
+}
+
+struct CachedLatest {
+    fetched_at: Instant,
+    raw: String,
+}
+
+/// A bounded trailing window over one byte stream.
+struct TailBuffer {
+    bytes: Vec<u8>,
+    capacity: usize,
+}
+
+impl TailBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            capacity,
+        }
+    }
+
+    fn extend(&mut self, chunk: &[u8]) {
+        if chunk.len() >= self.capacity {
+            self.bytes.clear();
+            self.bytes
+                .extend_from_slice(&chunk[chunk.len() - self.capacity..]);
+            return;
+        }
+        let excess = (self.bytes.len() + chunk.len()).saturating_sub(self.capacity);
+        if excess > 0 {
+            self.bytes.drain(..excess);
+        }
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    fn into_string(self) -> String {
+        // `Vec<u8>` holds raw command output; a lossy decode keeps the newest bytes readable, and
+        // the trailing window is trimmed again so the decoded text stays inside the same bound.
+        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
+        let excess = text.len().saturating_sub(OUTPUT_TAIL);
+        if excess > 0 {
+            let cut = text
+                .char_indices()
+                .find(|(index, _)| *index >= excess)
+                .map(|(index, _)| index)
+                .unwrap_or(text.len());
+            text.drain(..cut);
+        }
+        text
+    }
+}
+
+/// Jobs retained for status reads, bounded to the newest [`JOB_HISTORY`] entries.
+#[derive(Default)]
+struct JobStore {
+    jobs: HashMap<String, UpdateJob>,
+    order: VecDeque<String>,
+}
+
+impl JobStore {
+    fn insert(&mut self, job_id: String, job: UpdateJob) {
+        if self.jobs.insert(job_id.clone(), job).is_none() {
+            self.order.push_back(job_id);
+        }
+        while self.order.len() > JOB_HISTORY {
+            if let Some(expired) = self.order.pop_front() {
+                self.jobs.remove(&expired);
+            }
+        }
+    }
+
+    fn update(&mut self, job_id: &str, job: UpdateJob) {
+        if self.jobs.contains_key(job_id) {
+            self.jobs.insert(job_id.to_owned(), job);
+        }
+    }
+}
+
+/// Provider update checks, the compiled commands and the jobs they started.
+pub struct ProviderMaintenanceService {
+    registry: Arc<dyn ProviderRegistry>,
+    lookup: Arc<dyn LatestVersionLookup>,
+    runner: Arc<dyn UpdateCommandRunner>,
+    clock: Arc<dyn Clock>,
+    cache: Mutex<HashMap<String, CachedLatest>>,
+    jobs: Arc<Mutex<JobStore>>,
+    running: Arc<AtomicBool>,
+}
+
+impl ProviderMaintenanceService {
+    /// Wire a service over explicit probe, execution and time boundaries.
+    pub fn new(
+        registry: Arc<dyn ProviderRegistry>,
+        lookup: Arc<dyn LatestVersionLookup>,
+        runner: Arc<dyn UpdateCommandRunner>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            registry,
+            lookup,
+            runner,
+            clock,
+            cache: Mutex::new(HashMap::new()),
+            jobs: Arc::new(Mutex::new(JobStore::default())),
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Wire the service for a running host: real HTTP lookups, real processes and system time.
+    pub fn production(registry: Arc<dyn ProviderRegistry>) -> Self {
+        Self::new(
+            registry,
+            Arc::new(HttpLatestVersionLookup::new()),
+            Arc::new(ProcessUpdateRunner),
+            Arc::new(SystemClock),
+        )
+    }
+
+    /// Report every registry provider's installed and published versions.
+    pub async fn check(&self) -> Vec<ProviderUpdateCheck> {
+        let summaries = self.registry.refresh().await;
+        let mut checks = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let installed = summary.version.clone();
+            let descriptor = descriptor_for(&summary.provider_id);
+            if descriptor.is_none() || summary.health.status != ProviderHealthStatus::Ready {
+                checks.push(ProviderUpdateCheck {
+                    provider_id: summary.provider_id,
+                    installed_version: installed,
+                    latest_version: None,
+                    availability: UpdateAvailability::Unsupported,
+                    command: None,
+                    command_digest: None,
+                });
+                continue;
+            }
+            let Some(installed_version) = installed.as_deref().and_then(parse_version) else {
+                checks.push(ProviderUpdateCheck {
+                    provider_id: summary.provider_id,
+                    installed_version: installed,
+                    latest_version: None,
+                    availability: UpdateAvailability::Unknown,
+                    command: None,
+                    command_digest: None,
+                });
+                continue;
+            };
+            let latest = self.fetched_latest(&summary.provider_id).await;
+            let Some(latest_raw) = latest else {
+                checks.push(ProviderUpdateCheck {
+                    provider_id: summary.provider_id,
+                    installed_version: installed,
+                    latest_version: None,
+                    availability: UpdateAvailability::Unknown,
+                    command: None,
+                    command_digest: None,
+                });
+                continue;
+            };
+            let latest_version = parse_version(&latest_raw);
+            let descriptor = descriptor.expect("checked above");
+            let available = latest_version
+                .as_deref()
+                .is_some_and(|latest| is_newer(latest, &installed_version));
+            let command = descriptor.command();
+            checks.push(ProviderUpdateCheck {
+                provider_id: summary.provider_id,
+                installed_version: installed,
+                latest_version: Some(latest_raw),
+                availability: if available {
+                    UpdateAvailability::Available
+                } else if latest_version.is_some() {
+                    UpdateAvailability::UpToDate
+                } else {
+                    UpdateAvailability::Unknown
+                },
+                command: available.then(|| command.clone()),
+                command_digest: available.then(|| command_digest(&command)),
+            });
+        }
+        checks
+    }
+
+    /// Start the confirmed compiled update, or report why nothing ran.
+    pub async fn start(
+        &self,
+        provider_id: &str,
+        confirmed_digest: &str,
+    ) -> Result<String, StartError> {
+        let descriptor = descriptor_for(provider_id).ok_or(StartError::Unsupported)?;
+        let summaries = self.registry.refresh().await;
+        let ready = summaries.iter().any(|summary| {
+            summary.provider_id == provider_id
+                && summary.health.status == ProviderHealthStatus::Ready
+        });
+        if !ready {
+            return Err(StartError::NotReady);
+        }
+        let command = descriptor.command();
+        if command_digest(&command) != confirmed_digest {
+            return Err(StartError::DigestMismatch);
+        }
+        // Success is reported only against the version the client was shown, so a confirmed start
+        // without a recent check fetches that baseline before the job begins.
+        let Some(expected_latest) = self.fetched_latest(provider_id).await else {
+            return Err(StartError::NotReady);
+        };
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Err(StartError::Busy);
+        }
+
+        let job_id = uuid::Uuid::now_v7().to_string();
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            job_id.clone(),
+            UpdateJob {
+                job_id: job_id.clone(),
+                provider_id: provider_id.to_owned(),
+                status: UpdateJobStatus::Running,
+                output_tail: String::new(),
+                restart_advisory: None,
+            },
+        );
+
+        let registry = Arc::clone(&self.registry);
+        let runner = Arc::clone(&self.runner);
+        let jobs = Arc::clone(&self.jobs);
+        let running = Arc::clone(&self.running);
+        let provider = provider_id.to_owned();
+        let program = descriptor.program.to_owned();
+        let task_job_id = job_id.clone();
+        let args: Vec<String> = descriptor
+            .args
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        tokio::spawn(async move {
+            let outcome = tokio::time::timeout(JOB_BOUND, runner.run(&program, &args)).await;
+            let (exit_code, output_tail) = match outcome {
+                Ok(Ok(outcome)) => {
+                    let mut combined = outcome.stdout;
+                    combined.extend_from_slice(&outcome.stderr);
+                    let mut tail = TailBuffer::new(OUTPUT_TAIL);
+                    tail.extend(&combined);
+                    (Some(outcome.exit_code), tail.into_string())
+                }
+                Ok(Err(error)) => (None, error),
+                Err(_) => (
+                    None,
+                    "the update command exceeded its time bound".to_owned(),
+                ),
+            };
+
+            let status = if exit_code == Some(0) {
+                // A registry refresh may still serve its throttled catalog, so the post-update
+                // verification probes the provider adapter itself.
+                let probe = match registry.get(&provider) {
+                    Some(adapter) => adapter.probe_health().await,
+                    None => {
+                        jobs.lock().unwrap_or_else(|e| e.into_inner()).update(
+                            &task_job_id,
+                            UpdateJob {
+                                job_id: task_job_id.clone(),
+                                provider_id: provider,
+                                status: UpdateJobStatus::Failed,
+                                output_tail,
+                                restart_advisory: None,
+                            },
+                        );
+                        running.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                let probe = (probe.status == ProviderHealthStatus::Ready)
+                    .then_some(probe.detail)
+                    .flatten()
+                    .as_deref()
+                    .and_then(parse_version);
+                match parse_version(&expected_latest) {
+                    None => UpdateJobStatus::Failed,
+                    Some(latest) => match probe {
+                        Some(probe) if !is_newer(&latest, &probe) => UpdateJobStatus::Succeeded,
+                        _ => UpdateJobStatus::Failed,
+                    },
+                }
+            } else {
+                UpdateJobStatus::Failed
+            };
+            let restart_advisory = (status == UpdateJobStatus::Succeeded && provider == "opencode")
+                .then(|| OPENCODE_RESTART_ADVISORY.to_owned());
+            jobs.lock().unwrap_or_else(|e| e.into_inner()).update(
+                &task_job_id,
+                UpdateJob {
+                    job_id: task_job_id.clone(),
+                    provider_id: provider,
+                    status,
+                    output_tail,
+                    restart_advisory,
+                },
+            );
+            running.store(false, Ordering::SeqCst);
+        });
+        Ok(job_id)
+    }
+
+    /// Read one update job.
+    pub async fn status(&self, job_id: &str) -> Option<UpdateJob> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs
+            .get(job_id)
+            .cloned()
+    }
+
+    /// Reuse a fresh cached latest version, otherwise perform one bounded lookup.
+    async fn fetched_latest(&self, provider_id: &str) -> Option<String> {
+        if let Some(cached) = self.cached_latest(provider_id) {
+            return Some(cached);
+        }
+        let fetched = tokio::time::timeout(LOOKUP_BUDGET, self.lookup.latest_version(provider_id))
+            .await
+            .ok()?
+            .ok()?;
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            provider_id.to_owned(),
+            CachedLatest {
+                fetched_at: self.clock.now(),
+                raw: fetched.clone(),
+            },
+        );
+        Some(fetched)
+    }
+
+    /// A cached latest version still inside the reuse window, without performing a lookup.
+    fn cached_latest(&self, provider_id: &str) -> Option<String> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = cache.get(provider_id)?;
+        (self
+            .clock
+            .now()
+            .saturating_duration_since(cached.fetched_at)
+            < LATEST_CACHE_TTL)
+            .then(|| cached.raw.clone())
+    }
+}
+
+impl ProviderMaintenance for ProviderMaintenanceService {
+    fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = Vec<ProviderUpdateCheck>> + Send + 'a>> {
+        Box::pin(async move { ProviderMaintenanceService::check(self).await })
+    }
+
+    fn start<'a>(
+        &'a self,
+        provider_id: &'a str,
+        command_digest: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ProviderUpdateStart> + Send + 'a>> {
+        Box::pin(async move {
+            match ProviderMaintenanceService::start(self, provider_id, command_digest).await {
+                Ok(job_id) => ProviderUpdateStart::Accepted { job_id },
+                Err(error) => ProviderUpdateStart::Rejected {
+                    reason: error.to_string(),
+                },
+            }
+        })
+    }
+
+    fn status<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<UpdateJob>> + Send + 'a>> {
+        Box::pin(async move { ProviderMaintenanceService::status(self, job_id).await })
+    }
+}
+
+/// Latest published versions from each provider's own distribution endpoint.
+pub struct HttpLatestVersionLookup {
+    client: reqwest::Client,
+}
+
+impl Default for HttpLatestVersionLookup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpLatestVersionLookup {
+    pub fn new() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(LOOKUP_BUDGET)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+        }
+    }
+
+    async fn text(&self, url: &str) -> Result<String, LookupError> {
+        let response = self
+            .client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json, text/plain")
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("braid/", env!("CARGO_PKG_VERSION")),
+            )
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    LookupError::Timeout
+                } else {
+                    LookupError::Failed
+                }
+            })?;
+        if !response.status().is_success() {
+            return Err(LookupError::Failed);
+        }
+        response.text().await.map_err(|_| LookupError::Failed)
+    }
+
+    /// Codex publishes its release on GitHub, whose latest-release document carries `tag_name`.
+    async fn codex(&self) -> Result<String, LookupError> {
+        const URL: &str = "https://api.github.com/repos/openai/codex/releases/latest";
+        let body: serde_json::Value =
+            serde_json::from_str(&self.text(URL).await?).map_err(|_| LookupError::Invalid)?;
+        let tag = body
+            .get("tag_name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(LookupError::Invalid)?;
+        let version = tag
+            .strip_prefix("rust-v")
+            .or_else(|| tag.strip_prefix('v'))
+            .unwrap_or(tag);
+        parse_version(version)
+            .map(|_| version.to_owned())
+            .ok_or(LookupError::Invalid)
+    }
+
+    /// Claude Code publishes a plain-text `latest` pointer beside its release manifests.
+    async fn claude(&self) -> Result<String, LookupError> {
+        const URL: &str = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/latest";
+        let version = self.text(URL).await?;
+        let version = version.trim();
+        parse_version(version)
+            .map(|_| version.to_owned())
+            .ok_or(LookupError::Invalid)
+    }
+
+    /// OpenCode's CLI is published as the `opencode-ai` npm package.
+    async fn opencode(&self) -> Result<String, LookupError> {
+        const URL: &str = "https://registry.npmjs.org/opencode-ai/latest";
+        let body: serde_json::Value =
+            serde_json::from_str(&self.text(URL).await?).map_err(|_| LookupError::Invalid)?;
+        let version = body
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(LookupError::Invalid)?;
+        parse_version(version)
+            .map(|_| version.to_owned())
+            .ok_or(LookupError::Invalid)
+    }
+}
+
+#[async_trait]
+impl LatestVersionLookup for HttpLatestVersionLookup {
+    async fn latest_version(&self, provider_id: &str) -> Result<String, LookupError> {
+        match provider_id {
+            "codex" => self.codex().await,
+            "claude" => self.claude().await,
+            "opencode" => self.opencode().await,
+            _ => Err(LookupError::Invalid),
+        }
+    }
+}
+
+/// Runs the compiled update command as a child process.
+///
+/// The child is killed when this future is dropped, which is how the bounded job stops a command
+/// that outlives its budget; stdin stays closed so an updater never waits for a terminal.
+pub struct ProcessUpdateRunner;
+
+#[async_trait]
+impl UpdateCommandRunner for ProcessUpdateRunner {
+    async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutcome, String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| format!("failed to start {program}: {error}"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "the update command has no stdout pipe".to_owned())?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "the update command has no stderr pipe".to_owned())?;
+
+        let mut out = TailBuffer::new(STREAM_CAPTURE);
+        let mut err = TailBuffer::new(STREAM_CAPTURE);
+        let mut out_chunk = [0u8; 8192];
+        let mut err_chunk = [0u8; 8192];
+        let mut out_open = true;
+        let mut err_open = true;
+        while out_open || err_open {
+            tokio::select! {
+                read = stdout.read(&mut out_chunk), if out_open => {
+                    let read = read.map_err(|error| format!("reading stdout: {error}"))?;
+                    if read == 0 {
+                        out_open = false;
+                    } else {
+                        out.extend(&out_chunk[..read]);
+                    }
+                }
+                read = stderr.read(&mut err_chunk), if err_open => {
+                    let read = read.map_err(|error| format!("reading stderr: {error}"))?;
+                    if read == 0 {
+                        err_open = false;
+                    } else {
+                        err.extend(&err_chunk[..read]);
+                    }
+                }
+            }
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| format!("waiting for {program}: {error}"))?;
+        Ok(CommandOutcome {
+            exit_code: status.code().unwrap_or(-1),
+            stdout: out.bytes,
+            stderr: err.bytes,
+        })
+    }
+}
