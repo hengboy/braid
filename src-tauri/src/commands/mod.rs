@@ -1,4 +1,4 @@
-//! The four native IPC groups the desktop shell exposes.
+//! The native IPC groups the desktop shell exposes.
 //!
 //! These commands carry no business state: they read the embedded host endpoint, bridge native
 //! desktop affordances and forward window/tray actions. Logic that must be testable without a
@@ -29,6 +29,53 @@ pub enum WindowAction {
 #[tauri::command]
 pub fn get_local_host_endpoint(handle: State<'_, LocalHostHandle>) -> crate::LocalHostEndpoint {
     endpoint_snapshot(&handle)
+}
+
+/// Native runtime environment reported to the workbench.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DesktopEnvironment {
+    /// Operating-system identifier such as `macos`, `windows` or `linux`.
+    pub os: &'static str,
+    /// CPU architecture this binary was built for, such as `aarch64` or `x86_64`.
+    pub arch: &'static str,
+    /// Whether the machine itself is Apple Silicon, independent of the binary's architecture.
+    pub apple_silicon: bool,
+}
+
+/// Report the process OS and architecture plus the Apple-Silicon hardware flag.
+///
+/// The architecture describes this build, so an x86_64 build under Rosetta still reports the
+/// hardware as Apple Silicon: the workbench needs that pair to warn about the emulated build.
+#[tauri::command]
+pub fn desktop_environment() -> DesktopEnvironment {
+    DesktopEnvironment {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        apple_silicon: apple_silicon_hardware_flag(),
+    }
+}
+
+/// Read `hw.optional.arm64` from the macOS kernel directly, without a shell or a child process.
+#[cfg(target_os = "macos")]
+fn apple_silicon_hardware_flag() -> bool {
+    let mut value: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"hw.optional.arm64".as_ptr(),
+            (&mut value as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    read == 0 && value == 1
+}
+
+/// No other platform reports Apple Silicon, so the probe never touches hardware there.
+#[cfg(not(target_os = "macos"))]
+fn apple_silicon_hardware_flag() -> bool {
+    false
 }
 
 /// Open the native directory picker and return the chosen absolute path.

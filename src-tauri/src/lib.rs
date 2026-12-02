@@ -735,6 +735,8 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(move |app| {
             let handle = start_local_host(data_dir.clone()).map_err(std::io::Error::other)?;
             let store = handle.secret_store();
@@ -784,7 +786,8 @@ pub fn run() {
             commands::reveal_in_file_manager,
             commands::window_control,
             commands::update_tray_badge,
-            commands::update_tray_menu
+            commands::update_tray_menu,
+            commands::desktop_environment
         ])
         .on_window_event(|window, event| {
             let tauri::WindowEvent::CloseRequested { api, .. } = event else {
