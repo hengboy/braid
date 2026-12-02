@@ -79,6 +79,12 @@ export type ComposerProps = {
   favoriteModels?: FavoriteModelPreference[];
   /** Adds or removes one favorite pair without selecting the model. */
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
+  /**
+   * Asks the host for a current provider catalog whenever the model picker
+   * opens. The caller owns the request's failures, so a refresh never blocks
+   * or closes the picker.
+   */
+  onRefreshProviders?: () => void;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -326,6 +332,7 @@ export function Composer({
   onNewProject,
   favoriteModels = [],
   onToggleFavoriteModel,
+  onRefreshProviders,
 }: ComposerProps) {
   const [providerId, setProviderId] = useState(thread.provider);
   const [modelId, setModelId] = useState(thread.model);
@@ -577,6 +584,9 @@ export function Composer({
     setPermissionsOpen(false);
     if (next) {
       selectModelGroup(providerId);
+      // Opening requests one refresh; a failed request leaves the current
+      // catalog in place, and closing never asks again.
+      onRefreshProviders?.();
     } else {
       clearLeaveTimer();
       setHoveredModel(null);

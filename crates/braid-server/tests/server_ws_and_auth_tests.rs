@@ -3,8 +3,9 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -15,7 +16,7 @@ use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
 use braid_core::now_ms;
-use braid_core::ports::{NormalizedAgentEvent, ProviderRegistry};
+use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, ProviderRegistry};
 use braid_core::runtime::event_bus::thread_stream_id;
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig};
@@ -25,6 +26,9 @@ use braid_protocol::domain::{
     DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, TurnStatus, UserMessage,
 };
 use braid_protocol::host::HostKind;
+use braid_protocol::host::{
+    ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
+};
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandStatus, MessageSubmitParams, ThreadCreateParams,
 };
@@ -3114,4 +3118,149 @@ async fn recent_threads_route_is_authenticated_bounded_and_cross_project() {
         StatusCode::UNAUTHORIZED,
         "the recent-threads route must require authentication"
     );
+}
+
+/// Local registry for the provider-refresh boundary. A refresh swaps in a fresh catalog and
+/// counts calls, so the RPC result and the counter together show that the server used the
+/// registry's refresh path rather than only reading the initial summaries.
+struct RefreshRecordingRegistry {
+    summaries: std::sync::Mutex<Vec<ProviderSummary>>,
+    refresh_calls: AtomicUsize,
+}
+
+impl RefreshRecordingRegistry {
+    fn stale_summaries() -> Vec<ProviderSummary> {
+        vec![ProviderSummary {
+            provider_id: "codex".to_owned(),
+            display_name: "Codex".to_owned(),
+            version: None,
+            health: ProviderHealth {
+                status: ProviderHealthStatus::Ready,
+                detail: None,
+            },
+            capabilities: ProviderCapabilities::default(),
+            models: vec![ModelDescriptor {
+                model_id: "codex-model-1".to_owned(),
+                display_name: "Model One".to_owned(),
+                reasoning_efforts: vec!["medium".to_owned()],
+                default_reasoning_effort: Some("medium".to_owned()),
+            }],
+        }]
+    }
+
+    fn refreshed_summaries() -> Vec<ProviderSummary> {
+        let mut summaries = Self::stale_summaries();
+        summaries[0].models.push(ModelDescriptor {
+            model_id: "codex-model-2".to_owned(),
+            display_name: "Model Two".to_owned(),
+            reasoning_efforts: vec!["high".to_owned()],
+            default_reasoning_effort: Some("high".to_owned()),
+        });
+        summaries
+    }
+
+    fn new() -> Self {
+        Self {
+            summaries: std::sync::Mutex::new(Self::stale_summaries()),
+            refresh_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn refresh_calls(&self) -> usize {
+        self.refresh_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl ProviderRegistry for RefreshRecordingRegistry {
+    fn get(&self, _provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        None
+    }
+
+    fn summaries(&self) -> Vec<ProviderSummary> {
+        self.summaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn refresh(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
+        Box::pin(async {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            let refreshed = Self::refreshed_summaries();
+            *self
+                .summaries
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = refreshed.clone();
+            refreshed
+        })
+    }
+}
+
+fn provider_model_ids(summaries: &[ProviderSummary]) -> Vec<String> {
+    summaries
+        .iter()
+        .flat_map(|provider| provider.models.iter().map(|model| model.model_id.clone()))
+        .collect()
+}
+
+// AC-006: `provider_refresh` is answered on the control channel with the registry's refreshed
+// provider summaries, not a runtime command receipt and not a method-not-found error.
+#[tokio::test]
+async fn provider_refresh_returns_registry_summaries_off_the_command_path() {
+    let r = rig().await;
+    let registry = Arc::new(RefreshRecordingRegistry::new());
+    let state = ServerState::new(
+        r.state.storage.clone(),
+        r.state.tokens.clone(),
+        r.state.pairing.clone(),
+        r.state.blobs.clone(),
+        r.state.runtime.clone(),
+        registry.clone(),
+        r.state.identity.clone(),
+        r.state.config.clone(),
+    );
+    let handle = serve(state).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let hello = rpc(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "provider-refresh-test",
+            "protocol_version": 1,
+            "min_compatible_protocol": 1,
+        }),
+    )
+    .await;
+    let initial: Vec<ProviderSummary> =
+        serde_json::from_value(hello["host"]["available_providers"].clone())
+            .expect("initial provider summaries");
+    assert!(
+        !provider_model_ids(&initial)
+            .iter()
+            .any(|id| id == "codex-model-2"),
+        "the initial catalog must not contain the refreshed model"
+    );
+
+    let result = rpc(&mut ws, 2, "provider_refresh", json!({})).await;
+    let providers: Vec<ProviderSummary> = serde_json::from_value(result["providers"].clone())
+        .expect("provider_refresh must answer with provider summaries");
+    assert_eq!(
+        provider_model_ids(&providers),
+        vec!["codex-model-1".to_owned(), "codex-model-2".to_owned()],
+        "the refresh result must carry the registry's refreshed models"
+    );
+    assert_eq!(
+        registry.refresh_calls(),
+        1,
+        "the server must call the registry's refresh, not only summaries"
+    );
+    handle.shutdown().await;
 }

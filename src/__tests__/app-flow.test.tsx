@@ -372,6 +372,8 @@ function bareResult(method: string, command: AnyRecord): AnyRecord {
   }
 }
 
+type SubmitImplementation = (command: unknown) => Promise<unknown>;
+
 type FakeClient = {
   hostId: string;
   store: BraidStoreApi;
@@ -3096,16 +3098,130 @@ describe("composer model cascade", () => {
 
   it("applies a model's default reasoning effort when selecting it", async () => {
     const user = userEvent.setup();
-    renderCascade();
-    const { agents } = await openModels(user);
+    const client = renderCascade({
+      favorites: [{ providerId: "codex", modelId: "codex-model-1" }],
+    });
+    const storedThread = () =>
+      client.store
+        .getState()
+        .hosts[client.hostId]?.threads.find(
+          (candidate) => candidate.thread_id === "thread-1",
+        );
+    const before = storedThread();
+    const beforeFavorites = readFavorites();
+
+    const first = await openModels(user);
+    await user.keyboard("{Escape}");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+    expect(storedThread()).toEqual(before);
+    expect(readFavorites()).toEqual(beforeFavorites);
+
+    const second = await openModels(user);
+    expect(storedThread()).toEqual(before);
+    expect(readFavorites()).toEqual(beforeFavorites);
     await user.click(
-      within(agents).getByRole("option", { name: "Claude Code" }),
+      within(second.agents).getByRole("option", { name: "Claude Code" }),
     );
     const models = screen.getByRole("listbox", { name: "Models" });
     await user.click(within(models).getByRole("option", { name: "Sonnet" }));
 
     expect(modelTrigger()).toHaveTextContent("Sonnet");
     expect(reasoningTrigger()).toHaveTextContent("minimal");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+    expect(readFavorites()).toEqual(beforeFavorites);
+    expect(storedThread()).toEqual(before);
+
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "use this model");
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")[0]).toEqual(
+        expect.objectContaining({
+          provider: "claude",
+          model: "claude-model-1",
+          reasoning_effort: "minimal",
+        }),
+      ),
+    );
+  });
+
+  it("ac006_opening_the_picker_refreshes_the_catalog_for_the_issuing_host", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const refreshed = JSON.parse(JSON.stringify(descriptor)) as HostDescriptor;
+    const codex = refreshed.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) throw new Error("fixture codex provider missing");
+    codex.models.push({
+      model_id: "codex-model-2",
+      display_name: "Fresh model",
+      reasoning_efforts: ["high"],
+      default_reasoning_effort: "high",
+    });
+
+    const client = renderCascade({ descriptor });
+    const original = client.submit.getMockImplementation() as
+      | SubmitImplementation
+      | undefined;
+    client.submit.mockImplementation(async (command: unknown) => {
+      if (asRecord(command)?.method === "provider_refresh") {
+        return { providers: refreshed.available_providers };
+      }
+      return original?.(command);
+    });
+
+    const { models } = await openModels(user);
+    expect(dispatched(client, "provider_refresh")).toHaveLength(1);
+    expect(
+      await within(models).findByRole("option", { name: "Fresh model" }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        client.store
+          .getState()
+          .hosts[client.hostId]?.descriptor?.available_providers.some(
+            (provider) =>
+              provider.models.some(
+                (model) => model.model_id === "codex-model-2",
+              ),
+          ),
+      ).toBe(true),
+    );
+  });
+
+  it("ac006_a_rejected_refresh_keeps_the_catalog_and_the_picker_usable", async () => {
+    const user = userEvent.setup();
+    const client = renderCascade();
+    const original = client.submit.getMockImplementation() as
+      | SubmitImplementation
+      | undefined;
+    client.submit.mockImplementation(async (command: unknown) => {
+      if (asRecord(command)?.method === "provider_refresh") {
+        throw new Error("method not found");
+      }
+      return original?.(command);
+    });
+
+    const { models } = await openModels(user);
+    await waitFor(() =>
+      expect(dispatched(client, "provider_refresh")).toHaveLength(1),
+    );
+    expect(
+      within(models).getByRole("option", { name: "codex model" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await user.click(
+      within(models).getByRole("option", { name: "codex model" }),
+    );
+    expect(modelTrigger()).toHaveTextContent("codex model");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
