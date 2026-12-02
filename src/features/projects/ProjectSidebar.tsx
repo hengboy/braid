@@ -20,6 +20,12 @@ export type ProjectSidebarProps = {
   projects: Project[];
   onSelectProject?: (projectId: string) => void;
   onCreateProject: (request: CreateProjectRequest) => Promise<void>;
+  /**
+   * Opens the registration dialog instead of the inline form. When supplied,
+   * the sidebar never renders its own fields: the dialog owns the picker and
+   * the remote directory browser.
+   */
+  onAddProject?: () => void;
   mode: PlatformMode;
   /** Host the sidebar is acting on; an omitted kind is treated as local. */
   hostKind?: HostKind;
@@ -71,15 +77,16 @@ function projectErrorText(error: unknown): string {
 }
 
 /**
- * Sidebar navigation: the PROJECTS header with its icon add control, the
- * collapsible registration form directly below it, then the grouped projects.
- * The form is open while the host has no projects and collapses once a project
- * exists.
+ * Sidebar navigation: the PROJECTS header with its icon add control, then the
+ * grouped projects. A host that routes registration through the shared dialog
+ * renders only the control; a direct caller without that callback keeps the
+ * original inline form beside it.
  */
 export function ProjectSidebar({
   projects,
   onSelectProject,
   onCreateProject,
+  onAddProject,
   mode,
   hostKind,
   capabilities,
@@ -113,7 +120,9 @@ export function ProjectSidebar({
   const hasProjects = projects.length > 0;
   const [formOpen, setFormOpen] = useState(!hasProjects);
   const [formTouched, setFormTouched] = useState(false);
+  const inlineForm = onAddProject === undefined;
   const formVisible =
+    inlineForm &&
     formOpen &&
     (formTouched ||
       !hasProjects ||
@@ -200,9 +209,13 @@ export function ProjectSidebar({
           className="size-6 shrink-0 p-0"
           aria-label="Add project"
           title="Add project"
-          aria-expanded={formVisible}
-          aria-controls="add-project-form"
+          aria-expanded={inlineForm ? formVisible : undefined}
+          aria-controls={inlineForm ? "add-project-form" : undefined}
           onClick={() => {
+            if (onAddProject) {
+              onAddProject();
+              return;
+            }
             setFormOpen(!formVisible);
             setFormTouched(true);
           }}

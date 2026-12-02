@@ -48,7 +48,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { PanelLeft, Plus, Settings } from "lucide-react";
+import { PanelLeft, Plus } from "lucide-react";
 import {
   useEffect,
   useMemo,
@@ -57,7 +57,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { Group, Panel, Separator } from "react-resizable-panels";
+import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { HostHeader } from "../features/host-status/HostHeader";
@@ -76,6 +76,7 @@ import {
 import { PairDialog } from "../features/pairing/PairDialog";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
+import { SidebarFooter } from "../features/projects/SidebarFooter";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
@@ -86,6 +87,17 @@ import type {
   TrayThreadEntry,
 } from "../platform";
 import { getPlatform, platformMode } from "../platform";
+import {
+  emptyNavigationHistory,
+  goBack,
+  goForward,
+  goHome,
+  type HistoryEntry,
+  type HistoryEntryExists,
+  type NavigationHistory,
+  navigationAvailability,
+  recordSelection,
+} from "./navigation-history";
 import {
   buildTrayMenuModel,
   MAX_TRAY_THREADS,
@@ -411,9 +423,21 @@ export function App({ client, manager }: AppProps) {
   const host: HostState | undefined = state.hosts[client.hostId];
   const descriptor: HostDescriptor | undefined = host?.descriptor;
   const projects = host?.projects ?? [];
-  // An archived row never reaches the visible groups or the selection fallback.
+  // An archived row never reaches the visible groups or the implicit selection
+  // fallback, but an explicit selection may still name one: opening a settled
+  // thread from the archived group shows it read-only without unarchiving it.
   const threads = (host?.threads ?? []).filter(
     (thread) => thread.archived_at === null || thread.archived_at === undefined,
+  );
+  const archivedRows = useMemo(
+    () => Object.values(host?.archivedThreads ?? {}),
+    [host?.archivedThreads],
+  );
+  // Every known row, archived included, so an explicit selection resolves to
+  // the same workspace identity the row reports.
+  const knownThreadRows = useMemo(
+    () => [...threads, ...archivedRows],
+    [threads, archivedRows],
   );
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
@@ -473,6 +497,15 @@ export function App({ client, manager }: AppProps) {
   const [explicitProjectId, setExplicitProjectId] = useState<string | null>(
     null,
   );
+  /** The Braid mark selected the empty thread workspace, hiding any thread. */
+  const [atHome, setAtHome] = useState(false);
+  const [history, setHistory] = useState<NavigationHistory>(
+    emptyNavigationHistory,
+  );
+  /** Thread a history navigation just selected, so it is not recorded again. */
+  const historyAppliedThread = useRef<string | null>(null);
+  /** Sidebar panel handle, so a double-click can restore the default width. */
+  const sidebarPanelRef = usePanelRef();
   const [paired, setPaired] = useState(false);
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
@@ -511,6 +544,88 @@ export function App({ client, manager }: AppProps) {
     }));
   };
 
+  /** Opens one thread row and leaves the empty home workspace. */
+  const selectThread = (threadId: string, projectId: string) => {
+    setAtHome(false);
+    revealProject(projectId);
+    setExplicitProjectId(projectId);
+    setExplicitThreadId(threadId);
+  };
+
+  // A history entry still names a target when it is the home workspace, a peer
+  // this client cannot inspect yet, or a row the active host still lists.
+  const historyEntryExists: HistoryEntryExists = (entry) =>
+    entry.kind === "home" ||
+    entry.hostId !== client.hostId ||
+    knownThreadRows.some((thread) => thread.thread_id === entry.threadId);
+
+  const historyAvailability = navigationAvailability(
+    history,
+    historyEntryExists,
+  );
+
+  /** Restores one stored entry, switching hosts when the entry names another. */
+  const applyHistoryEntry = (entry: HistoryEntry) => {
+    if (entry.kind === "home") {
+      setAtHome(true);
+      return;
+    }
+    if (entry.hostId === client.hostId) {
+      historyAppliedThread.current = entry.threadId;
+      selectThread(entry.threadId, entry.projectId);
+      return;
+    }
+    // A peer's rows hydrate after the switch, so the jump waits for them.
+    setAtHome(false);
+    setExplicitProjectId(entry.projectId);
+    setExplicitThreadId(entry.threadId);
+    manager?.selectHost?.(entry.hostId);
+    setPendingJump({
+      hostId: entry.hostId,
+      threadId: entry.threadId,
+      workspaceId: null,
+      projectId: entry.projectId,
+    });
+  };
+
+  const navigateBack = () => {
+    const next = goBack(history, historyEntryExists);
+    if (next === history) {
+      return;
+    }
+    setHistory(next);
+    const entry = next.entries[next.index];
+    if (entry) {
+      applyHistoryEntry(entry);
+    }
+  };
+
+  const navigateForward = () => {
+    const next = goForward(history, historyEntryExists);
+    if (next === history) {
+      return;
+    }
+    setHistory(next);
+    const entry = next.entries[next.index];
+    if (entry) {
+      applyHistoryEntry(entry);
+    }
+  };
+
+  /** Returns the Braid mark to the empty thread workspace. */
+  const goToHome = () => {
+    setAtHome(true);
+    setHistory((current) => goHome(current));
+  };
+
+  /** Restores the default pane width from a double-click on its edge. */
+  const resetSidebarWidth = () => {
+    sidebarPanelRef.current?.resize(`${DEFAULT_SIDEBAR_PERCENT}%`);
+    client.store.setPreferences({
+      layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
+    });
+  };
+
   // A narrow viewport turns the sidebar into an overlay instead of a pane. The
   // media query is observed so a resize across the breakpoint re-lays out the
   // shell without a reload; widening restores the pane, whose `Show sidebar`
@@ -529,6 +644,56 @@ export function App({ client, manager }: AppProps) {
     update();
     query.addEventListener?.("change", update);
     return () => query.removeEventListener?.("change", update);
+  }, []);
+
+  // The desktop collapse preference persists across reloads; the narrow
+  // overlay keeps its own ephemeral visibility so widening the window restores
+  // the pane. Both paths share one toggle for the collapse control and Mod+B.
+  const sidebarCollapsed = preferences.layout?.sidebarCollapsed === true;
+  const sidebarVisible = narrow ? sidebarOpen : !sidebarCollapsed;
+  const setSidebarCollapsed = (collapsed: boolean) => {
+    if (narrow) {
+      setSidebarOpen(!collapsed);
+      return;
+    }
+    client.store.setPreferences({ layout: { sidebarCollapsed: collapsed } });
+  };
+
+  // A shortcut listener outlives individual renders, so it reads the latest
+  // handlers through a ref instead of re-registering on every state change.
+  const keyboardHandlers = useRef({
+    toggleSidebar: () => setSidebarCollapsed(sidebarVisible),
+    back: navigateBack,
+    forward: navigateForward,
+  });
+  useEffect(() => {
+    keyboardHandlers.current = {
+      toggleSidebar: () => setSidebarCollapsed(sidebarVisible),
+      back: navigateBack,
+      forward: navigateForward,
+    };
+  });
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const modifier = event.metaKey || event.ctrlKey;
+      if (modifier && !event.altKey && event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        keyboardHandlers.current.toggleSidebar();
+        return;
+      }
+      if (!event.altKey || event.metaKey || event.ctrlKey) {
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        keyboardHandlers.current.back();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        keyboardHandlers.current.forward();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
 
   // Every project's threads live in the store so the grouped sidebar can show
@@ -666,16 +831,52 @@ export function App({ client, manager }: AppProps) {
         : newest,
     null,
   );
-  const selectedThreadId =
-    explicitThreadId &&
-    projectThreads.some((thread) => thread.thread_id === explicitThreadId)
-      ? explicitThreadId
+  const explicitThread = explicitThreadId
+    ? knownThreadRows.find((thread) => thread.thread_id === explicitThreadId)
+    : undefined;
+  const selectedThreadId = atHome
+    ? null
+    : explicitThread?.project_id === selectedProjectId
+      ? explicitThread.thread_id
       : (newestProjectThread?.thread_id ?? null);
   const selectedThread = useMemo(
     () =>
-      projectThreads.find((thread) => thread.thread_id === selectedThreadId),
-    [projectThreads, selectedThreadId],
+      selectedThreadId
+        ? knownThreadRows.find(
+            (thread) => thread.thread_id === selectedThreadId,
+          )
+        : undefined,
+    [knownThreadRows, selectedThreadId],
   );
+
+  // Every rendered thread selection enters the bounded history once. A
+  // selection restored by Back or Forward is skipped so the forward branch it
+  // came from survives.
+  useEffect(() => {
+    if (atHome || !selectedThreadId || !selectedProjectId) {
+      return;
+    }
+    if (historyAppliedThread.current === selectedThreadId) {
+      historyAppliedThread.current = null;
+      return;
+    }
+    setHistory((current) => {
+      const entry = current.entries[current.index];
+      if (
+        entry?.kind === "thread" &&
+        entry.threadId === selectedThreadId &&
+        entry.hostId === client.hostId &&
+        entry.projectId === selectedProjectId
+      ) {
+        return current;
+      }
+      return recordSelection(current, {
+        threadId: selectedThreadId,
+        hostId: client.hostId,
+        projectId: selectedProjectId,
+      });
+    });
+  }, [atHome, client.hostId, selectedProjectId, selectedThreadId]);
   const turns = selectedThreadId
     ? (host?.turnsByThread[selectedThreadId] ?? [])
     : [];
@@ -961,9 +1162,7 @@ export function App({ client, manager }: AppProps) {
     if (!target) {
       return;
     }
-    setExplicitProjectId(target.project_id);
-    setExplicitThreadId(target.thread_id);
-    revealProject(target.project_id);
+    selectThread(target.thread_id, target.project_id);
     if (pendingJump.tab) {
       client.store.setPreferences({
         drawer: { open: true, tab: pendingJump.tab },
@@ -1096,6 +1295,7 @@ export function App({ client, manager }: AppProps) {
         return;
       }
       queryClient.setQueryData(noProjectKey, hidden);
+      setAtHome(false);
       setExplicitProjectId(NO_PROJECT_ID);
     } catch (error) {
       setCommandError(describeError(error));
@@ -1175,6 +1375,7 @@ export function App({ client, manager }: AppProps) {
     workspaceMode: "auto" | "worktree" | "main",
   ) => {
     revealProject(projectId);
+    setAtHome(false);
     const provider =
       descriptor?.available_providers.find(
         (candidate) => candidate.health.status === "ready",
@@ -1276,6 +1477,7 @@ export function App({ client, manager }: AppProps) {
   const renameThread = (threadId: string, title: string) => {
     // Renaming acts on a row, so that row stays the visible thread even when
     // the committed row's timestamp is not the newest in its project.
+    setAtHome(false);
     setExplicitThreadId(threadId);
     void runCommand({ method: "thread_rename", thread_id: threadId, title });
   };
@@ -1499,9 +1701,7 @@ export function App({ client, manager }: AppProps) {
     setApprovalsOpen(false);
     setSettingsOpen(false);
     setHostDialog(null);
-    revealProject(projectId);
-    setExplicitProjectId(projectId);
-    setExplicitThreadId(threadId);
+    selectThread(threadId, projectId);
     const known = threads.some(
       (thread) =>
         thread.thread_id === threadId && thread.project_id === projectId,
@@ -1611,9 +1811,7 @@ export function App({ client, manager }: AppProps) {
     }
     const known = jumpThread(target, threads);
     if (known) {
-      revealProject(known.project_id);
-      setExplicitProjectId(known.project_id);
-      setExplicitThreadId(known.thread_id);
+      selectThread(known.thread_id, known.project_id);
       if (target.tab) {
         client.store.setPreferences({
           drawer: { open: true, tab: target.tab },
@@ -1728,7 +1926,7 @@ export function App({ client, manager }: AppProps) {
           size="sm"
           variant="ghost"
           className="px-1.5"
-          onClick={() => setSidebarOpen(false)}
+          onClick={() => setSidebarCollapsed(true)}
         >
           Hide sidebar
         </Button>
@@ -1740,6 +1938,12 @@ export function App({ client, manager }: AppProps) {
           open={hostsOpen}
           pendingApprovals={totalPendingApprovals}
           onToggleHosts={() => setHostsOpen((open) => !open)}
+          canGoBack={historyAvailability.canBack}
+          canGoForward={historyAvailability.canForward}
+          onBack={navigateBack}
+          onForward={navigateForward}
+          onHome={goToHome}
+          onCollapse={() => setSidebarCollapsed(true)}
         />
         {desktopHosts ? (
           <div
@@ -1786,12 +1990,11 @@ export function App({ client, manager }: AppProps) {
           selectedProjectId={selectedProjectId}
           selectedThreadId={selectedThreadId}
           threadsByProject={threadsByProject}
-          onSelectProject={setExplicitProjectId}
-          onSelectThread={(threadId, projectId) => {
-            revealProject(projectId);
+          onSelectProject={(projectId) => {
+            setAtHome(false);
             setExplicitProjectId(projectId);
-            setExplicitThreadId(threadId);
           }}
+          onSelectThread={selectThread}
           onCreateThread={(projectId) =>
             void newThreadForProject(projectId, "auto")
           }
@@ -1803,6 +2006,7 @@ export function App({ client, manager }: AppProps) {
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={toggleProjectCollapsed}
           onCreateProject={createProject}
+          onAddProject={() => setNewProjectOpen(true)}
           mode={platformMode}
           hostKind={descriptor?.kind}
           capabilities={descriptor?.capabilities}
@@ -1820,18 +2024,11 @@ export function App({ client, manager }: AppProps) {
           onDeleteThread={deleteThread}
         />
       </div>
-      <div className="shrink-0 border-t border-border px-2 py-2">
-        <Button
-          size="sm"
-          variant="ghost"
-          className="w-full justify-start"
-          aria-label="Settings"
-          onClick={openSettings}
-        >
-          <Settings aria-hidden="true" className="size-3.5" />
-          <span>Settings</span>
-        </Button>
-      </div>
+      <SidebarFooter
+        pendingApprovals={totalPendingApprovals}
+        onOpenSettings={openSettings}
+        onOpenApprovals={() => setApprovalsOpen(true)}
+      />
     </aside>
   );
 
@@ -1933,15 +2130,27 @@ export function App({ client, manager }: AppProps) {
 
   return (
     <div className="relative flex h-screen flex-col bg-background text-foreground">
-      {!sidebarOpen ? (
-        <button
-          type="button"
-          aria-label="Show sidebar"
-          onClick={() => setSidebarOpen(true)}
-          className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 items-center justify-center rounded-r-md border border-l-0 border-border bg-surface-raised/95 py-2 pr-1 pl-1 text-muted-foreground shadow-lg transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus min-[901px]:hidden"
-        >
-          <PanelLeft aria-hidden="true" className="size-4" />
-        </button>
+      {!sidebarVisible ? (
+        <div className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1 py-2 text-muted-foreground shadow-lg">
+          <button
+            type="button"
+            aria-label="New Thread"
+            title="New Thread"
+            disabled={!selectedProjectId}
+            onClick={() => void newThread("auto")}
+            className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:opacity-40"
+          >
+            <Plus aria-hidden="true" className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Show sidebar"
+            onClick={() => setSidebarCollapsed(false)}
+            className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <PanelLeft aria-hidden="true" className="size-4" />
+          </button>
+        </div>
       ) : null}
       {commandError ? (
         <div
@@ -1975,7 +2184,7 @@ export function App({ client, manager }: AppProps) {
               </div>
             </>
           ) : null}
-          {sidebarOpen ? (
+          {sidebarVisible ? (
             <>
               <div
                 className="absolute inset-0 z-30 bg-black/60 backdrop-blur-sm"
@@ -2012,17 +2221,24 @@ export function App({ client, manager }: AppProps) {
             });
           }}
         >
-          {sidebarOpen ? (
+          {sidebarVisible ? (
             <>
               <Panel
                 id="sidebar"
+                panelRef={sidebarPanelRef}
                 minSize="18%"
                 maxSize="40%"
                 defaultSize={`${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`}
               >
                 {sidebarBody}
               </Panel>
-              <Separator className="w-px bg-border" />
+              <Separator
+                aria-label="Resize sidebar"
+                data-sidebar-resize="true"
+                disableDoubleClick
+                onDoubleClick={resetSidebarWidth}
+                className="w-px bg-border"
+              />
             </>
           ) : null}
           <Panel

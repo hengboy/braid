@@ -842,7 +842,7 @@ describe("Braid workbench app flow", () => {
     expect(within(sidebar).queryByText("claude")).not.toBeInTheDocument();
   });
 
-  it("removes workspace mode, sidebar approvals, host switch and the workspace strip in browser mode", async () => {
+  it("removes workspace mode, host switch and the workspace strip in browser mode", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -859,8 +859,8 @@ describe("Braid workbench app flow", () => {
       within(sidebar).queryByRole("checkbox", { name: /auto worktree/i }),
     ).not.toBeInTheDocument();
     expect(
-      within(sidebar).queryByRole("button", { name: /approvals/i }),
-    ).not.toBeInTheDocument();
+      within(sidebar).getByRole("button", { name: "Approvals" }),
+    ).toBeInTheDocument();
     expect(
       within(sidebar).queryByRole("button", { name: /switch host:/i }),
     ).not.toBeInTheDocument();
@@ -892,7 +892,14 @@ describe("Braid workbench app flow", () => {
     expect(header).not.toBeNull();
     expect(within(header!).getByText("Local Host")).toBeInTheDocument();
     expect(within(header!).getByText("Ready")).toBeInTheDocument();
-    expect(within(header!).queryByRole("button")).not.toBeInTheDocument();
+    // The capsule itself stays a static display; the surrounding shell row now
+    // owns the history and Braid home controls.
+    expect(
+      within(header!).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(header!).getByRole("button", { name: "Braid home" }),
+    ).toBeInTheDocument();
     expect(header!.querySelector(".lucide-chevron-down")).toBeNull();
     expect(
       within(sidebar).queryByRole("button", { name: /switch host:/i }),
@@ -995,7 +1002,7 @@ describe("Braid workbench app flow", () => {
     });
 
     const braidRow = await within(sidebar).findByRole("button", {
-      name: /braid/i,
+      name: /^braid$/i,
     });
     const otherRow = await within(sidebar).findByRole("button", {
       name: /^other\b/i,
@@ -1270,7 +1277,7 @@ describe("Braid workbench app flow", () => {
     expect(within(sidebar).getByText("Existing")).toBeInTheDocument();
   });
 
-  it("places the add-project icon in the PROJECTS header with its form below", async () => {
+  it("Add project opens the registration dialog instead of an inline form", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1281,31 +1288,25 @@ describe("Braid workbench app flow", () => {
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
-    const heading = within(sidebar).getByRole("heading", { name: "Projects" });
-    const headerRow = heading.parentElement as HTMLElement;
-    const addButton = within(headerRow).getByRole("button", {
+    const addButton = within(sidebar).getByRole("button", {
       name: "Add project",
     });
-    expect(addButton).toHaveAttribute("aria-controls", "add-project-form");
-    // The form starts open until the project list resolves, so wait for the
-    // hydrated closed state instead of asserting synchronously.
-    await waitFor(() => {
-      expect(addButton).toHaveAttribute("aria-expanded", "false");
-      expect(document.getElementById("add-project-form")).toBeNull();
-    });
+    expect(document.getElementById("add-project-form")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await user.click(addButton);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("New project")).toBeInTheDocument();
+    expect(
+      within(dialog).getByLabelText(/directory path/i),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Create project" }),
+    ).toBeInTheDocument();
     expect(
       within(sidebar).queryByLabelText("Project name"),
     ).not.toBeInTheDocument();
-
-    await user.click(addButton);
-    const form = document.getElementById("add-project-form");
-    expect(form).not.toBeNull();
-    expect(form!.parentElement).toBe(headerRow.parentElement);
-    expect(form!.previousElementSibling).toBe(headerRow);
-    expect(addButton).toHaveAttribute("aria-expanded", "true");
-    expect(
-      within(sidebar).getAllByRole("button", { name: /add project/i }),
-    ).toEqual([addButton]);
+    expect(document.getElementById("add-project-form")).toBeNull();
   });
 
   it("advances the relative label on the 60-second tick", async () => {
@@ -1366,6 +1367,205 @@ describe("Braid workbench app flow", () => {
     ).toBeInTheDocument();
   });
 
+  it("collapses the desktop sidebar, persists it and restores it on a fresh render", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+
+    const mounted = renderApp(client);
+    expect(
+      await screen.findByRole("complementary", { name: /projects/i }),
+    ).toBeInTheDocument();
+    const collapse = screen.getByRole("button", { name: "Collapse sidebar" });
+    expect(collapse).toBeInTheDocument();
+    expect(
+      JSON.parse(localStorage.getItem("braid.preferences") ?? "{}"),
+    ).not.toMatchObject({
+      layout: { sidebarCollapsed: true },
+    });
+
+    await user.click(collapse);
+    expect(
+      screen.queryByRole("complementary", { name: /projects/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Show sidebar" }),
+    ).toBeInTheDocument();
+    expect(
+      JSON.parse(localStorage.getItem("braid.preferences") ?? "{}"),
+    ).toMatchObject({
+      layout: { sidebarCollapsed: true },
+    });
+    expect(localStorage.getItem("braid.preferences") ?? "").not.toMatch(
+      /token|secret/i,
+    );
+
+    mounted.unmount();
+    const fresh = createFakeClient();
+    fresh.store.setHostDescriptor(fresh.hostId, hostDescriptor());
+    fresh.http.listProjects.mockResolvedValue([project()]);
+    fresh.http.listThreads.mockResolvedValue([thread()]);
+    renderApp(fresh);
+    expect(
+      screen.queryByRole("complementary", { name: /projects/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Show sidebar" }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Show sidebar" }));
+    expect(
+      screen.getByRole("complementary", { name: /projects/i }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Control>}b{/Control}");
+    expect(
+      screen.queryByRole("complementary", { name: /projects/i }),
+    ).not.toBeInTheDocument();
+    await user.keyboard("{Control>}b{/Control}");
+    expect(
+      screen.getByRole("complementary", { name: /projects/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("exposes a resizable sidebar separator whose double click resets the width", async () => {
+    localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ layout: { sidebarPercent: 30 } }),
+    );
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+
+    renderApp(client);
+    await screen.findByRole("complementary", { name: /projects/i });
+    const separator = screen.getByRole("separator", { name: "Resize sidebar" });
+    expect(separator).toHaveAttribute("data-sidebar-resize", "true");
+    expect(
+      (
+        JSON.parse(localStorage.getItem("braid.preferences") ?? "{}").layout ??
+        {}
+      ).sidebarPercent,
+    ).toBe(30);
+
+    fireEvent.doubleClick(separator);
+    await waitFor(() => {
+      const percent = (
+        JSON.parse(localStorage.getItem("braid.preferences") ?? "{}").layout ??
+        {}
+      ).sidebarPercent;
+      // A reset either writes the default or clears the override; both restore
+      // the default width. True pointer dragging belongs to the browser E2E.
+      expect([19, undefined]).toContain(percent);
+    });
+  });
+
+  it("drives Back, Forward, Braid home and Alt arrows over thread selections", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const other: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
+    const alpha = thread({
+      thread_id: "thread-a",
+      title: "Alpha thread",
+      updated_at: 20,
+    });
+    const beta = thread({
+      thread_id: "thread-b",
+      project_id: "proj-2",
+      title: "Beta thread",
+      updated_at: 10,
+    });
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project(), other]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1" ? [alpha] : [beta],
+    );
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const back = screen.getByRole("button", { name: "Back" });
+    const forward = screen.getByRole("button", { name: "Forward" });
+    const home = screen.getByRole("button", { name: "Braid home" });
+    expect(back).toBeDisabled();
+    expect(forward).toBeDisabled();
+    expect(home).toBeInTheDocument();
+    expect(
+      await within(sidebar).findByText("Alpha thread"),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Beta thread" }),
+    );
+    const threadPane = () =>
+      screen.findByRole("region", { name: /thread workspace/i });
+    expect(
+      await within(await threadPane()).findByText("Beta thread"),
+    ).toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: "other" }),
+    ).toHaveAttribute("aria-current", "true");
+    expect(back).toBeEnabled();
+
+    await user.click(back);
+    expect(
+      await within(await threadPane()).findByText("Alpha thread"),
+    ).toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: "braid" }),
+    ).toHaveAttribute("aria-current", "true");
+    expect(client.subscribeThread).toHaveBeenCalledWith("thread-a");
+    expect(forward).toBeEnabled();
+
+    await user.keyboard("{Alt>}{ArrowRight}{/Alt}");
+    expect(
+      await within(await threadPane()).findByText("Beta thread"),
+    ).toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: "other" }),
+    ).toHaveAttribute("aria-current", "true");
+
+    await user.keyboard("{Alt>}{ArrowLeft}{/Alt}");
+    expect(
+      await within(await threadPane()).findByText("Alpha thread"),
+    ).toBeInTheDocument();
+
+    await user.click(home);
+    expect(
+      screen.getByText("Hey, what should we build today?"),
+    ).toBeInTheDocument();
+    expect(back).toBeEnabled();
+  });
+
+  it("exposes Settings and Approvals in the sidebar footer", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    expect(
+      within(sidebar).getByRole("button", { name: "Settings" }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Approvals" }),
+    );
+    expect(
+      await screen.findByRole("region", { name: "Approval inbox" }),
+    ).toBeInTheDocument();
+  });
+
   it("creates_project_and_thread", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
@@ -1373,17 +1573,23 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    expect(await screen.findByLabelText("Project name")).toBeInTheDocument();
-    await user.type(screen.getByLabelText("Project name"), "braid");
-    await user.type(screen.getByLabelText("Root path"), "/work/braid");
-    await user.click(screen.getByRole("button", { name: "Create Project" }));
+    const addButton = await screen.findByRole("button", {
+      name: "Add project",
+    });
+    await user.click(addButton);
+    const dialog = await screen.findByRole("dialog");
+    await user.type(
+      within(dialog).getByLabelText(/directory path/i),
+      "/work/braid",
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "Create project" }),
+    );
 
     await waitFor(() =>
-      expect(client.http.createProject).toHaveBeenCalledWith({
-        name: "braid",
-        root_path: "/work/braid",
-        default_branch: "main",
-      }),
+      expect(client.http.createProject).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "braid", root_path: "/work/braid" }),
+      ),
     );
     expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
 
@@ -1396,7 +1602,7 @@ describe("Braid workbench app flow", () => {
     ).toBeInTheDocument();
   });
 
-  it("add project form stays closed with a project and open when the list is empty", async () => {
+  it("Add project dialog stays closed until activated even with no projects", async () => {
     const user = userEvent.setup();
     const withProject = createFakeClient();
     withProject.store.setHostDescriptor(withProject.hostId, hostDescriptor());
@@ -1408,18 +1614,22 @@ describe("Braid workbench app flow", () => {
     expect(
       await screen.findByRole("button", { name: "braid" }),
     ).toBeInTheDocument();
-    expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
     await user.click(
       await screen.findByRole("button", { name: /add project/i }),
     );
-    expect(await screen.findByLabelText("Project name")).toBeInTheDocument();
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
 
     mounted.unmount();
 
     const empty = createFakeClient();
     empty.store.setHostDescriptor(empty.hostId, hostDescriptor());
     renderApp(empty);
-    expect(await screen.findByLabelText("Project name")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(
+      await screen.findByRole("button", { name: /add project/i }),
+    );
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
 
   it("composer model list groups by agent tool and keeps the submit payload", async () => {
@@ -1862,7 +2072,7 @@ describe("Braid workbench app flow", () => {
     ).toBeInTheDocument();
     expect(within(sidebar).getByText("Beta thread")).toBeInTheDocument();
     expect(
-      within(sidebar).getByRole("button", { name: /^braid\b/i }),
+      within(sidebar).getByRole("button", { name: /^braid$/i }),
     ).toHaveAttribute("aria-current", "true");
     expect(projectContext()).toContain("braid");
 
@@ -4126,9 +4336,14 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     client.http.createProject.mockRejectedValueOnce(new Error(backendError));
     renderApp(client);
 
-    await user.type(screen.getByLabelText("Project name"), "x");
-    await user.type(screen.getByLabelText("Root path"), "/nope");
-    await user.click(screen.getByRole("button", { name: "Create Project" }));
+    await user.click(
+      await screen.findByRole("button", { name: /add project/i }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByLabelText(/directory path/i), "/nope");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Create project" }),
+    );
 
     expect(await screen.findByRole("alert")).toHaveTextContent(backendError);
   });
@@ -4155,20 +4370,33 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Rename thread" }));
     expect(screen.getByLabelText("Thread title")).toHaveValue("Alpha");
-    fireEvent.change(screen.getByLabelText("Project name"), {
-      target: { value: "kept-name" },
-    });
-    fireEvent.change(screen.getByLabelText("Root path"), {
+    await user.click(
+      await screen.findByRole("button", { name: /add project/i }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/directory path/i), {
       target: { value: "/kept/path" },
     });
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
 
     await user.click(screen.getByRole("button", { name: "Beta" }));
     expect(screen.queryByLabelText("Thread title")).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
     ).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Project name")).toHaveValue("kept-name");
-    expect(screen.getByLabelText("Root path")).toHaveValue("/kept/path");
+    await user.click(
+      await screen.findByRole("button", { name: /add project/i }),
+    );
+    expect(
+      within(await screen.findByRole("dialog")).getByLabelText(
+        /directory path/i,
+      ),
+    ).toHaveValue("/kept/path");
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Cancel",
+      }),
+    );
 
     await user.click(screen.getByRole("button", { name: "Alpha" }));
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
@@ -4177,7 +4405,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     ).not.toBeInTheDocument();
   });
 
-  it("ac015_host_switch_resets_sidebar_and_browser_but_keeps_app_mounted", async () => {
+  it("ac015_host_switch_keeps_app_and_registration_dialog_mounted", async () => {
     const clientA = createFakeClient();
     clientA.hostId = "host-a";
     clientA.store.setHostDescriptor("host-a", remoteFsDescriptor("host-a"));
@@ -4205,14 +4433,14 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
         hidden: true,
       }),
     );
-    fireEvent.change(screen.getByLabelText("Project name"), {
-      target: { value: "draft-name" },
+    const projectDialog = await screen.findByRole("dialog", {
+      name: "New project",
     });
-    fireEvent.change(screen.getByLabelText("Root path"), {
+    fireEvent.change(within(projectDialog).getByLabelText(/directory path/i), {
       target: { value: "/draft/path" },
     });
     fireEvent.click(
-      screen.getByRole("button", { name: "Browse", hidden: true }),
+      within(projectDialog).getByRole("button", { name: "Browse" }),
     );
     const browser = await screen.findByRole("region", {
       name: /remote directories/i,
@@ -4227,26 +4455,24 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
 
     h.select("host-b");
 
-    const currentDialog = screen.getByRole("dialog");
+    const currentDialog = screen.getByRole("dialog", { name: "Settings" });
     expect(
       within(currentDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();
+    await screen.findByRole("button", { name: "braid", hidden: true });
     expect(
-      screen.queryByRole("region", {
+      screen.getByRole("region", {
         name: /remote directories/i,
         hidden: true,
       }),
-    ).not.toBeInTheDocument();
-    await screen.findByRole("button", { name: "braid", hidden: true });
-    expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: /add project/i,
-        hidden: true,
-      }),
+    ).toBeInTheDocument();
+    const reopened = screen.getByRole("dialog", {
+      name: "New project",
+      hidden: true,
+    });
+    expect(within(reopened).getByLabelText(/directory path/i)).toHaveValue(
+      "/draft/path",
     );
-    expect(screen.getByLabelText("Project name")).toHaveValue("");
-    expect(screen.getByLabelText("Root path")).toHaveValue("");
   });
 
   it("ac015_host_switch_resets_title_and_stop_but_keeps_app_mounted", async () => {
@@ -5281,6 +5507,35 @@ describe("global archived sidebar section", () => {
       String(card.getAttribute("data-thread-id")),
     );
   }
+
+  it("opens an archived thread from its group without unarchiving it", async () => {
+    const user = userEvent.setup();
+    const client = archivedClient();
+    const archived = defaultArchivedRows()[0]!;
+    seedThread(client, archived, {
+      turns: [persistedTurn({ thread_id: archived.thread_id })],
+    });
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { section } = await archivedGroup(sidebar);
+    const card = archivedCard(section, "Archived braid thread");
+    await user.click(
+      within(card).getByRole("button", { name: "Select thread" }),
+    );
+
+    const pane = screen.getByRole("region", { name: /thread workspace/i });
+    expect(
+      await within(pane).findByText("Archived braid thread"),
+    ).toBeInTheDocument();
+    expect(
+      within(pane).getByText(/Three modules were refactored/i),
+    ).toBeInTheDocument();
+    expect(card).toHaveAttribute("aria-current", "true");
+    expect(dispatched(client, "thread_unarchive")).toEqual([]);
+  });
 
   it("places one Archived group below projects and No Project and above Settings with archived scratch-space rows", async () => {
     renderApp(archivedClient());
