@@ -81,7 +81,10 @@ import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 
 const ATTENTION_STATUSES = new Set(["waiting_approval"]);
 
-import { SidebarFooter } from "../features/projects/SidebarFooter";
+import {
+  SidebarFooter,
+  type SidebarTool,
+} from "../features/projects/SidebarFooter";
 import { SidebarNewThreadMenu } from "../features/projects/SidebarNewThreadMenu";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
 import { SidebarViewMenu } from "../features/projects/SidebarViewMenu";
@@ -89,6 +92,7 @@ import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
+import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import type {
   TrayAction,
   TrayHostEntry,
@@ -113,6 +117,12 @@ import {
   planTrayAction,
   trayMenuSignature,
 } from "./tray-menu";
+import {
+  type ArrangementMethod,
+  reduceUndoNotice,
+  type UndoNotice,
+  undoCommands,
+} from "./undo";
 
 export type AppHttp = {
   health: () => Promise<HealthResponse>;
@@ -373,6 +383,11 @@ function describeError(error: unknown): string {
     : String(error);
 }
 
+/** `runCommand` returns this marker when the host rejected the command. */
+function commandRejected(result: unknown): boolean {
+  return asRecord(result)?.ok === false;
+}
+
 /** Recognizes a subscribe response so a client may hand back the snapshot. */
 function isThreadSubscribeResult(
   value: unknown,
@@ -589,9 +604,42 @@ export function App({ client, manager }: AppProps) {
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<
     Record<string, boolean>
   >({});
+  /** Tool page currently replacing the thread workspace, if any. */
+  const [toolPage, setToolPage] = useState<SidebarTool | null>(null);
+  /** The latest accepted arrangement, still reversible until it expires. */
+  const [undoNotice, setUndoNotice] = useState<UndoNotice | null>(null);
   // The header capsule and the panel beneath it; a pointer press outside one
   // of them dismisses the popover.
   const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
+
+  // A tool page and its transient notice belong to the host that opened them.
+  useEffect(() => {
+    setToolPage(null);
+    setUndoNotice(null);
+  }, [client.hostId]);
+
+  // A tool page owns the single workspace Back control, so the thread-history
+  // arrows in the brand row step aside while it is open. Alt+Arrow shortcuts
+  // still drive the same bounded history, and the arrows return on Back.
+  useEffect(() => {
+    const container = hostSwitcherRef.current;
+    if (!container) {
+      return;
+    }
+    const controls = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label="Back"], button[aria-label="Forward"]',
+      ),
+    );
+    for (const control of controls) {
+      control.hidden = toolPage !== null;
+    }
+    return () => {
+      for (const control of controls) {
+        control.hidden = false;
+      }
+    };
+  }, [toolPage]);
 
   /** Expands a project group so a target conversation becomes visible. */
   const revealProject = (projectId: string) => {
@@ -610,6 +658,7 @@ export function App({ client, manager }: AppProps) {
   /** Opens one thread row and leaves the empty home workspace. */
   const selectThread = (threadId: string, projectId: string) => {
     setAtHome(false);
+    setToolPage(null);
     revealProject(projectId);
     setExplicitProjectId(projectId);
     setExplicitThreadId(threadId);
@@ -1353,6 +1402,219 @@ export function App({ client, manager }: AppProps) {
     }
   };
 
+  /**
+   * Arrangement callbacks arrive one thread at a time (a batch drop loops over
+   * its ids), so accepted ids queue into one notice per operation and flush on
+   * the next task. That keeps the inverse set equal to the accepted thread set
+   * instead of letting a later sibling replace an earlier single-thread notice.
+   */
+  type QueuedArrangement = {
+    method: ArrangementMethod;
+    entries: Array<{
+      threadId: string;
+      previousSnoozedUntil?: number | null;
+    }>;
+  };
+  const arrangementQueue = useRef<QueuedArrangement | null>(null);
+  const arrangementFlush = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushArrangementNotice = () => {
+    const queue = arrangementQueue.current;
+    arrangementQueue.current = null;
+    if (arrangementFlush.current !== null) {
+      clearTimeout(arrangementFlush.current);
+      arrangementFlush.current = null;
+    }
+    if (!queue || queue.entries.length === 0) {
+      return;
+    }
+    const threadIds = queue.entries.map((entry) => entry.threadId);
+    const notice = reduceUndoNotice(
+      null,
+      {
+        method: queue.method,
+        threadIds,
+        previousSnoozedUntil: queue.entries.find(
+          (entry) => typeof entry.previousSnoozedUntil === "number",
+        )?.previousSnoozedUntil,
+      },
+      Date.now(),
+    );
+    if (notice && queue.method === "thread_wake") {
+      // Every woken thread restores the wake time it carried at dispatch time,
+      // which a batch may report differently per thread.
+      const previous = new Map(
+        queue.entries.map(
+          (entry) => [entry.threadId, entry.previousSnoozedUntil] as const,
+        ),
+      );
+      notice.commands = notice.commands.map((command) => {
+        const prior = previous.get(command.thread_id);
+        return typeof prior === "number"
+          ? { ...command, snoozed_until: prior }
+          : command;
+      });
+    }
+    setUndoNotice(notice);
+  };
+
+  const queueArrangement = (
+    method: ArrangementMethod,
+    threadId: string,
+    previousSnoozedUntil?: number | null,
+  ) => {
+    const queue = arrangementQueue.current;
+    if (queue && queue.method !== method) {
+      flushArrangementNotice();
+    }
+    if (arrangementQueue.current) {
+      arrangementQueue.current.entries.push({ threadId, previousSnoozedUntil });
+    } else {
+      arrangementQueue.current = {
+        method,
+        entries: [{ threadId, previousSnoozedUntil }],
+      };
+    }
+    if (arrangementFlush.current === null) {
+      arrangementFlush.current = setTimeout(() => {
+        arrangementFlush.current = null;
+        flushArrangementNotice();
+      }, 0);
+    }
+  };
+
+  /**
+   * Shows an accepted arrangement immediately on this host, including an
+   * archived row that leaves the visible lists. The committed `thread_updated`
+   * event remains authoritative and replaces this projection when it arrives.
+   */
+  const applyArrangement = (
+    method: Exclude<ArrangementMethod, "thread_delete">,
+    threadId: string,
+    snoozedUntil?: number,
+  ) => {
+    const hostState = client.store.getState().hosts[client.hostId];
+    const row = [
+      ...(hostState?.threads ?? []),
+      ...Object.values(hostState?.archivedThreads ?? {}),
+    ].find((thread) => thread.thread_id === threadId);
+    if (!row) {
+      return;
+    }
+    // A committed event may already carry the accepted result; only fill the
+    // gap for a host that has not published one yet.
+    const reflected =
+      method === "thread_pin"
+        ? row.pinned_at !== null && row.pinned_at !== undefined
+        : method === "thread_unpin"
+          ? row.pinned_at === null || row.pinned_at === undefined
+          : method === "thread_snooze"
+            ? row.snoozed_until === snoozedUntil
+            : method === "thread_wake"
+              ? row.snoozed_until === null || row.snoozed_until === undefined
+              : method === "thread_archive"
+                ? row.archived_at !== null && row.archived_at !== undefined
+                : row.archived_at === null || row.archived_at === undefined;
+    if (reflected) {
+      return;
+    }
+    const now = Date.now();
+    const thread: Thread = {
+      ...row,
+      pinned_at:
+        method === "thread_pin"
+          ? now
+          : method === "thread_unpin"
+            ? null
+            : (row.pinned_at ?? null),
+      snoozed_until:
+        method === "thread_snooze"
+          ? (snoozedUntil ?? null)
+          : method === "thread_wake"
+            ? null
+            : (row.snoozed_until ?? null),
+      archived_at:
+        method === "thread_archive"
+          ? now
+          : method === "thread_unarchive"
+            ? null
+            : (row.archived_at ?? null),
+    };
+    client.store.applyEvent(client.hostId, {
+      seq: 0,
+      stream_id: `thread:${threadId}`,
+      event: { type: "thread_updated", thread },
+    });
+  };
+
+  /** Hides the notice and issues its still-valid inverse commands on this host. */
+  const undoArrangement = () => {
+    const notice = undoNotice;
+    if (!notice) {
+      return;
+    }
+    const commands = undoCommands(notice, Date.now());
+    setUndoNotice(null);
+    for (const command of commands) {
+      void runCommand({ ...command }).then((result) => {
+        if (!commandRejected(result)) {
+          applyArrangement(
+            command.method,
+            command.thread_id,
+            command.snoozed_until,
+          );
+        }
+      });
+    }
+  };
+
+  // The notice owns its lifetime: whenever one appears, a timer clears it at
+  // its expiry so an untouched footer returns to the plain controls.
+  useEffect(() => {
+    if (!undoNotice) {
+      return;
+    }
+    const remaining = undoNotice.expiresAt - Date.now();
+    if (remaining <= 0) {
+      setUndoNotice(null);
+      return;
+    }
+    const timer = setTimeout(() => setUndoNotice(null), remaining);
+    return () => clearTimeout(timer);
+  }, [undoNotice]);
+
+  // A flushed notice must not leave a pending timer behind on unmount.
+  useEffect(
+    () => () => {
+      if (arrangementFlush.current !== null) {
+        clearTimeout(arrangementFlush.current);
+      }
+    },
+    [],
+  );
+
+  const latestUndo = useRef(undoArrangement);
+  useEffect(() => {
+    latestUndo.current = undoArrangement;
+  });
+
+  // Mod+Z reverses the latest arrangement while its notice is still active.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "z"
+      ) {
+        event.preventDefault();
+        latestUndo.current();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const createProject = async (request: CreateProjectRequest) => {
     const created = await client.http.createProject(request);
     const current =
@@ -1570,28 +1832,65 @@ export function App({ client, manager }: AppProps) {
     void runCommand({ method: "thread_rename", thread_id: threadId, title });
   };
 
-  const pinThread = (threadId: string) =>
-    runCommand({ method: "thread_pin", thread_id: threadId });
+  const pinThread = (threadId: string) => {
+    void runCommand({ method: "thread_pin", thread_id: threadId }).then(
+      (result) => {
+        if (!commandRejected(result)) {
+          applyArrangement("thread_pin", threadId);
+          queueArrangement("thread_pin", threadId);
+        }
+      },
+    );
+  };
 
-  const unpinThread = (threadId: string) =>
-    runCommand({ method: "thread_unpin", thread_id: threadId });
+  const unpinThread = (threadId: string) => {
+    void runCommand({ method: "thread_unpin", thread_id: threadId }).then(
+      (result) => {
+        if (!commandRejected(result)) {
+          applyArrangement("thread_unpin", threadId);
+          queueArrangement("thread_unpin", threadId);
+        }
+      },
+    );
+  };
 
   const snoozeThreads = (threadIds: string[], snoozedUntil: number) =>
     Promise.all(
-      threadIds.map((threadId) =>
-        runCommand({
+      threadIds.map(async (threadId) => {
+        const result = await runCommand({
           method: "thread_snooze",
           thread_id: threadId,
           snoozed_until: snoozedUntil,
-        }),
-      ),
+        });
+        if (!commandRejected(result)) {
+          applyArrangement("thread_snooze", threadId, snoozedUntil);
+          queueArrangement("thread_snooze", threadId);
+        }
+        return result;
+      }),
     );
 
-  const archiveThread = (threadId: string) =>
-    runCommand({ method: "thread_archive", thread_id: threadId });
+  const archiveThread = (threadId: string) => {
+    void runCommand({ method: "thread_archive", thread_id: threadId }).then(
+      (result) => {
+        if (!commandRejected(result)) {
+          applyArrangement("thread_archive", threadId);
+          queueArrangement("thread_archive", threadId);
+        }
+      },
+    );
+  };
 
-  const unarchiveThread = (threadId: string) =>
-    runCommand({ method: "thread_unarchive", thread_id: threadId });
+  const unarchiveThread = (threadId: string) => {
+    void runCommand({ method: "thread_unarchive", thread_id: threadId }).then(
+      (result) => {
+        if (!commandRejected(result)) {
+          applyArrangement("thread_unarchive", threadId);
+          queueArrangement("thread_unarchive", threadId);
+        }
+      },
+    );
+  };
 
   const deleteThread = (threadId: string) => {
     void runCommand({ method: "thread_delete", thread_id: threadId });
@@ -2219,14 +2518,48 @@ export function App({ client, manager }: AppProps) {
       </div>
       <SidebarFooter
         pendingApprovals={totalPendingApprovals}
+        capabilities={descriptor?.capabilities}
+        activeTool={toolPage}
+        onOpenTool={setToolPage}
+        undoNotice={undoNotice ? { summary: undoNotice.summary } : null}
+        onUndo={undoArrangement}
         onOpenSettings={openSettings}
         onOpenApprovals={() => setApprovalsOpen(true)}
       />
     </aside>
   );
 
+  const toolBack = () => setToolPage(null);
+  const toolBody =
+    toolPage === "usage" ? (
+      <UsagePanel
+        key={`${client.hostId}:usage`}
+        hostId={client.hostId}
+        projects={knownProjects}
+        http={client.http}
+        onBack={toolBack}
+      />
+    ) : toolPage === "pull-requests" ? (
+      <PullRequestsPanel
+        key={`${client.hostId}:pull-requests`}
+        hostId={client.hostId}
+        projects={knownProjects}
+        http={client.http}
+        onBack={toolBack}
+      />
+    ) : toolPage === "issues" ? (
+      <IssuesPanel
+        key={`${client.hostId}:issues`}
+        hostId={client.hostId}
+        projects={knownProjects}
+        http={client.http}
+        onBack={toolBack}
+      />
+    ) : null;
+
   const workspaceBody =
-    knownProjects.length > 0 ||
+    toolBody ??
+    (knownProjects.length > 0 ||
     threads.length > 0 ||
     archivedRows.length > 0 ? (
       <ThreadWorkspace
@@ -2299,9 +2632,10 @@ export function App({ client, manager }: AppProps) {
         aria-label="Workspace"
         className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       />
-    );
+    ));
 
   const drawerBody =
+    toolPage === null &&
     drawerOpen &&
     selectedThread &&
     workspace &&

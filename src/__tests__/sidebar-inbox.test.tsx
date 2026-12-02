@@ -1330,4 +1330,159 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     expect(dispatched(client, "thread_archive")).toHaveLength(beforeInert);
     expect(dispatched(client, "thread_pin")).toHaveLength(2);
   });
+
+  it("shows an undo notice after a pin and undoes it with the footer action", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [arranged({ thread_id: "row" })]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Pin thread" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_pin")).toHaveLength(1),
+    );
+
+    const notice = await within(root).findByRole("status");
+    expect(notice).toHaveTextContent(/pinned 1 thread/i);
+    await user.click(within(notice).getByRole("button", { name: "Undo" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_unpin")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_unpin")[0]).toEqual(
+      expect.objectContaining({ thread_id: "row" }),
+    );
+    await waitFor(() => expect(within(root).queryByRole("status")).toBeNull());
+  });
+
+  it("undoes an archived thread with Mod+Z and clears the notice", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [arranged({ thread_id: "row" })]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Archive thread" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_archive")).toHaveLength(1),
+    );
+    const notice = await within(root).findByRole("status");
+    expect(notice).toHaveTextContent(/archived 1 thread/i);
+
+    fireEvent.keyDown(document, { key: "z", metaKey: true });
+    await waitFor(() =>
+      expect(dispatched(client, "thread_unarchive")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_unarchive")[0]).toEqual(
+      expect.objectContaining({ thread_id: "row" }),
+    );
+    expect(inSection("Active", "row")).toBe(true);
+    await waitFor(() => expect(within(root).queryByRole("status")).toBeNull());
+  });
+
+  it("undoes a snooze with the inverse wake command", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [arranged({ thread_id: "row" })]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+
+    const dialog = await openSnooze(card("row"));
+    await user.click(within(dialog).getByRole("button", { name: "Snooze" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_snooze")).toHaveLength(1),
+    );
+    const notice = await within(root).findByRole("status");
+    expect(notice).toHaveTextContent(/snoozed 1 thread/i);
+
+    await user.click(within(notice).getByRole("button", { name: "Undo" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_wake")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_wake")[0]).toEqual(
+      expect.objectContaining({ thread_id: "row" }),
+    );
+  });
+
+  it("does not undo anything from an expired notice", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [arranged({ thread_id: "row" })]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Archive thread" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_archive")).toHaveLength(1),
+    );
+    expect(await within(root).findByRole("status")).toHaveTextContent(
+      /archived 1 thread/i,
+    );
+
+    const realNow = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(realNow + 9_000);
+    try {
+      fireEvent.keyDown(document, { key: "z", metaKey: true });
+      expect(dispatched(client, "thread_unarchive")).toHaveLength(0);
+      const stale = within(root).queryByRole("status");
+      if (stale) {
+        await user.click(within(stale).getByRole("button", { name: "Undo" }));
+      }
+      expect(dispatched(client, "thread_unarchive")).toHaveLength(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("reports a rejected inverse instead of claiming the undo succeeded", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [arranged({ thread_id: "row" })]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Archive thread" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_archive")).toHaveLength(1),
+    );
+    const notice = await within(root).findByRole("status");
+
+    client.submit.mockImplementationOnce(async () => {
+      throw new Error("thread is gone");
+    });
+    await user.click(within(notice).getByRole("button", { name: "Undo" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /thread is gone/i,
+    );
+    expect(dispatched(client, "thread_unarchive")).toHaveLength(1);
+    expect(within(root).queryByText(/unarchived/i)).toBeNull();
+  });
 });
