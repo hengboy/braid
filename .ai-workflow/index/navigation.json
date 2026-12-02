@@ -131,6 +131,12 @@
           "visibility": "public"
         },
         {
+          "file": "crates/braid-protocol/src/rpc.rs",
+          "name": "ProviderRefreshResult",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
           "file": "crates/braid-protocol/src/host.rs",
           "name": "HostDescriptor",
           "kind": "struct",
@@ -246,6 +252,12 @@
         {
           "file": "crates/braid-core/src/storage.rs",
           "name": "Storage::get_project",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/ports.rs",
+          "name": "ProviderRegistry::refresh",
           "kind": "method",
           "visibility": "public"
         },
@@ -386,7 +398,7 @@
     {
       "id": "adapters",
       "name": "Native L3 provider adapters",
-      "aliases": ["adapters", "braid-adapters", "codex", "claude-cli", "opencode", "acp", "claude-sdk-bridge", "provider-registry", "tool-installer"],
+      "aliases": ["adapters", "braid-adapters", "codex", "claude-cli", "opencode", "acp", "claude-sdk-bridge", "provider-registry", "provider-model-catalog", "tool-installer"],
       "module_root": "adapters",
       "entries": ["crates/braid-adapters/src/lib.rs"],
       "symbols": [
@@ -394,6 +406,12 @@
           "file": "crates/braid-adapters/src/registry.rs",
           "name": "AdapterRegistry",
           "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-adapters/src/registry.rs",
+          "name": "AdapterRegistry::refresh",
+          "kind": "method",
           "visibility": "public"
         },
         {
@@ -923,7 +941,7 @@
     {
       "id": "workbench-ui",
       "name": "React workbench and platform boundary",
-      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model", "markdown-rendering", "thread-actions", "project-actions", "archived-group", "no-project-context", "agent-brand-marks"],
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model", "markdown-rendering", "thread-actions", "project-actions", "archived-group", "no-project-context", "agent-brand-marks", "model-picker", "provider-refresh"],
       "module_root": "workbench-ui",
       "entries": ["src/main.tsx"],
       "symbols": [

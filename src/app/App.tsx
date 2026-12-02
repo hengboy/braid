@@ -31,6 +31,7 @@ import type {
   PairRequest,
   PairResponse,
   Project,
+  ProviderSummary,
   PtySessionInfo,
   PullRequestRecord,
   QuickActionsResponse,
@@ -297,6 +298,30 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+/**
+ * Whether a provider entry carries the fields the cascade reads: identity,
+ * display label, health, capabilities and a model list.
+ */
+function isProviderSummary(value: unknown): value is ProviderSummary {
+  const provider = asRecord(value);
+  const health = asRecord(provider?.health);
+  const capabilities = asRecord(provider?.capabilities);
+  return Boolean(
+    provider &&
+      typeof provider.provider_id === "string" &&
+      typeof provider.display_name === "string" &&
+      health &&
+      typeof health.status === "string" &&
+      capabilities &&
+      Array.isArray(provider.models),
+  );
+}
+
+/** Whether a refresh answer carries provider summaries a descriptor can hold. */
+function isProviderSummaryList(value: unknown): value is ProviderSummary[] {
+  return Array.isArray(value) && value.every(isProviderSummary);
 }
 
 /** Human-readable text for a rejected RPC command. */
@@ -1269,6 +1294,34 @@ export function App({ client, manager }: AppProps) {
   };
 
   /**
+   * Asks the host that owns this client for a current provider catalog and
+   * applies the answer to that issuing host, reading its descriptor again when
+   * the answer arrives. A late answer after a host switch therefore never
+   * touches the newly selected host, and a rejected or malformed answer leaves
+   * the stored catalog in place.
+   */
+  const refreshProviders = async () => {
+    const hostId = client.hostId;
+    try {
+      const result = await client.submit({ method: "provider_refresh" });
+      const providers = asRecord(result)?.providers;
+      if (!isProviderSummaryList(providers)) {
+        return;
+      }
+      const current = client.store.getState().hosts[hostId]?.descriptor;
+      if (!current) {
+        return;
+      }
+      client.store.setHostDescriptor(hostId, {
+        ...current,
+        available_providers: providers,
+      });
+    } catch {
+      // A host that predates the refresh method keeps its stored catalog.
+    }
+  };
+
+  /**
    * Asks the host for a commit message from the thread's diff. An empty diff is
    * answered with `409 invalid_state`, which the drawer reports as "no
    * uncommitted changes" instead of an error.
@@ -1831,6 +1884,7 @@ export function App({ client, manager }: AppProps) {
         onStartThread={(mode) => void newThread(mode)}
         favoriteModels={preferences.favoriteModels}
         onToggleFavoriteModel={toggleFavoriteModel}
+        onRefreshProviders={() => void refreshProviders()}
       />
     ) : (
       <section

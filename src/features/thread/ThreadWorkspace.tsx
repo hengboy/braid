@@ -71,6 +71,8 @@ export type ThreadWorkspaceProps = {
   /** Persisted favorite model pairs forwarded to the composer cascade. */
   favoriteModels?: FavoriteModelPreference[];
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
+  /** Asks the host for a current provider catalog when a picker opens. */
+  onRefreshProviders?: () => void;
   /** Known pull request stacks per thread id; absent or empty stays silent. */
   pullRequestsByThread?: Record<string, PullRequestRecord[]>;
   /** Requests a manual PR re-sync for the given thread. */
@@ -224,6 +226,7 @@ export function ThreadWorkspace({
   onStartThread,
   favoriteModels,
   onToggleFavoriteModel,
+  onRefreshProviders,
   pullRequestsByThread,
   onRefreshPullRequests,
   onRenameThread,
@@ -336,6 +339,7 @@ export function ThreadWorkspace({
               onStartThread={onStartThread}
               favoriteModels={favoriteModels}
               onToggleFavoriteModel={onToggleFavoriteModel}
+              onRefreshProviders={onRefreshProviders}
             />
           </div>
         ) : null}
@@ -602,6 +606,7 @@ export function ThreadWorkspace({
           onStartThread={onStartThread}
           favoriteModels={favoriteModels}
           onToggleFavoriteModel={onToggleFavoriteModel}
+          onRefreshProviders={onRefreshProviders}
         />
       </div>
     </section>

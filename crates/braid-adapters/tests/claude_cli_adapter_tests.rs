@@ -1151,8 +1151,8 @@ async fn list_models_returns_complete_descriptors() {
     );
     let sonnet = sonnets[0];
     assert_eq!(
-        sonnet.display_name, "Sonnet",
-        "the family-matching alias must win: {sonnet:?}"
+        sonnet.display_name, "Sonnet 5.5",
+        "the family-matching alias must win with its resolved version: {sonnet:?}"
     );
     assert_eq!(
         sonnet.default_reasoning_effort.as_deref(),
@@ -1174,8 +1174,8 @@ async fn list_models_returns_complete_descriptors() {
         .find(|model| model.model_id == "claude-haiku-5-5")
         .unwrap_or_else(|| panic!("catalog must contain claude-haiku-5-5: {models:?}"));
     assert_eq!(
-        haiku.display_name, "Haiku",
-        "haiku descriptor must carry the family display name: {haiku:?}"
+        haiku.display_name, "Haiku 5.5",
+        "haiku descriptor must carry its resolved version in the label: {haiku:?}"
     );
     assert_eq!(
         haiku.default_reasoning_effort.as_deref(),
@@ -1217,6 +1217,85 @@ async fn list_models_returns_complete_descriptors() {
     assert!(
         fallback.iter().any(|model| model.model_id == "default"),
         "fallback list must contain default: {fallback:?}"
+    );
+}
+
+// AC-003: labels carry the version from the resolved model id while the dispatch id stays resolved.
+#[tokio::test]
+async fn claude_labels_include_resolved_version_ac003() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models = adapter(&dir.path().join("versioned-labels.log"))
+        .list_models()
+        .await
+        .expect("list models");
+
+    for (model_id, expected_label) in [
+        ("claude-sonnet-5-5", "Sonnet 5.5"),
+        ("claude-haiku-5-5", "Haiku 5.5"),
+        ("claude-fable-5-2", "Fable 5.2"),
+    ] {
+        let rows: Vec<_> = models
+            .iter()
+            .filter(|model| model.model_id == model_id)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "aliases must collapse to one row for {model_id}: {models:?}"
+        );
+        assert_eq!(
+            rows[0].display_name, expected_label,
+            "{model_id} must carry its resolved version in the label: {models:?}"
+        );
+    }
+    for alias in ["sonnet", "haiku", "fable"] {
+        assert!(
+            !models.iter().any(|model| model.model_id == alias),
+            "{alias} must not become a dispatch id: {models:?}"
+        );
+    }
+}
+
+// AC-008: a resolved id with no parseable version falls back to the CLI display name.
+#[tokio::test]
+async fn claude_unparseable_version_falls_back_to_display_name_ac008() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models = adapter(&dir.path().join("unparseable-version.log"))
+        .list_models()
+        .await
+        .expect("list models");
+
+    let row = models
+        .iter()
+        .find(|model| model.model_id == "claude-sonnet-latest")
+        .unwrap_or_else(|| panic!("catalog must contain claude-sonnet-latest: {models:?}"));
+    assert_eq!(
+        row.display_name, "Sonnet Preview",
+        "unparseable version must fall back to the CLI display name: {row:?}"
+    );
+}
+
+// AC-008: a display name that already carries the version must not gain a duplicate suffix.
+#[tokio::test]
+async fn claude_custom_display_name_keeps_version_once_ac008() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models = adapter(&dir.path().join("custom-display-name.log"))
+        .list_models()
+        .await
+        .expect("list models");
+
+    let row = models
+        .iter()
+        .find(|model| model.model_id == "claude-opus-5-7")
+        .unwrap_or_else(|| panic!("catalog must contain claude-opus-5-7: {models:?}"));
+    assert_eq!(
+        row.display_name, "Opus 5.7 (Custom)",
+        "custom display name must stay verbatim: {row:?}"
+    );
+    assert_eq!(
+        row.display_name.matches("5.7").count(),
+        1,
+        "version must appear exactly once: {row:?}"
     );
 }
 

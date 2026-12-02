@@ -4,6 +4,7 @@
 //! those frames incrementally, normalises the events the host understands and builds the reply
 //! bodies the server expects for approvals and forms.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use braid_core::ports::{NormalizedAgentEvent, UserInputAnswers};
@@ -70,13 +71,52 @@ pub fn catalog_has_rows(response: &Value) -> bool {
         .is_some_and(|rows| !rows.is_empty())
 }
 
+/// Model ids listed by each enabled provider, as a `GET /api/provider` answer reports them.
+pub type EnabledProviders = HashMap<String, HashSet<String>>;
+
+/// Reads the enabled-provider model sets a `GET /api/provider` answer carries.
+///
+/// Returns `None` when the answer has no provider `data` array, so the caller can keep the unfiltered
+/// catalog instead of dropping every row. Only a provider whose activation is `enabled` is kept; one
+/// that instead reports a plain `enabled` flag is accepted only when no activation field is present.
+/// Each kept provider maps to the model ids it lists, so an enabled provider with an empty model map
+/// contributes no model and never removes a sibling provider's models.
+pub fn enabled_providers(response: &Value) -> Option<EnabledProviders> {
+    let providers = response.get("data")?.as_array()?;
+    let mut enabled = EnabledProviders::new();
+    for provider in providers {
+        let activation = provider.get("activation").and_then(Value::as_str);
+        let is_enabled = activation == Some("enabled")
+            || (activation.is_none()
+                && provider.get("enabled").and_then(Value::as_bool) == Some(true));
+        if !is_enabled {
+            continue;
+        }
+        let Some(id) = non_blank(provider.get("id")) else {
+            continue;
+        };
+        let models = provider
+            .get("models")
+            .and_then(Value::as_object)
+            .map(|models| models.keys().cloned().collect())
+            .unwrap_or_default();
+        enabled.insert(id.to_owned(), models);
+    }
+    Some(enabled)
+}
+
 /// Maps a `GET /api/model` response to the enabled models, keyed by `<providerID>/<modelID>`.
 ///
 /// The server returns every model it knows, including disabled ones and rows without a provider or
-/// model id, so only a row that carries both ids and is explicitly enabled becomes selectable. A
+/// model id, so only a row that carries both ids and is explicitly enabled becomes selectable. When
+/// an enabled-provider snapshot is supplied, a row is also kept only if its provider is enabled and
+/// that provider lists the model; without a snapshot the stable catalog is returned unchanged. A
 /// variant id becomes a reasoning effort in the server's order, a blank display name falls back to
 /// the qualified id, and no default level is invented because the server supplies none.
-pub fn catalog_models(response: &Value) -> Vec<ModelDescriptor> {
+pub fn catalog_models(
+    response: &Value,
+    providers: Option<&EnabledProviders>,
+) -> Vec<ModelDescriptor> {
     let Some(rows) = response.get("data").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -87,6 +127,13 @@ pub fn catalog_models(response: &Value) -> Vec<ModelDescriptor> {
             }
             let provider = non_blank(row.get("providerID"))?;
             let model = non_blank(row.get("modelID"))?;
+            if let Some(providers) = providers
+                && !providers
+                    .get(provider)
+                    .is_some_and(|models| models.contains(model))
+            {
+                return None;
+            }
             let model_id = format!("{provider}/{model}");
             let display_name = non_blank(row.get("name"))
                 .map(str::to_owned)

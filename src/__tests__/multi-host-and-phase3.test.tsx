@@ -3387,3 +3387,210 @@ describe("project actions reveal visibility by host", () => {
     expect(menuHas(/reveal in finder/i)).toBe(false);
   });
 });
+
+describe("provider refresh across hosts", () => {
+  type RefreshHarness = {
+    clients: Record<string, AppProps["client"]>;
+    manager: NonNullable<AppProps["manager"]>;
+    resolveA: (providers: HostDescriptor["available_providers"]) => void;
+    refreshCalls: (hostId: string) => number;
+  };
+
+  function refreshDescriptor(
+    hostId: string,
+    refreshed: boolean,
+  ): HostDescriptor {
+    const provider = {
+      provider_id: "codex",
+      display_name: "Codex",
+      version: null,
+      health: { status: "ready" as const, detail: null },
+      capabilities: {
+        supports_active_steering: true,
+        supports_queued_messages: true,
+        supports_interrupt_restart: true,
+        supports_active_approval: true,
+        supports_reasoning_effort: true,
+        supports_plan_mode: true,
+        supports_session_resume: true,
+      },
+      models: [
+        {
+          model_id: "codex-model-1",
+          display_name: "Codex model",
+          reasoning_efforts: ["medium"],
+          default_reasoning_effort: "medium",
+        },
+      ],
+    };
+    if (refreshed) {
+      provider.models.push({
+        model_id: "refreshed-model",
+        display_name: "Refreshed model",
+        reasoning_efforts: ["high"],
+        default_reasoning_effort: "high",
+      });
+    }
+    return {
+      host_id: hostId,
+      display_name: hostId,
+      kind: hostId === "host-a" ? "local_embedded" : "remote_headless",
+      os: "darwin",
+      arch: "arm64",
+      server_version: "0.1.0",
+      protocol_version: 1,
+      min_compatible_protocol: 1,
+      available_providers: [provider],
+      capabilities: hostCapabilities(),
+    };
+  }
+
+  function makeHarness(): RefreshHarness {
+    const clients: Record<
+      string,
+      ReturnType<typeof createFakeClient> & {
+        hostId: string;
+      }
+    > = {};
+    for (const hostId of ["host-a", "host-b"]) {
+      const client = createFakeClient();
+      client.hostId = hostId;
+      client.store.setHostDescriptor(hostId, refreshDescriptor(hostId, false));
+      const project: Project = {
+        project_id: "proj-1",
+        name: "braid",
+        root_path: `/work/${hostId}`,
+        default_branch: "main",
+        created_at: 1,
+        updated_at: 1,
+      };
+      const thread = phase3Thread({
+        thread_id: `thread-${hostId}`,
+        project_id: "proj-1",
+      });
+      client.store.setProjects(hostId, [project]);
+      client.store.setThreads(hostId, "proj-1", [thread]);
+      client.http.listProjects = vi.fn(async () => [project]);
+      client.http.listThreads = vi.fn(async () => [thread]);
+      client.http.listWorkspaces = vi.fn(async () => []);
+      clients[hostId] = client;
+    }
+
+    const pending = deferred<HostDescriptor["available_providers"]>();
+    const originalSubmit = clients["host-a"]!.submit.getMockImplementation() as
+      | ((command: unknown) => Promise<unknown>)
+      | undefined;
+    (clients["host-a"]!.submit as ReturnType<typeof vi.fn>).mockImplementation(
+      async (command: unknown) => {
+        const method = (command as { method?: string } | null)?.method;
+        if (method === "provider_refresh") {
+          return { providers: await pending.promise };
+        }
+        return originalSubmit?.(command);
+      },
+    );
+
+    let activeHostId = "host-a";
+    const listeners = new Set<() => void>();
+    const manager = {
+      hosts: () => [
+        {
+          hostId: "host-a",
+          displayName: "Host A",
+          kind: "local_embedded",
+          status: "connected",
+          pendingApprovals: 0,
+          enabled: true,
+        },
+        {
+          hostId: "host-b",
+          displayName: "Host B",
+          kind: "remote_headless",
+          status: "connected",
+          pendingApprovals: 0,
+          enabled: true,
+        },
+      ],
+      totalPendingApprovals: () => 0,
+      onUpdate: (listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      activeHostId: () => activeHostId,
+      selectHost: (hostId: string) => {
+        activeHostId = hostId;
+        for (const listener of listeners) listener();
+      },
+    } as unknown as NonNullable<AppProps["manager"]>;
+
+    return {
+      clients: clients as Record<string, AppProps["client"]>,
+      manager,
+      resolveA: (providers) => pending.resolve(providers),
+      refreshCalls: (hostId) =>
+        (clients[hostId]!.submit as ReturnType<typeof vi.fn>).mock.calls.filter(
+          ([command]) =>
+            (command as { method?: string } | null)?.method ===
+            "provider_refresh",
+        ).length,
+    };
+  }
+
+  function RefreshSwitchingApp({ harness }: { harness: RefreshHarness }) {
+    const [hostId, setHostId] = useState(
+      () => harness.manager.activeHostId?.() ?? "host-a",
+    );
+    useEffect(
+      () =>
+        harness.manager.onUpdate(() => {
+          setHostId(harness.manager.activeHostId?.() ?? "host-a");
+        }),
+      [harness.manager],
+    );
+    return (
+      <AppProviders>
+        <App
+          client={harness.clients[hostId] ?? harness.clients["host-a"]!}
+          manager={harness.manager}
+        />
+      </AppProviders>
+    );
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+  });
+
+  it("ac006_a_refresh_resolved_after_a_host_switch_updates_only_the_issuing_host", async () => {
+    const h = makeHarness();
+    render(<RefreshSwitchingApp harness={h} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Models" }));
+    expect(
+      await screen.findByRole("listbox", { name: "Agents" }),
+    ).toBeInTheDocument();
+    expect(h.refreshCalls("host-a")).toBe(1);
+
+    act(() => {
+      h.manager.selectHost?.("host-b");
+    });
+    await act(async () => {
+      h.resolveA(refreshDescriptor("host-a", true).available_providers);
+    });
+
+    const modelIds = (hostId: string): string[] =>
+      h.clients[hostId]!.store.getState().hosts[
+        hostId
+      ]?.descriptor?.available_providers.flatMap((provider) =>
+        provider.models.map((model) => model.model_id),
+      ) ?? [];
+    await waitFor(() =>
+      expect(modelIds("host-a")).toContain("refreshed-model"),
+    );
+    expect(modelIds("host-b")).not.toContain("refreshed-model");
+    expect(h.refreshCalls("host-b")).toBe(0);
+  });
+});

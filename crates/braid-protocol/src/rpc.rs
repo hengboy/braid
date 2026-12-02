@@ -9,7 +9,7 @@ use crate::domain::{
     DispatchMode, InteractionMode, PermissionMode, RestoreMode, ServerEvent, Thread,
     ToolCallProgress, Turn, UserMessage, WorkspaceMode,
 };
-use crate::host::HostDescriptor;
+use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
 
 fn default_jsonrpc() -> String {
@@ -619,6 +619,17 @@ pub struct GlobalSubscribeResult {
     pub pending_approvals: Vec<Approval>,
     pub pending_action_approvals: Vec<ActionApproval>,
     pub auth_required_threads: Vec<String>,
+}
+
+/// The provider summaries returned by `provider_refresh`.
+///
+/// The host answers with the catalog its registry currently serves, either cached or freshly
+/// discovered, so a client can replace the provider list without a handshake.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ProviderRefreshResult {
+    pub providers: Vec<ProviderSummary>,
 }
 
 /// The heartbeat reply returned by `session_ping`.

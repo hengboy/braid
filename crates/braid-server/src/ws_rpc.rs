@@ -19,8 +19,8 @@ use braid_protocol::domain::ServerEvent;
 use braid_protocol::host::{HostCapabilities, HostDescriptor};
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandStatus, EventEnvelope, GlobalSubscribeResult, HelloParams,
-    HelloResult, PongResult, RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess,
-    ThreadSubscribeParams, ThreadSubscribeResult,
+    HelloResult, PongResult, ProviderRefreshResult, RpcErrorObject, RpcErrorResponse, RpcId,
+    RpcRequest, RpcSuccess, ThreadSubscribeParams, ThreadSubscribeResult,
 };
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
 use futures_util::{SinkExt, StreamExt};
@@ -330,6 +330,14 @@ async fn handle_request(
         "session.ping" | "session_ping" => {
             let result = PongResult {
                 server_time: now_ms(),
+            };
+            send(out, success(id, json!(result))).await;
+        }
+        // Provider discovery is a read-only probe that must stay off the serialized runtime command
+        // path, so the control channel answers it from the registry directly.
+        "provider_refresh" => {
+            let result = ProviderRefreshResult {
+                providers: state.providers.refresh().await,
             };
             send(out, success(id, json!(result))).await;
         }

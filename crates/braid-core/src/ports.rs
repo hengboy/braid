@@ -5,7 +5,9 @@
 //! storage outside the core. Events are normalised here so the runtime never has to understand a
 //! provider's own wire format.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -331,6 +333,15 @@ pub trait ProviderRegistry: Send + Sync {
 
     /// Describe every registered provider for the host handshake.
     fn summaries(&self) -> Vec<ProviderSummary>;
+
+    /// Return current provider summaries, re-probing the adapters when this registry throttles
+    /// discovery and its cache has aged out.
+    ///
+    /// The boxed future keeps the trait dyn-compatible for the host's `Arc<dyn ProviderRegistry>`;
+    /// registries without a probe path answer with their cached summaries.
+    fn refresh(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
+        Box::pin(async { self.summaries() })
+    }
 
     /// Start the registry's background maintenance, which lets each adapter reap its own completed
     /// idle subprocesses on the budget it was configured with.

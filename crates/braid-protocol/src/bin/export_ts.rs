@@ -39,9 +39,9 @@ use braid_protocol::http::{
 };
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, GlobalSubscribeResult,
-    HelloParams, HelloResult, MessageSubmitParams, PongResult, RpcErrorObject, RpcErrorResponse,
-    RpcId, RpcRequest, RpcSuccess, ThreadCreateParams, ThreadSubscribeParams,
-    ThreadSubscribeResult, TurnHotSnapshot,
+    HelloParams, HelloResult, MessageSubmitParams, PongResult, ProviderRefreshResult,
+    RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, ThreadCreateParams,
+    ThreadSubscribeParams, ThreadSubscribeResult, TurnHotSnapshot,
 };
 
 /// Header written at the top of every generated file.
@@ -174,6 +174,7 @@ fn rpc_module(cfg: &Config) -> String {
         chunk::<HelloResult>(cfg),
         chunk::<MessageSubmitParams>(cfg),
         chunk::<PongResult>(cfg),
+        chunk::<ProviderRefreshResult>(cfg),
         chunk::<RpcErrorObject>(cfg),
         chunk::<RpcErrorResponse>(cfg),
         chunk::<RpcId>(cfg),
