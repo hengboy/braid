@@ -759,3 +759,110 @@ mod tool_installer {
         );
     }
 }
+
+// AC-003: ACP tool calls normalize into the shared vocabulary with category evidence.
+#[tokio::test]
+async fn tool_calls_emit_shared_vocabulary_and_typed_evidence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = dir.path().join("acp-tools.log");
+    let script = dir.path().join("fake-acp-tools.mjs");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+function notify(method, params) { send({ jsonrpc:"2.0", method, params }); }
+function reply(id, result) { send({ jsonrpc:"2.0", id, result }); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return reply(msg.id, { protocolVersion: 1, agentCapabilities: {} });
+  if (msg.method === "session/new") return reply(msg.id, { sessionId: "s1" });
+  if (msg.method !== "session/prompt") return;
+  notify("session/update", { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type:"text", text:"" } } });
+  const tools = [
+    { toolCallId:"t1", title:"bash", rawInput:{ command:"cargo test" }, kind:"execute" },
+    { toolCallId:"t2", title:"write_file", rawInput:{ path:"src/a.ts" }, kind:"edit" },
+    { toolCallId:"t3", title:"read_file", rawInput:{ path:"src/a.ts" }, kind:"read" },
+    { toolCallId:"t4", title:"grep", rawInput:{ pattern:"needle" }, kind:"search" },
+    { toolCallId:"t5", title:"web_search", rawInput:{ query:"braid" }, kind:"search" },
+    { toolCallId:"t6", title:"web_fetch", rawInput:{ url:"https://example.test/doc" }, kind:"fetch" },
+    { toolCallId:"t7", title:"Skill", rawInput:{ skill:"planning", args:"build" }, kind:"other" },
+    { toolCallId:"t8", title:"mystery_future_tool", rawInput:{}, kind:"other" },
+  ];
+  for (const t of tools) {
+    notify("session/update", { sessionId:"s1", update: { sessionUpdate:"tool_call", ...t, status:"in_progress" } });
+    notify("session/update", { sessionId:"s1", update: { sessionUpdate:"tool_call_update", toolCallId:t.toolCallId, status:"completed", rawOutput:{ output:"ok" } } });
+  }
+  reply(msg.id, { stopReason: "end_turn" });
+});
+"#,
+    ).expect("write script");
+    let ad = AcpAdapter::new(
+        "acp-test",
+        braid_core::config::AcpAgentConfig {
+            agent_id: "acp-test".to_owned(),
+            command: "node".to_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<NormalizedAgentEvent>(128);
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx.provider_session_id = None;
+    let _handle = ad.start_turn(turn_ctx, tx).await.expect("start");
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(ev)) => {
+                let terminal = matches!(
+                    ev,
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                );
+                events.push(ev);
+                if terminal {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id,
+                name,
+                input,
+                ..
+            } => Some((tool_call_id.clone(), name.clone(), input.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        started.len() >= 8,
+        "expected 8 tool starts, got {started:?}"
+    );
+    let names: Vec<String> = started.iter().map(|(_, n, _)| n.clone()).collect();
+    for expected in [
+        "bash",
+        "write_file",
+        "read_file",
+        "grep",
+        "web_search",
+        "web_fetch",
+        "Skill",
+        "mystery_future_tool",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing {expected} in {names:?}"
+        );
+    }
+}

@@ -19,7 +19,10 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
 };
-use braid_protocol::domain::{ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ToolCallMetadata,
+    ToolCallStatus,
+};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
 };
@@ -300,6 +303,30 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
                 .unwrap_or_default()
                 .to_owned(),
         },
+        "tool.started" => NormalizedAgentEvent::ToolStarted {
+            tool_call_id: string_field(&params, frame, "tool_call_id")
+                .unwrap_or_default()
+                .to_owned(),
+            name: string_field(&params, frame, "name")
+                .unwrap_or("tool")
+                .to_owned(),
+            input: params.get("input").cloned().unwrap_or(Value::Null),
+        },
+        "tool.completed" => NormalizedAgentEvent::ToolCompleted {
+            tool_call_id: string_field(&params, frame, "tool_call_id")
+                .unwrap_or_default()
+                .to_owned(),
+            status: tool_status(string_field(&params, frame, "status")),
+            output_preview: string_field(&params, frame, "output_preview").map(str::to_owned),
+            exit_code: params
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .and_then(|code| i32::try_from(code).ok()),
+            metadata: params
+                .get("metadata")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<ToolCallMetadata>(value).ok()),
+        },
         "permission.requested" => {
             let input = params
                 .get("input")
@@ -369,6 +396,15 @@ fn string_field<'a>(params: &'a Value, frame: &'a Value, key: &str) -> Option<&'
         .get(key)
         .and_then(Value::as_str)
         .or_else(|| frame.get(key).and_then(Value::as_str))
+}
+
+/// Maps the sidecar's terminal tool status string into the shared status vocabulary.
+fn tool_status(status: Option<&str>) -> ToolCallStatus {
+    match status {
+        Some("failed") => ToolCallStatus::Failed,
+        Some("cancelled" | "canceled") => ToolCallStatus::Cancelled,
+        _ => ToolCallStatus::Completed,
+    }
 }
 
 /// Fails a turn whose sidecar stream stayed silent past the current stage's budget.

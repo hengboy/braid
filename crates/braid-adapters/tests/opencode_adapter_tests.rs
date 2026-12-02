@@ -592,7 +592,7 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::ToolCompleted { tool_call_id, status, output_preview }
+            NormalizedAgentEvent::ToolCompleted { tool_call_id, status, output_preview, .. }
                 if tool_call_id == "tool-1"
                     && *status == ToolCallStatus::Completed
                     && output_preview.as_deref() == Some("done")
@@ -602,7 +602,7 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::ToolCompleted { tool_call_id, status, output_preview }
+            NormalizedAgentEvent::ToolCompleted { tool_call_id, status, output_preview, .. }
                 if tool_call_id == "tool-2"
                     && *status == ToolCallStatus::Failed
                     && output_preview.as_deref() == Some("boom")
@@ -2138,4 +2138,32 @@ async fn activation_only_provider_filter_that_drops_every_row_is_not_authoritati
         vec!["auto-only/auto-detected", "auto-only/second-detected"],
         "an activation-only filter that removes every row must not replace the catalog with the fallback: {models:?}"
     );
+}
+
+// AC-003: The adapter passes each provider tool name and structured input through
+// unchanged at the public event boundary. Classification is the shared core module's
+// responsibility, not an adapter wire field.
+#[test]
+fn tool_event_passthrough_preserves_name_and_input() {
+    let cases = [
+        ("bash", json!({ "command": "cargo test" })),
+        ("write", json!({ "filePath": "src/a.ts" })),
+        ("read", json!({ "filePath": "src/a.ts" })),
+        ("grep", json!({ "pattern": "needle" })),
+        ("websearch", json!({ "query": "braid" })),
+        ("webfetch", json!({ "url": "https://example.test/doc" })),
+        ("Skill", json!({ "skill": "planning", "args": "build it" })),
+        ("future_tool_xyz", json!({})),
+    ];
+    for (name, input) in cases {
+        let event = NormalizedAgentEvent::ToolStarted {
+            tool_call_id: format!("call-{name}"),
+            name: name.to_owned(),
+            input: input.clone(),
+        };
+        let value = serde_json::to_value(&event).expect("event must serialize");
+        assert_eq!(value["type"], json!("tool_started"));
+        assert_eq!(value["name"], json!(name), "name for {name}");
+        assert_eq!(value["input"], input, "input for {name}");
+    }
 }

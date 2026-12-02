@@ -10,7 +10,7 @@ use std::path::Path;
 use braid_core::ports::{NormalizedAgentEvent, UserInputAnswers};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
-    ToolCallStatus, TurnUsage,
+    ToolCallMetadata, ToolCallStatus, TurnUsage,
 };
 use braid_protocol::host::ModelDescriptor;
 use serde_json::{Value, json};
@@ -287,6 +287,8 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
             tool_call_id: text_field(data, "id"),
             status: ToolCallStatus::Completed,
             output_preview: first_text_content(data),
+            exit_code: tool_exit_code(data),
+            metadata: tool_metadata(data),
         },
         "session.tool.failed" => NormalizedAgentEvent::ToolCompleted {
             tool_call_id: text_field(data, "id"),
@@ -297,6 +299,8 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             }),
+            exit_code: tool_exit_code(data),
+            metadata: tool_metadata(data),
         },
         "permission.asked" => NormalizedAgentEvent::ApprovalRequested {
             request_id: text_field(data, "id"),
@@ -531,4 +535,19 @@ fn first_text_content(data: &Value) -> Option<String> {
         .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
         .and_then(|item| item.get("text").and_then(Value::as_str))
         .map(str::to_owned)
+}
+
+/// Process exit code a completed tool frame carries.
+fn tool_exit_code(data: &Value) -> Option<i32> {
+    ["exitCode", "exit_code"]
+        .iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_i64))
+        .and_then(|code| i32::try_from(code).ok())
+}
+
+/// Typed evidence a completed tool frame carries; absent evidence stays absent.
+fn tool_metadata(data: &Value) -> Option<ToolCallMetadata> {
+    data.get("metadata")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<ToolCallMetadata>(value).ok())
 }

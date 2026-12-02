@@ -227,6 +227,34 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// Provider-neutral category of a tool invocation.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    ToolCallCategory {
+        Command => "command",
+        FileRead => "file_read",
+        FileChange => "file_change",
+        FileSearch => "file_search",
+        WebSearch => "web_search",
+        WebFetch => "web_fetch",
+        TodoList => "todo_list",
+        Subagent => "subagent",
+        ContextCompaction => "context_compaction",
+        Skill => "skill",
+        Dynamic => "dynamic",
+    }
+}
+
+wire_enum! {
+    /// Progress state of one step in a planning tool's todo list.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    ToolTodoStatus {
+        Pending => "pending",
+        InProgress => "in_progress",
+        Completed => "completed",
+    }
+}
+
 /// A local repository registered on a host.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -396,6 +424,143 @@ pub struct ToolCallProgress {
     pub status: ToolCallStatus,
     pub output_preview: Option<String>,
     pub blob_sha256: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub category: Option<ToolCallCategory>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub input: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub input_truncated: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub started_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub metadata: Option<ToolCallMetadata>,
+}
+
+/// One changed file reported by a file-change tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolFileChange {
+    pub path: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub additions: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub deletions: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub diff: Option<String>,
+}
+
+/// Pattern and matches reported by a file-search tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolSearchMetadata {
+    pub pattern: String,
+    pub matches: Vec<String>,
+}
+
+/// One result row reported by a web-search tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolWebResult {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub snippet: Option<String>,
+}
+
+/// Query, results and fetched content reported by a web tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolWebMetadata {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub query: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    pub results: Vec<ToolWebResult>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub content: Option<String>,
+}
+
+/// One step of a planning tool's todo list.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolTodoItem {
+    pub text: String,
+    pub status: ToolTodoStatus,
+}
+
+/// Token counts and failure state reported by a context-compaction tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolCompactionMetadata {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub before_tokens: Option<u64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub after_tokens: Option<u64>,
+    pub failed: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reason: Option<String>,
+}
+
+/// Skill name and arguments reported by a skill invocation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolSkillMetadata {
+    pub name: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub arguments: Option<String>,
+}
+
+/// Typed evidence a provider may attach to one tool invocation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolCallMetadata {
+    pub files: Vec<ToolFileChange>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub search: Option<ToolSearchMetadata>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub web: Option<ToolWebMetadata>,
+    pub todos: Vec<ToolTodoItem>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub compaction: Option<ToolCompactionMetadata>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub skill: Option<ToolSkillMetadata>,
 }
 
 /// A snapshot a turn or a rollback captured for later restoration.

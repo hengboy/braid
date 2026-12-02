@@ -734,3 +734,119 @@ test("NDJSON streams permission requests and routes responses by turn and reques
   });
   expect(results.get("ndjson-a")?.behavior).toBe("deny");
 });
+
+function toolUseAssistantMessage(
+  blocks: Record<string, unknown>[],
+): Record<string, unknown> {
+  return {
+    type: "assistant",
+    message: { role: "assistant", content: blocks },
+    parent_tool_use_id: null,
+    uuid: "u-assistant",
+    session_id: "s",
+  };
+}
+
+function toolResultUserMessage(
+  blocks: Record<string, unknown>[],
+): Record<string, unknown> {
+  return {
+    type: "user",
+    message: { role: "user", content: blocks },
+    parent_tool_use_id: null,
+    uuid: "u-user",
+    session_id: "s",
+  };
+}
+
+test("assistant tool_use and user tool_result emit tool events with enriched evidence", async () => {
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      (async function* () {
+        yield toolUseAssistantMessage([
+          {
+            type: "tool_use",
+            id: "toolu-cmd",
+            name: "Bash",
+            input: { command: "cargo test -p braid-core" },
+          },
+        ]);
+        yield toolResultUserMessage([
+          {
+            type: "tool_result",
+            tool_use_id: "toolu-cmd",
+            is_error: false,
+            content: [{ type: "text", text: "ok\n" }],
+            exit_code: 0,
+            metadata: { files: [] },
+          },
+        ]);
+        yield toolUseAssistantMessage([
+          {
+            type: "tool_use",
+            id: "toolu-fail",
+            name: "Bash",
+            input: { command: "false" },
+          },
+        ]);
+        yield toolResultUserMessage([
+          {
+            type: "tool_result",
+            tool_use_id: "toolu-fail",
+            is_error: true,
+            content: "permission denied",
+          },
+        ]);
+        yield successResult();
+      })(),
+  });
+
+  const events = await withTimeout(
+    runTurn(manager, paramsFor("turn-tools", "/repo")),
+    2000,
+    "tool events",
+  );
+
+  const started = events.filter((e) => e.type === "tool.started") as any[];
+  expect(started).toHaveLength(2);
+  expect(started[0]).toMatchObject({
+    type: "tool.started",
+    turn_id: "turn-tools",
+    tool_call_id: "toolu-cmd",
+    name: "Bash",
+  });
+  expect(started[0].input).toEqual({ command: "cargo test -p braid-core" });
+  expect(started[1]).toMatchObject({
+    turn_id: "turn-tools",
+    tool_call_id: "toolu-fail",
+    name: "Bash",
+    input: { command: "false" },
+  });
+
+  const completed = events.filter((e) => e.type === "tool.completed") as any[];
+  expect(completed).toHaveLength(2);
+  expect(completed[0]).toMatchObject({
+    type: "tool.completed",
+    turn_id: "turn-tools",
+    tool_call_id: "toolu-cmd",
+    status: "completed",
+    output_preview: "ok\n",
+    exit_code: 0,
+  });
+  expect(completed[0].metadata).toEqual({ files: [] });
+  expect(completed[1]).toMatchObject({
+    type: "tool.completed",
+    turn_id: "turn-tools",
+    tool_call_id: "toolu-fail",
+    status: "failed",
+    output_preview: "permission denied",
+  });
+
+  // Existing turn terminal event remains intact.
+  expect(
+    events.some(
+      (e) => e.type === "turn.completed" && e.turn_id === "turn-tools",
+    ),
+  ).toBe(true);
+});

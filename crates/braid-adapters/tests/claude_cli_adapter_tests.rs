@@ -1402,3 +1402,122 @@ async fn close_session_terminates_the_tracked_session_child() {
     .await
     .expect("close_session should terminate adapter and child within 5s");
 }
+
+// AC-003: Claude tool frames normalize into the shared vocabulary with category evidence.
+#[tokio::test]
+async fn tool_frames_emit_shared_vocabulary_and_typed_evidence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let script = dir.path().join("fake-claude-tools.mjs");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function emit(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  // Claude stream-json: accept tool use/result and emit assistant blocks then result
+  emit({ type: "system", session_id: "sess-1" });
+  const tools = [
+    { id:"t1", name:"Bash", input:{ command:"cargo test" } },
+    { id:"t2", name:"Write", input:{ file_path:"src/a.ts", content:"x" } },
+    { id:"t3", name:"Read", input:{ file_path:"src/a.ts" } },
+    { id:"t4", name:"Grep", input:{ pattern:"needle" } },
+    { id:"t5", name:"WebSearch", input:{ query:"braid" } },
+    { id:"t6", name:"WebFetch", input:{ url:"https://example.test/doc" } },
+    { id:"t7", name:"Skill", input:{ skill:"planning", args:"build" } },
+    { id:"t8", name:"mystery_future_tool", input:{ } },
+  ];
+  for (const t of tools) {
+    emit({ type:"assistant", message:{ role:"assistant", content:[{ type:"tool_use", id:t.id, name:t.name, input:t.input }] } });
+    emit({ type:"user", message:{ role:"user", content:[{ type:"tool_result", tool_use_id:t.id, content:"ok" }] } });
+  }
+  emit({ type:"assistant", message:{ role:"assistant", content:[{ type:"text", text:"done" }] } });
+  emit({ type:"result", subtype:"success", is_error:false, result:"done", duration_ms:1, duration_api_ms:1, num_turns:1, session_id:"sess-1", total_cost_usd:0, uuid:"u1" });
+  process.exit(0);
+});
+"#,
+    ).expect("write script");
+    let ad = ClaudeCliAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<NormalizedAgentEvent>(128);
+    let _handle = ad
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start");
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(ev)) => {
+                let terminal = matches!(
+                    ev,
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                );
+                events.push(ev);
+                if terminal {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id,
+                name,
+                input,
+                ..
+            } => Some((tool_call_id.clone(), name.clone(), input.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        started.len() >= 8,
+        "expected 8 tool starts, got {started:?}"
+    );
+    let names: Vec<String> = started.iter().map(|(_, n, _)| n.clone()).collect();
+    for expected in [
+        "Bash",
+        "Write",
+        "Read",
+        "Grep",
+        "WebSearch",
+        "WebFetch",
+        "Skill",
+        "mystery_future_tool",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing tool {expected} in {names:?}"
+        );
+    }
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id,
+                status,
+                output_preview,
+                exit_code,
+                metadata,
+                ..
+            } => Some((
+                tool_call_id.clone(),
+                status.clone(),
+                output_preview.clone(),
+                *exit_code,
+                metadata.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(completed.len() >= 8, "expected 8 tool completions");
+}

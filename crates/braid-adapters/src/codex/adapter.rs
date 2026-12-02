@@ -902,6 +902,8 @@ async fn handle_frame(
                         tool_call_id: protocol::item_own_id(item),
                         status: protocol::tool_status(item),
                         output_preview: protocol::tool_output_preview(item),
+                        exit_code: protocol::tool_exit_code(item),
+                        metadata: protocol::tool_metadata(item),
                     },
                 )
                 .await;

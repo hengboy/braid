@@ -13,7 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, CheckpointKind, InteractionMode,
-    PermissionMode, QuickActionCommand, ToolCallStatus, TurnUsage, UserMessage,
+    PermissionMode, QuickActionCommand, ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -49,6 +49,12 @@ pub enum NormalizedAgentEvent {
         tool_call_id: String,
         status: ToolCallStatus,
         output_preview: Option<String>,
+        /// Process exit code, when the provider reports one.
+        #[serde(default)]
+        exit_code: Option<i32>,
+        /// Typed evidence the provider attached to the result.
+        #[serde(default)]
+        metadata: Option<ToolCallMetadata>,
     },
     /// The provider needs a human decision before it may continue.
     ApprovalRequested {

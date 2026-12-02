@@ -19,7 +19,8 @@ use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
     DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, ThreadStatus,
-    ToolCallStatus, TurnStatus, UserMessage, WorkspaceMode,
+    ToolCallCategory, ToolCallMetadata, ToolCallStatus, ToolFileChange, TurnStatus, UserMessage,
+    WorkspaceMode,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
@@ -3275,6 +3276,8 @@ async fn completed_turn_persists_buffered_outputs_and_event_carries_them() {
                 tool_call_id: TOOL_ID.to_owned(),
                 status: ToolCallStatus::Completed,
                 output_preview: None,
+                exit_code: None,
+                metadata: None,
             },
         ],
         ..Default::default()
@@ -10617,5 +10620,108 @@ async fn thread_lifecycle_commands_reject_active_turns_without_mutation() {
         stored.archived_at.is_none(),
         "rejected lifecycle commands must not mutate the thread"
     );
+    rig.handle.shutdown().await;
+}
+
+// REQ-001/REQ-003: enriched tool evidence is classified, bounded and persisted in start order.
+#[tokio::test]
+async fn turn_persists_enriched_tool_evidence_and_bounds_large_input() {
+    const KIB: usize = 1024;
+    const CMD_ID: &str = "cmd-z";
+    const READ_ID: &str = "read-a";
+
+    let large_command = format!("cargo test {}", "x".repeat(100 * KIB));
+    let script = MockTurnScript {
+        events: vec![
+            // Starts arrive in reverse lexicographic id order to prove chronological persistence.
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: CMD_ID.to_owned(),
+                name: "shell".to_owned(),
+                input: json!({ "command": large_command }),
+            },
+            NormalizedAgentEvent::ToolOutput {
+                tool_call_id: CMD_ID.to_owned(),
+                chunk: "test result".to_owned(),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: CMD_ID.to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: None,
+                exit_code: Some(1),
+                metadata: Some(ToolCallMetadata::default()),
+            },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: READ_ID.to_owned(),
+                name: "read_file".to_owned(),
+                input: json!({ "path": "src/app.ts" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: READ_ID.to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: Some("first line".to_owned()),
+                exit_code: None,
+                metadata: Some(ToolCallMetadata {
+                    files: vec![ToolFileChange {
+                        path: "src/app.ts".to_owned(),
+                        additions: Some(2),
+                        deletions: Some(1),
+                        diff: Some("+new\n-old".to_owned()),
+                    }],
+                    ..Default::default()
+                }),
+            },
+        ],
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(script)).await;
+    let submitted = rig.send("enriched-tools", "hello").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Completed).await);
+
+    let persisted = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn must exist");
+    let calls = &persisted.tool_calls;
+    assert_eq!(calls.len(), 2, "both tools must persist");
+    let ids: Vec<&str> = calls.iter().map(|c| c.tool_call_id.as_str()).collect();
+    assert_eq!(ids, vec![CMD_ID, READ_ID], "start order must be persisted");
+
+    let cmd = &calls[0];
+    assert_eq!(cmd.category, Some(ToolCallCategory::Command));
+    assert!(
+        cmd.title.is_some(),
+        "a title must be derived for the command"
+    );
+    assert_eq!(
+        cmd.input_truncated,
+        Some(true),
+        "oversized input must be marked"
+    );
+    let input = cmd.input.as_deref().expect("truncated input preview");
+    assert!(
+        input.len() <= 8 * KIB + 256,
+        "inline input must stay bounded"
+    );
+    assert!(
+        input.starts_with("cargo test"),
+        "preview must keep the leading command"
+    );
+    assert!(cmd.started_at.is_some() && cmd.finished_at.is_some());
+    assert!(cmd.finished_at.unwrap() >= cmd.started_at.unwrap());
+    assert_eq!(cmd.exit_code, Some(1));
+
+    let read = &calls[1];
+    assert_eq!(read.category, Some(ToolCallCategory::FileRead));
+    let files = &read.metadata.as_ref().expect("read metadata").files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/app.ts");
+
     rig.handle.shutdown().await;
 }

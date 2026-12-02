@@ -18,8 +18,8 @@ use braid_protocol::domain::{
     ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
     CheckpointUndoResult, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
     QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus, RestoreMode, ServerEvent,
-    Thread, ThreadStatus, ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnStatus,
-    UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
+    Thread, ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning, Turn,
+    TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
     WorkspaceMode, WorkspaceStatus,
 };
 use braid_protocol::error::ErrorCode;
@@ -44,6 +44,7 @@ use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
 use crate::runtime::supervisor::ActiveRunSupervisor;
+use crate::runtime::tool_activity::classify;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
 use crate::runtime::{RuntimeConfig, RuntimePorts, RuntimeSink};
 use crate::storage::{
@@ -4528,9 +4529,9 @@ impl Actor {
             NormalizedAgentEvent::ToolStarted {
                 tool_call_id,
                 name,
-                input: _,
+                input,
             } => {
-                self.agent_tool_started(&thread_id, &turn_id, tool_call_id, name, now)
+                self.agent_tool_started(&thread_id, &turn_id, tool_call_id, name, input, now)
                     .await
             }
             NormalizedAgentEvent::ToolOutput {
@@ -4544,6 +4545,8 @@ impl Actor {
                 tool_call_id,
                 status,
                 output_preview,
+                exit_code,
+                metadata,
             } => {
                 self.agent_tool_completed(
                     &thread_id,
@@ -4551,6 +4554,8 @@ impl Actor {
                     tool_call_id,
                     status,
                     output_preview,
+                    exit_code,
+                    metadata,
                     now,
                 )
                 .await
@@ -4729,18 +4734,29 @@ impl Actor {
         turn_id: &str,
         tool_call_id: String,
         name: String,
+        input: Value,
         now: i64,
     ) -> Result<(), CoreError> {
-        if let Some(buffer) = self.bus.buffer_for(thread_id) {
+        let progress = if let Some(buffer) = self.bus.buffer_for(thread_id) {
             let mut guard = buffer.lock().await;
-            guard.tool_started(&tool_call_id, &name);
-        }
-        let progress = ToolCallProgress {
-            tool_call_id,
-            name,
-            status: ToolCallStatus::Running,
-            output_preview: None,
-            blob_sha256: None,
+            guard.tool_started_with_input(&tool_call_id, &name, &input, now)
+        } else {
+            let classified = classify(&name, &input);
+            ToolCallProgress {
+                tool_call_id,
+                name,
+                status: ToolCallStatus::Running,
+                output_preview: None,
+                blob_sha256: None,
+                category: Some(classified.category),
+                title: classified.title,
+                input: classified.display_input,
+                input_truncated: classified.input_truncated,
+                started_at: Some(now),
+                finished_at: None,
+                exit_code: None,
+                metadata: classified.metadata,
+            }
         };
         let event = ServerEvent::ToolProgress {
             thread_id: thread_id.to_owned(),
@@ -4793,6 +4809,8 @@ impl Actor {
         tool_call_id: String,
         status: ToolCallStatus,
         output_preview: Option<String>,
+        exit_code: Option<i32>,
+        metadata: Option<ToolCallMetadata>,
         now: i64,
     ) -> Result<(), CoreError> {
         let Some(buffer) = self.bus.buffer_for(thread_id) else {
@@ -4808,7 +4826,13 @@ impl Actor {
                 // through the buffer so the preview, and any spilled blob, reaches the client.
                 guard.push_completion_output(&tool_call_id, preview).await?;
             }
-            guard.tool_completed(&tool_call_id, status);
+            guard.tool_completed_with_evidence(
+                &tool_call_id,
+                status,
+                exit_code,
+                metadata.clone(),
+                now,
+            );
             let progress = guard
                 .snapshot()
                 .active_tools
@@ -4820,6 +4844,14 @@ impl Actor {
                     status,
                     output_preview,
                     blob_sha256: None,
+                    category: None,
+                    title: None,
+                    input: None,
+                    input_truncated: None,
+                    started_at: None,
+                    finished_at: Some(now),
+                    exit_code,
+                    metadata,
                 });
             let checkpoint = guard.checkpoint_if_due(now).await?;
             (progress, checkpoint)

@@ -1,6 +1,8 @@
 import type {
   JsonRpcId,
   PermissionRequestedEvent,
+  ToolCompletedEvent,
+  ToolStartedEvent,
   TurnEvent,
   TurnParams,
 } from "./protocol";
@@ -248,6 +250,10 @@ function mapSdkMessage(message: unknown, turnId: string): TurnEvent[] {
     return mapAssistantMessage(record.message, turnId);
   }
 
+  if (record.type === "user") {
+    return mapUserMessage(record.message, turnId);
+  }
+
   if (record.type === "result") {
     const succeeded = record.subtype === "success" && record.is_error !== true;
     if (succeeded) return [{ type: "turn.completed", turn_id: turnId }];
@@ -293,9 +299,60 @@ function mapAssistantMessage(message: unknown, turnId: string): TurnEvent[] {
         turn_id: turnId,
         text: entry.thinking,
       });
+    } else if (entry.type === "tool_use") {
+      const started: ToolStartedEvent = {
+        type: "tool.started",
+        turn_id: turnId,
+        tool_call_id: typeof entry.id === "string" ? entry.id : "",
+        name: typeof entry.name === "string" ? entry.name : "tool",
+        input: asRecord(entry.input) ?? {},
+      };
+      events.push(started);
     }
   }
   return events;
+}
+
+/** Maps every tool result of a complete user message. */
+function mapUserMessage(message: unknown, turnId: string): TurnEvent[] {
+  const record = asRecord(message);
+  const content = record?.content;
+  if (!Array.isArray(content)) return [];
+  const events: TurnEvent[] = [];
+  for (const block of content) {
+    const entry = asRecord(block);
+    if (entry?.type !== "tool_result") continue;
+    const completed: ToolCompletedEvent = {
+      type: "tool.completed",
+      turn_id: turnId,
+      tool_call_id:
+        typeof entry.tool_use_id === "string" ? entry.tool_use_id : "",
+      status: entry.is_error === true ? "failed" : "completed",
+    };
+    const preview = toolResultPreview(entry.content);
+    if (preview !== undefined) completed.output_preview = preview;
+    if (typeof entry.exit_code === "number")
+      completed.exit_code = entry.exit_code;
+    const metadata = asRecord(entry.metadata);
+    if (metadata) completed.metadata = metadata;
+    events.push(completed);
+  }
+  return events;
+}
+
+/** Extracts selectable text from a tool result's string or text-block content. */
+function toolResultPreview(content: unknown): string | undefined {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const text = content
+    .map((item) => {
+      const entry = asRecord(item);
+      return entry?.type === "text" && typeof entry.text === "string"
+        ? entry.text
+        : "";
+    })
+    .join("");
+  return text.length > 0 ? text : undefined;
 }
 
 function resultFailure(record: Record<string, unknown>): string {

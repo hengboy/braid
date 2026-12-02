@@ -8,8 +8,9 @@ use braid_core::error::CoreError;
 use braid_core::host_identity::HostIdentity;
 use braid_core::storage::{NO_PROJECT_ID, Storage, StorageConfig};
 use braid_protocol::domain::{
-    InteractionMode, PermissionMode, ThreadStatus, ToolCallProgress, ToolCallStatus, TurnStatus,
-    WorkspaceKind, WorkspaceStatus,
+    InteractionMode, PermissionMode, ThreadStatus, ToolCallCategory, ToolCallMetadata,
+    ToolCallProgress, ToolCallStatus, ToolFileChange, ToolSearchMetadata, ToolWebMetadata,
+    ToolWebResult, TurnStatus, WorkspaceKind, WorkspaceStatus,
 };
 
 fn config(dir: &Path) -> StorageConfig {
@@ -995,6 +996,7 @@ async fn completed_turn_outputs_round_trip_through_get_and_list() {
             status: ToolCallStatus::Completed,
             output_preview: Some("line one of the file".to_string()),
             blob_sha256: None,
+            ..Default::default()
         },
         ToolCallProgress {
             tool_call_id: "call-test".to_string(),
@@ -1002,6 +1004,7 @@ async fn completed_turn_outputs_round_trip_through_get_and_list() {
             status: ToolCallStatus::Completed,
             output_preview: None,
             blob_sha256: Some("d".repeat(64)),
+            ..Default::default()
         },
     ];
     let tool_calls_json = serde_json::to_string(&tool_calls).expect("tool calls JSON");
@@ -1210,6 +1213,7 @@ async fn list_queries_return_complete_rows_with_quoted_ids() {
         status: ToolCallStatus::Completed,
         output_preview: Some("matches in three files".to_string()),
         blob_sha256: None,
+        ..Default::default()
     }])
     .expect("tool calls JSON");
     let blob_sha = "e".repeat(64);
@@ -2057,6 +2061,7 @@ async fn maintenance_keeps_blob_referenced_only_by_tool_calls_json() {
         status: ToolCallStatus::Completed,
         output_preview: None,
         blob_sha256: Some(tool_sha.clone()),
+        ..Default::default()
     }])
     .expect("tool calls json");
 
@@ -3393,5 +3398,177 @@ async fn delete_project_removes_only_braid_rows_and_preserves_project_files() {
         std::fs::read_to_string(&kept).expect("project file must survive"),
         "operator file\n",
         "deleting Braid rows must never delete files in the project root"
+    );
+}
+
+// REQ-001/AC-001: a persisted legacy tool_calls_json row with only the original fields decodes
+// with the new evidence fields absent, and survives a read/write round trip without error.
+#[tokio::test]
+async fn legacy_tool_calls_json_still_decodes_and_reserializes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "legacy-tool-project", "Legacy tools", base).await;
+    insert_workspace_row(&storage, "legacy-tool-ws", "legacy-tool-project", base).await;
+    insert_thread_row(
+        &storage,
+        "legacy-tool-thread",
+        "legacy-tool-project",
+        "legacy-tool-ws",
+        "Legacy tool thread",
+        "idle",
+        base,
+    )
+    .await;
+    let legacy_json = r#"[{
+        "tool_call_id": "tc-old",
+        "name": "Bash",
+        "status": "completed",
+        "output_preview": "ok",
+        "blob_sha256": "abc"
+    }]"#;
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, \
+              tool_calls_json, created_at) \
+             VALUES ('legacy-tool-turn', 'legacy-tool-thread', 0, 'completed', 'codex', 'gpt-5', \
+             {}, {}, {base})",
+            sql_text(r#"{"text":"legacy","attachments":[]}"#),
+            sql_text(legacy_json),
+        ))
+        .await
+        .expect("seed legacy turn");
+
+    let decoded = storage
+        .get_turn("legacy-tool-turn")
+        .await
+        .expect("get turn")
+        .expect("turn must exist");
+    assert_eq!(decoded.tool_calls.len(), 1);
+    let call = &decoded.tool_calls[0];
+    assert_eq!(call.tool_call_id, "tc-old");
+    assert_eq!(call.name, "Bash");
+    assert_eq!(call.category, None);
+    assert_eq!(call.title, None);
+    assert_eq!(call.input, None);
+    assert_eq!(call.input_truncated, None);
+    assert_eq!(call.exit_code, None);
+    assert_eq!(call.metadata, None);
+
+    let round_trip = serde_json::to_string(&decoded.tool_calls).expect("reserialize");
+    let parsed: Vec<ToolCallProgress> =
+        serde_json::from_str(&round_trip).expect("enriched struct must re-decode its own output");
+    assert_eq!(parsed, decoded.tool_calls);
+}
+
+// REQ-001/AC-002: typed evidence round-trips through the persisted turn row.
+#[tokio::test]
+async fn enriched_tool_calls_persist_with_metadata_and_exit_code() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "evidence-project", "Evidence", base).await;
+    insert_workspace_row(&storage, "evidence-ws", "evidence-project", base).await;
+    insert_thread_row(
+        &storage,
+        "evidence-thread",
+        "evidence-project",
+        "evidence-ws",
+        "Evidence thread",
+        "idle",
+        base,
+    )
+    .await;
+
+    let calls = vec![
+        ToolCallProgress {
+            tool_call_id: "tc-cmd".to_owned(),
+            name: "shell".to_owned(),
+            status: ToolCallStatus::Completed,
+            output_preview: Some("failed".to_owned()),
+            blob_sha256: None,
+            category: Some(ToolCallCategory::Command),
+            title: Some("run cargo test".to_owned()),
+            input: Some("cargo test".to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_000_000),
+            finished_at: Some(1_700_000_000_500),
+            exit_code: Some(1),
+            metadata: None,
+        },
+        ToolCallProgress {
+            tool_call_id: "tc-web".to_owned(),
+            name: "web_search".to_owned(),
+            status: ToolCallStatus::Completed,
+            output_preview: None,
+            blob_sha256: None,
+            category: Some(ToolCallCategory::WebSearch),
+            title: Some("search braid".to_owned()),
+            input: Some(r#"{"query":"braid"}"#.to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_001_000),
+            finished_at: Some(1_700_000_001_300),
+            exit_code: None,
+            metadata: Some(ToolCallMetadata {
+                files: vec![ToolFileChange {
+                    path: "src/lib.rs".to_owned(),
+                    additions: None,
+                    deletions: None,
+                    diff: None,
+                }],
+                search: Some(ToolSearchMetadata {
+                    pattern: "braid".to_owned(),
+                    matches: vec!["src/lib.rs".to_owned()],
+                }),
+                web: Some(ToolWebMetadata {
+                    query: Some("braid".to_owned()),
+                    url: None,
+                    results: vec![ToolWebResult {
+                        title: "Braid".to_owned(),
+                        url: "https://example.test".to_owned(),
+                        snippet: None,
+                    }],
+                    content: None,
+                }),
+                ..Default::default()
+            }),
+        },
+    ];
+    let tool_calls_json = serde_json::to_string(&calls).expect("tool calls json");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, \
+              tool_calls_json, created_at) \
+             VALUES ('evidence-turn', 'evidence-thread', 0, 'completed', 'codex', 'gpt-5', \
+             {}, {}, {base})",
+            sql_text(r#"{"text":"done","attachments":[]}"#),
+            sql_text(&tool_calls_json),
+        ))
+        .await
+        .expect("seed enriched turn");
+
+    let fetched = storage
+        .get_turn("evidence-turn")
+        .await
+        .expect("get turn")
+        .expect("turn must exist");
+    assert_eq!(fetched.tool_calls.len(), 2);
+    assert_eq!(fetched.tool_calls, calls);
+    assert_eq!(
+        fetched.tool_calls[0].category,
+        Some(ToolCallCategory::Command)
+    );
+    assert_eq!(fetched.tool_calls[0].exit_code, Some(1));
+    assert_eq!(fetched.tool_calls[0].started_at, Some(1_700_000_000_000));
+    let web = &fetched.tool_calls[1];
+    assert_eq!(web.category, Some(ToolCallCategory::WebSearch));
+    let metadata = web.metadata.as_ref().expect("web metadata");
+    assert_eq!(metadata.files[0].path, "src/lib.rs");
+    assert_eq!(metadata.search.as_ref().expect("search").pattern, "braid");
+    assert_eq!(
+        metadata.web.as_ref().expect("web").results[0].url,
+        "https://example.test"
     );
 }

@@ -13,6 +13,7 @@ pub mod handoff;
 pub mod hot_buffer;
 pub mod orchestrator;
 pub mod supervisor;
+pub mod tool_activity;
 pub mod worker;
 
 pub use approval_router::ApprovalRouter;

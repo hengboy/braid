@@ -672,6 +672,8 @@ async fn apply_update(
                             tool_call_id,
                             status: ToolCallStatus::Completed,
                             output_preview: preview,
+                            exit_code: None,
+                            metadata: None,
                         },
                     )
                     .await;
@@ -683,6 +685,8 @@ async fn apply_update(
                             tool_call_id,
                             status: ToolCallStatus::Failed,
                             output_preview: preview,
+                            exit_code: None,
+                            metadata: None,
                         },
                     )
                     .await;

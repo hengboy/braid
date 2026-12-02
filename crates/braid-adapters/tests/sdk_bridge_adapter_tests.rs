@@ -10,7 +10,7 @@ use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext};
 use braid_core::testing::MockProvider;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
-    PermissionMode, UserMessage,
+    PermissionMode, ToolCallStatus, UserMessage,
 };
 use braid_protocol::host::ProviderCapabilities;
 use serde_json::Value;
@@ -675,4 +675,107 @@ async fn bridge_failed_approval_reply_resumes_watchdog_and_fails_turn() {
     .await
     .expect("a failed approval reply must end the turn instead of waiting forever");
     assert!(ended);
+}
+
+// AC-003 / clarification: the Rust bridge adapter maps tool.started and tool.completed
+// sidecar events into NormalizedAgentEvent with the enriched fields.
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_maps_tool_started_and_completed_events() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("tool-bridge.mjs");
+    let mut f = std::fs::File::create(&script).expect("script");
+    writeln!(
+        f,
+        r#"import {{ createInterface }} from "node:readline";
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function emit(frame) {{ process.stdout.write(JSON.stringify(frame) + "\n"); }}
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method !== "turn.start") return;
+  const turnId = msg.params.turn_id;
+  emit({{ jsonrpc:"2.0", method:"turn.started", params:{{ turn_id: turnId }} }});
+  emit({{ jsonrpc:"2.0", method:"tool.started", params:{{ turn_id: turnId, tool_call_id:"toolu-cmd", name:"Bash", input:{{ command:"cargo test" }}, category:"command", title:"cargo test" }} }});
+  emit({{ jsonrpc:"2.0", method:"tool.completed", params:{{ turn_id: turnId, tool_call_id:"toolu-cmd", status:"completed", output_preview:"ok\n", exit_code:0, metadata:{{ files:[] }} }} }});
+  emit({{ jsonrpc:"2.0", method:"tool.started", params:{{ turn_id: turnId, tool_call_id:"toolu-skill", name:"Skill", input:{{ skill:"planning", args:"build" }}, category:"skill" }} }});
+  emit({{ jsonrpc:"2.0", method:"tool.completed", params:{{ turn_id: turnId, tool_call_id:"toolu-skill", status:"completed", output_preview:"done", metadata:{{ skill:{{ name:"planning", arguments:"build" }} }} }} }});
+  emit({{ jsonrpc:"2.0", method:"turn.completed", params:{{ turn_id: turnId }} }});
+}});"#
+    )
+    .expect("write script");
+
+    let adapter =
+        ClaudeSdkBridgeAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(32);
+    adapter
+        .start_turn(ctx(dir.path(), "turn-tools", Vec::new()), tx)
+        .await
+        .expect("start turn");
+
+    let mut events = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("terminal event");
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id,
+                name,
+                input,
+                ..
+            } => Some((tool_call_id.as_str(), name.as_str(), input.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0].0, "toolu-cmd");
+    assert_eq!(started[0].1, "Bash");
+    assert_eq!(started[0].2["command"], serde_json::json!("cargo test"));
+    assert_eq!(started[1].1, "Skill");
+
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id,
+                status,
+                output_preview,
+                exit_code,
+                metadata,
+                ..
+            } => Some((
+                tool_call_id.clone(),
+                status.clone(),
+                output_preview.clone(),
+                *exit_code,
+                metadata.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0].0, "toolu-cmd");
+    assert!(matches!(completed[0].1, ToolCallStatus::Completed));
+    assert_eq!(completed[0].3, Some(0));
+    assert!(completed[0].4.is_some(), "metadata should be carried");
+    assert_eq!(completed[1].0, "toolu-skill");
+    let skill_meta = completed[1].4.as_ref().expect("skill metadata");
+    let skill = skill_meta.skill.as_ref().expect("skill field");
+    assert_eq!(skill.name, "planning");
+    assert_eq!(skill.arguments.as_deref(), Some("build"));
 }

@@ -2,7 +2,9 @@ use serde_json::json;
 
 use braid_protocol::domain::{
     Approval, ApprovalStatus, InteractionMode, PermissionMode, ServerEvent, Thread, ThreadStatus,
-    Turn, TurnStatus,
+    ToolCallCategory, ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolCompactionMetadata,
+    ToolFileChange, ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem, ToolTodoStatus,
+    ToolWebMetadata, ToolWebResult, Turn, TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind, ProviderHealthStatus};
@@ -2021,4 +2023,278 @@ fn thread_deleted_stays_known_while_a_future_event_is_unknown() {
         !event_type_is_known("future_thread_lifecycle_event"),
         "an unrecognized event type must still degrade to Unknown"
     );
+}
+
+// --- Structured tool execution evidence: additive wire fields and typed metadata. ---
+
+#[test]
+fn legacy_tool_call_row_decodes_with_new_fields_absent_and_reserializes() {
+    // AC-001: a row written before tool evidence existed still decodes cleanly.
+    let raw = r#"{
+        "tool_call_id": "tc-legacy",
+        "name": "Bash",
+        "status": "completed",
+        "output_preview": "ok",
+        "blob_sha256": "abc"
+    }"#;
+    let call: ToolCallProgress =
+        serde_json::from_str(raw).expect("a legacy tool call row must decode");
+
+    assert_eq!(call.tool_call_id, "tc-legacy");
+    assert_eq!(call.name, "Bash");
+    assert!(matches!(call.status, ToolCallStatus::Completed));
+    assert_eq!(call.output_preview.as_deref(), Some("ok"));
+    assert_eq!(call.blob_sha256.as_deref(), Some("abc"));
+    // Every new field degrades to an absent or neutral value on the wire.
+    assert_eq!(call.category, None);
+    assert_eq!(call.title, None);
+    assert_eq!(call.input, None);
+    assert_eq!(call.input_truncated, None);
+    assert_eq!(call.started_at, None);
+    assert_eq!(call.finished_at, None);
+    assert_eq!(call.exit_code, None);
+    assert_eq!(call.metadata, None);
+
+    let back = serde_json::to_value(&call).expect("reserialize must succeed");
+    assert_eq!(back["tool_call_id"], json!("tc-legacy"));
+    assert_eq!(back["name"], json!("Bash"));
+    assert_eq!(back["status"], json!("completed"));
+    assert_eq!(back["output_preview"], json!("ok"));
+}
+
+#[test]
+fn tool_call_category_uses_snake_case_and_unknown_fallback() {
+    // AC-002 / REQ-002: shared vocabulary with a forward-compatible fallback.
+    let cases = [
+        ("command", ToolCallCategory::Command),
+        ("file_read", ToolCallCategory::FileRead),
+        ("file_change", ToolCallCategory::FileChange),
+        ("file_search", ToolCallCategory::FileSearch),
+        ("web_search", ToolCallCategory::WebSearch),
+        ("web_fetch", ToolCallCategory::WebFetch),
+        ("todo_list", ToolCallCategory::TodoList),
+        ("subagent", ToolCallCategory::Subagent),
+        ("context_compaction", ToolCallCategory::ContextCompaction),
+        ("skill", ToolCallCategory::Skill),
+        ("dynamic", ToolCallCategory::Dynamic),
+    ];
+    for (wire, expected) in cases {
+        let decoded: ToolCallCategory =
+            serde_json::from_value(json!(wire)).expect("known category must decode");
+        assert_eq!(decoded, expected, "wire value {wire} must round-trip");
+        assert_eq!(serde_json::to_value(decoded).unwrap(), json!(wire));
+    }
+    let future: ToolCallCategory =
+        serde_json::from_value(json!("time_travel")).expect("unknown category must degrade");
+    assert!(matches!(future, ToolCallCategory::Unknown));
+    assert_eq!(serde_json::to_value(future).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn todo_status_uses_snake_case_and_unknown_fallback() {
+    let cases = [
+        ("pending", ToolTodoStatus::Pending),
+        ("in_progress", ToolTodoStatus::InProgress),
+        ("completed", ToolTodoStatus::Completed),
+    ];
+    for (wire, expected) in cases {
+        let decoded: ToolTodoStatus =
+            serde_json::from_value(json!(wire)).expect("known todo status must decode");
+        assert_eq!(decoded, expected);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), json!(wire));
+    }
+    let future: ToolTodoStatus =
+        serde_json::from_value(json!("deferred")).expect("unknown status must degrade");
+    assert!(matches!(future, ToolTodoStatus::Unknown));
+    assert_eq!(serde_json::to_value(future).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn enriched_tool_calls_round_trip_with_typed_metadata() {
+    // AC-002: command, file read, file change and web search carry evidence on the wire.
+    let calls = vec![
+        ToolCallProgress {
+            tool_call_id: "tc-cmd".to_owned(),
+            name: "shell".to_owned(),
+            status: ToolCallStatus::Completed,
+            category: Some(ToolCallCategory::Command),
+            title: Some("cargo test".to_owned()),
+            input: Some("cargo test -p braid-core".to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_000_000i64),
+            finished_at: Some(1_700_000_000_250i64),
+            exit_code: Some(1),
+            output_preview: Some("1 test failed".to_owned()),
+            blob_sha256: None,
+            metadata: None,
+        },
+        ToolCallProgress {
+            tool_call_id: "tc-read".to_owned(),
+            name: "read_file".to_owned(),
+            status: ToolCallStatus::Completed,
+            category: Some(ToolCallCategory::FileRead),
+            title: Some("Read src/app.ts".to_owned()),
+            input: Some(r#"{"path":"src/app.ts"}"#.to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_001_000i64),
+            finished_at: Some(1_700_000_001_010i64),
+            exit_code: None,
+            output_preview: Some("first line".to_owned()),
+            blob_sha256: None,
+            metadata: None,
+        },
+        ToolCallProgress {
+            tool_call_id: "tc-edit".to_owned(),
+            name: "apply_patch".to_owned(),
+            status: ToolCallStatus::Completed,
+            category: Some(ToolCallCategory::FileChange),
+            title: Some("Edit src/app.ts".to_owned()),
+            input: Some(r#"{"path":"src/app.ts"}"#.to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_002_000i64),
+            finished_at: Some(1_700_000_002_020i64),
+            exit_code: None,
+            output_preview: Some("patched".to_owned()),
+            blob_sha256: None,
+            metadata: Some(ToolCallMetadata {
+                files: vec![ToolFileChange {
+                    path: "src/app.ts".to_owned(),
+                    additions: Some(2),
+                    deletions: Some(1),
+                    diff: Some("@@ -1 +1 @@\n-old\n+new\n+touched".to_owned()),
+                }],
+                ..Default::default()
+            }),
+        },
+        ToolCallProgress {
+            tool_call_id: "tc-web".to_owned(),
+            name: "web_search".to_owned(),
+            status: ToolCallStatus::Completed,
+            category: Some(ToolCallCategory::WebSearch),
+            title: Some("Search braid".to_owned()),
+            input: Some(r#"{"query":"braid protocol"}"#.to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_003_000i64),
+            finished_at: Some(1_700_000_003_900i64),
+            exit_code: None,
+            output_preview: Some("2 results".to_owned()),
+            blob_sha256: None,
+            metadata: Some(ToolCallMetadata {
+                search: Some(ToolSearchMetadata {
+                    pattern: "braid protocol".to_owned(),
+                    matches: vec!["src/protocol.rs".to_owned()],
+                }),
+                web: Some(ToolWebMetadata {
+                    query: Some("braid protocol".to_owned()),
+                    url: None,
+                    results: vec![ToolWebResult {
+                        title: "Braid".to_owned(),
+                        url: "https://example.test/braid".to_owned(),
+                        snippet: Some("Local workbench".to_owned()),
+                    }],
+                    content: None,
+                }),
+                ..Default::default()
+            }),
+        },
+    ];
+
+    let serialized = serde_json::to_string(&calls).expect("enriched calls must serialize");
+    let decoded: Vec<ToolCallProgress> =
+        serde_json::from_str(&serialized).expect("enriched calls must decode");
+    assert_eq!(decoded, calls);
+
+    let value = serde_json::to_value(&decoded[0]).unwrap();
+    assert_eq!(value["category"], json!("command"));
+    assert_eq!(value["title"], json!("cargo test"));
+    assert_eq!(value["input"], json!("cargo test -p braid-core"));
+    assert_eq!(value["input_truncated"], json!(false));
+    assert_eq!(value["started_at"], json!(1_700_000_000_000i64));
+    assert_eq!(value["finished_at"], json!(1_700_000_000_250i64));
+    assert_eq!(value["exit_code"], json!(1));
+
+    let edit = serde_json::to_value(&decoded[2]).unwrap();
+    assert_eq!(edit["category"], json!("file_change"));
+    assert_eq!(edit["metadata"]["files"][0]["path"], json!("src/app.ts"));
+    assert_eq!(edit["metadata"]["files"][0]["additions"], json!(2));
+    assert_eq!(edit["metadata"]["files"][0]["deletions"], json!(1));
+}
+
+#[test]
+fn tool_metadata_supports_todos_compaction_skill_and_web_fetch() {
+    // AC-008: the remaining typed metadata shapes round-trip and tolerate omission.
+    let metadata = ToolCallMetadata {
+        files: Vec::new(),
+        search: None,
+        web: Some(ToolWebMetadata {
+            query: None,
+            url: Some("https://example.test/doc.md".to_owned()),
+            results: Vec::new(),
+            content: Some("# Doc\nbody".to_owned()),
+        }),
+        todos: vec![
+            ToolTodoItem {
+                text: "one".to_owned(),
+                status: ToolTodoStatus::Completed,
+            },
+            ToolTodoItem {
+                text: "two".to_owned(),
+                status: ToolTodoStatus::InProgress,
+            },
+        ],
+        compaction: Some(ToolCompactionMetadata {
+            before_tokens: Some(120_000),
+            after_tokens: Some(24_000),
+            failed: false,
+            reason: None,
+        }),
+        skill: Some(ToolSkillMetadata {
+            name: "planning".to_owned(),
+            arguments: Some("build feature".to_owned()),
+        }),
+    };
+    let value = serde_json::to_value(&metadata).expect("metadata must serialize");
+    let decoded: ToolCallMetadata =
+        serde_json::from_value(value.clone()).expect("metadata must decode");
+    assert_eq!(decoded, metadata);
+    assert_eq!(value["web"]["url"], json!("https://example.test/doc.md"));
+    assert_eq!(value["web"]["content"], json!("# Doc\nbody"));
+    assert_eq!(value["todos"][0]["status"], json!("completed"));
+    assert_eq!(value["compaction"]["before_tokens"], json!(120_000u64));
+    assert_eq!(value["skill"]["name"], json!("planning"));
+
+    let empty: ToolCallMetadata = serde_json::from_value(json!({})).unwrap();
+    assert!(empty.files.is_empty());
+    assert!(empty.todos.is_empty());
+    assert_eq!(empty.web, None);
+    assert_eq!(empty.compaction, None);
+    assert_eq!(empty.skill, None);
+}
+
+#[test]
+fn oversized_inline_input_marker_round_trips_on_the_wire() {
+    // AC-002 counterexample: the truncation marker is explicit in the persisted field.
+    let preview = "x".repeat(8 * 1024);
+    let call = ToolCallProgress {
+        tool_call_id: "tc-big".to_owned(),
+        name: "shell".to_owned(),
+        status: ToolCallStatus::Completed,
+        category: Some(ToolCallCategory::Command),
+        title: Some("long command".to_owned()),
+        input: Some(preview.clone()),
+        input_truncated: Some(true),
+        started_at: Some(10),
+        finished_at: Some(11),
+        exit_code: Some(0),
+        output_preview: None,
+        blob_sha256: None,
+        metadata: None,
+    };
+    let value = serde_json::to_value(&call).unwrap();
+    assert_eq!(value["input_truncated"], json!(true));
+    assert_eq!(value["input"].as_str().map(str::len), Some(8 * 1024));
+
+    let decoded: ToolCallProgress = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.input.as_deref(), Some(preview.as_str()));
+    assert_eq!(decoded.input_truncated, Some(true));
 }

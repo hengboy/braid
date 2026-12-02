@@ -172,14 +172,64 @@ export type Thread = { thread_id: string, project_id: string, workspace_id: stri
 export type ThreadStatus = "idle" | "preparing" | "working" | "waiting_approval" | "auth_required" | "interrupted" | "error" | "unknown";
 
 /**
+ * Provider-neutral category of a tool invocation.
+ */
+export type ToolCallCategory = "command" | "file_read" | "file_change" | "file_search" | "web_search" | "web_fetch" | "todo_list" | "subagent" | "context_compaction" | "skill" | "dynamic" | "unknown";
+
+/**
+ * Typed evidence a provider may attach to one tool invocation.
+ */
+export type ToolCallMetadata = { files: Array<ToolFileChange>, search?: ToolSearchMetadata | null, web?: ToolWebMetadata | null, todos: Array<ToolTodoItem>, compaction?: ToolCompactionMetadata | null, skill?: ToolSkillMetadata | null, };
+
+/**
  * Progress of a single tool invocation inside an active turn.
  */
-export type ToolCallProgress = { tool_call_id: string, name: string, status: ToolCallStatus, output_preview: string | null, blob_sha256: string | null, };
+export type ToolCallProgress = { tool_call_id: string, name: string, status: ToolCallStatus, output_preview: string | null, blob_sha256: string | null, category?: ToolCallCategory | null, title?: string | null, input?: string | null, input_truncated?: boolean | null, started_at?: number | null, finished_at?: number | null, exit_code?: number | null, metadata?: ToolCallMetadata | null, };
 
 /**
  * Progress state of a single tool invocation.
  */
 export type ToolCallStatus = "running" | "completed" | "failed" | "cancelled" | "unknown";
+
+/**
+ * Token counts and failure state reported by a context-compaction tool.
+ */
+export type ToolCompactionMetadata = { before_tokens?: number | null, after_tokens?: number | null, failed: boolean, reason?: string | null, };
+
+/**
+ * One changed file reported by a file-change tool.
+ */
+export type ToolFileChange = { path: string, additions?: number | null, deletions?: number | null, diff?: string | null, };
+
+/**
+ * Pattern and matches reported by a file-search tool.
+ */
+export type ToolSearchMetadata = { pattern: string, matches: Array<string>, };
+
+/**
+ * Skill name and arguments reported by a skill invocation.
+ */
+export type ToolSkillMetadata = { name: string, arguments?: string | null, };
+
+/**
+ * One step of a planning tool's todo list.
+ */
+export type ToolTodoItem = { text: string, status: ToolTodoStatus, };
+
+/**
+ * Progress state of one step in a planning tool's todo list.
+ */
+export type ToolTodoStatus = "pending" | "in_progress" | "completed" | "unknown";
+
+/**
+ * Query, results and fetched content reported by a web tool.
+ */
+export type ToolWebMetadata = { query?: string | null, url?: string | null, results: Array<ToolWebResult>, content?: string | null, };
+
+/**
+ * One result row reported by a web-search tool.
+ */
+export type ToolWebResult = { title: string, url: string, snippet?: string | null, };
 
 /**
  * A fail-safe remark raised while reading an untrusted workspace config file.

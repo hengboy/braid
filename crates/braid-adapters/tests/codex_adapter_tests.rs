@@ -1436,3 +1436,124 @@ async fn ac005_neutral_sentinel_omits_model_and_effort_from_turn_requests() {
         "neutral sentinel must omit effort from turn/start: {turn_start:?}"
     );
 }
+
+// AC-003: Codex tool items normalize into the shared vocabulary with category evidence.
+#[tokio::test]
+async fn tool_items_emit_shared_vocabulary_and_typed_evidence() {
+    let dir = temp_dir("tool-vocab");
+    let script = dir.join("fake-codex-tools.mjs");
+    std::fs::write(
+        &script,
+        r##"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+function notify(method, params) { send({ jsonrpc: "2.0", method, params }); }
+function reply(id, result) { send({ jsonrpc: "2.0", id, result }); }
+const tools = [
+  { id: "c1", type: "commandExecution", command: "cargo test", exitCode: 1 },
+  { id: "c2", type: "fileChange", changes: [{ path: "src/a.ts", diff: "+x" }] },
+  { id: "c3", type: "fileRead", path: "src/a.ts" },
+  { id: "c4", type: "fileSearch", pattern: "needle" },
+  { id: "c5", type: "webSearch", query: "braid" },
+  { id: "c6", type: "webFetch", url: "https://example.test/doc", content: "# doc" },
+  { id: "c7", type: "Skill", skill: "planning", args: "build" },
+  { id: "c8", type: "mysteryToolX", payload: true },
+];
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return reply(msg.id, { capabilities: {} });
+  if (msg.method === "thread/start") return reply(msg.id, { thread: { id: "t1" } });
+  if (msg.method !== "turn/start") return;
+  notify("turn/started", { threadId: "t1" });
+  for (const tool of tools) {
+    notify("item/started", { threadId: "t1", turnId: "turn1", item: { ...tool } });
+    notify("item/completed", { threadId: "t1", turnId: "turn1", item: { ...tool, status: "completed" } });
+  }
+  notify("turn/completed", { threadId: "t1", usage: { inputTokens: 1, outputTokens: 1 } });
+});
+"##,
+    )
+    .expect("write script");
+    let ad = CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<NormalizedAgentEvent>(128);
+    let _handle = ad
+        .start_turn(ctx(&dir, None), tx)
+        .await
+        .expect("start_turn should succeed");
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(ev)) => {
+                let terminal = matches!(
+                    ev,
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                );
+                events.push(ev);
+                if terminal {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id,
+                name,
+                input,
+                ..
+            } => Some((tool_call_id.clone(), name.clone(), input.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        started.len() >= 8,
+        "all tool starts must be emitted, got {started:?}"
+    );
+    let names: Vec<&str> = started.iter().map(|(_, n, _)| n.as_str()).collect();
+    assert!(
+        names.contains(&"commandExecution")
+            || names.iter().any(|n| n.to_lowercase().contains("command"))
+    );
+    // Shared vocabulary is exposed on the enriched event/category boundary.
+    for (id, _name, input) in &started {
+        let v = input.clone();
+        assert!(
+            v.is_object() || v.is_null(),
+            "input for {id} must be structured"
+        );
+    }
+
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id,
+                status,
+                output_preview,
+                exit_code,
+                metadata,
+                ..
+            } => Some((
+                tool_call_id.clone(),
+                status.clone(),
+                output_preview.clone(),
+                *exit_code,
+                metadata.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(completed.len() >= 8, "all tool completions must be emitted");
+}

@@ -25,7 +25,7 @@ use braid_core::ports::{
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
-    PermissionMode, ToolCallStatus,
+    PermissionMode, ToolCallMetadata, ToolCallStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -1033,6 +1033,13 @@ async fn handle_frame(
                                 ToolCallStatus::Completed
                             },
                             output_preview: protocol::result_preview(part.get("content")),
+                            exit_code: part
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .and_then(|code| i32::try_from(code).ok()),
+                            metadata: part.get("metadata").cloned().and_then(|value| {
+                                serde_json::from_value::<ToolCallMetadata>(value).ok()
+                            }),
                         },
                     )
                     .await;

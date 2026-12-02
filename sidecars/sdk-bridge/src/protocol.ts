@@ -63,10 +63,32 @@ export interface PermissionRequestedEvent {
   input: Record<string, unknown>;
 }
 
+/** A tool call the SDK reports as started. */
+export interface ToolStartedEvent {
+  type: "tool.started";
+  turn_id: string;
+  tool_call_id: string;
+  name: string;
+  input: Record<string, unknown>;
+}
+
+/** A tool call the SDK reports as finished with its provider evidence. */
+export interface ToolCompletedEvent {
+  type: "tool.completed";
+  turn_id: string;
+  tool_call_id: string;
+  status: "completed" | "failed" | "cancelled";
+  output_preview?: string;
+  exit_code?: number;
+  metadata?: Record<string, unknown>;
+}
+
 /** Every event a turn can stream back to the host. */
 export type TurnEvent =
   | TextDeltaEvent
   | ReasoningDeltaEvent
+  | ToolStartedEvent
+  | ToolCompletedEvent
   | TurnCompletedEvent
   | TurnFailedEvent
   | TurnCancelledEvent
