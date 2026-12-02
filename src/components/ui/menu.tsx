@@ -1,16 +1,7 @@
 import { Menu as BaseMenu } from "@base-ui/react/menu";
 import { ChevronRight } from "lucide-react";
-import {
-  createContext,
-  type ReactNode,
-  useContext,
-  useEffect,
-  useState,
-} from "react";
+import { type ReactNode, useState } from "react";
 import { cn } from "../../lib/utils";
-
-/** Whether the enclosing menu popup is open, so its submenus can reset. */
-const MenuOpenContext = createContext(false);
 
 const POPUP_CLASS =
   "min-w-44 rounded-card border border-border-strong bg-surface-raised p-1 text-xs text-foreground shadow-2xl";
