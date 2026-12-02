@@ -137,6 +137,30 @@ const MODEL_ROWS = [
     supportsEffort: true,
     supportedEffortLevels: ["low", "medium"],
   },
+  {
+    value: "fable",
+    resolvedModel: "claude-fable-5-2",
+    displayName: "Fable",
+    description: "Fable alias",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high"],
+  },
+  {
+    value: "sonnet-preview",
+    resolvedModel: "claude-sonnet-latest",
+    displayName: "Sonnet Preview",
+    description: "Unversioned preview alias",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high"],
+  },
+  {
+    value: "opus",
+    resolvedModel: "claude-opus-5-7",
+    displayName: "Opus 5.7 (Custom)",
+    description: "Custom Opus alias",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high"],
+  },
 ];
 
 function controlSuccess(requestId, response) {

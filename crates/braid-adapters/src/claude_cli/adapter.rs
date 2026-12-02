@@ -495,9 +495,10 @@ async fn discover_through_control(
                     .map(str::to_owned)
             });
 
+        let label = model_label(&resolved, &winner.display_name);
         models.push(ModelDescriptor {
             model_id: resolved,
-            display_name: winner.display_name,
+            display_name: label,
             reasoning_efforts: winner.efforts,
             default_reasoning_effort,
         });
@@ -559,6 +560,49 @@ fn model_family(resolved: &str) -> &str {
         .split('-')
         .next()
         .unwrap_or_default()
+}
+
+/// Builds the picker label for a resolved model id and the alias display name.
+///
+/// A resolved id such as `claude-sonnet-5-5` labels as `Sonnet 5.5`, so the picker shows the
+/// version the CLI actually resolves an alias to while the descriptor keeps the resolved id for
+/// dispatch. An id with no parseable family-and-version shape keeps the CLI display name, and a
+/// display name that already spells out the parsed version is preserved verbatim rather than
+/// gaining a duplicate version suffix.
+fn model_label(resolved: &str, display_name: &str) -> String {
+    let Some((family, version)) = model_family_and_version(resolved) else {
+        return display_name.to_owned();
+    };
+    if display_name.contains(&version) {
+        return display_name.to_owned();
+    }
+    format!("{family} {version}")
+}
+
+/// Splits a resolved model id into its capitalized family name and dotted version.
+///
+/// The family is the first segment after the `claude-` prefix and the version is the one or two
+/// numeric segments that follow it. An empty or non-alphabetic family, including a legacy id whose
+/// leading segment is itself numeric, yields no version at all.
+fn model_family_and_version(resolved: &str) -> Option<(String, String)> {
+    let mut segments = resolved
+        .strip_prefix("claude-")
+        .unwrap_or(resolved)
+        .split('-');
+    let family = segments
+        .next()
+        .filter(|family| !family.is_empty() && family.chars().all(|c| c.is_ascii_alphabetic()))?;
+    let digits: Vec<&str> = segments
+        .take_while(|segment| !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
+        .take(2)
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let mut chars = family.chars();
+    let head = chars.next()?.to_ascii_uppercase();
+    let family = std::iter::once(head).chain(chars).collect::<String>();
+    Some((family, digits.join(".")))
 }
 
 /// Neutral descriptor used when the installed CLI cannot report its own catalog.
