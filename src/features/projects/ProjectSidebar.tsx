@@ -30,16 +30,34 @@ export type ProjectSidebarProps = {
   onSelectRemotePath?: (path: string) => void;
   /** Threads of every project, keyed by project id. */
   threadsByProject?: Record<string, Thread[]>;
+  /** Threads of the hidden "No Project" space, shown as their own group. */
+  noProjectThreads?: Thread[];
+  /** The hidden scratch project, supplying copy values for its rows. */
+  noProjectProject?: Project | null;
+  /** Archived threads across every project and the hidden scratch space. */
+  archivedThreads?: Thread[];
   /** Flat thread list used when `threadsByProject` is not supplied. */
   threads?: Thread[];
   selectedProjectId: string | null;
   selectedThreadId?: string | null;
   onSelectThread?: (threadId: string, projectId: string) => void;
   onNewThread?: (mode: "auto" | "worktree" | "main") => void;
+  /** Opens a thread in the named project instead of the selected one. */
+  onCreateThread?: (projectId: string) => void;
+  /** Opens the settings dialog focused on the named project. */
+  onOpenProjectSettings?: (projectId: string) => void;
+  /** Deletes the named project; a rejection keeps the row in place. */
+  onDeleteProject?: (projectId: string) => Promise<void> | void;
+  /** Reveals the named project's checkout in the file manager. */
+  onRevealProject?: (project: Project) => void;
   /** Collapsed project ids; an absent id renders expanded. */
   collapsedProjectIds?: Record<string, boolean>;
   /** Persists one project's collapsed state. */
   onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
+  onArchiveThread?: (threadId: string) => void;
+  onUnarchiveThread?: (threadId: string) => void;
+  onRenameThread?: (threadId: string, title: string) => void;
+  onDeleteThread?: (threadId: string) => void;
 };
 
 /** Human-readable text for a rejected project registration. */
@@ -69,12 +87,23 @@ export function ProjectSidebar({
   onSelectRemotePath,
   threadsByProject,
   threads,
+  noProjectThreads,
+  noProjectProject,
+  archivedThreads,
   selectedProjectId,
   selectedThreadId,
   onSelectThread,
   onNewThread,
+  onCreateThread,
+  onOpenProjectSettings,
+  onDeleteProject,
+  onRevealProject,
   collapsedProjectIds,
   onToggleProjectCollapsed,
+  onArchiveThread,
+  onUnarchiveThread,
+  onRenameThread,
+  onDeleteThread,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
@@ -245,8 +274,24 @@ export function ProjectSidebar({
           onSelectProject={onSelectProject}
           onSelectThread={onSelectThread}
           onNewThread={onNewThread}
+          onCreateThread={onCreateThread}
+          onOpenProjectSettings={onOpenProjectSettings}
+          onDeleteProject={onDeleteProject}
+          onRevealProject={onRevealProject}
+          // A local desktop host owns the checkout on this machine; a browser
+          // session and a remote host have no file manager to open it in.
+          showRevealInFinder={
+            mode === "tauri" && hostKind !== "remote_headless"
+          }
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={onToggleProjectCollapsed}
+          noProjectThreads={noProjectThreads}
+          noProjectProject={noProjectProject}
+          archivedThreads={archivedThreads}
+          onArchiveThread={onArchiveThread}
+          onUnarchiveThread={onUnarchiveThread}
+          onRenameThread={onRenameThread}
+          onDeleteThread={onDeleteThread}
           hideHeading
         />
       </div>

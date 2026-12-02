@@ -250,8 +250,8 @@ function createFakeCliEnvironment(repoRoot, useLiveCli) {
   const delayedCodex = path.join(binDir, "fake_codex_delayed.mjs");
   const delayedSource = readFileSync(fakeCodexScript, "utf8")
     .replace(
-      "function handleTurnStart(id) {",
-      "async function handleTurnStart(id) {",
+      "function handleTurnStart(id, params) {",
+      "async function handleTurnStart(id, params) {",
     )
     .replace(
       '  if (env.FAKE_CODEX_APPROVAL === "1") {',
@@ -1101,6 +1101,776 @@ async function runPureBrowserProfile({
       `PASS pure-browser-mobile-390x844-pair-and-approval-round-trip-${Math.round(measured.ms)}ms`,
     );
 
+    // ------------------------------------------------ desktop cascade stability
+    // The model cascade keeps one panel height while the pointer crosses the
+    // agent, model and effort columns, and a long model name stays fully
+    // readable and selectable instead of clipping.
+    await page.reload({ waitUntil: "networkidle" });
+    await waitForBodyText(page, "Projects");
+    await selectProject(page, "Mobile Project");
+    await selectThread(page, 0);
+    const cascadeTrigger = page.locator("#composer-model");
+    await cascadeTrigger.click();
+    const cascadeAgents = page.getByRole("listbox", { name: "Agents" });
+    await cascadeAgents.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (page.viewportSize()?.width ?? 0) >= 640,
+      "The cascade stability check must run at desktop width.",
+    );
+    const cascadePanel = cascadeAgents.locator("xpath=../..");
+    const cascadeHeight = async () => {
+      const box = await cascadePanel.boundingBox();
+      check(box, "The cascade panel has no bounding box.");
+      return Math.round(box.height);
+    };
+    const heightAtOpen = await cascadeHeight();
+    await cascadeAgents.getByRole("option", { name: /favorites/i }).hover();
+    const heightOverFavorites = await cascadeHeight();
+    await cascadeAgents
+      .getByRole("option", { name: "Codex", exact: true })
+      .hover();
+    const heightOverAgent = await cascadeHeight();
+    check(
+      heightAtOpen === heightOverFavorites &&
+        heightOverFavorites === heightOverAgent,
+      `Cascade panel height changed across hovers: ${heightAtOpen} / ${heightOverFavorites} / ${heightOverAgent}.`,
+    );
+    const longModelLabel =
+      "GPT-6 Codex Max Preview (2026-11-15, long-context agentic reasoning build)";
+    const longModel = page
+      .getByRole("listbox", { name: "Models" })
+      .getByRole("option", { name: longModelLabel, exact: true });
+    await longModel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      ((await longModel.textContent()) ?? "").includes(longModelLabel),
+      "The long model row does not render its full visible label.",
+    );
+    check(
+      (await longModel.getAttribute("title")) === longModelLabel,
+      "The long model row does not expose its full label through title.",
+    );
+    await screenshot(page, screenshotDir, "p6-model-cascade-stable");
+    await longModel.click();
+    check(
+      ((await cascadeTrigger.textContent()) ?? "").includes(longModelLabel),
+      "Selecting the long model did not reach the composer trigger.",
+    );
+    console.log("PASS pure-browser-model-cascade-stable-height-and-long-label");
+
+    // ---------------------------------------------------------- markdown output
+    // Assistant replies render Markdown as semantic elements instead of literal
+    // text: one GFM document with a heading, list, table and fenced code block.
+    await createThreadThroughUi(page, "main");
+    await selectCodexModel(page);
+    await submitViaForm(page, "markdown showcase");
+    const markdownHeading = page.getByRole("heading", {
+      name: "Release notes",
+      exact: true,
+    });
+    await markdownHeading.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await page.waitForFunction(
+      () => {
+        const section = document.querySelector(
+          'section[aria-label="Thread workspace"]',
+        );
+        return Boolean(
+          section &&
+            Array.from(section.querySelectorAll("span")).some(
+              (element) => element.textContent?.trim() === "Idle",
+            ),
+        );
+      },
+      undefined,
+      { timeout: LONG_TIMEOUT },
+    );
+    const assistantMessage = page.locator('[data-message-author="assistant"]');
+    check(
+      (await assistantMessage.locator("li").count()) === 3,
+      "The assistant Markdown reply did not render three list items.",
+    );
+    const markdownTable = page.getByRole("table");
+    check(
+      (await markdownTable
+        .getByRole("columnheader", { name: "Area", exact: true })
+        .count()) === 1,
+      "The assistant Markdown table is missing the Area header.",
+    );
+    check(
+      (await markdownTable
+        .getByRole("columnheader", { name: "Status", exact: true })
+        .count()) === 1,
+      "The assistant Markdown table is missing the Status header.",
+    );
+    check(
+      (
+        (await assistantMessage.locator("pre code").first().textContent()) ?? ""
+      ).includes("const answer = 42;"),
+      "The assistant Markdown code block lost its content.",
+    );
+    check(
+      !((await assistantMessage.textContent()) ?? "").includes(
+        "## Release notes",
+      ),
+      "A literal Markdown heading survived in the assistant reply.",
+    );
+    await screenshot(page, screenshotDir, "p7-markdown-output");
+    console.log("PASS pure-browser-markdown-semantic-output");
+
+    // ------------------------------------------- composer project registration
+    // The composer project control registers a directory as a project without
+    // leaving the pane, and the hidden "No Project" space offers a scratch
+    // session whose thread hides the review and branch affordances.
+    const composerProjectPath = path.join(home, "projects", "composer-project");
+    mkdirSync(composerProjectPath, { recursive: true });
+    const composerProject = page.getByRole("button", {
+      name: "Project",
+      exact: true,
+    });
+    await composerProject.click();
+    await page
+      .getByRole("listbox", { name: "Projects" })
+      .getByRole("option", { name: "New Project", exact: true })
+      .click();
+    const newProjectDialog = page.getByRole("dialog", {
+      name: /new project/i,
+    });
+    await newProjectDialog.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await newProjectDialog
+      .getByLabel(/directory path/i)
+      .fill(composerProjectPath);
+    await newProjectDialog.getByRole("button", { name: /create/i }).click();
+    await page
+      .locator('[data-project-id][aria-label="composer-project"]')
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page.waitForFunction(
+      () => {
+        const trigger = document.querySelector('[aria-label="Project"]');
+        return Boolean(trigger?.textContent?.includes("composer-project"));
+      },
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await screenshot(page, screenshotDir, "p8-composer-new-project");
+    console.log("PASS pure-browser-composer-new-project");
+
+    // --------------------------------------------------- hidden No Project space
+    await composerProject.click();
+    await page
+      .getByRole("listbox", { name: "Projects" })
+      .getByRole("option", { name: "No Project", exact: true })
+      .click();
+    await page.waitForFunction(
+      () => {
+        const trigger = document.querySelector('[aria-label="Project"]');
+        return Boolean(trigger?.textContent?.includes("No Project"));
+      },
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page.getByRole("button", { name: "New Thread", exact: true }).click();
+    const noProjectTextbox = page.getByRole("textbox", { name: "Message" });
+    await noProjectTextbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+    await selectCodexModel(page);
+    await submitViaForm(page, "hello no project");
+    await waitForBodyText(page, "hello from fake");
+    const noProjectGroup = page.locator('section[aria-label="No Project"]');
+    await noProjectGroup.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    check(
+      (await noProjectGroup.locator("[data-thread-card]").count()) >= 1,
+      "The No Project thread is not listed under the No Project group.",
+    );
+    check(
+      (await page
+        .getByRole("button", { name: "Review", exact: true })
+        .count()) === 0,
+      "The Review control is still present on a No Project thread.",
+    );
+    check(
+      (await page
+        .getByRole("button", { name: "Branch", exact: true })
+        .count()) === 0,
+      "The Branch control is still present on a No Project thread.",
+    );
+    await screenshot(page, screenshotDir, "p9-no-project-session");
+    console.log("PASS pure-browser-no-project-session");
+
+    // ------------------------------------------------- thread lifecycle actions
+    // Hovering a conversation row reveals its archive and overflow controls. The
+    // overflow menu renames the thread, copies its identifying values and deletes
+    // it behind a confirmation; the archived row leaves the project listing and
+    // appears only in the archived-thread projection.
+    const lifecycleRoot = path.join(home, "projects", "lifecycle");
+    mkdirSync(lifecycleRoot, { recursive: true });
+    await createProjectThroughUi(page, "Lifecycle Project", lifecycleRoot);
+    for (let index = 0; index < 4; index += 1) {
+      const before = await page.locator("[data-thread-card]").count();
+      await page
+        .getByRole("button", { name: "New Thread", exact: true })
+        .click();
+      await page.waitForFunction(
+        (expected) =>
+          document.querySelectorAll("[data-thread-card]").length === expected,
+        before + 1,
+        { timeout: LONG_TIMEOUT },
+      );
+    }
+    await selectProject(page, "Lifecycle Project");
+    const lifecycleCards = page
+      .locator('[data-project-id][aria-current="true"]')
+      .locator("xpath=..")
+      .locator("[data-thread-card]");
+    const lifecycleCount = await lifecycleCards.count();
+    check(
+      lifecycleCount === 4,
+      `Lifecycle Project should list four threads, saw ${lifecycleCount}.`,
+    );
+    const lifecycleIds = await lifecycleCards.evaluateAll((cards) =>
+      cards.map((card) => card.getAttribute("data-thread-id")),
+    );
+    check(
+      lifecycleIds.every((id) => typeof id === "string" && id.length > 0),
+      "Every lifecycle thread card must expose data-thread-id.",
+    );
+    const [archiveId, copyId, renameId, deleteId] = lifecycleIds;
+    const threadCard = (id) =>
+      page.locator(`[data-thread-card][data-thread-id="${id}"]`);
+    const openActions = async (id) => {
+      const card = threadCard(id);
+      await card.hover();
+      await card.getByRole("button", { name: "Thread actions" }).click();
+      await page
+        .getByRole("menuitem", { name: "Rename", exact: true })
+        .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      return card;
+    };
+
+    const archiveCard = threadCard(archiveId);
+    await archiveCard.hover();
+    await page.waitForFunction(
+      (id) => {
+        const card = document.querySelector(
+          `[data-thread-card][data-thread-id="${id}"]`,
+        );
+        const launcher = card?.querySelector('[aria-label="Archive thread"]');
+        const container = launcher?.parentElement;
+        return (
+          container !== null &&
+          container !== undefined &&
+          getComputedStyle(container).opacity === "1"
+        );
+      },
+      archiveId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const archiveButton = archiveCard.getByRole("button", {
+      name: "Archive thread",
+      exact: true,
+    });
+    await archiveButton.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await archiveCard
+      .getByRole("button", { name: "Thread actions", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "p10-thread-actions");
+    await archiveButton.click();
+    // Archiving removes the row from its project group; the host-wide Archived
+    // group may still list it, so the wait is scoped to the selected project.
+    await page.waitForFunction(
+      (id) => {
+        const selectedProject = document.querySelector(
+          '[data-project-id][aria-current="true"]',
+        );
+        return (
+          selectedProject?.parentElement?.querySelector(
+            `[data-thread-card][data-thread-id="${id}"]`,
+          ) === null
+        );
+      },
+      archiveId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const archived = await apiJson(page, "/api/archived-threads");
+    const archivedThreads = Array.isArray(archived)
+      ? archived
+      : archived.threads;
+    check(
+      archivedThreads.some((thread) => thread.thread_id === archiveId),
+      `Archived thread ${archiveId} is missing from /api/archived-threads.`,
+    );
+
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], {
+      origin: baseUrl,
+    });
+    await page.bringToFront();
+    const copyOptions = [
+      "Thread name",
+      "Thread ID",
+      "Project name",
+      "Project path",
+    ];
+    const copyExpectations = [
+      ["Thread name", await threadCard(copyId).getAttribute("aria-label")],
+      ["Thread ID", copyId],
+      ["Project name", "Lifecycle Project"],
+      ["Project path", realpathSync(lifecycleRoot)],
+    ];
+    for (const [index, [label, expected]] of copyExpectations.entries()) {
+      await openActions(copyId);
+      await page.getByRole("menuitem", { name: "Copy", exact: true }).click();
+      if (index === 0) {
+        for (const option of copyOptions) {
+          await page
+            .getByRole("menuitem", { name: option, exact: true })
+            .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+        }
+        await screenshot(page, screenshotDir, "p11-thread-copy");
+      }
+      await page.getByRole("menuitem", { name: label, exact: true }).click();
+      const clipboardText = await page.evaluate(() =>
+        navigator.clipboard.readText(),
+      );
+      check(
+        clipboardText === expected,
+        `Copy ${label} put "${clipboardText}" on the clipboard instead of "${expected}".`,
+      );
+    }
+
+    const renameCard = await openActions(renameId);
+    await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+    const inlineTitle = renameCard.getByRole("textbox", {
+      name: "Thread title",
+    });
+    await inlineTitle.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const renamedTitle = "Lifecycle renamed thread";
+    await inlineTitle.fill(renamedTitle);
+    await inlineTitle.press("Enter");
+    await page.waitForFunction(
+      ({ id, title }) =>
+        document
+          .querySelector(`[data-thread-card][data-thread-id="${id}"]`)
+          ?.getAttribute("aria-label") === title,
+      { id: renameId, title: renamedTitle },
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const workspaceHeading = page.locator(
+      'section[aria-label="Thread workspace"] h1',
+    );
+    await workspaceHeading.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    const headingText = (await workspaceHeading.textContent())?.trim();
+    check(
+      headingText === renamedTitle,
+      `The thread header shows "${headingText}" after renaming to "${renamedTitle}".`,
+    );
+
+    await openActions(deleteId);
+    await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+    const deleteDialog = page.getByRole("dialog", { name: "Delete thread" });
+    await deleteDialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await deleteDialog
+      .getByRole("button", { name: "Delete thread", exact: true })
+      .click();
+    await page.waitForFunction(
+      (id) =>
+        document.querySelector(`[data-thread-card][data-thread-id="${id}"]`) ===
+        null,
+      deleteId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('[data-thread-card][aria-current="true"]')
+          .length === 1,
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await screenshot(page, screenshotDir, "p12-thread-deleted");
+    console.log("PASS pure-browser-thread-lifecycle-actions");
+
+    // ------------------------------------------------- project lifecycle actions
+    // A project row reveals its New Thread and actions controls beside the
+    // select button. The actions menu copies the project name, opens its
+    // settings card and deletes the project behind a confirmation; a browser
+    // host never renders the desktop-only Reveal in Finder entry.
+    const lifecycleProjectId = await projectIdByName(page, "Lifecycle Project");
+    const projectRowFor = (projectId) =>
+      page
+        .locator(`[data-project-id="${projectId}"]`)
+        .locator("xpath=ancestor::li[1]");
+    const revealProjectControls = async (projectId) => {
+      const row = projectRowFor(projectId);
+      await row.hover();
+      await page.waitForFunction(
+        (id) => {
+          const rowElement = document
+            .querySelector(`[data-project-id="${id}"]`)
+            ?.closest("li");
+          const controls = rowElement?.querySelector("[data-project-controls]");
+          return (
+            controls !== null &&
+            controls !== undefined &&
+            getComputedStyle(controls).opacity === "1"
+          );
+        },
+        projectId,
+        { timeout: DEFAULT_TIMEOUT },
+      );
+      return row;
+    };
+    const lifecycleRow = await revealProjectControls(lifecycleProjectId);
+    await lifecycleRow
+      .getByRole("button", { name: "New Thread", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await lifecycleRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "p12-project-actions");
+
+    await lifecycleRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "Copy Project Name", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await page
+        .getByRole("menuitem", { name: "Reveal in Finder", exact: true })
+        .count()) === 0,
+      "A browser host must not offer Reveal in Finder.",
+    );
+    await page
+      .getByRole("menuitem", { name: "Copy Project Name", exact: true })
+      .click();
+    const copiedProjectName = await page.evaluate(() =>
+      navigator.clipboard.readText(),
+    );
+    check(
+      copiedProjectName === "Lifecycle Project",
+      `Copy Project Name copied "${copiedProjectName}".`,
+    );
+    console.log("PASS pure-browser-project-copy-and-reveal-visibility");
+
+    await revealProjectControls(lifecycleProjectId);
+    await lifecycleRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "Project Settings", exact: true })
+      .click();
+    const projectSettings = page.getByRole("dialog", { name: "Settings" });
+    await projectSettings.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await page.waitForFunction(
+      (projectId) =>
+        document.activeElement?.getAttribute("data-project-card") === projectId,
+      lifecycleProjectId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await projectSettings.getByRole("button", { name: "Done" }).click();
+    await projectSettings.waitFor({
+      state: "hidden",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    console.log("PASS pure-browser-project-settings-focus");
+
+    const disposableRoot = path.join(home, "projects", "disposable");
+    mkdirSync(disposableRoot, { recursive: true });
+    await createProjectThroughUi(page, "Disposable Project", disposableRoot);
+    const disposableProjectId = await projectIdByName(
+      page,
+      "Disposable Project",
+    );
+    const disposableRow = await revealProjectControls(disposableProjectId);
+    await disposableRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "Delete Project", exact: true })
+      .click();
+    const deleteProjectDialog = page.getByRole("dialog", {
+      name: "Delete project",
+    });
+    await deleteProjectDialog.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await deleteProjectDialog
+      .getByRole("button", { name: "Delete project", exact: true })
+      .click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector(
+          '[data-project-id][aria-label="Disposable Project"]',
+        ) === null,
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    console.log("PASS pure-browser-project-delete");
+
+    // ------------------------------------------------- archived thread section
+    // One host-wide Archived group collects archived rows from every project and
+    // the hidden scratch space, sits below the project groups and above the
+    // Settings footer, and collapses without losing a row.
+    const archivedSection = page.locator('section[aria-label="Archived"]');
+    await archivedSection.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    const archivedHeader = archivedSection.getByRole("button", {
+      name: "Archived",
+      exact: true,
+    });
+    const archiveFromGroup = async (groupId, threadId) => {
+      const inArchive = archivedSection.locator(
+        `[data-thread-card][data-thread-id="${threadId}"]`,
+      );
+      if ((await inArchive.count()) > 0) {
+        return;
+      }
+      const card = groupId
+        ? page
+            .locator(`[data-project-id="${groupId}"]`)
+            .locator("xpath=..")
+            .locator(`[data-thread-card][data-thread-id="${threadId}"]`)
+        : noProjectGroup.locator(
+            `[data-thread-card][data-thread-id="${threadId}"]`,
+          );
+      await card.hover();
+      await card
+        .getByRole("button", { name: "Archive thread", exact: true })
+        .click();
+      await inArchive.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    };
+
+    await archiveFromGroup(lifecycleProjectId, copyId);
+    const noProjectActiveCard = noProjectGroup
+      .locator("[data-thread-card]")
+      .first();
+    const noProjectActiveId =
+      await noProjectActiveCard.getAttribute("data-thread-id");
+    check(
+      typeof noProjectActiveId === "string" && noProjectActiveId.length > 0,
+      "The No Project group must expose an active thread to archive.",
+    );
+    await archiveFromGroup(null, noProjectActiveId);
+
+    await archivedSection.scrollIntoViewIfNeeded();
+    const layout = await page.evaluate(() => {
+      const box = (element) => {
+        const rect = element.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom };
+      };
+      const archived = document.querySelector('section[aria-label="Archived"]');
+      const noProject = document.querySelector(
+        'section[aria-label="No Project"]',
+      );
+      const settings = document.querySelector('button[aria-label="Settings"]');
+      return {
+        archived: box(archived),
+        projects: [...document.querySelectorAll("[data-project-id]")].map(box),
+        noProject: box(noProject),
+        settings: box(settings),
+      };
+    });
+    check(
+      layout.projects.every((project) => layout.archived.top >= project.bottom),
+      "The Archived group does not sit below every project row.",
+    );
+    check(
+      layout.archived.top >= layout.noProject.bottom,
+      "The Archived group does not sit below the No Project group.",
+    );
+    check(
+      layout.settings.top >= layout.archived.bottom,
+      "The Archived group does not sit above the Settings footer.",
+    );
+
+    const archivedBefore = await archivedSection
+      .locator("[data-thread-card]")
+      .count();
+    check(
+      archivedBefore >= 3,
+      `The Archived group should list the project and scratch rows, saw ${archivedBefore}.`,
+    );
+    await archivedHeader.click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('section[aria-label="Archived"] button')
+          ?.getAttribute("aria-expanded") === "false",
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    check(
+      (await archivedSection.locator("[data-thread-card]").count()) === 0,
+      "Collapsing the Archived group left archived rows mounted.",
+    );
+    await archivedHeader.click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('section[aria-label="Archived"] button')
+          ?.getAttribute("aria-expanded") === "true",
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    const archivedAfter = await archivedSection
+      .locator("[data-thread-card]")
+      .count();
+    check(
+      archivedAfter === archivedBefore,
+      `Expanding the Archived group restored ${archivedAfter} of ${archivedBefore} rows.`,
+    );
+    await screenshot(page, screenshotDir, "p13-archived-section");
+
+    const archivedCopyCard = archivedSection.locator(
+      `[data-thread-card][data-thread-id="${copyId}"]`,
+    );
+    await archivedCopyCard.hover();
+    await archivedCopyCard
+      .getByRole("button", { name: "Unarchive thread", exact: true })
+      .click();
+    await page.waitForFunction(
+      (id) =>
+        document.querySelector(
+          `section[aria-label="Archived"] [data-thread-card][data-thread-id="${id}"]`,
+        ) === null,
+      copyId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await page
+      .locator(`[data-project-id="${lifecycleProjectId}"]`)
+      .locator("xpath=..")
+      .locator(`[data-thread-card][data-thread-id="${copyId}"]`)
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    console.log("PASS pure-browser-archived-section-unarchive");
+
+    const archivedActionCard = archivedSection.locator(
+      `[data-thread-card][data-thread-id="${archiveId}"]`,
+    );
+    await archivedActionCard.hover();
+    await archivedActionCard
+      .getByRole("button", { name: "Thread actions", exact: true })
+      .click();
+    await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+    const archivedTitleInput = archivedActionCard.getByRole("textbox", {
+      name: "Thread title",
+    });
+    await archivedTitleInput.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    const archivedRenamedTitle = "Archived lifecycle renamed";
+    await archivedTitleInput.fill(archivedRenamedTitle);
+    await archivedTitleInput.press("Enter");
+    await page.waitForFunction(
+      ({ id, title }) =>
+        document
+          .querySelector(
+            `section[aria-label="Archived"] [data-thread-card][data-thread-id="${id}"]`,
+          )
+          ?.getAttribute("aria-label") === title,
+      { id: archiveId, title: archivedRenamedTitle },
+      { timeout: DEFAULT_TIMEOUT },
+    );
+
+    await archivedActionCard.hover();
+    await archivedActionCard
+      .getByRole("button", { name: "Thread actions", exact: true })
+      .click();
+    await page.getByRole("menuitem", { name: "Copy", exact: true }).click();
+    await page
+      .getByRole("menuitem", { name: "Thread name", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page
+      .getByRole("menuitem", { name: "Thread name", exact: true })
+      .click();
+    const archivedCopiedName = await page.evaluate(() =>
+      navigator.clipboard.readText(),
+    );
+    check(
+      archivedCopiedName === archivedRenamedTitle,
+      `Copy Thread name from an archived row copied "${archivedCopiedName}".`,
+    );
+
+    await archivedActionCard.hover();
+    await archivedActionCard
+      .getByRole("button", { name: "Thread actions", exact: true })
+      .click();
+    await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+    const archivedDeleteDialog = page.getByRole("dialog", {
+      name: "Delete thread",
+    });
+    await archivedDeleteDialog.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await archivedDeleteDialog
+      .getByRole("button", { name: "Delete thread", exact: true })
+      .click();
+    await page.waitForFunction(
+      (id) =>
+        document.querySelector(
+          `section[aria-label="Archived"] [data-thread-card][data-thread-id="${id}"]`,
+        ) === null,
+      archiveId,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    console.log("PASS pure-browser-archived-section-actions");
+
+    // --------------------------------------------------------- agent brand marks
+    // Every provider row carries its brand mark in the Agents column, and the
+    // model trigger shows the selected model's name beside its own labeled mark
+    // instead of repeating the provider display name.
+    const brandTrigger = page.locator("#composer-model");
+    await brandTrigger.click();
+    const brandAgents = page.getByRole("listbox", { name: "Agents" });
+    await brandAgents.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await brandAgents.locator('[data-agent-logo="codex"]').count()) >= 1,
+      "The Agents column does not show the Codex brand mark.",
+    );
+    check(
+      (await brandAgents.locator('[data-agent-logo="claude"]').count()) >= 1,
+      "The Agents column does not show the Claude brand mark.",
+    );
+    await brandAgents
+      .getByRole("option", { name: "Codex", exact: true })
+      .click();
+    await page
+      .getByRole("listbox", { name: "Models" })
+      .getByRole("option", { name: "GPT-6-Luna", exact: true })
+      .click();
+    const brandTriggerText = ((await brandTrigger.textContent()) ?? "").trim();
+    check(
+      brandTriggerText.includes("GPT-6-Luna"),
+      `The model trigger lost the selected model name: "${brandTriggerText}".`,
+    );
+    check(
+      !brandTriggerText.includes("Codex"),
+      `The model trigger still repeats the provider display name: "${brandTriggerText}".`,
+    );
+    check(
+      (await brandTrigger.getByRole("img", { name: "Codex" }).count()) === 1,
+      "The model trigger does not expose a labeled Codex brand mark.",
+    );
+    // Reopen the cascade so the screenshot captures both the brand marks and
+    // the model-only trigger they belong to.
+    await brandTrigger.click();
+    await brandAgents.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "p14-agent-logos");
+    await page.keyboard.press("Escape");
+    console.log("PASS pure-browser-agent-brand-marks");
+
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();
     await browser.close();
@@ -1236,6 +2006,7 @@ async function runDesktopBridgeProfile({
       ({ endpoint }) => {
         window.__trayCalls = [];
         window.__trayMenuCalls = [];
+        window.__revealCalls = [];
         window.__eventCallbacks = new Map();
         window.__eventListeners = new Map();
         let nextCallbackId = 1;
@@ -1261,6 +2032,10 @@ async function runDesktopBridgeProfile({
               return null;
             }
             if (command === "pick_directory") return null;
+            if (command === "reveal_in_file_manager") {
+              window.__revealCalls.push(args?.path ?? null);
+              return null;
+            }
             if (
               command === "open_in_external_editor" ||
               command === "window_control"
@@ -1547,6 +2322,61 @@ async function runDesktopBridgeProfile({
     await waitForHostStatus(page, "Remote Two", "Connected", LONG_TIMEOUT);
     await screenshot(page, screenshotDir, "d5-remote-two-reconnected");
     console.log("PASS desktop-remote-two-reconnect");
+
+    // ---------------------------------------------------------- project reveal
+    // The local embedded host owns the checkout on this machine, so its project
+    // menu reveals the exact root path through the native bridge.
+    await selectHost(page, "Local Workbench");
+    await page
+      .getByRole("button", { name: "Local Project", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    const localProjects = await harnessJson(
+      localBase,
+      localToken,
+      "GET",
+      "/api/projects",
+    );
+    const localProject = (localProjects.projects ?? []).find(
+      (project) => project.name === "Local Project",
+    );
+    check(localProject, "The local host persisted no Local Project row.");
+    const localProjectRow = page
+      .locator('[data-project-id][aria-label="Local Project"]')
+      .locator("xpath=ancestor::li[1]");
+    await localProjectRow.hover();
+    await page.waitForFunction(
+      () => {
+        const row = document
+          .querySelector('[data-project-id][aria-label="Local Project"]')
+          ?.closest("li");
+        const controls = row?.querySelector("[data-project-controls]");
+        return (
+          controls !== null &&
+          controls !== undefined &&
+          getComputedStyle(controls).opacity === "1"
+        );
+      },
+      undefined,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    await localProjectRow
+      .getByRole("button", { name: "Project actions", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "Reveal in Finder", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "d6-project-reveal");
+    await page
+      .getByRole("menuitem", { name: "Reveal in Finder", exact: true })
+      .click();
+    await page.waitForFunction(
+      (rootPath) =>
+        Array.isArray(window.__revealCalls) &&
+        window.__revealCalls.includes(rootPath),
+      localProject.root_path,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+    console.log("PASS desktop-project-reveal-in-file-manager");
 
     await waitForHostStatus(
       page,

@@ -41,6 +41,31 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 
+const platformHarness = vi.hoisted(() => ({
+  mode: "web" as "tauri" | "web",
+  pickDirectory: vi.fn(async (): Promise<string | null> => null),
+}));
+
+vi.mock("../platform", () => ({
+  get platformMode() {
+    return platformHarness.mode;
+  },
+  getPlatform: vi.fn(async () => ({
+    mode: platformHarness.mode,
+    getLocalHostEndpoint: vi.fn(async () => ({
+      base_url: "http://127.0.0.1:1",
+      ws_url: "ws://127.0.0.1:1/ws/rpc",
+    })),
+    pickDirectory: platformHarness.pickDirectory,
+    openInExternalEditor: vi.fn(async () => undefined),
+    revealInFileManager: vi.fn(async () => undefined),
+    windowControl: vi.fn(async () => undefined),
+    updateTrayBadge: vi.fn(async () => undefined),
+    updateTrayMenu: vi.fn(async () => undefined),
+    onTrayAction: vi.fn(async () => () => undefined),
+  })),
+}));
+
 /** Derive the exact client type App expects without importing a brand name. */
 type AppClient = Parameters<typeof App>[0]["client"];
 type AnyRecord = Record<string, unknown>;
@@ -93,6 +118,12 @@ function providerSummary(providerId: string): ProviderSummary {
 }
 
 function hostDescriptor(): HostDescriptor {
+  // Additive provider fixture: OpenCode and a generic ACP agent join Codex and
+  // Claude so brand marks and the generic fallback are independently visible.
+  const opencode = providerSummary("opencode");
+  opencode.display_name = "OpenCode";
+  const acp = providerSummary("acp-custom");
+  acp.display_name = "My ACP Agent";
   return {
     host_id: HOST_ID,
     display_name: "Local Host",
@@ -102,7 +133,12 @@ function hostDescriptor(): HostDescriptor {
     server_version: "0.1.0",
     protocol_version: 1,
     min_compatible_protocol: 1,
-    available_providers: [providerSummary("codex"), providerSummary("claude")],
+    available_providers: [
+      providerSummary("codex"),
+      providerSummary("claude"),
+      opencode,
+      acp,
+    ],
     capabilities: {
       supports_pty: false,
       supports_steering: true,
@@ -151,6 +187,15 @@ function project(): Project {
     default_branch: "main",
     created_at: 1,
     updated_at: 1,
+  };
+}
+
+function noProjectProject(): Project {
+  return {
+    ...project(),
+    project_id: "no-project",
+    name: "No Project",
+    root_path: "/work/no-project",
   };
 }
 
@@ -340,6 +385,8 @@ type FakeClient = {
     health: ReturnType<typeof vi.fn>;
     listProjects: ReturnType<typeof vi.fn>;
     createProject: ReturnType<typeof vi.fn>;
+    getNoProject: ReturnType<typeof vi.fn>;
+    ensureNoProject: ReturnType<typeof vi.fn>;
     updateProject: ReturnType<typeof vi.fn>;
     listThreads: ReturnType<typeof vi.fn>;
     listWorkspaces: ReturnType<typeof vi.fn>;
@@ -392,6 +439,16 @@ function createFakeClient(): FakeClient {
         data: created,
         error: null,
       };
+    }
+    if (method === "project_delete") {
+      store.applyEvent(HOST_ID, {
+        seq: seq++,
+        stream_id: HOST_ID,
+        event: {
+          type: "project_deleted",
+          project_id: String(record?.project_id ?? ""),
+        } as unknown as EventEnvelope["event"],
+      });
     }
     if (method === "approval_respond") {
       store.applyEvent(HOST_ID, {
@@ -469,6 +526,8 @@ function createFakeClient(): FakeClient {
       })),
       listProjects: vi.fn(async () => [] as Project[]),
       createProject: vi.fn(async () => project()),
+      getNoProject: vi.fn(async () => null as Project | null),
+      ensureNoProject: vi.fn(async () => noProjectProject()),
       updateProject: vi.fn(async (id: string, patch: AnyRecord) => ({
         ...project(),
         project_id: id,
@@ -1368,7 +1427,10 @@ describe("Braid workbench app flow", () => {
     renderApp(client);
 
     const modelTrigger = screen.getByRole("button", { name: "Models" });
-    expect(modelTrigger).toHaveTextContent("codex · codex model");
+    expect(
+      within(modelTrigger).getByRole("img", { name: "Codex" }),
+    ).toBeInTheDocument();
+    expect(modelTrigger).toHaveTextContent("codex model");
     await user.click(modelTrigger);
     const agents = await screen.findByRole("listbox", { name: "Agents" });
     const models = screen.getByRole("listbox", { name: "Models" });
@@ -1380,7 +1442,11 @@ describe("Braid workbench app flow", () => {
       within(models).getByRole("option", { name: "Sonnet" }),
     ).toBeInTheDocument();
     await user.click(within(models).getByRole("option", { name: "Sonnet" }));
-    expect(modelTrigger).toHaveTextContent("Claude Code · Sonnet");
+    expect(
+      within(modelTrigger).getByRole("img", { name: "Claude" }),
+    ).toBeInTheDocument();
+    expect(modelTrigger).toHaveTextContent("Sonnet");
+    expect(modelTrigger).not.toHaveTextContent("Claude Code");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
@@ -1428,6 +1494,166 @@ describe("Braid workbench app flow", () => {
         permission_mode: "full_access",
       }),
     );
+  });
+
+  it("Agents column shows a brand mark per provider and a generic mark for ACP agents", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client);
+
+    renderApp(client);
+    await user.click(screen.getByRole("button", { name: "Models" }));
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+
+    const logoOf = (optionName: string): Element => {
+      const option = within(agents).getByRole("option", { name: optionName });
+      const mark = option.querySelector("[data-agent-logo]");
+      expect(
+        mark,
+        `${optionName} must expose a decorative brand mark`,
+      ).not.toBeNull();
+      return mark!;
+    };
+
+    const codex = logoOf("codex");
+    expect(codex).toHaveAttribute("data-agent-logo", "codex");
+    expect(codex).toHaveAttribute("aria-hidden", "true");
+    expect(logoOf("claude")).toHaveAttribute("data-agent-logo", "claude");
+    expect(logoOf("OpenCode")).toHaveAttribute("data-agent-logo", "opencode");
+    const acp = logoOf("My ACP Agent");
+    expect(acp).toHaveAttribute("data-agent-logo", "generic");
+    expect(acp).toHaveAttribute("aria-hidden", "true");
+  });
+
+  it("composer trigger shows a labeled brand mark with the model name and follows provider changes", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = cascadeDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) {
+      throw new Error("fixture codex provider missing");
+    }
+    codex.display_name = "Codex";
+    codex.models = [
+      {
+        model_id: "codex-model-1",
+        display_name: "GPT-6-Luna",
+        reasoning_efforts: ["medium"],
+        default_reasoning_effort: "medium",
+      },
+    ];
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client);
+
+    renderApp(client);
+    const trigger = document.getElementById("composer-model") as HTMLElement;
+
+    expect(
+      within(trigger).getByRole("img", { name: "Codex" }),
+    ).toBeInTheDocument();
+    expect(trigger).toHaveTextContent("GPT-6-Luna");
+    expect(trigger).not.toHaveTextContent("Codex");
+
+    await user.click(trigger);
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+    await user.click(
+      within(agents).getByRole("option", { name: "Claude Code" }),
+    );
+    const models = screen.getByRole("listbox", { name: "Models" });
+    await user.click(within(models).getByRole("option", { name: "Sonnet" }));
+
+    expect(
+      within(trigger).getByRole("img", { name: "Claude" }),
+    ).toBeInTheDocument();
+    expect(trigger).toHaveTextContent("Sonnet");
+    expect(trigger).not.toHaveTextContent("GPT-6-Luna");
+    expect(trigger).not.toHaveTextContent("Claude Code");
+  });
+
+  it("model cascade keeps its three regions mounted and steady across hovers", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const longLabel =
+      "Claude Sonnet 4.5 extended thinking with a very long display name for cascade";
+    const descriptor = cascadeDescriptor();
+    const claude = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!claude) {
+      throw new Error("fixture claude provider missing");
+    }
+    claude.models = [
+      {
+        model_id: "claude-model-long",
+        display_name: longLabel,
+        reasoning_efforts: ["minimal", "high"],
+        default_reasoning_effort: "minimal",
+      },
+    ];
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client);
+
+    renderApp(client);
+
+    const modelTrigger = screen.getByRole("button", { name: "Models" });
+    await user.click(modelTrigger);
+
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+    const models = screen.getByRole("listbox", { name: "Models" });
+    const panel = agents.parentElement?.parentElement as HTMLElement;
+    expect(panel).toBeTruthy();
+
+    const effortPresent = () =>
+      Boolean(
+        within(panel).queryByRole("listbox", { name: "Thinking effort" }) ??
+          within(panel).queryByRole("group", { name: "Thinking effort" }) ??
+          within(panel).queryByText("Thinking effort"),
+      );
+    const heightDeclaration = () => {
+      const inline = panel.style.height || "";
+      const fixedClass =
+        [...panel.classList].find((token) => /^h-(\d+|\[)/.test(token)) ?? "";
+      return `${inline}|${fixedClass}`;
+    };
+
+    expect(
+      effortPresent(),
+      "Thinking effort region must be mounted when the picker opens with no model hovered",
+    ).toBe(true);
+    const heightAtOpen = heightDeclaration();
+
+    await user.hover(within(agents).getByRole("option", { name: /Favorites/ }));
+    expect(
+      effortPresent(),
+      "all three regions must stay mounted after hovering Favorites",
+    ).toBe(true);
+    expect(heightDeclaration()).toBe(heightAtOpen);
+
+    await user.hover(
+      within(agents).getByRole("option", { name: /Claude Code/ }),
+    );
+    expect(
+      effortPresent(),
+      "all three regions must stay mounted after hovering another agent row",
+    ).toBe(true);
+    expect(heightDeclaration()).toBe(heightAtOpen);
+
+    const longRow = within(models).getByRole("option", { name: longLabel });
+    expect(longRow).toHaveTextContent(longLabel);
+    const exposesFullLabel = [
+      longRow,
+      ...Array.from(longRow.querySelectorAll("*")),
+    ].some((element) => element.getAttribute("title") === longLabel);
+    expect(
+      exposesFullLabel,
+      "the long model row must expose its complete label through a title attribute",
+    ).toBe(true);
+
+    await user.click(longRow);
+    expect(modelTrigger).toHaveTextContent(longLabel);
   });
 
   it("workspace top bar shows the breadcrumb and actions without provider context", async () => {
@@ -2630,7 +2856,7 @@ describe("composer model cascade", () => {
     expect(model?.tagName).toBe("BUTTON");
     expect(model).toHaveAttribute("aria-label", "Models");
     expect(model).toHaveAttribute("title", "Models");
-    expect(model?.textContent?.trim()).toBe("codex · codex model");
+    expect(model?.textContent?.trim()).toBe("codex model");
     const reasoning = document.getElementById("composer-reasoning");
     expect(reasoning?.tagName).toBe("BUTTON");
     expect(reasoning).toHaveAttribute("aria-label", "Thinking effort");
@@ -2689,7 +2915,7 @@ describe("composer model cascade", () => {
     renderCascade();
     await openModels(user);
     const trigger = modelTrigger();
-    expect(trigger).toHaveTextContent("codex · codex model");
+    expect(trigger).toHaveTextContent("codex model");
 
     expect(
       screen.getByRole("button", { name: "Favorite codex codex model" }),
@@ -2700,7 +2926,7 @@ describe("composer model cascade", () => {
     expect(
       screen.getByRole("button", { name: "Unfavorite codex codex model" }),
     ).toHaveAttribute("aria-pressed", "true");
-    expect(trigger).toHaveTextContent("codex · codex model");
+    expect(trigger).toHaveTextContent("codex model");
     expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
     expect(readFavorites()).toEqual([
       { providerId: "codex", modelId: "codex-model-1" },
@@ -2829,7 +3055,7 @@ describe("composer model cascade", () => {
     await user.click(
       within(first.models).getByRole("option", { name: "Shared Alpha" }),
     );
-    expect(modelTrigger()).toHaveTextContent("codex · Shared Alpha");
+    expect(modelTrigger()).toHaveTextContent("Shared Alpha");
 
     const second = await openModels(user);
     await user.click(
@@ -2842,7 +3068,7 @@ describe("composer model cascade", () => {
     await user.click(
       within(models).getByRole("option", { name: "Shared Beta" }),
     );
-    expect(modelTrigger()).toHaveTextContent("Claude Code · Shared Beta");
+    expect(modelTrigger()).toHaveTextContent("Shared Beta");
   });
 
   it("applies a model's default reasoning effort when selecting it", async () => {
@@ -2855,7 +3081,7 @@ describe("composer model cascade", () => {
     const models = screen.getByRole("listbox", { name: "Models" });
     await user.click(within(models).getByRole("option", { name: "Sonnet" }));
 
-    expect(modelTrigger()).toHaveTextContent("Claude Code · Sonnet");
+    expect(modelTrigger()).toHaveTextContent("Sonnet");
     expect(reasoningTrigger()).toHaveTextContent("minimal");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
@@ -2950,7 +3176,7 @@ describe("composer model cascade", () => {
     const modelsAgain = screen.getByRole("listbox", { name: "Models" });
     within(modelsAgain).getByRole("option", { name: "codex model" }).focus();
     await user.keyboard(" ");
-    expect(modelTrigger()).toHaveTextContent("codex · codex model");
+    expect(modelTrigger()).toHaveTextContent("codex model");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
@@ -3225,6 +3451,7 @@ async function importWorkbench(h: BootstrapHarness): Promise<void> {
       })),
       pickDirectory: vi.fn(async () => null),
       openInExternalEditor: vi.fn(async () => undefined),
+      revealInFileManager: vi.fn(async () => undefined),
       windowControl: vi.fn(async () => undefined),
       updateTrayBadge: vi.fn(async () => undefined),
       updateTrayMenu: vi.fn(async () => undefined),
@@ -3745,5 +3972,1243 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
         hidden: true,
       }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("composer project registration and No Project context", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+    platformHarness.pickDirectory.mockReset();
+    platformHarness.pickDirectory.mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    platformHarness.mode = "web";
+  });
+
+  function fixtureClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "no-project"
+        ? []
+        : [thread({ thread_id: "thread-existing", title: "Existing work" })],
+    );
+    client.http.getNoProject.mockResolvedValue(null);
+    client.http.ensureNoProject.mockResolvedValue(noProjectProject());
+    return client;
+  }
+
+  function projectTriggerText(): string {
+    const control = screen.getByRole("button", { name: /^project$/i });
+    return control.textContent ?? "";
+  }
+
+  async function composerProjectOptions(
+    user: ReturnType<typeof userEvent.setup>,
+  ): Promise<HTMLElement> {
+    const trigger = await screen.findByRole("button", { name: /^project$/i });
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("aria-haspopup", "listbox"),
+    );
+    await user.click(trigger);
+    return screen.findByRole("listbox");
+  }
+
+  async function selectNoProject(
+    user: ReturnType<typeof userEvent.setup>,
+  ): Promise<void> {
+    const listbox = await composerProjectOptions(user);
+    await user.click(
+      within(listbox).getByRole("option", { name: /^No Project$/i }),
+    );
+  }
+
+  it("offers New Project and No Project options and selecting No Project ensures the hidden project", async () => {
+    const user = userEvent.setup();
+    const client = fixtureClient();
+    renderApp(client);
+
+    const listbox = await composerProjectOptions(user);
+    const optionNames = within(listbox)
+      .queryAllByRole("option")
+      .map((option) => (option.textContent ?? "").trim());
+    expect(
+      optionNames.some((name) => name.includes("New Project")),
+      "composer project listbox offers New Project",
+    ).toBe(true);
+    expect(
+      optionNames.some((name) => name.includes("No Project")),
+      "composer project listbox offers No Project",
+    ).toBe(true);
+
+    await user.click(
+      within(listbox).getByRole("option", { name: /^No Project$/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
+    );
+    expect(client.http.getNoProject).toHaveBeenCalled();
+    expect(projectTriggerText()).toContain("No Project");
+
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    await waitFor(() =>
+      expect(
+        within(sidebar).getAllByText(/^No Project$/i),
+        "exactly one No Project group and no hidden row under Projects",
+      ).toHaveLength(1),
+    );
+    expect(within(sidebar).getByText("braid")).toBeInTheDocument();
+  });
+
+  it("creates No Project threads with the hidden project id and hides Review and Branch", async () => {
+    const user = userEvent.setup();
+    const client = fixtureClient();
+    renderApp(client);
+
+    await selectNoProject(user);
+    await waitFor(() =>
+      expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
+    );
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")[0]).toEqual(
+      expect.objectContaining({ project_id: "no-project" }),
+    );
+
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      await within(sidebar).findByText("Auth refactor"),
+    ).toBeInTheDocument();
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    await waitFor(() =>
+      expect(within(workspace).getByText("Auth refactor")).toBeInTheDocument(),
+    );
+    expect(
+      within(workspace).queryByRole("button", { name: /^Review$/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Branch")).not.toBeInTheDocument();
+  });
+
+  it("registers a project from the New Project dialog and reports rejection without adding it", async () => {
+    const user = userEvent.setup();
+    const client = fixtureClient();
+    client.http.createProject.mockResolvedValue({
+      ...project(),
+      project_id: "proj-new",
+      name: "newproj",
+      root_path: "/work/newproj",
+    });
+    const mounted = renderApp(client);
+
+    const listbox = await composerProjectOptions(user);
+    await user.click(
+      within(listbox).getByRole("option", { name: /^New Project$/i }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: /new project/i,
+    });
+    await user.type(
+      within(dialog).getByLabelText(/Directory path/i),
+      "/work/newproj",
+    );
+    await user.click(within(dialog).getByRole("button", { name: /create/i }));
+
+    await waitFor(() =>
+      expect(client.http.createProject).toHaveBeenCalledWith({
+        name: "newproj",
+        root_path: "/work/newproj",
+      }),
+    );
+    await waitFor(() => expect(projectTriggerText()).toContain("newproj"));
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      await within(sidebar).findByRole("button", { name: /^newproj$/i }),
+    ).toBeInTheDocument();
+    mounted.unmount();
+
+    const rejected = fixtureClient();
+    rejected.http.createProject.mockRejectedValue(new Error("403 Forbidden"));
+    renderApp(rejected);
+    const rejectedListbox = await composerProjectOptions(user);
+    await user.click(
+      within(rejectedListbox).getByRole("option", { name: /^New Project$/i }),
+    );
+    const rejectedDialog = await screen.findByRole("dialog", {
+      name: /new project/i,
+    });
+    await user.type(
+      within(rejectedDialog).getByLabelText(/Directory path/i),
+      "/work/rejected",
+    );
+    await user.click(
+      within(rejectedDialog).getByRole("button", { name: /create/i }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/403 Forbidden/i);
+    const rejectedSidebar = screen.getByRole("complementary", {
+      name: /projects/i,
+    });
+    expect(
+      within(rejectedSidebar).queryByRole("button", { name: /^rejected$/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("uses the native picker on a local desktop host and cancels without creating a project", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "tauri";
+    platformHarness.pickDirectory.mockResolvedValueOnce(
+      "/tmp/composer-native-project",
+    );
+    const client = fixtureClient();
+    client.http.createProject.mockResolvedValue({
+      ...project(),
+      project_id: "proj-native",
+      name: "composer-native-project",
+      root_path: "/tmp/composer-native-project",
+    });
+
+    const mounted = renderApp(client);
+    const listbox = await composerProjectOptions(user);
+    await user.click(
+      within(listbox).getByRole("option", { name: /^New Project$/i }),
+    );
+
+    await waitFor(() =>
+      expect(client.http.createProject).toHaveBeenCalledWith({
+        name: "composer-native-project",
+        root_path: "/tmp/composer-native-project",
+      }),
+    );
+    expect(platformHarness.pickDirectory).toHaveBeenCalledTimes(1);
+    expect(projectTriggerText()).toContain("composer-native-project");
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      await within(sidebar).findByRole("button", {
+        name: /^composer-native-project$/i,
+      }),
+    ).toBeInTheDocument();
+    mounted.unmount();
+
+    const cancelled = fixtureClient();
+    platformHarness.pickDirectory.mockResolvedValueOnce(null);
+    renderApp(cancelled);
+    const cancelledListbox = await composerProjectOptions(user);
+    await user.click(
+      within(cancelledListbox).getByRole("option", { name: /^New Project$/i }),
+    );
+    await waitFor(() =>
+      expect(platformHarness.pickDirectory).toHaveBeenCalledTimes(2),
+    );
+    expect(cancelled.http.createProject).not.toHaveBeenCalled();
+    expect(projectTriggerText()).not.toContain("composer-native-project");
+  });
+});
+
+describe("thread row lifecycle actions", () => {
+  function lifecycleClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-1", title: "Auth refactor", updated_at: 30 }),
+      thread({
+        thread_id: "thread-2",
+        title: "Fallback thread",
+        updated_at: 20,
+      }),
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(client, {
+      thread_id: "thread-1",
+      title: "Auth refactor",
+      updated_at: 30,
+    });
+    seedThread(client, {
+      thread_id: "thread-2",
+      title: "Fallback thread",
+      updated_at: 20,
+    });
+    return client;
+  }
+
+  function threadCard(title: string): HTMLElement {
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    const card = within(sidebar).getByText(title).closest("[data-thread-card]");
+    expect(card, `${title} sidebar row`).not.toBeNull();
+    return card as HTMLElement;
+  }
+
+  async function rowControls(
+    user: ReturnType<typeof userEvent.setup>,
+    card: HTMLElement,
+    title: string,
+  ): Promise<{ archive: HTMLElement; actions: HTMLElement }> {
+    await user.hover(card);
+    const titleButton = within(card).queryByRole("button", { name: title });
+    if (titleButton) {
+      titleButton.focus();
+    }
+    const archive =
+      within(card).queryByRole("button", { name: "Archive thread" }) ??
+      screen.queryByRole("button", { name: "Archive thread" });
+    const actions =
+      within(card).queryByRole("button", { name: "Thread actions" }) ??
+      screen.queryByRole("button", { name: "Thread actions" });
+    expect(archive, "Archive thread control on the hovered row").not.toBeNull();
+    expect(actions, "Thread actions control on the hovered row").not.toBeNull();
+    expect(archive?.parentElement).toBe(actions?.parentElement);
+    expect(archive?.querySelector("button")).toBeNull();
+    return { archive: archive as HTMLElement, actions: actions as HTMLElement };
+  }
+
+  function menuEntry(name: string): HTMLElement | null {
+    return (
+      screen.queryByRole("menuitem", { name }) ??
+      screen.queryByRole("option", { name }) ??
+      screen.queryByRole("button", { name }) ??
+      screen.queryByText(name)
+    );
+  }
+
+  async function chooseEntry(
+    user: ReturnType<typeof userEvent.setup>,
+    name: string,
+  ): Promise<void> {
+    const entry = menuEntry(name);
+    expect(entry, `${name} menu entry`).not.toBeNull();
+    await user.click(entry as HTMLElement);
+  }
+
+  async function openActions(
+    user: ReturnType<typeof userEvent.setup>,
+    card: HTMLElement,
+    title: string,
+  ): Promise<void> {
+    const { actions } = await rowControls(user, card, title);
+    await user.click(actions);
+  }
+
+  function inlineTitle(): HTMLElement | null {
+    return (
+      screen.queryByRole("textbox", { name: "Thread title" }) ??
+      screen.queryByLabelText("Thread title")
+    );
+  }
+
+  it("hovered thread rows reveal archive and actions controls, and archive handles rejection", async () => {
+    const user = userEvent.setup();
+    const client = lifecycleClient();
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    const { archive } = await rowControls(
+      user,
+      threadCard("Auth refactor"),
+      "Auth refactor",
+    );
+    await user.click(archive);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_archive")).toEqual([
+        expect.objectContaining({
+          method: "thread_archive",
+          thread_id: "thread-1",
+        }),
+      ]),
+    );
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "thread_updated",
+          thread: {
+            ...thread({ thread_id: "thread-1", title: "Auth refactor" }),
+            archived_at: 20,
+          },
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).queryByText("Auth refactor"),
+      ).not.toBeInTheDocument(),
+    );
+
+    const rejectedRow = threadCard("Fallback thread");
+    const rejected = await rowControls(user, rejectedRow, "Fallback thread");
+    client.failMethod = "thread_archive";
+    client.failMessage = "invalid_state: active work";
+    await user.click(rejected.archive);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /invalid_state/i,
+    );
+    expect(within(sidebar).getByText("Fallback thread")).toBeInTheDocument();
+  });
+
+  it("thread actions rename submits inline, cancels on Escape and refuses blank titles", async () => {
+    const user = userEvent.setup();
+    const client = lifecycleClient();
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    await openActions(user, threadCard("Auth refactor"), "Auth refactor");
+    await chooseEntry(user, "Rename");
+    const textbox = inlineTitle();
+    expect(textbox, "inline Thread title textbox").not.toBeNull();
+    expect(textbox).toHaveValue("Auth refactor");
+    await user.clear(textbox as HTMLElement);
+    await user.type(textbox as HTMLElement, "Renamed title{Enter}");
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_rename")).toEqual([
+        expect.objectContaining({
+          method: "thread_rename",
+          thread_id: "thread-1",
+          title: "Renamed title",
+        }),
+      ]),
+    );
+    act(() => {
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "thread_renamed",
+          thread: {
+            ...thread({ thread_id: "thread-1", title: "Renamed title" }),
+          },
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    expect(
+      await within(sidebar).findByText("Renamed title"),
+    ).toBeInTheDocument();
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    expect(within(workspace).getByText("Renamed title")).toBeInTheDocument();
+
+    const renamedCard = threadCard("Renamed title");
+    await openActions(user, renamedCard, "Renamed title");
+    await chooseEntry(user, "Rename");
+    const cancelled = inlineTitle();
+    expect(cancelled, "inline Thread title textbox").not.toBeNull();
+    await user.clear(cancelled as HTMLElement);
+    await user.type(cancelled as HTMLElement, "Discarded{Escape}");
+    expect(dispatched(client, "thread_rename")).toHaveLength(1);
+    expect(within(sidebar).getByText("Renamed title")).toBeInTheDocument();
+
+    await openActions(user, threadCard("Renamed title"), "Renamed title");
+    await chooseEntry(user, "Rename");
+    const blank = inlineTitle();
+    expect(blank, "inline Thread title textbox").not.toBeNull();
+    await user.clear(blank as HTMLElement);
+    await user.type(blank as HTMLElement, "   {Enter}");
+    expect(dispatched(client, "thread_rename")).toHaveLength(1);
+  });
+
+  it("thread actions copy submenu copies exact values and reports clipboard failures", async () => {
+    const user = userEvent.setup();
+    const client = lifecycleClient();
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      renderApp(client);
+      const row = threadCard("Auth refactor");
+
+      async function copyEntry(label: string): Promise<void> {
+        if (!menuEntry(label)) {
+          await openActions(user, row, "Auth refactor");
+          await chooseEntry(user, "Copy");
+        }
+        await chooseEntry(user, label);
+      }
+
+      await copyEntry("Thread name");
+      expect(writeText).toHaveBeenCalledWith("Auth refactor");
+      await copyEntry("Thread ID");
+      expect(writeText).toHaveBeenCalledWith("thread-1");
+      await copyEntry("Project name");
+      expect(writeText).toHaveBeenCalledWith("braid");
+      await copyEntry("Project path");
+      expect(writeText).toHaveBeenCalledWith("/work/braid");
+
+      writeText.mockRejectedValueOnce(new Error("clipboard denied"));
+      await copyEntry("Thread name");
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toMatch(/clipboard|copy|failed|could not/i);
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("thread actions delete requires confirmation and falls back to another thread", async () => {
+    const user = userEvent.setup();
+    const client = lifecycleClient();
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    await openActions(user, threadCard("Auth refactor"), "Auth refactor");
+    await chooseEntry(user, "Delete");
+    const dialog = await screen.findByRole("dialog", { name: "Delete thread" });
+    const confirm =
+      within(dialog).queryByRole("button", { name: /^delete thread$/i }) ??
+      within(dialog).queryByRole("button", { name: /^delete$/i }) ??
+      within(dialog).queryByRole("button", { name: /^confirm/i }) ??
+      within(dialog).queryByRole("button", { name: /^remove/i });
+    expect(confirm, "confirmed Delete thread action").not.toBeNull();
+    await user.click(confirm as HTMLElement);
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_delete")).toEqual([
+        expect.objectContaining({
+          method: "thread_delete",
+          thread_id: "thread-1",
+        }),
+      ]),
+    );
+    act(() => {
+      client.emit({
+        seq: 22,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "thread_deleted",
+          thread_id: "thread-1",
+        } as unknown as EventEnvelope["event"],
+      });
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).queryByText("Auth refactor"),
+      ).not.toBeInTheDocument(),
+    );
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    expect(within(workspace).getByText("Fallback thread")).toBeInTheDocument();
+
+    await openActions(user, threadCard("Fallback thread"), "Fallback thread");
+    await chooseEntry(user, "Delete");
+    const secondDialog = await screen.findByRole("dialog", {
+      name: "Delete thread",
+    });
+    await user.click(
+      within(secondDialog).getByRole("button", { name: /cancel/i }),
+    );
+    expect(dispatched(client, "thread_delete")).toHaveLength(1);
+    expect(within(sidebar).getByText("Fallback thread")).toBeInTheDocument();
+  });
+});
+
+describe("project row lifecycle actions", () => {
+  function twoProjectClient(): FakeClient {
+    const client = createFakeClient();
+    const other: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "other",
+    };
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project(), other]);
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1"
+        ? [
+            thread({
+              thread_id: "thread-1",
+              title: "Auth refactor",
+              updated_at: 30,
+            }),
+          ]
+        : [
+            thread({
+              thread_id: "thread-b",
+              project_id: "proj-2",
+              title: "Beta thread",
+              updated_at: 20,
+            }),
+          ],
+    );
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    return client;
+  }
+
+  async function projectRow(name: string): Promise<HTMLElement> {
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    const button = await within(sidebar).findByRole("button", { name });
+    const row = button.closest("li") as HTMLElement | null;
+    expect(row, `${name} project row`).not.toBeNull();
+    return row as HTMLElement;
+  }
+
+  async function projectControls(
+    user: ReturnType<typeof userEvent.setup>,
+    row: HTMLElement,
+    name: string,
+  ): Promise<{ newThread: HTMLElement; actions: HTMLElement }> {
+    await user.hover(row);
+    within(row).getByRole("button", { name }).focus();
+    const newThread = within(row).queryByRole("button", { name: "New Thread" });
+    const actions = within(row).queryByRole("button", {
+      name: "Project actions",
+    });
+    expect(newThread, "New Thread control on the project row").not.toBeNull();
+    expect(
+      actions,
+      "Project actions control on the project row",
+    ).not.toBeNull();
+    expect(newThread?.parentElement).toBe(actions?.parentElement);
+    expect(newThread?.querySelector("button")).toBeNull();
+    return {
+      newThread: newThread as HTMLElement,
+      actions: actions as HTMLElement,
+    };
+  }
+
+  async function openProjectActions(
+    user: ReturnType<typeof userEvent.setup>,
+    name: string,
+  ): Promise<void> {
+    const row = await projectRow(name);
+    const { actions } = await projectControls(user, row, name);
+    await user.click(actions);
+  }
+
+  function menuEntry(name: RegExp | string): HTMLElement | null {
+    return (
+      screen.queryByRole("menuitem", { name }) ??
+      screen.queryByRole("option", { name }) ??
+      screen.queryByRole("button", { name }) ??
+      screen.queryByText(name)
+    );
+  }
+
+  async function chooseEntry(
+    user: ReturnType<typeof userEvent.setup>,
+    name: RegExp | string,
+  ): Promise<void> {
+    const entry = menuEntry(name);
+    expect(entry, `${String(name)} project menu entry`).not.toBeNull();
+    await user.click(entry as HTMLElement);
+  }
+
+  function deleteConfirm(dialog: HTMLElement): HTMLElement | null {
+    return (
+      within(dialog).queryByRole("button", { name: /^delete project$/i }) ??
+      within(dialog).queryByRole("button", { name: /^delete$/i }) ??
+      within(dialog).queryByRole("button", { name: /^confirm/i }) ??
+      within(dialog).queryByRole("button", { name: /^remove/i })
+    );
+  }
+
+  it("project_row_exposes_new_thread_and_project_actions_on_hover_and_focus", async () => {
+    const user = userEvent.setup();
+    renderApp(twoProjectClient());
+    await projectControls(user, await projectRow("braid"), "braid");
+  });
+
+  it("project_row_new_thread_targets_that_project_and_selects_created_thread", async () => {
+    const user = userEvent.setup();
+    const client = twoProjectClient();
+    renderApp(client);
+    const row = await projectRow("other");
+    const { newThread } = await projectControls(user, row, "other");
+
+    await user.click(newThread);
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({
+          project_id: "proj-2",
+          workspace_mode: "auto",
+        }),
+      ]),
+    );
+    const pane = screen.getByRole("region", { name: /thread workspace/i });
+    expect(await within(pane).findByText("Auth refactor")).toBeInTheDocument();
+  });
+
+  it("project_actions_menu_groups_copy_settings_and_delete_and_alerts_copy_failure", async () => {
+    const user = userEvent.setup();
+    renderApp(twoProjectClient());
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      await openProjectActions(user, "other");
+      const copy = menuEntry(/copy project name/i);
+      const settings = menuEntry(/project settings/i);
+      const remove = menuEntry(/delete project/i);
+      expect(copy, "Copy Project Name menu entry").not.toBeNull();
+      expect(settings, "Project Settings menu entry").not.toBeNull();
+      expect(remove, "Delete Project menu entry").not.toBeNull();
+
+      const groupOf = (entry: HTMLElement) =>
+        entry.closest('[role="group"]') ?? entry.parentElement;
+      const menuRoot =
+        copy!.closest('[role="menu"]') ?? copy!.parentElement?.parentElement;
+      const separator = menuRoot?.querySelector(
+        '[role="separator"], hr, [data-separator]',
+      );
+      expect(groupOf(settings!)).toBe(groupOf(copy!));
+      expect(
+        groupOf(remove!) !== groupOf(copy!) || separator !== null,
+        "Delete Project must be in a separate menu group",
+      ).toBe(true);
+
+      await user.click(copy as HTMLElement);
+      expect(writeText).toHaveBeenCalledWith("other");
+
+      writeText.mockRejectedValueOnce(new Error("clipboard denied"));
+      await openProjectActions(user, "other");
+      await user.click(menuEntry(/copy project name/i) as HTMLElement);
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toMatch(/clipboard|copy|failed|could not/i);
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("project_settings_focuses_the_chosen_project_card", async () => {
+    const user = userEvent.setup();
+    renderApp(twoProjectClient());
+    await openProjectActions(user, "other");
+    await chooseEntry(user, /project settings/i);
+
+    const dialog = await screen.findByRole("dialog", { name: /settings/i });
+    const label = within(dialog).getByText("other");
+    const card = label.closest("li") ?? label.closest("[data-project-id]");
+    expect(card, "chosen project card in settings").not.toBeNull();
+    await waitFor(() => {
+      const active = document.activeElement;
+      expect(card === active || card!.contains(active)).toBe(true);
+    });
+  });
+
+  it("project_delete_confirmation_sends_payload_removes_rows_and_falls_back", async () => {
+    const user = userEvent.setup();
+    const client = twoProjectClient();
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    await openProjectActions(user, "braid");
+    await chooseEntry(user, /delete project/i);
+    const firstDialog = await screen.findByRole("dialog", {
+      name: "Delete project",
+    });
+    await user.click(
+      within(firstDialog).getByRole("button", { name: /cancel/i }),
+    );
+    expect(dispatched(client, "project_delete")).toHaveLength(0);
+    expect(
+      within(sidebar).getByRole("button", { name: "braid" }),
+    ).toBeInTheDocument();
+
+    await openProjectActions(user, "braid");
+    await chooseEntry(user, /delete project/i);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete project",
+    });
+    const confirm = deleteConfirm(dialog);
+    expect(confirm, "confirmed Delete project action").not.toBeNull();
+    await user.click(confirm as HTMLElement);
+
+    await waitFor(() =>
+      expect(dispatched(client, "project_delete")).toEqual([
+        expect.objectContaining({
+          method: "project_delete",
+          project_id: "proj-1",
+        }),
+      ]),
+    );
+    await waitFor(() => {
+      expect(
+        within(sidebar).queryByRole("button", { name: "braid" }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(sidebar).queryByText("Auth refactor"),
+      ).not.toBeInTheDocument();
+    });
+    const host = client.store.getState().hosts[client.hostId];
+    expect(host?.projects.map((item) => item.project_id)).not.toContain(
+      "proj-1",
+    );
+    expect(host?.threads.map((item) => item.thread_id)).not.toContain(
+      "thread-1",
+    );
+    expect(
+      within(sidebar).getByRole("button", { name: "other" }),
+    ).toHaveAttribute("aria-current", "true");
+    const pane = screen.getByRole("region", { name: /thread workspace/i });
+    expect(await within(pane).findByText("Beta thread")).toBeInTheDocument();
+  });
+
+  it("rejected_project_delete_alerts_and_keeps_rows", async () => {
+    const user = userEvent.setup();
+    const client = twoProjectClient();
+    client.failMethod = "project_delete";
+    client.failMessage = "project delete refused";
+    renderApp(client);
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+
+    await openProjectActions(user, "braid");
+    await chooseEntry(user, /delete project/i);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete project",
+    });
+    await user.click(deleteConfirm(dialog) as HTMLElement);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "project delete refused",
+    );
+    expect(
+      within(sidebar).getByRole("button", { name: "braid" }),
+    ).toBeInTheDocument();
+    const host = client.store.getState().hosts[client.hostId];
+    expect(host?.projects.map((item) => item.project_id)).toContain("proj-1");
+    expect(host?.threads.map((item) => item.thread_id)).toContain("thread-1");
+  });
+
+  it("project_actions_hides_reveal_in_finder_in_browser_mode", async () => {
+    const user = userEvent.setup();
+    renderApp(twoProjectClient());
+    await openProjectActions(user, "braid");
+    expect(menuEntry(/copy project name/i)).not.toBeNull();
+    expect(menuEntry(/project settings/i)).not.toBeNull();
+    expect(menuEntry(/reveal in finder/i)).toBeNull();
+  });
+});
+
+describe("global archived sidebar section", () => {
+  type ArchivedHttp = FakeClient["http"] & {
+    listArchivedThreads?: () => Promise<Thread[]>;
+  };
+
+  function archivedThread(
+    threadId: string,
+    title: string,
+    projectId: string,
+    updatedAt: number,
+  ): Thread {
+    return thread({
+      thread_id: threadId,
+      title,
+      project_id: projectId,
+      workspace_id: `ws-${threadId}`,
+      updated_at: updatedAt,
+      archived_at: updatedAt,
+    });
+  }
+
+  function defaultArchivedRows(): Thread[] {
+    return [
+      archivedThread(
+        "thread-archived-project",
+        "Archived braid thread",
+        "proj-1",
+        30,
+      ),
+      archivedThread(
+        "thread-archived-scratch",
+        "Archived scratch thread",
+        "no-project",
+        20,
+      ),
+      archivedThread(
+        "thread-archived-extra",
+        "Archived extra thread",
+        "proj-1",
+        10,
+      ),
+    ];
+  }
+
+  function archivedClient(rows: Thread[] = defaultArchivedRows()): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    client.http.listThreads.mockImplementation(async (projectId: string) =>
+      projectId === "no-project"
+        ? [
+            thread({
+              thread_id: "thread-scratch-active",
+              title: "Active scratch thread",
+              project_id: "no-project",
+              updated_at: 40,
+            }),
+          ]
+        : [
+            thread({
+              thread_id: "thread-braid-active",
+              title: "Active braid thread",
+              updated_at: 50,
+            }),
+          ],
+    );
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    (client.http as ArchivedHttp).listArchivedThreads = vi.fn(async () => rows);
+    return client;
+  }
+
+  async function archivedGroup(sidebar: HTMLElement): Promise<{
+    header: HTMLElement;
+    section: HTMLElement;
+  }> {
+    const header = await within(sidebar).findByRole("button", {
+      name: /archived/i,
+    });
+    expect(header, "Archived group header").toHaveAttribute("aria-expanded");
+    const section =
+      (header.closest("section") as HTMLElement | null) ??
+      (within(sidebar).queryByRole("region", {
+        name: /archived/i,
+      }) as HTMLElement | null);
+    expect(section, "Archived group section").not.toBeNull();
+    return { header, section: section as HTMLElement };
+  }
+
+  function archivedCard(section: HTMLElement, title: string): HTMLElement {
+    const card = within(section).getByText(title).closest("[data-thread-card]");
+    expect(card, `${title} archived row`).not.toBeNull();
+    return card as HTMLElement;
+  }
+
+  async function rowControls(
+    user: ReturnType<typeof userEvent.setup>,
+    card: HTMLElement,
+    title: string,
+  ): Promise<{ unarchive: HTMLElement; actions: HTMLElement }> {
+    await user.hover(card);
+    const titleButton = within(card).queryByRole("button", { name: title });
+    titleButton?.focus();
+    const unarchive = within(card).getByRole("button", {
+      name: "Unarchive thread",
+    });
+    const actions = within(card).getByRole("button", {
+      name: "Thread actions",
+    });
+    return { unarchive, actions };
+  }
+
+  function menuEntry(name: string): HTMLElement | null {
+    return (
+      screen.queryByRole("menuitem", { name }) ??
+      screen.queryByRole("option", { name }) ??
+      screen.queryByRole("button", { name }) ??
+      screen.queryByText(name)
+    );
+  }
+
+  async function chooseEntry(
+    user: ReturnType<typeof userEvent.setup>,
+    name: string,
+  ): Promise<void> {
+    const entry = menuEntry(name);
+    expect(entry, `${name} menu entry`).not.toBeNull();
+    await user.click(entry as HTMLElement);
+  }
+
+  function archivedIds(section: HTMLElement): string[] {
+    return [...section.querySelectorAll("[data-thread-card]")].map((card) =>
+      String(card.getAttribute("data-thread-id")),
+    );
+  }
+
+  it("places one Archived group below projects and No Project and above Settings with archived scratch-space rows", async () => {
+    renderApp(archivedClient());
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { section } = await archivedGroup(sidebar);
+    const projectRows = [...sidebar.querySelectorAll("[data-project-id]")];
+    const noProject = sidebar.querySelector(
+      '[aria-label="No Project"]',
+    ) as HTMLElement | null;
+    const settings = within(sidebar).getByRole("button", {
+      name: /settings/i,
+    });
+    expect(projectRows.length).toBeGreaterThan(0);
+    expect(noProject).not.toBeNull();
+    for (const row of projectRows) {
+      expect(
+        row.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    expect(
+      noProject!.compareDocumentPosition(section) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      section.compareDocumentPosition(settings) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    expect(
+      within(section).getByText("Archived braid thread"),
+    ).toBeInTheDocument();
+    expect(
+      within(section).getByText("Archived scratch thread"),
+    ).toBeInTheDocument();
+    expect(
+      within(noProject!).queryByText("Archived scratch thread"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("collapses and expands Archived rows without losing or duplicating them", async () => {
+    const user = userEvent.setup();
+    renderApp(archivedClient());
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { header, section } = await archivedGroup(sidebar);
+    const before = archivedIds(section).sort();
+    expect(before).toEqual([
+      "thread-archived-extra",
+      "thread-archived-project",
+      "thread-archived-scratch",
+    ]);
+    expect(header).toHaveAttribute("aria-expanded", "true");
+
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(archivedIds(section)).toEqual([]);
+    expect(
+      within(sidebar).queryByText("Archived braid thread"),
+    ).not.toBeInTheDocument();
+
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "true");
+    const after = archivedIds(section).sort();
+    expect(after).toEqual(before);
+    expect(new Set(after).size).toBe(after.length);
+  });
+
+  it("reuses thread row actions on archived rows for unarchive rename delete and copy", async () => {
+    const user = userEvent.setup();
+    const client = archivedClient();
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      renderApp(client);
+      const sidebar = await screen.findByRole("complementary", {
+        name: /projects/i,
+      });
+      const { section } = await archivedGroup(sidebar);
+
+      const first = archivedCard(section, "Archived braid thread");
+      const controls = await rowControls(user, first, "Archived braid thread");
+      expect(controls.unarchive).toBeInTheDocument();
+      expect(controls.actions).toBeInTheDocument();
+
+      const scratch = archivedCard(section, "Archived scratch thread");
+      const scratchControls = await rowControls(
+        user,
+        scratch,
+        "Archived scratch thread",
+      );
+      await user.click(scratchControls.actions);
+      expect(menuEntry("Rename")).not.toBeNull();
+      expect(menuEntry("Copy")).not.toBeNull();
+      expect(menuEntry("Delete")).not.toBeNull();
+      await chooseEntry(user, "Copy");
+      await chooseEntry(user, "Thread name");
+      expect(writeText).toHaveBeenCalledWith("Archived scratch thread");
+
+      await user.click(controls.actions);
+      await chooseEntry(user, "Rename");
+      const titleInput = screen.getByRole("textbox", {
+        name: "Thread title",
+      });
+      await user.clear(titleInput);
+      await user.type(titleInput, "Renamed archived thread{Enter}");
+      await waitFor(() =>
+        expect(dispatched(client, "thread_rename")).toEqual([
+          expect.objectContaining({
+            method: "thread_rename",
+            thread_id: "thread-archived-project",
+            title: "Renamed archived thread",
+          }),
+        ]),
+      );
+      act(() => {
+        client.emit({
+          seq: 100,
+          stream_id: "thread:thread-archived-project",
+          event: {
+            type: "thread_renamed",
+            thread: archivedThread(
+              "thread-archived-project",
+              "Renamed archived thread",
+              "proj-1",
+              30,
+            ),
+          } as unknown as EventEnvelope["event"],
+        });
+      });
+      expect(
+        await within(section).findByText("Renamed archived thread"),
+      ).toBeInTheDocument();
+
+      const renamedScratch = archivedCard(section, "Archived scratch thread");
+      const unarchive = (
+        await rowControls(user, renamedScratch, "Archived scratch thread")
+      ).unarchive;
+      await user.click(unarchive);
+      await waitFor(() =>
+        expect(dispatched(client, "thread_unarchive")).toEqual([
+          expect.objectContaining({
+            method: "thread_unarchive",
+            thread_id: "thread-archived-scratch",
+          }),
+        ]),
+      );
+      act(() => {
+        client.emit({
+          seq: 101,
+          stream_id: "thread:thread-archived-scratch",
+          event: {
+            type: "thread_updated",
+            thread: {
+              ...archivedThread(
+                "thread-archived-scratch",
+                "Archived scratch thread",
+                "no-project",
+                20,
+              ),
+              archived_at: null,
+            },
+          } as unknown as EventEnvelope["event"],
+        });
+      });
+      await waitFor(() =>
+        expect(
+          within(section).queryByText("Archived scratch thread"),
+        ).not.toBeInTheDocument(),
+      );
+      const noProject = sidebar.querySelector(
+        '[aria-label="No Project"]',
+      ) as HTMLElement;
+      expect(
+        within(noProject).getByText("Archived scratch thread"),
+      ).toBeInTheDocument();
+
+      const extra = archivedCard(section, "Archived extra thread");
+      await user.click(
+        (await rowControls(user, extra, "Archived extra thread")).actions,
+      );
+      await chooseEntry(user, "Delete");
+      const dialog = await screen.findByRole("dialog", {
+        name: "Delete thread",
+      });
+      await user.click(
+        within(dialog).getByRole("button", { name: /^delete thread$/i }),
+      );
+      await waitFor(() =>
+        expect(dispatched(client, "thread_delete")).toEqual([
+          expect.objectContaining({
+            method: "thread_delete",
+            thread_id: "thread-archived-extra",
+          }),
+        ]),
+      );
+      act(() => {
+        client.emit({
+          seq: 102,
+          stream_id: "thread:thread-archived-extra",
+          event: {
+            type: "thread_deleted",
+            thread_id: "thread-archived-extra",
+          } as unknown as EventEnvelope["event"],
+        });
+      });
+      await waitFor(() =>
+        expect(
+          within(section).queryByText("Archived extra thread"),
+        ).not.toBeInTheDocument(),
+      );
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("shows an empty state when the archive is empty", async () => {
+    renderApp(archivedClient([]));
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { section } = await archivedGroup(sidebar);
+    expect(archivedIds(section)).toEqual([]);
+    expect(
+      within(section).getByText(
+        /no archived|nothing archived|empty archive|archive is empty/i,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps archived rows after a project and thread refetch", async () => {
+    const user = userEvent.setup();
+    const client = archivedClient();
+    renderApp(client);
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { section } = await archivedGroup(sidebar);
+    const before = archivedIds(section).sort();
+    const beforeFetches = client.http.listThreads.mock.calls.length;
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await waitFor(() =>
+      expect(client.http.listThreads.mock.calls.length).toBeGreaterThan(
+        beforeFetches,
+      ),
+    );
+    await waitFor(() => expect(archivedIds(section).sort()).toEqual(before));
+    for (const title of [
+      "Archived braid thread",
+      "Archived scratch thread",
+      "Archived extra thread",
+    ]) {
+      expect(within(section).getByText(title)).toBeInTheDocument();
+    }
   });
 });

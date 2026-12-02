@@ -58,6 +58,7 @@ const platformHarness = vi.hoisted(() => ({
   mode: "tauri" as "tauri" | "web",
   updateTrayBadge: vi.fn(),
   updateTrayMenu: vi.fn(async () => undefined),
+  revealInFileManager: vi.fn(async () => undefined),
   onTrayAction: vi.fn(async (listener: (action: TrayAction) => void) => {
     platformHarness.trayListener = listener;
     return () => {
@@ -79,6 +80,7 @@ vi.mock("../platform", () => ({
     })),
     pickDirectory: vi.fn(async () => null),
     openInExternalEditor: vi.fn(async () => undefined),
+    revealInFileManager: platformHarness.revealInFileManager,
     windowControl: vi.fn(async () => undefined),
     updateTrayBadge: platformHarness.updateTrayBadge,
     updateTrayMenu: platformHarness.updateTrayMenu,
@@ -963,6 +965,7 @@ describe("remote filesystem browsing and capability degradation", () => {
       })),
       pickDirectory,
       openInExternalEditor: vi.fn(async () => undefined),
+      revealInFileManager: vi.fn(async () => undefined),
       windowControl: vi.fn(async () => undefined),
       updateTrayBadge: vi.fn(async () => undefined),
       updateTrayMenu: vi.fn(async () => undefined),
@@ -1411,6 +1414,7 @@ type WiredHarness = {
   selectHost: ReturnType<typeof vi.fn>;
   syncThreadPullRequests: ReturnType<typeof vi.fn>;
   generateCommitMessage: ReturnType<typeof vi.fn>;
+  projectRoot: string;
   setDescriptor: (supportsPty: boolean) => void;
 };
 
@@ -1490,6 +1494,7 @@ function createWiredHarness(approvalThreadId: string): WiredHarness {
     selectHost,
     syncThreadPullRequests,
     generateCommitMessage,
+    projectRoot: project.root_path,
     setDescriptor: (supportsPty: boolean) => {
       act(() => {
         store.setHostDescriptor("local-host", wiredDescriptor(supportsPty));
@@ -3297,5 +3302,88 @@ describe("settings project policy", () => {
         name: /project b/i,
       }),
     ).toBeChecked();
+  });
+});
+
+describe("project actions reveal visibility by host", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+    platformHarness.revealInFileManager.mockClear();
+  });
+
+  function menuEntry(name: RegExp): HTMLElement | null {
+    return (
+      screen.queryByRole("menuitem", { name }) ??
+      screen.queryByRole("option", { name }) ??
+      screen.queryByRole("button", { name }) ??
+      screen.queryByText(name)
+    );
+  }
+
+  function menuHas(name: RegExp): boolean {
+    return menuEntry(name) !== null;
+  }
+
+  async function openActions(): Promise<void> {
+    const toggle = document.querySelector('[data-project-id="proj-1"]');
+    const row = toggle?.closest("li") as HTMLElement | null;
+    expect(row, "project row").not.toBeNull();
+    fireEvent.mouseEnter(row as HTMLElement);
+    const trigger = within(row as HTMLElement).queryByRole("button", {
+      name: "Project actions",
+    });
+    expect(
+      trigger,
+      "Project actions control on the project row",
+    ).not.toBeNull();
+    fireEvent.click(trigger as HTMLElement);
+  }
+
+  it("reveal_in_finder_is_shown_only_for_local_desktop_hosts", async () => {
+    const wired = createWiredHarness("thread-2");
+    const local = render(
+      <AppProviders>
+        <App client={wired.client} manager={wired.manager} />
+      </AppProviders>,
+    );
+    await openActions();
+    expect(menuHas(/copy project name/i)).toBe(true);
+    expect(menuHas(/reveal in finder/i)).toBe(true);
+    fireEvent.click(menuEntry(/reveal in finder/i) as HTMLElement);
+    await waitFor(() =>
+      expect(platformHarness.revealInFileManager).toHaveBeenCalledWith(
+        wired.projectRoot,
+      ),
+    );
+    local.unmount();
+
+    platformHarness.mode = "web";
+    const web = render(
+      <AppProviders>
+        <App client={wired.client} manager={wired.manager} />
+      </AppProviders>,
+    );
+    await openActions();
+    expect(menuHas(/reveal in finder/i)).toBe(false);
+    web.unmount();
+
+    platformHarness.mode = "tauri";
+    const Sidebar = ProjectSidebar as unknown as ComponentType<
+      Record<string, unknown>
+    >;
+    render(
+      <Sidebar
+        projects={[trayProject("proj-1", "braid")]}
+        threadsByProject={{ "proj-1": [] }}
+        selectedProjectId="proj-1"
+        mode="tauri"
+        hostKind="remote_headless"
+        onCreateProject={vi.fn(async () => undefined)}
+      />,
+    );
+    await openActions();
+    expect(menuHas(/copy project name/i)).toBe(true);
+    expect(menuHas(/reveal in finder/i)).toBe(false);
   });
 });

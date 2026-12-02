@@ -129,6 +129,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             get(api_projects::list_projects).post(api_projects::create_project),
         )
         .route(
+            "/no-project",
+            get(api_projects::get_no_project).post(api_projects::create_no_project),
+        )
+        .route(
             "/projects/{project_id}",
             patch(api_projects::update_project),
         )
@@ -193,6 +197,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/fs/list", get(api_fs::list))
         .route("/diagnostics", get(api_diagnostics::export))
         .route("/recent-threads", get(api_projects::list_recent_threads))
+        .route(
+            "/archived-threads",
+            get(api_projects::list_archived_threads),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             api_auth::require_auth,

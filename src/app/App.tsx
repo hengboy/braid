@@ -6,6 +6,7 @@ import {
   type FollowUpBehavior,
   type HostState,
   HttpError,
+  NO_PROJECT_ID,
   projectKeys,
   pullRequestKeys,
   threadKeys,
@@ -68,6 +69,7 @@ import {
   type RemoteHostDialogMode,
 } from "../features/hosts";
 import { PairDialog } from "../features/pairing/PairDialog";
+import { NewProjectDialog } from "../features/projects/NewProjectDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
@@ -90,12 +92,18 @@ export type AppHttp = {
   health: () => Promise<HealthResponse>;
   listProjects: () => Promise<Project[]>;
   createProject: (request: CreateProjectRequest) => Promise<Project>;
+  /** Reads the hidden "No Project" scratch space; absent until registered. */
+  getNoProject?: () => Promise<Project | null>;
+  /** Ensures the hidden "No Project" scratch space exists. */
+  ensureNoProject?: () => Promise<Project>;
   /** Persists a project policy, including its isolated-worktree default. */
   updateProject?: (
     projectId: string,
     request: UpdateProjectRequest,
   ) => Promise<Project>;
   listThreads: (projectId: string) => Promise<Thread[]>;
+  /** Archived threads across every project, including the hidden scratch space. */
+  listArchivedThreads?: () => Promise<Thread[]>;
   /** Most recent threads across every project of this host, newest first. */
   listRecentThreads?: (limit?: number) => Promise<Thread[]>;
   listTurns: (threadId: string) => Promise<Turn[]>;
@@ -362,7 +370,10 @@ export function App({ client, manager }: AppProps) {
   const host: HostState | undefined = state.hosts[client.hostId];
   const descriptor: HostDescriptor | undefined = host?.descriptor;
   const projects = host?.projects ?? [];
-  const threads = host?.threads ?? [];
+  // An archived row never reaches the visible groups or the selection fallback.
+  const threads = (host?.threads ?? []).filter(
+    (thread) => thread.archived_at === null || thread.archived_at === undefined,
+  );
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
 
@@ -425,6 +436,8 @@ export function App({ client, manager }: AppProps) {
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Project card the settings dialog focuses when opened from its row. */
+  const [focusedProjectId, setFocusedProjectId] = useState<string | null>(null);
   const [hostsOpen, setHostsOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [narrow, setNarrow] = useState(
@@ -434,6 +447,7 @@ export function App({ client, manager }: AppProps) {
       window.matchMedia("(max-width: 900px)").matches,
   );
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<
     Record<string, boolean>
@@ -536,17 +550,69 @@ export function App({ client, manager }: AppProps) {
     staleTime: Number.POSITIVE_INFINITY,
   });
 
+  // The hidden "No Project" space is loaded through its own query and kept out
+  // of the visible project list; its threads merge into the store like any
+  // other project so selection and grouping stay consistent.
+  const noProjectKey = projectKeys.noProject(client.hostId).queryKey;
+  const noProjectQuery = useQuery({
+    queryKey: noProjectKey,
+    queryFn: async () => client.http.getNoProject?.() ?? null,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  const noProjectProject = noProjectQuery.data ?? null;
+  const noProjectThreadsQuery = useQuery({
+    queryKey: threadKeys.list(client.hostId, NO_PROJECT_ID).queryKey,
+    queryFn: async () => {
+      try {
+        return await client.http.listThreads(NO_PROJECT_ID);
+      } catch {
+        return [] as Thread[];
+      }
+    },
+    enabled: noProjectProject !== null,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+
+  // Archived threads are one host-wide projection: they include rows from every
+  // project and the hidden scratch space, so they never join a project group.
+  const archiveEnabled = Boolean(client.http.listArchivedThreads);
+  const archivedThreadsQuery = useQuery({
+    queryKey: threadKeys.archived(client.hostId).queryKey,
+    queryFn: async () => {
+      const rows = (await client.http.listArchivedThreads?.()) ?? [];
+      // Merge the host projection through the same committed row shape so the
+      // archive slice survives later project and thread refetches.
+      for (const thread of rows) {
+        client.store.applyEvent(client.hostId, {
+          seq: 0,
+          stream_id: `thread:${thread.thread_id}`,
+          event: { type: "thread_updated", thread },
+        });
+      }
+      return rows;
+    },
+    enabled: archiveEnabled,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  const archivedThreads = archivedThreadsQuery.data
+    ? Object.values(host?.archivedThreads ?? {})
+    : undefined;
+
   const knownProjects =
     projects.length > 0 ? projects : (projectsQuery.data ?? []);
   const selectedProjectId =
-    explicitProjectId &&
-    knownProjects.some((project) => project.project_id === explicitProjectId)
-      ? explicitProjectId
-      : (knownProjects[0]?.project_id ??
-        (explicitThreadId
-          ? (threads.find((thread) => thread.thread_id === explicitThreadId)
-              ?.project_id ?? null)
-          : (threads[0]?.project_id ?? null)));
+    explicitProjectId === NO_PROJECT_ID
+      ? NO_PROJECT_ID
+      : explicitProjectId &&
+          knownProjects.some(
+            (project) => project.project_id === explicitProjectId,
+          )
+        ? explicitProjectId
+        : (knownProjects[0]?.project_id ??
+          (explicitThreadId
+            ? (threads.find((thread) => thread.thread_id === explicitThreadId)
+                ?.project_id ?? null)
+            : (threads[0]?.project_id ?? null)));
   const projectThreads = selectedProjectId
     ? (threadsByProject[selectedProjectId] ?? [])
     : [];
@@ -807,6 +873,19 @@ export function App({ client, manager }: AppProps) {
   }, [client, threadsQuery.data]);
 
   useEffect(() => {
+    const rows = noProjectThreadsQuery.data;
+    if (!rows) {
+      return;
+    }
+    const current = (
+      client.store.getState().hosts[client.hostId]?.threads ?? []
+    ).filter((thread) => thread.project_id === NO_PROJECT_ID);
+    if (rows.length > 0 || current.length === 0) {
+      client.store.setThreads(client.hostId, NO_PROJECT_ID, rows);
+    }
+  }, [client, noProjectThreadsQuery.data]);
+
+  useEffect(() => {
     if (selectedThreadId && pullRequestsQuery.data) {
       client.store.setPullRequests(
         client.hostId,
@@ -963,6 +1042,74 @@ export function App({ client, manager }: AppProps) {
     ]);
   };
 
+  /**
+   * Selects the hidden "No Project" scratch space, ensuring it exists on a host
+   * that has not created it yet. It never joins the visible project list.
+   */
+  const selectNoProject = async () => {
+    try {
+      const existing = await client.http.getNoProject?.();
+      const hidden = existing ?? (await client.http.ensureNoProject?.());
+      if (!hidden) {
+        setCommandError("This host cannot open the No Project space.");
+        return;
+      }
+      queryClient.setQueryData(noProjectKey, hidden);
+      setExplicitProjectId(NO_PROJECT_ID);
+    } catch (error) {
+      setCommandError(describeError(error));
+    }
+  };
+
+  /**
+   * Opens project registration. A local desktop host uses its native directory
+   * picker; every other host opens the dialog, which offers the host directory
+   * browser when that capability exists.
+   */
+  const openNewProject = async () => {
+    const localDesktop =
+      platformMode === "tauri" && descriptor?.kind === "local_embedded";
+    if (!localDesktop) {
+      setNewProjectOpen(true);
+      return;
+    }
+    try {
+      const platform = await getPlatform();
+      const picked = await platform.pickDirectory();
+      if (!picked) {
+        return;
+      }
+      const name =
+        picked
+          .replace(/[\\/]+$/, "")
+          .split(/[\\/]/)
+          .filter(Boolean)
+          .pop() ?? "";
+      if (!name) {
+        return;
+      }
+      await createProject({ name, root_path: picked } as CreateProjectRequest);
+    } catch (error) {
+      setCommandError(describeError(error));
+    }
+  };
+
+  /** Registers a directory chosen in the dialog and selects the new project. */
+  const createProjectFromDialog = async (request: {
+    name: string;
+    root_path: string;
+  }) => {
+    try {
+      await createProject(request as CreateProjectRequest);
+    } catch (error) {
+      // The dialog closes so the rejection is visible in the workbench banner
+      // instead of being trapped behind a modal backdrop.
+      setNewProjectOpen(false);
+      setCommandError(describeError(error));
+      throw error;
+    }
+  };
+
   const toggleAutoWorktree = async (
     projectId: string,
     enabled: boolean,
@@ -982,11 +1129,11 @@ export function App({ client, manager }: AppProps) {
     );
   };
 
-  const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
-    if (!selectedProjectId) {
-      return;
-    }
-    revealProject(selectedProjectId);
+  const newThreadForProject = async (
+    projectId: string,
+    workspaceMode: "auto" | "worktree" | "main",
+  ) => {
+    revealProject(projectId);
     const provider =
       descriptor?.available_providers.find(
         (candidate) => candidate.health.status === "ready",
@@ -996,7 +1143,7 @@ export function App({ client, manager }: AppProps) {
     try {
       result = await client.submit({
         method: "thread_create",
-        project_id: selectedProjectId,
+        project_id: projectId,
         provider: provider?.provider_id ?? "codex",
         model: model?.model_id ?? "",
         reasoning_effort: model?.default_reasoning_effort ?? null,
@@ -1015,11 +1162,9 @@ export function App({ client, manager }: AppProps) {
     }
     const current = client.store.getState().hosts[client.hostId]?.threads ?? [];
     if (!current.some((thread) => thread.thread_id === created.thread_id)) {
-      client.store.setThreads(client.hostId, selectedProjectId, [
-        ...current,
-        created,
-      ]);
+      client.store.setThreads(client.hostId, projectId, [...current, created]);
     }
+    setExplicitProjectId(projectId);
     setExplicitThreadId(created.thread_id);
     // `thread_created` is committed to the new thread's own stream, which this
     // client subscribes to only after selecting the thread. Merging the command
@@ -1034,10 +1179,35 @@ export function App({ client, manager }: AppProps) {
       // projection must refetch for the new branch badge to appear without a
       // reload.
       queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId)
-          .queryKey,
+        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
       }),
     ]);
+  };
+
+  const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
+    if (!selectedProjectId) {
+      return;
+    }
+    await newThreadForProject(selectedProjectId, workspaceMode);
+  };
+
+  /** Deletes a project; its committed event drops the rows and their threads. */
+  const deleteProject = async (projectId: string) => {
+    await client.submit({
+      method: "project_delete",
+      project_id: projectId,
+      command_id: nextCommandId(),
+    });
+  };
+
+  /** Reveals a local checkout through the desktop shell's file manager. */
+  const revealProjectInFileManager = async (project: Project) => {
+    try {
+      const platform = await getPlatform();
+      await platform.revealInFileManager(project.root_path);
+    } catch (error) {
+      setCommandError(describeError(error));
+    }
   };
 
   const submitMessage = (draft: ComposerDraft) => {
@@ -1063,7 +1233,22 @@ export function App({ client, manager }: AppProps) {
   };
 
   const renameThread = (threadId: string, title: string) => {
+    // Renaming acts on a row, so that row stays the visible thread even when
+    // the committed row's timestamp is not the newest in its project.
+    setExplicitThreadId(threadId);
     void runCommand({ method: "thread_rename", thread_id: threadId, title });
+  };
+
+  const archiveThread = (threadId: string) => {
+    void runCommand({ method: "thread_archive", thread_id: threadId });
+  };
+
+  const unarchiveThread = (threadId: string) => {
+    void runCommand({ method: "thread_unarchive", thread_id: threadId });
+  };
+
+  const deleteThread = (threadId: string) => {
+    void runCommand({ method: "thread_delete", thread_id: threadId });
   };
 
   /** Enqueues a host-side PR re-read, then refetches the cached stack. */
@@ -1217,6 +1402,12 @@ export function App({ client, manager }: AppProps) {
   };
 
   const openSettings = () => {
+    setFocusedProjectId(null);
+    setSettingsOpen(true);
+  };
+
+  const openProjectSettings = (projectId: string) => {
+    setFocusedProjectId(projectId);
     setSettingsOpen(true);
   };
 
@@ -1532,6 +1723,14 @@ export function App({ client, manager }: AppProps) {
             setExplicitProjectId(projectId);
             setExplicitThreadId(threadId);
           }}
+          onCreateThread={(projectId) =>
+            void newThreadForProject(projectId, "auto")
+          }
+          onOpenProjectSettings={openProjectSettings}
+          onDeleteProject={deleteProject}
+          onRevealProject={(project) =>
+            void revealProjectInFileManager(project)
+          }
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={toggleProjectCollapsed}
           onCreateProject={createProject}
@@ -1539,6 +1738,17 @@ export function App({ client, manager }: AppProps) {
           hostKind={descriptor?.kind}
           capabilities={descriptor?.capabilities}
           remoteFs={remoteFs}
+          noProjectThreads={
+            noProjectProject
+              ? (threadsByProject[NO_PROJECT_ID] ?? [])
+              : undefined
+          }
+          noProjectProject={noProjectProject}
+          archivedThreads={archivedThreads}
+          onArchiveThread={archiveThread}
+          onUnarchiveThread={unarchiveThread}
+          onRenameThread={renameThread}
+          onDeleteThread={deleteThread}
         />
       </div>
       <div className="shrink-0 border-t border-border px-2 py-2">
@@ -1616,6 +1826,8 @@ export function App({ client, manager }: AppProps) {
         projects={knownProjects}
         selectedProjectId={selectedProjectId}
         onSelectProject={setExplicitProjectId}
+        onSelectNoProject={() => void selectNoProject()}
+        onNewProject={() => void openNewProject()}
         onStartThread={(mode) => void newThread(mode)}
         favoriteModels={preferences.favoriteModels}
         onToggleFavoriteModel={toggleFavoriteModel}
@@ -1628,7 +1840,10 @@ export function App({ client, manager }: AppProps) {
     );
 
   const drawerBody =
-    drawerOpen && selectedThread && workspace ? (
+    drawerOpen &&
+    selectedThread &&
+    workspace &&
+    selectedThread.project_id !== NO_PROJECT_ID ? (
       <ReviewDrawer
         open
         client={client}
@@ -1818,8 +2033,12 @@ export function App({ client, manager }: AppProps) {
         onRevoke={deviceSettings.revokeToken}
         downloadDiagnostics={deviceSettings.downloadDiagnostics}
         projects={knownProjects}
+        focusedProjectId={focusedProjectId}
         onToggleAutoWorktree={toggleAutoWorktree}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          setSettingsOpen(false);
+          setFocusedProjectId(null);
+        }}
       />
       {hostDialog ? (
         <RemoteHostDialog
@@ -1833,6 +2052,13 @@ export function App({ client, manager }: AppProps) {
           onRemove={manager?.removeHost}
         />
       ) : null}
+      <NewProjectDialog
+        open={newProjectOpen}
+        onOpenChange={setNewProjectOpen}
+        onCreate={createProjectFromDialog}
+        capabilities={descriptor?.capabilities}
+        remoteFs={remoteFs}
+      />
       <PairDialog
         open={platformMode === "web" && !descriptor && !paired}
         onPair={pair}

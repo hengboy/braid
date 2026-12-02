@@ -13,7 +13,7 @@
       "id": "core-runtime",
       "path": "crates/braid-core",
       "owner_role": "backend",
-      "responsibility": "SQLite persistence, host identity, credentials, blob storage and the serial turn runtime.",
+      "responsibility": "SQLite persistence, host identity, credentials, blob storage, the serial turn runtime and the hidden No Project scratch space.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -45,7 +45,7 @@
       "id": "server",
       "path": "crates/braid-server",
       "owner_role": "backend",
-      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane including workspace PTY listing and the bounded recent-thread read, static hosting and auth enforcement.",
+      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane including workspace PTY listing, recent and archived thread reads and the hidden No Project space, static hosting and auth enforcement.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -61,7 +61,7 @@
       "id": "desktop-shell",
       "path": "src-tauri",
       "owner_role": "backend",
-      "responsibility": "Thin Tauri 2 window that hides on close, runs the embedded host, administers federated peers, bridges workspace file changes to bound threads, renders a tray-resident status menu and exposes the native IPC surface.",
+      "responsibility": "Thin Tauri 2 window that hides on close, runs the embedded host, administers federated peers, bridges workspace file changes to bound threads, renders a tray-resident status menu, reveals verified paths and exposes the native IPC surface.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -85,7 +85,7 @@
       "id": "workbench-ui",
       "path": "src",
       "owner_role": "frontend",
-      "responsibility": "React workbench, feature views, credential-free tray status-menu publication and action routing, on-demand Shiki diff highlighting and the platform boundary between browser and desktop environments.",
+      "responsibility": "React workbench, feature views, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and Archived group, credential-free tray status-menu publication and action routing, on-demand Shiki diff highlighting and the platform boundary between browser and desktop environments.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -173,7 +173,7 @@
     {
       "id": "core-runtime",
       "name": "Host core storage and turn runtime",
-      "aliases": ["core-runtime", "braid-core", "runtime", "storage", "host-config", "orchestrator", "hot-buffer", "outbox", "trust", "quick-actions", "host-registry", "federation-registry", "fs-sandbox", "redaction", "diagnostics", "handoff"],
+      "aliases": ["core-runtime", "braid-core", "runtime", "storage", "host-config", "orchestrator", "hot-buffer", "outbox", "trust", "quick-actions", "host-registry", "federation-registry", "fs-sandbox", "redaction", "diagnostics", "handoff", "hidden-projects", "thread-archive", "project-delete", "hidden-no-project"],
       "module_root": "core-runtime",
       "entries": ["crates/braid-core/src/lib.rs"],
       "symbols": [
@@ -284,15 +284,35 @@
           "name": "generate_handoff",
           "kind": "function",
           "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/storage.rs",
+          "name": "NO_PROJECT_ID",
+          "kind": "constant",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/storage.rs",
+          "name": "Storage::ensure_no_project_space",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/storage.rs",
+          "name": "Storage::list_archived_threads",
+          "kind": "method",
+          "visibility": "public"
         }
       ],
       "related_files": [
         ".ai-workflow/notes/implemented/architecture/2026-11-28-multi-host-federation-adapters-and-single-binary.md",
+        ".ai-workflow/notes/implemented/architecture/2026-12-01-thread-lifecycle-and-no-project-space.md",
         "crates/braid-core/build.rs",
         "crates/braid-core/migrations/0001_initial_schema.sql",
         "crates/braid-core/migrations/0002_turn_outputs.sql",
         "crates/braid-core/migrations/0003_workspace_rollback_and_action_approvals.sql",
         "crates/braid-core/migrations/0004_remote_hosts_and_handoff.sql",
+        "crates/braid-core/migrations/0005_hidden_projects_and_thread_archives.sql",
         "crates/braid-core/src/auth.rs",
         "crates/braid-core/src/blob_store.rs",
         "crates/braid-core/src/config.rs",
@@ -324,14 +344,16 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs, bounded hot state, the workspace trust ceiling, the peer-host registry with SecretStore-only credentials, the sandboxed directory listing, shared redaction and diagnostics, bounded handoff and title generation, port traits for Git, terminal and pull-request services, and the project and workspace-thread lookups hosts use for checkpoint cleanup and file-change routing.",
+      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs, bounded hot state, the workspace trust ceiling, the peer-host registry with SecretStore-only credentials, the sandboxed directory listing, shared redaction and diagnostics, bounded handoff and title generation, the hidden fixed-id No Project scratch space, guarded thread archive and delete plus guarded project deletion, port traits for Git, terminal and pull-request services, and the project and workspace-thread lookups hosts use for checkpoint cleanup and file-change routing.",
       "read_scope": [
         ".ai-workflow/notes/implemented/architecture/2026-11-28-multi-host-federation-adapters-and-single-binary.md",
+        ".ai-workflow/notes/implemented/architecture/2026-12-01-thread-lifecycle-and-no-project-space.md",
         "crates/braid-core/build.rs",
         "crates/braid-core/migrations/0001_initial_schema.sql",
         "crates/braid-core/migrations/0002_turn_outputs.sql",
         "crates/braid-core/migrations/0003_workspace_rollback_and_action_approvals.sql",
         "crates/braid-core/migrations/0004_remote_hosts_and_handoff.sql",
+        "crates/braid-core/migrations/0005_hidden_projects_and_thread_archives.sql",
         "crates/braid-core/src/auth.rs",
         "crates/braid-core/src/blob_store.rs",
         "crates/braid-core/src/config.rs",
@@ -593,7 +615,7 @@
     {
       "id": "server",
       "name": "Axum control and data plane",
-      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "recent-threads-api", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe"],
+      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "recent-threads-api", "archived-threads-api", "no-project-api", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe"],
       "module_root": "server",
       "entries": ["crates/braid-server/src/lib.rs"],
       "symbols": [
@@ -646,7 +668,7 @@
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem and diagnostics channels, answers the bounded cross-project recent-thread read, runs host-wide subscriptions, lists every retained workspace terminal session, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
+      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem and diagnostics channels, answers the bounded cross-project recent-thread and archived-thread reads, ensures and reads the hidden No Project space, runs host-wide subscriptions, lists every retained workspace terminal session, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
       "read_scope": [
         "crates/braid-server/src/api_attachments.rs",
         "crates/braid-server/src/api_auth.rs",
@@ -719,7 +741,7 @@
     {
       "id": "desktop-shell",
       "name": "Tauri desktop shell with embedded host",
-      "aliases": ["desktop-shell", "tauri", "braid-desktop", "embedded-host", "native-ipc", "tray-status-menu", "close-to-hide"],
+      "aliases": ["desktop-shell", "tauri", "braid-desktop", "embedded-host", "native-ipc", "tray-status-menu", "close-to-hide", "reveal-in-file-manager"],
       "module_root": "desktop-shell",
       "entries": ["src-tauri/src/lib.rs"],
       "symbols": [
@@ -764,6 +786,12 @@
           "name": "menu_spec",
           "kind": "function",
           "visibility": "public"
+        },
+        {
+          "file": "src-tauri/src/commands/mod.rs",
+          "name": "reveal_in_file_manager",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -780,7 +808,7 @@
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal", "server"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, owns the registry that administers federated peers, mirrors aggregated approvals onto the tray badge, renders the tray status menu from a bounded credential-free model, hides the window instead of exiting, restores and focuses it on Open Braid, Dock reopen or app reopen, bridges workspace file changes to bound threads, guards quit while a turn or terminal is live, loads the built workbench and exposes only native window, dialog and tray commands.",
+      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, owns the registry that administers federated peers, mirrors aggregated approvals onto the tray badge, renders the tray status menu from a bounded credential-free model, hides the window instead of exiting, restores and focuses it on Open Braid, Dock reopen or app reopen, bridges workspace file changes to bound threads, guards quit while a turn or terminal is live, reveals verified paths through the native file manager, loads the built workbench and exposes only native window, dialog, reveal and tray commands.",
       "read_scope": [
         "src-tauri/build.rs",
         "src-tauri/capabilities/default.json",
@@ -798,7 +826,7 @@
     {
       "id": "client-runtime",
       "name": "Frontend host state and transports",
-      "aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "pty-client", "host-manager", "global-approvals"],
+      "aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "archived-threads", "no-project-space", "pty-client", "host-manager", "global-approvals"],
       "module_root": "client-runtime",
       "entries": ["packages/client-runtime/src/index.ts"],
       "symbols": [
@@ -849,6 +877,18 @@
           "name": "HttpClient::listRecentThreads",
           "kind": "method",
           "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::listArchivedThreads",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::ensureNoProject",
+          "kind": "method",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -866,7 +906,7 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment and checkpoint events, reads recent threads across projects, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
+      "responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment and checkpoint events, reads recent threads, archived threads and the hidden No Project space across projects, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
       "read_scope": [
         "packages/client-runtime/src/host-manager.ts",
         "packages/client-runtime/src/http-client.ts",
@@ -883,7 +923,7 @@
     {
       "id": "workbench-ui",
       "name": "React workbench and platform boundary",
-      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model"],
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model", "markdown-rendering", "thread-actions", "project-actions", "archived-group", "no-project-context", "agent-brand-marks"],
       "module_root": "workbench-ui",
       "entries": ["src/main.tsx"],
       "symbols": [
@@ -964,6 +1004,30 @@
           "name": "planTrayAction",
           "kind": "function",
           "visibility": "public"
+        },
+        {
+          "file": "src/components/agentic/agent-logo.tsx",
+          "name": "AgentLogo",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/components/agentic/markdown-text.tsx",
+          "name": "MarkdownText",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/ThreadActionsMenu.tsx",
+          "name": "ThreadActionsMenu",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/ProjectActionsMenu.tsx",
+          "name": "ProjectActionsMenu",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -975,6 +1039,8 @@
         "src/app/providers.tsx",
         "src/app/tray-menu.ts",
         "src/components/agentic/attachment-chip.tsx",
+        "src/components/agentic/agent-logo.tsx",
+        "src/components/agentic/markdown-text.tsx",
         "src/components/agentic/questionnaire-card.tsx",
         "src/components/ui/checkbox.tsx",
         "src/components/ui/dialog.tsx",
@@ -994,7 +1060,9 @@
         "src/features/review/diff-highlighter.worker.ts",
         "src/features/review/index.ts",
         "src/features/thread/Composer.tsx",
+        "src/features/thread/ProjectActionsMenu.tsx",
         "src/features/thread/QueueBar.tsx",
+        "src/features/thread/ThreadActionsMenu.tsx",
         "src/features/thread/ThreadListColumn.tsx",
         "src/features/thread/ThreadWorkspace.tsx",
         "src/features/thread/VirtualTimeline.tsx",
@@ -1014,7 +1082,7 @@
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar, the multi-host switcher with remote-host administration, approval inbox with questionnaire cards and settings dialog, remote directory browsing, pull-request badges and handoff cards, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar, the multi-host switcher with remote-host administration, approval inbox with questionnaire cards and settings dialog, remote directory browsing, pull-request badges and handoff cards, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and a collapsible Archived group, inline agent brand marks, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
@@ -1026,6 +1094,8 @@
         "src/app/providers.tsx",
         "src/app/tray-menu.ts",
         "src/components/agentic/attachment-chip.tsx",
+        "src/components/agentic/agent-logo.tsx",
+        "src/components/agentic/markdown-text.tsx",
         "src/components/agentic/questionnaire-card.tsx",
         "src/components/ui/checkbox.tsx",
         "src/components/ui/dialog.tsx",
@@ -1045,7 +1115,9 @@
         "src/features/review/diff-highlighter.worker.ts",
         "src/features/review/index.ts",
         "src/features/thread/Composer.tsx",
+        "src/features/thread/ProjectActionsMenu.tsx",
         "src/features/thread/QueueBar.tsx",
+        "src/features/thread/ThreadActionsMenu.tsx",
         "src/features/thread/ThreadListColumn.tsx",
         "src/features/thread/ThreadWorkspace.tsx",
         "src/features/thread/VirtualTimeline.tsx",

@@ -73,6 +73,14 @@ export const projectKeys = {
     descriptor([hostId, "project", "list"], async () =>
       requireClient(client).listProjects(),
     ),
+  /** The hidden "No Project" scratch space, absent until the host registers it. */
+  noProject: (
+    hostId: HostId,
+    client?: HttpClient,
+  ): QueryDescriptor<Project | null> =>
+    descriptor([hostId, "project", "no-project"], async () =>
+      requireClient(client).getNoProject(),
+    ),
 };
 
 /** Thread list queries for one project on one host. */
@@ -93,6 +101,10 @@ export const threadKeys = {
   ): QueryDescriptor<Thread[]> =>
     descriptor([hostId, "thread", "recent", limit], async () =>
       requireClient(client).listRecentThreads(limit),
+    ),
+  archived: (hostId: HostId, client?: HttpClient): QueryDescriptor<Thread[]> =>
+    descriptor([hostId, "thread", "archived"], async () =>
+      requireClient(client).listArchivedThreads(),
     ),
 };
 

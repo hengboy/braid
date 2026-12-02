@@ -1183,6 +1183,95 @@ describe("client runtime", () => {
     expect(saved?.tool_calls).toEqual([toolCall]);
   });
 
+  it("store_thread_updated_archived_at_removes_thread_from_project_list", () => {
+    const store = createBraidStore();
+    store.setProjects("hostA", [project("p1")]);
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t-active", {
+        type: "thread_created",
+        thread: thread("t-active", "p1"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t-archived", {
+        type: "thread_created",
+        thread: thread("t-archived", "p1"),
+      }),
+    );
+    const archivedUpdate = {
+      type: "thread_updated",
+      thread: { ...thread("t-archived", "p1"), archived_at: 1234 },
+    } as unknown as ServerEvent;
+    store.applyEvent("hostA", envelope(3, "t-archived", archivedUpdate));
+
+    const host = hostState(store);
+    expect(host?.threads.map((item) => item.thread_id)).not.toContain(
+      "t-archived",
+    );
+    expect(host?.threads.map((item) => item.thread_id)).toContain("t-active");
+    expect(JSON.stringify(host ?? {})).toContain('"archived_at":1234');
+  });
+
+  it("store_thread_deleted_event_clears_thread_and_its_slices", () => {
+    const store = createBraidStore();
+    store.applySnapshot("hostA", "t1", {
+      thread: thread("t1"),
+      turns: [turn("turn-done", "t1", 1, "completed")],
+      queued_turns: [turn("turn-queued", "t1", 2, "queued")],
+      approvals: [approval("appr-1", "t1", "turn-done")],
+      committed_seq: 1,
+      hot: hotSnapshot("turn-queued", 1, "draft"),
+    });
+    expect(hostState(store)?.hotByThread.t1).toBeDefined();
+
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t1", {
+        type: "thread_deleted",
+        thread_id: "t1",
+      } as unknown as ServerEvent),
+    );
+
+    const host = hostState(store);
+    expect(host?.threads.map((item) => item.thread_id)).not.toContain("t1");
+    expect(host?.turnsByThread.t1 ?? []).toEqual([]);
+    expect(host?.queuedTurns.t1 ?? []).toEqual([]);
+    expect(host?.approvalsByThread.t1 ?? []).toEqual([]);
+    expect(host?.hotByThread.t1).toBeUndefined();
+  });
+
+  it("store_project_deleted_event_removes_project_and_its_threads", () => {
+    const store = createBraidStore();
+    store.setProjects("hostA", [project("p1"), project("p2")]);
+    store.applyEvent(
+      "hostA",
+      envelope(1, "t1", {
+        type: "thread_created",
+        thread: thread("t1", "p1"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(2, "t2", {
+        type: "thread_created",
+        thread: thread("t2", "p2"),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      envelope(3, "p1", {
+        type: "project_deleted",
+        project_id: "p1",
+      } as unknown as ServerEvent),
+    );
+
+    const host = hostState(store);
+    expect(host?.projects.map((item) => item.project_id)).toEqual(["p2"]);
+    expect(host?.threads.map((item) => item.thread_id)).toEqual(["t2"]);
+  });
+
   it("store_writes_only_preferences_and_no_auth_tokens", async () => {
     const store = createBraidStore();
     expect(readBehavior(store)).toBe("steer");
@@ -3166,5 +3255,120 @@ describe("favorite model preferences", () => {
     expect(favoritesOf(store)).toEqual([c]);
     expect(rawFavorites()).toEqual([c]);
     expect(favoritesOf(createBraidStore())).toEqual([c]);
+  });
+});
+
+// --- hidden No Project registration ----------------------------------------
+
+/** Structural view of the REST methods a hidden No Project context needs. */
+type NoProjectHttp = {
+  getNoProject?: () => Promise<Project | null>;
+  ensureNoProject?: () => Promise<Project>;
+};
+
+function noProjectHttp(client: HttpClient): NoProjectHttp {
+  return client as unknown as NoProjectHttp;
+}
+
+describe("no project registration", () => {
+  // The hidden project is read with a GET whose 404 means "not registered".
+  it("http_client_get_no_project_maps_200_to_project_and_404_to_null", async () => {
+    const hidden = project("no-project");
+    const found = captureHttp(hidden);
+    const reader = noProjectHttp(found.client);
+    expect(typeof reader.getNoProject, "HttpClient.getNoProject").toBe(
+      "function",
+    );
+    await expect(reader.getNoProject?.()).resolves.toEqual(hidden);
+    expect(pathOf(found.calls[0]?.url)).toBe("/api/no-project");
+    expect(found.calls[0]?.init.method).toBe("GET");
+
+    const missing = captureHttpStatus(404, {
+      code: "not_found",
+      message: "not found",
+      detail: null,
+    });
+    await expect(
+      noProjectHttp(missing.client).getNoProject?.(),
+    ).resolves.toBeNull();
+  });
+
+  // Creation is a POST; a duplicate registration carries the server message.
+  it("http_client_ensure_no_project_posts_and_carries_conflict_message", async () => {
+    const hidden = project("no-project");
+    const created = captureHttp(hidden);
+    const creator = noProjectHttp(created.client);
+    expect(typeof creator.ensureNoProject, "HttpClient.ensureNoProject").toBe(
+      "function",
+    );
+    await expect(creator.ensureNoProject?.()).resolves.toEqual(hidden);
+    expect(pathOf(created.calls[0]?.url)).toBe("/api/no-project");
+    expect(created.calls[0]?.init.method).toBe("POST");
+
+    const conflict = captureHttpStatus(409, {
+      code: "invalid_state",
+      message: "No Project already exists",
+      detail: null,
+    });
+    const error = await noProjectHttp(conflict.client)
+      .ensureNoProject?.()
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    expect(String((error as { message?: unknown })?.message)).toContain(
+      "No Project already exists",
+    );
+  });
+
+  // The descriptor must run its query through the same getNoProject REST read.
+  it("project_keys_no_project_reads_through_get_no_project", async () => {
+    const hidden = project("no-project");
+    const { client, calls } = captureHttp(hidden);
+    const group = projectKeys as unknown as Record<string, unknown>;
+    const factory = group.noProject;
+    expect(typeof factory, "projectKeys.noProject").toBe("function");
+    const definition = (
+      factory as (
+        hostId: string,
+        http: HttpClient,
+      ) => { queryKey: unknown[]; queryFn: () => Promise<Project | null> }
+    )("hostA", client);
+    expect(definition.queryKey[0]).toBe("hostA");
+    await expect(definition.queryFn()).resolves.toEqual(hidden);
+    expect(pathOf(calls[0]?.url)).toBe("/api/no-project");
+  });
+
+  it("lists archived threads from the archive endpoint and exposes an archived query descriptor", async () => {
+    const threads = [
+      thread("t-archived-1", "p1"),
+      thread("t-archived-2", "p2"),
+    ];
+    const archive = captureHttp({ threads });
+    type ArchivedReader = {
+      listArchivedThreads?: () => Promise<Thread[]>;
+    };
+    const reader = archive.client as unknown as ArchivedReader;
+    expect(
+      typeof reader.listArchivedThreads,
+      "HttpClient.listArchivedThreads",
+    ).toBe("function");
+    await expect(reader.listArchivedThreads?.()).resolves.toEqual(threads);
+    expect(pathOf(archive.calls[0]?.url)).toBe("/api/archived-threads");
+    expect(archive.calls[0]?.init.method).toBe("GET");
+
+    const group = clientQueries.threadKeys as unknown as Record<
+      string,
+      unknown
+    >;
+    const factory = group.archived;
+    expect(typeof factory, "threadKeys.archived").toBe("function");
+    const definition = (
+      factory as (
+        hostId: string,
+        http: HttpClient,
+      ) => { queryKey: unknown[]; queryFn: () => Promise<Thread[]> }
+    )("hostA", archive.client);
+    expect(definition.queryKey).toEqual(["hostA", "thread", "archived"]);
+    await expect(definition.queryFn()).resolves.toEqual(threads);
+    expect(pathOf(archive.calls[1]?.url)).toBe("/api/archived-threads");
   });
 });

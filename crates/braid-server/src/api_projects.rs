@@ -38,6 +38,42 @@ pub(crate) async fn list_projects(
     Ok(Json(ProjectsResponse { projects }))
 }
 
+/// Return the hidden "No Project" scratch space when it exists.
+pub(crate) async fn get_no_project(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Project>, ApiError> {
+    state
+        .storage
+        .get_no_project_space()
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("the No Project space has not been created"))
+}
+
+/// Ensure the hidden "No Project" scratch space and return it.
+///
+/// The canonical home directory becomes the hidden root when no project already owns it, and a
+/// `Braid Scratch` directory beside it otherwise. A host whose platform reports no home directory
+/// answers an actionable invalid-state error instead of guessing a location.
+pub(crate) async fn create_no_project(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Project>, ApiError> {
+    let home = braid_core::storage::default_home_directory().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidState,
+            "this host reports no home directory; register a project instead of using the No \
+             Project space",
+        )
+    })?;
+    let scratch = home.join("Braid Scratch");
+    let project = state
+        .storage
+        .ensure_no_project_space(&home, &scratch)
+        .await?;
+    Ok(Json(project))
+}
+
 /// Register a project, defaulting its branch to `main` when none was supplied.
 ///
 /// The root must be a directory the directory browser could reach: absolute, free of `..`, and
@@ -146,19 +182,16 @@ pub(crate) async fn update_project(
 /// List the threads of one project.
 ///
 /// An absent identifier that could name a stored project is reported as not found, so a mistyped
-/// or stale identifier is distinguishable from a project that simply has no threads yet. A path
-/// segment outside the identifier alphabet cannot be a project identifier, so it addresses nothing
-/// and is answered with an empty listing.
+/// or stale identifier is distinguishable from a project that simply has no threads yet. The
+/// existence check reads the project directly, so the hidden "No Project" space answers with its
+/// own (possibly empty) thread list instead of a `404`. A path segment outside the identifier
+/// alphabet cannot be a project identifier, so it addresses nothing and is answered with an empty
+/// listing.
 pub(crate) async fn list_threads(
     State(state): State<Arc<ServerState>>,
     Path(project_id): Path<String>,
 ) -> Result<Json<ThreadsResponse>, ApiError> {
-    let known = state
-        .storage
-        .list_projects()
-        .await?
-        .iter()
-        .any(|project| project.project_id == project_id);
+    let known = state.storage.get_project(&project_id).await?.is_some();
     if !known && is_project_identifier(&project_id) {
         return Err(ApiError::not_found("project not found"));
     }
@@ -186,6 +219,17 @@ pub(crate) async fn list_recent_threads(
         }
     };
     let threads = state.storage.list_recent_threads(limit).await?;
+    Ok(Json(ThreadsResponse { threads }))
+}
+
+/// List every archived thread across each project, newest archived first.
+///
+/// Archiving is an explicit separate listing: the ordinary project and recent-thread listings never
+/// return an archived row, so this route is the only way to discover one.
+pub(crate) async fn list_archived_threads(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<ThreadsResponse>, ApiError> {
+    let threads = state.storage.list_archived_threads().await?;
     Ok(Json(ThreadsResponse { threads }))
 }
 

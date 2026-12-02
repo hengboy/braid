@@ -458,6 +458,8 @@ impl GlobalSubscription {
                 | ServerEvent::AuthRequired { .. }
                 | ServerEvent::ThreadUpdated { .. }
                 | ServerEvent::ThreadRenamed { .. }
+                | ServerEvent::ThreadDeleted { .. }
+                | ServerEvent::ProjectDeleted { .. }
                 | ServerEvent::PullRequestsUpdated { .. }
                 | ServerEvent::RemoteHostsUpdated { .. }
         )

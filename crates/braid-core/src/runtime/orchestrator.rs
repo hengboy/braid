@@ -29,7 +29,7 @@ use braid_protocol::rpc::{
     ThreadCreateParams, ThreadSubscribeResult,
 };
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
+use sqlx::{AssertSqlSafe, Row, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::blob_store::BlobStore;
@@ -676,6 +676,17 @@ impl Actor {
             Command::MessageSubmit(params) => self.prepare_handoff(params).await?,
             _ => None,
         };
+        // Deleting a thread releases its provider session before the row disappears, and the close
+        // happens outside the write transaction so a slow provider shutdown never holds the writer.
+        if let Command::ThreadDelete { thread_id } = &envelope.command {
+            self.close_thread_session_for_delete(thread_id).await;
+        }
+        // Deleting a project closes every project thread's provider session before its rows are
+        // removed. The same read-only pre-checks the transaction repeats guard this side effect, so
+        // a rejected delete never tears down a session it would have kept.
+        if let Command::ProjectDelete { project_id } = &envelope.command {
+            self.close_project_sessions_for_delete(project_id).await;
+        }
         let mut transaction = self.storage.write_pool().begin().await?;
         let mut responded_approval: Option<String> = None;
         let mut outcome = match envelope.command {
@@ -732,6 +743,22 @@ impl Actor {
             | Command::Unknown => not_handled_by_runtime(),
             Command::ThreadRename { thread_id, title } => {
                 self.plan_thread_rename(&mut transaction, &thread_id, title, now)
+                    .await?
+            }
+            Command::ThreadArchive { thread_id } => {
+                self.plan_thread_archive(&mut transaction, &thread_id, now)
+                    .await?
+            }
+            Command::ThreadUnarchive { thread_id } => {
+                self.plan_thread_unarchive(&mut transaction, &thread_id, now)
+                    .await?
+            }
+            Command::ThreadDelete { thread_id } => {
+                self.plan_thread_delete(&mut transaction, &thread_id)
+                    .await?
+            }
+            Command::ProjectDelete { project_id } => {
+                self.plan_project_delete(&mut transaction, &project_id, now)
                     .await?
             }
             Command::QueuedTurnEdit {
@@ -1061,7 +1088,384 @@ impl Actor {
         Ok(outcome)
     }
 
-    /// Persist a derived title as the thread projection, commit one update event and publish it.
+    /// Stamp a thread archived and commit its refreshed projection.
+    ///
+    /// A thread with a queued, preparing, running or approval-waiting turn is rejected without any
+    /// mutation: archiving a live conversation would hide it from the listings that drive it.
+    async fn plan_thread_archive(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        if thread_has_active_turns(transaction, thread_id).await? {
+            return Ok(thread_lifecycle_busy(thread_id, "archived"));
+        }
+        sqlx::query("UPDATE proj_threads SET archived_at = ?, updated_at = ? WHERE thread_id = ?")
+            .bind(now)
+            .bind(now)
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+        thread.archived_at = Some(now);
+        thread.updated_at = now;
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread.clone(),
+            },
+        ));
+        outcome.data = serde_json::to_value(&thread)?;
+        Ok(outcome)
+    }
+
+    /// Clear a thread's archive marker and commit its refreshed projection.
+    async fn plan_thread_unarchive(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        if thread_has_active_turns(transaction, thread_id).await? {
+            return Ok(thread_lifecycle_busy(thread_id, "unarchived"));
+        }
+        sqlx::query(
+            "UPDATE proj_threads SET archived_at = NULL, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        thread.archived_at = None;
+        thread.updated_at = now;
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread.clone(),
+            },
+        ));
+        outcome.data = serde_json::to_value(&thread)?;
+        Ok(outcome)
+    }
+
+    /// Remove a thread and every row that belongs to it, committing one deletion event.
+    ///
+    /// Turns (queued ones included), approvals, checkpoints and pull-request rows go first, then
+    /// the thread row. Project, workspace and filesystem state stay untouched. The provider session
+    /// was already closed before this transaction opened.
+    async fn plan_thread_delete(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+    ) -> Result<Outcome, CoreError> {
+        if load_thread(transaction, thread_id).await?.is_none() {
+            return Ok(thread_not_found(thread_id));
+        }
+        if thread_has_active_turns(transaction, thread_id).await? {
+            return Ok(thread_lifecycle_busy(thread_id, "deleted"));
+        }
+        for statement in [
+            "DELETE FROM proj_approvals WHERE thread_id = ?",
+            "DELETE FROM proj_turns WHERE thread_id = ?",
+            "DELETE FROM checkpoints WHERE thread_id = ?",
+            "DELETE FROM proj_pull_requests WHERE thread_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(thread_id)
+                .execute(&mut **transaction)
+                .await?;
+        }
+        sqlx::query("DELETE FROM proj_threads WHERE thread_id = ?")
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+        let mut outcome = Outcome::accepted(thread_id);
+        outcome.events.push((
+            "thread_deleted",
+            ServerEvent::ThreadDeleted {
+                thread_id: thread_id.to_owned(),
+            },
+        ));
+        outcome.data = json!({ "thread_id": thread_id });
+        Ok(outcome)
+    }
+
+    /// Close the provider session of a thread that is about to be deleted.
+    ///
+    /// Best-effort: the delete transaction decides whether the command is accepted, so a failure or
+    /// a busy thread here must not become a command error. A thread with an active or queued turn is
+    /// skipped so its delete rejection leaves a usable session behind.
+    async fn close_thread_session_for_delete(&self, thread_id: &str) {
+        let Ok(Some(thread)) = self.storage.get_thread(thread_id).await else {
+            return;
+        };
+        let Some(session_id) = thread.provider_session_id.clone() else {
+            return;
+        };
+        let busy = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM proj_turns WHERE thread_id = ? \
+             AND status IN ('preparing', 'running', 'waiting_approval', 'queued')",
+        )
+        .bind(thread_id)
+        .fetch_one(self.storage.read_pool())
+        .await;
+        if !matches!(busy, Ok(0)) {
+            return;
+        }
+        match self.providers.get(&thread.provider) {
+            Some(adapter) => {
+                if let Err(error) = adapter.close_session(&session_id).await {
+                    tracing::warn!(
+                        provider = %thread.provider,
+                        %session_id,
+                        %error,
+                        "closing the deleted thread's provider session failed"
+                    );
+                }
+            }
+            None => tracing::warn!(
+                provider = %thread.provider,
+                %session_id,
+                "no adapter registered to close the deleted thread's provider session"
+            ),
+        }
+    }
+
+    /// Close the provider sessions of a project that is about to be deleted.
+    ///
+    /// Best-effort and guarded: a hidden project, a project with an active turn or a project with a
+    /// running terminal session keeps its sessions, because the delete transaction will reject the
+    /// command with no mutation. The checks mirror the ones the transaction repeats.
+    async fn close_project_sessions_for_delete(&self, project_id: &str) {
+        let hidden =
+            sqlx::query_scalar::<_, i64>("SELECT hidden FROM proj_projects WHERE project_id = ?")
+                .bind(project_id)
+                .fetch_optional(self.storage.read_pool())
+                .await;
+        if !matches!(hidden, Ok(Some(0))) {
+            return;
+        }
+        let busy = project_has_active_turns_read(self.storage.read_pool(), project_id).await;
+        if !matches!(busy, Ok(false)) {
+            return;
+        }
+        let workspaces = sqlx::query_scalar::<_, String>(
+            "SELECT workspace_id FROM proj_workspaces WHERE project_id = ? \
+             ORDER BY created_at, workspace_id",
+        )
+        .bind(project_id)
+        .fetch_all(self.storage.read_pool())
+        .await;
+        let Ok(workspaces) = workspaces else {
+            return;
+        };
+        for workspace_id in &workspaces {
+            if !matches!(
+                self.ports.quick_action.has_running_pty(workspace_id).await,
+                Ok(false)
+            ) {
+                return;
+            }
+        }
+        let rows = sqlx::query(
+            "SELECT provider, provider_session_id FROM proj_threads WHERE project_id = ?",
+        )
+        .bind(project_id)
+        .fetch_all(self.storage.read_pool())
+        .await;
+        let Ok(rows) = rows else {
+            return;
+        };
+        for row in rows {
+            let provider: String = match row.try_get("provider") {
+                Ok(provider) => provider,
+                Err(_) => continue,
+            };
+            let session_id: Option<String> = match row.try_get("provider_session_id") {
+                Ok(session_id) => session_id,
+                Err(_) => continue,
+            };
+            let Some(session_id) = session_id else {
+                continue;
+            };
+            match self.providers.get(&provider) {
+                Some(adapter) => {
+                    if let Err(error) = adapter.close_session(&session_id).await {
+                        tracing::warn!(
+                            %provider,
+                            %session_id,
+                            %error,
+                            "closing a deleted project thread's provider session failed"
+                        );
+                    }
+                }
+                None => tracing::warn!(
+                    %provider,
+                    %session_id,
+                    "no adapter registered to close a deleted project thread's session"
+                ),
+            }
+        }
+    }
+
+    /// Remove a project and every row that belongs to it, committing one deletion summary event.
+    ///
+    /// The hidden scratch project, a project with an active turn and a project whose workspace has a
+    /// running terminal session are rejected with no mutation. On success the pending Quick Action
+    /// approvals are cancelled in the same transaction, child rows are removed before their
+    /// parents, and the project deletion is published with the cancellation summaries. Provider
+    /// sessions and on-disk state were already handled outside the transaction. The committed
+    /// `project_deleted` event is anchored on the project's most recently updated thread stream and
+    /// falls back to the project id as the stream when the project has no threads, so a project
+    /// without threads still publishes a summary event that global subscribers select by kind.
+    async fn plan_project_delete(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let hidden =
+            sqlx::query_scalar::<_, i64>("SELECT hidden FROM proj_projects WHERE project_id = ?")
+                .bind(project_id)
+                .fetch_optional(&mut **transaction)
+                .await?;
+        let Some(hidden) = hidden else {
+            return Ok(Outcome::rejected_with(
+                project_id,
+                ErrorCode::NotFound,
+                format!("project `{project_id}` does not exist"),
+            ));
+        };
+        if hidden != 0 {
+            return Ok(Outcome::rejected_with(
+                project_id,
+                ErrorCode::InvalidState,
+                "the hidden project cannot be deleted",
+            ));
+        }
+        if project_has_active_turns(transaction, project_id).await? {
+            return Ok(Outcome::rejected_with(
+                project_id,
+                ErrorCode::InvalidState,
+                "a project with an active turn cannot be deleted",
+            ));
+        }
+        let workspace_ids = sqlx::query_scalar::<_, String>(
+            "SELECT workspace_id FROM proj_workspaces WHERE project_id = ? \
+             ORDER BY created_at, workspace_id",
+        )
+        .bind(project_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+        for workspace_id in &workspace_ids {
+            match self.ports.quick_action.has_running_pty(workspace_id).await {
+                Ok(true) => {
+                    return Ok(Outcome::rejected_with(
+                        project_id,
+                        ErrorCode::InvalidState,
+                        "a project with a running terminal session cannot be deleted",
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    return Ok(Outcome::rejected_with(
+                        project_id,
+                        error.code,
+                        error.message,
+                    ));
+                }
+            }
+        }
+
+        let mut cancelled = Vec::new();
+        for workspace_id in &workspace_ids {
+            let sql = format!(
+                "SELECT {ACTION_APPROVAL_COLUMNS} FROM proj_action_approvals \
+                 WHERE workspace_id = ? AND status = 'pending' ORDER BY created_at, approval_id"
+            );
+            let rows = sqlx::query(AssertSqlSafe(sql))
+                .bind(workspace_id)
+                .fetch_all(&mut **transaction)
+                .await?;
+            for row in &rows {
+                let mut approval = action_approval_from_row(row)?;
+                sqlx::query(
+                    "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
+                     WHERE approval_id = ? AND status = 'pending'",
+                )
+                .bind(now)
+                .bind(&approval.approval_id)
+                .execute(&mut **transaction)
+                .await?;
+                approval.status = braid_protocol::domain::ActionApprovalStatus::Cancelled;
+                approval.resolved_at = Some(now);
+                cancelled.push((
+                    approval.workspace_id.clone(),
+                    action_approval_to_wire(&approval)?,
+                ));
+            }
+        }
+
+        let stream_thread_id = sqlx::query_scalar::<_, String>(
+            "SELECT thread_id FROM proj_threads WHERE project_id = ? \
+             ORDER BY updated_at DESC, thread_id LIMIT 1",
+        )
+        .bind(project_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+
+        for statement in [
+            "DELETE FROM proj_approvals WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM checkpoints WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_pull_requests WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM attachments WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_turns WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_action_approvals WHERE project_id = ?",
+            "DELETE FROM proj_threads WHERE project_id = ?",
+            "DELETE FROM proj_workspaces WHERE project_id = ?",
+            "DELETE FROM proj_projects WHERE project_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(project_id)
+                .execute(&mut **transaction)
+                .await?;
+        }
+
+        let mut outcome =
+            Outcome::accepted(stream_thread_id.unwrap_or_else(|| project_id.to_owned()));
+        outcome.events.push((
+            "project_deleted",
+            ServerEvent::ProjectDeleted {
+                project_id: project_id.to_owned(),
+            },
+        ));
+        for (workspace_id, approval) in cancelled {
+            outcome.events.push((
+                "action_approval_resolved",
+                ServerEvent::ActionApprovalResolved {
+                    approval,
+                    workspace_id,
+                    pty_session_id: None,
+                },
+            ));
+        }
+        outcome.data = json!({ "project_id": project_id });
+        Ok(outcome)
+    }
+
     ///
     /// The reply is sent by the caller only after this returns, so a title change reaches the event
     /// stream before the effect that produced it is marked done. An automatic rename leaves a
@@ -1331,7 +1735,7 @@ impl Actor {
         now: i64,
     ) -> Result<Outcome, CoreError> {
         let project = sqlx::query(
-            "SELECT root_path, default_branch, auto_worktree FROM proj_projects \
+            "SELECT root_path, default_branch, auto_worktree, hidden FROM proj_projects \
              WHERE project_id = ?",
         )
         .bind(&params.project_id)
@@ -1346,6 +1750,7 @@ impl Actor {
         let project_root: String = project.try_get("root_path")?;
         let default_branch: String = project.try_get("default_branch")?;
         let auto_worktree: i64 = project.try_get("auto_worktree")?;
+        let hidden: i64 = project.try_get("hidden")?;
         let main_workspace = main_workspace_id(transaction, &params.project_id)
             .await?
             .ok_or_else(|| CoreError::InvalidState("project has no main workspace".to_owned()))?;
@@ -1354,7 +1759,7 @@ impl Actor {
         // worktree request then fails closed instead of silently creating the thread on `main`.
         let root_usable = Path::new(&project_root).is_dir();
         let requested = params.workspace_mode.unwrap_or(WorkspaceMode::Auto);
-        let use_worktree = match requested {
+        let requested_worktree = match requested {
             WorkspaceMode::Main => false,
             WorkspaceMode::Worktree => {
                 if !root_usable {
@@ -1371,6 +1776,9 @@ impl Actor {
             }
             WorkspaceMode::Auto | WorkspaceMode::Unknown => root_usable && auto_worktree != 0,
         };
+        // The hidden space always binds its single main workspace: its root is a shared scratch
+        // directory, so an explicit worktree request never forks or fails a checkout there.
+        let use_worktree = requested_worktree && hidden == 0;
 
         let thread_id = uuid::Uuid::now_v7().to_string();
         let mut created_workspace: Option<Workspace> = None;
@@ -1443,6 +1851,7 @@ impl Actor {
             queue_held: false,
             last_event_seq: 0,
             updated_at: now,
+            archived_at: None,
         };
         insert_thread(transaction, &thread).await?;
 
@@ -4536,32 +4945,44 @@ impl Actor {
         if claimed.rows_affected() == 0 {
             return Ok(());
         }
-        // One deduped snapshot per completed turn. The checkpoint id is fixed here so a retried
-        // outbox pass reuses the same reference instead of leaving an orphan behind.
-        self.outbox
-            .enqueue_in_tx(
-                &mut transaction,
-                "create_checkpoint",
-                Some(&turn_id),
-                json!({
-                    "thread_id": &thread_id,
-                    "turn_id": &turn_id,
-                    "checkpoint_id": uuid::Uuid::now_v7().to_string(),
-                }),
-                3,
-            )
-            .await?;
-        // The stack above the thread's branch may have changed while the turn ran, so the same
-        // transaction schedules a read-only refresh that can never fail the completed turn.
-        self.outbox
-            .enqueue_in_tx(
-                &mut transaction,
-                "sync_pr",
-                Some(&format!("thread:{thread_id}")),
-                json!({ "thread_id": &thread_id }),
-                PR_SYNC_RETRIES,
-            )
-            .await?;
+        // A hidden-space turn runs in the shared scratch root rather than a Git checkout, so it
+        // captures no checkpoint and refreshes no pull-request stack.
+        let hidden_project: i64 = sqlx::query_scalar(
+            "SELECT p.hidden FROM proj_threads t \
+             JOIN proj_projects p ON p.project_id = t.project_id WHERE t.thread_id = ?",
+        )
+        .bind(&thread_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .unwrap_or(0);
+        if hidden_project == 0 {
+            // One deduped snapshot per completed turn. The checkpoint id is fixed here so a retried
+            // outbox pass reuses the same reference instead of leaving an orphan behind.
+            self.outbox
+                .enqueue_in_tx(
+                    &mut transaction,
+                    "create_checkpoint",
+                    Some(&turn_id),
+                    json!({
+                        "thread_id": &thread_id,
+                        "turn_id": &turn_id,
+                        "checkpoint_id": uuid::Uuid::now_v7().to_string(),
+                    }),
+                    3,
+                )
+                .await?;
+            // The stack above the thread's branch may have changed while the turn ran, so the same
+            // transaction schedules a read-only refresh that can never fail the completed turn.
+            self.outbox
+                .enqueue_in_tx(
+                    &mut transaction,
+                    "sync_pr",
+                    Some(&format!("thread:{thread_id}")),
+                    json!({ "thread_id": &thread_id }),
+                    PR_SYNC_RETRIES,
+                )
+                .await?;
+        }
         let completed = Storage::update_turn_outputs_in_tx(
             &mut transaction,
             &turn_id,
@@ -5322,6 +5743,27 @@ fn setup_warning_activity(thread: &Thread, warning: &TrustWarning, now: i64) -> 
     }
 }
 
+/// Rejection for a lifecycle command that addresses a thread this host does not know.
+fn thread_not_found(thread_id: &str) -> Outcome {
+    Outcome::rejected_with(
+        thread_id,
+        ErrorCode::NotFound,
+        format!("thread `{thread_id}` does not exist"),
+    )
+}
+
+/// Rejection for a lifecycle command whose thread still owns a turn.
+fn thread_lifecycle_busy(thread_id: &str, action: &str) -> Outcome {
+    Outcome::rejected_with(
+        thread_id,
+        ErrorCode::InvalidState,
+        format!(
+            "a thread with an active or queued turn cannot be {action}; cancel or finish the \
+             turn first"
+        ),
+    )
+}
+
 /// Rejection returned by a command this runtime build does not execute.
 fn not_handled_by_runtime() -> Outcome {
     Outcome {
@@ -5546,6 +5988,38 @@ async fn thread_has_active_turns(
     )
     .bind(thread_id)
     .fetch_one(&mut **transaction)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Whether any thread of one project still owns a turn that is active or waiting to run.
+///
+/// A queued turn is pending project work, so it blocks the delete together with the in-flight states.
+async fn project_has_active_turns(
+    transaction: &mut Transaction<'_, Sqlite>,
+    project_id: &str,
+) -> Result<bool, CoreError> {
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM proj_turns t JOIN proj_threads th ON t.thread_id = th.thread_id \
+         WHERE th.project_id = ? AND t.status IN ('queued', 'preparing', 'running', 'waiting_approval')",
+    )
+    .bind(project_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Read-pool variant of [`project_has_active_turns`] for the pre-transaction session cleanup.
+async fn project_has_active_turns_read(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<bool, CoreError> {
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM proj_turns t JOIN proj_threads th ON t.thread_id = th.thread_id \
+         WHERE th.project_id = ? AND t.status IN ('queued', 'preparing', 'running', 'waiting_approval')",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
     .await?;
     Ok(count > 0)
 }

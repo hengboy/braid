@@ -71,6 +71,8 @@ export interface Platform {
   getLocalHostEndpoint(): Promise<LocalHostEndpoint>;
   pickDirectory(): Promise<string | null>;
   openInExternalEditor(path: string): Promise<void>;
+  /** Shows a path in the operating system's file manager. */
+  revealInFileManager(path: string): Promise<void>;
   windowControl(action: WindowControlAction): Promise<void>;
   updateTrayBadge(count: number | null): Promise<void>;
   /** Replaces the tray status menu content with the supplied model. */

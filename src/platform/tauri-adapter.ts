@@ -32,6 +32,8 @@ export function createTauriAdapter(): Platform {
     pickDirectory: () => invoke<string | null>("pick_directory"),
     openInExternalEditor: (path) =>
       invoke<void>("open_in_external_editor", { path }),
+    revealInFileManager: (path) =>
+      invoke<void>("reveal_in_file_manager", { path }),
     windowControl: (action) => invoke<void>("window_control", { action }),
     updateTrayBadge: (count) => invoke<void>("update_tray_badge", { count }),
     updateTrayMenu: (model) => invoke<void>("update_tray_menu", { model }),

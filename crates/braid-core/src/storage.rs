@@ -37,7 +37,7 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, stat
 /// Selected columns of a persisted thread, in the order [`thread_from_row`] reads them.
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
      provider, provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
-     queue_held, last_event_seq, updated_at";
+     queue_held, last_event_seq, updated_at, archived_at";
 
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
@@ -108,6 +108,21 @@ pub fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".braid")
 }
+
+/// Default home directory of the current user, when the platform reports one.
+pub fn default_home_directory() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+/// Identifier of the hidden "No Project" scratch space.
+///
+/// The value is a fixed URL-safe token that is never the shape of a UUIDv7 project identifier, so
+/// it can never collide with a registered project. The hidden space owns its own threads without
+/// appearing in the visible project listing.
+pub const NO_PROJECT_ID: &str = "no-project";
+
+/// Display name of the hidden "No Project" scratch space.
+const NO_PROJECT_NAME: &str = "No Project";
 
 /// Outcome of a background maintenance pass.
 #[derive(Debug, Clone)]
@@ -445,6 +460,146 @@ impl Storage {
         Ok(project)
     }
 
+    /// Ensure the hidden "No Project" scratch space exists and return it.
+    ///
+    /// The canonical `home` directory becomes the hidden root when it resolves to a directory that
+    /// no registered project already owns; otherwise `scratch` is created recursively and becomes
+    /// the root. A `home` that is not a directory, or a pair of roots that are both already
+    /// registered, fails closed with [`CoreError::InvalidState`] before anything is written.
+    ///
+    /// The space is idempotent: an existing hidden project is returned unchanged, and the root
+    /// conflict is re-checked inside the write transaction so two concurrent ensures cannot both
+    /// insert one.
+    pub async fn ensure_no_project_space(
+        &self,
+        home: &Path,
+        scratch: &Path,
+    ) -> Result<Project, CoreError> {
+        if let Some(existing) = self.get_no_project_space().await? {
+            return Ok(existing);
+        }
+
+        let registered = self.registered_project_roots().await?;
+        let root = match home.canonicalize() {
+            Ok(canonical) if canonical.is_dir() && !root_is_registered(&registered, &canonical) => {
+                canonical
+            }
+            Ok(canonical) if !canonical.is_dir() => {
+                return Err(CoreError::InvalidState(format!(
+                    "the {NO_PROJECT_NAME} space needs an existing directory, but {} is not one",
+                    home.display()
+                )));
+            }
+            Ok(_) => {
+                std::fs::create_dir_all(scratch)?;
+                let canonical = scratch.canonicalize()?;
+                if root_is_registered(&registered, &canonical) {
+                    return Err(CoreError::InvalidState(format!(
+                        "no directory is free for the {NO_PROJECT_NAME} space: {} and {} are \
+                         already registered projects",
+                        home.display(),
+                        scratch.display()
+                    )));
+                }
+                canonical
+            }
+            Err(_) => {
+                return Err(CoreError::InvalidState(format!(
+                    "the {NO_PROJECT_NAME} space needs an existing directory, but {} is not one",
+                    home.display()
+                )));
+            }
+        };
+
+        let root_path = root.to_string_lossy().to_string();
+        let timestamp = crate::now_ms();
+        let project = Project {
+            project_id: NO_PROJECT_ID.to_string(),
+            name: NO_PROJECT_NAME.to_string(),
+            root_path: root_path.clone(),
+            default_branch: "main".to_string(),
+            created_at: timestamp,
+            updated_at: timestamp,
+            auto_worktree: Some(false),
+        };
+
+        let mut transaction = self.write_pool.begin().await?;
+        // Both the hidden row and the root conflict are re-read here so two concurrent ensures
+        // cannot both pass the pre-check above.
+        if let Some(existing) = no_project_in_tx(&mut transaction).await? {
+            return Ok(existing);
+        }
+        let stored_roots: Vec<String> = sqlx::query_scalar("SELECT root_path FROM proj_projects")
+            .fetch_all(&mut *transaction)
+            .await?;
+        if root_is_registered(&stored_roots, &root) {
+            return Err(CoreError::InvalidState(format!(
+                "a project is already registered at {root_path}"
+            )));
+        }
+        sqlx::query(
+            "INSERT INTO proj_projects \
+             (project_id, name, root_path, default_branch, created_at, updated_at, auto_worktree, \
+              hidden) VALUES (?, ?, ?, ?, ?, ?, 0, 1)",
+        )
+        .bind(&project.project_id)
+        .bind(&project.name)
+        .bind(&project.root_path)
+        .bind(&project.default_branch)
+        .bind(project.created_at)
+        .bind(project.updated_at)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO proj_workspaces \
+             (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, \
+              updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(&project.project_id)
+        .bind(WorkspaceKind::Main.as_str())
+        .bind(WorkspaceStatus::Active.as_str())
+        .bind(&project.default_branch)
+        .bind(&project.root_path)
+        .bind(timestamp)
+        .bind(timestamp)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+
+        Ok(project)
+    }
+
+    /// The hidden "No Project" scratch space, when it has been ensured.
+    pub async fn get_no_project_space(&self) -> Result<Option<Project>, CoreError> {
+        let sql = format!("SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE project_id = ?");
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(NO_PROJECT_ID))
+            .await?;
+        rows.first().map(project_from_row).transpose()
+    }
+
+    /// Whether a project is the hidden "No Project" scratch space.
+    pub async fn project_is_hidden(&self, project_id: &str) -> Result<bool, CoreError> {
+        let rows = self
+            .fetch_all_read(
+                sqlx::query("SELECT hidden FROM proj_projects WHERE project_id = ?")
+                    .bind(project_id),
+            )
+            .await?;
+        rows.first()
+            .map(|row| row.try_get::<i64, _>("hidden").map(|value| value != 0))
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(CoreError::from)
+    }
+
+    /// Root paths of every registered project, including the hidden space.
+    async fn registered_project_roots(&self) -> Result<Vec<String>, CoreError> {
+        self.read_string_column("SELECT root_path FROM proj_projects")
+            .await
+    }
+
     /// List the workspaces of a project ordered by creation.
     pub async fn list_workspaces(&self, project_id: &str) -> Result<Vec<Workspace>, CoreError> {
         let sql = format!(
@@ -615,9 +770,14 @@ impl Storage {
     }
 
     /// List every registered project ordered by creation, then by identifier.
+    ///
+    /// The hidden "No Project" scratch space is excluded; it stays directly readable through
+    /// [`Storage::get_project`] so existence checks and thread listings keep working.
     pub async fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
-        let sql =
-            format!("SELECT {PROJECT_COLUMNS} FROM proj_projects ORDER BY created_at, project_id");
+        let sql = format!(
+            "SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE hidden = 0 \
+             ORDER BY created_at, project_id"
+        );
         let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
         rows.iter().map(project_from_row).collect()
     }
@@ -632,10 +792,13 @@ impl Storage {
     }
 
     /// List the threads of a project, most recently updated first.
+    ///
+    /// Archived threads are an explicit separate listing, so an ordinary project listing never
+    /// returns them; [`Storage::get_thread`] still reads one directly.
     pub async fn list_threads(&self, project_id: &str) -> Result<Vec<Thread>, CoreError> {
         let sql = format!(
             "SELECT {THREAD_COLUMNS} FROM proj_threads WHERE project_id = ? \
-             ORDER BY updated_at DESC, thread_id"
+             AND archived_at IS NULL ORDER BY updated_at DESC, thread_id"
         );
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(project_id))
@@ -646,11 +809,12 @@ impl Storage {
     /// List the most recently updated threads across every project, newest first.
     ///
     /// The bound is caller-supplied and read exactly as given, so the route exposing this listing
-    /// owns the request limit. Ties fall back to the identifier to keep the order stable.
+    /// owns the request limit. Ties fall back to the identifier to keep the order stable. Archived
+    /// threads are excluded, matching the project listing.
     pub async fn list_recent_threads(&self, limit: i64) -> Result<Vec<Thread>, CoreError> {
         let sql = format!(
-            "SELECT {THREAD_COLUMNS} FROM proj_threads ORDER BY updated_at DESC, thread_id \
-             LIMIT ?"
+            "SELECT {THREAD_COLUMNS} FROM proj_threads WHERE archived_at IS NULL \
+             ORDER BY updated_at DESC, thread_id LIMIT ?"
         );
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(limit))
@@ -658,7 +822,136 @@ impl Storage {
         rows.iter().map(thread_from_row).collect()
     }
 
-    /// Thread identifiers bound to one workspace, in the same order as the durable thread list.
+    /// List every archived thread, most recently archived first.
+    pub async fn list_archived_threads(&self) -> Result<Vec<Thread>, CoreError> {
+        let sql = format!(
+            "SELECT {THREAD_COLUMNS} FROM proj_threads WHERE archived_at IS NOT NULL \
+             ORDER BY archived_at DESC, thread_id"
+        );
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
+        rows.iter().map(thread_from_row).collect()
+    }
+
+    /// Mark a thread archived and return its refreshed projection.
+    ///
+    /// Archiving stamps `archived_at` with the current time and refreshes `updated_at`, so the
+    /// archive listing sorts by when the operator archived it. Re-archiving keeps working and
+    /// simply reports the new stamp.
+    pub async fn archive_thread(&self, thread_id: &str) -> Result<Thread, CoreError> {
+        let now = crate::now_ms();
+        let affected = sqlx::query(
+            "UPDATE proj_threads SET archived_at = ?, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(thread_id)
+        .execute(&self.write_pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        self.get_thread(thread_id).await?.ok_or(CoreError::NotFound)
+    }
+
+    /// Clear a thread's archive marker and return its refreshed projection.
+    pub async fn unarchive_thread(&self, thread_id: &str) -> Result<Thread, CoreError> {
+        let now = crate::now_ms();
+        let affected = sqlx::query(
+            "UPDATE proj_threads SET archived_at = NULL, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(thread_id)
+        .execute(&self.write_pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        self.get_thread(thread_id).await?.ok_or(CoreError::NotFound)
+    }
+
+    /// Permanently remove a thread and every row that belongs to it.
+    ///
+    /// One transaction deletes the thread's turns (queued turns included), approvals, checkpoints
+    /// and pull-request rows before the thread row itself. Project, workspace and on-disk state are
+    /// never touched: deleting a conversation must not remove the checkout it ran in. Attachment
+    /// metadata rows are left in place with their thread reference intact; the ordinary
+    /// maintenance age-cutoff purge collects them once they are stale and no remaining user message
+    /// refers to them, after which ordinary blob maintenance drops any unreferenced blob file.
+    pub async fn delete_thread(&self, thread_id: &str) -> Result<(), CoreError> {
+        let mut transaction = self.write_pool.begin().await?;
+        for statement in [
+            "DELETE FROM proj_approvals WHERE thread_id = ?",
+            "DELETE FROM proj_turns WHERE thread_id = ?",
+            "DELETE FROM checkpoints WHERE thread_id = ?",
+            "DELETE FROM proj_pull_requests WHERE thread_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(thread_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        let affected = sqlx::query("DELETE FROM proj_threads WHERE thread_id = ?")
+            .bind(thread_id)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Permanently remove every Braid row of one project in a single transaction.
+    ///
+    /// Child rows are deleted before their parents: tool approvals, checkpoints, pull requests and
+    /// attachment metadata for the project's threads, then turns (queued ones included), threads,
+    /// Quick Action approvals, workspaces and finally the project row. Only this host's metadata is
+    /// removed; the project root, its worktrees, checkouts and blob files on disk stay untouched.
+    /// An unknown project is [`CoreError::NotFound`].
+    pub async fn delete_project(&self, project_id: &str) -> Result<(), CoreError> {
+        let mut transaction = self.write_pool.begin().await?;
+        for statement in [
+            "DELETE FROM proj_approvals WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM checkpoints WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_pull_requests WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM attachments WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_turns WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_action_approvals WHERE project_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(project_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        for statement in [
+            "DELETE FROM proj_threads WHERE project_id = ?",
+            "DELETE FROM proj_workspaces WHERE project_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(project_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        let affected = sqlx::query("DELETE FROM proj_projects WHERE project_id = ?")
+            .bind(project_id)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
     pub async fn list_thread_ids_by_workspace(
         &self,
         workspace_id: &str,
@@ -1553,6 +1846,7 @@ pub(crate) fn thread_from_row(row: &SqliteRow) -> Result<Thread, CoreError> {
         queue_held: row.try_get::<i64, _>("queue_held")? != 0,
         last_event_seq: row.try_get("last_event_seq")?,
         updated_at: row.try_get("updated_at")?,
+        archived_at: row.try_get("archived_at")?,
     })
 }
 
@@ -1567,6 +1861,30 @@ pub(crate) fn project_from_row(row: &SqliteRow) -> Result<Project, CoreError> {
         updated_at: row.try_get("updated_at")?,
         auto_worktree: Some(row.try_get::<i64, _>("auto_worktree")? != 0),
     })
+}
+
+/// Whether `candidate` is already one of the stored project roots.
+///
+/// A stored root is compared as written and, when it still resolves, by canonical form, so an
+/// alias reached through a symlink still conflicts with the directory itself.
+fn root_is_registered(stored_roots: &[String], candidate: &Path) -> bool {
+    stored_roots.iter().any(|stored| {
+        let stored_path = Path::new(stored);
+        stored_path == candidate
+            || std::fs::canonicalize(stored_path).is_ok_and(|path| path == candidate)
+    })
+}
+
+/// The hidden "No Project" row, read inside an open write transaction.
+async fn no_project_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> Result<Option<Project>, CoreError> {
+    let sql = format!("SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE project_id = ?");
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .bind(NO_PROJECT_ID)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    row.as_ref().map(project_from_row).transpose()
 }
 
 /// Decode a workspace projection row selected with [`WORKSPACE_COLUMNS`].

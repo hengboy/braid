@@ -6,7 +6,7 @@ use braid_core::blob_store::BlobStore;
 use braid_core::config::HostConfig;
 use braid_core::error::CoreError;
 use braid_core::host_identity::HostIdentity;
-use braid_core::storage::{Storage, StorageConfig};
+use braid_core::storage::{NO_PROJECT_ID, Storage, StorageConfig};
 use braid_protocol::domain::{
     InteractionMode, PermissionMode, ThreadStatus, ToolCallProgress, ToolCallStatus, TurnStatus,
     WorkspaceKind, WorkspaceStatus,
@@ -1088,8 +1088,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 4,
-        "all four additive migrations must be recorded once"
+        applied, 5,
+        "all five additive migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1101,9 +1101,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "1".to_string(),
             "2".to_string(),
             "3".to_string(),
-            "4".to_string()
+            "4".to_string(),
+            "5".to_string()
         ],
-        "all four additive migrations must be recorded once"
+        "all five additive migrations must be recorded once"
     );
 
     let decoded = second
@@ -1533,8 +1534,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        4,
-        "all four additive migrations must be recorded"
+        5,
+        "all five additive migrations must be recorded"
     );
 }
 
@@ -2807,5 +2808,590 @@ async fn list_recent_threads_orders_across_projects_and_respects_limit() {
         all.iter().map(|t| t.thread_id.as_str()).collect::<Vec<_>>(),
         vec!["t-b2", "t-a2", "t-c1", "t-b1", "t-a1"],
         "a larger limit returns every row in the same newest-first order"
+    );
+}
+
+// Hidden "No Project" space: additive migration columns.
+#[tokio::test]
+async fn migration_adds_defaulted_hidden_project_and_nullable_archived_thread_columns() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+
+    let project_columns = columns_of(&storage, "proj_projects").await;
+    assert!(
+        project_columns.iter().any(|name| name == "hidden"),
+        "proj_projects must expose a hidden column"
+    );
+    let thread_columns = columns_of(&storage, "proj_threads").await;
+    assert!(
+        thread_columns.iter().any(|name| name == "archived_at"),
+        "proj_threads must expose an archived_at column"
+    );
+
+    // The new column is defaulted: an ordinary registration stays visible.
+    let visible = storage
+        .create_project("Visible", "/tmp/braid-visible", "main")
+        .await
+        .expect("ordinary project");
+    let hidden = storage
+        .read_scalar_i64(&format!(
+            "SELECT hidden FROM proj_projects WHERE project_id = {}",
+            sql_text(&visible.project_id)
+        ))
+        .await
+        .expect("default hidden flag");
+    assert_eq!(hidden, 0, "an ordinary project must not be hidden");
+}
+
+#[tokio::test]
+async fn ensure_no_project_space_is_idempotent_and_stays_out_of_listings() {
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("existing home directory");
+    let scratch = root.path().join("no-project-scratch");
+    assert!(!scratch.exists(), "scratch path must start absent");
+    let storage = open_storage(&root.path().join("db")).await;
+
+    assert!(
+        storage
+            .get_no_project_space()
+            .await
+            .expect("get before ensure")
+            .is_none(),
+        "no hidden space exists until it is ensured"
+    );
+
+    let first = storage
+        .ensure_no_project_space(&home, &scratch)
+        .await
+        .expect("first ensure");
+    assert_eq!(
+        first.project_id, NO_PROJECT_ID,
+        "the hidden id must be stable"
+    );
+    assert_eq!(first.name, "No Project");
+    let canonical_home = home.canonicalize().expect("canonical home");
+    assert_eq!(
+        first.root_path,
+        canonical_home.to_string_lossy(),
+        "the hidden root must be the canonical home when it is free"
+    );
+    let workspaces = storage
+        .list_workspaces(NO_PROJECT_ID)
+        .await
+        .expect("hidden workspaces");
+    assert_eq!(workspaces.len(), 1, "exactly one main workspace");
+    assert_eq!(workspaces[0].worktree_path, first.root_path);
+
+    let fetched = storage
+        .get_no_project_space()
+        .await
+        .expect("get after ensure")
+        .expect("hidden space exists");
+    assert_eq!(fetched.project_id, NO_PROJECT_ID);
+
+    let second = storage
+        .ensure_no_project_space(&home, &scratch)
+        .await
+        .expect("second ensure");
+    assert_eq!(second, first, "ensure must be idempotent");
+    let projects = storage.list_projects().await.expect("list projects");
+    assert!(
+        projects
+            .iter()
+            .all(|project| project.project_id != NO_PROJECT_ID),
+        "list_projects must exclude the hidden space"
+    );
+    assert_eq!(
+        storage
+            .get_project(NO_PROJECT_ID)
+            .await
+            .expect("get hidden project")
+            .expect("hidden project is directly readable")
+            .project_id,
+        NO_PROJECT_ID
+    );
+    assert!(
+        storage
+            .list_threads(NO_PROJECT_ID)
+            .await
+            .expect("hidden threads")
+            .is_empty(),
+        "a fresh hidden space has no threads"
+    );
+}
+
+#[tokio::test]
+async fn ensure_no_project_space_falls_back_to_a_created_scratch_root() {
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home directory");
+    let scratch = root.path().join("no-project-scratch");
+    let storage = open_storage(&root.path().join("db")).await;
+    storage
+        .create_project("Home", home.to_str().expect("utf8 home"), "main")
+        .await
+        .expect("register home as a normal project");
+
+    let space = storage
+        .ensure_no_project_space(&home, &scratch)
+        .await
+        .expect("fallback ensure");
+    assert_eq!(space.project_id, NO_PROJECT_ID);
+    assert!(
+        scratch.is_dir(),
+        "the scratch directory must be created by ensure"
+    );
+    assert_eq!(
+        space.root_path,
+        scratch
+            .canonicalize()
+            .expect("canonical scratch")
+            .to_string_lossy(),
+        "the hidden root must fall back to the scratch path"
+    );
+    let workspaces = storage
+        .list_workspaces(NO_PROJECT_ID)
+        .await
+        .expect("hidden workspaces");
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].worktree_path, space.root_path);
+}
+
+#[tokio::test]
+async fn ensure_no_project_space_rejects_taken_roots_and_a_non_directory_home() {
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("home directory");
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir_all(&scratch).expect("scratch directory");
+    let storage = open_storage(&root.path().join("db")).await;
+    storage
+        .create_project("Home", home.to_str().expect("utf8 home"), "main")
+        .await
+        .expect("register home");
+    storage
+        .create_project("Scratch", scratch.to_str().expect("utf8 scratch"), "main")
+        .await
+        .expect("register scratch");
+
+    let conflict = storage
+        .ensure_no_project_space(&home, &scratch)
+        .await
+        .expect_err("both candidate roots are already registered");
+    assert!(
+        matches!(&conflict, CoreError::InvalidState(_)),
+        "a root conflict must be InvalidState: {conflict}"
+    );
+    assert!(
+        storage
+            .get_no_project_space()
+            .await
+            .expect("get after failure")
+            .is_none(),
+        "a failed ensure must not leave a hidden project behind"
+    );
+
+    let file_home = root.path().join("home-file");
+    std::fs::write(&file_home, b"not a directory").expect("home file");
+    let error = storage
+        .ensure_no_project_space(&file_home, &scratch)
+        .await
+        .expect_err("home is not a directory");
+    assert!(
+        matches!(&error, CoreError::InvalidState(_)),
+        "a non-directory home must be InvalidState: {error}"
+    );
+}
+
+// Thread lifecycle: archive/unarchive/delete are new public storage APIs.
+#[tokio::test]
+async fn archive_and_unarchive_thread_update_archived_at_and_exclude_listings() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "p-archive", "Archive", base).await;
+    insert_workspace_row(&storage, "ws-archive", "p-archive", base).await;
+    insert_thread_row(
+        &storage,
+        "t-archive",
+        "p-archive",
+        "ws-archive",
+        "Archive me",
+        "idle",
+        base,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "t-plain",
+        "p-archive",
+        "ws-archive",
+        "Plain",
+        "idle",
+        base + 1,
+    )
+    .await;
+
+    let archived = storage
+        .archive_thread("t-archive")
+        .await
+        .expect("archive_thread must exist");
+    assert!(
+        archived.archived_at.is_some(),
+        "archive must set archived_at"
+    );
+    assert!(
+        archived.updated_at >= base,
+        "archive must refresh updated_at"
+    );
+
+    let project_ids: Vec<String> = storage
+        .list_threads("p-archive")
+        .await
+        .expect("list_threads")
+        .into_iter()
+        .map(|t| t.thread_id)
+        .collect();
+    assert_eq!(
+        project_ids,
+        vec!["t-plain".to_string()],
+        "list_threads must exclude archived threads"
+    );
+    let recent_ids: Vec<String> = storage
+        .list_recent_threads(20)
+        .await
+        .expect("list_recent_threads")
+        .into_iter()
+        .map(|t| t.thread_id)
+        .collect();
+    assert!(
+        !recent_ids.contains(&"t-archive".to_string()),
+        "list_recent_threads must exclude archived threads"
+    );
+    let archived_list = storage
+        .list_archived_threads()
+        .await
+        .expect("list_archived_threads");
+    assert_eq!(archived_list.len(), 1);
+    assert_eq!(archived_list[0].thread_id, "t-archive");
+    let direct = storage
+        .get_thread("t-archive")
+        .await
+        .expect("get_thread")
+        .expect("archived thread remains readable directly");
+    assert!(direct.archived_at.is_some());
+    assert_eq!(direct.thread_id, "t-archive");
+
+    let unarchived = storage
+        .unarchive_thread("t-archive")
+        .await
+        .expect("unarchive_thread must exist");
+    assert!(
+        unarchived.archived_at.is_none(),
+        "unarchive must clear archived_at"
+    );
+    let project_ids: Vec<String> = storage
+        .list_threads("p-archive")
+        .await
+        .expect("list_threads after unarchive")
+        .into_iter()
+        .map(|t| t.thread_id)
+        .collect();
+    assert!(
+        project_ids.contains(&"t-archive".to_string()),
+        "unarchived thread must reappear in list_threads"
+    );
+    assert!(
+        storage
+            .list_archived_threads()
+            .await
+            .expect("list_archived_threads")
+            .into_iter()
+            .all(|t| t.thread_id != "t-archive"),
+        "unarchived thread must leave the archive list"
+    );
+}
+
+#[tokio::test]
+async fn delete_thread_removes_thread_turns_queue_and_approvals_but_keeps_project_state() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let base = now_ms();
+    insert_project_row(&storage, "p-del", "Delete", base).await;
+    insert_workspace_row(&storage, "ws-del", "p-del", base).await;
+    insert_thread_row(&storage, "t-del", "p-del", "ws-del", "Delete", "idle", base).await;
+    insert_turn_row(&storage, "turn-del", "t-del", 0, "completed", base, None).await;
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at, queue_position) \
+             VALUES ({}, {}, 1, 'queued', 'codex', 'gpt-5', '{}', {base}, 1)",
+            sql_text("turn-q"), sql_text("t-del"), r#"{"text":"q","attachments":[]}"#
+        ))
+        .await
+        .expect("insert queued turn");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+             VALUES ({}, {}, {}, 'tool', 'pending', '{{}}', {base})",
+            sql_text("ap-del"), sql_text("t-del"), sql_text("turn-del")
+        ))
+        .await
+        .expect("insert approval");
+
+    storage
+        .delete_thread("t-del")
+        .await
+        .expect("delete_thread must exist");
+
+    assert!(
+        storage
+            .get_thread("t-del")
+            .await
+            .expect("get_thread")
+            .is_none(),
+        "deleted thread row must be gone"
+    );
+    assert!(
+        storage
+            .list_turns("t-del")
+            .await
+            .expect("list_turns")
+            .is_empty(),
+        "deleted thread turns must be gone"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64("SELECT COUNT(*) FROM proj_approvals WHERE thread_id = 't-del'")
+            .await
+            .expect("approval count"),
+        0,
+        "thread approvals must be removed"
+    );
+    assert!(
+        storage
+            .get_project("p-del")
+            .await
+            .expect("get_project")
+            .is_some(),
+        "project files/workspace ownership must remain untouched"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64("SELECT COUNT(*) FROM proj_workspaces WHERE project_id = 'p-del'")
+            .await
+            .expect("workspace count"),
+        1,
+        "workspace rows must remain untouched"
+    );
+}
+
+// REQ-009 / AC-016: deleting a project removes only Braid rows and never the checkout on disk.
+#[tokio::test]
+async fn delete_project_removes_only_braid_rows_and_preserves_project_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let root = dir.path().join("project-root");
+    std::fs::create_dir_all(&root).expect("project root");
+    let kept = root.join("keep.txt");
+    std::fs::write(&kept, "operator file\n").expect("write project file");
+    let root_text = root.to_string_lossy().into_owned();
+    let base = now_ms();
+
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_projects (project_id, name, root_path, default_branch, created_at, updated_at) \
+             VALUES ({}, {}, {}, 'main', {base}, {base})",
+            sql_text("p-delete"),
+            sql_text("Delete me"),
+            sql_text(&root_text)
+        ))
+        .await
+        .expect("insert project");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_workspaces (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, updated_at) \
+             VALUES ({}, {}, 'main', 'active', 'main', {}, {base}, {base})",
+            sql_text("ws-delete-main"),
+            sql_text("p-delete"),
+            sql_text(&root_text)
+        ))
+        .await
+        .expect("insert main workspace");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_workspaces (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, updated_at) \
+             VALUES ({}, {}, 'worktree', 'active', 'braid/work', {}, {base}, {base})",
+            sql_text("ws-delete-worktree"),
+            sql_text("p-delete"),
+            sql_text(&dir.path().join("worktree").to_string_lossy())
+        ))
+        .await
+        .expect("insert worktree workspace");
+    insert_thread_row(
+        &storage,
+        "t-delete-a",
+        "p-delete",
+        "ws-delete-main",
+        "Delete A",
+        "idle",
+        base,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "t-delete-b",
+        "p-delete",
+        "ws-delete-worktree",
+        "Delete B",
+        "idle",
+        base,
+    )
+    .await;
+    for (turn, status, queue) in [
+        ("turn-delete-done", "completed", "NULL"),
+        ("turn-delete-queued", "queued", "0"),
+    ] {
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_turns (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at, queue_position) \
+                 VALUES ({}, {}, 0, {}, 'codex', 'gpt-5', '{{}}', {base}, {queue})",
+                sql_text(turn),
+                sql_text("t-delete-a"),
+                sql_text(status)
+            ))
+            .await
+            .expect("insert turn");
+    }
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+             VALUES ({}, {}, {}, 'tool', 'pending', '{{}}', {base})",
+            sql_text("ap-delete"),
+            sql_text("t-delete-a"),
+            sql_text("turn-delete-done")
+        ))
+        .await
+        .expect("insert tool approval");
+    let action = ActionApprovalRecord {
+        approval_id: "action-delete".to_owned(),
+        project_id: "p-delete".to_owned(),
+        workspace_id: "ws-delete-main".to_owned(),
+        thread_id: Some("t-delete-a".to_owned()),
+        action_id: "fmt".to_owned(),
+        canonical_commands_json: "[]".to_owned(),
+        command_sha256: "a".repeat(64),
+        status: ActionApprovalStatus::Pending,
+        outcome: None,
+        created_at: base,
+        resolved_at: None,
+    };
+    storage
+        .insert_action_approval(&action)
+        .await
+        .expect("insert action approval");
+    seed_checkpoint(
+        &storage,
+        "cp-delete",
+        "t-delete-a",
+        "turn-delete-done",
+        "turn",
+        None,
+        base,
+    )
+    .await;
+    let sha = storage
+        .blob_store()
+        .put(b"delete-project attachment")
+        .await
+        .expect("put attachment blob");
+    storage
+        .insert_attachment(
+            "at-delete",
+            Some("t-delete-a"),
+            &sha,
+            "note.txt",
+            "text/plain",
+            25,
+            base,
+        )
+        .await
+        .expect("insert attachment");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_pull_requests (pr_id, thread_id, number, url, state, base_branch, head_branch, synced_at) \
+             VALUES ({}, {}, 1, {}, 'open', 'main', 'braid/work', {base})",
+            sql_text("pr-delete"),
+            sql_text("t-delete-a"),
+            sql_text("https://example.invalid/pr/1")
+        ))
+        .await
+        .expect("insert pull request");
+    insert_project_row(&storage, "p-keep", "Keep", base).await;
+    insert_workspace_row(&storage, "ws-keep", "p-keep", base).await;
+    insert_thread_row(
+        &storage, "t-keep", "p-keep", "ws-keep", "Keep", "idle", base,
+    )
+    .await;
+
+    storage
+        .delete_project("p-delete")
+        .await
+        .expect("delete_project must remove only the target project");
+
+    for (table, column, id) in [
+        ("proj_projects", "project_id", "p-delete"),
+        ("proj_workspaces", "project_id", "p-delete"),
+        ("proj_threads", "project_id", "p-delete"),
+        ("proj_approvals", "thread_id", "t-delete-a"),
+        ("proj_action_approvals", "project_id", "p-delete"),
+        ("checkpoints", "thread_id", "t-delete-a"),
+        ("attachments", "thread_id", "t-delete-a"),
+        ("proj_pull_requests", "thread_id", "t-delete-a"),
+    ] {
+        assert_eq!(
+            storage
+                .read_scalar_i64(&format!(
+                    "SELECT COUNT(*) FROM {table} WHERE {column} = {}",
+                    sql_text(id)
+                ))
+                .await
+                .expect("count deleted rows"),
+            0,
+            "{table} rows for {id} must be removed"
+        );
+    }
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM proj_turns WHERE thread_id IN ('t-delete-a','t-delete-b')"
+            )
+            .await
+            .expect("deleted project turn count"),
+        0,
+        "completed and queued turns must be removed"
+    );
+    assert_eq!(
+        storage
+            .get_project("p-keep")
+            .await
+            .expect("get kept project")
+            .map(|project| project.project_id),
+        Some("p-keep".to_owned()),
+        "another project must remain"
+    );
+    assert_eq!(
+        storage
+            .get_thread("t-keep")
+            .await
+            .expect("get kept thread")
+            .map(|thread| thread.thread_id),
+        Some("t-keep".to_owned()),
+        "another project's thread must remain"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&kept).expect("project file must survive"),
+        "operator file\n",
+        "deleting Braid rows must never delete files in the project root"
     );
 }

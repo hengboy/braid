@@ -225,6 +225,27 @@ export class HttpClient {
     return this.send<Project>("POST", "/api/projects", request);
   }
 
+  /**
+   * Reads the hidden "No Project" scratch space. A host that has not created it
+   * answers `404`, which this reports as `null` instead of an error; every other
+   * failure still rejects so an unavailable host is visible.
+   */
+  async getNoProject(): Promise<Project | null> {
+    try {
+      return await this.send<Project>("GET", "/api/no-project");
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** Ensures the hidden "No Project" scratch space and returns it. */
+  ensureNoProject(): Promise<Project> {
+    return this.send<Project>("POST", "/api/no-project");
+  }
+
   updateProject(
     projectId: string,
     request: UpdateProjectRequest,
@@ -349,6 +370,15 @@ export class HttpClient {
     const response = await this.send<{ threads: Thread[] }>(
       "GET",
       `/api/projects/${encodeURIComponent(projectId)}/threads`,
+    );
+    return response.threads;
+  }
+
+  /** Archived threads across every project, including the hidden scratch space. */
+  async listArchivedThreads(): Promise<Thread[]> {
+    const response = await this.send<{ threads: Thread[] }>(
+      "GET",
+      "/api/archived-threads",
     );
     return response.threads;
   }

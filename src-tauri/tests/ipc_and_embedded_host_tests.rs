@@ -1,7 +1,8 @@
 //! End-to-end checks for the desktop shell's embedded host, configuration and native helpers.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -262,6 +263,116 @@ fn editor_launch_spec_builds_shell_free_platform_command() {
             }
         }
     }
+}
+
+struct RevealFixture {
+    _root: tempfile::TempDir,
+    allowed_root: PathBuf,
+    data_dir: PathBuf,
+    project_file: PathBuf,
+}
+
+fn reveal_fixture() -> RevealFixture {
+    let root = tempfile::tempdir().expect("isolated allowed project root");
+    let data_dir = root.path().join("data");
+    let project = root.path().join("project");
+    fs::create_dir_all(&data_dir).expect("isolated data dir");
+    fs::create_dir_all(&project).expect("project directory");
+    let project_file = project.join("note.txt");
+    fs::write(&project_file, "hello\n").expect("project file");
+    RevealFixture {
+        allowed_root: fs::canonicalize(root.path()).expect("canonical allowed root"),
+        data_dir: fs::canonicalize(&data_dir).expect("canonical data dir"),
+        project_file: fs::canonicalize(&project_file).expect("canonical project file"),
+        _root: root,
+    }
+}
+
+#[test]
+fn reveal_in_file_manager_spec_rejects_unsafe_or_out_of_scope_paths() {
+    let fixture = reveal_fixture();
+    let roots = [fixture.allowed_root.clone()];
+    let outside = tempfile::tempdir().expect("path outside the allowed root");
+    let outside_file = outside.path().join("outside.txt");
+    fs::write(&outside_file, "outside\n").expect("outside file");
+    let outside_file = fs::canonicalize(outside_file).expect("canonical outside file");
+    let inside_data = fixture.data_dir.join("secret.txt");
+    fs::write(&inside_data, "secret\n").expect("data-dir file");
+    let inside_data = fs::canonicalize(&inside_data).expect("canonical data-dir file");
+    let missing = fixture.allowed_root.join("missing.txt");
+    let relative = PathBuf::from("relative/note.txt");
+
+    for path in [
+        missing.as_path(),
+        relative.as_path(),
+        outside_file.as_path(),
+        inside_data.as_path(),
+    ] {
+        let err = commands::reveal_in_file_manager_spec(
+            &path.to_string_lossy(),
+            &roots,
+            &fixture.data_dir,
+        )
+        .expect_err(&format!("path {} must be rejected", path.to_string_lossy()));
+        assert!(
+            !err.to_lowercase().contains("spawn"),
+            "rejection must happen before launch: {err}"
+        );
+    }
+
+    for path in [
+        "-flag",
+        "bad\u{0007}path",
+        "file:///tmp/note.txt",
+        "https://example.com",
+    ] {
+        let err = commands::reveal_in_file_manager_spec(path, &roots, &fixture.data_dir)
+            .expect_err(&format!("unsafe path {path:?} must be rejected"));
+        assert!(
+            !err.to_lowercase().contains("spawn"),
+            "rejection must happen before launch: {err}"
+        );
+    }
+}
+
+#[test]
+fn reveal_in_file_manager_spec_builds_shell_free_platform_command() {
+    let fixture = reveal_fixture();
+    let roots = [fixture.allowed_root.clone()];
+    let canonical = fixture.project_file.to_string_lossy().into_owned();
+    let (program, args) =
+        commands::reveal_in_file_manager_spec(&canonical, &roots, &fixture.data_dir)
+            .expect("canonical in-scope file must be revealable");
+    assert_ne!(program, "cmd", "reveal must never use cmd /C");
+    assert_eq!(
+        args.len(),
+        1,
+        "reveal passes exactly one validated path arg"
+    );
+    assert_eq!(args[0], canonical);
+    assert!(
+        !args[0].starts_with('-'),
+        "validated reveal path must not be an option"
+    );
+
+    #[cfg(target_os = "macos")]
+    assert_eq!(program, "open");
+
+    #[cfg(target_os = "windows")]
+    assert_eq!(program, "explorer");
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    assert_eq!(program, "xdg-open");
+}
+
+#[test]
+fn desktop_invoke_handler_registers_reveal_in_file_manager() {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let contents = fs::read_to_string(&lib).expect("read src-tauri/src/lib.rs");
+    assert!(
+        contents.contains("commands::reveal_in_file_manager"),
+        "src-tauri/src/lib.rs invoke handler must register reveal_in_file_manager"
+    );
 }
 
 // --- AC-012 boundary 1: absent config uses defaults and keeps HostKind::LocalEmbedded. ---

@@ -1,6 +1,7 @@
-import type {
-  FavoriteModelPreference,
-  FollowUpBehavior,
+import {
+  type FavoriteModelPreference,
+  type FollowUpBehavior,
+  NO_PROJECT_ID,
 } from "@braid/client-runtime";
 import type {
   AttachmentInfo,
@@ -26,6 +27,7 @@ import {
   Star,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -67,6 +69,10 @@ export type ComposerProps = {
   projects?: Project[];
   selectedProjectId?: string | null;
   onSelectProject?: (projectId: string) => void;
+  /** Selects the hidden "No Project" scratch space, ensuring it exists. */
+  onSelectNoProject?: () => void;
+  /** Opens the project registration flow (native picker or dialog). */
+  onNewProject?: () => void;
   /** Creates a thread for the selected project in the requested checkout mode. */
   onStartThread?: (mode: "auto" | "worktree" | "main") => void;
   /** Persisted favorite model pairs, complete rather than host-filtered. */
@@ -209,11 +215,17 @@ function useCompactViewport(): boolean {
   return compact;
 }
 
+// One fixed panel height keeps the cascade steady while the pointer crosses the
+// agent, model and effort columns; each column scrolls inside that height.
 const CASCADE_PANEL =
-  "absolute bottom-full left-0 z-30 mb-1.5 flex max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-border-strong bg-surface-raised shadow-2xl";
+  "absolute bottom-full left-0 z-30 mb-1.5 flex h-72 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-border-strong bg-surface-raised shadow-2xl";
 
 const CASCADE_HEADING =
-  "px-2 pt-1 pb-1.5 mb-1 border-b border-border text-[10px] font-semibold tracking-wider text-muted-foreground uppercase";
+  "shrink-0 px-2 pt-1 pb-1.5 mb-1 border-b border-border text-[10px] font-semibold tracking-wider text-muted-foreground uppercase";
+
+const CASCADE_COLUMN = "flex min-h-0 min-w-0 flex-col";
+
+const CASCADE_SCROLL = "min-h-0 flex-1 overflow-y-auto py-1";
 
 const CASCADE_OPTION =
   "flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-left text-xs text-foreground hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none";
@@ -251,6 +263,8 @@ export function Composer({
   selectedProjectId,
   onSelectProject,
   onStartThread,
+  onSelectNoProject,
+  onNewProject,
   favoriteModels = [],
   onToggleFavoriteModel,
 }: ComposerProps) {
@@ -357,8 +371,6 @@ export function Composer({
   }, [focusRequest]);
 
   const agents = agentGroups(thread, descriptor);
-  const selectedProvider =
-    agents.find((agent) => agent.id === providerId)?.label ?? providerId;
   const selectedModelLabel =
     agents
       .find((agent) => agent.id === providerId)
@@ -425,9 +437,12 @@ export function Composer({
   const hostInteractive = hostRows.length > 1 && Boolean(onSelectHost);
   const projectRows = projects ?? [];
   const projectInteractive = projectRows.length > 0 && Boolean(onSelectProject);
+  const hiddenSpace = thread.project_id === NO_PROJECT_ID;
   const selectedProjectName =
-    projectRows.find((row) => row.project_id === selectedProjectId)?.name ??
-    "Project";
+    selectedProjectId === NO_PROJECT_ID
+      ? "No Project"
+      : (projectRows.find((row) => row.project_id === selectedProjectId)
+          ?.name ?? "Project");
   const branchLabel =
     workspace?.branch_name?.trim() ||
     (workspace?.kind && workspace.kind !== "unknown"
@@ -651,16 +666,18 @@ export function Composer({
             fill="currentColor"
           />
         ) : (
-          <span
-            aria-hidden="true"
+          // The brand mark occupies the leading slot; its tint keeps the probe
+          // status visible without a second glyph.
+          <AgentLogo
+            providerId={options.id}
             className={cn(
-              "size-1.5 shrink-0 rounded-full",
+              "size-3 shrink-0",
               options.health === "ready"
-                ? "bg-success"
+                ? "text-foreground"
                 : options.health === "unauthenticated" ||
                     options.health === "error"
-                  ? "bg-danger"
-                  : "bg-muted-foreground",
+                  ? "text-danger"
+                  : "text-muted-foreground",
             )}
           />
         )}
@@ -682,7 +699,7 @@ export function Composer({
         ref={effortsRef}
         role="listbox"
         aria-label="Thinking effort"
-        className="py-1"
+        className={CASCADE_SCROLL}
       >
         {entries.map((value) => {
           const active = modelSelected && reasoning === value;
@@ -754,6 +771,7 @@ export function Composer({
             role="option"
             aria-selected={selected}
             tabIndex={0}
+            title={model.label}
             className={cn(CASCADE_OPTION, "min-w-0 flex-1")}
             onClick={() =>
               applyModel(agent.id, model, model.defaultEffort ?? "")
@@ -778,9 +796,9 @@ export function Composer({
               ) : null}
             </span>
             <span className="flex min-w-0 flex-1 flex-col">
-              <span className="truncate">{model.label}</span>
+              <span className="line-clamp-2 break-words">{model.label}</span>
               {showProvider ? (
-                <span className="truncate text-[10px] text-muted-foreground">
+                <span className="line-clamp-2 break-words text-[10px] text-muted-foreground">
                   {agent.label}
                 </span>
               ) : null}
@@ -814,12 +832,6 @@ export function Composer({
       </fieldset>
     );
   };
-
-  const showEffortColumn =
-    !compact &&
-    modelOpen &&
-    hoveredModelRow !== undefined &&
-    hoveredEfforts.length > 0;
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-1">
@@ -954,115 +966,161 @@ export function Composer({
                       <span className="truncate">{row.name}</span>
                     </div>
                   ))}
+                  <div
+                    className="my-1 border-t border-border"
+                    aria-hidden="true"
+                  />
+                  <div
+                    role="option"
+                    aria-selected={false}
+                    tabIndex={0}
+                    className={CONTEXT_OPTION}
+                    onClick={() => {
+                      setMenu(null);
+                      onNewProject?.();
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setMenu(null);
+                        onNewProject?.();
+                      }
+                    }}
+                  >
+                    <Plus aria-hidden="true" className="size-3" />
+                    <span className="truncate">New Project</span>
+                  </div>
+                  <div
+                    role="option"
+                    aria-selected={selectedProjectId === NO_PROJECT_ID}
+                    tabIndex={0}
+                    className={CONTEXT_OPTION}
+                    onClick={() => {
+                      setMenu(null);
+                      onSelectNoProject?.();
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setMenu(null);
+                        onSelectNoProject?.();
+                      }
+                    }}
+                  >
+                    <Folder aria-hidden="true" className="size-3" />
+                    <span className="truncate">No Project</span>
+                  </div>
                 </div>
               </div>
             ) : null}
           </div>
 
-          <div className="relative" ref={branchMenuRef}>
-            <button
-              type="button"
-              aria-label="Branch"
-              aria-haspopup="menu"
-              aria-expanded={menu === "branch"}
-              className={CONTEXT_BUTTON}
-              onClick={() => toggleMenu("branch")}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  toggleMenu("branch");
-                }
-              }}
-            >
-              <GitBranch aria-hidden="true" className="size-3.5" />
-              <span className="max-w-48 truncate font-mono">
-                {branchTriggerLabel}
-              </span>
-              <ChevronDown aria-hidden="true" className="size-3" />
-            </button>
-            {menu === "branch" ? (
-              <div className={CONTEXT_POPUP}>
-                <div role="menu" aria-label="Branch actions">
-                  <div
-                    role="menuitemradio"
-                    aria-checked="true"
-                    tabIndex={0}
-                    className={CONTEXT_OPTION}
-                    onClick={() => setMenu(null)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        setMenu(null);
-                      }
-                    }}
-                  >
-                    <span className="flex-1 truncate">Current branch</span>
-                    <span className="font-mono text-[0.65rem] text-muted-foreground">
-                      {branchLabel}
-                    </span>
-                  </div>
-                  {onStartThread ? (
-                    <>
-                      <div
-                        role="menuitem"
-                        tabIndex={0}
-                        className={CONTEXT_OPTION}
-                        onClick={() => {
+          {hiddenSpace ? null : (
+            <div className="relative" ref={branchMenuRef}>
+              <button
+                type="button"
+                aria-label="Branch"
+                aria-haspopup="menu"
+                aria-expanded={menu === "branch"}
+                className={CONTEXT_BUTTON}
+                onClick={() => toggleMenu("branch")}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    toggleMenu("branch");
+                  }
+                }}
+              >
+                <GitBranch aria-hidden="true" className="size-3.5" />
+                <span className="max-w-48 truncate font-mono">
+                  {branchTriggerLabel}
+                </span>
+                <ChevronDown aria-hidden="true" className="size-3" />
+              </button>
+              {menu === "branch" ? (
+                <div className={CONTEXT_POPUP}>
+                  <div role="menu" aria-label="Branch actions">
+                    <div
+                      role="menuitemradio"
+                      aria-checked="true"
+                      tabIndex={0}
+                      className={CONTEXT_OPTION}
+                      onClick={() => setMenu(null)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
                           setMenu(null);
-                          onStartThread("auto");
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
+                        }
+                      }}
+                    >
+                      <span className="flex-1 truncate">Current branch</span>
+                      <span className="font-mono text-[0.65rem] text-muted-foreground">
+                        {branchLabel}
+                      </span>
+                    </div>
+                    {onStartThread ? (
+                      <>
+                        <div
+                          role="menuitem"
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => {
                             setMenu(null);
                             onStartThread("auto");
-                          }
-                        }}
-                      >
-                        Start new thread in project default
-                      </div>
-                      <div
-                        role="menuitem"
-                        tabIndex={0}
-                        className={CONTEXT_OPTION}
-                        onClick={() => {
-                          setMenu(null);
-                          onStartThread("worktree");
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setMenu(null);
+                              onStartThread("auto");
+                            }
+                          }}
+                        >
+                          Start new thread in project default
+                        </div>
+                        <div
+                          role="menuitem"
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => {
                             setMenu(null);
                             onStartThread("worktree");
-                          }
-                        }}
-                      >
-                        Start new thread in isolated worktree
-                      </div>
-                      <div
-                        role="menuitem"
-                        tabIndex={0}
-                        className={CONTEXT_OPTION}
-                        onClick={() => {
-                          setMenu(null);
-                          onStartThread("main");
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setMenu(null);
+                              onStartThread("worktree");
+                            }
+                          }}
+                        >
+                          Start new thread in isolated worktree
+                        </div>
+                        <div
+                          role="menuitem"
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => {
                             setMenu(null);
                             onStartThread("main");
-                          }
-                        }}
-                      >
-                        Start new thread in main checkout
-                      </div>
-                    </>
-                  ) : null}
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setMenu(null);
+                              onStartThread("main");
+                            }
+                          }}
+                        >
+                          Start new thread in main checkout
+                        </div>
+                      </>
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-            ) : null}
-          </div>
+              ) : null}
+            </div>
+          )}
         </div>
 
         {attachments.length > 0 ? (
@@ -1252,20 +1310,28 @@ export function Composer({
                 }
               }}
             >
-              <span className="truncate">
-                {selectedProvider} · {selectedModelLabel}
-              </span>
+              <AgentLogo
+                providerId={providerId}
+                labeled
+                className="size-3.5 shrink-0"
+              />
+              <span className="truncate">{selectedModelLabel}</span>
               <ChevronDown aria-hidden="true" className="size-3" />
             </button>
             {modelOpen ? (
               <div className={CASCADE_PANEL}>
-                <div className="w-32 shrink-0 border-r border-border sm:w-40">
+                <div
+                  className={cn(
+                    "w-32 shrink-0 border-r border-border sm:w-40",
+                    CASCADE_COLUMN,
+                  )}
+                >
                   <div className={CASCADE_HEADING}>Agents</div>
                   <div
                     ref={agentsRef}
                     role="listbox"
                     aria-label="Agents"
-                    className="py-1"
+                    className={CASCADE_SCROLL}
                   >
                     {renderAgentOption({
                       id: "favorites",
@@ -1281,7 +1347,7 @@ export function Composer({
                     )}
                   </div>
                 </div>
-                <div className="w-44 shrink-0 sm:w-56">
+                <div className={cn("w-60 shrink-0 sm:w-72", CASCADE_COLUMN)}>
                   <div className={CASCADE_HEADING}>
                     {modelGroup === "favorites" ? "Favorite Models" : "Models"}
                   </div>
@@ -1289,7 +1355,7 @@ export function Composer({
                     ref={modelsRef}
                     role="listbox"
                     aria-label="Models"
-                    className="max-h-72 overflow-y-auto py-1"
+                    className={CASCADE_SCROLL}
                   >
                     {groupRows.length === 0 && modelGroup === "favorites" ? (
                       <p className="px-2 py-1 text-[11px] leading-snug text-muted-foreground">
@@ -1307,15 +1373,26 @@ export function Composer({
                     )}
                   </div>
                 </div>
-                {showEffortColumn && hoveredAgent && hoveredModelRow ? (
+                {compact ? null : (
                   <fieldset
-                    className="m-0 w-40 shrink-0 border-0 border-l border-border p-0"
+                    className={cn(
+                      "m-0 w-44 shrink-0 border-0 border-l border-border p-0",
+                      CASCADE_COLUMN,
+                    )}
                     onMouseEnter={clearLeaveTimer}
                   >
                     <div className={CASCADE_HEADING}>Thinking effort</div>
-                    {renderEffortList(hoveredAgent, hoveredModelRow)}
+                    {hoveredAgent &&
+                    hoveredModelRow &&
+                    hoveredEfforts.length > 0 ? (
+                      renderEffortList(hoveredAgent, hoveredModelRow)
+                    ) : (
+                      <p className="min-h-0 flex-1 overflow-y-auto px-2 py-1 text-[11px] leading-snug text-muted-foreground">
+                        Hover a model to choose its thinking effort.
+                      </p>
+                    )}
                   </fieldset>
-                ) : null}
+                )}
               </div>
             ) : null}
           </div>
