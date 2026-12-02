@@ -41,6 +41,31 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 
+const platformHarness = vi.hoisted(() => ({
+  mode: "web" as "tauri" | "web",
+  pickDirectory: vi.fn(async (): Promise<string | null> => null),
+}));
+
+vi.mock("../platform", () => ({
+  get platformMode() {
+    return platformHarness.mode;
+  },
+  getPlatform: vi.fn(async () => ({
+    mode: platformHarness.mode,
+    getLocalHostEndpoint: vi.fn(async () => ({
+      base_url: "http://127.0.0.1:1",
+      ws_url: "ws://127.0.0.1:1/ws/rpc",
+    })),
+    pickDirectory: platformHarness.pickDirectory,
+    openInExternalEditor: vi.fn(async () => undefined),
+    revealInFileManager: vi.fn(async () => undefined),
+    windowControl: vi.fn(async () => undefined),
+    updateTrayBadge: vi.fn(async () => undefined),
+    updateTrayMenu: vi.fn(async () => undefined),
+    onTrayAction: vi.fn(async () => () => undefined),
+  })),
+}));
+
 /** Derive the exact client type App expects without importing a brand name. */
 type AppClient = Parameters<typeof App>[0]["client"];
 type AnyRecord = Record<string, unknown>;
@@ -3953,6 +3978,13 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
 describe("composer project registration and No Project context", () => {
   beforeEach(() => {
     localStorage.clear();
+    platformHarness.mode = "web";
+    platformHarness.pickDirectory.mockReset();
+    platformHarness.pickDirectory.mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    platformHarness.mode = "web";
   });
 
   function fixtureClient(): FakeClient {
@@ -4126,6 +4158,56 @@ describe("composer project registration and No Project context", () => {
     expect(
       within(rejectedSidebar).queryByRole("button", { name: /^rejected$/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it("uses the native picker on a local desktop host and cancels without creating a project", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "tauri";
+    platformHarness.pickDirectory.mockResolvedValueOnce(
+      "/tmp/composer-native-project",
+    );
+    const client = fixtureClient();
+    client.http.createProject.mockResolvedValue({
+      ...project(),
+      project_id: "proj-native",
+      name: "composer-native-project",
+      root_path: "/tmp/composer-native-project",
+    });
+
+    const mounted = renderApp(client);
+    const listbox = await composerProjectOptions(user);
+    await user.click(
+      within(listbox).getByRole("option", { name: /^New Project$/i }),
+    );
+
+    await waitFor(() =>
+      expect(client.http.createProject).toHaveBeenCalledWith({
+        name: "composer-native-project",
+        root_path: "/tmp/composer-native-project",
+      }),
+    );
+    expect(platformHarness.pickDirectory).toHaveBeenCalledTimes(1);
+    expect(projectTriggerText()).toContain("composer-native-project");
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      await within(sidebar).findByRole("button", {
+        name: /^composer-native-project$/i,
+      }),
+    ).toBeInTheDocument();
+    mounted.unmount();
+
+    const cancelled = fixtureClient();
+    platformHarness.pickDirectory.mockResolvedValueOnce(null);
+    renderApp(cancelled);
+    const cancelledListbox = await composerProjectOptions(user);
+    await user.click(
+      within(cancelledListbox).getByRole("option", { name: /^New Project$/i }),
+    );
+    await waitFor(() =>
+      expect(platformHarness.pickDirectory).toHaveBeenCalledTimes(2),
+    );
+    expect(cancelled.http.createProject).not.toHaveBeenCalled();
+    expect(projectTriggerText()).not.toContain("composer-native-project");
   });
 });
 

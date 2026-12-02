@@ -1322,7 +1322,10 @@ impl Actor {
     /// running terminal session are rejected with no mutation. On success the pending Quick Action
     /// approvals are cancelled in the same transaction, child rows are removed before their
     /// parents, and the project deletion is published with the cancellation summaries. Provider
-    /// sessions and on-disk state were already handled outside the transaction.
+    /// sessions and on-disk state were already handled outside the transaction. The committed
+    /// `project_deleted` event is anchored on the project's most recently updated thread stream and
+    /// falls back to the project id as the stream when the project has no threads, so a project
+    /// without threads still publishes a summary event that global subscribers select by kind.
     async fn plan_project_delete(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,

@@ -8,36 +8,6 @@ const SAFE_PROTOCOL = /^(?:https?:|mailto:|braid-ctx:)/i;
 const ANY_PROTOCOL = /^[a-z][a-z0-9+.-]*:/i;
 
 /**
- * Removes raw HTML tag and comment tokens outside fenced code blocks, so a
- * provider response can never open an HTML block that swallows and mangles the
- * Markdown after it. Fenced code stays byte-for-byte intact.
- */
-function neutralizeRawHtml(text: string): string {
-  let fence: string | null = null;
-  return text
-    .split("\n")
-    .map((line) => {
-      const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-      if (fenceMatch) {
-        const marker = fenceMatch[1][0];
-        if (fence === null) {
-          fence = marker;
-        } else if (fence === marker) {
-          fence = null;
-        }
-        return line;
-      }
-      if (fence !== null) {
-        return line;
-      }
-      return line
-        .replace(/<!--[\s\S]*?-->/g, "")
-        .replace(/<\/?[a-zA-Z][^>]*>/g, "");
-    })
-    .join("\n");
-}
-
-/**
  * Keeps a Markdown link navigable only when it targets an allowed scheme or a
  * relative/anchor path. Any other scheme is returned as null so the link
  * renders as inert text instead of a navigable anchor.
@@ -54,6 +24,45 @@ function safeHref(href: string | undefined): string | null {
     return null;
   }
   return value;
+}
+
+/**
+ * Backslash-escapes a line-leading raw-HTML block opener outside fenced code,
+ * so CommonMark cannot start an inert HTML block that would swallow the lines
+ * after it. Fences are tracked with any leading indentation and must match on
+ * fence character and length, so fenced content, inline code spans and every
+ * other line stay byte-for-byte.
+ */
+function escapeLineLeadingHtml(text: string): string {
+  let fenceChar = "";
+  let fenceLength = 0;
+  return text
+    .split("\n")
+    .map((line) => {
+      const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (fence) {
+        const marker = fence[1];
+        const char = marker[0];
+        const rest = line.slice(fence[0].length);
+        if (fenceChar === "") {
+          fenceChar = char;
+          fenceLength = marker.length;
+        } else if (
+          char === fenceChar &&
+          marker.length >= fenceLength &&
+          rest.trim() === ""
+        ) {
+          fenceChar = "";
+          fenceLength = 0;
+        }
+        return line;
+      }
+      if (fenceChar !== "" || !/^( {0,3})<(?=[A-Za-z/!?])/.test(line)) {
+        return line;
+      }
+      return line.replace(/^( {0,3})</, "$1\\<");
+    })
+    .join("\n");
 }
 
 const components: Components = {
@@ -166,10 +175,14 @@ const components: Components = {
 };
 
 /**
- * Renders assistant Markdown through `react-markdown` and `remark-gfm` with no
- * raw-HTML plugin, so provider output only ever becomes the semantic elements
- * mapped above. Links keep a small allowlist and the container wraps an
- * unbroken token instead of widening the timeline.
+ * Renders assistant Markdown through `react-markdown` and `remark-gfm`. No
+ * raw-HTML plugin is configured, so raw HTML is never rendered as markup and
+ * appears only as inert text. A line-leading HTML block opener is
+ * backslash-escaped before parsing, so it cannot open an inert HTML block that
+ * would consume the following Markdown; fenced code keeps its content
+ * unchanged. The component mapping above covers every semantic element. Links
+ * keep the allowlist enforced by `safeHref` and `urlTransform`, and the
+ * container wraps an unbroken token instead of widening the timeline.
  */
 export function MarkdownText({
   text,
@@ -187,7 +200,7 @@ export function MarkdownText({
         components={components}
         urlTransform={(url) => safeHref(url) ?? ""}
       >
-        {neutralizeRawHtml(text)}
+        {escapeLineLeadingHtml(text)}
       </Markdown>
     </div>
   );

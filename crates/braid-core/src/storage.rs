@@ -484,6 +484,12 @@ impl Storage {
             Ok(canonical) if canonical.is_dir() && !root_is_registered(&registered, &canonical) => {
                 canonical
             }
+            Ok(canonical) if !canonical.is_dir() => {
+                return Err(CoreError::InvalidState(format!(
+                    "the {NO_PROJECT_NAME} space needs an existing directory, but {} is not one",
+                    home.display()
+                )));
+            }
             Ok(_) => {
                 std::fs::create_dir_all(scratch)?;
                 let canonical = scratch.canonicalize()?;
@@ -870,8 +876,9 @@ impl Storage {
     /// One transaction deletes the thread's turns (queued turns included), approvals, checkpoints
     /// and pull-request rows before the thread row itself. Project, workspace and on-disk state are
     /// never touched: deleting a conversation must not remove the checkout it ran in. Attachment
-    /// metadata survives with its thread reference cleared so a shared blob stays collectable by
-    /// the ordinary blob maintenance path.
+    /// metadata rows are left in place with their thread reference intact; the ordinary
+    /// maintenance age-cutoff purge collects them once they are stale and no remaining user message
+    /// refers to them, after which ordinary blob maintenance drops any unreferenced blob file.
     pub async fn delete_thread(&self, thread_id: &str) -> Result<(), CoreError> {
         let mut transaction = self.write_pool.begin().await?;
         for statement in [
