@@ -2003,3 +2003,139 @@ async fn ac001_ac002_settled_catalog_uses_the_settled_provider_snapshot() {
         "the settled catalog must keep gateway models under the settled provider snapshot: {models:?}"
     );
 }
+
+/// Builds the provider shape the installed server answers: activation and settings, with no
+/// `models` field at all.
+fn activation_only_provider_snapshot(ids: &[&str]) -> Value {
+    json!({
+        "location": { "directory": "/synthetic-workspace" },
+        "data": ids
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "name": id,
+                    "activation": "enabled",
+                    "settings": {},
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
+#[tokio::test]
+async fn real_provider_shape_without_model_maps_keeps_the_settled_catalog() {
+    let server = start_mock("secret", vec![], "recovered final").await;
+    server
+        .set_provider_snapshot(activation_only_provider_snapshot(&["gateway", "opencode"]))
+        .await;
+    let stable = json!({
+        "data": [
+            catalog_model("gateway", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash (latest)", true, &["high"]),
+            catalog_model("gateway", "gateway-extra", "Gateway Extra", true, &["medium"]),
+            catalog_model("opencode", "seaglass-alpha-free", "Seaglass Alpha Free", true, &["max"]),
+        ]
+    });
+    server
+        .queue_catalog_responses(vec![
+            json!({
+                "data": [catalog_model("auto-only", "auto-detected", "Auto Detected", true, &["high"])]
+            }),
+            stable.clone(),
+            stable.clone(),
+        ])
+        .await;
+    server.set_catalog(stable).await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let models = tokio::time::timeout(Duration::from_secs(5), adapter.list_models())
+        .await
+        .expect("catalog discovery should settle within the test timeout")
+        .expect("list models");
+    let mut ids: Vec<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![
+            "gateway/deepseek-v4.1-flash",
+            "gateway/gateway-extra",
+            "opencode/seaglass-alpha-free",
+        ],
+        "a provider answer without model maps must not erase the settled catalog: {models:?}"
+    );
+    assert!(
+        !ids.iter()
+            .any(|id| id.starts_with("auto-only/") || *id == "opencode/default"),
+        "transient rows and the neutral fallback must never be selectable: {models:?}"
+    );
+}
+
+#[tokio::test]
+async fn empty_provider_snapshot_keeps_the_stable_catalog_unfiltered() {
+    let server = start_mock("secret", vec![], "recovered final").await;
+    server.set_provider_snapshot(json!({ "data": [] })).await;
+    server
+        .set_catalog(json!({
+            "data": [
+                catalog_model("gateway", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash (latest)", true, &["high"]),
+                catalog_model("gateway", "disabled-model", "Disabled Model", false, &["high"]),
+                catalog_model("opencode", "seaglass-alpha-free", "Seaglass Alpha Free", true, &["max"]),
+                catalog_model("auto-only", "auto-detected", "Auto Detected", true, &["high"]),
+            ]
+        }))
+        .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let models = tokio::time::timeout(Duration::from_secs(5), adapter.list_models())
+        .await
+        .expect("catalog discovery should settle within the test timeout")
+        .expect("list models");
+    let mut ids: Vec<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![
+            "auto-only/auto-detected",
+            "gateway/deepseek-v4.1-flash",
+            "opencode/seaglass-alpha-free",
+        ],
+        "an empty provider snapshot means unavailable, so the stable catalog stays unfiltered: {models:?}"
+    );
+}
+
+#[tokio::test]
+async fn activation_only_provider_filter_that_drops_every_row_is_not_authoritative() {
+    let server = start_mock("secret", vec![], "recovered final").await;
+    server
+        .set_provider_snapshot(activation_only_provider_snapshot(&["gateway"]))
+        .await;
+    let stable = json!({
+        "data": [
+            catalog_model("auto-only", "auto-detected", "Auto Detected", true, &["high"]),
+            catalog_model("auto-only", "second-detected", "Second Detected", true, &["low"]),
+        ]
+    });
+    server
+        .queue_catalog_responses(vec![stable.clone(), stable.clone()])
+        .await;
+    server.set_catalog(stable).await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let models = tokio::time::timeout(Duration::from_secs(5), adapter.list_models())
+        .await
+        .expect("catalog discovery should settle within the test timeout")
+        .expect("list models");
+    let mut ids: Vec<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["auto-only/auto-detected", "auto-only/second-detected"],
+        "an activation-only filter that removes every row must not replace the catalog with the fallback: {models:?}"
+    );
+}

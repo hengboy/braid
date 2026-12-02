@@ -308,8 +308,8 @@ impl OpenCodeAdapter {
     ///
     /// A freshly started server activates providers while it settles its catalog, so only a read made
     /// after settlement describes the providers the settled catalog belongs to. The provider route is
-    /// optional: a missing, failing or unparseable answer yields no snapshot so discovery keeps the
-    /// stable catalog instead of filtering it. A provider read never turns discovery into an error.
+    /// optional: a missing, failing, unparseable or empty answer yields no snapshot so discovery keeps
+    /// the stable catalog instead of filtering it. A provider read never turns discovery into an error.
     async fn settle_providers(
         &self,
         endpoint: &ServerEndpoint,
@@ -334,9 +334,12 @@ impl OpenCodeAdapter {
     /// therefore accepted only once a non-empty read repeats the previous non-empty read; an empty
     /// read or a changed catalog keeps the poll going. The optional `GET /api/provider` snapshot is
     /// read only once that condition confirms settlement, so the settled catalog is filtered by the
-    /// providers that are activated at the moment it settles: a catalog keeps only models an enabled
-    /// provider lists. An HTTP or transport error still returns at once so the fallback stays fast.
-    /// The caller bounds this poll with the catalog window; a sleep that outlives it is cancelled.
+    /// providers that are activated at the moment it settles: a catalog keeps only models of an
+    /// enabled provider and, when that provider declares a model map, only the ids the map lists. An
+    /// activation-only snapshot that would remove every row keeps the settled catalog unfiltered
+    /// instead of replacing it with the neutral default. An HTTP or transport error still returns at
+    /// once so the fallback stays fast. The caller bounds this poll with the catalog window; a sleep
+    /// that outlives it is cancelled.
     async fn settle_catalog(
         &self,
         endpoint: &ServerEndpoint,
