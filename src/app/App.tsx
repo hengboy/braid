@@ -109,6 +109,8 @@ export type AppHttp = {
   listRecentThreads?: (limit?: number) => Promise<Thread[]>;
   listTurns: (threadId: string) => Promise<Turn[]>;
   getBlob: (sha256: string) => Promise<Blob>;
+  /** Reads one workspace file as raw bytes for the preview surfaces. */
+  getWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
   pair: (request: PairRequest) => Promise<PairResponse>;
   listWorkspaces?: (projectId: string) => Promise<Workspace[]>;
   getDiff?: (
@@ -1670,6 +1672,11 @@ export function App({ client, manager }: AppProps) {
         client.http.getAttachment?.(attachmentId) ??
         Promise.reject(new Error("attachment download is unavailable"))
     : undefined;
+  const getWorkspaceFile = client.http.getWorkspaceFile
+    ? (workspaceId: string, path: string) =>
+        client.http.getWorkspaceFile?.(workspaceId, path) ??
+        Promise.reject(new Error("workspace file read is unavailable"))
+    : undefined;
 
   const contextChips = useMemo(() => {
     const chips: Array<{ label: string; uri: string }> = [];
@@ -1853,6 +1860,7 @@ export function App({ client, manager }: AppProps) {
         onComposerSubmit={submitMessage}
         onCommand={runCommand}
         onGetBlob={(sha256) => client.http.getBlob(sha256)}
+        onGetWorkspaceFile={getWorkspaceFile}
         workspace={workspace}
         attachments={attachments}
         activities={activities}

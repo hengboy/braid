@@ -7,6 +7,7 @@ import { type ReactNode, useState } from "react";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
+import { FilePreview, toolFilePath } from "./file-preview";
 
 export type ToolCallInspectorProps = {
   tool: ToolCallProgress;
@@ -148,11 +149,18 @@ function FileReadEvidence({
   tool: ToolCallProgress;
   getBlob?: (sha256: string) => Promise<Blob>;
 }) {
-  const path = tool.metadata?.files?.[0]?.path ?? tool.input;
+  const path = toolFilePath(tool);
   return (
     <>
       <Section label="File path">
         <CodeBlock text={valueOr(path, NOT_PROVIDED)} />
+      </Section>
+      <Section label="File preview">
+        {path ? (
+          <FilePreview path={path} />
+        ) : (
+          <EmptyNote text="No workspace file path reported." />
+        )}
       </Section>
       <Section label="Content preview">
         {tool.output_preview ? (
@@ -411,6 +419,7 @@ function SkillEvidence({ tool }: { tool: ToolCallProgress }) {
 }
 
 function GenericEvidence({ tool }: { tool: ToolCallProgress }) {
+  const path = toolFilePath(tool);
   return (
     <>
       <Section label="Tool">
@@ -423,6 +432,11 @@ function GenericEvidence({ tool }: { tool: ToolCallProgress }) {
           <EmptyNote text="No arguments provided." />
         )}
       </Section>
+      {path ? (
+        <Section label="File preview">
+          <FilePreview path={path} />
+        </Section>
+      ) : null}
       {tool.input_truncated ? (
         <p className="text-xs text-warning">Arguments were truncated.</p>
       ) : null}

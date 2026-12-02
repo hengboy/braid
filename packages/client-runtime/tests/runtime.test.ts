@@ -2450,6 +2450,72 @@ describe("client runtime extension", () => {
       "explicitly omitted limit must not equal a real limit",
     ).not.toEqual(keyOf({ limit: 20 }));
   });
+
+  // REQ-006/AC-009: a workspace file is one authenticated, path-encoded GET
+  // whose response blob carries the host's content type.
+  it("http_client_gets_workspace_file_blob_with_content_type_and_errors", async () => {
+    type WorkspaceFileReader = {
+      getWorkspaceFile(workspaceId: string, path: string): Promise<Blob>;
+    };
+
+    const pngType = "image/png";
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const calls: FetchCall[] = [];
+    const pngClient = new HttpClient({
+      baseUrl: "https://host.example",
+      token: "device-token",
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        calls.push({ url, init: (init ?? {}) as Record<string, unknown> });
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (name: string) =>
+              name.toLowerCase() === "content-type" ? pngType : null,
+          },
+          blob: async () => new Blob([pngBytes], { type: pngType }),
+        } as unknown as Response;
+      }) as typeof fetch,
+    });
+
+    const png = await (
+      pngClient as unknown as WorkspaceFileReader
+    ).getWorkspaceFile("ws-1", "src/assets/logo.png");
+    const url = new URL(String(calls[0]?.url));
+    expect(url.pathname, "workspace file route").toBe(
+      "/api/workspaces/ws-1/file",
+    );
+    expect(url.searchParams.get("path"), "decoded path parameter").toBe(
+      "src/assets/logo.png",
+    );
+    expect(String(calls[0]?.url), "path separators are url-encoded").toContain(
+      "path=src%2Fassets%2Flogo.png",
+    );
+    expect(calls[0]?.init.method).toBe("GET");
+    expect(headerValue(calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+    expect(png.type, "blob keeps the response content type").toBe(pngType);
+    expect(png.size).toBe(pngBytes.length);
+
+    const failure = captureHttpStatus(404, {
+      code: "not_found",
+      message: "Workspace file not found",
+      detail: null,
+    });
+    const error = await (failure.client as unknown as WorkspaceFileReader)
+      .getWorkspaceFile("ws-1", "missing.txt")
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({
+      code: "not_found",
+      message: "Workspace file not found",
+      status: 404,
+    });
+    const failureUrl = new URL(String(failure.calls[0]?.url));
+    expect(failureUrl.pathname).toBe("/api/workspaces/ws-1/file");
+    expect(failureUrl.searchParams.get("path")).toBe("missing.txt");
+  });
 });
 
 // --- federation / ecosystem client bindings -------------------------------

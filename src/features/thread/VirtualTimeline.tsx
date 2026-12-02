@@ -13,6 +13,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/agentic/approval-card";
 import { BlobOutput } from "@/components/agentic/blob-output";
+import { FilePreviewProvider } from "@/components/agentic/file-preview";
 import { MarkdownText } from "@/components/agentic/markdown-text";
 import { MessageBubble } from "@/components/agentic/message-bubble";
 import { QuestionnaireCard } from "@/components/agentic/questionnaire-card";
@@ -28,6 +29,8 @@ export type VirtualTimelineProps = {
   hot?: TurnHotSnapshot | null;
   onCommand?: (command: Record<string, unknown>) => unknown;
   onGetBlob?: (sha256: string) => Promise<Blob>;
+  /** Reads one file of the thread workspace as raw bytes. */
+  onGetWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
   /** Attachment metadata hydrated for the thread. */
   attachments?: AttachmentInfo[];
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
@@ -391,6 +394,7 @@ export function VirtualTimeline({
   hot,
   onCommand,
   onGetBlob,
+  onGetWorkspaceFile,
   attachments = [],
   onGetAttachment,
   workspace,
@@ -710,73 +714,82 @@ export function VirtualTimeline({
     );
   };
 
+  // The timeline binds the selected thread's workspace, so a tool preview can
+  // only read a file from the workspace shown here.
+  const workspaceFileFetcher =
+    onGetWorkspaceFile && workspace?.workspace_id
+      ? (path: string) => onGetWorkspaceFile(workspace.workspace_id, path)
+      : undefined;
+
   return (
-    <div
-      ref={scrollRef}
-      data-testid="virtual-timeline-scroll"
-      className="min-h-0 flex-1 overflow-y-auto px-4"
-    >
-      <div className="relative w-full" style={{ height: `${totalSize}px` }}>
-        {items.map((item) => {
-          const row = rows[item.index];
-          if (!row) {
-            return null;
-          }
-          return (
-            <div
-              key={turnKey(row)}
-              data-index={item.index}
-              ref={virtualizer.measureElement}
-              className="absolute top-0 left-0 w-full"
-              style={{ transform: `translateY(${item.start}px)` }}
-            >
-              {renderRow(row)}
-            </div>
-          );
-        })}
-      </div>
-      <Dialog
-        open={pendingRestore !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setPendingRestore(null);
-          }
-        }}
-        title="Restore skipped files"
-        description="This checkpoint left some files out. Skipped paths that were never captured stay untouched on disk, while any of them that also exist in the target tree are overwritten and cannot be undone."
+    <FilePreviewProvider fetcher={workspaceFileFetcher}>
+      <div
+        ref={scrollRef}
+        data-testid="virtual-timeline-scroll"
+        className="min-h-0 flex-1 overflow-y-auto px-4"
       >
-        <div className="flex flex-col gap-2">
-          <ul className="max-h-40 overflow-auto font-mono text-xs text-foreground">
-            {(pendingRestore?.skippedFiles ?? []).map((file) => (
-              <li key={file}>{file}</li>
-            ))}
-          </ul>
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setPendingRestore(null)}>
-              Cancel
-            </Button>
-            <Button
-              onClick={() => {
-                const pending = pendingRestore;
-                setPendingRestore(null);
-                if (!pending || !onCommand) {
-                  return;
-                }
-                void onCommand({
-                  method: "checkpoint_restore",
-                  thread_id: pending.threadId,
-                  target_turn_id: pending.targetTurnId,
-                  restore_mode: pending.mode,
-                  checkpoint_id: pending.checkpointId,
-                  confirm_skipped_files: true,
-                });
-              }}
-            >
-              Confirm restore
-            </Button>
-          </div>
+        <div className="relative w-full" style={{ height: `${totalSize}px` }}>
+          {items.map((item) => {
+            const row = rows[item.index];
+            if (!row) {
+              return null;
+            }
+            return (
+              <div
+                key={turnKey(row)}
+                data-index={item.index}
+                ref={virtualizer.measureElement}
+                className="absolute top-0 left-0 w-full"
+                style={{ transform: `translateY(${item.start}px)` }}
+              >
+                {renderRow(row)}
+              </div>
+            );
+          })}
         </div>
-      </Dialog>
-    </div>
+        <Dialog
+          open={pendingRestore !== null}
+          onOpenChange={(open) => {
+            if (!open) {
+              setPendingRestore(null);
+            }
+          }}
+          title="Restore skipped files"
+          description="This checkpoint left some files out. Skipped paths that were never captured stay untouched on disk, while any of them that also exist in the target tree are overwritten and cannot be undone."
+        >
+          <div className="flex flex-col gap-2">
+            <ul className="max-h-40 overflow-auto font-mono text-xs text-foreground">
+              {(pendingRestore?.skippedFiles ?? []).map((file) => (
+                <li key={file}>{file}</li>
+              ))}
+            </ul>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setPendingRestore(null)}>
+                Cancel
+              </Button>
+              <Button
+                onClick={() => {
+                  const pending = pendingRestore;
+                  setPendingRestore(null);
+                  if (!pending || !onCommand) {
+                    return;
+                  }
+                  void onCommand({
+                    method: "checkpoint_restore",
+                    thread_id: pending.threadId,
+                    target_turn_id: pending.targetTurnId,
+                    restore_mode: pending.mode,
+                    checkpoint_id: pending.checkpointId,
+                    confirm_skipped_files: true,
+                  });
+                }}
+              >
+                Confirm restore
+              </Button>
+            </div>
+          </div>
+        </Dialog>
+      </div>
+    </FilePreviewProvider>
   );
 }

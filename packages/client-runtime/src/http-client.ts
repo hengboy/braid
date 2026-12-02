@@ -458,6 +458,17 @@ export class HttpClient {
     return this.download(`/api/blobs/${encodeURIComponent(sha256)}`);
   }
 
+  /**
+   * Reads one file of a workspace as raw bytes. The host serves images and
+   * UTF-8 text as previews and everything else as an opaque attachment, so the
+   * caller decides from the blob type whether a preview is safe.
+   */
+  getWorkspaceFile(workspaceId: string, path: string): Promise<Blob> {
+    return this.download(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/file${queryString({ path })}`,
+    );
+  }
+
   private authHeaders(): Record<string, string> {
     const headers: Record<string, string> = { accept: "application/json" };
     if (this.token) {

@@ -40,6 +40,8 @@ export type ThreadWorkspaceProps = {
   onComposerSubmit: (draft: ComposerDraft) => void;
   onCommand: (command: Record<string, unknown>) => unknown;
   onGetBlob: (sha256: string) => Promise<Blob>;
+  /** Reads one file of the selected thread's workspace as raw bytes. */
+  onGetWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
   /** Workspace of the selected thread, when the host reported one. */
   workspace?: Workspace | null;
   /** Whether this thread solely owns an active isolated worktree. */
@@ -207,6 +209,7 @@ export function ThreadWorkspace({
   onComposerSubmit,
   onCommand,
   onGetBlob,
+  onGetWorkspaceFile,
   workspace,
   workspaceExclusive,
   activities,
@@ -567,6 +570,7 @@ export function ThreadWorkspace({
             hot={hot}
             onCommand={onCommand}
             onGetBlob={onGetBlob}
+            onGetWorkspaceFile={onGetWorkspaceFile}
             attachments={attachments}
             onGetAttachment={onGetAttachment}
             workspace={workspace}

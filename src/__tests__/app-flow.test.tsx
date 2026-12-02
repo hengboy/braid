@@ -404,6 +404,7 @@ type FakeClient = {
     listAttachments: ReturnType<typeof vi.fn>;
     uploadAttachment: ReturnType<typeof vi.fn>;
     getAttachment: ReturnType<typeof vi.fn>;
+    getWorkspaceFile: ReturnType<typeof vi.fn>;
     getBlob: ReturnType<typeof vi.fn>;
     pair: ReturnType<typeof vi.fn>;
   };
@@ -582,6 +583,10 @@ function createFakeClient(): FakeClient {
           }) as AttachmentInfo,
       ),
       getAttachment: vi.fn(async () => new Blob(["attachment body"])),
+      getWorkspaceFile: vi.fn(
+        async (_workspaceId: string, _path: string) =>
+          new Blob(["default preview"], { type: "text/plain; charset=utf-8" }),
+      ),
       getBlob: vi.fn(async () => new Blob(["spilled blob content here"])),
       pair: vi.fn(async () => ({
         token: "super-secret-token",
@@ -6088,6 +6093,283 @@ describe("session detail work log and tool evidence", () => {
       /not provided|no content|unavailable|not available|none|unknown|empty/i,
     );
     expect(panel).not.toMatch(/undefined|\[object Object\]|NaN/);
+  });
+
+  function fileLightbox(): HTMLElement | null {
+    return (document.querySelector('[role="dialog"]') ??
+      document.querySelector("[data-testid*=lightbox]") ??
+      document.querySelector("[data-testid*=Lightbox]") ??
+      document.querySelector("dialog")) as HTMLElement | null;
+  }
+
+  function seedFileReadTurn(
+    client: FakeClient,
+    turnId: string,
+    title: string,
+    path: string,
+  ): void {
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "File preview" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: turnId,
+            tool_calls: [
+              evidenceTool({
+                tool_call_id: `read-${turnId}`,
+                name: "read_file",
+                category: "file_read",
+                title,
+                input: path,
+                metadata: { files: [{ path }], todos: [] },
+              }),
+            ],
+          }),
+        ],
+      },
+    );
+  }
+
+  it("AC-009 PNG file read renders a bounded thumbnail that opens and dismisses the lightbox", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.http.getWorkspaceFile.mockResolvedValue(
+      new Blob(["png-bytes"], { type: "image/png" }),
+    );
+    const path = "docs/shot.png";
+    seedFileReadTurn(client, "turn-image", "Read screenshot", path);
+    renderApp(client);
+    await openWorkLog(user, "turn-image");
+    await expandEntry(user, "Read screenshot");
+
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith("ws-1", path),
+    );
+    const root = turnRoot("turn-image");
+    const thumbnail = await within(root).findByRole("img", {
+      name: /shot\.png/i,
+    });
+    expect(
+      thumbnail.getAttribute("alt") ?? "",
+      "thumbnail names the workspace file",
+    ).toContain("shot.png");
+    expect(
+      String(thumbnail.className),
+      "thumbnail carries a sizing class",
+    ).toMatch(/max-|w-|h-|size-|object-/i);
+
+    fireEvent.click(thumbnail);
+    const lightbox = fileLightbox();
+    expect(lightbox, "thumbnail opens the accessible lightbox").not.toBeNull();
+    expect(
+      within(lightbox as HTMLElement).getByRole("img"),
+      "lightbox shows the fetched image",
+    ).toBeInTheDocument();
+    await user.click(
+      within(lightbox as HTMLElement).getByRole("button", { name: /close/i }),
+    );
+    expect(fileLightbox(), "close action dismisses the lightbox").toBeNull();
+
+    fireEvent.click(thumbnail);
+    expect(fileLightbox()).not.toBeNull();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(fileLightbox(), "Escape dismisses the lightbox").toBeNull();
+  });
+
+  it("AC-009 UTF-8 text file is fetched on demand and rendered as selectable monospace", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const body = "export const answer = 42;\n// selectable text\n";
+    client.http.getWorkspaceFile.mockResolvedValue(
+      new Blob([body], { type: "text/plain; charset=utf-8" }),
+    );
+    const path = "src/answer.ts";
+    seedFileReadTurn(client, "turn-text", "Read answer source", path);
+    renderApp(client);
+    await openWorkLog(user, "turn-text");
+    await expandEntry(user, "Read answer source");
+
+    // On-demand fetch is satisfied either by an explicit load/preview action or
+    // by an automatic fetch when the expanded entry mounts its file view.
+    const root = turnRoot("turn-text");
+    const load = within(root).queryByRole("button", {
+      name: /load|preview|show file|fetch|open file/i,
+    });
+    if (load) await user.click(load);
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith("ws-1", path),
+    );
+
+    const content = await within(root).findByText(/answer = 42/);
+    expect(
+      content,
+      "fetched UTF-8 bytes are rendered as text",
+    ).toBeInTheDocument();
+    let node: HTMLElement | null = content as HTMLElement;
+    let monospace = false;
+    let bounded = false;
+    while (node && node !== document.body) {
+      const className = String(node.className ?? "");
+      if (className.includes("font-mono") || node.tagName === "PRE")
+        monospace = true;
+      if (
+        /overflow-(auto|x-auto|hidden)|max-w-|max-h-|truncate|break-all/.test(
+          className,
+        )
+      ) {
+        bounded = true;
+      }
+      node = node.parentElement;
+    }
+    expect(monospace, "text is selectable monospace content").toBe(true);
+    expect(bounded, "text stays bounded so it cannot widen the pane").toBe(
+      true,
+    );
+  });
+
+  async function fallbackPanel(
+    user: User,
+    title: string,
+    path: string,
+    fetchImpl: () => Promise<Blob>,
+  ): Promise<{ text: string; row: HTMLElement }> {
+    const client = createFakeClient();
+    client.http.getWorkspaceFile.mockImplementation(fetchImpl);
+    seedFileReadTurn(client, "turn-fallback", title, path);
+    const view = renderApp(client);
+    try {
+      await openWorkLog(user, "turn-fallback");
+      await expandEntry(user, title);
+      const label = screen.getByText(title);
+      const row = (label.closest("[data-tool-call-id], li") ??
+        label.parentElement) as HTMLElement;
+      return { text: (row.textContent ?? "").replace(/\s+/g, " "), row };
+    } finally {
+      view.unmount();
+    }
+  }
+
+  it("AC-009 missing and oversize files show explicit non-crashing fallbacks", async () => {
+    const user = userEvent.setup();
+    const cases = [
+      {
+        label: "missing",
+        title: "Read gone file",
+        path: "docs/gone.png",
+        fetch: () =>
+          Promise.reject(
+            Object.assign(new Error("Workspace file not found"), {
+              code: "not_found",
+              status: 404,
+            }),
+          ),
+        reason:
+          /not found|missing|unavailable|could not be found|does not exist/i,
+      },
+      {
+        label: "oversize",
+        title: "Read big file",
+        path: "assets/big.png",
+        fetch: () =>
+          Promise.reject(
+            Object.assign(new Error("preview is limited to 2097152 bytes"), {
+              code: "payload_too_large",
+              status: 413,
+            }),
+          ),
+        reason:
+          /too large|oversize|size limit|limited to|2\s*MiB|2\s*MB|exceeds/i,
+      },
+    ];
+    for (const testCase of cases) {
+      const { text, row } = await fallbackPanel(
+        user,
+        testCase.title,
+        testCase.path,
+        testCase.fetch,
+      );
+      expect(text, `${testCase.label} fallback names the reason`).toMatch(
+        testCase.reason,
+      );
+      expect(
+        text,
+        `${testCase.label} fallback never leaks raw values`,
+      ).not.toMatch(/undefined|\[object Object\]|NaN/);
+      expect(
+        within(row).queryByRole("img", {
+          name: new RegExp(testCase.path.split("/").pop() ?? "$^"),
+        }),
+        `${testCase.label} must not render a broken image`,
+      ).toBeNull();
+    }
+  });
+
+  it("AC-009 binary and active HTML/SVG files show explicit non-crashing fallbacks", async () => {
+    const user = userEvent.setup();
+    const binary = new Blob([new Uint8Array([0x00, 0xff, 0x80])], {
+      type: "application/octet-stream",
+    });
+    const activeSvg = new Blob(['<svg onload="alert(1)"></svg>'], {
+      type: "application/octet-stream",
+    });
+    const activeHtml = new Blob(["<script>alert(1)</script>"], {
+      type: "application/octet-stream",
+    });
+    const cases = [
+      {
+        label: "binary",
+        title: "Read data file",
+        path: "assets/blob.bin",
+        blob: binary,
+        reason:
+          /binary|not previewable|cannot (?:be )?preview|unsupported|unsafe/i,
+      },
+      {
+        label: "active SVG",
+        title: "Read vector file",
+        path: "assets/icon.svg",
+        blob: activeSvg,
+        reason:
+          /unsafe|active|script|not previewable|cannot (?:be )?preview|unsupported|blocked|disallowed/i,
+      },
+      {
+        label: "active HTML",
+        title: "Read markup file",
+        path: "assets/index.html",
+        blob: activeHtml,
+        reason:
+          /unsafe|active|script|not previewable|cannot (?:be )?preview|unsupported|blocked|disallowed/i,
+      },
+    ];
+    for (const testCase of cases) {
+      const { text, row } = await fallbackPanel(
+        user,
+        testCase.title,
+        testCase.path,
+        async () => testCase.blob,
+      );
+      expect(text, `${testCase.label} fallback names the reason`).toMatch(
+        testCase.reason,
+      );
+      expect(
+        text,
+        `${testCase.label} fallback never leaks raw values`,
+      ).not.toMatch(/undefined|\[object Object\]|NaN/);
+      expect(
+        text,
+        `${testCase.label} never echoes active markup`,
+      ).not.toContain("alert(1)");
+      expect(
+        within(row).queryByRole("img", {
+          name: new RegExp(
+            (testCase.path.split("/").pop() ?? "$^").replace(".", "\\."),
+          ),
+        }),
+        `${testCase.label} must not render a broken image`,
+      ).toBeNull();
+    }
   });
 
   it("AC-023 bounds the mounted work-log window and keeps one primary scroller", async () => {
