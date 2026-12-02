@@ -1,5 +1,5 @@
 import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
@@ -33,6 +33,12 @@ export type MessageBubbleProps = {
 };
 
 const CONTEXT_LINK = /\[([^\]]+)\]\((braid-ctx:\/\/[^\s)]+)\)/g;
+
+/**
+ * Character ceiling above which a user message starts collapsed. Short prompts
+ * always render in full, so only genuinely long pastes gain the control.
+ */
+const LONG_MESSAGE_THRESHOLD = 800;
 
 /**
  * Renders Braid context references inside plain message text. Only the
@@ -88,6 +94,8 @@ export function MessageBubble({
   onRestoreCheckpoint,
 }: MessageBubbleProps) {
   const isAssistant = author === "assistant";
+  const [messageExpanded, setMessageExpanded] = useState(false);
+  const collapsible = !isAssistant && text.length > LONG_MESSAGE_THRESHOLD;
   const showsAttachments =
     !isAssistant && attachments && attachments.length > 0 && getAttachment;
   return (
@@ -106,6 +114,33 @@ export function MessageBubble({
       {text ? (
         isAssistant ? (
           <MarkdownText text={text} />
+        ) : collapsible ? (
+          <div className="flex flex-col gap-1">
+            <div
+              className={cn(
+                "relative",
+                !messageExpanded && "collapsed max-h-40 overflow-hidden",
+              )}
+            >
+              <p className="text-sm whitespace-pre-wrap text-foreground">
+                {renderContextLinks(text)}
+              </p>
+              {messageExpanded ? null : (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-surface-muted to-transparent"
+                />
+              )}
+            </div>
+            <button
+              type="button"
+              aria-expanded={messageExpanded}
+              className="self-start text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
+              onClick={() => setMessageExpanded((current) => !current)}
+            >
+              {messageExpanded ? "Show less" : "Show full message"}
+            </button>
+          </div>
         ) : (
           <p className="text-sm whitespace-pre-wrap text-foreground">
             {renderContextLinks(text)}
@@ -137,9 +172,7 @@ export function MessageBubble({
           <summary className="cursor-pointer text-xs text-muted-foreground">
             Reasoning
           </summary>
-          <p className="mt-1 text-xs whitespace-pre-wrap text-muted-foreground">
-            {reasoning}
-          </p>
+          <MarkdownText text={reasoning} className="mt-1 text-xs" />
         </details>
       ) : null}
       {isAssistant && tools && tools.length > 0 && getBlob ? (

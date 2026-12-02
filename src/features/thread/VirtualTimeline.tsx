@@ -13,6 +13,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/agentic/approval-card";
 import { BlobOutput } from "@/components/agentic/blob-output";
+import { MarkdownText } from "@/components/agentic/markdown-text";
 import { MessageBubble } from "@/components/agentic/message-bubble";
 import { QuestionnaireCard } from "@/components/agentic/questionnaire-card";
 import { WorkLog } from "@/components/agentic/work-log";
@@ -293,6 +294,53 @@ function HandoffCard({
       {expanded && details ? (
         <p className="mt-1 whitespace-pre-wrap text-foreground">{details}</p>
       ) : null}
+    </div>
+  );
+}
+
+/** Newest reasoning lines the live thinking preview keeps before expansion. */
+const THINKING_PREVIEW_LINES = 4;
+
+/**
+ * Streaming reasoning of the active turn. The preview shows at most the four
+ * newest non-empty lines beside a live marker; activating the row replaces the
+ * preview with the full reasoning through the Markdown renderer, so no line is
+ * ever shown twice.
+ */
+function LiveThinking({ reasoning }: { reasoning: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const lines = reasoning
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  const preview = lines.slice(-THINKING_PREVIEW_LINES);
+  return (
+    <div className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs">
+      <div className="flex items-center gap-2">
+        <Badge tone="info">Live</Badge>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((current) => !current)}
+        >
+          {expanded ? "Hide full reasoning" : "Show full reasoning"}
+        </Button>
+      </div>
+      {expanded ? (
+        <MarkdownText
+          text={reasoning}
+          className="mt-1 text-xs text-muted-foreground"
+        />
+      ) : (
+        <ul className="mt-1 flex flex-col gap-0.5 text-muted-foreground">
+          {preview.map((line, index) => (
+            <li key={`${index}-${line}`} className="truncate">
+              {line}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -609,13 +657,10 @@ export function VirtualTimeline({
       }
       return (
         <div className="flex flex-col gap-2 py-1">
-          {hot.text || hot.reasoning ? (
-            <MessageBubble
-              author="assistant"
-              text={hot.text}
-              reasoning={hot.reasoning}
-            />
+          {hot.text ? (
+            <MessageBubble author="assistant" text={hot.text} />
           ) : null}
+          {hot.reasoning ? <LiveThinking reasoning={hot.reasoning} /> : null}
           {hot.active_tools.length > 0 && onGetBlob ? (
             <WorkLog
               tools={hot.active_tools}

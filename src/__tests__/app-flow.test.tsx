@@ -600,6 +600,7 @@ function seedThread(
     queued?: Turn[];
     approvals?: Approval[];
     hot?: TurnHotSnapshot | null;
+    attachments?: AttachmentInfo[];
   } = {},
 ): Thread {
   const seeded = thread(overrides);
@@ -609,7 +610,7 @@ function seedThread(
     queued_turns: extra.queued ?? [],
     approvals: extra.approvals ?? [],
     action_approvals: [],
-    attachments: [],
+    attachments: extra.attachments ?? [],
     committed_seq: 1,
     hot: extra.hot ?? null,
   });
@@ -6250,5 +6251,419 @@ describe("session detail work log and tool evidence", () => {
       precedes(loose, secondRoot),
       "unassigned activity precedes the later turn",
     ).toBe(true);
+  });
+});
+
+describe("session detail live state and assistant output", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function nowRegion(): HTMLElement | null {
+    const candidates = [
+      ...document.querySelectorAll('[role="status"]'),
+      ...document.querySelectorAll("[data-testid*=now]"),
+      ...document.querySelectorAll(
+        '[aria-label*="status"], [aria-label*="Status"], [aria-label*="live"], [aria-label*="Live"]',
+      ),
+    ] as HTMLElement[];
+    return (
+      candidates.find((element) =>
+        /elapsed|running|tool|queue|approval|stop|working/i.test(
+          element.textContent ?? "",
+        ),
+      ) ?? null
+    );
+  }
+
+  function elapsedSeconds(text: string): number | null {
+    const colon = /(\d{1,2}):(\d{2})\b/.exec(text);
+    if (colon) {
+      return Number(colon[1]) * 60 + Number(colon[2]);
+    }
+    const bare = /(\d+(?:\.\d+)?)\s*s\b/i.exec(text);
+    return bare ? Number(bare[1]) : null;
+  }
+
+  function findLightbox(): HTMLElement | null {
+    return (document.querySelector('[role="dialog"]') ??
+      document.querySelector("[data-testid*=lightbox]") ??
+      document.querySelector("[data-testid*=Lightbox]") ??
+      document.querySelector("dialog")) as HTMLElement | null;
+  }
+
+  function hasGradient(root: HTMLElement): boolean {
+    return [...root.querySelectorAll("*")].some(
+      (element) =>
+        /gradient/.test(String(element.className)) ||
+        /gradient/.test(element.getAttribute("style") ?? ""),
+    );
+  }
+
+  function hasCollapseStyle(root: HTMLElement): boolean {
+    return [...root.querySelectorAll("*")].some((element) =>
+      /line-clamp|max-h|overflow-hidden|truncate|collapsed/i.test(
+        `${String(element.className)} ${element.getAttribute("style") ?? ""}`,
+      ),
+    );
+  }
+
+  function liveFixture(client: FakeClient, threadId = "thread-live"): void {
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const activeTool: ToolCallProgress = {
+      tool_call_id: "live-tool",
+      name: "shell",
+      status: "running",
+      output_preview: "running tests",
+      blob_sha256: null,
+    };
+    seedThread(
+      client,
+      { thread_id: threadId, title: "Live status", status: "working" },
+      {
+        turns: [
+          turn({
+            thread_id: threadId,
+            status: "running",
+            started_at: 1,
+          }),
+        ],
+        queued: [
+          turn({
+            thread_id: threadId,
+            turn_id: "q1",
+            status: "queued",
+            user_message: { text: "first queued", attachments: [] },
+          }),
+          turn({
+            thread_id: threadId,
+            turn_id: "q2",
+            status: "queued",
+            user_message: { text: "second queued", attachments: [] },
+          }),
+        ],
+        approvals: [approval({ thread_id: threadId, turn_id: "turn-1" })],
+        hot: hotSnapshot({ turn_id: "turn-1", active_tools: [activeTool] }),
+      },
+    );
+  }
+
+  it("AC-012 live status shows elapsed time, active tool, queue count and approval above the composer", async () => {
+    const base = new Date(2026, 0, 1, 0, 0, 0).getTime();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(base);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const client = createFakeClient();
+      liveFixture(client);
+
+      renderApp(client);
+      await waitFor(() => expect(nowRegion()).not.toBeNull());
+      const region = nowRegion() as HTMLElement;
+      const composer = screen.getByPlaceholderText(
+        "Ask anything, @ to mention, / for actions",
+      );
+      expect(
+        region.compareDocumentPosition(composer) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+
+      const text = () => region.textContent ?? "";
+      expect(text()).toMatch(/shell|thinking/i);
+      expect(text()).toMatch(/\b2\b[^\n]{0,30}queue|queue[^\n]{0,30}\b2\b/i);
+      expect(text()).toMatch(/approval/i);
+
+      const first = elapsedSeconds(text());
+      expect(first, "the status bar should show elapsed time").not.toBeNull();
+      act(() => {
+        nowSpy.mockReturnValue(base + 5000);
+        vi.advanceTimersByTime(5000);
+      });
+      const second = elapsedSeconds(text());
+      expect(second, "elapsed time should advance").not.toBeNull();
+      expect(second as number).toBeGreaterThan(first as number);
+    } finally {
+      vi.useRealTimers();
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("AC-012 stop controls stay actionable and the status explains stopping", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    liveFixture(client);
+
+    renderApp(client);
+    await waitFor(() => expect(nowRegion()).not.toBeNull());
+    const region = nowRegion() as HTMLElement;
+    const stop =
+      within(region).queryByRole("button", { name: /^stop$/i }) ??
+      within(region).queryByRole("button", { name: /cancel/i }) ??
+      screen.queryByRole("button", { name: /^cancel$/i });
+    expect(stop, "the status area should keep a Stop action").not.toBeNull();
+
+    await user.click(stop as HTMLElement);
+    await waitFor(() =>
+      expect(dispatched(client, "turn_cancel")).toHaveLength(1),
+    );
+    expect(dispatched(client, "turn_cancel")[0]).toEqual(
+      expect.objectContaining({ hold_queue: false }),
+    );
+
+    const holds = screen.getAllByRole("button", {
+      name: /stop\s*&\s*hold queue/i,
+    });
+    expect(holds.length).toBeGreaterThan(0);
+    await user.click(holds[0]!);
+    await waitFor(() =>
+      expect(dispatched(client, "turn_cancel")).toHaveLength(2),
+    );
+    expect(dispatched(client, "turn_cancel")[1]).toEqual(
+      expect.objectContaining({ hold_queue: true }),
+    );
+    expect(nowRegion()?.textContent).toMatch(/stopping|cancelling/i);
+  });
+
+  it("AC-013 live thinking caps the preview, marks it live and replaces it with full Markdown", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const markers = [
+      "decision start",
+      "line two alpha",
+      "line three bravo",
+      "line four charlie",
+      "line five delta",
+      "line six echo",
+    ];
+    const reasoning = ["**decision start**", ...markers.slice(1)].join("\n");
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { thread_id: "thread-think", title: "Live thinking", status: "working" },
+      {
+        turns: [
+          turn({
+            thread_id: "thread-think",
+            turn_id: "turn-think",
+            status: "running",
+          }),
+        ],
+        hot: hotSnapshot({ turn_id: "turn-think", reasoning }),
+      },
+    );
+
+    renderApp(client);
+    const pane = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const countMarkers = () =>
+      markers.filter((marker) => (pane.textContent ?? "").includes(marker))
+        .length;
+
+    expect(pane.textContent).toMatch(/live|streaming/i);
+    expect(
+      countMarkers(),
+      "the live preview should show at most four lines",
+    ).toBeLessThanOrEqual(4);
+
+    const thinkingRow =
+      within(pane).queryByRole("button", {
+        name: /thinking|reasoning|live/i,
+      }) ?? (pane.querySelector("summary") as HTMLElement | null);
+    expect(
+      thinkingRow,
+      "the thinking preview should be activatable",
+    ).not.toBeNull();
+    await user.click(thinkingRow as HTMLElement);
+
+    expect(countMarkers()).toBe(markers.length);
+    expect(
+      within(pane).getByText("decision start").closest("strong"),
+    ).not.toBeNull();
+    expect(
+      ((pane.textContent ?? "").match(/line six echo/g) ?? []).length,
+      "the preview must be replaced, not duplicated",
+    ).toBe(1);
+  });
+
+  it("AC-013 persisted reasoning stays collapsed and expands through the Markdown renderer", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { thread_id: "thread-done", title: "Done reasoning", status: "idle" },
+      {
+        turns: [
+          persistedTurn({
+            thread_id: "thread-done",
+            turn_id: "turn-done",
+            reasoning_summary: "**Chosen** design after review.\nsecond line",
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    const root = await waitFor(() => {
+      const found = document.querySelector(
+        '[data-turn-id="turn-done"]',
+      ) as HTMLElement | null;
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+
+    const collapsible: HTMLElement | null =
+      root.querySelector("details") ??
+      within(root).queryByRole("button", { name: /reasoning|thinking/i });
+    expect(
+      collapsible,
+      "persisted reasoning should be collapsed",
+    ).not.toBeNull();
+    if (collapsible instanceof HTMLDetailsElement) {
+      expect(collapsible).not.toHaveAttribute("open");
+      await user.click(collapsible.querySelector("summary") as HTMLElement);
+    } else {
+      expect(collapsible).toHaveAttribute("aria-expanded", "false");
+      await user.click(collapsible as HTMLElement);
+    }
+
+    expect(within(root).getByText("Chosen").closest("strong")).not.toBeNull();
+    expect(within(root).getByText(/second line/)).toBeInTheDocument();
+  });
+
+  it("AC-017 attachment image opens a lightbox that closes on close and Escape", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    descriptor.capabilities.supports_attachments = true;
+    descriptor.capabilities.max_attachment_bytes = 1_000_000;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    const picture: AttachmentInfo = {
+      attachment_id: "att-img",
+      thread_id: "thread-img",
+      name: "shot.png",
+      mime_type: "image/png",
+      size_bytes: 128,
+      sha256: "d".repeat(64),
+      created_at: 1,
+    };
+    client.http.getAttachment.mockResolvedValue(
+      new Blob(["png-bytes"], { type: "image/png" }),
+    );
+    seedThread(
+      client,
+      { thread_id: "thread-img", title: "Image attachment", status: "idle" },
+      {
+        turns: [
+          turn({
+            thread_id: "thread-img",
+            turn_id: "turn-img",
+            status: "completed",
+            user_message: { text: "look at this", attachments: ["att-img"] },
+          }),
+        ],
+        attachments: [picture],
+      },
+    );
+
+    renderApp(client);
+    await user.click(
+      await screen.findByRole("button", { name: "Preview shot.png" }),
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    const image = await within(timeline).findByRole("img", {
+      name: "shot.png",
+    });
+    fireEvent.click(image);
+
+    const lightbox = findLightbox();
+    expect(
+      lightbox,
+      "the attachment image should open a lightbox",
+    ).not.toBeNull();
+    expect(
+      within(lightbox as HTMLElement).getByRole("img"),
+      "the lightbox should show the attachment image",
+    ).toBeInTheDocument();
+    await user.click(
+      within(lightbox as HTMLElement).getByRole("button", { name: /close/i }),
+    );
+    expect(findLightbox()).toBeNull();
+
+    fireEvent.click(image);
+    expect(findLightbox()).not.toBeNull();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(findLightbox()).toBeNull();
+  });
+
+  it("AC-017 long user message starts collapsed with a gradient and keeps attachments", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    descriptor.capabilities.supports_attachments = true;
+    descriptor.capabilities.max_attachment_bytes = 1_000_000;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    const tail = "TAILMARKER-complete-message-ends-here";
+    const note: AttachmentInfo = {
+      attachment_id: "att-note",
+      thread_id: "thread-long",
+      name: "note.txt",
+      mime_type: "text/plain",
+      size_bytes: 32,
+      sha256: "e".repeat(64),
+      created_at: 1,
+    };
+    seedThread(
+      client,
+      { thread_id: "thread-long", title: "Long message", status: "idle" },
+      {
+        turns: [
+          turn({
+            thread_id: "thread-long",
+            turn_id: "turn-long",
+            status: "completed",
+            user_message: {
+              text: `${"BEGIN-LONG ".repeat(200)}${tail}`,
+              attachments: ["att-note"],
+            },
+          }),
+        ],
+        attachments: [note],
+      },
+    );
+
+    renderApp(client);
+    const root = await waitFor(() => {
+      const found = document.querySelector(
+        '[data-turn-id="turn-long"]',
+      ) as HTMLElement | null;
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+
+    const reveal = within(root).queryByRole("button", {
+      name: /show full message/i,
+    });
+    expect(
+      reveal,
+      "a collapsed long message needs a Show full message control",
+    ).not.toBeNull();
+    expect(
+      !(root.textContent ?? "").includes(tail) || hasCollapseStyle(root),
+      "the long message should start collapsed",
+    ).toBe(true);
+    expect(
+      hasGradient(root),
+      "the collapsed message should show a gradient fade",
+    ).toBe(true);
+    expect(
+      within(root).getByRole("button", { name: "Preview note.txt" }),
+    ).toBeInTheDocument();
+
+    await user.click(reveal as HTMLElement);
+    expect((root.textContent ?? "").includes(tail)).toBe(true);
+    expect(
+      within(root).getByRole("button", { name: "Preview note.txt" }),
+    ).toBeInTheDocument();
   });
 });

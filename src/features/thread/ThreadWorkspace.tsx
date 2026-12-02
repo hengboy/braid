@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Composer, type ComposerDraft, type ContextChip } from "./Composer";
 import { QueueBar } from "./QueueBar";
+import { ThreadNow } from "./ThreadNow";
 import { VirtualTimeline } from "./VirtualTimeline";
 
 export type ThreadWorkspaceProps = {
@@ -383,198 +384,213 @@ export function ThreadWorkspace({
   };
 
   return (
-    <section
-      aria-label="Thread workspace"
-      className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
-    >
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-4 py-2">
-        <div className="flex min-w-0 flex-1 basis-full items-center gap-1.5 min-[901px]:basis-auto">
-          {projectName ? (
-            <>
-              <Folder
-                aria-hidden="true"
-                className="hidden size-3.5 shrink-0 text-muted-foreground min-[901px]:block"
-              />
-              <span className="hidden max-w-40 truncate text-xs text-muted-foreground min-[901px]:block">
-                {projectName}
-              </span>
-              <span
-                aria-hidden="true"
-                className="hidden text-xs text-muted-foreground min-[901px]:inline"
-              >
-                /
-              </span>
-            </>
-          ) : null}
-          {titleDraft === null ? (
-            <>
-              <h1 className="min-w-0 truncate text-sm font-semibold">
-                {thread.title.trim() || "New thread"}
-              </h1>
-              <span className="shrink-0 text-xs text-muted-foreground">
-                {THREAD_STATUS[thread.status]?.label ?? "Unknown"}
-              </span>
-            </>
-          ) : (
-            <form
-              className="flex min-w-0 items-center gap-1"
-              onSubmit={(event) => {
-                event.preventDefault();
-                commitTitle();
-              }}
-            >
-              <input
-                aria-label="Thread title"
-                className="h-7 min-w-0 rounded-md border border-border bg-surface px-2 text-sm text-foreground transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-invalid:border-danger aria-invalid:focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-45"
-                value={titleDraft}
-                onChange={(event) => setTitleDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    commitTitle();
-                  } else if (event.key === "Escape") {
-                    setTitleDraft(null);
-                  }
+    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+      <section
+        aria-label="Thread workspace"
+        className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
+      >
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-4 py-2">
+          <div className="flex min-w-0 flex-1 basis-full items-center gap-1.5 min-[901px]:basis-auto">
+            {projectName ? (
+              <>
+                <Folder
+                  aria-hidden="true"
+                  className="hidden size-3.5 shrink-0 text-muted-foreground min-[901px]:block"
+                />
+                <span className="hidden max-w-40 truncate text-xs text-muted-foreground min-[901px]:block">
+                  {projectName}
+                </span>
+                <span
+                  aria-hidden="true"
+                  className="hidden text-xs text-muted-foreground min-[901px]:inline"
+                >
+                  /
+                </span>
+              </>
+            ) : null}
+            {titleDraft === null ? (
+              <>
+                <h1 className="min-w-0 truncate text-sm font-semibold">
+                  {thread.title.trim() || "New thread"}
+                </h1>
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {THREAD_STATUS[thread.status]?.label ?? "Unknown"}
+                </span>
+              </>
+            ) : (
+              <form
+                className="flex min-w-0 items-center gap-1"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  commitTitle();
                 }}
-              />
-              <Button size="sm" type="submit">
-                Save
-              </Button>
+              >
+                <input
+                  aria-label="Thread title"
+                  className="h-7 min-w-0 rounded-md border border-border bg-surface px-2 text-sm text-foreground transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-invalid:border-danger aria-invalid:focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-45"
+                  value={titleDraft}
+                  onChange={(event) => setTitleDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      commitTitle();
+                    } else if (event.key === "Escape") {
+                      setTitleDraft(null);
+                    }
+                  }}
+                />
+                <Button size="sm" type="submit">
+                  Save
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  type="button"
+                  onClick={() => setTitleDraft(null)}
+                >
+                  Cancel
+                </Button>
+              </form>
+            )}
+          </div>
+          <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
+            {hiddenSpace ? null : (
               <Button
                 size="sm"
                 variant="ghost"
-                type="button"
-                onClick={() => setTitleDraft(null)}
+                aria-label="Review"
+                aria-expanded={reviewOpen}
+                onClick={onToggleReview}
               >
-                Cancel
+                <PanelRight aria-hidden="true" className="size-3.5" />
               </Button>
-            </form>
-          )}
-        </div>
-        <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
-          {hiddenSpace ? null : (
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label="Review"
-              aria-expanded={reviewOpen}
-              onClick={onToggleReview}
-            >
-              <PanelRight aria-hidden="true" className="size-3.5" />
-            </Button>
-          )}
-          {titleDraft === null && onRenameThread ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label="Rename thread"
-              onClick={() => setTitleDraft(thread.title)}
-            >
-              <Pencil aria-hidden="true" className="size-3.5" />
-            </Button>
-          ) : null}
-          {/* Holding the queue is offered once a stop is in flight. */}
-          {activeTurn ? (
-            stoppingTurnId === activeTurn.turn_id ? (
+            )}
+            {titleDraft === null && onRenameThread ? (
               <Button
                 size="sm"
-                variant="outline"
-                onClick={() => cancelCommand(true)}
+                variant="ghost"
+                aria-label="Rename thread"
+                onClick={() => setTitleDraft(thread.title)}
               >
-                Stop &amp; hold queue
+                <Pencil aria-hidden="true" className="size-3.5" />
               </Button>
-            ) : (
-              <Button
-                size="sm"
-                variant="danger"
-                className="h-6 px-2 text-[0.7rem]"
-                onClick={() => {
-                  setStoppingTurnId(activeTurn.turn_id);
-                  cancelCommand(false);
-                }}
-              >
-                Cancel
-              </Button>
-            )
-          ) : null}
+            ) : null}
+            {/* Holding the queue is offered once a stop is in flight. */}
+            {activeTurn ? (
+              stoppingTurnId === activeTurn.turn_id ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => cancelCommand(true)}
+                >
+                  Stop &amp; hold queue
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  className="h-6 px-2 text-[0.7rem]"
+                  onClick={() => {
+                    setStoppingTurnId(activeTurn.turn_id);
+                    cancelCommand(false);
+                  }}
+                >
+                  Cancel
+                </Button>
+              )
+            ) : null}
+          </div>
         </div>
-      </div>
 
-      {pullRequestsByThread?.[thread.thread_id]?.length ? (
-        <div className="px-4 pb-1">
-          <PullRequestBadges
-            pullRequests={pullRequestsByThread[thread.thread_id]}
-            onRefresh={
-              onRefreshPullRequests
-                ? () => onRefreshPullRequests(thread.thread_id)
-                : undefined
-            }
-          />
-        </div>
-      ) : null}
+        {pullRequestsByThread?.[thread.thread_id]?.length ? (
+          <div className="px-4 pb-1">
+            <PullRequestBadges
+              pullRequests={pullRequestsByThread[thread.thread_id]}
+              onRefresh={
+                onRefreshPullRequests
+                  ? () => onRefreshPullRequests(thread.thread_id)
+                  : undefined
+              }
+            />
+          </div>
+        ) : null}
 
-      {thread.status === "interrupted" ? (
-        <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
-          <CardHeader>
-            <CardTitle>Turn interrupted</CardTitle>
-          </CardHeader>
-          <CardContent>
-            The host restarted while this turn was running. Send a new message
-            to continue the thread.
-          </CardContent>
-        </Card>
-      ) : null}
-      {thread.status === "auth_required" ? (
-        <Card className="mx-4 mt-2 border-danger/60 bg-danger-surface">
-          <CardHeader>
-            <CardTitle>Provider sign-in required</CardTitle>
-          </CardHeader>
-          <CardContent>
-            Sign in to {thread.provider} on the host, then retry the message.
-          </CardContent>
-        </Card>
-      ) : null}
-      {cleaned ? (
-        <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
-          This cleaned workspace is read-only. Its history and conversation-only
-          rollback stay available.
-        </p>
-      ) : null}
-
-      {turns.length === 0 &&
-      !hot &&
-      approvals.length === 0 &&
-      (activities ?? []).length === 0 ? (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
-          <img
-            src="/favicon.svg"
-            alt="Braid"
-            className="size-14 shrink-0 invert opacity-80"
-          />
-          <p className="text-base font-medium tracking-tight text-foreground">
-            Hey, what should we build today?
+        {thread.status === "interrupted" ? (
+          <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
+            <CardHeader>
+              <CardTitle>Turn interrupted</CardTitle>
+            </CardHeader>
+            <CardContent>
+              The host restarted while this turn was running. Send a new message
+              to continue the thread.
+            </CardContent>
+          </Card>
+        ) : null}
+        {thread.status === "auth_required" ? (
+          <Card className="mx-4 mt-2 border-danger/60 bg-danger-surface">
+            <CardHeader>
+              <CardTitle>Provider sign-in required</CardTitle>
+            </CardHeader>
+            <CardContent>
+              Sign in to {thread.provider} on the host, then retry the message.
+            </CardContent>
+          </Card>
+        ) : null}
+        {cleaned ? (
+          <p className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground">
+            This cleaned workspace is read-only. Its history and
+            conversation-only rollback stay available.
           </p>
-          <p className="text-sm text-muted-foreground">
-            Pick a project, describe the task, and let the agents work.
-          </p>
-        </div>
-      ) : (
-        <VirtualTimeline
-          turns={turns}
-          approvals={approvals}
-          hot={hot}
-          onCommand={onCommand}
-          onGetBlob={onGetBlob}
-          attachments={attachments}
-          onGetAttachment={onGetAttachment}
-          workspace={workspace}
-          workspaceExclusive={workspaceExclusive}
-          activities={activities}
-          onOpenDiff={onOpenDiff}
-        />
-      )}
+        ) : null}
+
+        {turns.length === 0 &&
+        !hot &&
+        approvals.length === 0 &&
+        (activities ?? []).length === 0 ? (
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+            <img
+              src="/favicon.svg"
+              alt="Braid"
+              className="size-14 shrink-0 invert opacity-80"
+            />
+            <p className="text-base font-medium tracking-tight text-foreground">
+              Hey, what should we build today?
+            </p>
+            <p className="text-sm text-muted-foreground">
+              Pick a project, describe the task, and let the agents work.
+            </p>
+          </div>
+        ) : (
+          <VirtualTimeline
+            turns={turns}
+            approvals={approvals}
+            hot={hot}
+            onCommand={onCommand}
+            onGetBlob={onGetBlob}
+            attachments={attachments}
+            onGetAttachment={onGetAttachment}
+            workspace={workspace}
+            workspaceExclusive={workspaceExclusive}
+            activities={activities}
+            onOpenDiff={onOpenDiff}
+          />
+        )}
+      </section>
 
       <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+        {running ? (
+          <ThreadNow
+            thread={thread}
+            activeTurn={activeTurn}
+            hot={hot}
+            queuedCount={queuedTurns.length}
+            pendingApprovals={
+              approvals.filter((approval) => approval.status === "pending")
+                .length
+            }
+            onCancel={cancelCommand}
+          />
+        ) : null}
         {/* A queue only exists behind a running turn or a held queue; once the
             thread is idle and unheld the host dispatches queued rows at once. */}
         {queuedTurns.length > 0 && (thread.queue_held || running) ? (
@@ -613,6 +629,6 @@ export function ThreadWorkspace({
           onRefreshProviders={onRefreshProviders}
         />
       </div>
-    </section>
+    </div>
   );
 }
