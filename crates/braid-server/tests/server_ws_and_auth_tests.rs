@@ -2210,6 +2210,7 @@ async fn hello_capabilities_advertise_new_host_features() {
         for flag in [
             "supports_diagnostics",
             "supports_pr_sync",
+            "supports_issue_sync",
             "supports_handoff",
         ] {
             assert_eq!(capabilities[flag], json!(true), "{capabilities}");

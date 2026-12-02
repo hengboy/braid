@@ -1325,6 +1325,7 @@ async fn embedded_host_wires_federation_sandbox_diagnostics_and_capabilities() {
         "supports_remote_fs",
         "supports_diagnostics",
         "supports_pr_sync",
+        "supports_issue_sync",
         "supports_handoff",
     ] {
         record(

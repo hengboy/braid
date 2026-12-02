@@ -24,11 +24,14 @@ use crate::api_attachments;
 use crate::api_auth;
 use crate::api_blobs;
 use crate::api_diagnostics;
+use crate::api_forge;
 use crate::api_fs;
 use crate::api_git;
 use crate::api_health;
 use crate::api_hosts;
 use crate::api_projects;
+use crate::api_threads;
+use crate::api_usage;
 use crate::config::memory_credential_present;
 use crate::state::ServerState;
 use crate::ws_pty;
@@ -153,6 +156,13 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/projects/{project_id}/quick-actions",
             get(api_git::quick_actions),
         )
+        .route(
+            "/projects/{project_id}/pull-requests",
+            get(api_forge::pull_requests),
+        )
+        .route("/projects/{project_id}/issues", get(api_forge::issues))
+        .route("/threads/search", get(api_threads::search))
+        .route("/usage", get(api_usage::usage))
         .route(
             "/threads/{thread_id}/checkpoints",
             get(api_git::list_checkpoints),

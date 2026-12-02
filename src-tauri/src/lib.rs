@@ -32,8 +32,8 @@ use braid_core::runtime::{
 };
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
 use braid_git::{
-    GitDiffService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
-    WorkspaceWatcherConfig,
+    GitDiffService, GitForgeReadService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig,
+    WorkspaceWatcher, WorkspaceWatcherConfig,
 };
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind};
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION};
@@ -553,6 +553,7 @@ async fn start_host(
         watcher: watcher.clone(),
         quick_action: pty.clone(),
         pull_request: Arc::new(GitPullRequestService::new()),
+        forge: Arc::new(GitForgeReadService::new()),
     };
 
     let runtime_handle = Runtime::spawn_with_ports(
@@ -710,6 +711,7 @@ fn host_descriptor(
             supports_remote_fs,
             supports_diagnostics: true,
             supports_pr_sync: true,
+            supports_issue_sync: true,
             supports_handoff: true,
         },
     }

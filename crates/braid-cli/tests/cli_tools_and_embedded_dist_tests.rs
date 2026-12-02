@@ -1022,6 +1022,7 @@ mod local_embedded_host {
         for key in [
             "supports_diagnostics",
             "supports_pr_sync",
+            "supports_issue_sync",
             "supports_handoff",
             "supports_remote_fs",
         ] {

@@ -19,7 +19,7 @@ use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
 };
-use braid_protocol::http::PullRequestRecord;
+use braid_protocol::http::{IssueSummary, PullRequestRecord, PullRequestSummary};
 use serde::{Deserialize, Serialize};
 
 /// An agent event normalised from a provider-specific wire format.
@@ -629,6 +629,42 @@ pub trait PullRequestPort: Send + Sync {
         _request: PullRequestSyncRequest,
     ) -> Result<Vec<PullRequestRecord>, PortError> {
         Ok(Vec::new())
+    }
+}
+
+/// A read-only request for the open forge work of one project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeReadRequest {
+    /// Project the repository belongs to.
+    pub project_id: String,
+    /// Repository root whose `origin` remote identifies the forge.
+    pub repository_root: PathBuf,
+}
+
+/// Read-only, bounded discovery of a project's open pull requests and issues.
+///
+/// A host without a forge client reports an error so the server can mark the project unavailable
+/// instead of showing an empty list as a successful read. Implementations bound both the number of
+/// rows and the time spent waiting for the forge.
+#[async_trait]
+pub trait ForgeReadPort: Send + Sync {
+    /// Return at most fifty open pull requests.
+    async fn pull_requests(
+        &self,
+        _request: ForgeReadRequest,
+    ) -> Result<Vec<PullRequestSummary>, PortError> {
+        Err(PortError::new(
+            ErrorCode::Unsupported,
+            "this host does not provide forge reads",
+        ))
+    }
+
+    /// Return at most fifty open issues.
+    async fn issues(&self, _request: ForgeReadRequest) -> Result<Vec<IssueSummary>, PortError> {
+        Err(PortError::new(
+            ErrorCode::Unsupported,
+            "this host does not provide forge reads",
+        ))
     }
 }
 

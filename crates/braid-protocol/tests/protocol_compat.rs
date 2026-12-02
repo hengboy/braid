@@ -6,7 +6,10 @@ use braid_protocol::domain::{
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind, ProviderHealthStatus};
-use braid_protocol::http::ErrorBody;
+use braid_protocol::http::{
+    ErrorBody, IssueSummary, ProjectIssues, ProjectPullRequests, PullRequestSummary,
+    ThreadSearchResponse, ThreadSearchResult, UsageGroup, UsageSummary,
+};
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams,
     RpcErrorResponse, RpcRequest, RpcSuccess, TurnHotSnapshot,
@@ -2021,4 +2024,167 @@ fn thread_deleted_stays_known_while_a_future_event_is_unknown() {
         !event_type_is_known("future_thread_lifecycle_event"),
         "an unrecognized event type must still degrade to Unknown"
     );
+}
+
+#[test]
+fn host_capabilities_missing_supports_issue_sync_defaults_false() {
+    let caps: HostCapabilities = serde_json::from_value(json!({
+        "supports_pr_sync": true
+    }))
+    .expect("old host capabilities must deserialize");
+    assert!(caps.supports_pr_sync);
+    assert!(
+        !caps.supports_issue_sync,
+        "missing supports_issue_sync must default to false for older peers"
+    );
+}
+
+#[test]
+fn thread_search_result_round_trips_and_unknown_match_kind_falls_back() {
+    let result: ThreadSearchResult = serde_json::from_value(json!({
+        "thread_id": "t-search",
+        "project_id": "p-search",
+        "title": "Search title",
+        "match_kind": "title",
+        "archived_at": 123_i64,
+        "updated_at": 456_i64,
+        "future_flag": true
+    }))
+    .expect("thread search result must deserialize");
+    let value = serde_json::to_value(&result).expect("serialize");
+    assert_eq!(value["thread_id"], json!("t-search"));
+    assert_eq!(value["project_id"], json!("p-search"));
+    assert_eq!(value["match_kind"], json!("title"));
+    assert_eq!(value["archived_at"], json!(123));
+    assert_eq!(value["updated_at"], json!(456));
+    assert!(value.get("future_flag").is_none());
+
+    let unknown: ThreadSearchResult = serde_json::from_value(json!({
+        "thread_id": "t-unknown",
+        "project_id": "p-unknown",
+        "title": "Unknown match",
+        "match_kind": "semantic",
+        "archived_at": null,
+        "updated_at": 1_i64
+    }))
+    .expect("unknown match kind must deserialize");
+    let value = serde_json::to_value(&unknown).expect("serialize");
+    assert_eq!(value["match_kind"], json!("unknown"));
+    assert!(value["archived_at"].is_null());
+}
+
+#[test]
+fn thread_search_response_round_trips_additively() {
+    let response: ThreadSearchResponse = serde_json::from_value(json!({
+        "results": [{
+            "thread_id": "t-1",
+            "project_id": "p-1",
+            "title": "Hit",
+            "match_kind": "message",
+            "archived_at": null,
+            "updated_at": 10
+        }],
+        "future_flag": true
+    }))
+    .expect("search response must deserialize");
+    assert_eq!(response.results.len(), 1);
+    let value = serde_json::to_value(&response).expect("serialize");
+    assert_eq!(value["results"][0]["match_kind"], json!("message"));
+    assert!(value.get("future_flag").is_none());
+}
+
+#[test]
+fn usage_summary_round_trips_and_reuses_turn_usage() {
+    let summary: UsageSummary = serde_json::from_value(json!({
+        "days": 7,
+        "totals": {
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "total_tokens": 30,
+            "cost_usd": null
+        },
+        "providers": [{
+            "key": "codex",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "total_tokens": 30,
+                "cost_usd": null
+            }
+        }],
+        "models": [],
+        "projects": [],
+        "future_flag": true
+    }))
+    .expect("usage summary must deserialize");
+    assert_eq!(summary.days, 7);
+    assert_eq!(summary.totals.input_tokens, 10);
+    assert_eq!(summary.providers.len(), 1);
+    let value = serde_json::to_value(&summary).expect("serialize");
+    assert_eq!(value["totals"]["total_tokens"], json!(30));
+    assert!(value.get("future_flag").is_none());
+
+    let group: UsageGroup = serde_json::from_value(json!({
+        "key": "proj",
+        "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3, "cost_usd": 0.5},
+        "future_flag": true
+    }))
+    .expect("usage group must deserialize");
+    assert_eq!(group.key, "proj");
+    assert_eq!(group.usage.cost_usd, Some(0.5));
+}
+
+#[test]
+fn forge_read_summaries_round_trip_additively() {
+    let prs: ProjectPullRequests = serde_json::from_value(json!({
+        "project_id": "p-1",
+        "pull_requests": [{
+            "number": 7,
+            "title": "Add sidebar",
+            "state": "open",
+            "head_branch": "feat/sidebar",
+            "base_branch": "main",
+            "url": "https://github.com/o/r/pull/7",
+            "future_flag": true
+        }],
+        "unavailable": false,
+        "future_flag": true
+    }))
+    .expect("project pull requests must deserialize");
+    assert_eq!(prs.project_id, "p-1");
+    assert!(!prs.unavailable);
+    assert_eq!(prs.pull_requests.len(), 1);
+    assert_eq!(prs.pull_requests[0].number, 7);
+    let value = serde_json::to_value(&prs).expect("serialize");
+    assert_eq!(value["pull_requests"][0]["state"], json!("open"));
+    assert!(value.get("future_flag").is_none());
+
+    let issues: ProjectIssues = serde_json::from_value(json!({
+        "project_id": "p-2",
+        "issues": [{
+            "number": 11,
+            "title": "Fix search",
+            "labels": ["bug", "sidebar"],
+            "url": "https://github.com/o/r/issues/11",
+            "future_flag": true
+        }],
+        "unavailable": true,
+        "future_flag": true
+    }))
+    .expect("project issues must deserialize");
+    assert!(issues.unavailable);
+    assert_eq!(issues.issues.len(), 1);
+    assert_eq!(issues.issues[0].labels, vec!["bug", "sidebar"]);
+    let value = serde_json::to_value(&issues).expect("serialize");
+    assert_eq!(value["issues"][0]["number"], json!(11));
+    assert!(value.get("future_flag").is_none());
+
+    let _pr: PullRequestSummary = serde_json::from_value(json!({
+        "number": 1, "title": "t", "state": "draft", "head_branch": "h", "base_branch": "b", "url": "u"
+    }))
+    .expect("pull request summary must deserialize");
+    let _issue: IssueSummary = serde_json::from_value(json!({
+        "number": 2, "title": "i", "labels": [], "url": "u"
+    }))
+    .expect("issue summary must deserialize");
 }

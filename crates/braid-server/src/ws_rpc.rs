@@ -662,6 +662,7 @@ pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_remote_fs: !state.allowed_project_roots.is_empty(),
             supports_diagnostics: true,
             supports_pr_sync: true,
+            supports_issue_sync: true,
             supports_handoff: true,
         },
     }

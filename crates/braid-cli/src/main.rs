@@ -29,8 +29,8 @@ use braid_core::ports::{ProviderAdapter, ProviderRegistry, SecretStore};
 use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
 use braid_git::{
-    GitDiffService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
-    WorkspaceWatcherConfig,
+    GitDiffService, GitForgeReadService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig,
+    WorkspaceWatcher, WorkspaceWatcherConfig,
 };
 use braid_protocol::host::HostKind;
 use braid_pty::{PtyManager, PtyManagerConfig};
@@ -284,6 +284,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         watcher: watcher.clone(),
         quick_action: pty.clone(),
         pull_request: Arc::new(GitPullRequestService::new()),
+        forge: Arc::new(GitForgeReadService::new()),
     };
 
     let runtime = Runtime::spawn_with_ports(
