@@ -540,6 +540,67 @@ async fn supervised_control_request_round_trip_and_watchdog_pause() {
     );
 }
 
+// REQ-014 / AC-019 answer path: an answered decision keeps its single answer text on the control
+// response, so the Claude CLI user-input path does not regress.
+#[tokio::test]
+async fn answered_decision_keeps_the_single_answer_text_on_the_control_response() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("user-input.log");
+    let cli = adapter(&log).with_env("FAKE_CLAUDE_APPROVAL", "1");
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start answered turn");
+
+    let request_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested { request_id, .. }) => {
+                    break request_id;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the approval request"),
+            }
+        }
+    })
+    .await
+    .expect("approval request should arrive");
+
+    cli.respond_approval(
+        &handle,
+        &request_id,
+        ApprovalDecision {
+            outcome: ApprovalOutcome::Answered,
+            answer: Some("Use the staging branch".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("respond with the answer");
+
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn did not complete after the answer: {events:?}"
+    );
+
+    let response = log_lines(&log)
+        .into_iter()
+        .find(|entry| entry.get("type").and_then(Value::as_str) == Some("control_response"))
+        .expect("control_response should be logged");
+    assert!(
+        has_string_value(&response, "Use the staging branch"),
+        "the submitted answer text must reach the CLI: {response}"
+    );
+    assert!(
+        has_string_value(&response, "allow"),
+        "an answered decision allows the request: {response}"
+    );
+}
+
 #[tokio::test]
 async fn steer_injects_a_second_user_frame_and_streams_text() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -1,10 +1,10 @@
 use serde_json::json;
 
 use braid_protocol::domain::{
-    Approval, ApprovalStatus, InteractionMode, PermissionMode, ServerEvent, Thread, ThreadStatus,
-    ToolCallCategory, ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolCompactionMetadata,
-    ToolFileChange, ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem, ToolTodoStatus,
-    ToolWebMetadata, ToolWebResult, Turn, TurnStatus,
+    Approval, ApprovalDecision, ApprovalStatus, InteractionMode, PermissionMode, ServerEvent,
+    Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata, ToolCallProgress, ToolCallStatus,
+    ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem,
+    ToolTodoStatus, ToolWebMetadata, ToolWebResult, Turn, TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind, ProviderHealthStatus};
@@ -2297,4 +2297,92 @@ fn oversized_inline_input_marker_round_trips_on_the_wire() {
     let decoded: ToolCallProgress = serde_json::from_value(value).unwrap();
     assert_eq!(decoded.input.as_deref(), Some(preview.as_str()));
     assert_eq!(decoded.input_truncated, Some(true));
+}
+
+// REQ-014 / AC-019: a decision for a multi-field question carries one answer per field as an
+// ordered list beside the legacy single `answer` field.
+#[test]
+fn approval_decision_answers_round_trip_in_field_order() {
+    let decision: ApprovalDecision = serde_json::from_value(json!({
+        "outcome": "answered",
+        "answers": ["first answer", "second answer"]
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&decision).unwrap();
+    assert_eq!(
+        value.get("answers"),
+        Some(&json!(["first answer", "second answer"])),
+        "an answered decision must serialize its ordered answers"
+    );
+    let decoded: ApprovalDecision = serde_json::from_value(value).unwrap();
+    let decoded_value = serde_json::to_value(&decoded).unwrap();
+    assert_eq!(
+        decoded_value["answers"],
+        json!(["first answer", "second answer"]),
+        "answers must keep their submitted field order across a round trip"
+    );
+}
+
+// REQ-014 / AC-019 legacy path: a decision from an older client carries only `answer`, and the
+// ordered list stays unset instead of being invented from that single string.
+#[test]
+fn legacy_decision_with_only_answer_keeps_answers_unset() {
+    let decision: ApprovalDecision = serde_json::from_value(json!({
+        "outcome": "answered",
+        "answer": "option-b"
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&decision).unwrap();
+    assert_eq!(value["answer"], json!("option-b"));
+    assert!(
+        value.get("answers").is_none_or(serde_json::Value::is_null),
+        "a legacy single answer must not populate the ordered answers: {value}"
+    );
+
+    let explicit_null: ApprovalDecision = serde_json::from_value(json!({
+        "outcome": "answered",
+        "answer": "option-b",
+        "answers": null
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&explicit_null).unwrap()["answer"],
+        json!("option-b")
+    );
+}
+
+// REQ-014: a decision that carries neither answer form stays valid, so an approve/deny decision
+// keeps decoding on the same type.
+#[test]
+fn decision_without_any_answer_round_trips_as_valid() {
+    let decision: ApprovalDecision =
+        serde_json::from_value(json!({ "outcome": "approved" })).unwrap();
+
+    let value = serde_json::to_value(&decision).unwrap();
+    assert_eq!(value["outcome"], json!("approved"));
+    let decoded: ApprovalDecision = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&decoded).unwrap()["outcome"],
+        json!("approved")
+    );
+}
+
+// REQ-001 / REQ-024: unknown additions stay ignored while the ordered answers survive.
+#[test]
+fn approval_decision_tolerates_unknown_extras_without_losing_answers() {
+    let decision: ApprovalDecision = serde_json::from_value(json!({
+        "outcome": "answered",
+        "answers": ["alpha", "beta"],
+        "future_field": { "nested": true }
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&decision).unwrap();
+    assert_eq!(value["answers"], json!(["alpha", "beta"]));
+    assert!(
+        value.get("future_field").is_none(),
+        "an unknown extra must not be written back onto the wire"
+    );
 }

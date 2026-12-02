@@ -43,7 +43,7 @@ use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
-use crate::runtime::supervisor::ActiveRunSupervisor;
+use crate::runtime::supervisor::{ActiveRunSupervisor, QuestionSubmission, question_submission};
 use crate::runtime::tool_activity::classify;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
 use crate::runtime::{RuntimeConfig, RuntimePorts, RuntimeSink};
@@ -2803,6 +2803,21 @@ impl Actor {
         }
 
         let kind = approval.kind;
+        let submission = if kind == ApprovalKind::UserInputQuestion {
+            match question_submission(&approval.request.payload, &decision) {
+                Some(submission) => Some(submission),
+                None => {
+                    return Ok(Outcome::rejected_with(
+                        thread_id,
+                        ErrorCode::ValidationFailed,
+                        "every required question needs a non-blank answer before it can be \
+                         resolved",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let status = resolved_status(decision.outcome);
         sqlx::query(
             "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_by_client = ?, \
@@ -2848,6 +2863,16 @@ impl Actor {
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(approval.thread_id.clone());
+        if decision.outcome == ApprovalOutcome::Answered
+            && let Some(submission) = submission.as_ref()
+        {
+            outcome.events.push((
+                "activity",
+                ServerEvent::Activity {
+                    activity: user_question_activity(&approval, submission, now),
+                },
+            ));
+        }
         outcome.events.push((
             "approval_resolved",
             ServerEvent::ApprovalResolved { approval },
@@ -5484,6 +5509,7 @@ async fn cancel_pending_approvals(
         outcome: ApprovalOutcome::Cancelled,
         modified_input: None,
         answer: None,
+        answers: None,
     };
     let decision_json = serde_json::to_string(&decision)?;
     let mut cancelled = Vec::with_capacity(rows.len());
@@ -5771,6 +5797,43 @@ fn push_action_event(
             workspace_id: workspace_id.to_owned(),
             event,
         }),
+    }
+}
+
+/// Timeline history for one resolved structured question.
+///
+/// The payload carries the recorded fields with the submitted answers in field order; draft text
+/// that never reached the decision is not part of it.
+fn user_question_activity(
+    approval: &Approval,
+    submission: &QuestionSubmission,
+    now: i64,
+) -> Activity {
+    let questions: Vec<Value> = submission
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let mut question = json!({ "id": field.id.clone(), "text": field.text.clone() });
+            if let Some(answer) = submission.answers.get(index) {
+                question["answer"] = json!(answer);
+            }
+            question
+        })
+        .collect();
+    let summary = match submission.fields.as_slice() {
+        [] => "Answered a question".to_owned(),
+        [field] if !field.text.is_empty() => field.text.clone(),
+        fields => format!("Answered {} questions", fields.len()),
+    };
+    Activity {
+        activity_id: uuid::Uuid::now_v7().to_string(),
+        thread_id: approval.thread_id.clone(),
+        turn_id: Some(approval.turn_id.clone()),
+        kind: ActivityKind::UserQuestion,
+        summary,
+        payload: json!({ "questions": questions, "answers": submission.answers }),
+        created_at: now,
     }
 }
 

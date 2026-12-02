@@ -1202,6 +1202,7 @@ fn decision(outcome: ApprovalOutcome) -> ApprovalDecision {
         outcome,
         modified_input: None,
         answer: None,
+        answers: None,
     }
 }
 
@@ -2235,6 +2236,71 @@ fn request_part(approval_id: &str) -> String {
         .expect("approval id should carry a request part")
 }
 
+/// A two-field question whose fields are both required and whose ids are not alphabetical, so a
+/// test can tell field order apart from a sorted key list.
+fn two_field_question_script() -> MockTurnScript {
+    MockTurnScript {
+        events: vec![NormalizedAgentEvent::ApprovalRequested {
+            request_id: "question-two".to_owned(),
+            kind: ApprovalKind::UserInputQuestion,
+            request: ApprovalRequest {
+                tool_name: None,
+                command: None,
+                payload: json!({
+                    "questions": [
+                        {
+                            "id": "zeta",
+                            "text": "Which branch?",
+                            "required": true,
+                            "options": ["option-a", "option-b"]
+                        },
+                        {
+                            "id": "alpha",
+                            "text": "Which reviewer?",
+                            "required": true,
+                            "options": ["option-c", "option-d"]
+                        }
+                    ]
+                }),
+            },
+        }],
+        await_approval: true,
+        ..Default::default()
+    }
+}
+
+/// Builds an answered decision carrying the ordered answers and nothing in the legacy field.
+///
+/// Built through JSON so the assertion stays a runtime observation of the wire contract rather
+/// than a compile-time reference to the field under test.
+fn answered_with_answers(answers: &[&str]) -> ApprovalDecision {
+    serde_json::from_value(json!({
+        "outcome": "answered",
+        "modified_input": null,
+        "answers": answers,
+    }))
+    .expect("an answered decision with ordered answers")
+}
+
+/// Every committed `user_question` activity on one thread's event stream, in commit order.
+async fn user_question_activities(storage: &Storage, thread_id: &str) -> Vec<Value> {
+    committed_payloads(storage, thread_id, "activity")
+        .await
+        .into_iter()
+        .filter(|event| event["type"] == json!("activity"))
+        .filter(|event| event["activity"]["kind"] == json!("user_question"))
+        .filter_map(|event| event.get("activity").cloned())
+        .collect()
+}
+
+fn decision_answers(decision: &ApprovalDecision) -> Value {
+    serde_json::to_value(decision)
+        .expect("decision json")
+        .get("answers")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
 // AC-006: an answered question is stored as answered, attributed to the client, and delivered to
 // the provider as a structured answer rather than a tool-approval decision.
 #[tokio::test]
@@ -2259,6 +2325,7 @@ async fn answered_question_persists_answer_and_calls_respond_user_input() {
                     outcome: ApprovalOutcome::Answered,
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
+                    answers: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -2390,6 +2457,7 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     outcome: ApprovalOutcome::Answered,
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
+                    answers: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -2414,6 +2482,7 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     outcome: ApprovalOutcome::Answered,
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
+                    answers: None,
                 },
                 client_id: Some("other-ui".to_owned()),
             },
@@ -2464,6 +2533,310 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
     assert_eq!(tool.provider.tool_decisions().len(), 1);
     assert!(tool.provider.user_input_answers().is_empty());
     tool.handle.shutdown().await;
+}
+
+// REQ-014 / AC-019: a two-field question resolves only when one non-blank answer per required
+// field arrives, and the provider receives both answers in field order.
+#[tokio::test]
+async fn two_field_question_resolves_with_ordered_answers() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    let submitted = rig.send("two-field-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    assert_eq!(approval.kind, ApprovalKind::UserInputQuestion);
+    assert_eq!(
+        approval.request.payload["questions"]
+            .as_array()
+            .expect("question list")
+            .len(),
+        2,
+        "the pending payload must carry both required fields: {:?}",
+        approval.request.payload
+    );
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "two-field-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one structured answer"
+    );
+    let answers = rig.provider.user_input_answers();
+    assert_eq!(answers[0].0, request_id);
+    assert_eq!(
+        answers[0].1.answers,
+        vec!["option-b".to_owned(), "option-d".to_owned()],
+        "both answers must reach the provider in field order"
+    );
+    assert!(
+        rig.provider.tool_decisions().is_empty(),
+        "an answered question must not be sent as a tool-approval decision"
+    );
+
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Answered);
+    assert_eq!(
+        decision_answers(stored.decision.as_ref().expect("decision")),
+        json!(["option-b", "option-d"]),
+        "the persisted decision must keep the ordered answers"
+    );
+
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
+}
+
+// REQ-014 / AC-019 counterexample: fewer answers than required fields, or a whitespace-only
+// answer, never resolves the question and never reaches the provider.
+#[tokio::test]
+async fn partial_or_blank_answers_leave_the_question_pending() {
+    for case in [vec!["option-b"], vec!["option-b", "   "]] {
+        let rig = QuestionRig::new(two_field_question_script()).await;
+        rig.send("partial-submit").await;
+        let approval = rig.wait_for_pending().await;
+
+        let response = rig
+            .submit(
+                "partial-answer",
+                Command::ApprovalRespond {
+                    thread_id: rig.tid.clone(),
+                    approval_id: approval.approval_id.clone(),
+                    decision: answered_with_answers(&case),
+                    client_id: Some("web-ui".to_owned()),
+                },
+            )
+            .await;
+        assert_ne!(
+            response.data["status"],
+            json!("answered"),
+            "a partial answer must not report the question answered: {:?} for {case:?}",
+            response.data
+        );
+
+        let stored = rig
+            .storage
+            .get_approval(&approval.approval_id)
+            .await
+            .expect("approval lookup")
+            .expect("approval exists");
+        assert_eq!(
+            stored.status,
+            ApprovalStatus::Pending,
+            "a partial answer must leave the approval pending: {case:?}"
+        );
+
+        // Give any stray provider delivery a chance to arrive before asserting that none did.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            rig.provider.user_input_answers().is_empty(),
+            "no partial answer may reach the provider: {case:?}"
+        );
+        assert!(
+            user_question_activities(&rig.storage, &rig.tid)
+                .await
+                .is_empty(),
+            "an unresolved question must not commit a history activity: {case:?}"
+        );
+        rig.handle.shutdown().await;
+    }
+}
+
+// REQ-014 / AC-019 legacy path: a one-field question still resolves from the single `answer`
+// field, and the submitted answer is recorded as a one-element ordered answer list.
+#[tokio::test]
+async fn legacy_single_answer_resolves_and_is_recorded() {
+    let rig = QuestionRig::new(question_script()).await;
+    let submitted = rig.send("legacy-answer-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+
+    let response = rig
+        .submit(
+            "legacy-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                    answers: None,
+                },
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive the single legacy answer"
+    );
+    assert_eq!(
+        rig.provider.user_input_answers()[0].1.answers,
+        vec!["option-b".to_owned()],
+        "the legacy single answer must arrive as a one-element ordered list"
+    );
+
+    let activities = user_question_activities(&rig.storage, &rig.tid).await;
+    assert_eq!(activities.len(), 1, "{activities:?}");
+    assert_eq!(activities[0]["payload"]["answers"], json!(["option-b"]));
+
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
+}
+
+// REQ-014 / AC-020: resolving an answered question commits exactly one resolved `user_question`
+// history activity in the same transaction as the approval resolution, and a replayed decision
+// never duplicates it.
+#[tokio::test]
+async fn answered_question_commits_one_history_activity_and_replays_do_not_duplicate_it() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    let submitted = rig.send("history-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+
+    let response = rig
+        .submit(
+            "history-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    // The command returns only after its transaction commits, so an immediate read shows the
+    // approval resolution and the history activity landing together.
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Answered);
+
+    let activities = user_question_activities(&rig.storage, &rig.tid).await;
+    assert_eq!(
+        activities.len(),
+        1,
+        "one resolved question must commit exactly one history activity: {activities:?}"
+    );
+    let activity = &activities[0];
+    assert_eq!(activity["thread_id"], json!(rig.tid.clone()));
+    assert_eq!(activity["turn_id"], json!(turn_id.clone()));
+    let activity_id = activity["activity_id"]
+        .as_str()
+        .expect("a committed history activity carries an id");
+    assert!(!activity_id.is_empty());
+    assert_ne!(activity_id, approval.approval_id);
+    assert_eq!(
+        activity["payload"]["answers"],
+        json!(["option-b", "option-d"]),
+        "the history activity must carry the submitted answers in order"
+    );
+    let payload = activity["payload"].to_string();
+    assert!(
+        payload.contains("zeta") && payload.contains("alpha"),
+        "the history activity must carry both questions: {payload}"
+    );
+    assert!(
+        payload.contains("Which branch?") && payload.contains("Which reviewer?"),
+        "the history activity must carry the question text: {payload}"
+    );
+    assert!(
+        !payload.contains("draft"),
+        "the history activity must not carry unresolved draft text: {payload}"
+    );
+
+    // A replay from another connected client is already accepted and writes nothing.
+    let replay = rig
+        .submit(
+            "history-answer-replay",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("other-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        replay.status,
+        CommandStatus::AlreadyAccepted,
+        "{:?}",
+        replay.data
+    );
+    assert_eq!(
+        user_question_activities(&rig.storage, &rig.tid).await.len(),
+        1,
+        "a replayed decision must not duplicate the history activity"
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "a replay must not send a second provider answer"
+    );
+    assert_eq!(rig.provider.user_input_answers().len(), 1);
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
 }
 
 // AC-006 / AC-002 terminal cleanup: a turn that buffered partial output and pended an approval

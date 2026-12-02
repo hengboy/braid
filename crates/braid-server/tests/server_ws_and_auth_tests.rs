@@ -569,6 +569,7 @@ fn decision(outcome: ApprovalOutcome) -> Value {
         outcome,
         modified_input: None,
         answer: None,
+        answers: None,
     })
     .expect("decision")
 }

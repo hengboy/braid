@@ -891,6 +891,92 @@ async fn approval_and_form_replies_use_v2_decision_and_answer_bodies() {
     );
 }
 
+// REQ-014 / AC-019: the ordered answers the supervisor extracts reach the OpenCode form-reply
+// body mapped positionally onto the recorded field keys, not onto sorted or invented keys.
+#[tokio::test]
+async fn two_field_form_reply_maps_ordered_answers_to_recorded_field_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"form.created","data":{"form":{"id":"form-2","sessionID":"session-1","title":"Release","fields":[{"key":"zeta","type":"string"},{"key":"alpha","type":"string"}]}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start two-field form turn");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested {
+                    request_id,
+                    kind,
+                    request,
+                }) => {
+                    assert_eq!(kind, ApprovalKind::UserInputQuestion);
+                    let keys: Vec<&str> = request.payload["fields"]
+                        .as_array()
+                        .expect("form fields")
+                        .iter()
+                        .filter_map(|field| field["key"].as_str())
+                        .collect();
+                    assert_eq!(
+                        keys,
+                        vec!["zeta", "alpha"],
+                        "the form keeps its recorded field order"
+                    );
+                    adapter
+                        .respond_user_input(
+                            &handle,
+                            &request_id,
+                            UserInputAnswers {
+                                answers: vec!["first answer".into(), "second answer".into()],
+                            },
+                        )
+                        .await
+                        .expect("respond with both answers");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the form request"),
+            }
+        }
+    })
+    .await
+    .expect("the form request should arrive within the timeout");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let form = requests
+        .iter()
+        .find(|entry| entry.path == "/api/session/session-1/form/form-2/reply")
+        .unwrap_or_else(|| panic!("form reply should be recorded: {requests:?}"));
+    let body: Value = serde_json::from_str(&form.body).expect("form reply body should be JSON");
+    let answer = body["answer"]
+        .as_object()
+        .unwrap_or_else(|| panic!("form reply must carry an answer object: {body}"));
+    assert_eq!(answer.len(), 2, "one answer per field: {body}");
+    assert_eq!(
+        answer.get("zeta"),
+        Some(&json!("first answer")),
+        "the first submitted answer maps to the first recorded field: {body}"
+    );
+    assert_eq!(
+        answer.get("alpha"),
+        Some(&json!("second answer")),
+        "the second submitted answer maps to the second recorded field: {body}"
+    );
+}
+
 #[tokio::test]
 async fn fork_returns_new_session_and_cancel_posts_interrupt_without_completion() {
     let dir = tempfile::tempdir().expect("tempdir");

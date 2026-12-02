@@ -40,7 +40,11 @@ export type Approval = { approval_id: string, thread_id: string, turn_id: string
 /**
  * The decision a client sends back for an approval request.
  */
-export type ApprovalDecision = { outcome: ApprovalOutcome, modified_input: unknown, answer: string | null, };
+export type ApprovalDecision = { outcome: ApprovalOutcome, modified_input: unknown, answer: string | null, 
+/**
+ * One answer per structured question, in question order.
+ */
+answers?: Array<string> | null, };
 
 /**
  * Kind of human interaction an approval row represents.

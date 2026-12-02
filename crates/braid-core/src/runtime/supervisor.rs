@@ -15,6 +15,7 @@ use braid_protocol::domain::{
     ServerEvent, Thread, Turn,
 };
 use braid_protocol::rpc::EventEnvelope;
+use serde_json::Value;
 use sqlx::{AssertSqlSafe, Row, Sqlite};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
@@ -49,6 +50,90 @@ struct ActiveRun {
     handle: crate::ports::TurnHandle,
     adapter: Arc<dyn ProviderAdapter>,
     forwarder: Option<JoinHandle<()>>,
+}
+
+/// One field of the structured question recorded on an approval request.
+pub(crate) struct QuestionField {
+    pub(crate) id: String,
+    pub(crate) text: String,
+    pub(crate) required: bool,
+}
+
+/// The ordered answers a decision submits for one structured question.
+pub(crate) struct QuestionSubmission {
+    pub(crate) fields: Vec<QuestionField>,
+    pub(crate) answers: Vec<String>,
+}
+
+/// Reads the fields of a recorded structured question.
+///
+/// An OpenCode v2 form carries `fields` keyed by `key`, while a provider-neutral payload carries
+/// `questions` with an `id` and `text`. Absent, misshapen or non-array metadata yields no fields
+/// instead of an error, so an unreadable payload can never panic the provider path.
+pub(crate) fn question_fields(payload: &Value) -> Vec<QuestionField> {
+    let Some(fields) = payload
+        .get("questions")
+        .or_else(|| payload.get("fields"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .map(|field| QuestionField {
+            id: field
+                .get("id")
+                .or_else(|| field.get("key"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            text: field
+                .get("text")
+                .or_else(|| field.get("label"))
+                .or_else(|| field.get("title"))
+                .or_else(|| field.get("question"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            required: field
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        })
+        .collect()
+}
+
+/// The ordered answers a decision submits for a structured question.
+///
+/// `answers` is authoritative when the client sent it, and the legacy single `answer` becomes a
+/// one-element list otherwise. An answered decision that leaves a required field blank or
+/// unanswered yields `None`, so the command path can keep the approval pending and the provider
+/// path can refuse to resume with a partial answer.
+pub(crate) fn question_submission(
+    payload: &Value,
+    decision: &ApprovalDecision,
+) -> Option<QuestionSubmission> {
+    let answers = decision
+        .answers
+        .clone()
+        .unwrap_or_else(|| vec![decision.answer.clone().unwrap_or_default()]);
+    let fields = question_fields(payload);
+    if decision.outcome == ApprovalOutcome::Answered {
+        let satisfied = if fields.is_empty() {
+            answers.iter().any(|answer| !answer.trim().is_empty())
+        } else {
+            fields.iter().enumerate().all(|(index, field)| {
+                !field.required
+                    || answers
+                        .get(index)
+                        .is_some_and(|answer| !answer.trim().is_empty())
+            })
+        };
+        if !satisfied {
+            return None;
+        }
+    }
+    Some(QuestionSubmission { fields, answers })
 }
 
 /// Owns every running turn of this host.
@@ -184,11 +269,13 @@ impl ActiveRunSupervisor {
             while let Some(event) = received.recv().await {
                 let approval_request = match &event {
                     NormalizedAgentEvent::ApprovalRequested {
-                        request_id, kind, ..
-                    } => Some((request_id.clone(), *kind)),
+                        request_id,
+                        kind,
+                        request,
+                    } => Some((request_id.clone(), *kind, request.clone())),
                     _ => None,
                 };
-                if let Some((request_id, kind)) = approval_request {
+                if let Some((request_id, kind, request)) = approval_request {
                     // Register before forwarding so a decision that arrives while the sink is still
                     // persisting the request is queued instead of lost.
                     let decision = router.register(&request_id);
@@ -199,17 +286,26 @@ impl ActiveRunSupervisor {
                         let Ok(decision) = decision.await else {
                             return;
                         };
-                        // A structured question resumes with the answer the client supplied; every
-                        // other kind resumes with the approve/deny decision itself.
+                        // A structured question resumes with the ordered answers the client
+                        // supplied; every other kind resumes with the approve/deny decision itself.
                         let result = match kind {
                             ApprovalKind::UserInputQuestion => {
-                                let answer = decision.answer.clone().unwrap_or_default();
+                                let Some(submission) =
+                                    question_submission(&request.payload, &decision)
+                                else {
+                                    tracing::warn!(
+                                        %request_id,
+                                        "structured question kept pending: the decision leaves \
+                                         a required answer blank"
+                                    );
+                                    return;
+                                };
                                 adapter
                                     .respond_user_input(
                                         &handle,
                                         &request_id,
                                         UserInputAnswers {
-                                            answers: vec![answer],
+                                            answers: submission.answers,
                                         },
                                     )
                                     .await
@@ -387,6 +483,7 @@ impl ActiveRunSupervisor {
                 outcome: ApprovalOutcome::Cancelled,
                 modified_input: None,
                 answer: None,
+                answers: None,
             };
             sqlx::query(
                 "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, resolved_at = ? \

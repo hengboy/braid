@@ -412,6 +412,10 @@ pub struct ApprovalDecision {
     #[ts(type = "unknown")]
     pub modified_input: Option<Value>,
     pub answer: Option<String>,
+    /// One answer per structured question, in question order.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub answers: Option<Vec<String>>,
 }
 
 /// Progress of a single tool invocation inside an active turn.
