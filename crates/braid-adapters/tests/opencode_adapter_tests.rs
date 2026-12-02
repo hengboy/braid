@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -98,6 +98,10 @@ struct MockState {
     fail_catalog: Arc<AtomicBool>,
     /// Absent until configured: the registered route then answers 404.
     provider: Arc<Mutex<Option<Value>>>,
+    /// Counts how many `/api/model` requests have been recorded.
+    model_reads: Arc<AtomicUsize>,
+    /// When configured, `/api/provider` returns this snapshot once `model_reads >= threshold`.
+    provider_after_model_reads: Arc<Mutex<Option<(usize, Value)>>>,
 }
 
 fn auth_ok(state: &MockState, headers: &HeaderMap) -> bool {
@@ -348,6 +352,7 @@ async fn model_catalog(State(state): State<MockState>, headers: HeaderMap) -> Re
         return StatusCode::UNAUTHORIZED.into_response();
     }
     record(&state, &headers, "GET", "/api/model".into(), String::new()).await;
+    state.model_reads.fetch_add(1, Ordering::SeqCst);
     if state.fail_catalog.load(Ordering::SeqCst) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -372,7 +377,15 @@ async fn provider_listing(State(state): State<MockState>, headers: HeaderMap) ->
         String::new(),
     )
     .await;
-    match state.provider.lock().await.clone() {
+    let initial = state.provider.lock().await.clone();
+    let settled = state.provider_after_model_reads.lock().await.clone();
+    let snapshot = match settled {
+        Some((threshold, after)) if state.model_reads.load(Ordering::SeqCst) >= threshold => {
+            Some(after)
+        }
+        _ => initial,
+    };
+    match snapshot {
         Some(snapshot) => Json(snapshot).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -404,6 +417,11 @@ impl MockServer {
     async fn set_provider_snapshot(&self, snapshot: Value) {
         *self.state.provider.lock().await = Some(snapshot);
     }
+
+    /// Switches to `after` once the adapter has read the catalog `threshold` times.
+    async fn settle_provider_after_model_reads(&self, threshold: usize, after: Value) {
+        *self.state.provider_after_model_reads.lock().await = Some((threshold, after));
+    }
 }
 
 impl Drop for MockServer {
@@ -425,6 +443,8 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
         catalog_sequence: Arc::new(Mutex::new(VecDeque::new())),
         fail_catalog: Arc::new(AtomicBool::new(false)),
         provider: Arc::new(Mutex::new(None)),
+        model_reads: Arc::new(AtomicUsize::new(0)),
+        provider_after_model_reads: Arc::new(Mutex::new(None)),
     };
     let app = Router::new()
         .route("/api/event", get(event_stream))
@@ -1931,5 +1951,55 @@ async fn ac001_absent_provider_route_still_returns_the_stable_catalog() {
             "opencode/seaglass-alpha-free"
         ],
         "a missing provider route must degrade to the two-identical-catalog rule: {models:?}"
+    );
+}
+
+/// AC-001 + AC-002: the provider snapshot changes while the catalog is settling, so a snapshot read
+/// before the first catalog read would filter away every configured gateway model.
+#[tokio::test]
+async fn ac001_ac002_settled_catalog_uses_the_settled_provider_snapshot() {
+    let server = start_mock("secret", vec![], "recovered final").await;
+    server
+        .set_provider_snapshot(provider_snapshot(&[("opencode", &[])]))
+        .await;
+    server
+        .settle_provider_after_model_reads(
+            2,
+            provider_snapshot(&[
+                ("gateway", &["deepseek-v4.1-flash", "gateway-extra"]),
+                ("opencode", &[]),
+            ]),
+        )
+        .await;
+    server
+        .queue_catalog_responses(vec![
+            json!({"data": [catalog_model("auto-only", "auto-detected", "Auto Detected", true, &["high"])]}),
+            json!({ "data": [] }),
+        ])
+        .await;
+    server
+        .set_catalog(json!({
+            "data": [
+                catalog_model("gateway", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash (latest)", true, &["high", "low"]),
+                catalog_model("gateway", "gateway-extra", "Gateway Extra", true, &["medium"]),
+                catalog_model("auto-only", "auto-detected", "Auto Detected", true, &["high"]),
+                catalog_model("opencode", "seaglass-alpha-free", "Seaglass Alpha Free", true, &["max"])
+            ]
+        }))
+        .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let models = tokio::time::timeout(Duration::from_secs(5), adapter.list_models())
+        .await
+        .expect("catalog discovery should settle within the test timeout")
+        .expect("list models");
+    let mut ids: Vec<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["gateway/deepseek-v4.1-flash", "gateway/gateway-extra"],
+        "the settled catalog must keep gateway models under the settled provider snapshot: {models:?}"
     );
 }

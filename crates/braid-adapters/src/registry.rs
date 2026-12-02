@@ -105,7 +105,9 @@ impl AdapterRegistry {
     /// Probes every known adapter and caches the resulting summaries.
     ///
     /// Built-in Codex and Claude adapters are instantiated when they were not registered
-    /// explicitly, so a host always reports both providers even when one is not installed.
+    /// explicitly, so a host always reports both providers even when one is not installed. A
+    /// successful discovery seeds the refresh window, so a caller asking seconds later is served
+    /// these summaries instead of probing every adapter again.
     pub async fn discover(&self) -> Vec<ProviderSummary> {
         let adapters = self.effective_adapters();
         let mut summaries = Vec::with_capacity(adapters.len());
@@ -132,6 +134,10 @@ impl AdapterRegistry {
             .summaries
             .write()
             .unwrap_or_else(|poison| poison.into_inner()) = summaries.clone();
+        *self
+            .last_refresh
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
         summaries
     }
 
@@ -446,6 +452,38 @@ mod tests {
         assert_eq!(model_ids(&cached), vec!["codex-old", "claude-old"]);
         assert_eq!((codex.probes(), codex.lists()), (1, 1));
         assert_eq!((claude.probes(), claude.lists()), (1, 1));
+
+        let refreshed = registry.refresh_at(base + Duration::from_secs(31)).await;
+        assert_eq!(model_ids(&refreshed), vec!["codex-new", "claude-new"]);
+        assert_eq!((codex.probes(), codex.lists()), (2, 2));
+        assert_eq!((claude.probes(), claude.lists()), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn registry_refresh_ac006_startup_discovery_seeds_the_cache() {
+        let (registry, codex, claude) = test_registry();
+        let base = Instant::now();
+
+        let discovered = registry.discover().await;
+        assert_eq!(model_ids(&discovered), vec!["codex-old", "claude-old"]);
+        assert_eq!((codex.probes(), codex.lists()), (1, 1));
+        assert_eq!((claude.probes(), claude.lists()), (1, 1));
+
+        codex.set_model("codex-new");
+        claude.set_model("claude-new");
+
+        let cached = registry.refresh_at(base + Duration::from_secs(1)).await;
+        assert_eq!(
+            (codex.probes(), codex.lists()),
+            (1, 1),
+            "startup discovery must seed the cache: the +1s refresh re-probed codex"
+        );
+        assert_eq!(
+            (claude.probes(), claude.lists()),
+            (1, 1),
+            "startup discovery must seed the cache: the +1s refresh re-probed claude"
+        );
+        assert_eq!(model_ids(&cached), vec!["codex-old", "claude-old"]);
 
         let refreshed = registry.refresh_at(base + Duration::from_secs(31)).await;
         assert_eq!(model_ids(&refreshed), vec!["codex-new", "claude-new"]);
