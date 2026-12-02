@@ -65,7 +65,8 @@ fails the check and prints the blind-spot diagnostics alongside any findings.
 - `fast` — formatting, lint, types, registry/suite/unit-test self-checks,
   documentation surface check, native IPC contract rule, suppression budget
   governance and static test inventory checks. It stays cheap enough for a
-  pre-commit hook and the inner loop.
+  pre-commit hook and the inner loop, while the pre-push hook runs the full
+  gate.
 - `full` — fast tier plus Rust and frontend tests, Clippy, the production
   build, protocol drift, strict architecture boundaries and live test inventory
   counts.
@@ -159,7 +160,7 @@ valid `freeze_owner`, and an expired freeze fails the metadata gate.
 `node scripts/check-registry.js [--today YYYY-MM-DD]` validates
 `checks/registry.json`, `checks/required.json`, the fixture directories under
 `checks/fixtures/`, the unit test files under `checks/tests/`, `package.json`,
-`.githooks/pre-commit`, `.github/workflows/ci.yml` and
+`.githooks/pre-commit`, `.githooks/pre-push`, `.github/workflows/ci.yml` and
 `.github/workflows/verify-canary.yml` without running any check. `--today`
 supplies the UTC comparison date and defaults to the current UTC date.
 
@@ -189,12 +190,17 @@ supplies the UTC comparison date and defaults to the current UTC date.
   `verify:diff` and `hooks:install` definitions;
 - `.githooks/pre-commit` missing an active (non-comment) `pnpm verify:fast`
   invocation or lacking executable permissions;
+- `.githooks/pre-push` missing an active (non-comment) `pnpm verify`
+  invocation (the full gate, not `pnpm verify:fast`) or lacking executable
+  permissions;
 - `.github/workflows/ci.yml` missing `push`, `pull_request` or `merge_group`
   triggers, missing `clippy`/`rustfmt` in `dtolnay/rust-toolchain`, referencing
   local composite actions or local reusable workflows, containing anything other
   than one `run: pnpm verify` step, setting `continue-on-error`, `if`, `shell`
-  or `working-directory` on the gate job or step, or running any other direct
-  gate command;
+  or `working-directory` on the gate job or step, running any other direct
+  gate command, or omitting a step before the gate whose active `run` text
+  removes a known preinstalled runner SDK path with `rm -rf` and reports
+  `df -h`;
 - `.github/workflows/verify-canary.yml` missing required triggers, depending on
   `pnpm verify` or `scripts/verify.js`, bypassing via `continue-on-error`/`if`/
   local actions, or omitting direct execution of `cargo test`, `biome`,
@@ -381,10 +387,11 @@ supplied text, so the unit tests never depend on the real files.
 ```text
 .github/
   CODEOWNERS                 review ownership over gate, rules, hooks and toolchain files
-  workflows/ci.yml           authoritative single-step pnpm verify workflow
+  workflows/ci.yml           authoritative pnpm verify workflow after a runner disk cleanup
   workflows/verify-canary.yml independent canary bypassing scripts/verify.js
 .githooks/
   pre-commit                 opt-in hook invoking pnpm verify:fast
+  pre-push                   opt-in hook invoking the full pnpm verify
 checks/
   registry.json              registered checks and their metadata
   required.json              locked required check identities, owners and unit tests
@@ -443,14 +450,19 @@ itself.
 pnpm hooks:install    # git config core.hooksPath .githooks
 ```
 
-`.githooks/pre-commit` runs `pnpm verify:fast` from the repository root.
-Installation is explicit and opt-in; the hook is not installed automatically.
-CI remains authoritative.
+`.githooks/pre-commit` runs `pnpm verify:fast` from the repository root, and
+`.githooks/pre-push` runs the full `pnpm verify`. The pre-push hook refuses the
+push when the gate fails, skips a deletion-only push and warns when tracked
+files are dirty because it verifies the working tree rather than the pushed
+commit; `git push --no-verify` bypasses it. Installation is explicit and
+opt-in; the hooks are not installed automatically. CI remains authoritative.
 
 ## CI, canary and ownership
 
 - `.github/workflows/ci.yml` runs exactly one gate step, `pnpm verify`, after
-  checkout, pnpm and Node setup, `pnpm install --frozen-lockfile`, the desktop
+  checkout, a disk-free step that removes the runner image's unused
+  preinstalled SDKs and prints `df -h /`, pnpm and Node setup,
+  `pnpm install --frozen-lockfile`, the desktop
   system libraries, the Rust toolchain setup and the Rust cache. It triggers on
   push, pull request and merge queue, uses a concurrency group and a job
   timeout. Do not add a second direct invocation of an underlying gate command;

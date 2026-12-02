@@ -509,7 +509,7 @@ the same command, so a local pass and a CI pass mean the same thing.
 pnpm verify          # every registered check
 pnpm verify:fast     # fast tier: formatting, lint, types and the check library's own tests
 pnpm verify:diff     # whole gate scoped to the changed-file set from HEAD
-pnpm hooks:install   # opt-in pre-commit hook that runs pnpm verify:fast
+pnpm hooks:install   # opt-in pre-commit and pre-push hooks (fast tier and full gate)
 ```
 
 Each registry entry declares its kind, tier, covered and uncovered failure classes, owner, invariant
@@ -521,14 +521,19 @@ allowed owners; `checks/suppressions.json` budgets every lint suppression, ignor
 `biome.json` exclusion with expiration dates; `checks/test-manifest.json` pins minimum test, fixture
 and incident counts plus ignored/pending ceilings; rule blind spots surface as warnings and fail when
 exceeding `max_blind_spots`. `scripts/check-registry.js` validates these manifests, `package.json`
-gate scripts, `.githooks/pre-commit`, the single-step `.github/workflows/ci.yml` and the independent
+gate scripts, the `.githooks/pre-commit` and `.githooks/pre-push` hooks, the single
+`.github/workflows/ci.yml` gate step with its pre-gate runner disk cleanup, and the independent
 `.github/workflows/verify-canary.yml` (which executes core checks directly without `scripts/verify.js`),
 while `.github/CODEOWNERS` protects gate, rule, hook, workflow and toolchain files. `scripts/check-suite.js`
 proves the checks themselves against declarative fixtures under `checks/fixtures/` and escaped defects
 under `checks/incidents/`. Diff-aware checks receive the changed set from `HEAD` (or `--diff-base <ref>`)
 through `BRAID_VERIFY_CHANGED_FILES`, untracked files included, while a whole-repository run passes no
 set at all. `rust-toolchain.toml` pins Rust 1.94 with `clippy` and `rustfmt` so local and CI verdicts
-match. Installation of the hook is explicit, and CI remains authoritative. `checks/test-manifest.json`
+match. Hooks are opt-in: `pre-commit` runs the fast tier, `pre-push` runs the full gate, refuses
+the push when it fails, skips a deletion-only push and warns when tracked files are dirty because
+it verifies the working tree rather than the pushed commit; `git push --no-verify` bypasses that
+hook, and CI remains authoritative. Before the gate, `ci.yml` frees the runner image's unused
+preinstalled SDKs and prints `df -h /`, so the Rust suite keeps disk headroom on `ubuntu-latest`. `checks/test-manifest.json`
 pins the minimum Rust, desktop, root Vitest and client-runtime totals with ignored and pending
 ceilings, so a new suite raises the floor in the same change. The separate
 `.github/workflows/release-linux-binary.yml` builds the embedded binary, stages it alone and serves

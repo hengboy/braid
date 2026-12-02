@@ -146,6 +146,22 @@ const GOOD_HOOK = [
   "",
 ].join("\n");
 
+const GOOD_PRE_PUSH = [
+  "#!/usr/bin/env bash",
+  "# Full verification gate for every push.",
+  "set -euo pipefail",
+  'cd "$(dirname "$0")/.."',
+  "exec pnpm verify",
+  "",
+].join("\n");
+
+const DISK_FREE_STEP = [
+  "      - name: Free disk space",
+  "        run: |",
+  "          sudo rm -rf /usr/local/lib/android /usr/share/dotnet",
+  "          df -h /",
+].join("\n");
+
 const GOOD_CI = [
   "name: ci",
   "on:",
@@ -163,6 +179,7 @@ const GOOD_CI = [
   "        with:",
   '          toolchain: "1.94"',
   "          components: clippy, rustfmt",
+  DISK_FREE_STEP,
   "      - name: Run verification gate",
   "        run: pnpm verify",
   "",
@@ -198,6 +215,8 @@ function fullValidInput() {
     packageJson: validPackageJson(),
     hookText: GOOD_HOOK,
     hookExecutable: true,
+    prePushText: GOOD_PRE_PUSH,
+    prePushExecutable: true,
     canaryCiText: GOOD_CANARY_CI,
     unitTestFiles: [...validRequired().required_unit_tests],
   };
@@ -610,6 +629,35 @@ test("pre-commit hook must be executable and invoke pnpm verify:fast outside com
   );
 });
 
+test("pre-push hook must be executable and invoke pnpm verify in active text", () => {
+  const cases = [
+    ["non-executable pre-push hook", { prePushExecutable: false }],
+    [
+      "commented-out pnpm verify in pre-push hook",
+      {
+        prePushText: [
+          "#!/usr/bin/env bash",
+          "# exec pnpm verify",
+          "exit 0",
+        ].join("\n"),
+      },
+    ],
+    [
+      "pre-push hook that only runs pnpm verify:fast",
+      {
+        prePushText: ["#!/usr/bin/env bash", "exec pnpm verify:fast", ""].join(
+          "\n",
+        ),
+      },
+    ],
+  ];
+
+  for (const [label, extra] of cases) {
+    const result = validate({ ...fullValidInput(), ...extra });
+    hasError(result.errors, (error) => error.field === "pre_push_hook", label);
+  }
+});
+
 test("CI workflow validates triggers, rust-toolchain components, local actions, and bypasses", () => {
   const missingMergeGroup = GOOD_CI.replace(
     "  merge_group:",
@@ -833,6 +881,40 @@ test("CI rejects duplicate gates, missing gates, and expanded direct gate bypass
       `direct gate command: ${command}`,
     );
   }
+});
+
+test("CI without a disk-free step is rejected", () => {
+  const missingDiskCi = GOOD_CI.replace(`${DISK_FREE_STEP}\n`, "");
+  assert.notEqual(
+    missingDiskCi,
+    GOOD_CI,
+    "the good CI fixture must contain a disk-free step",
+  );
+  const errors = validate({
+    registry: validRegistry(),
+    fixtureIds: ["rule-with-fixture"],
+    ciText: missingDiskCi,
+  }).errors;
+  hasError(
+    errors,
+    (error) => error.field === "ci" && /disk/i.test(error.message),
+    "CI without a disk-free step",
+  );
+});
+
+test("a disk-free step placed after the verification gate is rejected", () => {
+  const missingDiskCi = GOOD_CI.replace(`${DISK_FREE_STEP}\n`, "");
+  const afterGateCi = `${missingDiskCi}${DISK_FREE_STEP}\n`;
+  const errors = validate({
+    registry: validRegistry(),
+    fixtureIds: ["rule-with-fixture"],
+    ciText: afterGateCi,
+  }).errors;
+  hasError(
+    errors,
+    (error) => error.field === "ci" && /disk/i.test(error.message),
+    "disk-free step after the verification gate",
+  );
 });
 
 test("canary CI workflow validates triggers, no bypasses, no pnpm verify, and all direct commands", () => {
