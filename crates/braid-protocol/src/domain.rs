@@ -283,6 +283,12 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub archived_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pinned_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub snoozed_until: Option<i64>,
 }
 
 /// One user-agent exchange, including first-class queued turns.

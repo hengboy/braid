@@ -239,6 +239,19 @@ pub enum Command {
     ThreadUnarchive {
         thread_id: String,
     },
+    ThreadPin {
+        thread_id: String,
+    },
+    ThreadUnpin {
+        thread_id: String,
+    },
+    ThreadSnooze {
+        thread_id: String,
+        snoozed_until: i64,
+    },
+    ThreadWake {
+        thread_id: String,
+    },
     ThreadDelete {
         thread_id: String,
     },
@@ -274,6 +287,10 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "thread_rename",
     "thread_archive",
     "thread_unarchive",
+    "thread_pin",
+    "thread_unpin",
+    "thread_snooze",
+    "thread_wake",
     "thread_delete",
     "project_delete",
 ];
@@ -361,6 +378,19 @@ enum KnownCommand {
         thread_id: String,
     },
     ThreadUnarchive {
+        thread_id: String,
+    },
+    ThreadPin {
+        thread_id: String,
+    },
+    ThreadUnpin {
+        thread_id: String,
+    },
+    ThreadSnooze {
+        thread_id: String,
+        snoozed_until: i64,
+    },
+    ThreadWake {
         thread_id: String,
     },
     ThreadDelete {
@@ -480,6 +510,16 @@ impl From<KnownCommand> for Command {
             }
             KnownCommand::ThreadArchive { thread_id } => Self::ThreadArchive { thread_id },
             KnownCommand::ThreadUnarchive { thread_id } => Self::ThreadUnarchive { thread_id },
+            KnownCommand::ThreadPin { thread_id } => Self::ThreadPin { thread_id },
+            KnownCommand::ThreadUnpin { thread_id } => Self::ThreadUnpin { thread_id },
+            KnownCommand::ThreadSnooze {
+                thread_id,
+                snoozed_until,
+            } => Self::ThreadSnooze {
+                thread_id,
+                snoozed_until,
+            },
+            KnownCommand::ThreadWake { thread_id } => Self::ThreadWake { thread_id },
             KnownCommand::ThreadDelete { thread_id } => Self::ThreadDelete { thread_id },
             KnownCommand::ProjectDelete { project_id } => Self::ProjectDelete { project_id },
         }

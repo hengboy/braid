@@ -164,7 +164,7 @@ export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "typ
 /**
  * A durable conversation that outlives any single agent subprocess.
  */
-export type Thread = { thread_id: string, project_id: string, workspace_id: string, title: string, status: ThreadStatus, provider: string, provider_session_id: string | null, model: string, reasoning_effort: string | null, permission_mode: PermissionMode, interaction_mode: InteractionMode, queue_held: boolean, last_event_seq: number, updated_at: number, archived_at?: number | null, };
+export type Thread = { thread_id: string, project_id: string, workspace_id: string, title: string, status: ThreadStatus, provider: string, provider_session_id: string | null, model: string, reasoning_effort: string | null, permission_mode: PermissionMode, interaction_mode: InteractionMode, queue_held: boolean, last_event_seq: number, updated_at: number, archived_at?: number | null, pinned_at?: number | null, snoozed_until?: number | null, };
 
 /**
  * Persisted conversation lifecycle state.

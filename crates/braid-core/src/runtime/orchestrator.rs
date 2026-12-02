@@ -753,6 +753,25 @@ impl Actor {
                 self.plan_thread_unarchive(&mut transaction, &thread_id, now)
                     .await?
             }
+            Command::ThreadPin { thread_id } => {
+                self.plan_thread_pin(&mut transaction, &thread_id, now)
+                    .await?
+            }
+            Command::ThreadUnpin { thread_id } => {
+                self.plan_thread_unpin(&mut transaction, &thread_id, now)
+                    .await?
+            }
+            Command::ThreadSnooze {
+                thread_id,
+                snoozed_until,
+            } => {
+                self.plan_thread_snooze(&mut transaction, &thread_id, snoozed_until, now)
+                    .await?
+            }
+            Command::ThreadWake { thread_id } => {
+                self.plan_thread_wake(&mut transaction, &thread_id, now)
+                    .await?
+            }
             Command::ThreadDelete { thread_id } => {
                 self.plan_thread_delete(&mut transaction, &thread_id)
                     .await?
@@ -1154,6 +1173,113 @@ impl Actor {
         ));
         outcome.data = serde_json::to_value(&thread)?;
         Ok(outcome)
+    }
+
+    /// Stamp a thread pinned and commit its refreshed projection.
+    ///
+    /// The pin time is the command's receipt time. An archived thread is rejected without any
+    /// mutation, because arrangement commands only act on the active inbox.
+    async fn plan_thread_pin(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        if thread.archived_at.is_some() {
+            return Ok(thread_arrangement_archived(thread_id, "pinned"));
+        }
+        sqlx::query("UPDATE proj_threads SET pinned_at = ?, updated_at = ? WHERE thread_id = ?")
+            .bind(now)
+            .bind(now)
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+        thread.pinned_at = Some(now);
+        thread.updated_at = now;
+        arrangement_accepted(thread)
+    }
+
+    /// Clear a thread's pin marker and commit its refreshed projection.
+    async fn plan_thread_unpin(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        sqlx::query("UPDATE proj_threads SET pinned_at = NULL, updated_at = ? WHERE thread_id = ?")
+            .bind(now)
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+        thread.pinned_at = None;
+        thread.updated_at = now;
+        arrangement_accepted(thread)
+    }
+
+    /// Stamp a thread's snooze wake time and commit its refreshed projection.
+    ///
+    /// The wake time must be strictly in the future and no more than ten years ahead, validated
+    /// against the command's receipt time so a request the picker produced earlier cannot land in
+    /// the past. An archived thread is rejected like the pin command, without any mutation.
+    async fn plan_thread_snooze(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        snoozed_until: i64,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        if snoozed_until <= now || snoozed_until > now.saturating_add(MAX_SNOOZE_AHEAD_MS) {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "a snooze must end strictly in the future and no more than ten years ahead",
+            ));
+        }
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        if thread.archived_at.is_some() {
+            return Ok(thread_arrangement_archived(thread_id, "snoozed"));
+        }
+        sqlx::query(
+            "UPDATE proj_threads SET snoozed_until = ?, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(snoozed_until)
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        thread.snoozed_until = Some(snoozed_until);
+        thread.updated_at = now;
+        arrangement_accepted(thread)
+    }
+
+    /// Clear a thread's snooze wake time and commit its refreshed projection.
+    async fn plan_thread_wake(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+            return Ok(thread_not_found(thread_id));
+        };
+        sqlx::query(
+            "UPDATE proj_threads SET snoozed_until = NULL, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        thread.snoozed_until = None;
+        thread.updated_at = now;
+        arrangement_accepted(thread)
     }
 
     /// Remove a thread and every row that belongs to it, committing one deletion event.
@@ -1852,6 +1978,8 @@ impl Actor {
             last_event_seq: 0,
             updated_at: now,
             archived_at: None,
+            pinned_at: None,
+            snoozed_until: None,
         };
         insert_thread(transaction, &thread).await?;
 
@@ -5750,6 +5878,31 @@ fn thread_not_found(thread_id: &str) -> Outcome {
         ErrorCode::NotFound,
         format!("thread `{thread_id}` does not exist"),
     )
+}
+
+/// Longest snooze accepted by the arrangement commands, in milliseconds: ten 365-day years.
+const MAX_SNOOZE_AHEAD_MS: i64 = 10 * 365 * 24 * 60 * 60 * 1000;
+
+/// Rejection for an arrangement command that cannot act on an archived thread.
+fn thread_arrangement_archived(thread_id: &str, action: &str) -> Outcome {
+    Outcome::rejected_with(
+        thread_id,
+        ErrorCode::InvalidState,
+        format!("an archived thread cannot be {action}; unarchive it first"),
+    )
+}
+
+/// Accept an arrangement command with its refreshed thread and the committed update event.
+fn arrangement_accepted(thread: Thread) -> Result<Outcome, CoreError> {
+    let mut outcome = Outcome::accepted(thread.thread_id.clone());
+    outcome.events.push((
+        "thread_updated",
+        ServerEvent::ThreadUpdated {
+            thread: thread.clone(),
+        },
+    ));
+    outcome.data = serde_json::to_value(&thread)?;
+    Ok(outcome)
 }
 
 /// Rejection for a lifecycle command whose thread still owns a turn.
