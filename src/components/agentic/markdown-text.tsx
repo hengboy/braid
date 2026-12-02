@@ -27,11 +27,30 @@ function safeHref(href: string | undefined): string | null {
 }
 
 /**
+ * Container prefixes that precede line-leading content: blockquote markers and
+ * bullet or ordered list markers, nested in any order. Leading indentation
+ * before the first marker stays within CommonMark's three-space limit so an
+ * indented code block keeps its bytes.
+ */
+const LINE_PREFIX = String.raw`(?: {0,3}(?:>[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+))*`;
+/**
+ * A real tag-like raw-HTML opener. The name boundary excludes autolinks such
+ * as `<https://example.com>` or `<user@example.com>`, whose name is followed
+ * by `:` or `@`.
+ */
+const HTML_OPENER = String.raw`(?:\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)|[!?])`;
+const LINE_LEADING_HTML = new RegExp(`^(${LINE_PREFIX})(<)(?=${HTML_OPENER})`);
+
+/**
  * Backslash-escapes a line-leading raw-HTML block opener outside fenced code,
- * so CommonMark cannot start an inert HTML block that would swallow the lines
- * after it. Fences are tracked with any leading indentation and must match on
- * fence character and length, so fenced content, inline code spans and every
- * other line stay byte-for-byte.
+ * including one reached after container markers such as `- <p>` or
+ * `> <script>`, so CommonMark cannot start an inert HTML block that would
+ * swallow the following Markdown inside that container.
+ *
+ * Fences are tracked relative to their container: a closer may be indented
+ * within a list item or blockquote and still closes the block. Fenced content
+ * and inline code spans are never touched, and every other line stays
+ * byte-for-byte.
  */
 function escapeLineLeadingHtml(text: string): string {
   let fenceChar = "";
@@ -57,10 +76,10 @@ function escapeLineLeadingHtml(text: string): string {
         }
         return line;
       }
-      if (fenceChar !== "" || !/^( {0,3})<(?=[A-Za-z/!?])/.test(line)) {
+      if (fenceChar !== "" || !LINE_LEADING_HTML.test(line)) {
         return line;
       }
-      return line.replace(/^( {0,3})</, "$1\\<");
+      return line.replace(LINE_LEADING_HTML, "$1\\<");
     })
     .join("\n");
 }

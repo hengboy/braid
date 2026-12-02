@@ -114,4 +114,60 @@ describe("assistant markdown output", () => {
     expect(strong).not.toBeNull();
     expect(strong?.textContent).toContain("bold");
   });
+
+  it("keeps raw HTML inside an inline code span byte-for-byte", () => {
+    const { container } = render(
+      <MessageBubble author="assistant" text="Use `<div>` literally." />,
+    );
+    const code = container.querySelector("code");
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toBe("<div>");
+  });
+
+  it("preserves a fenced block inside a list item whose content contains an indented HTML tag", () => {
+    const markdown = [
+      "- example",
+      "  ```ts",
+      "  <div>",
+      "  const value = 1;",
+      "  ```",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageBubble author="assistant" text={markdown} />,
+    );
+
+    const code = container.querySelector("pre code");
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toContain("<div>");
+    expect(code?.textContent).toContain("const value = 1;");
+    expect(code?.textContent).not.toContain("\\");
+  });
+
+  it("keeps line-leading HTML after container markers inert without swallowing following markdown", () => {
+    delete unsafeWindow().__braidXss;
+    const markdown = [
+      "- <p>x</p>",
+      "  [safe](https://example.com)",
+      "> <script>window.__braidXss = 1</script>",
+      "> [ctx](braid-ctx://workspace/one)",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageBubble author="assistant" text={markdown} />,
+    );
+
+    expect(container.querySelector("script")).toBeNull();
+    expect(unsafeWindow().__braidXss).toBeUndefined();
+    expect(container.textContent).toContain("<p>x</p>");
+    expect(container.textContent).toContain("window.__braidXss");
+    expect(screen.getByRole("link", { name: "safe" })).toHaveAttribute(
+      "href",
+      "https://example.com",
+    );
+    expect(screen.getByRole("link", { name: "ctx" })).toHaveAttribute(
+      "href",
+      "braid-ctx://workspace/one",
+    );
+  });
 });
