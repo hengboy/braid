@@ -6,7 +6,7 @@
 
 [English](README.md) | 中文
 
-Braid 是一个本地化跨 Harness 协作的编排工具。一个 Rust 宿主进程驱动你机器上已安装的编码 Harness，
+Braid 是一个本地跨 Harness 协作的编排工具。一个 Rust 宿主进程驱动你机器上已安装的编码 Harness，
 让工作通过可移植交接在它们之间继续，把全部状态持久化到单个 SQLite 数据库，并通过回环 HTTP 与
 WebSocket 接口提供 React 工作台界面。
 
