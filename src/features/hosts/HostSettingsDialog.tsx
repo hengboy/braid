@@ -1,13 +1,33 @@
-import type { AuthTokenInfo, Project } from "@braid/protocol-ts";
+import type {
+  AuthTokenInfo,
+  Project,
+  ProviderSummary,
+  ProviderUpdateCheck,
+  UpdateJob,
+} from "@braid/protocol-ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
 
 export type HostSettingsDialogProps = {
   open: boolean;
   /** Devices the caller already loaded; ignored while `loadTokens` is set. */
   tokens?: AuthTokenInfo[];
+  /** Provider update rows; omitted keeps the Providers group unmounted. */
+  checks?: ProviderUpdateCheck[] | null;
+  /** Providers the active host currently offers. */
+  availableProviders?: ProviderSummary[];
+  providerChecking?: boolean;
+  providerCheckError?: string | null;
+  providerJob?: UpdateJob | null;
+  providerStartError?: { providerId: string; message: string } | null;
+  providerError?: string | null;
+  providerRunningId?: string | null;
+  onStartProviderUpdate?: (
+    check: ProviderUpdateCheck,
+  ) => Promise<unknown> | unknown;
   /** Loads the active host's paired devices, also refreshing after a revoke. */
   loadTokens?: () => Promise<AuthTokenInfo[]>;
   /** Revokes one paired device; a rejection renders inside the dialog. */
@@ -75,6 +95,15 @@ function saveDownload(blob: Blob, filename: string): void {
 export function HostSettingsDialog({
   open,
   tokens,
+  checks,
+  availableProviders,
+  providerChecking,
+  providerCheckError,
+  providerJob,
+  providerStartError,
+  providerError,
+  providerRunningId,
+  onStartProviderUpdate,
   loadTokens,
   onRevoke,
   downloadDiagnostics,
@@ -285,6 +314,19 @@ export function HostSettingsDialog({
       className="w-[640px] max-w-[92vw] max-h-[85vh] overflow-y-auto"
     >
       <div className="flex flex-col gap-4">
+        {checks !== undefined || availableProviders !== undefined ? (
+          <ProviderSettingsPanel
+            checks={checks ?? null}
+            availableProviders={availableProviders}
+            checking={providerChecking}
+            checkError={providerCheckError}
+            job={providerJob}
+            startError={providerStartError}
+            providerError={providerError}
+            runningProviderId={providerRunningId}
+            onStart={onStartProviderUpdate}
+          />
+        ) : null}
         <section className="flex flex-col gap-2">
           <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
             Projects

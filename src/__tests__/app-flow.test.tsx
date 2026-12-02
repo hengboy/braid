@@ -5969,3 +5969,36 @@ describe("Step 8 arrangement handlers at App level", () => {
     expect(dispatched(client, "approval_respond")).toEqual([]);
   });
 });
+
+// The browser build never mounts the desktop updater: no app update control,
+// no architecture warning and no Update Everything entry, while the ordinary
+// footer stays usable.
+describe("browser app update boundary", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  it("renders no desktop app update surface in browser mode", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+
+    expect(
+      within(sidebar).queryByRole("button", { name: "App update" }),
+    ).toBeNull();
+    expect(
+      within(sidebar).queryByRole("button", { name: "Update everything" }),
+    ).toBeNull();
+    expect(within(sidebar).queryByText(/apple silicon/i)).toBeNull();
+
+    await user.click(within(sidebar).getByRole("button", { name: "Usage" }));
+    expect(
+      await screen.findByRole("region", { name: "Usage" }),
+    ).toBeInTheDocument();
+  });
+});

@@ -5,17 +5,49 @@ import type {
   Project,
   ProjectIssues,
   ProjectPullRequests,
+  ProviderSummary,
+  ProviderUpdateCheck,
   Thread,
   Turn,
+  UpdateJob,
   UsageSummary,
 } from "@braid/protocol-ts";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
+import type { AppUpdateInfo, DesktopEnvironment } from "../platform";
 
-const platformHarness = vi.hoisted(() => ({ mode: "web" as "tauri" | "web" }));
+const platformHarness = vi.hoisted(() => ({
+  mode: "web" as "tauri" | "web",
+  getDesktopEnvironment: vi.fn(
+    async (): Promise<DesktopEnvironment> => ({
+      os: "macos",
+      arch: "arm64",
+      appleSilicon: false,
+    }),
+  ),
+  checkAppUpdate: vi.fn(async (): Promise<AppUpdateInfo | null> => null),
+  downloadAndInstallAppUpdate: vi.fn(
+    async (
+      onProgress?: (progress: {
+        downloaded: number;
+        contentLength: number | null;
+      }) => void,
+    ): Promise<void> => {
+      onProgress?.({ downloaded: 1, contentLength: 1 });
+    },
+  ),
+  relaunchApp: vi.fn(async (): Promise<void> => undefined),
+}));
 
 vi.mock("../platform", () => ({
   get platformMode() {
@@ -34,6 +66,10 @@ vi.mock("../platform", () => ({
     updateTrayBadge: vi.fn(async () => undefined),
     updateTrayMenu: vi.fn(async () => undefined),
     onTrayAction: vi.fn(async () => () => undefined),
+    getDesktopEnvironment: platformHarness.getDesktopEnvironment,
+    checkAppUpdate: platformHarness.checkAppUpdate,
+    downloadAndInstallAppUpdate: platformHarness.downloadAndInstallAppUpdate,
+    relaunchApp: platformHarness.relaunchApp,
   })),
 }));
 
@@ -338,6 +374,18 @@ describe("sidebar tool pages", () => {
   beforeEach(() => {
     localStorage.clear();
     platformHarness.mode = "web";
+    platformHarness.getDesktopEnvironment.mockReset();
+    platformHarness.getDesktopEnvironment.mockResolvedValue({
+      os: "macos",
+      arch: "arm64",
+      appleSilicon: false,
+    });
+    platformHarness.checkAppUpdate.mockReset();
+    platformHarness.checkAppUpdate.mockResolvedValue(null);
+    platformHarness.downloadAndInstallAppUpdate.mockReset();
+    platformHarness.downloadAndInstallAppUpdate.mockResolvedValue(undefined);
+    platformHarness.relaunchApp.mockReset();
+    platformHarness.relaunchApp.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -650,5 +698,657 @@ describe("sidebar tool pages", () => {
     const issuePage = await screen.findByRole("region", { name: "Issues" });
     expect(issuePage).toHaveTextContent(/unavailable/i);
     expect(dispatched(client, "thread_create")).toHaveLength(0);
+  });
+});
+
+// Provider maintenance and desktop update chrome. These tests drive the public
+// App boundary: the footer controls, the Settings dialog and the platform
+// methods, never the maintenance service itself.
+
+const PROVIDER_DIGEST =
+  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+function offer(providerId: string, displayName: string): ProviderSummary {
+  return {
+    provider_id: providerId,
+    display_name: displayName,
+    version: "1.0.0",
+    health: { status: "ready", detail: null },
+    capabilities: {
+      supports_active_steering: true,
+      supports_queued_messages: true,
+      supports_interrupt_restart: true,
+      supports_active_approval: true,
+      supports_reasoning_effort: true,
+      supports_plan_mode: true,
+      supports_session_resume: true,
+    },
+    models: [],
+  };
+}
+
+function behind(providerId = "codex"): ProviderUpdateCheck {
+  return {
+    provider_id: providerId,
+    installed_version: "1.0.0",
+    latest_version: "2.0.0",
+    availability: "available",
+    command: providerId === "codex" ? "codex update" : `${providerId} update`,
+    command_digest: PROVIDER_DIGEST,
+  };
+}
+
+function current(providerId: string): ProviderUpdateCheck {
+  return {
+    provider_id: providerId,
+    installed_version: "2.0.0",
+    latest_version: "2.0.0",
+    availability: "up_to_date",
+    command: null,
+    command_digest: null,
+  };
+}
+
+function unknown(providerId: string): ProviderUpdateCheck {
+  return {
+    provider_id: providerId,
+    installed_version: null,
+    latest_version: null,
+    availability: "unknown",
+    command: null,
+    command_digest: null,
+  };
+}
+
+function upset(providerId: string): ProviderUpdateCheck {
+  return {
+    provider_id: providerId,
+    installed_version: null,
+    latest_version: null,
+    availability: "unsupported",
+    command: null,
+    command_digest: null,
+  };
+}
+
+function job(status: UpdateJob["status"], outputTail = ""): UpdateJob {
+  return {
+    job_id: "job-1",
+    provider_id: "codex",
+    status,
+    output_tail: outputTail,
+    restart_advisory: null,
+  };
+}
+
+type UpdateTransport = {
+  check?: () => unknown | Promise<unknown>;
+  start?: (params: Record<string, unknown>) => unknown | Promise<unknown>;
+  status?: (params: Record<string, unknown>) => unknown | Promise<unknown>;
+};
+
+function programUpdates(client: FakeClient, transport: UpdateTransport) {
+  type SubmitMock = {
+    getMockImplementation: () => ((command: unknown) => unknown) | undefined;
+    mockImplementation: (fn: (command: unknown) => unknown) => void;
+  };
+  const submit = client.submit as unknown as SubmitMock;
+  const original = submit.getMockImplementation();
+  submit.mockImplementation(async (command: unknown) => {
+    const record = command as Record<string, unknown>;
+    const method = String(record.method ?? "");
+    if (method === "provider_update_check") {
+      return transport.check ? await transport.check() : { providers: [] };
+    }
+    if (method === "provider_update_start") {
+      return transport.start
+        ? await transport.start(record)
+        : { status: "rejected", reason: "unexpected" };
+    }
+    if (method === "provider_update_status") {
+      return transport.status
+        ? await transport.status(record)
+        : job("succeeded");
+    }
+    return original?.(command);
+  });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function providerRow(settings: HTMLElement, providerId: string): HTMLElement {
+  const row = settings.querySelector<HTMLElement>(
+    `[data-provider-id="${providerId}"]`,
+  );
+  if (!row) throw new Error(`missing provider row ${providerId}`);
+  return row;
+}
+
+describe("provider and desktop update chrome", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+    platformHarness.getDesktopEnvironment.mockReset();
+    platformHarness.getDesktopEnvironment.mockResolvedValue({
+      os: "macos",
+      arch: "arm64",
+      appleSilicon: false,
+    });
+    platformHarness.checkAppUpdate.mockReset();
+    platformHarness.checkAppUpdate.mockResolvedValue(null);
+    platformHarness.downloadAndInstallAppUpdate.mockReset();
+    platformHarness.downloadAndInstallAppUpdate.mockResolvedValue(undefined);
+    platformHarness.relaunchApp.mockReset();
+    platformHarness.relaunchApp.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("checks the active host on mount and renders a behind provider pill", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, {
+      check: () => ({ providers: [behind(), current("claude")] }),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+
+    expect(
+      await within(rootSidebar).findByRole("button", {
+        name: "Provider updates",
+      }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    expect(within(rootSidebar).getByText(/codex/i)).toBeInTheDocument();
+    expect(within(rootSidebar).getByText(/2\.0\.0/)).toBeInTheDocument();
+  });
+
+  it("keeps the pill idle when every provider is current, unknown or unsupported", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, {
+      check: () => ({
+        providers: [current("codex"), unknown("claude"), upset("acp-custom")],
+      }),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    expect(
+      within(rootSidebar).queryByRole("button", { name: "Provider updates" }),
+    ).toBeNull();
+  });
+
+  it("reports a failed check as unknown and keeps the footer usable", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [offer("codex", "Codex")],
+    });
+    programUpdates(client, {
+      check: () => {
+        throw new Error("500 provider check failed");
+      },
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    expect(
+      within(rootSidebar).queryByRole("button", { name: "Provider updates" }),
+    ).toBeNull();
+
+    await userEvent
+      .setup()
+      .click(within(rootSidebar).getByRole("button", { name: "Settings" }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await within(settings).findByRole("heading", { name: "Providers" });
+    expect(providerRow(settings, "codex")).toHaveTextContent(/unknown/i);
+  });
+
+  it("opens Settings providers from the pill and starts only after confirmation", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [offer("codex", "Codex")],
+    });
+    const succeeded = deferred<UpdateJob>();
+    let statusCalls = 0;
+    programUpdates(client, {
+      check: () => ({ providers: [behind()] }),
+      start: (params) => {
+        expect(params.provider_id).toBe("codex");
+        expect(params.command_digest).toBe(PROVIDER_DIGEST);
+        return { status: "accepted", job_id: "job-1" };
+      },
+      status: () => {
+        statusCalls += 1;
+        return statusCalls === 1 ? job("running") : succeeded.promise;
+      },
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+
+    await user.click(
+      await within(rootSidebar).findByRole("button", {
+        name: "Provider updates",
+      }),
+    );
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await within(settings).findByRole("heading", { name: "Providers" });
+
+    const row = providerRow(settings, "codex");
+    expect(row).toHaveTextContent("1.0.0");
+    expect(row).toHaveTextContent("2.0.0");
+    expect(row).toHaveTextContent("codex update");
+    expect(row).toHaveTextContent(PROVIDER_DIGEST);
+
+    await user.click(within(row).getByRole("button", { name: "Update Codex" }));
+    expect(dispatched(client, "provider_update_start")).toHaveLength(0);
+    const confirm = await screen.findByRole("dialog", {
+      name: "Confirm provider update",
+    });
+    expect(confirm).toHaveTextContent("codex update");
+    expect(confirm).toHaveTextContent(PROVIDER_DIGEST);
+
+    await user.click(
+      within(confirm).getByRole("button", { name: "Confirm update" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_start")).toHaveLength(1),
+    );
+    expect(within(settings).queryByText(/succeeded/i)).toBeNull();
+
+    succeeded.resolve(job("succeeded", "installed codex 2.0.0"));
+    expect(
+      await within(settings).findByRole("region", { name: "Update output" }),
+    ).toHaveTextContent("installed codex 2.0.0");
+    expect(await within(settings).findByText(/succeeded/i)).toBeInTheDocument();
+  });
+
+  it("changes nothing for busy, digest-mismatch, non-ready and failed jobs", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [offer("codex", "Codex")],
+    });
+    const starts: Array<
+      | { status: "rejected"; reason: string }
+      | { status: "accepted"; job_id: string }
+    > = [
+      { status: "rejected", reason: "busy" },
+      { status: "rejected", reason: "digest_mismatch" },
+      { status: "rejected", reason: "not_ready" },
+      { status: "accepted", job_id: "job-1" },
+    ];
+    programUpdates(client, {
+      check: () => ({ providers: [behind()] }),
+      start: () => starts.shift(),
+      status: () => job("failed", "error: npm ERR! code EACCES"),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Settings" }),
+    );
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await within(settings).findByRole("heading", { name: "Providers" });
+
+    for (const pattern of [/busy/i, /digest/i, /not ready|not_ready/i]) {
+      const row = providerRow(settings, "codex");
+      await user.click(
+        within(row).getByRole("button", { name: "Update Codex" }),
+      );
+      const confirm = await screen.findByRole("dialog", {
+        name: "Confirm provider update",
+      });
+      await user.click(
+        within(confirm).getByRole("button", { name: "Confirm update" }),
+      );
+      expect(await within(settings).findByText(pattern)).toBeInTheDocument();
+      expect(within(settings).queryByText(/succeeded/i)).toBeNull();
+    }
+
+    await user.click(
+      within(settings).getByRole("button", { name: "Update Codex" }),
+    );
+    await user.click(
+      within(
+        await screen.findByRole("dialog", {
+          name: "Confirm provider update",
+        }),
+      ).getByRole("button", { name: "Confirm update" }),
+    );
+    expect(
+      await within(settings).findByText("error: npm ERR! code EACCES"),
+    ).toBeInTheDocument();
+    expect(within(settings).queryByText(/succeeded/i)).toBeNull();
+  });
+
+  it("renders ACP and Claude SDK providers as unsupported without an Update action", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [
+        offer("codex", "Codex"),
+        offer("acp-custom", "My ACP Agent"),
+        offer("claude_sdk", "Claude SDK"),
+      ],
+    });
+    programUpdates(client, {
+      check: () => ({
+        providers: [upset("acp-custom"), upset("claude_sdk")],
+      }),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Settings" }),
+    );
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await within(settings).findByRole("heading", { name: "Providers" });
+
+    for (const [providerId, name] of [
+      ["acp-custom", "My ACP Agent"],
+      ["claude_sdk", "Claude SDK"],
+    ] as const) {
+      const row = providerRow(settings, providerId);
+      expect(row).toHaveTextContent(/unsupported/i);
+      expect(
+        within(row).queryByRole("button", {
+          name: new RegExp(`update ${name}`, "i"),
+        }),
+      ).toBeNull();
+    }
+    expect(dispatched(client, "provider_update_start")).toHaveLength(0);
+  });
+
+  it("shows arch warning, notes and download progress and relaunches in desktop mode", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "tauri";
+    platformHarness.getDesktopEnvironment.mockResolvedValue({
+      os: "macos",
+      arch: "x86_64",
+      appleSilicon: true,
+    });
+    platformHarness.checkAppUpdate.mockResolvedValue({
+      currentVersion: "1.0.0",
+      version: "2.0.0",
+      date: null,
+      releaseNotes: "Fixes the sidebar.",
+    });
+    const download = deferred<void>();
+    platformHarness.downloadAndInstallAppUpdate.mockImplementation(
+      async (onProgress) => {
+        onProgress?.({ downloaded: 50, contentLength: 100 });
+        return download.promise;
+      },
+    );
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, { check: () => ({ providers: [] }) });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+
+    expect(
+      await within(rootSidebar).findByText(/x86_64.*apple silicon/i),
+    ).toBeInTheDocument();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "App update" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "App update" });
+    expect(dialog).toHaveTextContent("2.0.0");
+    expect(dialog).toHaveTextContent("Fixes the sidebar.");
+
+    await user.click(
+      within(dialog).getByRole("button", { name: /download and install/i }),
+    );
+    expect(platformHarness.downloadAndInstallAppUpdate).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(
+      await within(dialog).findByRole("progressbar", {
+        name: /app update download/i,
+      }),
+    ).toHaveAttribute("aria-valuenow", "50");
+
+    download.resolve();
+    await user.click(
+      await within(dialog).findByRole("button", { name: "Relaunch" }),
+    );
+    expect(platformHarness.relaunchApp).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders no desktop update chrome in browser mode and keeps failures usable", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "web";
+    platformHarness.checkAppUpdate.mockResolvedValue({
+      currentVersion: "1.0.0",
+      version: "2.0.0",
+      date: null,
+      releaseNotes: "Fixes the sidebar.",
+    });
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, { check: () => ({ providers: [] }) });
+    const view = renderApp(client);
+    const rootSidebar = await sidebar();
+    expect(
+      within(rootSidebar).queryByRole("button", { name: "App update" }),
+    ).toBeNull();
+    expect(
+      within(rootSidebar).queryByText(/x86_64.*apple silicon/i),
+    ).toBeNull();
+    view.unmount();
+
+    platformHarness.mode = "tauri";
+    platformHarness.getDesktopEnvironment.mockResolvedValue({
+      os: "macos",
+      arch: "x86_64",
+      appleSilicon: true,
+    });
+    platformHarness.checkAppUpdate.mockRejectedValue(
+      new Error("release feed unavailable"),
+    );
+    const failing = createFakeClient();
+    failing.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(failing, { check: () => ({ providers: [] }) });
+    renderApp(failing);
+    const secondSidebar = await sidebar();
+    await waitFor(() =>
+      expect(
+        within(secondSidebar).getByText(/release feed unavailable/i),
+      ).toBeInTheDocument(),
+    );
+    await user.click(
+      within(secondSidebar).getByRole("button", { name: "Settings" }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Settings" }),
+    ).toBeInTheDocument();
+  });
+
+  it("auto-dismisses the pill unless hovered or focused", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, { check: () => ({ providers: [behind()] }) });
+    const view = renderApp(client);
+    const pill = await screen.findByRole("button", {
+      name: "Provider updates",
+    });
+
+    fireEvent.mouseEnter(pill);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(
+      screen.getByRole("button", { name: "Provider updates" }),
+    ).toBeInTheDocument();
+    fireEvent.mouseLeave(pill);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(
+      screen.queryByRole("button", { name: "Provider updates" }),
+    ).toBeNull();
+    view.unmount();
+
+    const focused = createFakeClient();
+    focused.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(focused, { check: () => ({ providers: [behind()] }) });
+    renderApp(focused);
+    const secondPill = await screen.findByRole("button", {
+      name: "Provider updates",
+    });
+    secondPill.focus();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(
+      screen.getByRole("button", { name: "Provider updates" }),
+    ).toBeInTheDocument();
+    secondPill.blur();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(
+      screen.queryByRole("button", { name: "Provider updates" }),
+    ).toBeNull();
+  });
+
+  it("dismisses the pill explicitly", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, { check: () => ({ providers: [behind()] }) });
+    renderApp(client);
+    const pill = await screen.findByRole("button", {
+      name: "Provider updates",
+    });
+    expect(pill).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Dismiss provider update" }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Provider updates" }),
+    ).toBeNull();
+  });
+
+  it("runs provider updates before the app install in Update Everything", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "tauri";
+    platformHarness.getDesktopEnvironment.mockResolvedValue({
+      os: "macos",
+      arch: "arm64",
+      appleSilicon: false,
+    });
+    platformHarness.checkAppUpdate.mockResolvedValue({
+      currentVersion: "1.0.0",
+      version: "2.0.0",
+      date: null,
+      releaseNotes: "Fixes the sidebar.",
+    });
+    const updateFinished = deferred<UpdateJob>();
+    let statusCalls = 0;
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [offer("codex", "Codex")],
+    });
+    programUpdates(client, {
+      check: () => ({ providers: [behind()] }),
+      start: () => ({ status: "accepted", job_id: "job-1" }),
+      status: () => {
+        statusCalls += 1;
+        return statusCalls === 1 ? job("running") : updateFinished.promise;
+      },
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      await within(rootSidebar).findByRole("button", {
+        name: "Update everything",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Update everything",
+    });
+    expect(dialog).toHaveTextContent(/codex/i);
+    expect(dialog).toHaveTextContent("2.0.0");
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "Run updates" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_start")).toHaveLength(1),
+    );
+    expect(platformHarness.downloadAndInstallAppUpdate).not.toHaveBeenCalled();
+
+    updateFinished.resolve(job("succeeded", "installed codex 2.0.0"));
+    await waitFor(() =>
+      expect(platformHarness.downloadAndInstallAppUpdate).toHaveBeenCalledTimes(
+        1,
+      ),
+    );
+  });
+
+  it("stops before the app install when a provider update fails", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "tauri";
+    platformHarness.getDesktopEnvironment.mockResolvedValue({
+      os: "macos",
+      arch: "arm64",
+      appleSilicon: false,
+    });
+    platformHarness.checkAppUpdate.mockResolvedValue({
+      currentVersion: "1.0.0",
+      version: "2.0.0",
+      date: null,
+      releaseNotes: "Fixes the sidebar.",
+    });
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [offer("codex", "Codex")],
+    });
+    programUpdates(client, {
+      check: () => ({ providers: [behind()] }),
+      start: () => ({ status: "accepted", job_id: "job-1" }),
+      status: () => job("failed", "error: update aborted"),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      await within(rootSidebar).findByRole("button", {
+        name: "Update everything",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Update everything",
+    });
+    await user.click(
+      within(dialog).getByRole("button", { name: "Run updates" }),
+    );
+    expect(
+      await within(dialog).findByText("error: update aborted"),
+    ).toBeInTheDocument();
+    expect(platformHarness.downloadAndInstallAppUpdate).not.toHaveBeenCalled();
   });
 });

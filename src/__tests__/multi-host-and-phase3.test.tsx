@@ -3676,3 +3676,121 @@ describe("Step 8 arrangement on the active host", () => {
     ).toBe(true);
   });
 });
+
+// Provider maintenance belongs to the active host only: a connected peer that
+// is not selected must neither be checked nor apply its behind result.
+
+type UpdateMockClient = {
+  store: AppProps["client"]["store"];
+  submit: {
+    getMockImplementation: () => ((command: unknown) => unknown) | undefined;
+    mockImplementation: (fn: (command: unknown) => unknown) => void;
+    mock: { calls: unknown[][] };
+  };
+};
+
+function updateProviderSummary(
+  providerId: string,
+  displayName: string,
+): import("@braid/protocol-ts").ProviderSummary {
+  return {
+    provider_id: providerId,
+    display_name: displayName,
+    version: "1.0.0",
+    health: { status: "ready", detail: null },
+    capabilities: {
+      supports_active_steering: true,
+      supports_queued_messages: true,
+      supports_interrupt_restart: true,
+      supports_active_approval: true,
+      supports_reasoning_effort: true,
+      supports_plan_mode: true,
+      supports_session_resume: true,
+    },
+    models: [],
+  };
+}
+
+function wireProviderCheck(
+  client: UpdateMockClient,
+  result: { providers: import("@braid/protocol-ts").ProviderUpdateCheck[] },
+): void {
+  const original = client.submit.getMockImplementation();
+  client.submit.mockImplementation(async (command: unknown) => {
+    const record = command as Record<string, unknown>;
+    if (record.method === "provider_update_check") {
+      return result;
+    }
+    return original?.(command);
+  });
+}
+
+function updateCalls(client: UpdateMockClient): number {
+  return client.submit.mock.calls.filter(([command]) => {
+    return (
+      (command as Record<string, unknown> | undefined)?.method ===
+      "provider_update_check"
+    );
+  }).length;
+}
+
+describe("provider update host isolation", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+  });
+
+  it("checks the active host only and applies the behind result after a switch", async () => {
+    const harness = createInboxHarness();
+    const local = harness.clients["local-host"] as unknown as UpdateMockClient;
+    const remote = harness.clients["remote-b"] as unknown as UpdateMockClient;
+    for (const [client, hostId, providerId, name] of [
+      [local, "local-host", "codex", "Codex"],
+      [remote, "remote-b", "opencode", "OpenCode"],
+    ] as const) {
+      const existing = client.store.getState().hosts[hostId]?.descriptor;
+      client.store.setHostDescriptor(hostId, {
+        ...(existing ?? { ...wiredDescriptor(false), host_id: hostId }),
+        host_id: hostId,
+        available_providers: [updateProviderSummary(providerId, name)],
+      });
+    }
+    wireProviderCheck(local, {
+      providers: [
+        {
+          provider_id: "codex",
+          installed_version: "1.0.0",
+          latest_version: "2.0.0",
+          availability: "available",
+          command: "codex update",
+          command_digest: "a".repeat(64),
+        },
+      ],
+    });
+    wireProviderCheck(remote, {
+      providers: [
+        {
+          provider_id: "opencode",
+          installed_version: "1.0.0",
+          latest_version: "2.0.0",
+          availability: "available",
+          command: "opencode upgrade",
+          command_digest: "b".repeat(64),
+        },
+      ],
+    });
+
+    render(<SwitchingApp harness={harness} />);
+    await waitFor(() => expect(updateCalls(local)).toBe(1));
+    expect(updateCalls(remote)).toBe(0);
+    expect(
+      await screen.findByRole("button", { name: "Provider updates" }),
+    ).toBeInTheDocument();
+
+    act(() => {
+      (harness.selectHost as unknown as (hostId: string) => void)("remote-b");
+    });
+    await waitFor(() => expect(updateCalls(remote)).toBe(1));
+    expect(updateCalls(local)).toBe(1);
+  });
+});

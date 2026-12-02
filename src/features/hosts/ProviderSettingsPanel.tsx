@@ -1,0 +1,281 @@
+import type {
+  ProviderSummary,
+  ProviderUpdateCheck,
+  UpdateJob,
+} from "@braid/protocol-ts";
+import { useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Dialog } from "@/components/ui/dialog";
+
+/** A rejected provider update start and its display message. */
+export type ProviderStartError = {
+  providerId: string;
+  message: string;
+};
+
+export type ProviderSettingsPanelProps = {
+  /** Latest provider update check rows; null before the first answer. */
+  checks: ProviderUpdateCheck[] | null;
+  /** Providers the active host currently offers. */
+  availableProviders?: ProviderSummary[];
+  checking?: boolean;
+  checkError?: string | null;
+  job?: UpdateJob | null;
+  startError?: ProviderStartError | null;
+  providerError?: string | null;
+  runningProviderId?: string | null;
+  onStart?: (check: ProviderUpdateCheck) => Promise<unknown> | unknown;
+};
+
+function fallbackName(providerId: string): string {
+  switch (providerId) {
+    case "codex":
+      return "Codex";
+    case "claude":
+      return "Claude Code";
+    case "claude_sdk":
+      return "Claude SDK";
+    case "opencode":
+      return "OpenCode";
+    default:
+      return providerId;
+  }
+}
+
+function availabilityLabel(
+  availability: ProviderUpdateCheck["availability"],
+): string {
+  switch (availability) {
+    case "available":
+      return "Update available";
+    case "up_to_date":
+      return "Up to date";
+    case "unsupported":
+      return "Unsupported";
+    default:
+      return "Unknown";
+  }
+}
+
+function jobLabel(status: UpdateJob["status"]): string {
+  switch (status) {
+    case "succeeded":
+      return "Succeeded";
+    case "failed":
+      return "Failed";
+    case "running":
+      return "Running";
+    default:
+      return "Unknown";
+  }
+}
+
+type Row = {
+  check: ProviderUpdateCheck;
+  name: string;
+};
+
+/**
+ * Settings → Providers. Rows come from the active host's provider list plus
+ * the latest check, so an unreadable or failed check renders an explicit
+ * unknown instead of a stale success claim. Only an available provider offers
+ * an Update action, and the action always opens a command-and-digest
+ * confirmation first.
+ */
+export function ProviderSettingsPanel({
+  checks,
+  availableProviders = [],
+  checking = false,
+  checkError = null,
+  job = null,
+  startError = null,
+  providerError = null,
+  runningProviderId = null,
+  onStart,
+}: ProviderSettingsPanelProps) {
+  const [confirming, setConfirming] = useState<Row | null>(null);
+
+  const names = new Map(
+    availableProviders.map((provider) => [
+      provider.provider_id,
+      provider.display_name,
+    ]),
+  );
+  const byId = new Map(checks?.map((check) => [check.provider_id, check]));
+  const rows: Row[] = [];
+  for (const provider of availableProviders) {
+    const check = byId.get(provider.provider_id);
+    rows.push({
+      check: check ?? {
+        provider_id: provider.provider_id,
+        installed_version: null,
+        latest_version: null,
+        availability: "unknown",
+        command: null,
+        command_digest: null,
+      },
+      name: provider.display_name || fallbackName(provider.provider_id),
+    });
+    byId.delete(provider.provider_id);
+  }
+  for (const check of byId.values()) {
+    rows.push({
+      check,
+      name: names.get(check.provider_id) ?? fallbackName(check.provider_id),
+    });
+  }
+
+  const confirm = () => {
+    const row = confirming;
+    if (!row) {
+      return;
+    }
+    setConfirming(null);
+    void onStart?.(row.check);
+  };
+
+  return (
+    <section className="flex flex-col gap-2">
+      <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+        Providers
+      </h3>
+      {checking ? (
+        <p className="text-xs text-muted-foreground">Checking providers…</p>
+      ) : null}
+      {checkError ? (
+        <p role="alert" className="text-xs text-danger">
+          {checkError}
+        </p>
+      ) : null}
+      {rows.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          No providers are installed on this host.
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {rows.map((row) => {
+            const check = row.check;
+            const updateAvailable =
+              check.availability === "available" &&
+              Boolean(check.command) &&
+              Boolean(check.command_digest);
+            return (
+              <li
+                key={check.provider_id}
+                data-provider-id={check.provider_id}
+                className="flex flex-col gap-1 rounded-md border border-border p-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 flex-col">
+                    <span className="truncate text-sm font-medium text-foreground">
+                      {row.name}
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      Installed {check.installed_version ?? "unknown"} · Latest{" "}
+                      {check.latest_version ?? "unknown"}
+                    </span>
+                  </div>
+                  <Badge
+                    tone={
+                      check.availability === "available"
+                        ? "warning"
+                        : check.availability === "up_to_date"
+                          ? "success"
+                          : "neutral"
+                    }
+                  >
+                    {availabilityLabel(check.availability)}
+                  </Badge>
+                </div>
+                {updateAvailable ? (
+                  <div className="flex flex-col gap-0.5 text-[0.65rem] text-muted-foreground">
+                    <code className="break-all select-all">
+                      {check.command}
+                    </code>
+                    <code className="break-all select-all">
+                      {check.command_digest}
+                    </code>
+                  </div>
+                ) : null}
+                {startError?.providerId === check.provider_id ? (
+                  <p role="alert" className="text-xs text-danger">
+                    {startError.message}
+                  </p>
+                ) : null}
+                {updateAvailable ? (
+                  <div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-label={`Update ${row.name}`}
+                      disabled={runningProviderId !== null}
+                      onClick={() => setConfirming(row)}
+                    >
+                      Update {row.name}
+                    </Button>
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {providerError ? (
+        <p role="alert" className="text-xs text-danger">
+          {providerError}
+        </p>
+      ) : null}
+      {job && job.status !== "running" ? (
+        <section
+          aria-label="Update output"
+          className="flex flex-col gap-1 rounded-md border border-border p-2"
+        >
+          <p className="text-xs font-medium text-foreground">
+            {job.status === "succeeded" ? "Succeeded" : jobLabel(job.status)}
+            {job.status === "failed" ? "" : null}
+          </p>
+          {job.output_tail ? (
+            <pre className="max-h-40 overflow-y-auto text-[0.65rem] whitespace-pre-wrap break-all text-muted-foreground">
+              {job.output_tail}
+            </pre>
+          ) : null}
+        </section>
+      ) : null}
+      <Dialog
+        open={confirming !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setConfirming(null);
+          }
+        }}
+        title="Confirm provider update"
+        description="The host runs exactly the displayed command and verifies the fetched version afterwards."
+      >
+        {confirming ? (
+          <div className="flex flex-col gap-2 text-xs text-muted-foreground">
+            <p>Update {confirming.name} with this command?</p>
+            <code className="break-all select-all text-foreground">
+              {confirming.check.command}
+            </code>
+            <code className="break-all select-all text-foreground">
+              {confirming.check.command_digest}
+            </code>
+            <div className="flex justify-end gap-2">
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setConfirming(null)}
+              >
+                Cancel
+              </Button>
+              <Button size="sm" onClick={confirm}>
+                Confirm update
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </Dialog>
+    </section>
+  );
+}

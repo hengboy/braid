@@ -63,6 +63,10 @@ import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
 import { HostHeader } from "../features/host-status/HostHeader";
+import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
+import { SidebarUpdatePill } from "../features/host-status/SidebarUpdatePill";
+import { UpdateEverythingDialog } from "../features/host-status/UpdateEverythingDialog";
+import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
 import {
   GlobalApprovalInbox,
   type HostActionApprovalItem,
@@ -2318,6 +2322,9 @@ export function App({ client, manager }: AppProps) {
 
   const desktopHosts = platformMode === "tauri" && manager ? manager : null;
 
+  const updateCenter = useUpdateCenter(client, descriptor);
+  const [updateEverythingOpen, setUpdateEverythingOpen] = useState(false);
+
   const sidebarBody = (
     <aside
       aria-label="Projects"
@@ -2384,6 +2391,10 @@ export function App({ client, manager }: AppProps) {
           loading={projectsQuery.isPending && projects.length === 0}
         />
       </div>
+      <SidebarProviderUpdatePill
+        providers={updateCenter.behindProviders}
+        onOpen={openSettings}
+      />
       <div
         data-testid="sidebar-toolbar"
         data-fixed="true"
@@ -2526,6 +2537,15 @@ export function App({ client, manager }: AppProps) {
         onOpenSettings={openSettings}
         onOpenApprovals={() => setApprovalsOpen(true)}
       />
+      {platformMode === "tauri" ? (
+        <SidebarUpdatePill
+          center={updateCenter}
+          onOpenUpdateEverything={() => {
+            updateCenter.clearEverythingError();
+            setUpdateEverythingOpen(true);
+          }}
+        />
+      ) : null}
     </aside>
   );
 
@@ -2844,6 +2864,15 @@ export function App({ client, manager }: AppProps) {
         key={client.hostId}
         open={settingsOpen}
         hostId={client.hostId}
+        checks={updateCenter.checks}
+        availableProviders={descriptor?.available_providers}
+        providerChecking={updateCenter.checking}
+        providerCheckError={updateCenter.checkError}
+        providerJob={updateCenter.providerJob}
+        providerStartError={updateCenter.startError}
+        providerError={updateCenter.providerError}
+        providerRunningId={updateCenter.runningProviderId}
+        onStartProviderUpdate={updateCenter.startProviderUpdate}
         loadTokens={deviceSettings.loadTokens}
         onRevoke={deviceSettings.revokeToken}
         downloadDiagnostics={deviceSettings.downloadDiagnostics}
@@ -2854,6 +2883,17 @@ export function App({ client, manager }: AppProps) {
           setSettingsOpen(false);
           setFocusedProjectId(null);
         }}
+      />
+      <UpdateEverythingDialog
+        open={updateEverythingOpen}
+        onClose={() => setUpdateEverythingOpen(false)}
+        providers={updateCenter.behindProviders}
+        appUpdate={updateCenter.appUpdate}
+        running={updateCenter.everythingRunning}
+        error={updateCenter.everythingError}
+        onRun={() =>
+          updateCenter.runUpdateEverything(updateCenter.behindProviders)
+        }
       />
       {hostDialog ? (
         <RemoteHostDialog
