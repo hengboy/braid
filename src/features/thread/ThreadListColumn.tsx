@@ -1,5 +1,5 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
-import type { Project, Thread } from "@braid/protocol-ts";
+import type { Project, Thread, ThreadSearchResult } from "@braid/protocol-ts";
 import { ChevronDown, ChevronRight, Folder, Plus } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -7,6 +7,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ThreadRow } from "./ThreadRow";
+import { ThreadSearchResults } from "./ThreadSearchResults";
 
 export { formatRelativeActivity } from "./ThreadRow";
 
@@ -14,6 +15,14 @@ const MINUTE_MS = 60_000;
 
 /** How a new thread selects its checkout. */
 export type NewThreadWorkspaceMode = "auto" | "worktree" | "main";
+
+/** A settled search that replaces the regular grouped list. */
+export type ThreadListSearch = {
+  results: ThreadSearchResult[];
+  highlightedIndex: number;
+  onSelect: (result: ThreadSearchResult) => void;
+  onHighlight?: (index: number) => void;
+};
 
 export type ThreadListColumnProps = {
   /** Projects in display order; each one expands independently. */
@@ -29,6 +38,8 @@ export type ThreadListColumnProps = {
   onNewThread?: (mode: NewThreadWorkspaceMode) => void;
   /** Opens a thread in the named project instead of the selected one. */
   onCreateThread?: (projectId: string) => void;
+  /** A settled search whose rows replace the regular grouped list. */
+  search?: ThreadListSearch | null;
   /** Opens the settings dialog focused on the named project. */
   onOpenProjectSettings?: (projectId: string) => void;
   /** Deletes the named project; a rejection keeps the row in place. */
@@ -317,6 +328,7 @@ export function ThreadListColumn({
   onSelectProject,
   onSelectThread,
   onCreateThread,
+  search,
   onOpenProjectSettings,
   onDeleteProject,
   onRevealProject,
@@ -363,14 +375,16 @@ export function ThreadListColumn({
   const displayProjects: Project[] =
     projects.length > 0
       ? projects
-      : Object.keys(grouped).map((projectId) => ({
-          project_id: projectId,
-          name: projectId,
-          root_path: "",
-          default_branch: "main",
-          created_at: 0,
-          updated_at: 0,
-        }));
+      : Object.keys(grouped)
+          .filter((projectId) => projectId !== NO_PROJECT_ID)
+          .map((projectId) => ({
+            project_id: projectId,
+            name: projectId,
+            root_path: "",
+            default_branch: "main",
+            created_at: 0,
+            updated_at: 0,
+          }));
 
   const renderThreadRow = (thread: Thread, project: Project) => (
     <ThreadRow
@@ -414,113 +428,128 @@ export function ThreadListColumn({
 
   return (
     <section aria-label="Threads" className="flex w-full flex-col gap-1.5">
-      {hideHeading ? null : (
-        <h2 className="px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-          Projects
-        </h2>
-      )}
-      {displayProjects.length === 0 ? (
-        <p className="px-2 text-xs text-muted-foreground">No projects yet.</p>
+      {search ? (
+        <ThreadSearchResults
+          results={search.results}
+          projects={displayProjects}
+          noProjectLabel={noProjectProject?.name ?? "No Project"}
+          highlightedIndex={search.highlightedIndex}
+          onSelect={search.onSelect}
+          onHighlight={search.onHighlight}
+        />
       ) : (
-        <ul className="flex flex-col gap-0.5">
-          {displayProjects.map((project) => {
-            const selected = project.project_id === selectedProjectId;
-            const collapsed = collapsedMap[project.project_id] === true;
-            // Newest activity first; a stable sort keeps equal ages in the
-            // order the host reported them.
-            const projectThreads = [
-              ...(grouped[project.project_id] ?? []),
-            ].sort((left, right) => right.updated_at - left.updated_at);
-            return (
-              <ProjectRow
-                key={project.project_id}
-                project={project}
-                projectThreads={projectThreads}
-                selected={selected}
-                collapsed={collapsed}
-                showRevealInFinder={showRevealInFinder}
-                onSelectProject={onSelectProject}
-                onToggleCollapsed={setCollapsed}
-                onCreateThread={onCreateThread}
-                onOpenSettings={onOpenProjectSettings}
-                onDeleteProject={onDeleteProject}
-                onRevealProject={onRevealProject}
-                renderThreadRow={renderThreadRow}
-              />
-            );
-          })}
-        </ul>
-      )}
-      {noProjectThreads !== undefined ? (
-        <section
-          aria-label="No Project"
-          className="mt-2 flex flex-col gap-1 border-t border-border pt-2"
-        >
-          <h2 className="px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-            No Project
-          </h2>
-          {[...noProjectThreads]
-            .sort((left, right) => right.updated_at - left.updated_at)
-            .map((thread) =>
-              renderThreadRow(
-                thread,
-                noProjectProject ?? {
-                  project_id: NO_PROJECT_ID,
-                  name: "No Project",
-                  root_path: "",
-                  default_branch: "main",
-                  created_at: 0,
-                  updated_at: 0,
-                },
-              ),
-            )}
-        </section>
-      ) : null}
-      {archivedThreads === undefined ? null : (
-        <section
-          aria-label="Archived"
-          className="mt-2 flex flex-col gap-1 border-t border-border pt-2"
-        >
-          <button
-            type="button"
-            aria-label="Archived"
-            aria-expanded={!archivedCollapsed}
-            onClick={() => setArchivedCollapsed((collapsed) => !collapsed)}
-            className={cn(
-              "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors",
-              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-              "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
-            )}
-          >
-            {archivedCollapsed ? (
-              <ChevronRight
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-muted-foreground"
-              />
-            ) : (
-              <ChevronDown
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-muted-foreground"
-              />
-            )}
-            <span className="min-w-0 flex-1 truncate">Archived</span>
-            <span
-              aria-hidden="true"
-              className="shrink-0 text-xs text-muted-foreground"
-            >
-              {archivedRows.length}
-            </span>
-          </button>
-          {archivedCollapsed ? null : archivedRows.length === 0 ? (
+        <>
+          {hideHeading ? null : (
+            <h2 className="px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+              Projects
+            </h2>
+          )}
+          {displayProjects.length === 0 ? (
             <p className="px-2 text-xs text-muted-foreground">
-              No archived threads.
+              No projects yet.
             </p>
           ) : (
-            archivedRows.map((thread) =>
-              renderThreadRow(thread, projectForThread(thread)),
-            )
+            <ul className="flex flex-col gap-0.5">
+              {displayProjects.map((project) => {
+                const selected = project.project_id === selectedProjectId;
+                const collapsed = collapsedMap[project.project_id] === true;
+                // Newest activity first; a stable sort keeps equal ages in the
+                // order the host reported them.
+                const projectThreads = [
+                  ...(grouped[project.project_id] ?? []),
+                ].sort((left, right) => right.updated_at - left.updated_at);
+                return (
+                  <ProjectRow
+                    key={project.project_id}
+                    project={project}
+                    projectThreads={projectThreads}
+                    selected={selected}
+                    collapsed={collapsed}
+                    showRevealInFinder={showRevealInFinder}
+                    onSelectProject={onSelectProject}
+                    onToggleCollapsed={setCollapsed}
+                    onCreateThread={onCreateThread}
+                    onOpenSettings={onOpenProjectSettings}
+                    onDeleteProject={onDeleteProject}
+                    onRevealProject={onRevealProject}
+                    renderThreadRow={renderThreadRow}
+                  />
+                );
+              })}
+            </ul>
           )}
-        </section>
+          {noProjectThreads !== undefined ? (
+            <section
+              aria-label="No Project"
+              className="mt-2 flex flex-col gap-1 border-t border-border pt-2"
+            >
+              <h2 className="px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+                No Project
+              </h2>
+              {[...noProjectThreads]
+                .sort((left, right) => right.updated_at - left.updated_at)
+                .map((thread) =>
+                  renderThreadRow(
+                    thread,
+                    noProjectProject ?? {
+                      project_id: NO_PROJECT_ID,
+                      name: "No Project",
+                      root_path: "",
+                      default_branch: "main",
+                      created_at: 0,
+                      updated_at: 0,
+                    },
+                  ),
+                )}
+            </section>
+          ) : null}
+          {archivedThreads === undefined ? null : (
+            <section
+              aria-label="Archived"
+              className="mt-2 flex flex-col gap-1 border-t border-border pt-2"
+            >
+              <button
+                type="button"
+                aria-label="Archived"
+                aria-expanded={!archivedCollapsed}
+                onClick={() => setArchivedCollapsed((collapsed) => !collapsed)}
+                className={cn(
+                  "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors",
+                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                  "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
+                )}
+              >
+                {archivedCollapsed ? (
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                  />
+                ) : (
+                  <ChevronDown
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                  />
+                )}
+                <span className="min-w-0 flex-1 truncate">Archived</span>
+                <span
+                  aria-hidden="true"
+                  className="shrink-0 text-xs text-muted-foreground"
+                >
+                  {archivedRows.length}
+                </span>
+              </button>
+              {archivedCollapsed ? null : archivedRows.length === 0 ? (
+                <p className="px-2 text-xs text-muted-foreground">
+                  No archived threads.
+                </p>
+              ) : (
+                archivedRows.map((thread) =>
+                  renderThreadRow(thread, projectForThread(thread)),
+                )
+              )}
+            </section>
+          )}
+        </>
       )}
     </section>
   );

@@ -39,6 +39,7 @@ import type {
   QuickActionsResponse,
   Thread,
   ThreadSearchResponse,
+  ThreadSearchResult,
   ThreadSubscribeResult,
   Turn,
   TurnHotSnapshot,
@@ -48,7 +49,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { PanelLeft, Plus } from "lucide-react";
+import { PanelLeft, Plus, Search, X } from "lucide-react";
 import {
   useEffect,
   useMemo,
@@ -60,6 +61,7 @@ import {
 import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
+import { Input } from "../components/ui/input";
 import { HostHeader } from "../features/host-status/HostHeader";
 import {
   GlobalApprovalInbox,
@@ -77,9 +79,13 @@ import { PairDialog } from "../features/pairing/PairDialog";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 import { SidebarFooter } from "../features/projects/SidebarFooter";
+import { SidebarNewThreadMenu } from "../features/projects/SidebarNewThreadMenu";
+import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
+import { SidebarViewMenu } from "../features/projects/SidebarViewMenu";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
+import { useThreadSearch } from "../features/thread/useThreadSearch";
 import type {
   TrayAction,
   TrayHostEntry,
@@ -429,6 +435,8 @@ export function App({ client, manager }: AppProps) {
   const threads = (host?.threads ?? []).filter(
     (thread) => thread.archived_at === null || thread.archived_at === undefined,
   );
+  /** Chosen project ids; an empty list keeps every project in view. */
+  const [filterProjectIds, setFilterProjectIds] = useState<string[]>([]);
   const archivedRows = useMemo(
     () => Object.values(host?.archivedThreads ?? {}),
     [host?.archivedThreads],
@@ -439,8 +447,60 @@ export function App({ client, manager }: AppProps) {
     () => [...threads, ...archivedRows],
     [threads, archivedRows],
   );
+  // A host switch names different project ids, so the previous host's filter
+  // would hide every row; the filter starts clear on each host.
+  useEffect(() => {
+    setFilterProjectIds([]);
+  }, [client.hostId]);
+  const search = useThreadSearch({
+    http: client.http,
+    loadedThreads: knownThreadRows,
+    projectIds: filterProjectIds.length > 0 ? filterProjectIds : undefined,
+  });
+  // The filter narrows only what the sidebar renders; the workspace keeps its
+  // complete project projection so selection and review are unaffected.
+  const sidebarThreadsByProject = useMemo(() => {
+    const allowed =
+      filterProjectIds.length > 0 ? new Set(filterProjectIds) : null;
+    const grouped: Record<string, Thread[]> = {};
+    for (const thread of threads) {
+      if (allowed && !allowed.has(thread.project_id)) {
+        continue;
+      }
+      const rows = grouped[thread.project_id] ?? [];
+      rows.push(thread);
+      grouped[thread.project_id] = rows;
+    }
+    return grouped;
+  }, [filterProjectIds, threads]);
+  const openSearchResult = (result: ThreadSearchResult) => {
+    selectThread(result.thread_id, result.project_id);
+  };
+  const sidebarProjects = useMemo(
+    () =>
+      filterProjectIds.length > 0
+        ? projects.filter((project) =>
+            filterProjectIds.includes(project.project_id),
+          )
+        : projects,
+    [filterProjectIds, projects],
+  );
+  const noProjectVisible =
+    filterProjectIds.length === 0 || filterProjectIds.includes(NO_PROJECT_ID);
+  const searchList = search.active
+    ? {
+        results: search.results,
+        highlightedIndex: search.highlightedIndex,
+        onSelect: openSearchResult,
+        onHighlight: search.setHighlightedIndex,
+      }
+    : null;
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
+  const sidebarPreferences = preferences.sidebar ?? {
+    mode: "inbox" as const,
+    workingShelf: true,
+  };
 
   // The multi-host manager owns its rows outside the single-client store, so a
   // version counter re-reads them whenever the manager reports a change.
@@ -806,19 +866,32 @@ export function App({ client, manager }: AppProps) {
 
   const knownProjects =
     projects.length > 0 ? projects : (projectsQuery.data ?? []);
-  const selectedProjectId =
-    explicitProjectId === NO_PROJECT_ID
-      ? NO_PROJECT_ID
-      : explicitProjectId &&
-          knownProjects.some(
-            (project) => project.project_id === explicitProjectId,
-          )
-        ? explicitProjectId
-        : (knownProjects[0]?.project_id ??
-          (explicitThreadId
-            ? (threads.find((thread) => thread.thread_id === explicitThreadId)
-                ?.project_id ?? null)
-            : (threads[0]?.project_id ?? null)));
+  const explicitThread = explicitThreadId
+    ? knownThreadRows.find((thread) => thread.thread_id === explicitThreadId)
+    : undefined;
+  // An explicit thread may belong to a project the visible list no longer
+  // carries, such as an archived row opened from search; its own project id
+  // still identifies the workspace it should show.
+  const selectedProjectId = (() => {
+    if (explicitProjectId === NO_PROJECT_ID) {
+      return NO_PROJECT_ID;
+    }
+    const explicitProjectExists =
+      explicitProjectId !== null &&
+      (knownProjects.some(
+        (project) => project.project_id === explicitProjectId,
+      ) ||
+        explicitThread?.project_id === explicitProjectId);
+    if (explicitProjectExists) {
+      return explicitProjectId;
+    }
+    return (
+      knownProjects[0]?.project_id ??
+      explicitThread?.project_id ??
+      threads[0]?.project_id ??
+      null
+    );
+  })();
   const projectThreads = selectedProjectId
     ? (threadsByProject[selectedProjectId] ?? [])
     : [];
@@ -831,9 +904,6 @@ export function App({ client, manager }: AppProps) {
         : newest,
     null,
   );
-  const explicitThread = explicitThreadId
-    ? knownThreadRows.find((thread) => thread.thread_id === explicitThreadId)
-    : undefined;
   const selectedThreadId = atHome
     ? null
     : explicitThread?.project_id === selectedProjectId
@@ -1971,25 +2041,104 @@ export function App({ client, manager }: AppProps) {
         ) : null}
       </div>
       <div className="flex shrink-0 flex-col gap-1.5 px-3 pb-2">
-        <Button
-          variant="secondary"
-          className="w-full justify-center gap-1.5 shadow-sm"
-          disabled={!selectedProjectId}
-          onClick={() => void newThread("auto")}
-        >
-          <Plus aria-hidden="true" className="size-4" />
-          New Thread
-        </Button>
+        <SidebarNewThreadMenu
+          projects={knownProjects}
+          noProjectProject={noProjectProject}
+          currentProjectId={selectedProjectId}
+          noProjectCurrent={explicitProjectId === NO_PROJECT_ID}
+          onCreateThread={(projectId) =>
+            void newThreadForProject(projectId, "auto")
+          }
+          loading={projectsQuery.isPending && projects.length === 0}
+        />
+      </div>
+      <div
+        data-testid="sidebar-toolbar"
+        data-fixed="true"
+        className="flex shrink-0 items-center gap-1 px-3 pb-2"
+      >
+        <div className="relative min-w-0 flex-1">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
+          />
+          <Input
+            type="search"
+            aria-label="Search threads"
+            placeholder="Search threads"
+            value={search.query}
+            onChange={(event) => search.setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && search.query) {
+                event.preventDefault();
+                search.clear();
+                return;
+              }
+              if (!search.active) {
+                return;
+              }
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                search.moveHighlight(1);
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                search.moveHighlight(-1);
+              } else if (event.key === "Enter") {
+                const row = search.results[search.highlightedIndex];
+                if (row) {
+                  event.preventDefault();
+                  openSearchResult(row);
+                }
+              }
+            }}
+            className="pr-7 pl-7"
+          />
+          {search.query ? (
+            <button
+              type="button"
+              aria-label="Clear search"
+              title="Clear search"
+              onClick={search.clear}
+              className="absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+            >
+              <X aria-hidden="true" className="size-3.5" />
+            </button>
+          ) : null}
+        </div>
+        <SidebarProjectFilter
+          projects={knownProjects}
+          selectedProjectIds={filterProjectIds}
+          showNoProject={threads.some(
+            (thread) => thread.project_id === NO_PROJECT_ID,
+          )}
+          noProjectLabel={noProjectProject?.name ?? "No Project"}
+          onSelectionChange={setFilterProjectIds}
+          onAddProject={() => setNewProjectOpen(true)}
+        />
+        <SidebarViewMenu
+          mode={sidebarPreferences.mode}
+          workingShelf={sidebarPreferences.workingShelf}
+          onModeChange={(mode) =>
+            client.store.setPreferences({
+              sidebar: { mode, workingShelf: sidebarPreferences.workingShelf },
+            })
+          }
+          onWorkingShelfChange={(workingShelf) =>
+            client.store.setPreferences({
+              sidebar: { mode: sidebarPreferences.mode, workingShelf },
+            })
+          }
+        />
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ProjectSidebar
           // A host switch replaces the pane so drafts and any open
           // directory browser belong to the host that owns them.
           key={client.hostId}
-          projects={projects}
+          projects={sidebarProjects}
           selectedProjectId={selectedProjectId}
           selectedThreadId={selectedThreadId}
-          threadsByProject={threadsByProject}
+          threadsByProject={sidebarThreadsByProject}
           onSelectProject={(projectId) => {
             setAtHome(false);
             setExplicitProjectId(projectId);
@@ -2012,12 +2161,15 @@ export function App({ client, manager }: AppProps) {
           capabilities={descriptor?.capabilities}
           remoteFs={remoteFs}
           noProjectThreads={
-            noProjectProject
-              ? (threadsByProject[NO_PROJECT_ID] ?? [])
+            noProjectProject && noProjectVisible
+              ? (sidebarThreadsByProject[NO_PROJECT_ID] ?? [])
               : undefined
           }
           noProjectProject={noProjectProject}
-          archivedThreads={archivedThreads}
+          archivedThreads={
+            filterProjectIds.length > 0 ? undefined : archivedThreads
+          }
+          search={searchList}
           onArchiveThread={archiveThread}
           onUnarchiveThread={unarchiveThread}
           onRenameThread={renameThread}
@@ -2033,7 +2185,9 @@ export function App({ client, manager }: AppProps) {
   );
 
   const workspaceBody =
-    knownProjects.length > 0 || threads.length > 0 ? (
+    knownProjects.length > 0 ||
+    threads.length > 0 ||
+    archivedRows.length > 0 ? (
       <ThreadWorkspace
         // Inline title edits and the in-flight stop belong to one thread on
         // one host, so a host or thread switch starts them fresh. A thread named

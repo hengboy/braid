@@ -10,7 +10,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { getPlatform, type PlatformMode } from "@/platform";
-import { ThreadListColumn } from "../thread";
+import { ThreadListColumn, type ThreadListSearch } from "../thread";
 import {
   RemoteDirectoryBrowser,
   type RemoteFsListing,
@@ -64,6 +64,8 @@ export type ProjectSidebarProps = {
   onUnarchiveThread?: (threadId: string) => void;
   onRenameThread?: (threadId: string, title: string) => void;
   onDeleteThread?: (threadId: string) => void;
+  /** A settled search whose rows replace the grouped list. */
+  search?: ThreadListSearch | null;
 };
 
 /** Human-readable text for a rejected project registration. */
@@ -111,6 +113,7 @@ export function ProjectSidebar({
   onUnarchiveThread,
   onRenameThread,
   onDeleteThread,
+  search,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
@@ -277,11 +280,16 @@ export function ProjectSidebar({
         </form>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+      <div
+        data-testid="thread-list-scroll"
+        data-scroll="true"
+        className="min-h-0 flex-1 overflow-y-auto pr-0.5"
+      >
         <ThreadListColumn
           projects={projects}
           threadsByProject={threadsByProject}
           threads={threads}
+          search={search}
           selectedProjectId={selectedProjectId}
           selectedThreadId={selectedThreadId}
           onSelectProject={onSelectProject}
