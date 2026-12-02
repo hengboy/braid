@@ -71,48 +71,82 @@ pub fn catalog_has_rows(response: &Value) -> bool {
         .is_some_and(|rows| !rows.is_empty())
 }
 
-/// Model ids listed by each enabled provider, as a `GET /api/provider` answer reports them.
-pub type EnabledProviders = HashMap<String, HashSet<String>>;
-
-/// Reads the enabled-provider model sets a `GET /api/provider` answer carries.
+/// The enabled providers of a `GET /api/provider` answer and the model restriction they imply.
 ///
-/// Returns `None` when the answer has no provider `data` array, so the caller can keep the unfiltered
-/// catalog instead of dropping every row. Only a provider whose activation is `enabled` is kept; one
-/// that instead reports a plain `enabled` flag is accepted only when no activation field is present.
-/// Each kept provider maps to the model ids it lists, so an enabled provider with an empty model map
-/// contributes no model and never removes a sibling provider's models.
+/// Enablement is carried by each provider's activation, while the `models` object is an optional
+/// additional restriction: a provider that declares one admits only the model ids it lists, and a
+/// provider that declares none admits every model the server already lists for it.
+#[derive(Debug, Default)]
+pub struct EnabledProviders {
+    /// Enabled providers, each mapped to its listed model ids or to `None` when unrestricted.
+    providers: HashMap<String, Option<HashSet<String>>>,
+    /// Whether any provider row declares a model map, which makes the restriction authoritative.
+    has_model_maps: bool,
+}
+
+impl EnabledProviders {
+    /// Reports whether an enabled provider admits one catalog row's model.
+    ///
+    /// A provider absent from the snapshot admits nothing, which keeps rows of an auto-detected
+    /// provider out of a configured catalog. A provider without a model map admits every model of
+    /// its own rows; one with a map admits only the ids that map lists.
+    fn admits(&self, provider: &str, model: &str) -> bool {
+        self.providers
+            .get(provider)
+            .is_some_and(|models| models.as_ref().is_none_or(|models| models.contains(model)))
+    }
+}
+
+/// Reads the enabled-provider snapshot a `GET /api/provider` answer carries.
+///
+/// Returns `None` when the answer has no provider `data` array or an empty one, because such a
+/// snapshot cannot describe the catalog and the caller must keep the stable catalog unfiltered.
+/// Only a provider whose activation is `enabled` is kept; one that instead reports a plain `enabled`
+/// flag is accepted only when no activation field is present. Each kept provider carries its
+/// `models` ids when that field is a JSON object, even an empty one, and carries no restriction when
+/// the field is absent or not an object, so an answer that only reports activation never removes a
+/// provider's rows. The snapshot also remembers whether any provider row declared a model map.
 pub fn enabled_providers(response: &Value) -> Option<EnabledProviders> {
     let providers = response.get("data")?.as_array()?;
-    let mut enabled = EnabledProviders::new();
+    if providers.is_empty() {
+        return None;
+    }
+    let mut snapshot = EnabledProviders::default();
     for provider in providers {
         let activation = provider.get("activation").and_then(Value::as_str);
         let is_enabled = activation == Some("enabled")
             || (activation.is_none()
                 && provider.get("enabled").and_then(Value::as_bool) == Some(true));
+        let models = provider.get("models").and_then(Value::as_object);
+        if models.is_some() {
+            snapshot.has_model_maps = true;
+        }
         if !is_enabled {
             continue;
         }
         let Some(id) = non_blank(provider.get("id")) else {
             continue;
         };
-        let models = provider
-            .get("models")
-            .and_then(Value::as_object)
-            .map(|models| models.keys().cloned().collect())
-            .unwrap_or_default();
-        enabled.insert(id.to_owned(), models);
+        snapshot.providers.insert(
+            id.to_owned(),
+            models.map(|models| models.keys().cloned().collect()),
+        );
     }
-    Some(enabled)
+    Some(snapshot)
 }
 
 /// Maps a `GET /api/model` response to the enabled models, keyed by `<providerID>/<modelID>`.
 ///
 /// The server returns every model it knows, including disabled ones and rows without a provider or
 /// model id, so only a row that carries both ids and is explicitly enabled becomes selectable. When
-/// an enabled-provider snapshot is supplied, a row is also kept only if its provider is enabled and
-/// that provider lists the model; without a snapshot the stable catalog is returned unchanged. A
-/// variant id becomes a reasoning effort in the server's order, a blank display name falls back to
-/// the qualified id, and no default level is invented because the server supplies none.
+/// an enabled-provider snapshot is supplied, a row is also kept only if its provider is enabled and,
+/// when that provider declares a model map, the map lists the model; without a snapshot the stable
+/// catalog is returned unchanged. A snapshot that carries no model map at all narrows by activation
+/// alone, so a result that removes every row cannot be told apart from an activation snapshot that
+/// does not describe this catalog: the settled catalog is then kept unfiltered. An explicit model
+/// map stays authoritative and may legitimately exclude every row. A variant id becomes a reasoning
+/// effort in the server's order, a blank display name falls back to the qualified id, and no default
+/// level is invented because the server supplies none.
 pub fn catalog_models(
     response: &Value,
     providers: Option<&EnabledProviders>,
@@ -120,43 +154,52 @@ pub fn catalog_models(
     let Some(rows) = response.get("data").and_then(Value::as_array) else {
         return Vec::new();
     };
-    rows.iter()
-        .filter_map(|row| {
-            if row.get("enabled").and_then(Value::as_bool) != Some(true) {
-                return None;
-            }
-            let provider = non_blank(row.get("providerID"))?;
-            let model = non_blank(row.get("modelID"))?;
-            if let Some(providers) = providers
-                && !providers
-                    .get(provider)
-                    .is_some_and(|models| models.contains(model))
-            {
-                return None;
-            }
-            let model_id = format!("{provider}/{model}");
-            let display_name = non_blank(row.get("name"))
+    let models: Vec<ModelDescriptor> = rows
+        .iter()
+        .filter_map(|row| descriptor_of(row, providers))
+        .collect();
+    if models.is_empty() && providers.is_some_and(|providers| !providers.has_model_maps) {
+        return rows
+            .iter()
+            .filter_map(|row| descriptor_of(row, None))
+            .collect();
+    }
+    models
+}
+
+/// Builds one descriptor from a catalog row, applying an optional enabled-provider restriction.
+fn descriptor_of(row: &Value, providers: Option<&EnabledProviders>) -> Option<ModelDescriptor> {
+    if row.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let provider = non_blank(row.get("providerID"))?;
+    let model = non_blank(row.get("modelID"))?;
+    if let Some(providers) = providers
+        && !providers.admits(provider, model)
+    {
+        return None;
+    }
+    let model_id = format!("{provider}/{model}");
+    let display_name = non_blank(row.get("name"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| model_id.clone());
+    let reasoning_efforts = row
+        .get("variants")
+        .and_then(Value::as_array)
+        .map(|variants| {
+            variants
+                .iter()
+                .filter_map(|variant| non_blank(variant.get("id")))
                 .map(str::to_owned)
-                .unwrap_or_else(|| model_id.clone());
-            let reasoning_efforts = row
-                .get("variants")
-                .and_then(Value::as_array)
-                .map(|variants| {
-                    variants
-                        .iter()
-                        .filter_map(|variant| non_blank(variant.get("id")))
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(ModelDescriptor {
-                model_id,
-                display_name,
-                reasoning_efforts,
-                default_reasoning_effort: None,
-            })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default();
+    Some(ModelDescriptor {
+        model_id,
+        display_name,
+        reasoning_efforts,
+        default_reasoning_effort: None,
+    })
 }
 
 /// Builds the permission ruleset a session carries for one permission mode.
