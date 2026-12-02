@@ -1,6 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { LocalHostEndpoint, Platform, TrayAction } from "./types";
+import { relaunch } from "@tauri-apps/plugin-process";
+import {
+  check,
+  type DownloadEvent,
+  type Update,
+} from "@tauri-apps/plugin-updater";
+import type {
+  AppUpdateInfo,
+  DesktopEnvironment,
+  LocalHostEndpoint,
+  Platform,
+  TrayAction,
+} from "./types";
 
 /** Payload the desktop shell returns from `get_local_host_endpoint`. */
 type DesktopHostEndpoint = {
@@ -10,12 +22,23 @@ type DesktopHostEndpoint = {
   session_token: string;
 };
 
+/** Payload the desktop shell returns from `desktop_environment`. */
+type DesktopEnvironmentPayload = {
+  os: string;
+  arch: string;
+  apple_silicon: boolean;
+};
+
 /**
  * Desktop adapter. The embedded host is started by the shell, which exposes
  * its loopback endpoint and in-memory token through native IPC. The shell's
  * field names are translated into the connection info the workbench consumes.
  */
 export function createTauriAdapter(): Platform {
+  // One checked update is reused until it installs, so the displayed version
+  // and notes always describe the artifact that is downloaded.
+  let pendingUpdate: Update | null = null;
+
   return {
     mode: "tauri",
     async getLocalHostEndpoint(): Promise<LocalHostEndpoint> {
@@ -41,5 +64,49 @@ export function createTauriAdapter(): Platform {
       listen<TrayAction>("braid://tray-action", (event) =>
         listener(event.payload),
       ),
+    async getDesktopEnvironment(): Promise<DesktopEnvironment> {
+      const environment = await invoke<DesktopEnvironmentPayload>(
+        "desktop_environment",
+      );
+      return {
+        os: environment.os,
+        arch: environment.arch,
+        appleSilicon: environment.apple_silicon,
+      };
+    },
+    async checkAppUpdate(): Promise<AppUpdateInfo | null> {
+      const update = await check();
+      pendingUpdate = update;
+      if (!update) {
+        return null;
+      }
+      return {
+        currentVersion: update.currentVersion,
+        version: update.version,
+        date: update.date ?? null,
+        releaseNotes: update.body ?? null,
+      };
+    },
+    async downloadAndInstallAppUpdate(onProgress) {
+      const update = pendingUpdate ?? (await check());
+      if (!update) {
+        throw new Error("no desktop update is available");
+      }
+      let downloaded = 0;
+      let contentLength: number | null = null;
+      await update.downloadAndInstall((event: DownloadEvent) => {
+        if (event.event === "Started") {
+          downloaded = 0;
+          contentLength = event.data.contentLength ?? null;
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+        } else {
+          downloaded = contentLength ?? downloaded;
+        }
+        onProgress?.({ downloaded, contentLength });
+      });
+      pendingUpdate = null;
+    },
+    relaunchApp: () => relaunch(),
   };
 }

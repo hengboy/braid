@@ -63,6 +63,31 @@ export type TrayAction =
   | { kind: "settings" };
 
 /**
+ * Native runtime environment reported by the desktop shell. `arch` describes
+ * the running binary, while `appleSilicon` describes the hardware, so an
+ * x86_64 build under Rosetta still reports Apple-Silicon hardware.
+ */
+export type DesktopEnvironment = {
+  os: string;
+  arch: string;
+  appleSilicon: boolean;
+};
+
+/** One signed desktop update the shell reports as available. */
+export type AppUpdateInfo = {
+  currentVersion: string;
+  version: string;
+  date: string | null;
+  releaseNotes: string | null;
+};
+
+/** Download progress of a desktop update, in bytes. */
+export type AppUpdateProgress = {
+  downloaded: number;
+  contentLength: number | null;
+};
+
+/**
  * Platform boundary between the workbench and its host environment. Native
  * desktop IPC stays behind the Tauri adapter.
  */
@@ -82,4 +107,14 @@ export interface Platform {
    * the subscription.
    */
   onTrayAction(listener: (action: TrayAction) => void): Promise<() => void>;
+  /** Desktop-only runtime environment; absent in browser mode. */
+  getDesktopEnvironment?(): Promise<DesktopEnvironment>;
+  /** Checks the signed release feed; resolves to `null` when up to date. */
+  checkAppUpdate?(): Promise<AppUpdateInfo | null>;
+  /** Downloads and installs the last checked update, reporting byte progress. */
+  downloadAndInstallAppUpdate?(
+    onProgress?: (progress: AppUpdateProgress) => void,
+  ): Promise<void>;
+  /** Relaunches the desktop shell after an install. */
+  relaunchApp?(): Promise<void>;
 }

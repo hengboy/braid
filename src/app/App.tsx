@@ -31,16 +31,20 @@ import type {
   PairRequest,
   PairResponse,
   Project,
+  ProjectIssues,
+  ProjectPullRequests,
   ProviderSummary,
   PtySessionInfo,
   PullRequestRecord,
   QuickActionsResponse,
   Thread,
+  ThreadSearchResponse,
   ThreadSubscribeResult,
   Turn,
   TurnHotSnapshot,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
+  UsageSummary,
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -107,6 +111,18 @@ export type AppHttp = {
   listArchivedThreads?: () => Promise<Thread[]>;
   /** Most recent threads across every project of this host, newest first. */
   listRecentThreads?: (limit?: number) => Promise<Thread[]>;
+  /** Bounded title and message search across every project of this host. */
+  searchThreads?: (
+    query: string,
+    projectIds?: string[],
+    limit?: number,
+  ) => Promise<ThreadSearchResponse>;
+  /** Aggregated token and cost usage over the host's optional trailing period. */
+  getUsage?: (days?: number) => Promise<UsageSummary>;
+  /** Live open pull requests of one project, or its unavailable state. */
+  getProjectPullRequests?: (projectId: string) => Promise<ProjectPullRequests>;
+  /** Live open issues of one project, or its unavailable state. */
+  getProjectIssues?: (projectId: string) => Promise<ProjectIssues>;
   listTurns: (threadId: string) => Promise<Turn[]>;
   getBlob: (sha256: string) => Promise<Blob>;
   pair: (request: PairRequest) => Promise<PairResponse>;

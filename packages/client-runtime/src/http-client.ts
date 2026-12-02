@@ -17,6 +17,8 @@ import type {
   PairRequest,
   PairResponse,
   Project,
+  ProjectIssues,
+  ProjectPullRequests,
   PtyCreateRequest,
   PtySessionInfo,
   PtySessionsResponse,
@@ -27,9 +29,11 @@ import type {
   RemoteHostSummary,
   RemoteHostsResponse,
   Thread,
+  ThreadSearchResponse,
   Turn,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
+  UsageSummary,
   Workspace,
   WorkspacesResponse,
 } from "@braid/protocol-ts";
@@ -381,6 +385,54 @@ export class HttpClient {
       "/api/archived-threads",
     );
     return response.threads;
+  }
+
+  /**
+   * Bounded title and message search across the host. Only supplied filters are
+   * serialized: an absent project list or limit leaves the host's defaults.
+   */
+  searchThreads(
+    query: string,
+    projectIds?: string[],
+    limit?: number,
+  ): Promise<ThreadSearchResponse> {
+    const params: Record<string, string | number | undefined> = {
+      q: query.trim(),
+    };
+    if (projectIds !== undefined) {
+      params.project_ids = projectIds.join(",");
+    }
+    if (limit !== undefined) {
+      params.limit = limit;
+    }
+    return this.send<ThreadSearchResponse>(
+      "GET",
+      `/api/threads/search${queryString(params)}`,
+    );
+  }
+
+  /** Aggregated token and cost usage over the host's optional trailing period. */
+  getUsage(days?: number): Promise<UsageSummary> {
+    return this.send<UsageSummary>(
+      "GET",
+      `/api/usage${queryString(days === undefined ? {} : { days })}`,
+    );
+  }
+
+  /** Live open pull requests of one project, or its unavailable state. */
+  getProjectPullRequests(projectId: string): Promise<ProjectPullRequests> {
+    return this.send<ProjectPullRequests>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/pull-requests`,
+    );
+  }
+
+  /** Live open issues of one project, or its unavailable state. */
+  getProjectIssues(projectId: string): Promise<ProjectIssues> {
+    return this.send<ProjectIssues>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/issues`,
+    );
   }
 
   /**
