@@ -16,7 +16,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 
@@ -866,5 +866,468 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toHaveAttribute("data-thread-id", "thread-c");
     expect(rows[0]).toHaveTextContent("Gamma");
+  });
+});
+
+/**
+ * Step 8 observable contracts. The section containers use role `region` with
+ * labels Pinned/Active/Working/Snoozed/Settled and `data-inbox-section`;
+ * folder headers are buttons named `<project> folder` with `data-folder-header`
+ * and `data-status-dot`; rows keep `[data-thread-card][data-thread-id]` and add
+ * `data-status-dot`, `data-archived`, `data-snoozed` and `data-selected`.
+ */
+describe("Step 8 inbox sections, row interactions and snooze", () => {
+  const BASE = 1_000_000;
+
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function arranged(overrides: Partial<Thread> = {}): Thread {
+    return thread({
+      updated_at: BASE,
+      pinned_at: null,
+      snoozed_until: null,
+      title: String(overrides.thread_id ?? "row"),
+      ...overrides,
+    });
+  }
+
+  function seedRows(client: FakeClient, rows: Thread[]): void {
+    for (const row of rows) {
+      seedThread(client, row);
+    }
+  }
+
+  function projectionClient(client: FakeClient): FakeClient {
+    client.submit.mockImplementation(async (command: unknown) => {
+      const record = command as Record<string, unknown>;
+      const method = String(record.method ?? "");
+      const id = String(record.thread_id ?? "");
+      const arrangement = [
+        "thread_pin",
+        "thread_unpin",
+        "thread_snooze",
+        "thread_wake",
+        "thread_archive",
+        "thread_unarchive",
+      ];
+      if (arrangement.includes(method) && id) {
+        const current = client.store
+          .getState()
+          .hosts[client.hostId]?.threads.find((item) => item.thread_id === id);
+        if (current) {
+          const updated: Thread = {
+            ...current,
+            pinned_at:
+              method === "thread_pin"
+                ? BASE
+                : method === "thread_unpin"
+                  ? null
+                  : (current.pinned_at ?? null),
+            snoozed_until:
+              method === "thread_snooze"
+                ? Number(record.snoozed_until)
+                : method === "thread_wake"
+                  ? null
+                  : (current.snoozed_until ?? null),
+            archived_at:
+              method === "thread_archive"
+                ? BASE
+                : method === "thread_unarchive"
+                  ? null
+                  : (current.archived_at ?? null),
+          };
+          client.store.applyEvent(client.hostId, {
+            seq: 900 + client.submit.mock.calls.length,
+            stream_id: `thread:${id}`,
+            event: { type: "thread_updated", thread: updated },
+          });
+        }
+      }
+      return {
+        command_id: String(record.command_id ?? "cmd-1"),
+        status: "accepted",
+        data: null,
+        error: null,
+      };
+    });
+    return client;
+  }
+
+  function section(name: string): HTMLElement {
+    return screen.getByRole("region", { name });
+  }
+
+  function card(id: string): HTMLElement {
+    return document.querySelector(
+      `[data-thread-card][data-thread-id="${id}"]`,
+    ) as HTMLElement;
+  }
+
+  function inSection(name: string, id: string): boolean {
+    return section(name).contains(card(id));
+  }
+
+  async function openSnooze(row: HTMLElement): Promise<HTMLElement> {
+    const trigger = within(row).getByRole("button", { name: "Snooze thread" });
+    fireEvent.click(trigger);
+    return screen.findByRole("dialog", { name: "Snooze thread" });
+  }
+
+  it("renders named sections with counts and dots, and Settled reveals 10 then 25", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const rows = [
+      arranged({ thread_id: "pinned", pinned_at: BASE }),
+      arranged({ thread_id: "active" }),
+      arranged({ thread_id: "working", status: "auth_required" }),
+      arranged({ thread_id: "snoozed", snoozed_until: BASE + 60_000 }),
+      ...Array.from({ length: 40 }, (_, index) =>
+        arranged({
+          thread_id: `settled-${index}`,
+          archived_at: BASE,
+          updated_at: index,
+        }),
+      ),
+    ];
+    seedRows(client, rows);
+    renderApp(client);
+    await sidebar();
+
+    expect(section("Pinned")).toHaveAttribute("data-inbox-section", "pinned");
+    expect(inSection("Pinned", "pinned")).toBe(true);
+    expect(inSection("Active", "active")).toBe(true);
+    expect(inSection("Working", "working")).toBe(true);
+    expect(inSection("Snoozed", "snoozed")).toBe(true);
+    expect(within(section("Working")).getByText(/1/)).toBeInTheDocument();
+    expect(within(section("Settled")).getAllByRole("article")).toHaveLength(10);
+    expect(within(section("Settled")).getByText("Settled").textContent).toMatch(
+      /40/,
+    );
+    expect(card("working")).toHaveAttribute("data-status-dot", "danger");
+
+    await userEvent
+      .setup()
+      .click(
+        within(section("Settled")).getByRole("button", { name: "Show more" }),
+      );
+    expect(within(section("Settled")).getAllByRole("article")).toHaveLength(35);
+  });
+
+  it("folder headers report counts and the highest-priority dot with No Project last", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    client.http.getNoProject.mockResolvedValue({
+      ...project(NO_PROJECT_ID, "No Project"),
+    });
+    seedRows(client, [
+      arranged({ thread_id: "a1", project_id: "proj-a", status: "working" }),
+      arranged({
+        thread_id: "a2",
+        project_id: "proj-a",
+        status: "auth_required",
+      }),
+      arranged({ thread_id: "b1", project_id: "proj-b" }),
+      arranged({ thread_id: "s1", project_id: NO_PROJECT_ID }),
+    ]);
+    renderApp(client);
+    await sidebar();
+    await user.click(screen.getByRole("button", { name: "View options" }));
+    await user.click(
+      within(
+        await screen.findByRole("menu", { name: "View options" }),
+      ).getByRole("menuitemradio", { name: "Folders" }),
+    );
+
+    const alpha = screen.getByRole("button", { name: "Alpha folder" });
+    expect(alpha).toHaveAttribute("data-status-dot", "danger");
+    expect(alpha).toHaveTextContent("2");
+    expect(screen.getByRole("button", { name: "Beta folder" })).toHaveAttribute(
+      "data-status-dot",
+      "none",
+    );
+    const headers = [...document.querySelectorAll("[data-folder-header]")];
+    expect(headers.at(-1)).toHaveAttribute("aria-label", "No Project folder");
+    expect(screen.queryByRole("region", { name: "Working" })).toBeNull();
+  });
+
+  it("shows project, status dot and markers without branch, PR or issue badges", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "ar", archived_at: BASE }),
+      arranged({ thread_id: "sz", snoozed_until: BASE + 60_000 }),
+    ]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("ar")).not.toBeNull());
+
+    expect(card("ar")).toHaveAttribute("data-archived", "true");
+    expect(card("ar")).toHaveTextContent("Archived");
+    expect(card("sz")).toHaveAttribute("data-snoozed", "true");
+    expect(card("sz")).toHaveTextContent("Snoozed");
+    expect(within(root).getAllByText("Alpha").length).toBeGreaterThan(0);
+    expect(root.textContent).not.toMatch(/branch|pull request|issue/i);
+  });
+
+  it("opens on click, toggles on Cmd/Ctrl click and extends a Shift range", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "one" }),
+      arranged({ thread_id: "two" }),
+      arranged({ thread_id: "three" }),
+      arranged({ thread_id: "four" }),
+    ]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("four")).not.toBeNull());
+
+    fireEvent.click(within(card("one")).getByRole("button", { name: "one" }));
+    expect(within(root).getAllByText("one").length).toBeGreaterThan(0);
+    expect(
+      await screen.findByPlaceholderText(
+        "Ask anything, @ to mention, / for actions",
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(card("two"), { metaKey: true });
+    expect(card("two")).toHaveAttribute("data-selected", "true");
+    fireEvent.click(card("four"), { shiftKey: true });
+    for (const id of ["two", "three", "four"]) {
+      expect(card(id)).toHaveAttribute("data-selected", "true");
+    }
+    expect(card("one")).not.toHaveAttribute("data-selected", "true");
+  });
+
+  it("exposes pin, snooze and archive actions on hover/focus and saves inline rename on Enter", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [arranged({ thread_id: "row" })]);
+    renderApp(client);
+    await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+
+    fireEvent.mouseEnter(card("row"));
+    expect(
+      within(card("row")).getByRole("button", { name: "Pin thread" }),
+    ).toBeInTheDocument();
+    expect(
+      within(card("row")).getByRole("button", { name: "Snooze thread" }),
+    ).toBeInTheDocument();
+    expect(
+      within(card("row")).getByRole("button", { name: "Archive thread" }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Pin thread" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_pin")).toHaveLength(1),
+    );
+    expect(inSection("Pinned", "row")).toBe(true);
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Thread actions" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    const input = screen.getByRole("textbox", { name: "Thread title" });
+    await user.clear(input);
+    await user.type(input, "Renamed title{Enter}");
+    await waitFor(() =>
+      expect(dispatched(client, "thread_rename")[0]).toEqual(
+        expect.objectContaining({ thread_id: "row", title: "Renamed title" }),
+      ),
+    );
+  });
+
+  it("right-click selects only an unselected row and offers batch actions for a selection", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "one" }),
+      arranged({ thread_id: "two" }),
+      arranged({ thread_id: "three" }),
+    ]);
+    renderApp(client);
+    await sidebar();
+    await waitFor(() => expect(card("three")).not.toBeNull());
+
+    fireEvent.click(card("one"), { metaKey: true });
+    fireEvent.click(card("two"), { metaKey: true });
+    fireEvent.contextMenu(card("two"));
+    const batch = await screen.findByRole("menu", {
+      name: "2 threads selected",
+    });
+    expect(
+      within(batch).getByRole("menuitem", { name: /snooze/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(batch).getByRole("menuitem", { name: /archive/i }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(batch, { key: "Escape" });
+
+    fireEvent.contextMenu(card("three"));
+    const single = await screen.findByRole("menu", { name: "Thread actions" });
+    expect(
+      within(single).getByRole("menuitem", { name: "Rename" }),
+    ).toBeInTheDocument();
+    expect(card("three")).toHaveAttribute("data-selected", "true");
+    expect(card("one")).not.toHaveAttribute("data-selected", "true");
+    expect(card("two")).not.toHaveAttribute("data-selected", "true");
+  });
+
+  it("snooze accepts presets and future custom times, and rejects invalid times at the host", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [arranged({ thread_id: "snooze" })]);
+    renderApp(client);
+    await sidebar();
+    await waitFor(() => expect(card("snooze")).not.toBeNull());
+
+    let dialog = await openSnooze(card("snooze"));
+    expect(
+      within(dialog).getByRole("button", { name: "Tomorrow" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Next week" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByLabelText("Custom wake time"),
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Snooze" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_snooze")).toHaveLength(1),
+    );
+    expect(inSection("Snoozed", "snooze")).toBe(true);
+
+    for (const timestamp of [
+      BASE,
+      BASE - 1,
+      BASE + 10 * 365 * 24 * 3600_000 + 1,
+    ]) {
+      client.submit.mockImplementationOnce(async (command: unknown) => {
+        throw new Error(
+          "snooze time must be in the future and within ten years",
+        );
+      });
+      dialog = await openSnooze(card("snooze"));
+      fireEvent.change(within(dialog).getByLabelText("Custom wake time"), {
+        target: { value: new Date(timestamp).toISOString().slice(0, 16) },
+      });
+      await user.click(within(dialog).getByRole("button", { name: "Snooze" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        /future|ten years/i,
+      );
+    }
+    expect(dispatched(client, "thread_snooze")).toHaveLength(1);
+  });
+
+  it("reclassifies an expired snooze on the minute tick without a wake command", async () => {
+    const client = createFakeClient().client;
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "expiring", snoozed_until: BASE + 60_000 }),
+    ]);
+    const now = vi.spyOn(Date, "now").mockReturnValue(BASE);
+    const realSetInterval = globalThis.setInterval;
+    let tick: (() => void) | null = null;
+    const intervals = vi
+      .spyOn(globalThis, "setInterval")
+      .mockImplementation((callback, ms, ...args) => {
+        tick = callback as () => void;
+        return realSetInterval(callback, ms, ...args);
+      });
+    try {
+      renderApp(client);
+      await sidebar();
+      await waitFor(() => expect(inSection("Snoozed", "expiring")).toBe(true));
+
+      now.mockReturnValue(BASE + 60_000);
+      act(() => tick?.());
+      expect(inSection("Active", "expiring")).toBe(true);
+      expect(dispatched(client, "thread_wake")).toEqual([]);
+    } finally {
+      intervals.mockRestore();
+      now.mockRestore();
+    }
+  });
+
+  it("drag to Pinned pins and drag to Settled archives the selected set", async () => {
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "one" }),
+      arranged({ thread_id: "two" }),
+    ]);
+    renderApp(client);
+    await sidebar();
+    await waitFor(() => expect(card("two")).not.toBeNull());
+    fireEvent.click(card("one"), { metaKey: true });
+    fireEvent.click(card("two"), { metaKey: true });
+
+    const transfer = () =>
+      ({
+        setData: vi.fn(),
+        getData: vi.fn((type: string) =>
+          type === "application/x-braid-threads"
+            ? JSON.stringify(["one", "two"])
+            : "",
+        ),
+        clearData: vi.fn(),
+        effectAllowed: "move",
+        dropEffect: "move",
+        types: ["application/x-braid-threads"],
+        files: [],
+        items: [],
+      }) as unknown as DataTransfer;
+    const first = transfer();
+    fireEvent.dragStart(card("one"), { dataTransfer: first });
+    fireEvent.dragOver(section("Pinned"), { dataTransfer: first });
+    fireEvent.drop(section("Pinned"), { dataTransfer: first });
+    await waitFor(() =>
+      expect(dispatched(client, "thread_pin")).toHaveLength(2),
+    );
+    expect(inSection("Pinned", "one")).toBe(true);
+    expect(inSection("Pinned", "two")).toBe(true);
+
+    const second = transfer();
+    fireEvent.dragStart(card("one"), { dataTransfer: second });
+    fireEvent.dragOver(section("Settled"), { dataTransfer: second });
+    fireEvent.drop(section("Settled"), { dataTransfer: second });
+    await waitFor(() =>
+      expect(dispatched(client, "thread_archive")).toHaveLength(2),
+    );
+    expect(inSection("Settled", "one")).toBe(true);
+    expect(inSection("Settled", "two")).toBe(true);
+
+    const beforeInert = dispatched(client, "thread_archive").length;
+    const inert = transfer();
+    fireEvent.dragStart(card("one"), { dataTransfer: inert });
+    fireEvent.dragOver(section("Active"), { dataTransfer: inert });
+    fireEvent.drop(section("Active"), { dataTransfer: inert });
+    expect(dispatched(client, "thread_archive")).toHaveLength(beforeInert);
+    expect(dispatched(client, "thread_pin")).toHaveLength(2);
   });
 });

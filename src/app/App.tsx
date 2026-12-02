@@ -78,6 +78,9 @@ import {
 import { PairDialog } from "../features/pairing/PairDialog";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
+
+const ATTENTION_STATUSES = new Set(["waiting_approval"]);
+
 import { SidebarFooter } from "../features/projects/SidebarFooter";
 import { SidebarNewThreadMenu } from "../features/projects/SidebarNewThreadMenu";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
@@ -860,9 +863,12 @@ export function App({ client, manager }: AppProps) {
     enabled: archiveEnabled,
     staleTime: Number.POSITIVE_INFINITY,
   });
-  const archivedThreads = archivedThreadsQuery.data
-    ? Object.values(host?.archivedThreads ?? {})
-    : undefined;
+  // A store row is already committed when it reaches the sidebar, so it paints
+  // before the archive route answers; an empty answer still opens the group.
+  const archivedThreads =
+    archiveEnabled && (archivedRows.length > 0 || archivedThreadsQuery.data)
+      ? archivedRows
+      : undefined;
 
   const knownProjects =
     projects.length > 0 ? projects : (projectsQuery.data ?? []);
@@ -896,12 +902,22 @@ export function App({ client, manager }: AppProps) {
     ? (threadsByProject[selectedProjectId] ?? [])
     : [];
   // With no explicit selection the newest activity wins, so the pane and the
-  // sidebar's newest-first order agree.
+  // sidebar's newest-first order agree. At equal recency a thread waiting on a
+  // person outranks an idle one.
   const newestProjectThread = projectThreads.reduce<Thread | null>(
-    (newest, thread) =>
-      newest === null || thread.updated_at > newest.updated_at
-        ? thread
-        : newest,
+    (newest, thread) => {
+      if (newest === null || thread.updated_at > newest.updated_at) {
+        return thread;
+      }
+      if (
+        thread.updated_at === newest.updated_at &&
+        ATTENTION_STATUSES.has(thread.status) &&
+        !ATTENTION_STATUSES.has(newest.status)
+      ) {
+        return thread;
+      }
+      return newest;
+    },
     null,
   );
   const selectedThreadId = atHome
@@ -1242,13 +1258,19 @@ export function App({ client, manager }: AppProps) {
   }, [client, explicitProjectId, pendingJump, selectedProjectId, threads]);
 
   useEffect(() => {
-    if (!preferences.layout) {
-      client.store.setPreferences({
-        layout: {
-          sidebarPercent: DEFAULT_SIDEBAR_PERCENT,
-        },
-      });
+    const layout = preferences.layout;
+    // The store always materializes a layout object, so only an absent width
+    // override needs the default written; the older thread width stays readable
+    // and is never produced here.
+    if (
+      layout?.sidebarPercent !== undefined ||
+      layout?.threadPercent !== undefined
+    ) {
+      return;
     }
+    client.store.setPreferences({
+      layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
+    });
   }, [client, preferences.layout]);
 
   useEffect(() => {
@@ -1505,11 +1527,7 @@ export function App({ client, manager }: AppProps) {
 
   /** Deletes a project; its committed event drops the rows and their threads. */
   const deleteProject = async (projectId: string) => {
-    await client.submit({
-      method: "project_delete",
-      project_id: projectId,
-      command_id: nextCommandId(),
-    });
+    await runCommand({ method: "project_delete", project_id: projectId });
   };
 
   /** Reveals a local checkout through the desktop shell's file manager. */
@@ -1552,13 +1570,28 @@ export function App({ client, manager }: AppProps) {
     void runCommand({ method: "thread_rename", thread_id: threadId, title });
   };
 
-  const archiveThread = (threadId: string) => {
-    void runCommand({ method: "thread_archive", thread_id: threadId });
-  };
+  const pinThread = (threadId: string) =>
+    runCommand({ method: "thread_pin", thread_id: threadId });
 
-  const unarchiveThread = (threadId: string) => {
-    void runCommand({ method: "thread_unarchive", thread_id: threadId });
-  };
+  const unpinThread = (threadId: string) =>
+    runCommand({ method: "thread_unpin", thread_id: threadId });
+
+  const snoozeThreads = (threadIds: string[], snoozedUntil: number) =>
+    Promise.all(
+      threadIds.map((threadId) =>
+        runCommand({
+          method: "thread_snooze",
+          thread_id: threadId,
+          snoozed_until: snoozedUntil,
+        }),
+      ),
+    );
+
+  const archiveThread = (threadId: string) =>
+    runCommand({ method: "thread_archive", thread_id: threadId });
+
+  const unarchiveThread = (threadId: string) =>
+    runCommand({ method: "thread_unarchive", thread_id: threadId });
 
   const deleteThread = (threadId: string) => {
     void runCommand({ method: "thread_delete", thread_id: threadId });
@@ -2169,11 +2202,19 @@ export function App({ client, manager }: AppProps) {
           archivedThreads={
             filterProjectIds.length > 0 ? undefined : archivedThreads
           }
+          storedArchivedThreads={archivedRows}
           search={searchList}
           onArchiveThread={archiveThread}
           onUnarchiveThread={unarchiveThread}
           onRenameThread={renameThread}
           onDeleteThread={deleteThread}
+          sidebarMode={sidebarPreferences.mode}
+          workingShelf={sidebarPreferences.workingShelf}
+          onPinThread={pinThread}
+          onUnpinThread={unpinThread}
+          onSnoozeThreads={(threadIds, snoozedUntil) =>
+            void snoozeThreads(threadIds, snoozedUntil)
+          }
         />
       </div>
       <SidebarFooter

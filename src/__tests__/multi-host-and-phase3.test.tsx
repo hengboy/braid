@@ -173,7 +173,7 @@ function createFakeClient() {
   return {
     hostId: "local-host",
     store,
-    submit: vi.fn(async () => ({
+    submit: vi.fn(async (_command: unknown) => ({
       command_id: "cmd-1",
       status: "accepted",
       data: null,
@@ -3593,5 +3593,86 @@ describe("provider refresh across hosts", () => {
     );
     expect(modelIds("host-b")).not.toContain("refreshed-model");
     expect(h.refreshCalls("host-b")).toBe(0);
+  });
+});
+
+/** Step 8 arrangement commands target only the active host's rows. */
+describe("Step 8 arrangement on the active host", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+  });
+
+  it("dispatches pin and snooze with the active host's thread id and no host override", async () => {
+    const client = createFakeClient();
+    const projectRow: Project = {
+      project_id: "proj-1",
+      name: "braid",
+      root_path: "/work/braid",
+      default_branch: "main",
+      created_at: 1,
+      updated_at: 1,
+    };
+    const row: Thread = {
+      ...phase3Thread(),
+      thread_id: "active-row",
+      title: "Active row",
+      status: "idle",
+      pinned_at: null,
+      snoozed_until: null,
+      archived_at: null,
+      updated_at: 10,
+    };
+    client.store.setHostDescriptor(client.hostId, wiredDescriptor(false));
+    client.store.setProjects(client.hostId, [projectRow]);
+    client.store.applySnapshot(client.hostId, row.thread_id, {
+      thread: row,
+      turns: [],
+      queued_turns: [],
+      approvals: [],
+      action_approvals: [],
+      attachments: [],
+      committed_seq: 1,
+      hot: null,
+    });
+    client.http.listProjects.mockResolvedValue([projectRow]);
+    client.http.listThreads.mockResolvedValue([row]);
+
+    render(
+      <AppProviders>
+        <App client={client as never} />
+      </AppProviders>,
+    );
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const card = await within(sidebar).findByRole("button", {
+      name: "Active row",
+    });
+    fireEvent.mouseEnter(card.closest("[data-thread-card]") as HTMLElement);
+    fireEvent.click(
+      within(card.closest("[data-thread-card]") as HTMLElement).getByRole(
+        "button",
+        { name: "Pin thread" },
+      ),
+    );
+
+    await waitFor(() =>
+      expect(
+        client.submit.mock.calls
+          .map(([command]) => command as Record<string, unknown>)
+          .filter((command) => command.method === "thread_pin"),
+      ).toEqual([
+        expect.objectContaining({
+          method: "thread_pin",
+          thread_id: "active-row",
+        }),
+      ]),
+    );
+    expect(
+      client.submit.mock.calls
+        .map(([command]) => command as Record<string, unknown>)
+        .every((command) => !("host_id" in command)),
+    ).toBe(true);
   });
 });

@@ -42,6 +42,7 @@ export type ProjectSidebarProps = {
   noProjectProject?: Project | null;
   /** Archived threads across every project and the hidden scratch space. */
   archivedThreads?: Thread[];
+  storedArchivedThreads?: Thread[];
   /** Flat thread list used when `threadsByProject` is not supplied. */
   threads?: Thread[];
   selectedProjectId: string | null;
@@ -66,6 +67,13 @@ export type ProjectSidebarProps = {
   onDeleteThread?: (threadId: string) => void;
   /** A settled search whose rows replace the grouped list. */
   search?: ThreadListSearch | null;
+  /** Sidebar arrangement: one inbox or project folders. */
+  sidebarMode?: "inbox" | "folders";
+  /** Whether the Working shelf is enabled in inbox mode. */
+  workingShelf?: boolean;
+  onPinThread?: (threadId: string) => void;
+  onUnpinThread?: (threadId: string) => void;
+  onSnoozeThreads?: (threadIds: string[], snoozedUntil: number) => void;
 };
 
 /** Human-readable text for a rejected project registration. */
@@ -99,6 +107,7 @@ export function ProjectSidebar({
   noProjectThreads,
   noProjectProject,
   archivedThreads,
+  storedArchivedThreads,
   selectedProjectId,
   selectedThreadId,
   onSelectThread,
@@ -114,6 +123,11 @@ export function ProjectSidebar({
   onRenameThread,
   onDeleteThread,
   search,
+  sidebarMode = "inbox",
+  workingShelf = true,
+  onPinThread,
+  onUnpinThread,
+  onSnoozeThreads,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
@@ -309,10 +323,16 @@ export function ProjectSidebar({
           noProjectThreads={noProjectThreads}
           noProjectProject={noProjectProject}
           archivedThreads={archivedThreads}
+          storedArchivedThreads={storedArchivedThreads}
           onArchiveThread={onArchiveThread}
           onUnarchiveThread={onUnarchiveThread}
           onRenameThread={onRenameThread}
           onDeleteThread={onDeleteThread}
+          mode={sidebarMode}
+          workingShelf={workingShelf}
+          onPinThread={onPinThread}
+          onUnpinThread={onUnpinThread}
+          onSnoozeThreads={onSnoozeThreads}
           hideHeading
         />
       </div>

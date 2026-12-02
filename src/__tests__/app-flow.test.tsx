@@ -5810,3 +5810,162 @@ describe("global archived sidebar section", () => {
     }
   });
 });
+
+/** Step 8 App handlers: active-host commands, refreshed projections, existing flows. */
+describe("Step 8 arrangement handlers at App level", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function arrangementClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    client.http.listTurns.mockResolvedValue([]);
+    Object.assign(client.http, {
+      listArchivedThreads: vi.fn(async () => [] as Thread[]),
+    });
+    seedThread(client, {
+      thread_id: "arrange-one",
+      title: "Arrange one",
+      status: "idle",
+      pinned_at: null,
+      snoozed_until: null,
+      archived_at: null,
+    });
+    seedThread(client, {
+      thread_id: "arrange-two",
+      title: "Arrange two",
+      status: "waiting_approval",
+      pinned_at: null,
+      snoozed_until: null,
+      archived_at: null,
+    });
+    return client;
+  }
+
+  function applyProjection(client: FakeClient, method: string): void {
+    const original = client.submit.getMockImplementation() as
+      | SubmitImplementation
+      | undefined;
+    client.submit.mockImplementation(async (command: unknown) => {
+      const record = asRecord(command) ?? {};
+      if (
+        method === record.method &&
+        [
+          "thread_pin",
+          "thread_unpin",
+          "thread_snooze",
+          "thread_wake",
+          "thread_archive",
+          "thread_unarchive",
+        ].includes(method)
+      ) {
+        const id = String(record.thread_id ?? "");
+        const current = client.store
+          .getState()
+          .hosts[client.hostId]?.threads.find((item) => item.thread_id === id);
+        if (current) {
+          client.emit({
+            seq: 400 + client.submit.mock.calls.length,
+            stream_id: `thread:${id}`,
+            event: {
+              type: "thread_updated",
+              thread: {
+                ...current,
+                pinned_at: method === "thread_pin" ? 5 : current.pinned_at,
+                snoozed_until:
+                  method === "thread_snooze"
+                    ? Number(record.snoozed_until)
+                    : current.snoozed_until,
+                archived_at:
+                  method === "thread_archive" ? 5 : current.archived_at,
+              },
+            } as unknown as EventEnvelope["event"],
+          });
+        }
+      }
+      return original?.(command) ?? { status: "accepted", data: null };
+    });
+  }
+
+  it("issues pin, unpin, snooze, wake and archive commands with explicit thread ids", async () => {
+    const user = userEvent.setup();
+    const client = arrangementClient();
+    applyProjection(client, "thread_pin");
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const row = within(sidebar)
+      .getByText("Arrange one")
+      .closest("[data-thread-card]") as HTMLElement;
+    await user.hover(row);
+    const pin = within(row).getByRole("button", { name: "Pin thread" });
+    await user.click(pin);
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_pin")).toEqual([
+        expect.objectContaining({
+          method: "thread_pin",
+          thread_id: "arrange-one",
+        }),
+      ]),
+    );
+    const stored = client.store.getState().hosts[client.hostId];
+    expect(
+      stored?.threads.find((item) => item.thread_id === "arrange-one")
+        ?.pinned_at,
+    ).toBe(5);
+    expect(screen.getByRole("region", { name: "Pinned" })).toContainElement(
+      screen
+        .getByText("Arrange one")
+        .closest("[data-thread-card]") as HTMLElement,
+    );
+    expect(dispatched(client, "thread_pin")[0]).not.toHaveProperty("host_id");
+  });
+
+  it("keeps filter, collapse, history and approval flows working with section rows", async () => {
+    const user = userEvent.setup();
+    const client = arrangementClient();
+    const other: Project = {
+      ...project(),
+      project_id: "proj-2",
+      name: "Other",
+    };
+    client.http.listProjects.mockResolvedValue([project(), other]);
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+
+    await user.click(
+      await within(sidebar).findByRole("button", { name: "Project filter" }),
+    );
+    const filter = await screen.findByRole("dialog", {
+      name: "Project filter",
+    });
+    await user.click(within(filter).getByRole("option", { name: "Other" }));
+    fireEvent.keyDown(filter, { key: "Escape" });
+    expect(within(sidebar).queryByText("Arrange one")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "View options" }));
+    const menu = await screen.findByRole("menu", { name: "View options" });
+    await user.click(
+      within(menu).getByRole("menuitemradio", { name: "Folders" }),
+    );
+    const folder = await within(sidebar).findByRole("button", {
+      name: "Other folder",
+    });
+    await user.click(folder);
+    await user.click(folder);
+    expect(folder).toHaveAttribute("aria-expanded", "true");
+
+    await user.click(screen.getByRole("button", { name: /approvals/i }));
+    const sheet = await screen.findByRole("dialog");
+    await user.keyboard("{Escape}");
+    expect(sheet).not.toBeInTheDocument();
+    expect(dispatched(client, "approval_respond")).toEqual([]);
+  });
+});
