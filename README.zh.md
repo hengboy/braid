@@ -456,7 +456,7 @@ cargo tauri build                                # 需要 Tauri CLI
 pnpm verify          # 运行全部已注册检查
 pnpm verify:fast     # 快速档：格式化、Lint、类型检查与检查库自身的测试
 pnpm verify:diff     # 以 HEAD 的变更文件集为范围运行完整门禁
-pnpm hooks:install   # 可选安装的 pre-commit 钩子，运行 pnpm verify:fast
+pnpm hooks:install   # 可选安装的 pre-commit 与 pre-push 钩子（快速档与完整门禁）
 ```
 
 每个注册表条目都声明类型、档位、覆盖与不覆盖的失败类别、负责人、不变量，以及由元数据门禁强制的
@@ -466,12 +466,17 @@ pnpm hooks:install   # 可选安装的 pre-commit 钩子，运行 pnpm verify:fa
 Lint 抑制、忽略/跳过测试与 `biome.json` 排除项实行带过期日的预算管理；`checks/test-manifest.json`
 守卫测试总数、夹具与事故数量下限以及 ignored/pending 上限；规则盲区会以告警上浮并在超出
 `max_blind_spots` 时失败。`scripts/check-registry.js` 同步校验这些清单、`package.json` 门禁脚本、
-`.githooks/pre-commit`、单步骤 `.github/workflows/ci.yml` 与绕开 `scripts/verify.js` 直接执行核心
+`.githooks/pre-commit` 与 `.githooks/pre-push` 钩子、只有单一门禁步骤并在门禁前清理 runner 磁盘的
+`.github/workflows/ci.yml` 与绕开 `scripts/verify.js` 直接执行核心
 检查的独立 `.github/workflows/verify-canary.yml`，`.github/CODEOWNERS` 则保护门禁、规则、钩子、
 工作流与工具链文件。`scripts/check-suite.js` 用 `checks/fixtures/` 下的声明式夹具与 `checks/incidents/`
 下记录的逃逸缺陷验证检查本身。差异感知检查通过 `BRAID_VERIFY_CHANGED_FILES` 获得来自 `HEAD`（或
 `--diff-base <ref>`）的变更集，其中包含未跟踪文件，而全仓库运行完全不传集合。`rust-toolchain.toml`
-固定 Rust 1.94 并带 `clippy` 与 `rustfmt`，使本地与 CI 的结论一致。钩子需要显式安装，CI 仍是权威。
+固定 Rust 1.94 并带 `clippy` 与 `rustfmt`，使本地与 CI 的结论一致。钩子需要显式安装：`pre-commit`
+运行快速档，`pre-push` 运行完整门禁，在门禁失败时拒绝推送、跳过仅删除的推送，并在跟踪文件存在
+未提交改动时给出告警，因为它校验的是工作区而不是被推送的提交；`git push --no-verify` 可绕过该
+钩子，CI 仍是权威。门禁之前，`ci.yml` 会删除 runner 镜像中未使用的预装 SDK 并打印 `df -h /`，
+让 Rust 套件在 `ubuntu-latest` 上保留磁盘余量。
 `checks/test-manifest.json` 固定 Rust、桌面、根 Vitest 与客户端运行时的最少测试数，以及 ignored 与
 pending 上限，因此新增套件必须在同一次改动中抬高下限。独立的
 `.github/workflows/release-linux-binary.yml` 构建内嵌二进制、单独暂存并托管它，过程中不需要 Node、

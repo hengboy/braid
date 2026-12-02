@@ -16,6 +16,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The runner image's preinstalled SDKs otherwise exhaust the disk during `test-rust`.
+      # Remove them right after checkout, before pnpm, the Rust cache restore and compilation.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/.ghcup
+          df -h /
+
       # No `version` here: pnpm 12 comes from `packageManager` in package.json, and
       # declaring both makes the action fail with "Multiple versions of pnpm specified".
       - name: Install pnpm
