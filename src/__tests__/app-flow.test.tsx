@@ -120,8 +120,10 @@ function providerSummary(providerId: string): ProviderSummary {
 function hostDescriptor(): HostDescriptor {
   // Additive provider fixture: OpenCode and a generic ACP agent join Codex and
   // Claude so brand marks and the generic fallback are independently visible.
+  // Raw host names intentionally include lowercase and brand-cased forms so
+  // tests can specify the rendered agent title-casing contract.
   const opencode = providerSummary("opencode");
-  opencode.display_name = "OpenCode";
+  opencode.display_name = "opencode";
   const acp = providerSummary("acp-custom");
   acp.display_name = "My ACP Agent";
   return {
@@ -1516,10 +1518,10 @@ describe("Braid workbench app flow", () => {
       return mark!;
     };
 
-    const codex = logoOf("codex");
+    const codex = logoOf("Codex");
     expect(codex).toHaveAttribute("data-agent-logo", "codex");
     expect(codex).toHaveAttribute("aria-hidden", "true");
-    expect(logoOf("claude")).toHaveAttribute("data-agent-logo", "claude");
+    expect(logoOf("Claude")).toHaveAttribute("data-agent-logo", "claude");
     expect(logoOf("OpenCode")).toHaveAttribute("data-agent-logo", "opencode");
     const acp = logoOf("My ACP Agent");
     expect(acp).toHaveAttribute("data-agent-logo", "generic");
@@ -2848,6 +2850,27 @@ describe("composer model cascade", () => {
       : [];
   }
 
+  function optionTitles(models: HTMLElement): (string | null)[] {
+    return within(models)
+      .getAllByRole("option")
+      .map((option) => option.getAttribute("title"));
+  }
+
+  function sortLabelsFixture() {
+    const model = (id: string, label: string) => ({
+      model_id: id,
+      display_name: label,
+      reasoning_efforts: [],
+      default_reasoning_effort: null,
+    });
+    return [
+      model("zulu", "Zulu"),
+      model("alpha", "alpha"),
+      model("beta10", "Beta 10"),
+      model("beta2", "Beta 2"),
+    ];
+  }
+
   it("shows compact trigger values and popover titles only while open", async () => {
     const user = userEvent.setup();
     renderCascade();
@@ -2918,13 +2941,13 @@ describe("composer model cascade", () => {
     expect(trigger).toHaveTextContent("codex model");
 
     expect(
-      screen.getByRole("button", { name: "Favorite codex codex model" }),
+      screen.getByRole("button", { name: "Favorite Codex codex model" }),
     ).toHaveAttribute("aria-pressed", "false");
     await user.click(
-      screen.getByRole("button", { name: "Favorite codex codex model" }),
+      screen.getByRole("button", { name: "Favorite Codex codex model" }),
     );
     expect(
-      screen.getByRole("button", { name: "Unfavorite codex codex model" }),
+      screen.getByRole("button", { name: "Unfavorite Codex codex model" }),
     ).toHaveAttribute("aria-pressed", "true");
     expect(trigger).toHaveTextContent("codex model");
     expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
@@ -2933,10 +2956,10 @@ describe("composer model cascade", () => {
     ]);
 
     await user.click(
-      screen.getByRole("button", { name: "Unfavorite codex codex model" }),
+      screen.getByRole("button", { name: "Unfavorite Codex codex model" }),
     );
     expect(
-      screen.getByRole("button", { name: "Favorite codex codex model" }),
+      screen.getByRole("button", { name: "Favorite Codex codex model" }),
     ).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
     expect(readFavorites()).toEqual([]);
@@ -2955,10 +2978,10 @@ describe("composer model cascade", () => {
       .getByText("codex model")
       .closest('[role="option"]') as HTMLElement | null;
     expect(row).not.toBeNull();
-    expect(row).toHaveTextContent("codex");
+    expect(row).toHaveTextContent("Codex");
     expect(
       within(models).getByRole("button", {
-        name: "Unfavorite codex codex model",
+        name: "Unfavorite Codex codex model",
       }),
     ).toBeInTheDocument();
   });
@@ -2976,9 +2999,9 @@ describe("composer model cascade", () => {
     const models = screen.getByRole("listbox", { name: "Models" });
     expect(within(models).getByText("codex model")).toBeInTheDocument();
 
-    await user.click(within(agents).getByRole("option", { name: "codex" }));
+    await user.click(within(agents).getByRole("option", { name: "Codex" }));
     await user.click(
-      screen.getByRole("button", { name: "Unfavorite codex codex model" }),
+      screen.getByRole("button", { name: "Unfavorite Codex codex model" }),
     );
     expect(readFavorites()).toEqual([ghost]);
     expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
@@ -2990,7 +3013,7 @@ describe("composer model cascade", () => {
     const { agents } = await openModels(user);
 
     expect(
-      within(agents).getByRole("option", { name: "codex" }),
+      within(agents).getByRole("option", { name: "Codex" }),
     ).toHaveAttribute("aria-selected", "true");
     expect(favoritesOption(agents)).not.toHaveAttribute(
       "aria-selected",
@@ -3148,7 +3171,7 @@ describe("composer model cascade", () => {
     renderCascade();
     const { agents, models } = await openModels(user);
 
-    within(agents).getByRole("option", { name: "codex" }).focus();
+    within(agents).getByRole("option", { name: "Codex" }).focus();
     await user.keyboard("{ArrowRight}");
     expect(models.contains(document.activeElement)).toBe(true);
 
@@ -3225,6 +3248,209 @@ describe("composer model cascade", () => {
     expect(efforts).toHaveLength(1);
     expect(models.contains(efforts[0]!)).toBe(true);
     expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+  });
+
+  it("renders agent names in brand-aware title case", async () => {
+    const user = userEvent.setup();
+    const descriptor = hostDescriptor();
+    const provider = (id: string) => {
+      const found = descriptor.available_providers.find(
+        (candidate) => candidate.provider_id === id,
+      );
+      if (!found) throw new Error(`fixture ${id} provider missing`);
+      return found;
+    };
+    provider("codex").display_name = "codex";
+    provider("claude").display_name = "claude";
+    provider("opencode").display_name = "opencode";
+    provider("acp-custom").display_name = "my acp agent";
+    descriptor.available_providers.push({
+      ...providerSummary("claude-code-alias"),
+      display_name: "Claude Code",
+    });
+
+    renderCascade({ descriptor });
+    const { agents } = await openModels(user);
+    const names = within(agents)
+      .getAllByRole("option")
+      .map((option) => (option.textContent ?? "").trim());
+
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "Codex",
+        "Claude",
+        "OpenCode",
+        "My Acp Agent",
+        "Claude Code",
+      ]),
+    );
+    expect(names).not.toContain("codex");
+    expect(names).not.toContain("claude");
+    expect(names).not.toContain("opencode");
+    expect(names).not.toContain("my acp agent");
+  });
+
+  it("sorts models by display label case-insensitively with numeric awareness inside an agent", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) throw new Error("fixture codex provider missing");
+    codex.models = sortLabelsFixture();
+    renderCascade({ descriptor });
+
+    const { models } = await openModels(user);
+    expect(optionTitles(models)).toEqual([
+      "alpha",
+      "Beta 2",
+      "Beta 10",
+      "Zulu",
+    ]);
+  });
+
+  it("sorts favorite models by display label case-insensitively with numeric awareness", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) throw new Error("fixture codex provider missing");
+    codex.models = sortLabelsFixture();
+    const favorites = codex.models.map((entry) => ({
+      providerId: "codex",
+      modelId: entry.model_id,
+    }));
+    renderCascade({ descriptor, favorites });
+
+    const { agents, models } = await openModels(user);
+    await user.click(favoritesOption(agents));
+    expect(optionTitles(models)).toEqual([
+      "alpha",
+      "Beta 2",
+      "Beta 10",
+      "Zulu",
+    ]);
+  });
+
+  it("resets the Models scroll position when the hovered agent changes", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const provider = (id: string) => {
+      const found = descriptor.available_providers.find(
+        (candidate) => candidate.provider_id === id,
+      );
+      if (!found) throw new Error(`fixture ${id} provider missing`);
+      return found;
+    };
+    provider("codex").models = [
+      {
+        model_id: "codex-only",
+        display_name: "Codex Only",
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+      },
+    ];
+    provider("opencode").models = [
+      {
+        model_id: "oc-one",
+        display_name: "OpenCode One",
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+      },
+      {
+        model_id: "oc-two",
+        display_name: "OpenCode Two",
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+      },
+    ];
+    renderCascade({ descriptor });
+    const { agents, models } = await openModels(user);
+
+    await user.hover(
+      within(agents).getByRole("option", { name: /^opencode$/i }),
+    );
+    const labels = () =>
+      within(models)
+        .getAllByRole("option")
+        .map((option) => option.getAttribute("title"));
+    expect(labels()).toEqual(["OpenCode One", "OpenCode Two"]);
+
+    models.scrollTop = 40;
+    expect(models.scrollTop).toBeGreaterThan(0);
+
+    await user.hover(within(agents).getByRole("option", { name: /^codex$/i }));
+
+    expect(models.scrollTop).toBe(0);
+    expect(labels()).toEqual(["Codex Only"]);
+    expect(within(models).queryByText("OpenCode One")).not.toBeInTheDocument();
+    expect(within(models).queryByText("OpenCode Two")).not.toBeInTheDocument();
+  });
+
+  it("shows the upstream provider as secondary text for qualified OpenCode model ids", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const opencode = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    if (!opencode) throw new Error("fixture opencode provider missing");
+    opencode.models = [
+      {
+        model_id: "gateway/gpt-5",
+        display_name: "GPT-5",
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+      },
+      {
+        model_id: "opencode/gpt-5",
+        display_name: "GPT-5",
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+      },
+    ];
+    renderCascade({ descriptor });
+    const { agents, models } = await openModels(user);
+    await user.hover(
+      within(agents).getByRole("option", { name: /^opencode$/i }),
+    );
+
+    const rows = within(models)
+      .getAllByRole("option")
+      .map((option) => option.textContent ?? "");
+    expect(
+      rows.some((text) => text.includes("GPT-5") && /gateway/i.test(text)),
+    ).toBe(true);
+    expect(
+      rows.some((text) => text.includes("GPT-5") && /opencode/i.test(text)),
+    ).toBe(true);
+  });
+
+  it("renders a repeated identical model id inside one agent only once", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const opencode = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    if (!opencode) throw new Error("fixture opencode provider missing");
+    const model = (id: string, label: string) => ({
+      model_id: id,
+      display_name: label,
+      reasoning_efforts: [],
+      default_reasoning_effort: null,
+    });
+    opencode.models = [
+      model("gateway/gpt-5", "GPT-5"),
+      model("gateway/gpt-5", "GPT-5"),
+      model("gateway/claude", "Claude"),
+    ];
+    renderCascade({ descriptor });
+    const { agents, models } = await openModels(user);
+    await user.hover(
+      within(agents).getByRole("option", { name: /^opencode$/i }),
+    );
+
+    expect(optionTitles(models)).toEqual(["Claude", "GPT-5"]);
   });
 });
 

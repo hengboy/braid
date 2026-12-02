@@ -26,7 +26,7 @@ import {
   Plus,
   Star,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
@@ -85,9 +85,63 @@ export type ComposerProps = {
 type AgentModel = {
   id: string;
   label: string;
+  /** Upstream route of a qualified id such as `gateway/model`; null otherwise. */
+  route: string | null;
   efforts: string[];
   defaultEffort: string | null;
 };
+
+/** The segment before the first `/` of a qualified model id, if any. */
+function modelRoute(modelId: string): string | null {
+  const separator = modelId.indexOf("/");
+  return separator > 0 ? modelId.slice(0, separator) : null;
+}
+
+/** Case-insensitive, numeric-aware label order with the id as a tiebreaker. */
+function compareModelLabels(a: AgentModel, b: AgentModel): number {
+  const byLabel = a.label.localeCompare(b.label, undefined, {
+    numeric: true,
+    sensitivity: "base",
+  });
+  if (byLabel !== 0) {
+    return byLabel;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/** Keeps the first model of each id while preserving the host's order. */
+function uniqueModels(models: AgentModel[]): AgentModel[] {
+  const seen = new Set<string>();
+  return models.filter((model) => {
+    if (seen.has(model.id)) {
+      return false;
+    }
+    seen.add(model.id);
+    return true;
+  });
+}
+
+/** Capitalizes one word's first character while preserving the rest. */
+function capitalizeAgentWord(word: string): string {
+  const lower = word.toLowerCase();
+  if (lower === "opencode") {
+    return "OpenCode";
+  }
+  if (lower.startsWith("opencode-")) {
+    return `OpenCode-${capitalizeAgentWord(word.slice("opencode-".length))}`;
+  }
+  return word.charAt(0).toUpperCase() + word.slice(1);
+}
+
+/** Brand-aware title case for the agent labels in the cascade. */
+function formatAgentLabel(label: string): string {
+  return label
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word.length > 0)
+    .map(capitalizeAgentWord)
+    .join(" ");
+}
 
 /** One agent provider column entry; `health` is the probe status words. */
 type AgentGroup = {
@@ -114,6 +168,7 @@ function agentGroups(
     return {
       id: thread.model,
       label: thread.model,
+      route: modelRoute(thread.model),
       efforts: effort ? [effort] : [],
       defaultEffort: effort,
     };
@@ -122,7 +177,7 @@ function agentGroups(
     return [
       {
         id: thread.provider,
-        label: thread.provider,
+        label: formatAgentLabel(thread.provider),
         health: "unknown",
         models: [fallbackModel()],
       },
@@ -131,21 +186,25 @@ function agentGroups(
   return providers.map((provider) => {
     const reasoningSupported =
       provider.capabilities.supports_reasoning_effort !== false;
-    return {
-      id: provider.provider_id,
-      label: provider.display_name,
-      health: provider.health.status,
-      models:
-        provider.models.length > 0
-          ? provider.models.map((model) => ({
+    const models =
+      provider.models.length > 0
+        ? uniqueModels(
+            provider.models.map((model) => ({
               id: model.model_id,
               label: model.display_name,
+              route: modelRoute(model.model_id),
               efforts: reasoningSupported ? model.reasoning_efforts : [],
               defaultEffort: reasoningSupported
                 ? model.default_reasoning_effort
                 : null,
-            }))
-          : [fallbackModel(reasoningSupported)],
+            })),
+          ).sort(compareModelLabels)
+        : [fallbackModel(reasoningSupported)];
+    return {
+      id: provider.provider_id,
+      label: formatAgentLabel(provider.display_name),
+      health: provider.health.status,
+      models,
     };
   });
 }
@@ -370,6 +429,14 @@ export function Composer({
     container?.querySelector<HTMLElement>('[role="option"]')?.focus();
   }, [focusRequest]);
 
+  // Switching agent swaps the model rows synchronously; reset the same list
+  // node before paint so the new agent's models always start from the top.
+  useLayoutEffect(() => {
+    if (modelsRef.current) {
+      modelsRef.current.scrollTop = 0;
+    }
+  }, [modelGroup]);
+
   const agents = agentGroups(thread, descriptor);
   const selectedModelLabel =
     agents
@@ -387,7 +454,8 @@ export function Composer({
     })
     .filter(
       (row): row is { agent: AgentGroup; model: AgentModel } => row !== null,
-    );
+    )
+    .sort((a, b) => compareModelLabels(a.model, b.model));
   const activeAgent = agents.find((agent) => agent.id === modelGroup);
   const groupRows: { agent: AgentGroup; model: AgentModel }[] =
     modelGroup === "favorites"
@@ -645,7 +713,8 @@ export function Composer({
         role="option"
         aria-selected={selected}
         tabIndex={0}
-        className={CASCADE_OPTION}
+        title={options.label}
+        className={cn(CASCADE_OPTION, "py-1.5")}
         onMouseEnter={() => selectModelGroup(options.id)}
         onClick={() => selectModelGroup(options.id)}
         onKeyDown={(event) => {
@@ -671,7 +740,7 @@ export function Composer({
           <AgentLogo
             providerId={options.id}
             className={cn(
-              "size-3 shrink-0",
+              "size-5 shrink-0",
               options.health === "ready"
                 ? "text-foreground"
                 : options.health === "unauthenticated" ||
@@ -681,7 +750,9 @@ export function Composer({
             )}
           />
         )}
-        <span className="min-w-0 flex-1 truncate">{options.label}</span>
+        <span className="min-w-0 flex-1 truncate text-sm font-medium">
+          {options.label}
+        </span>
         {options.favorites ? (
           <span className="shrink-0 text-[10px] text-muted-foreground">
             {favoriteRows.length}
@@ -745,6 +816,11 @@ export function Composer({
     const selected = isSelectedModel(agent, model);
     const saved = isFavorite(agent, model);
     const pair = { providerId: agent.id, modelId: model.id };
+    const secondary = showProvider
+      ? model.route
+        ? `${agent.label} · ${model.route}`
+        : agent.label
+      : model.route;
     const inlineEfforts =
       compact &&
       hoveredModel?.providerId === agent.id &&
@@ -797,9 +873,9 @@ export function Composer({
             </span>
             <span className="flex min-w-0 flex-1 flex-col">
               <span className="line-clamp-2 break-words">{model.label}</span>
-              {showProvider ? (
+              {secondary ? (
                 <span className="line-clamp-2 break-words text-[10px] text-muted-foreground">
-                  {agent.label}
+                  {secondary}
                 </span>
               ) : null}
             </span>
@@ -812,7 +888,7 @@ export function Composer({
           </div>
           <button
             type="button"
-            aria-label={`${saved ? "Unfavorite" : "Favorite"} ${agent.label} ${model.label}`}
+            aria-label={`${saved ? "Unfavorite" : "Favorite"} ${agent.label} ${model.label}${model.route ? ` (${model.route})` : ""}`}
             aria-pressed={saved}
             disabled={!onToggleFavoriteModel}
             className="shrink-0 rounded-sm p-1 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
@@ -1313,7 +1389,7 @@ export function Composer({
               <AgentLogo
                 providerId={providerId}
                 labeled
-                className="size-3.5 shrink-0"
+                className="size-4 shrink-0"
               />
               <span className="truncate">{selectedModelLabel}</span>
               <ChevronDown aria-hidden="true" className="size-3" />
@@ -1322,7 +1398,7 @@ export function Composer({
               <div className={CASCADE_PANEL}>
                 <div
                   className={cn(
-                    "w-32 shrink-0 border-r border-border sm:w-40",
+                    "w-32 shrink-0 border-r border-border sm:w-44",
                     CASCADE_COLUMN,
                   )}
                 >
