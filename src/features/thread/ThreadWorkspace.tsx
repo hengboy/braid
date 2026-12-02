@@ -79,6 +79,8 @@ export type ThreadWorkspaceProps = {
   onRefreshPullRequests?: (threadId: string) => void;
   /** Renames the thread; the header edits the title inline when supplied. */
   onRenameThread?: (threadId: string, title: string) => void;
+  /** Opens the review drawer focused on one changed file path. */
+  onOpenDiff?: (path: string) => void;
 };
 
 const THREAD_STATUS: Record<
@@ -230,6 +232,7 @@ export function ThreadWorkspace({
   pullRequestsByThread,
   onRefreshPullRequests,
   onRenameThread,
+  onOpenDiff,
 }: ThreadWorkspaceProps) {
   /** Turn whose stop was already requested from the primary cancel action. */
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
@@ -567,6 +570,7 @@ export function ThreadWorkspace({
           workspace={workspace}
           workspaceExclusive={workspaceExclusive}
           activities={activities}
+          onOpenDiff={onOpenDiff}
         />
       )}
 

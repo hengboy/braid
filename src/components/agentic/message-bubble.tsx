@@ -2,8 +2,9 @@ import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
 import type { ReactNode } from "react";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
+import { BlobOutput } from "./blob-output";
 import { MarkdownText } from "./markdown-text";
-import { BlobOutput, ToolTrace } from "./tool-trace";
+import { WorkLog } from "./work-log";
 
 export type MessageAuthor = "user" | "assistant";
 
@@ -14,6 +15,12 @@ export type MessageBubbleProps = {
   reasoning?: string | null;
   /** Tool calls recorded for the turn. */
   tools?: ToolCallProgress[];
+  /** Turn start time, used for the work-log elapsed label. */
+  startedAt?: number | null;
+  /** Turn finish time, used for the work-log elapsed label. */
+  finishedAt?: number | null;
+  /** Opens the review drawer focused on one changed path. */
+  onOpenDiff?: (path: string) => void;
   /** Digest of assistant text that overflowed the hot buffer. */
   blobSha256?: string | null;
   getBlob?: (sha256: string) => Promise<Blob>;
@@ -70,6 +77,9 @@ export function MessageBubble({
   text,
   reasoning,
   tools,
+  startedAt,
+  finishedAt,
+  onOpenDiff,
   blobSha256,
   getBlob,
   attachments,
@@ -133,7 +143,13 @@ export function MessageBubble({
         </details>
       ) : null}
       {isAssistant && tools && tools.length > 0 && getBlob ? (
-        <ToolTrace tools={tools} getBlob={getBlob} />
+        <WorkLog
+          tools={tools}
+          getBlob={getBlob}
+          startedAt={startedAt}
+          finishedAt={finishedAt}
+          onOpenDiff={onOpenDiff}
+        />
       ) : null}
       {isAssistant && blobSha256 && getBlob ? (
         <BlobOutput

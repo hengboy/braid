@@ -1753,6 +1753,7 @@ describe("Braid workbench app flow", () => {
   });
 
   it("timeline separates user assistant and tool activity in one turn", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(
@@ -1795,6 +1796,12 @@ describe("Braid workbench app flow", () => {
     expect(
       within(assistant[0] as HTMLElement).queryByText("please refactor"),
     ).not.toBeInTheDocument();
+    // Tool evidence is collapsed behind a work-log summary by default; expand
+    // it before asserting the individual tool preview is visible.
+    const summary = within(root).getByRole("button", {
+      name: /work log|work summary|tool activity|tool calls|tools|activities/i,
+    });
+    await user.click(summary);
     expect(within(root).getByText("ran a command")).toBeInTheDocument();
     const actions = root.querySelector("[data-turn-actions]");
     expect(actions).not.toBeNull();
@@ -2242,6 +2249,16 @@ describe("Braid workbench app flow", () => {
       "Chose the reversible design after comparing two options.",
     );
     expect(reasoning.closest("details")).not.toBeNull();
+    // The work log is collapsed by default; expand it before the persisted
+    // tool preview becomes visible.
+    const historyRoot = document.querySelector(
+      '[data-turn-id="turn-history"]',
+    ) as HTMLElement | null;
+    expect(historyRoot).not.toBeNull();
+    const summary = within(historyRoot as HTMLElement).getByRole("button", {
+      name: /work log|work summary|tool activity|tool calls|tools|activities/i,
+    });
+    await user.click(summary);
     expect(screen.getByText("first lines of the file")).toBeInTheDocument();
 
     for (const button of screen
@@ -5552,5 +5569,686 @@ describe("global archived sidebar section", () => {
     ]) {
       expect(within(section).getByText(title)).toBeInTheDocument();
     }
+  });
+});
+
+describe("session detail work log and tool evidence", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  type User = ReturnType<typeof userEvent.setup>;
+
+  function evidenceTool(
+    seed: Partial<ToolCallProgress> &
+      Pick<ToolCallProgress, "tool_call_id" | "name" | "category">,
+  ): ToolCallProgress {
+    return {
+      status: "completed",
+      output_preview: null,
+      blob_sha256: null,
+      ...seed,
+    };
+  }
+
+  const WORK_LOG_NAME =
+    /work log|work summary|tool activity|tool calls|\btools?\b|activities|entries|\bsteps?\b|expand work/i;
+
+  function turnRoot(turnId: string): HTMLElement {
+    const root = document.querySelector(
+      `[data-turn-id="${turnId}"]`,
+    ) as HTMLElement | null;
+    expect(root, `turn row ${turnId}`).not.toBeNull();
+    return root as HTMLElement;
+  }
+
+  function workLogSummary(root: HTMLElement): HTMLElement | null {
+    return (
+      within(root).queryByRole("button", { name: WORK_LOG_NAME }) ??
+      (root.querySelector("[data-work-log-summary]") as HTMLElement | null)
+    );
+  }
+
+  async function openWorkLog(user: User, turnId: string): Promise<HTMLElement> {
+    const root = turnRoot(turnId);
+    const summary = workLogSummary(root);
+    expect(summary, `collapsed work log summary for ${turnId}`).not.toBeNull();
+    await user.click(summary as HTMLElement);
+    return root;
+  }
+
+  /** The nearest button that toggles one entry, or a nearby expand control. */
+  function expandControlFor(title: string): HTMLElement | null {
+    const label = screen.queryByText(title);
+    if (!label) return null;
+    let node: HTMLElement | null = label as HTMLElement;
+    while (node && node !== document.body) {
+      if (node.tagName === "BUTTON") return node;
+      node = node.parentElement;
+    }
+    node = label as HTMLElement;
+    while (node && node !== document.body) {
+      const button = within(node).queryByRole("button", {
+        name: /expand|details|show|view/i,
+      });
+      if (button) return button;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  async function expandEntry(user: User, title: string): Promise<void> {
+    const control = expandControlFor(title);
+    expect(control, `expand control for ${title}`).not.toBeNull();
+    await user.click(control as HTMLElement);
+  }
+
+  function precedes(a: HTMLElement, b: HTMLElement): boolean {
+    return (
+      (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    );
+  }
+
+  function entryText(label: string): string {
+    const element = screen.queryByText(label);
+    if (!element) return "";
+    const row = element.closest(
+      "[data-tool-call-id], li",
+    ) as HTMLElement | null;
+    return ((row ?? element.parentElement)?.textContent ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+  }
+
+  function mentions(text: string, count: number, category: RegExp): boolean {
+    const word: Record<number, string> = { 1: "one", 2: "two" };
+    const number = `(?:\\b${count}\\b|\\b${word[count] ?? count}\\b)`;
+    const countFirst = new RegExp(
+      `${number}[^\\d]{0,40}(?:${category.source})`,
+      "i",
+    );
+    const categoryFirst = new RegExp(
+      `(?:${category.source})[^\\d]{0,40}${number}`,
+      "i",
+    );
+    return countFirst.test(text) || categoryFirst.test(text);
+  }
+
+  function hasDuration(text: string): boolean {
+    return (
+      /\b\d+(?:\.\d+)?\s*(?:ms|s\b|sec\b|secs\b|seconds?\b|m\b|min\b|mins\b|minutes?\b|h\b|hours?\b)/i.test(
+        text,
+      ) || /\b\d+:\d{2}(?::\d{2})?\b/.test(text)
+    );
+  }
+
+  function boundedCodeElement(text: string): HTMLElement | null {
+    const label = screen.queryByText(text);
+    if (!label) return null;
+    let node: HTMLElement | null = label as HTMLElement;
+    let monospace = false;
+    let bounded = false;
+    while (node && node !== document.body) {
+      const className = String(node.className ?? "");
+      if (className.includes("font-mono")) monospace = true;
+      if (
+        /overflow-(auto|x-auto|hidden)|max-w-|max-h-|truncate|break-all/.test(
+          className,
+        )
+      ) {
+        bounded = true;
+      }
+      node = node.parentElement;
+    }
+    return monospace && bounded ? (label as HTMLElement) : null;
+  }
+
+  function copyButtonNear(text: string): HTMLElement | null {
+    const label = screen.queryByText(text);
+    if (!label) return null;
+    let node: HTMLElement | null = label as HTMLElement;
+    while (node && node !== document.body) {
+      const button = within(node).queryByRole("button", { name: /^copy\b/i });
+      if (button) return button;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function seedCompletedTurn(
+    tools: ToolCallProgress[],
+    overrides: Partial<Turn> = {},
+  ): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Session detail" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-detail",
+            user_message: { text: "do the work", attachments: [] },
+            assistant_message: "done",
+            tool_calls: tools,
+            ...overrides,
+          }),
+        ],
+      },
+    );
+    renderApp(client);
+    return client;
+  }
+
+  it("AC-005 collapses the work log and expands entries chronologically and independently", async () => {
+    const user = userEvent.setup();
+    seedCompletedTurn([
+      evidenceTool({
+        tool_call_id: "read-1",
+        name: "read_file",
+        category: "file_read",
+        title: "Read auth module",
+        input: "src/auth.ts",
+        started_at: 1000,
+        finished_at: 1100,
+      }),
+      evidenceTool({
+        tool_call_id: "read-2",
+        name: "read_file",
+        category: "file_read",
+        title: "Read config module",
+        input: "src/config.ts",
+        started_at: 2000,
+        finished_at: 2100,
+      }),
+      evidenceTool({
+        tool_call_id: "edit-1",
+        name: "apply_patch",
+        category: "file_change",
+        title: "Edit auth module",
+        started_at: 3000,
+        finished_at: 3200,
+      }),
+      evidenceTool({
+        tool_call_id: "cmd-1",
+        name: "shell",
+        category: "command",
+        title: "Run test suite",
+        input: "cargo test",
+        started_at: 4000,
+        finished_at: 9000,
+      }),
+      evidenceTool({
+        tool_call_id: "web-1",
+        name: "web_search",
+        category: "web_search",
+        title: "Search the web",
+        input: "rust ownership",
+        started_at: 10000,
+        finished_at: 10500,
+        metadata: {
+          files: [],
+          todos: [],
+          web: {
+            query: "rust ownership",
+            results: [
+              {
+                title: "Ownership chapter",
+                url: "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+                snippet: "ownership-snippet-only",
+              },
+            ],
+          },
+        },
+      }),
+    ]);
+
+    const root = turnRoot("turn-detail");
+    const summaries = within(root).getAllByRole("button", {
+      name: WORK_LOG_NAME,
+    });
+    expect(summaries, "exactly one work-log summary").toHaveLength(1);
+    const summaryText = summaries[0]!.textContent ?? "";
+    expect(mentions(summaryText, 2, /read/i), "two reads").toBe(true);
+    expect(mentions(summaryText, 1, /(change|edit)/i), "one edit").toBe(true);
+    expect(mentions(summaryText, 1, /(command|shell)/i), "one command").toBe(
+      true,
+    );
+    expect(mentions(summaryText, 1, /web/i), "one web search").toBe(true);
+    expect(hasDuration(summaryText), "elapsed duration").toBe(true);
+
+    const titles = [
+      "Read auth module",
+      "Read config module",
+      "Edit auth module",
+      "Run test suite",
+      "Search the web",
+    ];
+    for (const hidden of titles) {
+      expect(
+        screen.queryByText(hidden),
+        `${hidden} hidden while collapsed`,
+      ).not.toBeInTheDocument();
+    }
+
+    await user.click(summaries[0]!);
+
+    const nodes = titles.map((title) => {
+      const node = screen.queryByText(title);
+      expect(node, `${title} entry after expanding work log`).not.toBeNull();
+      return node as HTMLElement;
+    });
+    for (let index = 1; index < nodes.length; index += 1) {
+      expect(
+        precedes(nodes[index - 1]!, nodes[index]!),
+        `${titles[index - 1]} precedes ${titles[index]} by started_at`,
+      ).toBe(true);
+    }
+
+    await expandEntry(user, "Run test suite");
+    expect(await screen.findByText("cargo test")).toBeInTheDocument();
+    expect(
+      screen.queryByText("ownership-snippet-only"),
+      "another entry stays collapsed",
+    ).not.toBeInTheDocument();
+    await expandEntry(user, "Search the web");
+    expect(
+      await screen.findByText("ownership-snippet-only"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("cargo test")).toBeInTheDocument();
+  });
+
+  it("AC-006 shows command text, output, exit 1 in bounded monospace with a copy action", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      seedCompletedTurn([
+        evidenceTool({
+          tool_call_id: "cmd-evidence",
+          name: "shell",
+          category: "command",
+          title: "Run cargo test",
+          input: "cargo test",
+          input_truncated: false,
+          status: "failed",
+          output_preview: "1 test failed in main.rs",
+          exit_code: 1,
+          started_at: 1000,
+          finished_at: 9000,
+        }),
+      ]);
+      await openWorkLog(user, "turn-detail");
+      await expandEntry(user, "Run cargo test");
+
+      expect(await screen.findByText("cargo test")).toBeInTheDocument();
+      expect(screen.getByText("1 test failed in main.rs")).toBeInTheDocument();
+      expect(screen.getByText(/exit\s*1/i)).toBeInTheDocument();
+      expect(
+        boundedCodeElement("cargo test"),
+        "command in bounded monospace area",
+      ).not.toBeNull();
+      expect(
+        boundedCodeElement("1 test failed in main.rs"),
+        "output in bounded monospace area",
+      ).not.toBeNull();
+
+      const copy = copyButtonNear("cargo test");
+      expect(copy, "copy command action").not.toBeNull();
+      await user.click(copy as HTMLElement);
+      expect(writeText).toHaveBeenCalledWith("cargo test");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("AC-008 remaining categories expose their dedicated evidence", async () => {
+    const user = userEvent.setup();
+    seedCompletedTurn([
+      evidenceTool({
+        tool_call_id: "read-evidence",
+        name: "read_file",
+        category: "file_read",
+        title: "Read auth source",
+        input: "src/lib/auth.ts",
+        output_preview: "export function signIn() { return true; }",
+        metadata: { files: [{ path: "src/lib/auth.ts" }], todos: [] },
+      }),
+      evidenceTool({
+        tool_call_id: "search-evidence",
+        name: "grep",
+        category: "file_search",
+        title: "Find TODOs",
+        input: "TODO",
+        metadata: {
+          files: [],
+          todos: [],
+          search: { pattern: "TODO", matches: ["src/a.ts:12", "src/b.ts:30"] },
+        },
+      }),
+      evidenceTool({
+        tool_call_id: "web-search-evidence",
+        name: "web_search",
+        category: "web_search",
+        title: "Web query",
+        input: "rust ownership",
+        metadata: {
+          files: [],
+          todos: [],
+          web: {
+            query: "rust ownership",
+            results: [
+              {
+                title: "Ownership chapter",
+                url: "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+                snippet: "ownership-snippet-only",
+              },
+            ],
+          },
+        },
+      }),
+      evidenceTool({
+        tool_call_id: "web-fetch-evidence",
+        name: "web_fetch",
+        category: "web_fetch",
+        title: "Fetch docs",
+        metadata: {
+          files: [],
+          todos: [],
+          web: {
+            url: "https://example.com/docs",
+            results: [],
+            content: "Fetched document body",
+          },
+        },
+      }),
+      evidenceTool({
+        tool_call_id: "todo-evidence",
+        name: "update_plan",
+        category: "todo_list",
+        title: "Plan steps",
+        metadata: {
+          files: [],
+          todos: [
+            { text: "Write tests", status: "completed" },
+            { text: "Refactor parser", status: "in_progress" },
+            { text: "Ship release", status: "pending" },
+          ],
+        },
+      }),
+      evidenceTool({
+        tool_call_id: "dynamic-evidence",
+        name: "mcp__custom_tool",
+        category: "dynamic",
+        title: "Dynamic tool",
+        input: '{"query":"x","limit":5}',
+      }),
+      evidenceTool({
+        tool_call_id: "skill-evidence",
+        name: "Skill",
+        category: "skill",
+        title: "Run review skill",
+        metadata: {
+          files: [],
+          todos: [],
+          skill: { name: "review-skill", arguments: '{"scope":"auth"}' },
+        },
+      }),
+    ]);
+    await openWorkLog(user, "turn-detail");
+
+    await expandEntry(user, "Read auth source");
+    expect(await screen.findByText("src/lib/auth.ts")).toBeInTheDocument();
+    expect(screen.getByText(/export function signIn\(\)/)).toBeInTheDocument();
+
+    await expandEntry(user, "Find TODOs");
+    expect(await screen.findByText("src/a.ts:12")).toBeInTheDocument();
+    expect(screen.getByText("src/b.ts:30")).toBeInTheDocument();
+
+    await expandEntry(user, "Web query");
+    expect(await screen.findByText("rust ownership")).toBeInTheDocument();
+    const resultLink = await screen.findByRole("link", {
+      name: /Ownership chapter/i,
+    });
+    expect(resultLink).toHaveAttribute(
+      "href",
+      "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    );
+    expect(resultLink.getAttribute("rel") ?? "").toMatch(/noopener/);
+
+    await expandEntry(user, "Fetch docs");
+    expect(
+      await screen.findByText("Fetched document body"),
+    ).toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole("link")
+        .some(
+          (link) => link.getAttribute("href") === "https://example.com/docs",
+        ),
+    ).toBe(true);
+
+    await expandEntry(user, "Plan steps");
+    for (const text of ["Write tests", "Refactor parser", "Ship release"]) {
+      expect(await screen.findByText(text)).toBeInTheDocument();
+    }
+    const planText = entryText("Plan steps");
+    expect(planText).toMatch(/completed|done/i);
+    expect(planText).toMatch(/in.progress|active|running/i);
+    expect(planText).toMatch(/pending/i);
+
+    await expandEntry(user, "Dynamic tool");
+    expect(await screen.findByText("mcp__custom_tool")).toBeInTheDocument();
+    const dynamicText = entryText("Dynamic tool").replace(/\s+/g, " ");
+    expect(dynamicText).toMatch(/"query"\s*:\s*"x"/);
+    expect(dynamicText).toMatch(/"limit"\s*:\s*5/);
+
+    await expandEntry(user, "Run review skill");
+    const skillText = entryText("Run review skill").replace(/\s+/g, " ");
+    expect(skillText).toMatch(/skill/i);
+    expect(skillText).toContain("review-skill");
+    expect(skillText).toMatch(/"scope"\s*:\s*"auth"/);
+  });
+
+  it("AC-008 a missing optional field renders a neutral label rather than a broken panel", async () => {
+    const user = userEvent.setup();
+    seedCompletedTurn([
+      evidenceTool({
+        tool_call_id: "fetch-empty",
+        name: "web_fetch",
+        category: "web_fetch",
+        title: "Fetch without content",
+        metadata: {
+          files: [],
+          todos: [],
+          web: { url: "https://example.com/empty", results: [] },
+        },
+      }),
+    ]);
+    await openWorkLog(user, "turn-detail");
+    await expandEntry(user, "Fetch without content");
+    expect(
+      await screen.findByText("https://example.com/empty"),
+    ).toBeInTheDocument();
+    const panel = entryText("Fetch without content");
+    expect(panel).toMatch(
+      /not provided|no content|unavailable|not available|none|unknown|empty/i,
+    );
+    expect(panel).not.toMatch(/undefined|\[object Object\]|NaN/);
+  });
+
+  it("AC-023 bounds the mounted work-log window and keeps one primary scroller", async () => {
+    const user = userEvent.setup();
+    const titles = Array.from(
+      { length: 40 },
+      (_, index) => `Bounded entry ${String(index).padStart(2, "0")}`,
+    );
+    seedCompletedTurn(
+      titles.map((title, index) =>
+        evidenceTool({
+          tool_call_id: `bounded-${index}`,
+          name: "shell",
+          category: "command",
+          title,
+          input: `echo ${index}`,
+          started_at: index * 1000,
+          finished_at: index * 1000 + 10,
+        }),
+      ),
+    );
+    await openWorkLog(user, "turn-detail");
+    const mounted = () => titles.filter((title) => screen.queryByText(title));
+    const initial = mounted();
+    expect(initial.length).toBeGreaterThan(0);
+    expect(
+      initial.length,
+      "mounted entries stay within the fixed window",
+    ).toBeLessThanOrEqual(30);
+    const control = screen.queryByRole("button", {
+      name: /show\s*(more|earlier)|more entries|earlier entries|older entries|show previous|show next/i,
+    });
+    expect(control, "explicit Show more/earlier control").not.toBeNull();
+    await user.click(control as HTMLElement);
+    const changed = mounted();
+    expect(
+      changed.some((title) => !initial.includes(title)),
+      "Show control changes the mounted window",
+    ).toBe(true);
+
+    const marked = Array.from(
+      document.querySelectorAll('[data-primary-scroll="true"]'),
+    ) as HTMLElement[];
+    const scrollers =
+      marked.length > 0
+        ? marked
+        : (Array.from(
+            document.querySelectorAll(
+              '[data-testid="virtual-timeline-scroll"]',
+            ),
+          ) as HTMLElement[]);
+    expect(scrollers, "exactly one primary scroll container").toHaveLength(1);
+  });
+
+  it("AC-023 a long path and command stay inside bounded monospace areas", async () => {
+    const user = userEvent.setup();
+    const longPath = `src/${"very-long-nested-directory/".repeat(12)}Module.ts`;
+    const longCommand =
+      `cargo test --workspace ${"--feature long-feature-name ".repeat(10)}`.trim();
+    seedCompletedTurn([
+      evidenceTool({
+        tool_call_id: "long-read",
+        name: "read_file",
+        category: "file_read",
+        title: "Read long path",
+        input: longPath,
+        metadata: { files: [{ path: longPath }], todos: [] },
+      }),
+      evidenceTool({
+        tool_call_id: "long-command",
+        name: "shell",
+        category: "command",
+        title: "Run long command",
+        input: longCommand,
+        started_at: 2000,
+        finished_at: 3000,
+      }),
+    ]);
+    await openWorkLog(user, "turn-detail");
+    await expandEntry(user, "Read long path");
+    await expandEntry(user, "Run long command");
+    expect(
+      boundedCodeElement(longPath),
+      "long path stays in a bounded monospace area",
+    ).not.toBeNull();
+    expect(
+      boundedCodeElement(longCommand),
+      "long command stays in a bounded monospace area",
+    ).not.toBeNull();
+  });
+
+  it("merges turn-linked activities into the turn row and orders unassigned activity by created_at", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const first = persistedTurn({
+      turn_id: "turn-first",
+      created_at: 10,
+      user_message: { text: "first prompt", attachments: [] },
+      assistant_message: "first done",
+    });
+    const second = persistedTurn({
+      turn_id: "turn-second",
+      ordinal: 2,
+      created_at: 30,
+      user_message: { text: "second prompt", attachments: [] },
+      assistant_message: "second done",
+    });
+    seedThread(client, { title: "Ordering" }, { turns: [first, second] });
+    renderApp(client);
+    expect(await screen.findByText("first prompt")).toBeInTheDocument();
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: {
+            activity_id: "act-linked",
+            thread_id: "thread-1",
+            turn_id: "turn-first",
+            kind: "system",
+            summary: "Linked notice",
+            payload: {},
+            created_at: 20,
+          },
+        },
+      });
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: {
+            activity_id: "act-loose",
+            thread_id: "thread-1",
+            turn_id: null,
+            kind: "system",
+            summary: "Unassigned notice",
+            payload: {},
+            created_at: 25,
+          },
+        },
+      });
+    });
+
+    const linked = await screen.findByText("Linked notice");
+    const loose = await screen.findByText("Unassigned notice");
+    const firstRoot = turnRoot("turn-first");
+    const secondRoot = turnRoot("turn-second");
+    expect(
+      firstRoot.contains(linked),
+      "turn-linked activity renders inside its turn row",
+    ).toBe(true);
+    expect(secondRoot.contains(linked)).toBe(false);
+    expect(
+      precedes(firstRoot, loose),
+      "unassigned activity follows the earlier turn",
+    ).toBe(true);
+    expect(
+      precedes(loose, secondRoot),
+      "unassigned activity precedes the later turn",
+    ).toBe(true);
   });
 });

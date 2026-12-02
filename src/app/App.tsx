@@ -531,6 +531,8 @@ export function App({ client, manager }: AppProps) {
 
   const drawerOpen = preferences.drawer?.open ?? false;
   const drawerTab = preferences.drawer?.tab ?? "diff";
+  /** Changed file a tool row asked the review drawer to reveal. */
+  const [focusedDiffPath, setFocusedDiffPath] = useState<string | null>(null);
   const sidebarPercent = preferences.layout?.sidebarPercent;
 
   const threadsQueryKey = [...threadKeys.all(client.hostId), "composite"];
@@ -1349,13 +1351,25 @@ export function App({ client, manager }: AppProps) {
   };
 
   const toggleDrawer = () => {
+    if (drawerOpen) {
+      setFocusedDiffPath(null);
+    }
     client.store.setPreferences({
       drawer: { open: !drawerOpen, tab: drawerTab },
     });
   };
 
   const changeDrawerTab = (tab: string) => {
+    if (tab !== "diff") {
+      setFocusedDiffPath(null);
+    }
     client.store.setPreferences({ drawer: { tab } });
+  };
+
+  /** Opens the drawer on the Diff tab with one changed file in focus. */
+  const openDiff = (path: string) => {
+    setFocusedDiffPath(path);
+    client.store.setPreferences({ drawer: { open: true, tab: "diff" } });
   };
 
   // A star only adds or removes its own pair. The next list is rebuilt from the
@@ -1849,6 +1863,7 @@ export function App({ client, manager }: AppProps) {
         pullRequestsByThread={pullRequestsByThread}
         onRefreshPullRequests={refreshPullRequests}
         onRenameThread={renameThread}
+        onOpenDiff={openDiff}
         reviewOpen={drawerOpen}
         onToggleReview={toggleDrawer}
         projectName={
@@ -1905,6 +1920,7 @@ export function App({ client, manager }: AppProps) {
         threadId={selectedThread.thread_id}
         workspace={workspace}
         tab={drawerTab}
+        focusPath={focusedDiffPath}
         workspaceExclusive={workspaceExclusive}
         checkpoints={checkpointsQuery.data ?? []}
         capabilities={descriptor?.capabilities}

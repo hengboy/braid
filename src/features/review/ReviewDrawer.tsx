@@ -32,6 +32,8 @@ export type ReviewDrawerProps = {
   workspaceExclusive?: boolean;
   /** Thread checkpoints, newest last, shared by the diff and restore tabs. */
   checkpoints?: CheckpointRecord[];
+  /** Changed file a tool row asked the Diff tab to reveal. */
+  focusPath?: string | null;
   makeSocket?: MakePtySocket;
   onTabChange?: (tab: ReviewTab) => void;
   /** Closes the whole drawer; when omitted no close control is rendered. */
@@ -96,6 +98,7 @@ export function ReviewDrawer({
   checkpointId = null,
   workspaceExclusive = true,
   checkpoints = [],
+  focusPath = null,
   makeSocket,
   onTabChange,
   onClose,
@@ -306,6 +309,7 @@ export function ReviewDrawer({
           onCommand={onCommand}
           checkpoints={checkpoints}
           workspaceExclusive={workspaceExclusive}
+          focusPath={focusPath}
           onError={reportError}
         />
       ) : null}

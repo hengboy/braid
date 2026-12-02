@@ -23,6 +23,7 @@ import type {
   QuickActionRunResult,
   QuickActionsResponse,
   Thread,
+  ToolCallProgress,
   Turn,
   Workspace,
   WorkspaceCleanResult,
@@ -437,13 +438,17 @@ function createFakeClient(store = createBraidStore()): FakeClient {
   };
 }
 
-function seed(client: FakeClient, thread = threadFixture()): void {
+function seed(
+  client: FakeClient,
+  thread = threadFixture(),
+  turns: Turn[] = [],
+): void {
   client.store.setHostDescriptor(HOST, descriptor());
   client.store.setProjects(HOST, [projectFixture()]);
   client.store.setThreads(HOST, "proj-1", [thread]);
   client.store.applySnapshot(HOST, thread.thread_id, {
     thread,
-    turns: [],
+    turns,
     queued_turns: [],
     approvals: [],
     committed_seq: 1,
@@ -2721,5 +2726,238 @@ describe("quick actions, queued edits, undo feedback and safe PR links", () => {
     const link = screen.getByRole("link", { name: "#2 open" });
     expect(link).toHaveAttribute("href", "https://github.com/org/repo/pull/1");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+});
+
+describe("session detail file-change evidence and Open diff", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  type User = ReturnType<typeof userEvent.setup>;
+
+  const WORK_LOG_NAME =
+    /work log|work summary|tool activity|tool calls|\btools?\b|activities|entries|\bsteps?\b|expand work/i;
+
+  function fileChangeTool(
+    overrides: Partial<ToolCallProgress> = {},
+  ): ToolCallProgress {
+    return {
+      tool_call_id: "change-1",
+      name: "apply_patch",
+      category: "file_change",
+      title: "Edit src/app.ts",
+      status: "completed",
+      output_preview: null,
+      blob_sha256: null,
+      started_at: 1000,
+      finished_at: 1100,
+      metadata: {
+        files: [
+          {
+            path: "src/app.ts",
+            additions: 2,
+            deletions: 1,
+            diff: "@@ -1 +1 @@\n-old-line\n+new-line diff-marker-7f3a",
+          },
+        ],
+        todos: [],
+      },
+      ...overrides,
+    };
+  }
+
+  /** Adapts the shared diff fixture so the focused path is present. */
+  function diffIncluding(path: string): PaginatedDiffResponse {
+    const base = diffPage(null);
+    return {
+      ...base,
+      files: base.files.map((file) => ({ ...file, path })),
+      patches: base.patches.map((patch) => ({
+        ...patch,
+        path,
+        patch: "@@ -1 +1 @@\n-old-line\n+new-line diff-marker-7f3a",
+      })),
+      has_more: false,
+      next_cursor: null,
+    };
+  }
+
+  function persistedTurn(overrides: Partial<Turn> = {}): Turn {
+    return turnFixture({
+      turn_id: "turn-file-change",
+      status: "completed",
+      started_at: 1,
+      finished_at: 2,
+      assistant_message: "done",
+      ...overrides,
+    });
+  }
+
+  function seedThread(tools: ToolCallProgress[]): FakeClient {
+    const client = createFakeClient();
+    seed(client, threadFixture({ title: "Session detail" }), [
+      persistedTurn({ tool_calls: tools }),
+    ]);
+    return client;
+  }
+
+  function turnRoot(turnId: string): HTMLElement {
+    const root = document.querySelector(
+      `[data-turn-id="${turnId}"]`,
+    ) as HTMLElement | null;
+    expect(root, `turn row ${turnId}`).not.toBeNull();
+    return root as HTMLElement;
+  }
+
+  function workLogSummary(root: HTMLElement): HTMLElement | null {
+    return (
+      within(root).queryByRole("button", { name: WORK_LOG_NAME }) ??
+      (root.querySelector("[data-work-log-summary]") as HTMLElement | null)
+    );
+  }
+
+  async function openWorkLog(user: User, turnId: string): Promise<HTMLElement> {
+    const root = turnRoot(turnId);
+    const summary = workLogSummary(root);
+    expect(summary, `collapsed work-log summary for ${turnId}`).not.toBeNull();
+    await user.click(summary as HTMLElement);
+    return root;
+  }
+
+  function expandControlFor(title: string): HTMLElement | null {
+    const label = screen.queryByText(title);
+    if (!label) return null;
+    let node: HTMLElement | null = label as HTMLElement;
+    while (node && node !== document.body) {
+      if (node.tagName === "BUTTON") return node;
+      node = node.parentElement;
+    }
+    node = label as HTMLElement;
+    while (node && node !== document.body) {
+      const button = within(node).queryByRole("button", {
+        name: /expand|details|show|view/i,
+      });
+      if (button) return button;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  async function expandEntry(user: User, title: string): Promise<void> {
+    const control = expandControlFor(title);
+    expect(control, `expand control for ${title}`).not.toBeNull();
+    await user.click(control as HTMLElement);
+  }
+
+  /** Accepts aria-current or an equivalent accessible current state on the row. */
+  function focusedFileRow(
+    drawer: HTMLElement,
+    path: string,
+  ): HTMLElement | null {
+    const mentionsPath = (element: Element): boolean =>
+      (element.getAttribute("aria-label") ?? "").includes(path) ||
+      (element.getAttribute("title") ?? "").includes(path) ||
+      (element.textContent ?? "").includes(path);
+    const current = Array.from(
+      drawer.querySelectorAll('[aria-current="true"]'),
+    ).find(mentionsPath);
+    if (current) return current as HTMLElement;
+    const selected = Array.from(
+      drawer.querySelectorAll('[aria-selected="true"]'),
+    ).find(mentionsPath);
+    return (selected as HTMLElement) ?? null;
+  }
+
+  it("AC-007 file-change evidence is inspectable and Open diff focuses the matching file row", async () => {
+    const user = userEvent.setup();
+    const client = seedThread([fileChangeTool()]);
+    client.http.getDiff.mockResolvedValue(diffIncluding("src/app.ts"));
+
+    renderApp(client);
+
+    const root = turnRoot("turn-file-change");
+    expect(
+      root,
+      "diff text hidden while the work log is collapsed",
+    ).not.toHaveTextContent(/diff-marker-7f3a/);
+    await openWorkLog(user, "turn-file-change");
+
+    expect(
+      await screen.findByText("Edit src/app.ts"),
+      "file-change entry after expanding the work log",
+    ).toBeInTheDocument();
+    await expandEntry(user, "Edit src/app.ts");
+
+    expect(root, "workspace-relative path").toHaveTextContent(/src\/app\.ts/);
+    expect(root, "addition count").toHaveTextContent(/\+2/);
+    expect(root, "deletion count").toHaveTextContent(/-1/);
+    expect(root, "diff text").toHaveTextContent(/diff-marker-7f3a/);
+
+    const openDiff = within(root).queryByRole("button", {
+      name: /open diff/i,
+    });
+    expect(openDiff, "Open diff control").not.toBeNull();
+    await user.click(openDiff as HTMLElement);
+
+    const drawer = await screen.findByRole("region", { name: "Review drawer" });
+    expect(
+      within(drawer).getByRole("tab", { name: /diff/i }),
+      "review drawer on the Diff tab",
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(drawer).getAllByText(/src\/app\.ts/).length,
+      "file path in the diff surface",
+    ).toBeGreaterThan(0);
+    expect(
+      focusedFileRow(drawer, "src/app.ts"),
+      "focused file row",
+    ).not.toBeNull();
+  });
+
+  it("AC-007 Open diff reports a file absent from the current diff", async () => {
+    const user = userEvent.setup();
+    const client = seedThread([
+      fileChangeTool({
+        tool_call_id: "change-missing",
+        title: "Edit src/missing.ts",
+        metadata: {
+          files: [
+            {
+              path: "src/missing.ts",
+              additions: 1,
+              deletions: 0,
+              diff: "@@ -0 +0 @@\n+absent-marker-9d2e",
+            },
+          ],
+          todos: [],
+        },
+      }),
+    ]);
+    client.http.getDiff.mockResolvedValue(diffPage(null));
+
+    renderApp(client);
+
+    const root = turnRoot("turn-file-change");
+    await openWorkLog(user, "turn-file-change");
+    await expandEntry(user, "Edit src/missing.ts");
+
+    const openDiff = within(root).queryByRole("button", {
+      name: /open diff/i,
+    });
+    expect(openDiff, "Open diff control").not.toBeNull();
+    await user.click(openDiff as HTMLElement);
+
+    const drawer = await screen.findByRole("region", { name: "Review drawer" });
+    expect(
+      within(drawer).getByRole("tab", { name: /diff/i }),
+      "review drawer on the Diff tab",
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      drawer,
+      "explicit absent-from-current-diff message instead of an empty drawer",
+    ).toHaveTextContent(
+      /not in the current diff|absent from the (current )?diff|not found in the (current )?diff/i,
+    );
   });
 });

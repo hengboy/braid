@@ -12,9 +12,10 @@ import type {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/agentic/approval-card";
+import { BlobOutput } from "@/components/agentic/blob-output";
 import { MessageBubble } from "@/components/agentic/message-bubble";
 import { QuestionnaireCard } from "@/components/agentic/questionnaire-card";
-import { BlobOutput, ToolTrace } from "@/components/agentic/tool-trace";
+import { WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
@@ -35,6 +36,8 @@ export type VirtualTimelineProps = {
   workspaceExclusive?: boolean;
   /** Committed warning activities surfaced beside the turns. */
   activities?: Activity[];
+  /** Opens the review drawer focused on one changed path. */
+  onOpenDiff?: (path: string) => void;
 };
 
 /** Estimated row height used before a row reports its measured size. */
@@ -43,8 +46,16 @@ const ROW_ESTIMATE = 120;
 const INITIAL_ROWS = 8;
 
 type RolledBackGroup = { type: "rolled-back"; turns: Turn[] };
+type TurnRow = {
+  type: "turn";
+  turn: Turn;
+  /** Activities linked to this turn by `turn_id`. */
+  activities: Activity[];
+  /** Approvals linked to this turn by `turn_id`. */
+  approvals: Approval[];
+};
 type TimelineRow =
-  | { type: "turn"; turn: Turn }
+  | TurnRow
   | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
   | { type: "hot" }
@@ -153,7 +164,9 @@ function asCheckpointRestoreResult(
 /**
  * Builds the rendered row list. Rolled-back turns are folded into one
  * collapsed group per contiguous run, so a rollback never floods the timeline
- * while the rolled-back prompts stay one click away.
+ * while the rolled-back prompts stay one click away. A turn-linked activity or
+ * approval renders inside its turn row, while every unassigned row joins the
+ * turns in `created_at` order.
  */
 function buildRows(
   turns: Turn[],
@@ -161,11 +174,16 @@ function buildRows(
   hot: TurnHotSnapshot | null | undefined,
   activities: Activity[],
 ): TimelineRow[] {
-  const rows: TimelineRow[] = [];
+  type PendingRow = { createdAt: number; row: TimelineRow };
+  const pending: PendingRow[] = [];
+  const byTurn = new Map<string, TurnRow>();
   let rolled: Turn[] = [];
   const flush = () => {
     if (rolled.length > 0) {
-      rows.push({ type: "rolled-back", turns: rolled });
+      pending.push({
+        createdAt: rolled[0]?.created_at ?? 0,
+        row: { type: "rolled-back", turns: rolled },
+      });
       rolled = [];
     }
   };
@@ -180,17 +198,43 @@ function buildRows(
       continue;
     }
     flush();
-    rows.push({ type: "turn", turn });
+    const row: TurnRow = {
+      type: "turn",
+      turn,
+      activities: [],
+      approvals: [],
+    };
+    byTurn.set(turn.turn_id, row);
+    pending.push({ createdAt: turn.created_at, row });
   }
   flush();
   for (const activity of activities) {
-    if (surfacesActivity(activity)) {
-      rows.push({ type: "activity", activity });
+    if (!surfacesActivity(activity)) {
+      continue;
     }
+    const target = activity.turn_id ? byTurn.get(activity.turn_id) : undefined;
+    if (target) {
+      target.activities.push(activity);
+      continue;
+    }
+    pending.push({
+      createdAt: activity.created_at,
+      row: { type: "activity", activity },
+    });
   }
   for (const approval of approvals) {
-    rows.push({ type: "approval", approval });
+    const target = byTurn.get(approval.turn_id);
+    if (target) {
+      target.approvals.push(approval);
+      continue;
+    }
+    pending.push({
+      createdAt: approval.created_at,
+      row: { type: "approval", approval },
+    });
   }
+  pending.sort((left, right) => left.createdAt - right.createdAt);
+  const rows = pending.map((entry) => entry.row);
   if (hot) {
     rows.push({ type: "hot" });
   }
@@ -304,6 +348,7 @@ export function VirtualTimeline({
   workspace,
   workspaceExclusive = false,
   activities = [],
+  onOpenDiff,
 }: VirtualTimelineProps) {
   "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -411,7 +456,59 @@ export function VirtualTimeline({
     }
   };
 
-  const renderTurn = (turn: Turn) => {
+  /** One activity row, either inside a turn or unassigned in the timeline. */
+  const renderActivity = (activity: Activity) => {
+    if (activity.kind === "handoff") {
+      const key = `activity-${activity.activity_id}`;
+      const expanded = expandedHandoffs[key] ?? false;
+      return (
+        <HandoffCard
+          activity={activity}
+          expanded={expanded}
+          onToggle={() =>
+            setExpandedHandoffs((current) => ({
+              ...current,
+              [key]: !expanded,
+            }))
+          }
+        />
+      );
+    }
+    return activity.kind === "checkpoint_skipped_files_warning" ? (
+      <CheckpointSkippedFilesWarning summary={activity.summary} />
+    ) : (
+      <SystemNotice
+        summary={activity.summary}
+        tone={activity.kind === "error" ? "danger" : "neutral"}
+      />
+    );
+  };
+
+  /** One approval card on the same command channel as its thread. */
+  const renderApproval = (approval: Approval) => {
+    // A question needs a typed or picked answer rather than a plain approve,
+    // so it renders its own card.
+    const respond = (decision: ApprovalDecision) =>
+      void onCommand?.({
+        method: "approval_respond",
+        thread_id: approval.thread_id,
+        approval_id: approval.approval_id,
+        decision,
+      });
+    return approval.kind === "user_input_question" ? (
+      <QuestionnaireCard approval={approval} onRespond={respond} />
+    ) : (
+      <ApprovalCard
+        approval={approval}
+        onRespond={(outcome) =>
+          respond({ outcome, modified_input: null, answer: null })
+        }
+      />
+    );
+  };
+
+  const renderTurn = (row: TurnRow) => {
+    const turn = row.turn;
     const turnAttachments = turn.user_message.attachments
       .map((id) => knownAttachments.get(id))
       .filter(
@@ -458,9 +555,26 @@ export function VirtualTimeline({
             text={turn.assistant_message ?? ""}
             reasoning={turn.reasoning_summary}
             tools={turn.tool_calls}
+            startedAt={turn.started_at}
+            finishedAt={turn.finished_at}
             blobSha256={turn.assistant_blob_sha256}
             getBlob={onGetBlob}
+            onOpenDiff={onOpenDiff}
           />
+        ) : null}
+        {row.activities.length > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            {row.activities.map((activity) => (
+              <div key={activity.activity_id}>{renderActivity(activity)}</div>
+            ))}
+          </div>
+        ) : null}
+        {row.approvals.length > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            {row.approvals.map((approval) => (
+              <div key={approval.approval_id}>{renderApproval(approval)}</div>
+            ))}
+          </div>
         ) : null}
         <div
           data-turn-actions
@@ -481,64 +595,13 @@ export function VirtualTimeline({
 
   const renderRow = (row: TimelineRow) => {
     if (row.type === "turn") {
-      return renderTurn(row.turn);
+      return renderTurn(row);
     }
     if (row.type === "activity") {
-      if (row.activity.kind === "handoff") {
-        const key = turnKey(row);
-        const expanded = expandedHandoffs[key] ?? false;
-        return (
-          <div className="py-1">
-            <HandoffCard
-              activity={row.activity}
-              expanded={expanded}
-              onToggle={() =>
-                setExpandedHandoffs((current) => ({
-                  ...current,
-                  [key]: !expanded,
-                }))
-              }
-            />
-          </div>
-        );
-      }
-      return (
-        <div className="py-1">
-          {row.activity.kind === "checkpoint_skipped_files_warning" ? (
-            <CheckpointSkippedFilesWarning summary={row.activity.summary} />
-          ) : (
-            <SystemNotice
-              summary={row.activity.summary}
-              tone={row.activity.kind === "error" ? "danger" : "neutral"}
-            />
-          )}
-        </div>
-      );
+      return <div className="py-1">{renderActivity(row.activity)}</div>;
     }
     if (row.type === "approval") {
-      // A question needs a typed or picked answer rather than a plain approve,
-      // so it renders its own card on the same command channel.
-      const respond = (decision: ApprovalDecision) =>
-        void onCommand?.({
-          method: "approval_respond",
-          thread_id: row.approval.thread_id,
-          approval_id: row.approval.approval_id,
-          decision,
-        });
-      return (
-        <div className="py-1">
-          {row.approval.kind === "user_input_question" ? (
-            <QuestionnaireCard approval={row.approval} onRespond={respond} />
-          ) : (
-            <ApprovalCard
-              approval={row.approval}
-              onRespond={(outcome) =>
-                respond({ outcome, modified_input: null, answer: null })
-              }
-            />
-          )}
-        </div>
-      );
+      return <div className="py-1">{renderApproval(row.approval)}</div>;
     }
     if (row.type === "hot") {
       if (!hot) {
@@ -554,7 +617,12 @@ export function VirtualTimeline({
             />
           ) : null}
           {hot.active_tools.length > 0 && onGetBlob ? (
-            <ToolTrace tools={hot.active_tools} getBlob={onGetBlob} />
+            <WorkLog
+              tools={hot.active_tools}
+              getBlob={onGetBlob}
+              onOpenDiff={onOpenDiff}
+              defaultExpanded
+            />
           ) : null}
           {hot.overflow_blob_sha256 && onGetBlob ? (
             <BlobOutput
@@ -584,7 +652,12 @@ export function VirtualTimeline({
         {open
           ? row.turns.map((turn) => (
               <div key={turn.turn_id} className="opacity-70">
-                {renderTurn(turn)}
+                {renderTurn({
+                  type: "turn",
+                  turn,
+                  activities: [],
+                  approvals: [],
+                })}
               </div>
             ))
           : null}
