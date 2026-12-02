@@ -6,9 +6,9 @@
 
 [English](README.md) | 中文
 
-Braid 是一个本地多智能体工作台。一个 Rust 宿主进程驱动你机器上已安装的编码智能体，流式转发它们
-每一轮对话，把全部状态持久化到单个 SQLite 数据库，并通过回环 HTTP 与 WebSocket 接口提供 React
-工作台界面。
+Braid 是一个本地化跨 Harness 协作的编排工具。一个 Rust 宿主进程驱动你机器上已安装的编码 Harness，
+让工作通过可移植交接在它们之间继续，把全部状态持久化到单个 SQLite 数据库，并通过回环 HTTP 与
+WebSocket 接口提供 React 工作台界面。
 
 - **一套宿主，两个入口。** 无界面的 `braid` 二进制与 Tauri 桌面外壳装配同一份核心运行时和同一个
   HTTP/WebSocket 路由。两者都不重写持久化、调度或线协议，而且无界面二进制可以把工作台内嵌进自身，

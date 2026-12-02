@@ -6,9 +6,10 @@
 
 English | [中文](README.zh.md)
 
-Braid is a local multi-agent workbench. One Rust host drives the coding agents already installed on
-your machine, streams their turns, persists everything in a single SQLite database, and serves a
-React workbench over a loopback HTTP and WebSocket surface.
+Braid is a local orchestration tool for cross-harness collaboration. One Rust host drives the
+coding-agent harnesses already installed on your machine, carries work across them with portable
+handoffs, persists everything in a single SQLite database, and serves a React workbench over a
+loopback HTTP and WebSocket surface.
 
 - **One host, two entries.** The headless `braid` binary and the Tauri desktop shell assemble the
   same core runtime and the same HTTP/WebSocket router. Neither reimplements persistence,
