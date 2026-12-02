@@ -24,6 +24,7 @@ use crate::api_attachments;
 use crate::api_auth;
 use crate::api_blobs;
 use crate::api_diagnostics;
+use crate::api_files;
 use crate::api_fs;
 use crate::api_git;
 use crate::api_health;
@@ -174,6 +175,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/attachments/{attachment_id}",
             get(api_attachments::download),
         )
+        .route("/workspaces/{workspace_id}/file", get(api_files::preview))
         .route(
             "/workspaces/{workspace_id}/pty",
             get(api_git::list_pty_sessions).post(api_git::create_pty_session),
