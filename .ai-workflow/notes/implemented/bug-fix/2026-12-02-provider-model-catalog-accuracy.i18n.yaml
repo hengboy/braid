@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (.ai-workflow/notes/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+# ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/bug-fix/2026-12-02-provider-model-catalog-accuracy.md
+2026-12-02-provider-model-catalog-accuracy.md: 02d84f8bb0793581d6241297a902d4bd8db8f5ae
+2026-12-02-provider-model-catalog-accuracy.zh.md: 6d9191608165de30567a2115e1ae2e54a412878e
