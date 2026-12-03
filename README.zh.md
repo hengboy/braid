@@ -31,8 +31,10 @@ Braid 是一个本地多智能体工作台。一个 Rust 宿主进程驱动你�
 
 Braid 已跑通完整的本地闭环：注册项目、创建线程、提交消息、观察轮次流式输出、应答审批、取消或排队
 轮次、断线重连并恢复、评审隔离 worktree、还原检查点、在终端中运行 Quick Action、浏览对等宿主的目录、
-读取 pull request 栈、导出脱敏诊断信息，并在联邦宿主之间切换。数据库 schema 保持追加式，因此旧构建
-仍能读取自己的行。
+读取 pull request 栈、导出脱敏诊断信息，并在联邦宿主之间切换。侧边栏可作为合并收件箱或项目文件夹
+使用，支持持久置顶与稍后提醒、有界的标题与消息搜索、用量 / 拉取请求 / 议题工具页、临时撤销与撰写器
+引用，并可从同一界面更新受支持的 provider CLI，以及在具备发布基础设施时更新已签名的桌面应用。
+数据库 schema 保持追加式，因此旧构建仍能读取自己的行。
 
 ## 仓库结构
 
@@ -398,6 +400,40 @@ cargo tauri build                                # 需要 Tauri CLI
 不会重建，并把选中的条目通过双命令托盘 IPC 组（`update_tray_badge`、`update_tray_menu`）或
 `braid://tray-action` 事件回传。原生外壳只接收标签、id 与计数，绝不接收端点或凭据。
 
+## 侧边栏收件箱、工具页与更新
+
+侧边栏是主要的导航界面，两种排列由同一套宿主算法驱动。
+
+- **收件箱或文件夹。** `src/features/thread/thread-sections.ts` 把每个线程恰好归入 Pinned、Active、
+  Working、Snoozed 或 Settled 之一，优先级同上；Settled 是任何已归档行，未来的稍后提醒优先于置顶，
+  Working 在启用 Working 层架时恰好是 preparing、working、waiting-approval 与 auth-required。文件夹
+  模式把置顶与活跃行折入项目，Snoozed 与 Settled 保持全局，合并隐藏的 No Project 线程并把其文件夹排在
+  最后。Settled 先显示 10 行，每次 **Show more** 再显示 25 行。该选择与 Working 层架以 `sidebar.mode`
+  和 `sidebar.workingShelf` 与既有偏好一同持久化。
+- **持久排列。** `thread_pin`、`thread_unpin`、`thread_snooze` 与 `thread_wake` 写入迁移
+  `0006_thread_arrangement.sql` 带来的可空 `pinned_at` 与 `snoozed_until` 列。稍后提醒必须严格在未来
+  且不超过十年；置顶与稍后提醒拒绝已归档线程，归档会保留排列标记。行支持 Cmd/Ctrl 与 Shift 多选、
+  批量上下文菜单、置顶/稍后提醒/唤醒/归档操作、拖到 Pinned 或 Settled，以及向撰写器拖放时为每行插入
+  一个 `braid-ctx://v1/thread/<id>` 引用。
+- **搜索、筛选与历史。** 固定工具栏通过 `GET /api/threads/search` 搜索线程标题与已持久化的轮次文本，
+  上限 50 行，标题匹配优先、线程去重，对早于该路由的宿主回退到本地标题搜索。方向键移动高亮，Enter
+  打开结果。项目筛选收窄收件箱，并仅在该空间有线程时显示 No Project 选项；标题栏后退/前进、
+  `Alt+ArrowLeft`/`Alt+ArrowRight` 与 Braid 标记在至多 50 条的线程历史中移动。`Mod+B` 与桌面折叠控件
+  持久化 `layout.sidebarCollapsed`，八秒撤销提示可反向最近一次被接受的排列，也支持 `Mod+Z`。
+- **工具页。** Usage 按 provider、模型与项目聚合 `proj_turns.usage_json`，周期钳制在 `1..=365` 天，
+  并解析项目名与 No Project 标签。Pull requests 与 Issues 按项目读取实时代码托管数据，分别以
+  `supports_pr_sync` 与 `supports_issue_sync` 为门控；缺少对应能力位的旧对等宿主隐藏该入口，而缺失或
+  未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。
+- **Provider 维护。** 只有编译内置的描述符可以执行：`codex update`、`claude update` 与
+  `opencode upgrade`。客户端看到确切的命令，并只能通过确认其摘要来启动；一个宿主级槽位串行执行，
+  任务上限十五分钟并保留 16 KiB 输出尾部，只有更新后的健康探测达到至少期望的最新版本才报告成功。
+  ACP 智能体与 Claude Agent SDK 桥接没有描述符，报告不支持。
+- **桌面更新。** 桌面外壳注册 Tauri updater 与 process 插件，授予 `updater:default` 与
+  `process:allow-restart`，并通过 `desktop_environment` 报告操作系统、架构与 Apple Silicon 硬件标志。
+  设置 → Providers 显示版本、状态、命令确认、任务输出与不支持的行；侧边栏提示条提供 provider 与应用
+  更新、发布说明、字节进度、重新启动，以及遇到首个失败即停止的 Update everything 流程。浏览器构建从
+  不渲染这些控件。
+
 ## 数据目录
 
 宿主持久化的全部内容都位于 `~/.braid`（以仅属主可访问的权限创建）：
@@ -522,6 +558,12 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 - 对等宿主管理与多宿主切换器只存在于桌面外壳；浏览器构建只与一个同源宿主通信。
 - pull request 栈需要已登录的 `gh` 与 GitHub 远端；其他情况退化为空列表，而不是让轮次失败。
 - provider 探测有 4 秒启动预算；超时的探测转入后台继续，宿主描述会在之后刷新。
+- provider 更新会对全局安装的 CLI 执行真实的编译内置命令，只报告结果、绝不回滚；ACP 智能体与 Claude
+  Agent SDK 桥接没有更新描述符，保持不支持。
+- 已签名的桌面更新需要构建期通过文档化的 `src-tauri/tauri.updater.example.json` 形态提供发布端点与
+  签名密钥；提交的配置不含二者，真实的签名下载/安装/重启冒烟仍是 CI 不覆盖的外部发布基础设施缺口。
+- 侧边栏搜索是对标题与已持久化轮次文本的有界 `LIKE` 读取（至多 50 行），不是全文搜索。用量最多覆盖
+  最近 365 天。拉取请求与议题页需要已登录的 `gh` 与 GitHub 远端，否则显示明确的不可用状态。
 - 崩溃恢复对未完成轮次有意采取有损策略：它们变为 `interrupted`，只能由用户显式恢复。
 - `src-tauri/gen/` 在构建期生成，不纳入版本控制。
 

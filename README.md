@@ -39,7 +39,11 @@ Braid runs the complete local loop: register a project, create a thread, submit 
 the turn stream, answer approvals, cancel or queue turns, reconnect and recover, review the
 isolated worktree, restore a checkpoint, run a Quick Action in a terminal, browse a peer's
 directories, read pull-request stacks, export redacted diagnostics and switch between federated
-hosts. The database schema stays additive, so an older build keeps reading its own rows.
+hosts. The sidebar works as a merged inbox or project folders, with durable pin and snooze,
+bounded title-and-message search, Usage, Pull requests and Issues tool pages, transient undo and
+composer references; supported provider CLIs and, where release infrastructure exists, the signed
+desktop app update from the same surface. The database schema stays additive, so an older build
+keeps reading its own rows.
 
 ## Repository layout
 
@@ -447,6 +451,49 @@ either through the two-command tray IPC group (`update_tray_badge`, `update_tray
 `braid://tray-action` event. The native shell receives labels, ids and counts only — never an
 endpoint or a credential.
 
+## Sidebar inbox, tool pages and updates
+
+The sidebar is the primary navigation surface, and the same host algorithms drive both arrangements.
+
+- **Inbox or folders.** `src/features/thread/thread-sections.ts` assigns every thread to exactly one
+  of Pinned, Active, Working, Snoozed or Settled, in that precedence; Settled is any archived row, a
+  future snooze wins over a pin, and Working is exactly preparing, working, waiting-approval and
+  auth-required while the Working shelf is enabled. Folder mode folds pinned and active rows into
+  projects, keeps Snoozed and Settled global, merges the hidden No Project threads and sorts their
+  folder last. Settled shows 10 rows first and 25 more per **Show more**. The choice and the Working
+  shelf persist as `sidebar.mode` and `sidebar.workingShelf` beside the existing preferences.
+- **Durable arrangement.** `thread_pin`, `thread_unpin`, `thread_snooze` and `thread_wake` write the
+  nullable `pinned_at` and `snoozed_until` columns from migration `0006_thread_arrangement.sql`.
+  A snooze must end strictly in the future and within ten years; pin and snooze reject an archived
+  thread, and archiving keeps the arrangement markers. Rows support Cmd/Ctrl and Shift selection,
+  batch context menus, pin/snooze/wake/archive actions, drag to Pinned or Settled, and a composer
+  drop that inserts one `braid-ctx://v1/thread/<id>` reference per row.
+- **Search, filter and history.** The fixed toolbar searches thread titles and persisted turn text
+  through `GET /api/threads/search`, bounded to 50 rows, with title matches first, deduplicated
+  threads and a local title fallback for a host that predates the route. Arrow keys move the
+  highlight and Enter opens a result. The project filter narrows the inbox and shows a No Project
+  choice only while that space has threads; header back/forward, `Alt+ArrowLeft`/`Alt+ArrowRight`
+  and the Braid mark step through a bounded 50-entry thread history. `Mod+B` and the desktop
+  collapse control persist `layout.sidebarCollapsed`, and an eight-second undo notice reverses the
+  latest accepted arrangement, also through `Mod+Z`.
+- **Tool pages.** Usage aggregates `proj_turns.usage_json` over a trailing period clamped to
+  `1..=365` by provider, model and project, resolving project names and the No Project label.
+  Pull requests and Issues read live forge data per project and gate on `supports_pr_sync` and
+  `supports_issue_sync`; an older peer without a bit hides that entry, and a missing or
+  unauthenticated `gh`, a non-GitHub remote or a timeout renders an explicit unavailable state
+  instead of a page failure.
+- **Provider maintenance.** Only compiled descriptors can run: `codex update`, `claude update` and
+  `opencode upgrade`. A client sees the exact command and starts it only by confirming its digest;
+  one host-wide slot runs at most one job, bounded to fifteen minutes with a 16 KiB output tail, and
+  success is reported only after a post-update health probe reaches at least the expected latest
+  version. ACP agents and the Claude Agent SDK bridge have no descriptor and report unsupported.
+- **Desktop update.** The desktop shell registers the Tauri updater and process plugins, grants
+  `updater:default` and `process:allow-restart`, and reports OS, architecture and the Apple-Silicon
+  hardware flag through `desktop_environment`. Settings → Providers shows versions, state, command
+  confirmation, job output and unsupported rows; the sidebar pills offer provider and app updates,
+  release notes, byte progress, relaunch and an Update everything flow that stops on the first
+  failure. A browser build never renders these controls.
+
 ## Data directory
 
 Everything a host persists lives under `~/.braid` (created with owner-only permissions):
@@ -584,6 +631,16 @@ The same boundary keeps business logic out of the four desktop IPC commands.
   empty list instead of failing the turn.
 - Provider probes have a startup budget of four seconds; a slow probe continues in the background
   and the descriptor refreshes later.
+- Provider updates execute a real, compiled command against a globally installed CLI and are
+  reported, never rolled back; ACP agents and the Claude Agent SDK bridge stay unsupported because
+  they have no update descriptor.
+- The signed desktop update needs a release endpoint and signing key supplied at build time through
+  the documented `src-tauri/tauri.updater.example.json` shape; the committed config holds neither,
+  and a real signed download/install/relaunch smoke remains an external release-infrastructure gap
+  that CI does not exercise.
+- Sidebar search is a bounded `LIKE` read over titles and persisted turn text (at most 50 rows); it
+  is not full-text search. Usage covers at most the trailing 365 days. Pull-request and issue pages
+  need an authenticated `gh` and a GitHub remote, and otherwise show their explicit unavailable state.
 - Crash recovery is deliberately lossy for in-flight turns: they become `interrupted` and resume
   only by explicit user action.
 - `src-tauri/gen/` is generated at build time and is not tracked.
