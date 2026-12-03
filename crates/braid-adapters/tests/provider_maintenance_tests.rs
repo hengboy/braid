@@ -278,9 +278,11 @@ impl Clock for FakeClock {
     }
 }
 
-/// Records every executed `(program, args)` once and can upgrade a version slot on run.
+/// Records every executed `(program, args)` once, can answer the `opencode --version` probe and
+/// can upgrade a version slot on run.
 struct FakeRunner {
     outcome: CommandOutcome,
+    version_outcome: Mutex<Option<CommandOutcome>>,
     upgrade: Mutex<Option<(Arc<Mutex<String>>, String)>>,
     gate: Mutex<Option<Arc<Notify>>>,
     calls: Mutex<Vec<(String, Vec<String>)>>,
@@ -290,10 +292,20 @@ impl FakeRunner {
     fn new(outcome: CommandOutcome) -> Arc<Self> {
         Arc::new(Self {
             outcome,
+            version_outcome: Mutex::new(None),
             upgrade: Mutex::new(None),
             gate: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Answer the read-only `opencode --version` probe while other commands keep `outcome`.
+    fn answering_version(self: &Arc<Self>, version: &str) -> Arc<Self> {
+        *self
+            .version_outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(success(version));
+        self.clone()
     }
 
     fn upgrading(self: &Arc<Self>, slot: Arc<Mutex<String>>, version: &str) -> Arc<Self> {
@@ -318,6 +330,18 @@ impl UpdateCommandRunner for FakeRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((program.to_owned(), args.to_vec()));
+        let version_outcome = self
+            .version_outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if program == "opencode"
+            && args.len() == 1
+            && args[0] == "--version"
+            && let Some(outcome) = version_outcome
+        {
+            return Ok(outcome);
+        }
         let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(gate) = gate {
             gate.notified().await;
@@ -469,7 +493,7 @@ async fn check_reports_versions_command_and_digest_for_builtin_providers() {
     let (maintenance, _) = service(
         vec![codex, claude, opencode, acp, sdk],
         lookup.clone(),
-        FakeRunner::new(success("ok")),
+        FakeRunner::new(success("ok")).answering_version("0.5.0"),
         FakeClock::new(),
     );
 
@@ -513,6 +537,106 @@ async fn check_reports_versions_command_and_digest_for_builtin_providers() {
         3,
         "only compiled descriptors look up a latest version"
     );
+}
+
+/// Runner whose `--version` answer never arrives inside the maintenance probe budget.
+struct WedgedVersionRunner {
+    delay: Duration,
+    calls: AtomicUsize,
+}
+
+impl WedgedVersionRunner {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl UpdateCommandRunner for WedgedVersionRunner {
+    async fn run(&self, _program: &str, _args: &[String]) -> Result<CommandOutcome, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Ok(success("0.5.0"))
+    }
+}
+
+#[tokio::test]
+async fn opencode_installed_version_always_comes_from_the_cli_not_the_health_detail() {
+    // A server URL in the health detail parses as a bogus numeric version (`127.0.0.1`), so the
+    // CLI answer must be authoritative for OpenCode even when the detail looks parseable.
+    for summary_version in ["http://127.0.0.1:4096", "attached to http://127.0.0.1:4096"] {
+        let provider = FakeProvider::new("opencode", summary_version, true);
+        let slot = provider.version_slot();
+        let lookup = FakeLookup::new();
+        lookup.push("opencode", Ok("0.6.0".to_owned()));
+        let runner = OpenCodeVersionRunner::new(slot);
+        let (maintenance, _) = service(vec![provider], lookup, runner.clone(), FakeClock::new());
+
+        let checks = maintenance.check().await;
+        let c = check_for(&checks, "opencode");
+        assert_eq!(
+            c.installed_version.as_deref(),
+            Some("0.5.0"),
+            "{summary_version} must not supply the installed version"
+        );
+        assert_eq!(c.latest_version.as_deref(), Some("0.6.0"));
+        assert_eq!(c.availability, UpdateAvailability::Available);
+        assert_eq!(c.command.as_deref(), Some("opencode upgrade"));
+        assert!(
+            runner.calls().iter().any(|(program, args)| {
+                program == "opencode" && args.len() == 1 && args[0] == "--version"
+            }),
+            "installed version must come from `opencode --version`: {:?}",
+            runner.calls()
+        );
+
+        let job_id = maintenance
+            .start("opencode", &digest("opencode upgrade"))
+            .await
+            .expect("matching digest starts");
+        let job = wait_status(&maintenance, &job_id, UpdateJobStatus::Succeeded).await;
+        assert!(
+            job.restart_advisory.is_some(),
+            "a verified OpenCode success must advise an application restart"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wedged_opencode_version_probe_is_bounded_and_never_reports_available() {
+    // A path is unparseable, so the installed version can only come from the CLI probe; that
+    // probe must not be allowed to hang the check.
+    let provider = FakeProvider::new("opencode", "/usr/local/bin/opencode", true);
+    let lookup = FakeLookup::new();
+    lookup.push("opencode", Ok("0.9.0".to_owned()));
+    let runner = Arc::new(WedgedVersionRunner {
+        delay: Duration::from_secs(30),
+        calls: AtomicUsize::new(0),
+    });
+    let (maintenance, _) = service(vec![provider], lookup, runner.clone(), FakeClock::new());
+
+    let started = Instant::now();
+    let checks = maintenance.check().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "the version probe must be bounded well below the 30s sleep, took {elapsed:?}"
+    );
+    assert_eq!(runner.calls(), 1, "the wedged probe must be attempted once");
+    let c = check_for(&checks, "opencode");
+    assert_ne!(
+        c.availability,
+        UpdateAvailability::Available,
+        "a missing version probe must never look like an available update: {c:?}"
+    );
+    assert!(
+        matches!(
+            c.availability,
+            UpdateAvailability::Unknown | UpdateAvailability::Unsupported
+        ),
+        "a wedged version probe must report unknown or unsupported: {c:?}"
+    );
+    assert_no_action(c);
 }
 
 #[tokio::test]
@@ -865,7 +989,7 @@ async fn opencode_success_carries_the_restart_advisory() {
     let slot = provider.version_slot();
     let lookup = FakeLookup::new();
     lookup.push("opencode", Ok("0.6.0".to_owned()));
-    let runner = FakeRunner::new(success("upgraded")).upgrading(slot, "0.6.0");
+    let runner = OpenCodeVersionRunner::new(slot);
     let (maintenance, _) = service(vec![provider], lookup, runner.clone(), FakeClock::new());
 
     let checks = maintenance.check().await;
@@ -879,8 +1003,15 @@ async fn opencode_success_carries_the_restart_advisory() {
         .expect("start accepted");
     let job = wait_status(&maintenance, &job_id, UpdateJobStatus::Succeeded).await;
     assert_eq!(
-        runner.calls(),
-        vec![("opencode".to_owned(), vec!["upgrade".to_owned()])]
+        runner
+            .calls()
+            .iter()
+            .filter(|(program, args)| program == "opencode"
+                && args.len() == 1
+                && args[0] == "upgrade")
+            .count(),
+        1,
+        "the compiled upgrade command must run exactly once"
     );
     assert!(
         job.restart_advisory.is_some(),

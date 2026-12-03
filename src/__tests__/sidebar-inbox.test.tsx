@@ -655,6 +655,119 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     expect(within(root).getByText("Alpha thread")).toBeInTheDocument();
   });
 
+  it("narrows Settled to the filtered projects and restores it when cleared", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+      project("proj-c", "Gamma"),
+    ]);
+    const active = [
+      thread({
+        thread_id: "active-a",
+        project_id: "proj-a",
+        title: "Alpha active",
+      }),
+      thread({
+        thread_id: "active-b",
+        project_id: "proj-b",
+        title: "Beta active",
+      }),
+      thread({
+        thread_id: "active-c",
+        project_id: "proj-c",
+        title: "Gamma active",
+      }),
+    ];
+    const archived = [
+      thread({
+        thread_id: "archived-a",
+        project_id: "proj-a",
+        title: "Alpha archived",
+        archived_at: 40,
+        updated_at: 40,
+      }),
+      thread({
+        thread_id: "archived-b",
+        project_id: "proj-b",
+        title: "Beta archived",
+        archived_at: 30,
+        updated_at: 30,
+      }),
+      thread({
+        thread_id: "archived-c",
+        project_id: "proj-c",
+        title: "Gamma archived",
+        archived_at: 20,
+        updated_at: 20,
+      }),
+    ];
+    for (const row of [...active, ...archived]) {
+      seedThread(client, row);
+    }
+
+    renderApp(client);
+    const root = await sidebar();
+    const activeSection = await screen.findByRole("region", { name: "Active" });
+    await waitFor(() =>
+      expect(within(activeSection).getAllByRole("article")).toHaveLength(3),
+    );
+    expect(
+      within(screen.getByRole("region", { name: "Settled" })).getAllByRole(
+        "article",
+      ),
+    ).toHaveLength(3);
+
+    let filter = await openFilter(user);
+    await user.click(within(filter).getByRole("option", { name: "Alpha" }));
+    fireEvent.click(within(filter).getByRole("option", { name: "Gamma" }), {
+      metaKey: true,
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Project filter" }),
+      ).toBeNull(),
+    );
+
+    await waitFor(() =>
+      expect(within(activeSection).getAllByRole("article")).toHaveLength(2),
+    );
+    expect(within(activeSection).getByText("Alpha active")).toBeInTheDocument();
+    expect(within(activeSection).getByText("Gamma active")).toBeInTheDocument();
+    expect(within(activeSection).queryByText("Beta active")).toBeNull();
+
+    const filteredSettled = screen.getByRole("region", { name: "Settled" });
+    const filteredSettledIds = [
+      ...filteredSettled.querySelectorAll("[data-thread-card]"),
+    ].map((row) => row.getAttribute("data-thread-id"));
+    expect(filteredSettledIds).toEqual(
+      expect.arrayContaining(["archived-a", "archived-c"]),
+    );
+    expect(filteredSettledIds).not.toContain("archived-b");
+    expect(within(root).queryByText("Beta archived")).toBeNull();
+
+    filter = await openFilter(user);
+    await user.click(
+      within(filter).getByRole("option", { name: "All projects" }),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(within(activeSection).getAllByRole("article")).toHaveLength(3),
+    );
+    expect(within(activeSection).getByText("Beta active")).toBeInTheDocument();
+    const restoredSettled = screen.getByRole("region", { name: "Settled" });
+    await waitFor(() =>
+      expect(
+        [...restoredSettled.querySelectorAll("[data-thread-card]")].map((row) =>
+          row.getAttribute("data-thread-id"),
+        ),
+      ).toEqual(expect.arrayContaining(["archived-b"])),
+    );
+  });
+
   it("offers No Project only while that space has active threads", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();

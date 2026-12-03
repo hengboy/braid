@@ -4,8 +4,8 @@
 //! published versions, then runs the one compiled update command a client confirms by digest. Only
 //! these compiled descriptors can execute; ACP agents and the Claude SDK bridge report an
 //! unsupported state and never reach a process. A single host-wide slot serializes updates, output
-//! is bounded to a trailing window, and success is reported only after the registry re-probe shows
-//! the fetched latest version.
+//! is bounded to a trailing window, and success is reported only after a bounded installed-version
+//! probe shows the fetched latest version.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -213,10 +213,14 @@ async fn adapter_version(registry: &dyn ProviderRegistry, provider: &str) -> Opt
 
 /// Ask a compiled CLI for its installed version through the injected runner.
 ///
-/// The probe is the read-only `--version` invocation; it never runs an update command.
+/// The probe is the read-only `--version` invocation; it never runs an update command. It shares
+/// the latest-version budget so a wedged CLI cannot hang the check or hold the update slot open.
 async fn probe_cli_version(runner: &dyn UpdateCommandRunner, program: &str) -> Option<String> {
     let args = ["--version".to_owned()];
-    let outcome = runner.run(program, &args).await.ok()?;
+    let outcome = tokio::time::timeout(LOOKUP_BUDGET, runner.run(program, &args))
+        .await
+        .ok()?
+        .ok()?;
     if outcome.exit_code != 0 {
         return None;
     }
@@ -301,6 +305,15 @@ impl JobStore {
     }
 }
 
+/// Clears the host-wide update slot when the job task ends, including an unwound path.
+struct RunningGuard(Arc<AtomicBool>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Provider update checks, the compiled commands and the jobs they started.
 pub struct ProviderMaintenanceService {
     registry: Arc<dyn ProviderRegistry>,
@@ -346,12 +359,11 @@ impl ProviderMaintenanceService {
         let summaries = self.registry.refresh().await;
         let mut checks = Vec::with_capacity(summaries.len());
         for summary in summaries {
-            let installed = summary.version.clone();
             let descriptor = descriptor_for(&summary.provider_id);
             if descriptor.is_none() || summary.health.status != ProviderHealthStatus::Ready {
                 checks.push(ProviderUpdateCheck {
                     provider_id: summary.provider_id,
-                    installed_version: installed,
+                    installed_version: summary.version,
                     latest_version: None,
                     availability: UpdateAvailability::Unsupported,
                     command: None,
@@ -360,18 +372,16 @@ impl ProviderMaintenanceService {
                 continue;
             }
             let descriptor = descriptor.expect("checked above");
-            let mut installed_text = installed.clone();
-            let mut installed_version = installed.as_deref().and_then(parse_version);
-            // OpenCode's summary version is often the server URL or the CLI path rather than a
-            // version; the CLI itself is the authoritative installed version.
-            if installed_version.is_none()
-                && descriptor.provider_id == "opencode"
-                && let Some(probed) =
-                    probe_cli_version(self.runner.as_ref(), descriptor.program).await
-            {
-                installed_text = Some(probed.clone());
-                installed_version = parse_version(&probed);
-            }
+            // OpenCode's summary version is often the server URL, an IP address or the CLI path,
+            // not a version, so its CLI is always asked and the summary is never parsed.
+            let (installed_text, installed_version) = if descriptor.provider_id == "opencode" {
+                let probed = probe_cli_version(self.runner.as_ref(), descriptor.program).await;
+                let parsed = probed.as_deref().and_then(parse_version);
+                (probed, parsed)
+            } else {
+                let parsed = summary.version.as_deref().and_then(parse_version);
+                (summary.version.clone(), parsed)
+            };
             let Some(installed_version) = installed_version else {
                 checks.push(ProviderUpdateCheck {
                     provider_id: summary.provider_id,
@@ -471,6 +481,7 @@ impl ProviderMaintenanceService {
             .map(|arg| (*arg).to_owned())
             .collect();
         tokio::spawn(async move {
+            let _running = RunningGuard(running);
             let outcome = tokio::time::timeout(JOB_BOUND, runner.run(&program, &args)).await;
             let (exit_code, output_tail) = match outcome {
                 Ok(Ok(outcome)) => {
@@ -488,16 +499,14 @@ impl ProviderMaintenanceService {
             };
 
             let status = if exit_code == Some(0) {
-                // A registry refresh may still serve its throttled catalog. The adapter health
-                // probe keeps the existing verification rule, and OpenCode falls back to the CLI
-                // because its adapter detail is an attached URL or executable path, not a version.
+                // A registry refresh may still serve its throttled catalog, so verification reads
+                // the installed version fresh. OpenCode's adapter detail is an attached URL or
+                // executable path rather than a version, so its own bounded CLI probe is
+                // authoritative there; a timed-out or failed probe verifies nothing.
                 let probe = if provider == "opencode" {
-                    match adapter_version(registry.as_ref(), &provider).await {
-                        Some(version) => Some(version),
-                        None => probe_cli_version(runner.as_ref(), &program)
-                            .await
-                            .and_then(|raw| parse_version(&raw)),
-                    }
+                    probe_cli_version(runner.as_ref(), &program)
+                        .await
+                        .and_then(|raw| parse_version(&raw))
                 } else {
                     adapter_version(registry.as_ref(), &provider).await
                 };
@@ -523,7 +532,6 @@ impl ProviderMaintenanceService {
                     restart_advisory,
                 },
             );
-            running.store(false, Ordering::SeqCst);
         });
         Ok(job_id)
     }
