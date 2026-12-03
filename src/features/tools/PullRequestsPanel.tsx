@@ -43,13 +43,12 @@ export function PullRequestsPanel({
   onBack,
 }: PullRequestsPanelProps) {
   const queryClient = useQueryClient();
-  const getProjectPullRequests = http.getProjectPullRequests;
-  const available = typeof getProjectPullRequests === "function";
+  const available = typeof http.getProjectPullRequests === "function";
   const results = useQueries({
     queries: projects.map((project) => ({
       queryKey: projectPullRequestKey(hostId, project.project_id),
       queryFn: () =>
-        getProjectPullRequests?.(
+        http.getProjectPullRequests?.(
           project.project_id,
         ) as Promise<ProjectPullRequests>,
       enabled: available,

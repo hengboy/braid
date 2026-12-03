@@ -42,13 +42,12 @@ export function IssuesPanel({
   onBack,
 }: IssuesPanelProps) {
   const queryClient = useQueryClient();
-  const getProjectIssues = http.getProjectIssues;
-  const available = typeof getProjectIssues === "function";
+  const available = typeof http.getProjectIssues === "function";
   const results = useQueries({
     queries: projects.map((project) => ({
       queryKey: projectIssueKey(hostId, project.project_id),
       queryFn: () =>
-        getProjectIssues?.(project.project_id) as Promise<ProjectIssues>,
+        http.getProjectIssues?.(project.project_id) as Promise<ProjectIssues>,
       enabled: available,
     })),
   });

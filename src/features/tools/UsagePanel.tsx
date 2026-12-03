@@ -103,11 +103,10 @@ export function UsagePanel({
   onBack,
 }: UsagePanelProps) {
   const [days, setDays] = useState<number>(DEFAULT_PERIOD);
-  const getUsage = http.getUsage;
-  const available = typeof getUsage === "function";
+  const available = typeof http.getUsage === "function";
   const query = useQuery({
     queryKey: [hostId, "usage", "list", days],
-    queryFn: () => getUsage?.(days) as Promise<UsageSummary>,
+    queryFn: () => http.getUsage?.(days) as Promise<UsageSummary>,
     enabled: available,
   });
 

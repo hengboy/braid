@@ -123,12 +123,13 @@ export function useThreadSearch({
     };
 
     const timer = setTimeout(() => {
-      const search = httpRef.current.searchThreads;
-      if (!search) {
+      const searchHttp = httpRef.current;
+      if (!searchHttp.searchThreads) {
         settleLocally();
         return;
       }
-      void search(trimmed, projectRef.current, limit)
+      void searchHttp
+        .searchThreads(trimmed, projectRef.current, limit)
         .then((response) => {
           if (requestRef.current !== requestId) {
             return;
