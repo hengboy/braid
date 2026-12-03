@@ -25,6 +25,11 @@ React workbench over a loopback HTTP and WebSocket surface.
 - **Durable turns.** A turn is an at-most-once supervised actor. Text and tool output stream
   through a bounded hot buffer; committed events land in an append-only log so a reconnect replays
   exactly the gap.
+- **Session detail.** Tool calls become a categorised work log with typed evidence and bounded
+  inspectors, workspace files preview through a confined read-only route, questions answer every
+  field in order, provider-native subagents project into the parent stream behind capability-gated
+  controls, and worktree setup, context compaction, model switches and guarded forks have their own
+  timeline records.
 - **Native provider protocols.** Codex is driven as `codex app-server` over JSON-RPC, Claude Code
   as `claude -p --output-format stream-json --input-format stream-json --verbose`. No vendor SDK
   and no PTY scraping.
@@ -39,7 +44,10 @@ Braid runs the complete local loop: register a project, create a thread, submit 
 the turn stream, answer approvals, cancel or queue turns, reconnect and recover, review the
 isolated worktree, restore a checkpoint, run a Quick Action in a terminal, browse a peer's
 directories, read pull-request stacks, export redacted diagnostics and switch between federated
-hosts. The database schema stays additive, so an older build keeps reading its own rows.
+hosts. The session view adds a categorised work log, live work state, workspace-file previews,
+multi-field questions, parent-stream subagents, worktree setup, compaction and model-switch
+dividers, and a guarded conversation fork. The database schema stays additive, so an older build
+keeps reading its own rows.
 
 ## Repository layout
 
@@ -49,18 +57,18 @@ frontend stacks the same way.
 | Layer | Path | Owns |
 | --- | --- | --- |
 | L1 wire schema | `crates/braid-protocol` | `braid.v1` domain, RPC, HTTP, host and error types; the TypeScript export source |
-| L2 host core | `crates/braid-core` | SQLite schema and pools, host identity, credentials, peer registry, blob store, directory sandbox, diagnostics, turn runtime |
-| L3 adapters | `crates/braid-adapters` | Codex, Claude Code, OpenCode v2 and ACP v1 drivers, optional `claude_sdk` bridge, provider registry, tool installer |
+| L2 host core | `crates/braid-core` | SQLite schema and pools, host identity, credentials, peer registry, blob store, directory sandbox, diagnostics, tool classification, subagent projection, turn runtime |
+| L3 adapters | `crates/braid-adapters` | Codex, Claude Code, OpenCode v2 and ACP v1 drivers, optional `claude_sdk` bridge, provider registry, native subagent events and capability bits, tool installer |
 | L3b git workspace | `crates/braid-git` | isolated worktrees, checkpoints, diff, pull-request stack reads, file watching |
 | L3c terminal | `crates/braid-pty` | bounded interactive and Quick Action terminal sessions |
-| L4 server | `crates/braid-server` | `axum` router, `/ws/rpc`, `/api`, static hosting, Origin and pairing enforcement |
+| L4 server | `crates/braid-server` | `axum` router, `/ws/rpc`, `/api` including the confined workspace-file preview, static hosting, Origin and pairing enforcement |
 | L5 entry | `crates/braid-cli` | headless `serve`, `pair`, `auth` and `tools` commands, embedded web client |
 | L5b desktop shell | `src-tauri` | Tauri 2 window, embedded host, peer administration, native IPC, OS keyring credentials |
 | S1 optional sidecar | `sidecars/sdk-bridge` | Bun/TypeScript bridge over the Claude Agent SDK, only when enabled |
 | F1 bindings | `packages/protocol-ts` | generated TypeScript declarations |
-| F2 client runtime | `packages/client-runtime` | per-host state store, multi-host pool, JSON-RPC, HTTP and PTY clients, query keys |
+| F2 client runtime | `packages/client-runtime` | per-host state store with subagent projections, multi-host pool, JSON-RPC, HTTP and PTY clients, query keys |
 | F3 platform | `src/platform` | environment boundary: browser adapter, Tauri adapter, endpoint contracts |
-| F4 workbench | `src/` | React app, feature views, host switcher and approval inbox, shared components |
+| F4 workbench | `src/` | React app, feature views, session detail, host switcher and approval inbox, shared components |
 
 `braid-protocol` declares zero `braid-*` dependencies. `crates/*` must not declare `tauri`,
 `tauri-build` or `tauri-plugin-*`; the desktop shell is the only Tauri consumer.
@@ -133,13 +141,15 @@ One database holds all of it. Groups below follow the migration that creates the
 | --- | --- | --- |
 | Command and event log | `command_receipts`, `events`, `outbox_effects` | idempotency, ordered history, leased side effects |
 | Domain projections | `proj_projects`, `proj_workspaces`, `proj_threads`, `proj_turns`, `proj_approvals` | the read model every endpoint serves |
+| Subagent evidence | `proj_subagents`, `proj_subagent_items` | one run per provider-native child and its ordinal-ordered items |
 | Access | `auth_tokens` | SHA-256 digests of paired device tokens |
 | Federation | `remote_hosts` | public peer connection metadata; the device token stays in the secret backend |
 | Delivery state | `proj_pull_requests`, `checkpoints`, `attachments`, `proj_action_approvals` | PR stacks, undo points, uploads, three-way action approvals |
 
-Four additive migrations build that schema: the initial tables, persisted turn outputs, worktree
-rollback and action approvals, then peer hosts plus the thread title lock. No applied migration is
-ever edited, and every added column is nullable or defaulted.
+Six additive migrations follow the initial tables: persisted turn outputs, worktree rollback and
+action approvals, peer hosts plus the thread title lock, hidden projects and thread archives,
+subagent runs plus their items, and the nullable thread fork source. No applied migration is ever
+edited, and every added column is nullable or defaulted.
 
 WAL mode, epoch-millisecond timestamps from `braid_core::now_ms` and UUIDv7 identifiers keep
 appends sequential and comparable across tables. A read goes to the read-only pool, which fails at
@@ -180,6 +190,39 @@ model under a bounded timeout and fall back to deterministic local text, so a sl
 blocks a turn. Pull-request stacks are read through the operator's logged-in `gh` CLI and degrade
 to an empty list.
 
+### Session detail, subagents and boundaries
+
+The session view is built from additive projections rather than a second persistence path. A tool
+call keeps its provider name but gains a shared category, a bounded input preview, timestamps, an
+exit code and typed metadata; the timeline folds those rows into a collapsed work log with
+category-specific inspectors, and at most 30 entries mount behind a paged window. A changed file
+opens the review drawer on its path, while a file read loads one workspace file through
+`GET /api/workspaces/{workspace_id}/file`: the checkout is the canonical boundary, `..`, a symlink
+escape, the data directory, a non-regular file and anything above 2 MiB are refused, and the
+response is a raster image, UTF-8 text or an opaque attachment with `nosniff`, a sandboxing content
+policy and `no-store`. Active markup never renders in the host origin.
+
+Assistant Markdown keeps its inert raw-HTML rule, with one narrow exception: a line-exact
+`<details>`/`<summary>` disclosure is pre-parsed into a controlled disclosure and everything else
+stays text. Code blocks share one on-demand highlighter with copy and wrap controls, images open a
+shared lightbox, and a user message above 800 characters collapses. A structured question answers
+every field in order, and a resolved question remains as a history row.
+
+A subagent is a parent-stream projection, not a child thread: its run summary rides the parent
+snapshot, its ordered items are read through `subagent_history`, and its child approvals stay in
+the child pane. The child controls and approvals appear only when the adapter advertises the
+matching capability, so a provider without native child events shows a read-only launch and result.
+Worktree setup, context compaction and model switches are timeline records; a fork requires an
+idle shared-main thread with at least one completed turn and a fork-capable provider, copies the
+completed conversation into a new thread and refuses an active turn or an isolated worktree.
+
+The wire and storage changes stay additive: optional fields, enum fallbacks, new events and
+commands under `braid.v1`, and defaulted or nullable migration `0006` and `0007` columns and
+tables. An older host answers the file route with `404` and the client shows a preview-unavailable
+fallback; an older client ignores the new projections. Native subagent parity is proven by adapter
+fixtures, and the live CLI suites remain the optional layer that would prove provider behaviour
+against authenticated binaries.
+
 ## Communication architecture design
 
 Braid splits its surfaces by payload shape, not by convenience. Control traffic is small, ordered
@@ -188,8 +231,8 @@ them apart is what stops a 4 MiB tool output from delaying an approval decision.
 
 | Channel | Protocol | Direction | Owns |
 | --- | --- | --- | --- |
-| `/ws/rpc` | JSON-RPC 2.0 over WebSocket | bidirectional | commands, thread and host-wide subscriptions, committed and transient events |
-| `/api/*` | HTTP/JSON | request/response | identity, pairing, device administration, read projections, recent-thread reads, peer registry, directory listing, diagnostics, pull requests, commit messages, blob bytes |
+| `/ws/rpc` | JSON-RPC 2.0 over WebSocket | bidirectional | commands, thread and host-wide subscriptions, subagent and session-boundary events, committed and transient events |
+| `/api/*` | HTTP/JSON | request/response | identity, pairing, device administration, read projections, recent-thread reads, peer registry, directory listing, diagnostics, pull requests, commit messages, confined workspace-file previews, blob bytes |
 | static | HTTP | request/response | the built workbench (`dist/`) or the copy compiled into the binary |
 | Tauri IPC | `invoke` | webview → shell | endpoint, directory and editor, window control, tray badge and status menu |
 
@@ -291,8 +334,10 @@ Anything published during steps 2–5 stays queued on the receiver. Delivery the
 rules: a committed frame at or below the captured watermark is already covered by the replay, and a
 text or reasoning delta at or below the snapshot's `delta_seq` is already reflected in the
 snapshot. The reply to `thread.subscribe` carries the thread, its turns, its queued turns, the
-pending approvals, `committed_seq` and the `hot` snapshot, so a reconnecting client can rebuild the
-whole view from one ordered handshake.
+pending approvals, the bounded subagent summary list, `committed_seq` and the `hot` snapshot, so a
+reconnecting client can rebuild the whole view from one ordered handshake. Child evidence items are
+read separately through `subagent_history` with `after_sequence`, so the parent stream stays the
+only thread forwarder.
 
 When a subscriber falls further behind than the broadcast capacity, the host emits
 `thread_resync_required` and the client re-subscribes from its own last sequence rather than
@@ -315,18 +360,29 @@ on the same ordered path as commands.
 Each turn owns one long-lived child process. On Unix the child leads its own process group, so
 cancellation signals the whole tree; on every platform termination is staged as a graceful stop, a
 bounded grace period and then a force kill, so no orphan survives. Events flow adapter →
-`mpsc` (1024) → actor → database and bus; the adapter never writes state itself.
+`mpsc` (1024) → actor → database and bus; the adapter never writes state itself. A provider-native
+subagent is normalised into the same stream: the adapter reports `supports_subagent_events`,
+`supports_subagent_steer`, `supports_subagent_cancel` and `supports_child_approval` truthfully, and
+`supports_session_fork` when it can fork a provider session. OpenCode advertises all five; Codex,
+Claude Code and the SDK bridge project child events read-only; an ACP agent stays read-only. An
+unsupported control is hidden or refused rather than offered as a no-op.
 
 ### Approvals, cancellation and steering
 
 An approval is persisted before it is announced, so a client that connects later still sees it. The
 decision travels back through the same command path, is committed, and only then wakes the blocked
 turn through the in-memory router; the first decision wins and later duplicates are inert.
+A structured question answers every field in order through `ApprovalDecision.answers`, with the
+legacy single `answer` kept for a one-field payload; the pending question lives in the sticky panel
+above the composer, while the approval inbox uses the same field editor and the resolution writes a
+history activity. A child approval carries `subagent_id` and appears only in its subagent pane, so
+the parent inline approval path never mixes two runs.
 
 Cancellation and steering reuse that path. A stopping turn, a slash command and a provider switch
 can never merge into the running turn, so the dispatch policy queues them instead. Because the
 decision function is pure, two clients acting on different views of one thread converge on the same
-outcome.
+outcome. A live subagent reuses the same command path through `subagent_steer` and
+`subagent_cancel` only when the adapter advertises those capabilities.
 
 ### Versioning and failure behaviour
 
@@ -577,11 +633,20 @@ The same boundary keeps business logic out of the four desktop IPC commands.
 - Capability flags are advertised per host: `supports_remote_fs` follows the configured project
   roots, `supports_sdk_bridge` requires both the setting and an installed executable, and
   `supports_pty`, `supports_paginated_diff`, `supports_attachments`, `supports_diagnostics`,
-  `supports_pr_sync` and `supports_handoff` gate their surfaces in the workbench.
+  `supports_pr_sync` and `supports_handoff` gate their surfaces in the workbench. Provider-level
+  `supports_subagent_events`, `supports_subagent_steer`, `supports_subagent_cancel`,
+  `supports_child_approval` and `supports_session_fork` gate child controls and the fork action.
 - Peer administration and the multi-host switcher exist only in the desktop shell; a browser build
   stays on one same-origin host.
 - Pull-request stacks need an authenticated `gh` and a GitHub remote; anything else degrades to an
   empty list instead of failing the turn.
+- Workspace-file preview is read-only and confined to the recorded checkout: active markup, binary
+  bytes and files above 2 MiB never render, and an older host answers `404` instead of serving.
+- A conversation fork needs an idle shared-main thread with at least one completed turn and a
+  provider advertising `supports_session_fork`; an active turn or an isolated worktree is refused.
+- Native subagent parity is fixture-proven: the live CLI suites are optional and require
+  authenticated `codex` and `claude` binaries, so a missing CLI is a failure, never a claim of live
+  parity.
 - Provider probes have a startup budget of four seconds; a slow probe continues in the background
   and the descriptor refreshes later.
 - Crash recovery is deliberately lossy for in-flight turns: they become `interrupted` and resume

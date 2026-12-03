@@ -96,7 +96,12 @@ Downloaded bytes never render in the host origin. Attachment responses always ca
 disposition with an ASCII fallback plus an RFC 5987 UTF-8 name, `nosniff` and a sandboxing content
 policy, and an active type such as HTML, SVG, XML or JavaScript is downgraded to
 `application/octet-stream`; blobs are always served as opaque octet-stream downloads with the same
-headers.
+headers. A separate workspace-file preview route instead reads one file inside a recorded checkout:
+it canonicalizes the workspace boundary, refuses `..`, a symlink escape, the host data directory, a
+non-regular file and anything above 2 MiB, serves a raster image or UTF-8 text as a preview,
+downgrades active markup and every other byte sequence to an attachment, and always sends
+`nosniff`, a sandboxing content policy and `no-store`. Session detail and its boundaries are
+recorded in [Session detail, tool evidence and parent-stream subagent threads](2026-12-02-session-detail-and-subagent-threads.md).
 
 The adapter layer grows without changing the runtime contract. OpenCode is driven natively over its v2
 HTTP and server-sent-event surface, either attaching to an operator-provided server or owning a
@@ -105,7 +110,11 @@ Protocol v1 adapter spawns the configured command per turn and speaks only the s
 methods, so an agent that implements plain ACP needs no provider-specific code. The Claude Agent SDK
 bridge is an optional Bun sidecar that starts and stops independently of the native adapters; it is
 registered as `claude_sdk` only when the setting is enabled and the executable exists, next to the
-always-present `claude` provider. Codex and Claude Code stay registered on every host.
+always-present `claude` provider. Codex and Claude Code stay registered on every host. Every adapter
+also advertises whether it streams provider-native subagent events, whether a child can be steered,
+cancelled or raise an approval through the parent transport, and whether its provider session can
+be forked; OpenCode advertises all five, Codex, Claude Code and the SDK bridge project child events
+read-only, and ACP stays read-only.
 
 Because the OpenCode server and the SDK sidecar are shared, both run a staged silence watchdog, so a
 stalled turn fails on its own instead of costing the process that serves other conversations. A turn
@@ -168,9 +177,10 @@ host's inbox, settings, the add-host dialog or one thread, and records its resid
 [Tray-resident status menu and close-to-hide lifecycle](../feature/2026-11-30-status-bar-menu.md). A
 disabled peer, or one whose credential exchange failed, stays listed with its
 error and management actions while it is barred from becoming the active workspace. The inbox carries
-tool approvals, Quick Action approvals and auth-required threads, renders a questionnaire card for a
-user-input question and answers it with the chosen text, and the header, switcher and tray badge count
-pending tool and Quick Action approvals together. Remote directory browsing appears only when the host
+tool approvals, Quick Action approvals and auth-required threads, renders the same ordered field
+editor for a user-input question, answers every field in order through the sticky pending-question
+panel and the inbox card, and the header, switcher and tray badge count pending tool and Quick
+Action approvals together. Remote directory browsing appears only when the host
 advertises the capability, pull-request badges carry stack order, a manual refresh and only http or
 https links, timeline handoff cards name both providers and the generation origin, and the review
 drawer generates a commit message on demand. PR refresh, inline title rename, commit-message generation
@@ -178,7 +188,9 @@ and terminal opening resolve through the selected host's client and the target t
 workspace, and the Terminal tab stays gated on `supports_pty`. A host switch restarts only the project
 sidebar and the thread workspace, keyed by host and by host plus thread, so per-host drafts reset while
 an approval jump survives until its target data arrives. Terminal, attachment, diff, steering and
-reasoning surfaces continue to gate on the host and provider capability bits.
+reasoning surfaces continue to gate on the host and provider capability bits. The session-detail tool
+evidence, work log, sticky question panel, subagent child pane, worktree setup card, compaction and
+model-switch dividers and guarded fork are recorded in [Session detail, tool evidence and parent-stream subagent threads](2026-12-02-session-detail-and-subagent-threads.md).
 
 Delivery stays inside the existing architecture and gate. All wire additions are additive under
 `braid.v1`, migration `0004` only adds `remote_hosts` and `proj_threads.title_locked`, the recent-thread

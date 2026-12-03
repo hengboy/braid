@@ -70,14 +70,20 @@ URL、对等宿主侧的令牌标识与启用标志。设备令牌本身存放�
 
 下载的字节永远不会在宿主源中渲染。附件响应总是带有下载 disposition，其中包含 ASCII 回退名与 RFC 5987
 的 UTF-8 名称，并带有 `nosniff` 与沙箱内容策略，HTML、SVG、XML 或 JavaScript 这类活动类型会降级为
-`application/octet-stream`；blob 总是以同样头部的不可渲染 octet-stream 下载提供。
+`application/octet-stream`；blob 总是以同样头部的不可渲染 octet-stream 下载提供。独立的 workspace
+文件预览路由则读取记录检出目录内的单个文件：它把工作区边界规范化，拒绝 `..`、符号链接逃逸、宿主数据
+目录、非普通文件与超过 2 MiB 的内容，把光栅图片或 UTF-8 文本作为预览提供，把活动标记与其他所有字节
+序列降级为附件，并始终发送 `nosniff`、沙箱内容策略与 `no-store`。会话详情及其边界记录在
+[会话详情、工具证据与父流子代理线程](2026-12-02-session-detail-and-subagent-threads.zh.md)。
 
 适配器层在不改变运行时契约的前提下扩展。OpenCode 通过其 v2 HTTP 与 server-sent-event 接口原生驱动，
 既可挂接到运维方提供的服务端，也可自行持有回环 `opencode serve` 子进程并读取其公布的 URL 与密码。
 通用 Agent Client Protocol v1 适配器每轮启动配置的命令，且只讲标准 `session/*` 方法，因此实现朴素 ACP
 的智能体无需任何 provider 专属代码。Claude Agent SDK 桥接是一个可选的 Bun sidecar，与原生适配器彼此
 独立地启动和停止；只有当设置项启用且可执行文件存在时，它才以 `claude_sdk` 注册在始终存在的 `claude`
-provider 旁边。Codex 与 Claude Code 在每个宿主上都保持注册。
+provider 旁边。Codex 与 Claude Code 在每个宿主上都保持注册。每个适配器还会上报它是否流式转发
+provider 原生子代理事件、子级是否可以被 steer、取消或通过父传输发起审批，以及其 provider 会话是否
+可以分叉；OpenCode 上报全部五项，Codex、Claude Code 与 SDK 桥接以只读方式投影子事件，ACP 保持只读。
 
 由于 OpenCode 服务端与 SDK sidecar 是共享的，两者都运行分阶段静默看门狗，因此停滞的轮次只会让自身失败，
 而不会牺牲服务其他会话的进程。某轮的流在当前阶段预算内保持静默时，只发出属于该轮的终止失败，sidecar 还会
@@ -123,13 +129,16 @@ Web 客户端被编译进二进制。`crates/braid-cli/build.rs` 把已构建的
 打开聚合收件箱或单个宿主的收件箱、设置、添加宿主对话框或某个会话，其常驻生命周期记录在
 [常驻托盘状态菜单与关窗隐藏生命周期](../feature/2026-11-30-status-bar-menu.zh.md)。被禁用的对等宿主，
 或凭据兑换失败的对等宿主，连同其错误与管理操作一起保持列出，但不得成为活动工作区。收件箱承载工具审批、
-Quick Action 审批与等待认证的线程，对用户输入问题渲染问卷卡片并以所选文本
-作答，而页头、切换器与托盘角标把待决的工具与 Quick Action 审批合并计数。远程目录浏览只在宿主上报该
-能力时出现，pull request 徽标携带栈内顺序、手动刷新以及仅限 http 或 https 的链接，时间线交接卡片同时
-标出前后 provider 与生成来源，评审抽屉按需生成提交消息。PR 刷新、就地标题重命名、提交消息生成与终端
-打开都通过所选宿主的客户端以及目标线程自身的项目与工作区解析，终端标签页仍以 `supports_pty` 为门禁。
-切换宿主只会重启项目侧栏与线程工作区，分别以宿主和宿主加线程为键，因此逐宿主的草稿被重置，而审批跳转
-会存活到目标数据到达。终端、附件、diff、steer 与推理界面继续依据宿主与 provider 能力位决定可用性。
+Quick Action 审批与等待认证的线程，对用户输入问题渲染同一套有序字段编辑器，并通过常驻待答问题面板与
+收件箱卡片按字段顺序作答，而页头、切换器与托盘角标把待决的工具与 Quick Action 审批合并计数。远程目录
+浏览只在宿主上报该能力时出现，pull request 徽标携带栈内顺序、手动刷新以及仅限 http 或 https 的链接，
+时间线交接卡片同时标出前后 provider 与生成来源，评审抽屉按需生成提交消息。PR 刷新、就地标题重命名、
+提交消息生成与终端打开都通过所选宿主的客户端以及目标线程自身的项目与工作区解析，终端标签页仍以
+`supports_pty` 为门禁。切换宿主只会重启项目侧栏与线程工作区，分别以宿主和宿主加线程为键，因此逐宿主
+的草稿被重置，而审批跳转会存活到目标数据到达。终端、附件、diff、steer 与推理界面继续依据宿主与
+provider 能力位决定可用性。会话详情的工具证据、工作日志、常驻问题面板、子代理子面板、工作树初始化
+卡片、压缩与模型切换分隔线以及带守卫的分叉记录在
+[会话详情、工具证据与父流子代理线程](2026-12-02-session-detail-and-subagent-threads.zh.md)。
 
 交付保持在既有架构与门禁之内。所有线协议新增都在 `braid.v1` 下追加，迁移 `0004` 只增加
 `remote_hosts` 与 `proj_threads.title_locked`，最近会话路由复用既有的 `ThreadsResponse`，桌面仍只暴露
