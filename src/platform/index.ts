@@ -2,6 +2,9 @@ import type { Platform, PlatformMode } from "./types";
 import { createWebAdapter } from "./web-adapter";
 
 export type {
+  AppUpdateInfo,
+  AppUpdateProgress,
+  DesktopEnvironment,
   LocalHostEndpoint,
   Platform,
   PlatformMode,

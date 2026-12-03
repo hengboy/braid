@@ -6,14 +6,18 @@ import type {
   EventEnvelope,
   HostDescriptor,
   Project,
+  ProjectIssues,
+  ProjectPullRequests,
   ServerEvent,
   Thread,
+  ThreadSearchResponse,
   ThreadStatus,
   ThreadSubscribeResult,
   ToolCallProgress,
   Turn,
   TurnHotSnapshot,
   TurnStatus,
+  UsageSummary,
 } from "@braid/protocol-ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpClient } from "../src/http-client";
@@ -3370,5 +3374,430 @@ describe("no project registration", () => {
     expect(definition.queryKey).toEqual(["hostA", "thread", "archived"]);
     await expect(definition.queryFn()).resolves.toEqual(threads);
     expect(pathOf(archive.calls[1]?.url)).toBe("/api/archived-threads");
+  });
+});
+
+// --- Step 5 additive reads, query keys and compatibility -------------------
+
+type AdditiveHttp = {
+  searchThreads?: (
+    query: string,
+    projectIds?: string[],
+    limit?: number,
+  ) => Promise<ThreadSearchResponse>;
+  getUsage?: (days?: number) => Promise<UsageSummary>;
+  getProjectPullRequests?: (projectId: string) => Promise<ProjectPullRequests>;
+  getProjectIssues?: (projectId: string) => Promise<ProjectIssues>;
+};
+
+function additiveHttp(client: HttpClient): AdditiveHttp {
+  return client as unknown as AdditiveHttp;
+}
+
+function searchResult(
+  threadId: string,
+  projectId: string,
+  matchKind: "title" | "message",
+): ThreadSearchResponse["results"][number] {
+  return {
+    thread_id: threadId,
+    project_id: projectId,
+    title: "quasar ledger",
+    match_kind: matchKind,
+    archived_at: null,
+    updated_at: 9,
+  };
+}
+
+function usageFixture(): UsageSummary {
+  const totals = {
+    input_tokens: 10,
+    output_tokens: 5,
+    total_tokens: 15,
+    cost_usd: 0.25,
+  };
+  return {
+    days: 30,
+    totals,
+    providers: [{ key: "codex", usage: totals }],
+    models: [{ key: "codex/gpt-5", usage: totals }],
+    projects: [{ key: "p1", usage: totals }],
+  };
+}
+
+function projectPullRequestsFixture(projectId: string): ProjectPullRequests {
+  return {
+    project_id: projectId,
+    pull_requests: [
+      {
+        number: 7,
+        title: "Ledger fix",
+        state: "open",
+        head_branch: "feat/ledger",
+        base_branch: "main",
+        url: "https://example.test/pull/7",
+      },
+    ],
+    unavailable: false,
+  };
+}
+
+function projectIssuesFixture(projectId: string): ProjectIssues {
+  return {
+    project_id: projectId,
+    issues: [
+      {
+        number: 12,
+        title: "Ledger issue",
+        labels: ["bug"],
+        url: "https://example.test/issues/12",
+      },
+    ],
+    unavailable: true,
+  };
+}
+
+type QueryDefinition = {
+  queryKey: unknown[];
+  queryFn: () => Promise<unknown>;
+};
+
+function descriptorOf(
+  groupName: string,
+  method: string,
+  args: unknown[],
+): QueryDefinition {
+  const groups = clientQueries as unknown as Record<string, unknown>;
+  const group = groups[groupName] as Record<string, unknown> | undefined;
+  const factory = group?.[method];
+  if (typeof factory !== "function") {
+    throw new Error(`${groupName}.${method} query factory is missing`);
+  }
+  const value = (factory as (...values: unknown[]) => unknown)(...args);
+  const definition = value as {
+    queryKey?: unknown;
+    queryFn?: unknown;
+  };
+  if (
+    !Array.isArray(definition.queryKey) ||
+    typeof definition.queryFn !== "function"
+  ) {
+    throw new Error(`${groupName}.${method} query descriptor is missing`);
+  }
+  return {
+    queryKey: definition.queryKey,
+    queryFn: definition.queryFn as () => Promise<unknown>,
+  };
+}
+
+describe("additive client-runtime reads", () => {
+  // REQ-003/AC-004: search sends only supplied filters and encodes project ids.
+  it("http_client_search_threads_encodes_query_and_optional_filters", async () => {
+    const results = [searchResult("t1", "p1", "message")];
+    const full = captureHttp({ results });
+    const reader = additiveHttp(full.client);
+    expect(typeof reader.searchThreads, "HttpClient.searchThreads").toBe(
+      "function",
+    );
+    await expect(
+      reader.searchThreads!("  quasar ledger  ", ["p 1/x", "p2"], 20),
+    ).resolves.toEqual({ results });
+    const url = new URL(String(full.calls[0]?.url));
+    expect(url.pathname).toBe("/api/threads/search");
+    expect(full.calls[0]?.init.method).toBe("GET");
+    expect(url.searchParams.get("q")).toBe("quasar ledger");
+    expect(url.searchParams.get("project_ids")).toBe("p 1/x,p2");
+    expect(url.searchParams.get("limit")).toBe("20");
+
+    const minimal = captureHttp({ results });
+    await additiveHttp(minimal.client).searchThreads!(" q ");
+    const minimalUrl = new URL(String(minimal.calls[0]?.url));
+    expect(minimalUrl.pathname).toBe("/api/threads/search");
+    expect(Array.from(minimalUrl.searchParams.keys())).toEqual(["q"]);
+    expect(minimalUrl.searchParams.get("q")).toBe("q");
+  });
+
+  // REQ-010/AC-013: usage is one host-scoped read with an optional period.
+  it("http_client_get_usage_reads_the_usage_route", async () => {
+    const summary = usageFixture();
+    const period = captureHttp(summary);
+    const reader = additiveHttp(period.client);
+    expect(typeof reader.getUsage, "HttpClient.getUsage").toBe("function");
+    await expect(reader.getUsage!(30)).resolves.toEqual(summary);
+    const url = new URL(String(period.calls[0]?.url));
+    expect(url.pathname).toBe("/api/usage");
+    expect(url.searchParams.get("days")).toBe("30");
+    expect(headerValue(period.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+
+    const all = captureHttp(summary);
+    await additiveHttp(all.client).getUsage!();
+    const allUrl = new URL(String(all.calls[0]?.url));
+    expect(allUrl.pathname).toBe("/api/usage");
+    expect(Array.from(allUrl.searchParams.keys())).toEqual([]);
+  });
+
+  // REQ-011/REQ-012/AC-014: per-project forge reads carry the wire status.
+  it("http_client_reads_per_project_pull_requests_and_issues", async () => {
+    const projectId = "p 1/x";
+    const pullRequests = projectPullRequestsFixture(projectId);
+    const pr = captureHttp(pullRequests);
+    const prReader = additiveHttp(pr.client);
+    expect(
+      typeof prReader.getProjectPullRequests,
+      "HttpClient.getProjectPullRequests",
+    ).toBe("function");
+    await expect(prReader.getProjectPullRequests!(projectId)).resolves.toEqual(
+      pullRequests,
+    );
+    expect(pr.calls[0]?.url).toBe(
+      "https://host.example/api/projects/p%201%2Fx/pull-requests",
+    );
+    expect(pr.calls[0]?.init.method).toBe("GET");
+
+    const issues = projectIssuesFixture(projectId);
+    const issue = captureHttp(issues);
+    const issueReader = additiveHttp(issue.client);
+    expect(
+      typeof issueReader.getProjectIssues,
+      "HttpClient.getProjectIssues",
+    ).toBe("function");
+    await expect(issueReader.getProjectIssues!(projectId)).resolves.toEqual(
+      issues,
+    );
+    expect(issue.calls[0]?.url).toBe(
+      "https://host.example/api/projects/p%201%2Fx/issues",
+    );
+    expect(issue.calls[0]?.init.method).toBe("GET");
+    expect(issues.unavailable).toBe(true);
+  });
+
+  // REQ-016/AC-019: an older host's 404 is an error, never fabricated data.
+  it("http_client_additive_reads_reject_a_404_instead_of_fabricating_data", async () => {
+    const notFound = () =>
+      captureHttpStatus(404, {
+        code: "not_found",
+        message: "route missing",
+        detail: null,
+      });
+    const cases: Array<{
+      label: string;
+      call: (client: HttpClient) => Promise<unknown>;
+    }> = [
+      {
+        label: "search",
+        call: (client) => additiveHttp(client).searchThreads!("q")!,
+      },
+      {
+        label: "usage",
+        call: (client) => additiveHttp(client).getUsage!(7)!,
+      },
+      {
+        label: "project pull requests",
+        call: (client) => additiveHttp(client).getProjectPullRequests!("p1")!,
+      },
+      {
+        label: "project issues",
+        call: (client) => additiveHttp(client).getProjectIssues!("p1")!,
+      },
+    ];
+    for (const { label, call } of cases) {
+      const missing = notFound();
+      await expect(call(missing.client), label).rejects.toMatchObject({
+        status: 404,
+      });
+      expect(missing.calls, label).toHaveLength(1);
+    }
+  });
+
+  // Stable keys: [hostId, domain, ...], with query/project identity included.
+  it("additive_query_keys_are_stable_scoped_and_collision_free", async () => {
+    const searchBody = { results: [searchResult("t1", "p1", "title")] };
+    const search = captureHttp(searchBody);
+    const searchArgs = [
+      "hostA",
+      "quasar ledger",
+      ["p1", "p2"],
+      20,
+      search.client,
+    ];
+    const searchKey = descriptorOf("threadKeys", "search", searchArgs).queryKey;
+    expect(searchKey).toEqual([
+      "hostA",
+      "thread",
+      "search",
+      "quasar ledger",
+      ["p1", "p2"],
+      20,
+    ]);
+    expect(descriptorOf("threadKeys", "search", searchArgs).queryKey).toEqual(
+      searchKey,
+    );
+    expect(
+      descriptorOf("threadKeys", "search", ["hostB", ...searchArgs.slice(1)])
+        .queryKey,
+    ).not.toEqual(searchKey);
+    expect(
+      descriptorOf("threadKeys", "search", [
+        "hostA",
+        "other",
+        ...searchArgs.slice(3),
+      ]).queryKey,
+    ).not.toEqual(searchKey);
+    expect(
+      descriptorOf("threadKeys", "search", [
+        "hostA",
+        "quasar ledger",
+        ["p3"],
+        20,
+        search.client,
+      ]).queryKey,
+    ).not.toEqual(searchKey);
+    expect(
+      descriptorOf("threadKeys", "search", [
+        "hostA",
+        "quasar ledger",
+        ["p1", "p2"],
+        10,
+        search.client,
+      ]).queryKey,
+    ).not.toEqual(searchKey);
+    const searchDescriptor = descriptorOf("threadKeys", "search", searchArgs);
+    await expect(searchDescriptor.queryFn()).resolves.toEqual(searchBody);
+    expect(pathOf(search.calls[0]?.url)).toBe("/api/threads/search");
+
+    const usageSummary = usageFixture();
+    const usage = captureHttp(usageSummary);
+    const usageKey = descriptorOf("usageKeys", "list", [
+      "hostA",
+      7,
+      usage.client,
+    ]).queryKey;
+    expect(usageKey).toEqual(["hostA", "usage", "list", 7]);
+    expect(descriptorOf("usageKeys", "all", ["hostA"]).queryKey).toEqual([
+      "hostA",
+      "usage",
+    ]);
+    expect(usageKey.slice(0, 2)).toEqual(
+      descriptorOf("usageKeys", "all", ["hostA"]).queryKey,
+    );
+    expect(
+      descriptorOf("usageKeys", "list", ["hostA", 30, usage.client]).queryKey,
+    ).not.toEqual(usageKey);
+    await expect(
+      descriptorOf("usageKeys", "list", ["hostA", 7, usage.client]).queryFn(),
+    ).resolves.toEqual(usageSummary);
+    expect(pathOf(usage.calls[0]?.url)).toBe("/api/usage");
+
+    const prBody = projectPullRequestsFixture("p 1/x");
+    const pr = captureHttp(prBody);
+    const prKey = descriptorOf("projectPullRequestKeys", "list", [
+      "hostA",
+      "p 1/x",
+      pr.client,
+    ]).queryKey;
+    expect(prKey).toEqual(["hostA", "project_pull_request", "list", "p 1/x"]);
+    expect(
+      descriptorOf("projectPullRequestKeys", "all", ["hostA"]).queryKey,
+    ).toEqual(["hostA", "project_pull_request"]);
+    expect(
+      descriptorOf("projectPullRequestKeys", "all", ["hostA", "p 1/x"])
+        .queryKey,
+    ).toEqual(["hostA", "project_pull_request", "p 1/x"]);
+    expect(
+      descriptorOf("projectPullRequestKeys", "list", [
+        "hostB",
+        "p 1/x",
+        pr.client,
+      ]).queryKey,
+    ).not.toEqual(prKey);
+    expect(
+      descriptorOf("projectPullRequestKeys", "list", ["hostA", "p2", pr.client])
+        .queryKey,
+    ).not.toEqual(prKey);
+    expect(prKey).not.toEqual(
+      descriptorOf("pullRequestKeys", "list", ["hostA", "t1"]).queryKey,
+    );
+    await expect(
+      descriptorOf("projectPullRequestKeys", "list", [
+        "hostA",
+        "p 1/x",
+        pr.client,
+      ]).queryFn(),
+    ).resolves.toEqual(prBody);
+    expect(pr.calls[0]?.url).toBe(
+      "https://host.example/api/projects/p%201%2Fx/pull-requests",
+    );
+
+    const issueBody = projectIssuesFixture("p2");
+    const issues = captureHttp(issueBody);
+    const issueKey = descriptorOf("projectIssueKeys", "list", [
+      "hostA",
+      "p2",
+      issues.client,
+    ]).queryKey;
+    expect(issueKey).toEqual(["hostA", "project_issue", "list", "p2"]);
+    expect(descriptorOf("projectIssueKeys", "all", ["hostA"]).queryKey).toEqual(
+      ["hostA", "project_issue"],
+    );
+    expect(
+      descriptorOf("projectIssueKeys", "list", ["hostB", "p2", issues.client])
+        .queryKey,
+    ).not.toEqual(issueKey);
+    expect(
+      descriptorOf("projectIssueKeys", "list", ["hostA", "p3", issues.client])
+        .queryKey,
+    ).not.toEqual(issueKey);
+    expect(issueKey).not.toEqual(
+      descriptorOf("projectPullRequestKeys", "list", ["hostA", "p2"]).queryKey,
+    );
+    await expect(
+      descriptorOf("projectIssueKeys", "list", [
+        "hostA",
+        "p2",
+        issues.client,
+      ]).queryFn(),
+    ).resolves.toEqual(issueBody);
+    expect(pathOf(issues.calls[0]?.url)).toBe("/api/projects/p2/issues");
+  });
+
+  // REQ-016/AC-019: older hosts and fake clients omit every additive read.
+  it("legacy_http_surface_without_additive_reads_still_drives_existing_queries", async () => {
+    const projects = [project("p1")];
+    const legacy = {
+      listProjects: async () => projects,
+    } as unknown as HttpClient;
+    const names = Object.keys(legacy);
+    for (const name of [
+      "searchThreads",
+      "getUsage",
+      "getProjectPullRequests",
+      "getProjectIssues",
+    ]) {
+      expect(names, name).not.toContain(name);
+    }
+    // Structural client contract: all four methods are optional, so this
+    // assignment must remain valid for a legacy fake client.
+    const surface: {
+      listProjects: () => Promise<Project[]>;
+      searchThreads?: (...args: unknown[]) => Promise<unknown>;
+      getUsage?: (...args: unknown[]) => Promise<unknown>;
+      getProjectPullRequests?: (...args: unknown[]) => Promise<unknown>;
+      getProjectIssues?: (...args: unknown[]) => Promise<unknown>;
+    } = legacy as unknown as {
+      listProjects: () => Promise<Project[]>;
+      searchThreads?: (...args: unknown[]) => Promise<unknown>;
+      getUsage?: (...args: unknown[]) => Promise<unknown>;
+      getProjectPullRequests?: (...args: unknown[]) => Promise<unknown>;
+      getProjectIssues?: (...args: unknown[]) => Promise<unknown>;
+    };
+    expect(surface.searchThreads).toBeUndefined();
+    expect(surface.getUsage).toBeUndefined();
+    expect(surface.getProjectPullRequests).toBeUndefined();
+    expect(surface.getProjectIssues).toBeUndefined();
+    const definition = descriptorOf("projectKeys", "list", ["hostA", surface]);
+    await expect(definition.queryFn()).resolves.toEqual(projects);
+    expect(definition.queryKey).toEqual(["hostA", "project", "list"]);
   });
 });

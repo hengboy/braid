@@ -5,11 +5,15 @@ import type {
   FsListResponse,
   PaginatedDiffResponse,
   Project,
+  ProjectIssues,
+  ProjectPullRequests,
   PullRequestRecord,
   QuickActionsResponse,
   RemoteHostSummary,
   Thread,
+  ThreadSearchResponse,
   Turn,
+  UsageSummary,
   Workspace,
 } from "@braid/protocol-ts";
 import type { QueryKey } from "@tanstack/react-query";
@@ -105,6 +109,18 @@ export const threadKeys = {
   archived: (hostId: HostId, client?: HttpClient): QueryDescriptor<Thread[]> =>
     descriptor([hostId, "thread", "archived"], async () =>
       requireClient(client).listArchivedThreads(),
+    ),
+  /** Bounded search keyed by the trimmed query, project scope and limit. */
+  search: (
+    hostId: HostId,
+    query: string,
+    projectIds?: string[],
+    limit?: number,
+    client?: HttpClient,
+  ): QueryDescriptor<ThreadSearchResponse> =>
+    descriptor(
+      [hostId, "thread", "search", query, projectIds, limit],
+      async () => requireClient(client).searchThreads(query, projectIds, limit),
     ),
 };
 
@@ -279,6 +295,76 @@ export const pullRequestKeys = {
   ): QueryDescriptor<PullRequestRecord[]> =>
     descriptor([hostId, "pull_request", "list", threadId], async () =>
       requireClient(client).listThreadPullRequests(threadId),
+    ),
+};
+
+/** Host-wide usage totals, scoped by the selected trailing period. */
+export const usageKeys = {
+  all: (hostId: HostId, client?: HttpClient): QueryDescriptor<UsageSummary> =>
+    descriptor([hostId, "usage"], async () => requireClient(client).getUsage()),
+  list: (
+    hostId: HostId,
+    days: number,
+    client?: HttpClient,
+  ): QueryDescriptor<UsageSummary> =>
+    descriptor([hostId, "usage", "list", days], async () =>
+      requireClient(client).getUsage(days),
+    ),
+};
+
+/** Live open pull requests per project, with an optional project prefix. */
+export const projectPullRequestKeys = {
+  all: (
+    hostId: HostId,
+    projectId?: string,
+    client?: HttpClient,
+  ): QueryDescriptor<ProjectPullRequests> =>
+    descriptor(
+      projectId === undefined
+        ? [hostId, "project_pull_request"]
+        : ([hostId, "project_pull_request", projectId] as BraidQueryKey),
+      async () => {
+        if (projectId === undefined) {
+          throw new Error("per-project pull requests require a project id");
+        }
+        return requireClient(client).getProjectPullRequests(projectId);
+      },
+    ),
+  list: (
+    hostId: HostId,
+    projectId: string,
+    client?: HttpClient,
+  ): QueryDescriptor<ProjectPullRequests> =>
+    descriptor([hostId, "project_pull_request", "list", projectId], async () =>
+      requireClient(client).getProjectPullRequests(projectId),
+    ),
+};
+
+/** Live open issues per project, with an optional project prefix. */
+export const projectIssueKeys = {
+  all: (
+    hostId: HostId,
+    projectId?: string,
+    client?: HttpClient,
+  ): QueryDescriptor<ProjectIssues> =>
+    descriptor(
+      projectId === undefined
+        ? [hostId, "project_issue"]
+        : ([hostId, "project_issue", projectId] as BraidQueryKey),
+      async () => {
+        if (projectId === undefined) {
+          throw new Error("per-project issues require a project id");
+        }
+        return requireClient(client).getProjectIssues(projectId);
+      },
+    ),
+  list: (
+    hostId: HostId,
+    projectId: string,
+    client?: HttpClient,
+  ): QueryDescriptor<ProjectIssues> =>
+    descriptor([hostId, "project_issue", "list", projectId], async () =>
+      requireClient(client).getProjectIssues(projectId),
     ),
 };
 

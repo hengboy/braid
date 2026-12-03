@@ -19,7 +19,8 @@ use braid_protocol::domain::ServerEvent;
 use braid_protocol::host::{HostCapabilities, HostDescriptor};
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandStatus, EventEnvelope, GlobalSubscribeResult, HelloParams,
-    HelloResult, PongResult, ProviderRefreshResult, RpcErrorObject, RpcErrorResponse, RpcId,
+    HelloResult, PongResult, ProviderRefreshResult, ProviderUpdateCheckResult,
+    ProviderUpdateStartParams, ProviderUpdateStatusParams, RpcErrorObject, RpcErrorResponse, RpcId,
     RpcRequest, RpcSuccess, ThreadSubscribeParams, ThreadSubscribeResult,
 };
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, WS_SUBPROTOCOL};
@@ -340,6 +341,68 @@ async fn handle_request(
                 providers: state.providers.refresh().await,
             };
             send(out, success(id, json!(result))).await;
+        }
+        // Provider update maintenance also answers directly: a check can wait on the network and a
+        // job poll must never serialize behind a running turn command.
+        "provider_update_check" | "provider.update_check" => {
+            let Some(maintenance) = state.provider_maintenance.as_deref() else {
+                send(
+                    out,
+                    error_frame(id, -32601, "provider maintenance is unavailable"),
+                )
+                .await;
+                return;
+            };
+            let result = ProviderUpdateCheckResult {
+                providers: maintenance.check().await,
+            };
+            send(out, success(id, json!(result))).await;
+        }
+        "provider_update_start" | "provider.update_start" => {
+            let Some(maintenance) = state.provider_maintenance.as_deref() else {
+                send(
+                    out,
+                    error_frame(id, -32601, "provider maintenance is unavailable"),
+                )
+                .await;
+                return;
+            };
+            let Ok(params) = serde_json::from_value::<ProviderUpdateStartParams>(params) else {
+                send(
+                    out,
+                    error_frame(id, -32602, "invalid provider update parameters"),
+                )
+                .await;
+                return;
+            };
+            let result = maintenance
+                .start(&params.provider_id, &params.command_digest)
+                .await;
+            send(out, success(id, json!(result))).await;
+        }
+        "provider_update_status" | "provider.update_status" => {
+            let Some(maintenance) = state.provider_maintenance.as_deref() else {
+                send(
+                    out,
+                    error_frame(id, -32601, "provider maintenance is unavailable"),
+                )
+                .await;
+                return;
+            };
+            let Ok(params) = serde_json::from_value::<ProviderUpdateStatusParams>(params) else {
+                send(
+                    out,
+                    error_frame(id, -32602, "invalid provider update parameters"),
+                )
+                .await;
+                return;
+            };
+            match maintenance.status(&params.job_id).await {
+                Some(job) => send(out, success(id, json!(job))).await,
+                None => {
+                    send(out, error_frame(id, -32000, "unknown provider update job")).await;
+                }
+            }
         }
         _ => {
             // A retry must be recognisable as the same command, so a client-supplied id wins over
@@ -662,6 +725,7 @@ pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_remote_fs: !state.allowed_project_roots.is_empty(),
             supports_diagnostics: true,
             supports_pr_sync: true,
+            supports_issue_sync: true,
             supports_handoff: true,
         },
     }

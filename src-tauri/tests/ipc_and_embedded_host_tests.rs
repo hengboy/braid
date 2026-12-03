@@ -1325,6 +1325,7 @@ async fn embedded_host_wires_federation_sandbox_diagnostics_and_capabilities() {
         "supports_remote_fs",
         "supports_diagnostics",
         "supports_pr_sync",
+        "supports_issue_sync",
         "supports_handoff",
     ] {
         record(
@@ -2181,4 +2182,173 @@ fn tray_forwarded_actions_reveal_the_window() {
             "a natively handled action must not take the forwarded reveal path: {action:?}"
         );
     }
+}
+
+// --- Desktop updater capability and environment probe (desktop-update error boundaries). ---
+
+fn desktop_shell_source() -> String {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fs::read_to_string(manifest.join("src/lib.rs")).expect("read src-tauri/src/lib.rs")
+}
+
+fn desktop_commands_source() -> String {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fs::read_to_string(manifest.join("src/commands/mod.rs"))
+        .expect("read src-tauri/src/commands/mod.rs")
+}
+
+/// Whether any occurrence of `needle` has all `required` tokens within `radius` characters.
+fn any_window_contains(source: &str, needle: &str, radius: usize, required: &[&str]) -> bool {
+    let mut from = 0;
+    while let Some(relative) = source[from..].find(needle) {
+        let at = from + relative;
+        let start = at.saturating_sub(radius);
+        let end = (at + needle.len() + radius).min(source.len());
+        let window = &source[start..end];
+        if required.iter().all(|token| window.contains(token)) {
+            return true;
+        }
+        from = at + needle.len();
+    }
+    false
+}
+
+#[test]
+fn desktop_environment_command_reports_native_os_arch_and_shell_free_apple_silicon() {
+    let source = format!("{}\n{}", desktop_commands_source(), desktop_shell_source());
+
+    assert!(
+        any_window_contains(
+            &source,
+            "fn desktop_environment",
+            400,
+            &["#[tauri::command]"]
+        ),
+        "desktop_environment must be exposed as a Tauri command in the desktop shell source"
+    );
+    assert!(
+        source.contains("std::env::consts::OS") && source.contains("std::env::consts::ARCH"),
+        "the probe must report the process OS and architecture constants"
+    );
+    assert!(
+        source.contains("Serialize") && source.contains("apple_silicon"),
+        "the returned environment must be serializable with os, arch and apple_silicon"
+    );
+    assert!(
+        source.contains("sysctl"),
+        "on macOS the Apple-Silicon flag must come from a direct sysctl read"
+    );
+    assert!(
+        any_window_contains(&source, "apple_silicon", 600, &["macos", "false"]),
+        "non-macOS builds must report apple_silicon = false without a hardware probe"
+    );
+
+    for shell in [
+        "Command::new(\"sh\")",
+        "Command::new(\"/bin/sh\")",
+        "Command::new(\"bash\")",
+        "Command::new(\"/bin/bash\")",
+        "Command::new(\"cmd\")",
+        "Command::new(\"cmd.exe\")",
+        "\"/C\"",
+        "powershell",
+    ] {
+        assert!(
+            !source.contains(shell),
+            "the environment probe must never invoke a shell: {shell}"
+        );
+    }
+}
+
+#[test]
+fn desktop_invoke_handler_registers_desktop_environment() {
+    let lib = desktop_shell_source();
+    assert!(
+        lib.contains("commands::desktop_environment"),
+        "src-tauri/src/lib.rs invoke handler must register commands::desktop_environment"
+    );
+}
+
+#[test]
+fn desktop_shell_registers_updater_and_process_plugins() {
+    let lib = desktop_shell_source();
+    for plugin in ["tauri_plugin_updater", "tauri_plugin_process"] {
+        assert!(
+            lib.contains(plugin),
+            "src-tauri/src/lib.rs must register the {plugin} Tauri plugin"
+        );
+    }
+}
+
+#[test]
+fn desktop_capabilities_grant_updater_default_and_process_restart() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = fs::read_to_string(manifest.join("capabilities/default.json"))
+        .expect("read src-tauri/capabilities/default.json");
+    let capabilities: serde_json::Value =
+        serde_json::from_str(&raw).expect("valid capabilities/default.json JSON");
+    let permissions = capabilities["permissions"]
+        .as_array()
+        .expect("capabilities.permissions must be an array");
+    for permission in ["updater:default", "process:allow-restart"] {
+        assert!(
+            permissions
+                .iter()
+                .any(|entry| entry.as_str() == Some(permission)),
+            "capabilities/default.json must grant {permission}"
+        );
+    }
+}
+
+#[test]
+fn updater_example_config_is_release_ready_and_committed_config_stays_clean() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = fs::read_to_string(manifest.join("tauri.updater.example.json"))
+        .unwrap_or_else(|error| panic!("src-tauri/tauri.updater.example.json must exist: {error}"));
+    let example: serde_json::Value =
+        serde_json::from_str(&raw).expect("tauri.updater.example.json must be valid JSON");
+
+    let endpoints = example["plugins"]["updater"]["endpoints"]
+        .as_array()
+        .expect("plugins.updater.endpoints must be an array");
+    assert!(
+        endpoints
+            .iter()
+            .any(|url| url.as_str().is_some_and(|url| !url.trim().is_empty())),
+        "the example must declare at least one non-empty release endpoint"
+    );
+    let pubkey = example["plugins"]["updater"]["pubkey"]
+        .as_str()
+        .expect("plugins.updater.pubkey must be a string");
+    assert!(
+        !pubkey.trim().is_empty(),
+        "the example pubkey must not be empty"
+    );
+    assert_eq!(
+        example["bundle"]["createUpdaterArtifacts"],
+        serde_json::json!(true),
+        "the example must enable signed updater artifacts"
+    );
+
+    let committed_raw = fs::read_to_string(manifest.join("tauri.conf.json"))
+        .expect("read src-tauri/tauri.conf.json");
+    let committed: serde_json::Value =
+        serde_json::from_str(&committed_raw).expect("valid tauri.conf.json JSON");
+    let updater = &committed["plugins"]["updater"];
+    assert!(
+        updater
+            .get("pubkey")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty),
+        "the committed config must not carry a production updater pubkey"
+    );
+    assert!(
+        updater
+            .get("endpoints")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|urls| urls
+                .iter()
+                .all(|url| url.as_str().is_none_or(str::is_empty))),
+        "the committed config must not carry a production updater endpoint"
+    );
 }

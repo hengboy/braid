@@ -29,7 +29,7 @@
       "id": "git-worktree",
       "path": "crates/braid-git",
       "owner_role": "backend",
-      "responsibility": "Digest-identified isolated Git worktrees, temporary-index checkpoints and index-clean restores, working-tree diff and workspace file watching.",
+      "responsibility": "Digest-identified isolated Git worktrees, temporary-index checkpoints and index-clean restores, working-tree diff, bounded read-only per-project forge reads and workspace file watching.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -398,7 +398,7 @@
     {
       "id": "adapters",
       "name": "Native L3 provider adapters",
-      "aliases": ["adapters", "braid-adapters", "codex", "claude-cli", "opencode", "acp", "claude-sdk-bridge", "provider-registry", "provider-model-catalog", "tool-installer"],
+      "aliases": ["adapters", "braid-adapters", "codex", "claude-cli", "opencode", "acp", "claude-sdk-bridge", "provider-registry", "provider-model-catalog", "provider-maintenance", "tool-installer"],
       "module_root": "adapters",
       "entries": ["crates/braid-adapters/src/lib.rs"],
       "symbols": [
@@ -455,6 +455,18 @@
           "name": "ClaudeSdkBridgeAdapter",
           "kind": "struct",
           "visibility": "public"
+        },
+        {
+          "file": "crates/braid-adapters/src/maintenance.rs",
+          "name": "ProviderMaintenanceService",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-adapters/src/maintenance.rs",
+          "name": "ProviderMaintenanceService::start",
+          "kind": "method",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -469,6 +481,7 @@
         "crates/braid-adapters/src/codex/mod.rs",
         "crates/braid-adapters/src/codex/protocol.rs",
         "crates/braid-adapters/src/executable.rs",
+        "crates/braid-adapters/src/maintenance.rs",
         "crates/braid-adapters/src/opencode/adapter.rs",
         "crates/braid-adapters/src/opencode/mod.rs",
         "crates/braid-adapters/src/opencode/protocol.rs",
@@ -483,12 +496,13 @@
         "crates/braid-adapters/tests/live_cli_smoke.rs",
         "crates/braid-adapters/tests/opencode_adapter_tests.rs",
         "crates/braid-adapters/tests/process_and_watchdog_tests.rs",
+        "crates/braid-adapters/tests/provider_maintenance_tests.rs",
         "crates/braid-adapters/tests/sdk_bridge_adapter_tests.rs"
       ],
       "depends_on": ["protocol", "core-runtime"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Drives Codex app-server, Claude Code stream-json, OpenCode v2 HTTP and server-sent events, generic Agent Client Protocol v1 agents and the optional Claude Agent SDK bridge, supervises subprocesses with a staged watchdog, normalises their events for the runtime and installs digest-verified registry tools.",
+      "responsibility": "Drives Codex app-server, Claude Code stream-json, OpenCode v2 HTTP and server-sent events, generic Agent Client Protocol v1 agents and the optional Claude Agent SDK bridge, supervises subprocesses with a staged watchdog, normalises their events for the runtime, runs the compiled provider update commands with digest confirmation, one slot and post-update verification, and installs digest-verified registry tools.",
       "read_scope": [
         "crates/braid-adapters/src/acp/adapter.rs",
         "crates/braid-adapters/src/acp/mod.rs",
@@ -502,6 +516,7 @@
         "crates/braid-adapters/src/codex/protocol.rs",
         "crates/braid-adapters/src/executable.rs",
         "crates/braid-adapters/src/lib.rs",
+        "crates/braid-adapters/src/maintenance.rs",
         "crates/braid-adapters/src/opencode/adapter.rs",
         "crates/braid-adapters/src/opencode/mod.rs",
         "crates/braid-adapters/src/opencode/protocol.rs",
@@ -514,6 +529,7 @@
         "crates/braid-adapters/tests/live_cli_smoke.rs",
         "crates/braid-adapters/tests/opencode_adapter_tests.rs",
         "crates/braid-adapters/tests/process_and_watchdog_tests.rs",
+        "crates/braid-adapters/tests/provider_maintenance_tests.rs",
         "crates/braid-adapters/tests/sdk_bridge_adapter_tests.rs"
       ],
       "shared_entry": false
@@ -523,7 +539,7 @@
       "name": "Isolated worktrees, checkpoints and workspace Git services",
       "aliases": ["git-worktree", "braid-git", "worktree-isolation", "worktree-identity", "checkpoint", "checkpoints", "checkpoint-restore", "rollback", "snapshot", "diff-service", "workspace-watcher", "workspace-files-changed"],
       "module_root": "git-worktree",
-      "entries": ["crates/braid-git/src/lib.rs"],
+      "entries": ["crates/braid-git/src/lib.rs", "crates/braid-git/src/forge_read.rs"],
       "symbols": [
         {
           "file": "crates/braid-git/src/worktree.rs",
@@ -544,6 +560,12 @@
           "visibility": "public"
         },
         {
+          "file": "crates/braid-git/src/forge_read.rs",
+          "name": "GitForgeReadService",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
           "file": "crates/braid-git/src/watcher.rs",
           "name": "WorkspaceWatcher",
           "kind": "struct",
@@ -554,6 +576,7 @@
         "crates/braid-git/src/checkpoint.rs",
         "crates/braid-git/src/diff.rs",
         "crates/braid-git/src/error.rs",
+        "crates/braid-git/src/forge_read.rs",
         "crates/braid-git/src/lib.rs",
         "crates/braid-git/src/lock.rs",
         "crates/braid-git/src/watcher.rs",
@@ -562,22 +585,25 @@
       ],
       "tests": [
         "crates/braid-git/tests/diff_and_watcher_tests.rs",
+        "crates/braid-git/tests/forge_read_tests.rs",
         "crates/braid-git/tests/worktree_and_checkpoint_tests.rs"
       ],
       "depends_on": ["protocol", "core-runtime"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Creates and removes digest-identified managed worktrees, captures temporary-index checkpoints, restores the working tree through a temporary index without writing `.git/index`, computes paginated diffs and watches workspace files without writing host state into the repository.",
+      "responsibility": "Creates and removes digest-identified managed worktrees, captures temporary-index checkpoints, restores the working tree through a temporary index without writing `.git/index`, computes paginated diffs, reads open pull requests and issues read-only for one project through the bounded `gh` adapter and watches workspace files without writing host state into the repository.",
       "read_scope": [
         "crates/braid-core/src/ports.rs",
         "crates/braid-git/src/checkpoint.rs",
         "crates/braid-git/src/diff.rs",
         "crates/braid-git/src/error.rs",
+        "crates/braid-git/src/forge_read.rs",
         "crates/braid-git/src/lib.rs",
         "crates/braid-git/src/lock.rs",
         "crates/braid-git/src/watcher.rs",
         "crates/braid-git/src/worktree.rs",
         "crates/braid-git/tests/diff_and_watcher_tests.rs",
+        "crates/braid-git/tests/forge_read_tests.rs",
         "crates/braid-git/tests/worktree_and_checkpoint_tests.rs"
       ],
       "shared_entry": false
@@ -633,7 +659,7 @@
     {
       "id": "server",
       "name": "Axum control and data plane",
-      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "recent-threads-api", "archived-threads-api", "no-project-api", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe"],
+      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "recent-threads-api", "archived-threads-api", "thread-search-api", "usage-api", "forge-read-api", "no-project-api", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe", "provider-update-rpc"],
       "module_root": "server",
       "entries": ["crates/braid-server/src/lib.rs"],
       "symbols": [
@@ -672,6 +698,9 @@
         "crates/braid-server/src/api_health.rs",
         "crates/braid-server/src/api_hosts.rs",
         "crates/braid-server/src/api_projects.rs",
+        "crates/braid-server/src/api_threads.rs",
+        "crates/braid-server/src/api_usage.rs",
+        "crates/braid-server/src/api_forge.rs",
         "crates/braid-server/src/config.rs",
         "crates/braid-server/src/router.rs",
         "crates/braid-server/src/state.rs",
@@ -681,12 +710,13 @@
       "tests": [
         "crates/braid-server/tests/server_phase3_federation_fs_diagnostics_tests.rs",
         "crates/braid-server/tests/server_pty_diff_attachments_tests.rs",
+        "crates/braid-server/tests/server_sidebar_reads_tests.rs",
         "crates/braid-server/tests/server_ws_and_auth_tests.rs"
       ],
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem and diagnostics channels, answers the bounded cross-project recent-thread and archived-thread reads, ensures and reads the hidden No Project space, runs host-wide subscriptions, lists every retained workspace terminal session, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
+      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem and diagnostics channels, answers the bounded cross-project recent-thread, archived-thread, thread-search, usage, per-project pull-request and per-project issue reads, ensures and reads the hidden No Project space, serves provider update checks, starts and status off the runtime command path, runs host-wide subscriptions, lists every retained workspace terminal session, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
       "read_scope": [
         "crates/braid-server/src/api_attachments.rs",
         "crates/braid-server/src/api_auth.rs",
@@ -697,6 +727,9 @@
         "crates/braid-server/src/api_health.rs",
         "crates/braid-server/src/api_hosts.rs",
         "crates/braid-server/src/api_projects.rs",
+        "crates/braid-server/src/api_threads.rs",
+        "crates/braid-server/src/api_usage.rs",
+        "crates/braid-server/src/api_forge.rs",
         "crates/braid-server/src/config.rs",
         "crates/braid-server/src/lib.rs",
         "crates/braid-server/src/router.rs",
@@ -705,6 +738,7 @@
         "crates/braid-server/src/ws_rpc.rs",
         "crates/braid-server/tests/server_phase3_federation_fs_diagnostics_tests.rs",
         "crates/braid-server/tests/server_pty_diff_attachments_tests.rs",
+        "crates/braid-server/tests/server_sidebar_reads_tests.rs",
         "crates/braid-server/tests/server_ws_and_auth_tests.rs"
       ],
       "shared_entry": false
@@ -759,7 +793,7 @@
     {
       "id": "desktop-shell",
       "name": "Tauri desktop shell with embedded host",
-      "aliases": ["desktop-shell", "tauri", "braid-desktop", "embedded-host", "native-ipc", "tray-status-menu", "close-to-hide", "reveal-in-file-manager"],
+      "aliases": ["desktop-shell", "tauri", "braid-desktop", "embedded-host", "native-ipc", "tray-status-menu", "close-to-hide", "reveal-in-file-manager", "desktop-updater", "desktop-environment"],
       "module_root": "desktop-shell",
       "entries": ["src-tauri/src/lib.rs"],
       "symbols": [
@@ -810,6 +844,12 @@
           "name": "reveal_in_file_manager",
           "kind": "function",
           "visibility": "public"
+        },
+        {
+          "file": "src-tauri/src/commands/mod.rs",
+          "name": "desktop_environment",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -820,13 +860,14 @@
         "src-tauri/src/main.rs",
         "src-tauri/src/secret.rs",
         "src-tauri/src/tray.rs",
-        "src-tauri/tauri.conf.json"
+        "src-tauri/tauri.conf.json",
+        "src-tauri/tauri.updater.example.json"
       ],
       "tests": ["src-tauri/tests/ipc_and_embedded_host_tests.rs"],
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal", "server"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, owns the registry that administers federated peers, mirrors aggregated approvals onto the tray badge, renders the tray status menu from a bounded credential-free model, hides the window instead of exiting, restores and focuses it on Open Braid, Dock reopen or app reopen, bridges workspace file changes to bound threads, guards quit while a turn or terminal is live, reveals verified paths through the native file manager, loads the built workbench and exposes only native window, dialog, reveal and tray commands.",
+      "responsibility": "Runs the embedded host on a loopback port, holds its in-memory token, owns the registry that administers federated peers, mirrors aggregated approvals onto the tray badge, renders the tray status menu from a bounded credential-free model, hides the window instead of exiting, restores and focuses it on Open Braid, Dock reopen or app reopen, bridges workspace file changes to bound threads, guards quit while a turn or terminal is live, reveals verified paths through the native file manager, registers the signed updater and process-relaunch plugins, reports the desktop OS, architecture and Apple-Silicon hardware flag, loads the built workbench and exposes only native window, dialog, reveal, environment and tray commands.",
       "read_scope": [
         "src-tauri/build.rs",
         "src-tauri/capabilities/default.json",
@@ -837,14 +878,15 @@
         "src-tauri/src/secret.rs",
         "src-tauri/src/tray.rs",
         "src-tauri/tests/ipc_and_embedded_host_tests.rs",
-        "src-tauri/tauri.conf.json"
+        "src-tauri/tauri.conf.json",
+        "src-tauri/tauri.updater.example.json"
       ],
       "shared_entry": false
     },
     {
       "id": "client-runtime",
       "name": "Frontend host state and transports",
-      "aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "archived-threads", "no-project-space", "pty-client", "host-manager", "global-approvals"],
+      "aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "archived-threads", "thread-search", "usage-read", "forge-reads", "no-project-space", "pty-client", "host-manager", "global-approvals"],
       "module_root": "client-runtime",
       "entries": ["packages/client-runtime/src/index.ts"],
       "symbols": [
@@ -907,6 +949,30 @@
           "name": "HttpClient::ensureNoProject",
           "kind": "method",
           "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::searchThreads",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::getUsage",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::getProjectPullRequests",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::getProjectIssues",
+          "kind": "method",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -919,12 +985,13 @@
       ],
       "tests": [
         "packages/client-runtime/tests/host-manager.test.ts",
-        "packages/client-runtime/tests/runtime.test.ts"
+        "packages/client-runtime/tests/runtime.test.ts",
+        "packages/client-runtime/tests/sidebar-reads.test.ts"
       ],
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment and checkpoint events, reads recent threads, archived threads and the hidden No Project space across projects, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
+      "responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment and checkpoint events, reads recent threads, archived threads, the hidden No Project space, bounded thread search, usage summaries and per-project pull requests and issues across projects, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
       "read_scope": [
         "packages/client-runtime/src/host-manager.ts",
         "packages/client-runtime/src/http-client.ts",
@@ -934,7 +1001,8 @@
         "packages/client-runtime/src/rpc-client.ts",
         "packages/client-runtime/src/store.ts",
         "packages/client-runtime/tests/host-manager.test.ts",
-        "packages/client-runtime/tests/runtime.test.ts"
+        "packages/client-runtime/tests/runtime.test.ts",
+        "packages/client-runtime/tests/sidebar-reads.test.ts"
       ],
       "shared_entry": false
     },
@@ -1046,6 +1114,72 @@
           "name": "ProjectActionsMenu",
           "kind": "function",
           "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/thread-sections.ts",
+          "name": "classifyThread",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/thread-sections.ts",
+          "name": "buildInboxSections",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/app/navigation-history.ts",
+          "name": "recordSelection",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/app/undo.ts",
+          "name": "reduceUndoNotice",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/tools/UsagePanel.tsx",
+          "name": "UsagePanel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/tools/PullRequestsPanel.tsx",
+          "name": "PullRequestsPanel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/tools/IssuesPanel.tsx",
+          "name": "IssuesPanel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/host-status/useUpdateCenter.ts",
+          "name": "useUpdateCenter",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/host-status/UpdateEverythingDialog.tsx",
+          "name": "UpdateEverythingDialog",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/host-status/SidebarArchitectureWarning.tsx",
+          "name": "SidebarArchitectureWarning",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/hosts/ProviderSettingsPanel.tsx",
+          "name": "ProviderSettingsPanel",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -1056,6 +1190,8 @@
         "src/app/App.tsx",
         "src/app/providers.tsx",
         "src/app/tray-menu.ts",
+        "src/app/navigation-history.ts",
+        "src/app/undo.ts",
         "src/components/agentic/attachment-chip.tsx",
         "src/components/agentic/agent-logo.tsx",
         "src/components/agentic/markdown-text.tsx",
@@ -1085,6 +1221,18 @@
         "src/features/thread/ThreadWorkspace.tsx",
         "src/features/thread/VirtualTimeline.tsx",
         "src/features/thread/index.ts",
+        "src/features/thread/thread-drag.ts",
+        "src/features/thread/thread-sections.ts",
+        "src/features/tools/IssuesPanel.tsx",
+        "src/features/tools/PullRequestsPanel.tsx",
+        "src/features/tools/UsagePanel.tsx",
+        "src/features/tools/index.ts",
+        "src/features/host-status/SidebarArchitectureWarning.tsx",
+        "src/features/host-status/SidebarProviderUpdatePill.tsx",
+        "src/features/host-status/SidebarUpdatePill.tsx",
+        "src/features/host-status/UpdateEverythingDialog.tsx",
+        "src/features/host-status/useUpdateCenter.ts",
+        "src/features/hosts/ProviderSettingsPanel.tsx",
         "src/platform/index.ts",
         "src/platform/tauri-adapter.ts",
         "src/platform/types.ts",
@@ -1094,23 +1242,35 @@
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
         "src/__tests__/multi-host-and-phase3.test.tsx",
+        "src/__tests__/navigation-history.test.ts",
         "src/__tests__/review-and-queue.test.tsx",
-        "src/__tests__/tray-menu.test.ts"
+        "src/__tests__/sidebar-inbox.test.tsx",
+        "src/__tests__/sidebar-tools.test.tsx",
+        "src/__tests__/thread-sections.test.ts",
+        "src/__tests__/tray-menu.test.ts",
+        "src/__tests__/undo.test.ts"
       ],
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders projects, threads, the virtualized timeline, the queue bar, the multi-host switcher with remote-host administration, approval inbox with questionnaire cards and settings dialog, remote directory browsing, pull-request badges and handoff cards, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and a collapsible Archived group, inline agent brand marks, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders projects, thread inbox and folder sidebar with durable arrangement, bounded navigation history, search and filter, row selection and drag, composer thread references, transient undo, the virtualized timeline, the queue bar, the multi-host switcher with remote-host administration, approval inbox with questionnaire cards and settings dialog, remote directory browsing, pull-request badges and handoff cards, Usage, Pull requests and Issues tool pages, provider and desktop update surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and a collapsible Archived group, inline agent brand marks, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
         "src/__tests__/multi-host-and-phase3.test.tsx",
+        "src/__tests__/navigation-history.test.ts",
         "src/__tests__/review-and-queue.test.tsx",
         "src/__tests__/setup.ts",
+        "src/__tests__/sidebar-inbox.test.tsx",
+        "src/__tests__/sidebar-tools.test.tsx",
+        "src/__tests__/thread-sections.test.ts",
         "src/__tests__/tray-menu.test.ts",
+        "src/__tests__/undo.test.ts",
         "src/app/App.tsx",
         "src/app/providers.tsx",
         "src/app/tray-menu.ts",
+        "src/app/navigation-history.ts",
+        "src/app/undo.ts",
         "src/components/agentic/attachment-chip.tsx",
         "src/components/agentic/agent-logo.tsx",
         "src/components/agentic/markdown-text.tsx",
@@ -1140,6 +1300,18 @@
         "src/features/thread/ThreadWorkspace.tsx",
         "src/features/thread/VirtualTimeline.tsx",
         "src/features/thread/index.ts",
+        "src/features/thread/thread-drag.ts",
+        "src/features/thread/thread-sections.ts",
+        "src/features/tools/IssuesPanel.tsx",
+        "src/features/tools/PullRequestsPanel.tsx",
+        "src/features/tools/UsagePanel.tsx",
+        "src/features/tools/index.ts",
+        "src/features/host-status/SidebarArchitectureWarning.tsx",
+        "src/features/host-status/SidebarProviderUpdatePill.tsx",
+        "src/features/host-status/SidebarUpdatePill.tsx",
+        "src/features/host-status/UpdateEverythingDialog.tsx",
+        "src/features/host-status/useUpdateCenter.ts",
+        "src/features/hosts/ProviderSettingsPanel.tsx",
         "src/main.tsx",
         "src/platform/index.ts",
         "src/platform/tauri-adapter.ts",
@@ -1235,6 +1407,253 @@
         "scripts/verify-arch-boundaries.sh",
         "scripts/verify-protocol-ts.sh",
         "scripts/verify.js"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "sidebar-inbox",
+      "name": "Thread inbox, arrangement and navigation",
+      "aliases": ["sidebar-inbox", "thread-inbox", "thread-sections", "folder-view", "thread-pin", "thread-snooze", "settled-pagination", "thread-drag", "composer-thread-reference", "navigation-history", "arrangement-undo"],
+      "module_root": "workbench-ui",
+      "entries": ["src/features/thread/thread-sections.ts"],
+      "symbols": [
+        {
+          "file": "src/features/thread/thread-sections.ts",
+          "name": "classifyThread",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/thread-sections.ts",
+          "name": "buildInboxSections",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/thread-sections.ts",
+          "name": "statusDot",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/ThreadRow.tsx",
+          "name": "ThreadRow",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/ThreadListColumn.tsx",
+          "name": "ThreadListColumn",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/app/navigation-history.ts",
+          "name": "recordSelection",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/app/undo.ts",
+          "name": "reduceUndoNotice",
+          "kind": "function",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "src/app/App.tsx",
+        "src/app/navigation-history.ts",
+        "src/app/undo.ts",
+        "src/features/projects/ProjectSidebar.tsx",
+        "src/features/projects/SidebarFooter.tsx",
+        "src/features/projects/SidebarNewThreadMenu.tsx",
+        "src/features/projects/SidebarProjectFilter.tsx",
+        "src/features/projects/SidebarViewMenu.tsx",
+        "src/features/thread/Composer.tsx",
+        "src/features/thread/SnoozeDialog.tsx",
+        "src/features/thread/ThreadActionsMenu.tsx",
+        "src/features/thread/ThreadContextMenu.tsx",
+        "src/features/thread/ThreadListColumn.tsx",
+        "src/features/thread/ThreadRow.tsx",
+        "src/features/thread/ThreadSearchResults.tsx",
+        "src/features/thread/index.ts",
+        "src/features/thread/thread-drag.ts",
+        "src/features/thread/thread-sections.ts",
+        "src/features/thread/useThreadSearch.ts"
+      ],
+      "tests": [
+        "src/__tests__/navigation-history.test.ts",
+        "src/__tests__/sidebar-inbox.test.tsx",
+        "src/__tests__/thread-sections.test.ts",
+        "src/__tests__/undo.test.ts"
+      ],
+      "depends_on": ["protocol", "client-runtime"],
+      "relations": [],
+      "owner_role": "frontend",
+      "responsibility": "Classifies every thread into one Pinned/Active/Working/Snoozed/Settled section with the documented precedence, renders inbox and folder arrangements with No Project visibility and Settled pagination, persists sidebar mode and Working shelf, searches titles and turn text through the bounded read, records a 50-entry navigation history, and offers selection, drag, context menus, composer thread references and transient arrangement undo.",
+      "read_scope": [
+        "src/__tests__/navigation-history.test.ts",
+        "src/__tests__/sidebar-inbox.test.tsx",
+        "src/__tests__/thread-sections.test.ts",
+        "src/__tests__/undo.test.ts",
+        "src/app/App.tsx",
+        "src/app/navigation-history.ts",
+        "src/app/undo.ts",
+        "src/features/projects/ProjectSidebar.tsx",
+        "src/features/projects/SidebarFooter.tsx",
+        "src/features/projects/SidebarNewThreadMenu.tsx",
+        "src/features/projects/SidebarProjectFilter.tsx",
+        "src/features/projects/SidebarViewMenu.tsx",
+        "src/features/thread/Composer.tsx",
+        "src/features/thread/SnoozeDialog.tsx",
+        "src/features/thread/ThreadActionsMenu.tsx",
+        "src/features/thread/ThreadContextMenu.tsx",
+        "src/features/thread/ThreadListColumn.tsx",
+        "src/features/thread/ThreadRow.tsx",
+        "src/features/thread/ThreadSearchResults.tsx",
+        "src/features/thread/index.ts",
+        "src/features/thread/thread-drag.ts",
+        "src/features/thread/thread-sections.ts",
+        "src/features/thread/useThreadSearch.ts"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "sidebar-tools",
+      "name": "Usage, pull request and issue tool pages",
+      "aliases": ["sidebar-tools", "usage-panel", "pull-requests-panel", "issues-panel", "tool-pages", "forge-page", "usage-summary"],
+      "module_root": "workbench-ui",
+      "entries": ["src/features/tools/index.ts"],
+      "symbols": [
+        {
+          "file": "src/features/tools/UsagePanel.tsx",
+          "name": "UsagePanel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/tools/PullRequestsPanel.tsx",
+          "name": "PullRequestsPanel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/tools/IssuesPanel.tsx",
+          "name": "IssuesPanel",
+          "kind": "function",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "packages/client-runtime/src/http-client.ts",
+        "packages/client-runtime/src/queries.ts",
+        "src/app/App.tsx",
+        "src/features/projects/SidebarFooter.tsx",
+        "src/features/tools/IssuesPanel.tsx",
+        "src/features/tools/PullRequestsPanel.tsx",
+        "src/features/tools/UsagePanel.tsx",
+        "src/features/tools/index.ts"
+      ],
+      "tests": ["packages/client-runtime/tests/sidebar-reads.test.ts", "src/__tests__/sidebar-tools.test.tsx"],
+      "depends_on": ["protocol", "client-runtime"],
+      "relations": [],
+      "owner_role": "frontend",
+      "responsibility": "Renders the footer-opened Usage, Pull requests and Issues pages into the workspace pane, resolves Usage project labels and the No Project label over a bounded trailing period, gates forge pages on the advertised capability bits, offers per-project unavailable states and external links, and restores the review drawer on Back.",
+      "read_scope": [
+        "packages/client-runtime/src/http-client.ts",
+        "packages/client-runtime/src/queries.ts",
+        "packages/client-runtime/tests/sidebar-reads.test.ts",
+        "src/__tests__/sidebar-tools.test.tsx",
+        "src/app/App.tsx",
+        "src/features/projects/SidebarFooter.tsx",
+        "src/features/tools/IssuesPanel.tsx",
+        "src/features/tools/PullRequestsPanel.tsx",
+        "src/features/tools/UsagePanel.tsx",
+        "src/features/tools/index.ts"
+      ],
+      "shared_entry": false
+    },
+    {
+      "id": "update-surfaces",
+      "name": "Provider maintenance and signed desktop updates",
+      "aliases": ["update-surfaces", "provider-update", "desktop-update", "app-update", "update-everything", "architecture-warning", "provider-settings"],
+      "module_root": "workbench-ui",
+      "entries": ["src/features/host-status/useUpdateCenter.ts"],
+      "symbols": [
+        {
+          "file": "src/features/host-status/useUpdateCenter.ts",
+          "name": "useUpdateCenter",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/host-status/SidebarProviderUpdatePill.tsx",
+          "name": "SidebarProviderUpdatePill",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/host-status/SidebarUpdatePill.tsx",
+          "name": "SidebarUpdatePill",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/host-status/SidebarArchitectureWarning.tsx",
+          "name": "SidebarArchitectureWarning",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/host-status/UpdateEverythingDialog.tsx",
+          "name": "UpdateEverythingDialog",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/hosts/ProviderSettingsPanel.tsx",
+          "name": "ProviderSettingsPanel",
+          "kind": "function",
+          "visibility": "public"
+        }
+      ],
+      "related_files": [
+        "crates/braid-adapters/src/maintenance.rs",
+        "crates/braid-server/src/ws_rpc.rs",
+        "src-tauri/src/commands/mod.rs",
+        "src-tauri/tauri.updater.example.json",
+        "src/features/host-status/SidebarArchitectureWarning.tsx",
+        "src/features/host-status/SidebarProviderUpdatePill.tsx",
+        "src/features/host-status/SidebarUpdatePill.tsx",
+        "src/features/host-status/UpdateEverythingDialog.tsx",
+        "src/features/host-status/useUpdateCenter.ts",
+        "src/features/hosts/ProviderSettingsPanel.tsx",
+        "src/platform/tauri-adapter.ts",
+        "src/platform/types.ts",
+        "src/platform/web-adapter.ts"
+      ],
+      "tests": ["crates/braid-adapters/tests/provider_maintenance_tests.rs", "src-tauri/tests/ipc_and_embedded_host_tests.rs", "src/__tests__/sidebar-tools.test.tsx"],
+      "depends_on": ["protocol", "core-runtime", "adapters", "desktop-shell"],
+      "relations": [],
+      "owner_role": "frontend",
+      "responsibility": "Checks and starts the compiled provider commands behind exact-command digest confirmation, polls one bounded host-wide job and renders its output and unsupported states, checks and installs the signed desktop update with progress and relaunch, warns about an emulated architecture, and keeps every browser build free of desktop update controls.",
+      "read_scope": [
+        "crates/braid-adapters/src/maintenance.rs",
+        "crates/braid-adapters/tests/provider_maintenance_tests.rs",
+        "crates/braid-server/src/ws_rpc.rs",
+        "src-tauri/src/commands/mod.rs",
+        "src-tauri/tauri.updater.example.json",
+        "src-tauri/tests/ipc_and_embedded_host_tests.rs",
+        "src/__tests__/sidebar-tools.test.tsx",
+        "src/features/host-status/SidebarArchitectureWarning.tsx",
+        "src/features/host-status/SidebarProviderUpdatePill.tsx",
+        "src/features/host-status/SidebarUpdatePill.tsx",
+        "src/features/host-status/UpdateEverythingDialog.tsx",
+        "src/features/host-status/useUpdateCenter.ts",
+        "src/features/hosts/ProviderSettingsPanel.tsx",
+        "src/platform/tauri-adapter.ts",
+        "src/platform/types.ts",
+        "src/platform/web-adapter.ts"
       ],
       "shared_entry": false
     },

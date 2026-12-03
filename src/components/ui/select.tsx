@@ -50,7 +50,7 @@ function optionFrom(child: ReactNode): SelectOption | null {
     value?: string;
     children?: ReactNode;
   }>(child);
-  if (!element || element.type !== "option") {
+  if (element?.type !== "option") {
     return null;
   }
   return {
@@ -71,7 +71,7 @@ function entriesFromChildren(children: ReactNode): SelectEntry[] {
       label?: ReactNode;
       children?: ReactNode;
     }>(child);
-    if (!group || group.type !== "optgroup") {
+    if (group?.type !== "optgroup") {
       return;
     }
     const options: SelectOption[] = [];

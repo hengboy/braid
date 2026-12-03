@@ -31,20 +31,25 @@ import type {
   PairRequest,
   PairResponse,
   Project,
+  ProjectIssues,
+  ProjectPullRequests,
   ProviderSummary,
   PtySessionInfo,
   PullRequestRecord,
   QuickActionsResponse,
   Thread,
+  ThreadSearchResponse,
+  ThreadSearchResult,
   ThreadSubscribeResult,
   Turn,
   TurnHotSnapshot,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
+  UsageSummary,
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { PanelLeft, Plus, Settings } from "lucide-react";
+import { PanelLeft, Plus, Search, X } from "lucide-react";
 import {
   useEffect,
   useMemo,
@@ -53,10 +58,15 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { Group, Panel, Separator } from "react-resizable-panels";
+import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
+import { Input } from "../components/ui/input";
 import { HostHeader } from "../features/host-status/HostHeader";
+import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
+import { SidebarUpdatePill } from "../features/host-status/SidebarUpdatePill";
+import { UpdateEverythingDialog } from "../features/host-status/UpdateEverythingDialog";
+import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
 import {
   GlobalApprovalInbox,
   type HostActionApprovalItem,
@@ -72,9 +82,21 @@ import {
 import { PairDialog } from "../features/pairing/PairDialog";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
+
+const ATTENTION_STATUSES = new Set(["waiting_approval"]);
+
+import {
+  SidebarFooter,
+  type SidebarTool,
+} from "../features/projects/SidebarFooter";
+import { SidebarNewThreadMenu } from "../features/projects/SidebarNewThreadMenu";
+import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
+import { SidebarViewMenu } from "../features/projects/SidebarViewMenu";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
+import { useThreadSearch } from "../features/thread/useThreadSearch";
+import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import type {
   TrayAction,
   TrayHostEntry,
@@ -83,11 +105,28 @@ import type {
 } from "../platform";
 import { getPlatform, platformMode } from "../platform";
 import {
+  emptyNavigationHistory,
+  goBack,
+  goForward,
+  goHome,
+  type HistoryEntry,
+  type HistoryEntryExists,
+  type NavigationHistory,
+  navigationAvailability,
+  recordSelection,
+} from "./navigation-history";
+import {
   buildTrayMenuModel,
   MAX_TRAY_THREADS,
   planTrayAction,
   trayMenuSignature,
 } from "./tray-menu";
+import {
+  type ArrangementMethod,
+  reduceUndoNotice,
+  type UndoNotice,
+  undoCommands,
+} from "./undo";
 
 export type AppHttp = {
   health: () => Promise<HealthResponse>;
@@ -107,6 +146,18 @@ export type AppHttp = {
   listArchivedThreads?: () => Promise<Thread[]>;
   /** Most recent threads across every project of this host, newest first. */
   listRecentThreads?: (limit?: number) => Promise<Thread[]>;
+  /** Bounded title and message search across every project of this host. */
+  searchThreads?: (
+    query: string,
+    projectIds?: string[],
+    limit?: number,
+  ) => Promise<ThreadSearchResponse>;
+  /** Aggregated token and cost usage over the host's optional trailing period. */
+  getUsage?: (days?: number) => Promise<UsageSummary>;
+  /** Live open pull requests of one project, or its unavailable state. */
+  getProjectPullRequests?: (projectId: string) => Promise<ProjectPullRequests>;
+  /** Live open issues of one project, or its unavailable state. */
+  getProjectIssues?: (projectId: string) => Promise<ProjectIssues>;
   listTurns: (threadId: string) => Promise<Turn[]>;
   getBlob: (sha256: string) => Promise<Blob>;
   pair: (request: PairRequest) => Promise<PairResponse>;
@@ -336,6 +387,11 @@ function describeError(error: unknown): string {
     : String(error);
 }
 
+/** `runCommand` returns this marker when the host rejected the command. */
+function commandRejected(result: unknown): boolean {
+  return asRecord(result)?.ok === false;
+}
+
 /** Recognizes a subscribe response so a client may hand back the snapshot. */
 function isThreadSubscribeResult(
   value: unknown,
@@ -395,12 +451,78 @@ export function App({ client, manager }: AppProps) {
   const host: HostState | undefined = state.hosts[client.hostId];
   const descriptor: HostDescriptor | undefined = host?.descriptor;
   const projects = host?.projects ?? [];
-  // An archived row never reaches the visible groups or the selection fallback.
+  // An archived row never reaches the visible groups or the implicit selection
+  // fallback, but an explicit selection may still name one: opening a settled
+  // thread from the archived group shows it read-only without unarchiving it.
   const threads = (host?.threads ?? []).filter(
     (thread) => thread.archived_at === null || thread.archived_at === undefined,
   );
+  /** Chosen project ids; an empty list keeps every project in view. */
+  const [filterProjectIds, setFilterProjectIds] = useState<string[]>([]);
+  const archivedRows = useMemo(
+    () => Object.values(host?.archivedThreads ?? {}),
+    [host?.archivedThreads],
+  );
+  // Every known row, archived included, so an explicit selection resolves to
+  // the same workspace identity the row reports.
+  const knownThreadRows = useMemo(
+    () => [...threads, ...archivedRows],
+    [threads, archivedRows],
+  );
+  // A host switch names different project ids, so the previous host's filter
+  // would hide every row; the filter starts clear on each host.
+  useEffect(() => {
+    setFilterProjectIds([]);
+  }, [client.hostId]);
+  const search = useThreadSearch({
+    http: client.http,
+    loadedThreads: knownThreadRows,
+    projectIds: filterProjectIds.length > 0 ? filterProjectIds : undefined,
+  });
+  // The filter narrows only what the sidebar renders; the workspace keeps its
+  // complete project projection so selection and review are unaffected.
+  const sidebarThreadsByProject = useMemo(() => {
+    const allowed =
+      filterProjectIds.length > 0 ? new Set(filterProjectIds) : null;
+    const grouped: Record<string, Thread[]> = {};
+    for (const thread of threads) {
+      if (allowed && !allowed.has(thread.project_id)) {
+        continue;
+      }
+      const rows = grouped[thread.project_id] ?? [];
+      rows.push(thread);
+      grouped[thread.project_id] = rows;
+    }
+    return grouped;
+  }, [filterProjectIds, threads]);
+  const openSearchResult = (result: ThreadSearchResult) => {
+    selectThread(result.thread_id, result.project_id);
+  };
+  const sidebarProjects = useMemo(
+    () =>
+      filterProjectIds.length > 0
+        ? projects.filter((project) =>
+            filterProjectIds.includes(project.project_id),
+          )
+        : projects,
+    [filterProjectIds, projects],
+  );
+  const noProjectVisible =
+    filterProjectIds.length === 0 || filterProjectIds.includes(NO_PROJECT_ID);
+  const searchList = search.active
+    ? {
+        results: search.results,
+        highlightedIndex: search.highlightedIndex,
+        onSelect: openSearchResult,
+        onHighlight: search.setHighlightedIndex,
+      }
+    : null;
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
+  const sidebarPreferences = preferences.sidebar ?? {
+    mode: "inbox" as const,
+    workingShelf: true,
+  };
 
   // The multi-host manager owns its rows outside the single-client store, so a
   // version counter re-reads them whenever the manager reports a change.
@@ -457,6 +579,15 @@ export function App({ client, manager }: AppProps) {
   const [explicitProjectId, setExplicitProjectId] = useState<string | null>(
     null,
   );
+  /** The Braid mark selected the empty thread workspace, hiding any thread. */
+  const [atHome, setAtHome] = useState(false);
+  const [history, setHistory] = useState<NavigationHistory>(
+    emptyNavigationHistory,
+  );
+  /** Thread a history navigation just selected, so it is not recorded again. */
+  const historyAppliedThread = useRef<string | null>(null);
+  /** Sidebar panel handle, so a double-click can restore the default width. */
+  const sidebarPanelRef = usePanelRef();
   const [paired, setPaired] = useState(false);
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
@@ -477,9 +608,42 @@ export function App({ client, manager }: AppProps) {
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<
     Record<string, boolean>
   >({});
+  /** Tool page currently replacing the thread workspace, if any. */
+  const [toolPage, setToolPage] = useState<SidebarTool | null>(null);
+  /** The latest accepted arrangement, still reversible until it expires. */
+  const [undoNotice, setUndoNotice] = useState<UndoNotice | null>(null);
   // The header capsule and the panel beneath it; a pointer press outside one
   // of them dismisses the popover.
   const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
+
+  // A tool page and its transient notice belong to the host that opened them.
+  useEffect(() => {
+    setToolPage(null);
+    setUndoNotice(null);
+  }, [client.hostId]);
+
+  // A tool page owns the single workspace Back control, so the thread-history
+  // arrows in the brand row step aside while it is open. Alt+Arrow shortcuts
+  // still drive the same bounded history, and the arrows return on Back.
+  useEffect(() => {
+    const container = hostSwitcherRef.current;
+    if (!container) {
+      return;
+    }
+    const controls = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label="Back"], button[aria-label="Forward"]',
+      ),
+    );
+    for (const control of controls) {
+      control.hidden = toolPage !== null;
+    }
+    return () => {
+      for (const control of controls) {
+        control.hidden = false;
+      }
+    };
+  }, [toolPage]);
 
   /** Expands a project group so a target conversation becomes visible. */
   const revealProject = (projectId: string) => {
@@ -493,6 +657,89 @@ export function App({ client, manager }: AppProps) {
       ...current,
       [projectId]: collapsed,
     }));
+  };
+
+  /** Opens one thread row and leaves the empty home workspace. */
+  const selectThread = (threadId: string, projectId: string) => {
+    setAtHome(false);
+    setToolPage(null);
+    revealProject(projectId);
+    setExplicitProjectId(projectId);
+    setExplicitThreadId(threadId);
+  };
+
+  // A history entry still names a target when it is the home workspace, a peer
+  // this client cannot inspect yet, or a row the active host still lists.
+  const historyEntryExists: HistoryEntryExists = (entry) =>
+    entry.kind === "home" ||
+    entry.hostId !== client.hostId ||
+    knownThreadRows.some((thread) => thread.thread_id === entry.threadId);
+
+  const historyAvailability = navigationAvailability(
+    history,
+    historyEntryExists,
+  );
+
+  /** Restores one stored entry, switching hosts when the entry names another. */
+  const applyHistoryEntry = (entry: HistoryEntry) => {
+    if (entry.kind === "home") {
+      setAtHome(true);
+      return;
+    }
+    if (entry.hostId === client.hostId) {
+      historyAppliedThread.current = entry.threadId;
+      selectThread(entry.threadId, entry.projectId);
+      return;
+    }
+    // A peer's rows hydrate after the switch, so the jump waits for them.
+    setAtHome(false);
+    setExplicitProjectId(entry.projectId);
+    setExplicitThreadId(entry.threadId);
+    manager?.selectHost?.(entry.hostId);
+    setPendingJump({
+      hostId: entry.hostId,
+      threadId: entry.threadId,
+      workspaceId: null,
+      projectId: entry.projectId,
+    });
+  };
+
+  const navigateBack = () => {
+    const next = goBack(history, historyEntryExists);
+    if (next === history) {
+      return;
+    }
+    setHistory(next);
+    const entry = next.entries[next.index];
+    if (entry) {
+      applyHistoryEntry(entry);
+    }
+  };
+
+  const navigateForward = () => {
+    const next = goForward(history, historyEntryExists);
+    if (next === history) {
+      return;
+    }
+    setHistory(next);
+    const entry = next.entries[next.index];
+    if (entry) {
+      applyHistoryEntry(entry);
+    }
+  };
+
+  /** Returns the Braid mark to the empty thread workspace. */
+  const goToHome = () => {
+    setAtHome(true);
+    setHistory((current) => goHome(current));
+  };
+
+  /** Restores the default pane width from a double-click on its edge. */
+  const resetSidebarWidth = () => {
+    sidebarPanelRef.current?.resize(`${DEFAULT_SIDEBAR_PERCENT}%`);
+    client.store.setPreferences({
+      layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
+    });
   };
 
   // A narrow viewport turns the sidebar into an overlay instead of a pane. The
@@ -515,6 +762,56 @@ export function App({ client, manager }: AppProps) {
     return () => query.removeEventListener?.("change", update);
   }, []);
 
+  // The desktop collapse preference persists across reloads; the narrow
+  // overlay keeps its own ephemeral visibility so widening the window restores
+  // the pane. Both paths share one toggle for the collapse control and Mod+B.
+  const sidebarCollapsed = preferences.layout?.sidebarCollapsed === true;
+  const sidebarVisible = narrow ? sidebarOpen : !sidebarCollapsed;
+  const setSidebarCollapsed = (collapsed: boolean) => {
+    if (narrow) {
+      setSidebarOpen(!collapsed);
+      return;
+    }
+    client.store.setPreferences({ layout: { sidebarCollapsed: collapsed } });
+  };
+
+  // A shortcut listener outlives individual renders, so it reads the latest
+  // handlers through a ref instead of re-registering on every state change.
+  const keyboardHandlers = useRef({
+    toggleSidebar: () => setSidebarCollapsed(sidebarVisible),
+    back: navigateBack,
+    forward: navigateForward,
+  });
+  useEffect(() => {
+    keyboardHandlers.current = {
+      toggleSidebar: () => setSidebarCollapsed(sidebarVisible),
+      back: navigateBack,
+      forward: navigateForward,
+    };
+  });
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const modifier = event.metaKey || event.ctrlKey;
+      if (modifier && !event.altKey && event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        keyboardHandlers.current.toggleSidebar();
+        return;
+      }
+      if (!event.altKey || event.metaKey || event.ctrlKey) {
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        keyboardHandlers.current.back();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        keyboardHandlers.current.forward();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   // Every project's threads live in the store so the grouped sidebar can show
   // accurate counts and nested lists without a per-project selection query.
   const threadsByProject = useMemo(() => {
@@ -528,6 +825,11 @@ export function App({ client, manager }: AppProps) {
   }, [threads]);
 
   const [commandError, setCommandError] = useState<string | null>(null);
+  /** The one project awaiting delete confirmation; the command runs only after. */
+  const [pendingProjectDelete, setPendingProjectDelete] = useState<{
+    projectId: string;
+    name: string;
+  } | null>(null);
 
   const drawerOpen = preferences.drawer?.open ?? false;
   const drawerTab = preferences.drawer?.tab ?? "diff";
@@ -619,47 +921,127 @@ export function App({ client, manager }: AppProps) {
     enabled: archiveEnabled,
     staleTime: Number.POSITIVE_INFINITY,
   });
-  const archivedThreads = archivedThreadsQuery.data
-    ? Object.values(host?.archivedThreads ?? {})
-    : undefined;
+  // A store row is already committed when it reaches the sidebar, so it paints
+  // before the archive route answers; an empty answer still opens the group.
+  const archivedThreads =
+    archiveEnabled && (archivedRows.length > 0 || archivedThreadsQuery.data)
+      ? archivedRows
+      : undefined;
+  // The project filter narrows only the live stored archive projection
+  // (`archivedRows`, surfaced as `archivedThreads`), never a one-time route
+  // snapshot. `undefined` stays reserved for an absent archive route so the
+  // sidebar keeps its stored fallback and neutral label.
+  const archivedFilter = useMemo(
+    () => (filterProjectIds.length > 0 ? new Set(filterProjectIds) : null),
+    [filterProjectIds],
+  );
+  const sidebarArchivedThreads = useMemo(() => {
+    if (archivedThreads === undefined || archivedFilter === null) {
+      return archivedThreads;
+    }
+    return archivedThreads.filter((row) => archivedFilter.has(row.project_id));
+  }, [archivedFilter, archivedThreads]);
+  const sidebarStoredArchivedThreads = useMemo(
+    () =>
+      archivedFilter
+        ? archivedRows.filter((row) => archivedFilter.has(row.project_id))
+        : archivedRows,
+    [archivedFilter, archivedRows],
+  );
 
   const knownProjects =
     projects.length > 0 ? projects : (projectsQuery.data ?? []);
-  const selectedProjectId =
-    explicitProjectId === NO_PROJECT_ID
-      ? NO_PROJECT_ID
-      : explicitProjectId &&
-          knownProjects.some(
-            (project) => project.project_id === explicitProjectId,
-          )
-        ? explicitProjectId
-        : (knownProjects[0]?.project_id ??
-          (explicitThreadId
-            ? (threads.find((thread) => thread.thread_id === explicitThreadId)
-                ?.project_id ?? null)
-            : (threads[0]?.project_id ?? null)));
+  const explicitThread = explicitThreadId
+    ? knownThreadRows.find((thread) => thread.thread_id === explicitThreadId)
+    : undefined;
+  // An explicit thread may belong to a project the visible list no longer
+  // carries, such as an archived row opened from search; its own project id
+  // still identifies the workspace it should show.
+  const selectedProjectId = (() => {
+    if (explicitProjectId === NO_PROJECT_ID) {
+      return NO_PROJECT_ID;
+    }
+    const explicitProjectExists =
+      explicitProjectId !== null &&
+      (knownProjects.some(
+        (project) => project.project_id === explicitProjectId,
+      ) ||
+        explicitThread?.project_id === explicitProjectId);
+    if (explicitProjectExists) {
+      return explicitProjectId;
+    }
+    return (
+      knownProjects[0]?.project_id ??
+      explicitThread?.project_id ??
+      threads[0]?.project_id ??
+      null
+    );
+  })();
   const projectThreads = selectedProjectId
     ? (threadsByProject[selectedProjectId] ?? [])
     : [];
   // With no explicit selection the newest activity wins, so the pane and the
-  // sidebar's newest-first order agree.
+  // sidebar's newest-first order agree. At equal recency a thread waiting on a
+  // person outranks an idle one.
   const newestProjectThread = projectThreads.reduce<Thread | null>(
-    (newest, thread) =>
-      newest === null || thread.updated_at > newest.updated_at
-        ? thread
-        : newest,
+    (newest, thread) => {
+      if (newest === null || thread.updated_at > newest.updated_at) {
+        return thread;
+      }
+      if (
+        thread.updated_at === newest.updated_at &&
+        ATTENTION_STATUSES.has(thread.status) &&
+        !ATTENTION_STATUSES.has(newest.status)
+      ) {
+        return thread;
+      }
+      return newest;
+    },
     null,
   );
-  const selectedThreadId =
-    explicitThreadId &&
-    projectThreads.some((thread) => thread.thread_id === explicitThreadId)
-      ? explicitThreadId
+  const selectedThreadId = atHome
+    ? null
+    : explicitThread?.project_id === selectedProjectId
+      ? explicitThread.thread_id
       : (newestProjectThread?.thread_id ?? null);
   const selectedThread = useMemo(
     () =>
-      projectThreads.find((thread) => thread.thread_id === selectedThreadId),
-    [projectThreads, selectedThreadId],
+      selectedThreadId
+        ? knownThreadRows.find(
+            (thread) => thread.thread_id === selectedThreadId,
+          )
+        : undefined,
+    [knownThreadRows, selectedThreadId],
   );
+
+  // Every rendered thread selection enters the bounded history once. A
+  // selection restored by Back or Forward is skipped so the forward branch it
+  // came from survives.
+  useEffect(() => {
+    if (atHome || !selectedThreadId || !selectedProjectId) {
+      return;
+    }
+    if (historyAppliedThread.current === selectedThreadId) {
+      historyAppliedThread.current = null;
+      return;
+    }
+    setHistory((current) => {
+      const entry = current.entries[current.index];
+      if (
+        entry?.kind === "thread" &&
+        entry.threadId === selectedThreadId &&
+        entry.hostId === client.hostId &&
+        entry.projectId === selectedProjectId
+      ) {
+        return current;
+      }
+      return recordSelection(current, {
+        threadId: selectedThreadId,
+        hostId: client.hostId,
+        projectId: selectedProjectId,
+      });
+    });
+  }, [atHome, client.hostId, selectedProjectId, selectedThreadId]);
   const turns = selectedThreadId
     ? (host?.turnsByThread[selectedThreadId] ?? [])
     : [];
@@ -945,9 +1327,7 @@ export function App({ client, manager }: AppProps) {
     if (!target) {
       return;
     }
-    setExplicitProjectId(target.project_id);
-    setExplicitThreadId(target.thread_id);
-    revealProject(target.project_id);
+    selectThread(target.thread_id, target.project_id);
     if (pendingJump.tab) {
       client.store.setPreferences({
         drawer: { open: true, tab: pendingJump.tab },
@@ -957,13 +1337,19 @@ export function App({ client, manager }: AppProps) {
   }, [client, explicitProjectId, pendingJump, selectedProjectId, threads]);
 
   useEffect(() => {
-    if (!preferences.layout) {
-      client.store.setPreferences({
-        layout: {
-          sidebarPercent: DEFAULT_SIDEBAR_PERCENT,
-        },
-      });
+    const layout = preferences.layout;
+    // The store always materializes a layout object, so only an absent width
+    // override needs the default written; the older thread width stays readable
+    // and is never produced here.
+    if (
+      layout?.sidebarPercent !== undefined ||
+      layout?.threadPercent !== undefined
+    ) {
+      return;
     }
+    client.store.setPreferences({
+      layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
+    });
   }, [client, preferences.layout]);
 
   useEffect(() => {
@@ -1046,6 +1432,219 @@ export function App({ client, manager }: AppProps) {
     }
   };
 
+  /**
+   * Arrangement callbacks arrive one thread at a time (a batch drop loops over
+   * its ids), so accepted ids queue into one notice per operation and flush on
+   * the next task. That keeps the inverse set equal to the accepted thread set
+   * instead of letting a later sibling replace an earlier single-thread notice.
+   */
+  type QueuedArrangement = {
+    method: ArrangementMethod;
+    entries: Array<{
+      threadId: string;
+      previousSnoozedUntil?: number | null;
+    }>;
+  };
+  const arrangementQueue = useRef<QueuedArrangement | null>(null);
+  const arrangementFlush = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushArrangementNotice = () => {
+    const queue = arrangementQueue.current;
+    arrangementQueue.current = null;
+    if (arrangementFlush.current !== null) {
+      clearTimeout(arrangementFlush.current);
+      arrangementFlush.current = null;
+    }
+    if (!queue || queue.entries.length === 0) {
+      return;
+    }
+    const threadIds = queue.entries.map((entry) => entry.threadId);
+    const notice = reduceUndoNotice(
+      null,
+      {
+        method: queue.method,
+        threadIds,
+        previousSnoozedUntil: queue.entries.find(
+          (entry) => typeof entry.previousSnoozedUntil === "number",
+        )?.previousSnoozedUntil,
+      },
+      Date.now(),
+    );
+    if (notice && queue.method === "thread_wake") {
+      // Every woken thread restores the wake time it carried at dispatch time,
+      // which a batch may report differently per thread.
+      const previous = new Map(
+        queue.entries.map(
+          (entry) => [entry.threadId, entry.previousSnoozedUntil] as const,
+        ),
+      );
+      notice.commands = notice.commands.map((command) => {
+        const prior = previous.get(command.thread_id);
+        return typeof prior === "number"
+          ? { ...command, snoozed_until: prior }
+          : command;
+      });
+    }
+    setUndoNotice(notice);
+  };
+
+  const queueArrangement = (
+    method: ArrangementMethod,
+    threadId: string,
+    previousSnoozedUntil?: number | null,
+  ) => {
+    const queue = arrangementQueue.current;
+    if (queue && queue.method !== method) {
+      flushArrangementNotice();
+    }
+    if (arrangementQueue.current) {
+      arrangementQueue.current.entries.push({ threadId, previousSnoozedUntil });
+    } else {
+      arrangementQueue.current = {
+        method,
+        entries: [{ threadId, previousSnoozedUntil }],
+      };
+    }
+    if (arrangementFlush.current === null) {
+      arrangementFlush.current = setTimeout(() => {
+        arrangementFlush.current = null;
+        flushArrangementNotice();
+      }, 0);
+    }
+  };
+
+  /**
+   * Shows an accepted arrangement immediately on this host, including an
+   * archived row that leaves the visible lists. The committed `thread_updated`
+   * event remains authoritative and replaces this projection when it arrives.
+   */
+  const applyArrangement = (
+    method: Exclude<ArrangementMethod, "thread_delete">,
+    threadId: string,
+    snoozedUntil?: number,
+  ) => {
+    const hostState = client.store.getState().hosts[client.hostId];
+    const row = [
+      ...(hostState?.threads ?? []),
+      ...Object.values(hostState?.archivedThreads ?? {}),
+    ].find((thread) => thread.thread_id === threadId);
+    if (!row) {
+      return;
+    }
+    // A committed event may already carry the accepted result; only fill the
+    // gap for a host that has not published one yet.
+    const reflected =
+      method === "thread_pin"
+        ? row.pinned_at !== null && row.pinned_at !== undefined
+        : method === "thread_unpin"
+          ? row.pinned_at === null || row.pinned_at === undefined
+          : method === "thread_snooze"
+            ? row.snoozed_until === snoozedUntil
+            : method === "thread_wake"
+              ? row.snoozed_until === null || row.snoozed_until === undefined
+              : method === "thread_archive"
+                ? row.archived_at !== null && row.archived_at !== undefined
+                : row.archived_at === null || row.archived_at === undefined;
+    if (reflected) {
+      return;
+    }
+    const now = Date.now();
+    const thread: Thread = {
+      ...row,
+      pinned_at:
+        method === "thread_pin"
+          ? now
+          : method === "thread_unpin"
+            ? null
+            : (row.pinned_at ?? null),
+      snoozed_until:
+        method === "thread_snooze"
+          ? (snoozedUntil ?? null)
+          : method === "thread_wake"
+            ? null
+            : (row.snoozed_until ?? null),
+      archived_at:
+        method === "thread_archive"
+          ? now
+          : method === "thread_unarchive"
+            ? null
+            : (row.archived_at ?? null),
+    };
+    client.store.applyEvent(client.hostId, {
+      seq: 0,
+      stream_id: `thread:${threadId}`,
+      event: { type: "thread_updated", thread },
+    });
+  };
+
+  /** Hides the notice and issues its still-valid inverse commands on this host. */
+  const undoArrangement = () => {
+    const notice = undoNotice;
+    if (!notice) {
+      return;
+    }
+    const commands = undoCommands(notice, Date.now());
+    setUndoNotice(null);
+    for (const command of commands) {
+      void runCommand({ ...command }).then((result) => {
+        if (!commandRejected(result)) {
+          applyArrangement(
+            command.method,
+            command.thread_id,
+            command.snoozed_until,
+          );
+        }
+      });
+    }
+  };
+
+  // The notice owns its lifetime: whenever one appears, a timer clears it at
+  // its expiry so an untouched footer returns to the plain controls.
+  useEffect(() => {
+    if (!undoNotice) {
+      return;
+    }
+    const remaining = undoNotice.expiresAt - Date.now();
+    if (remaining <= 0) {
+      setUndoNotice(null);
+      return;
+    }
+    const timer = setTimeout(() => setUndoNotice(null), remaining);
+    return () => clearTimeout(timer);
+  }, [undoNotice]);
+
+  // A flushed notice must not leave a pending timer behind on unmount.
+  useEffect(
+    () => () => {
+      if (arrangementFlush.current !== null) {
+        clearTimeout(arrangementFlush.current);
+      }
+    },
+    [],
+  );
+
+  const latestUndo = useRef(undoArrangement);
+  useEffect(() => {
+    latestUndo.current = undoArrangement;
+  });
+
+  // Mod+Z reverses the latest arrangement while its notice is still active.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "z"
+      ) {
+        event.preventDefault();
+        latestUndo.current();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const createProject = async (request: CreateProjectRequest) => {
     const created = await client.http.createProject(request);
     const current =
@@ -1080,6 +1679,7 @@ export function App({ client, manager }: AppProps) {
         return;
       }
       queryClient.setQueryData(noProjectKey, hidden);
+      setAtHome(false);
       setExplicitProjectId(NO_PROJECT_ID);
     } catch (error) {
       setCommandError(describeError(error));
@@ -1159,6 +1759,7 @@ export function App({ client, manager }: AppProps) {
     workspaceMode: "auto" | "worktree" | "main",
   ) => {
     revealProject(projectId);
+    setAtHome(false);
     const provider =
       descriptor?.available_providers.find(
         (candidate) => candidate.health.status === "ready",
@@ -1218,11 +1819,22 @@ export function App({ client, manager }: AppProps) {
 
   /** Deletes a project; its committed event drops the rows and their threads. */
   const deleteProject = async (projectId: string) => {
-    await client.submit({
-      method: "project_delete",
-      project_id: projectId,
-      command_id: nextCommandId(),
-    });
+    await runCommand({ method: "project_delete", project_id: projectId });
+  };
+
+  /** Opens the confirmation for one project instead of deleting it at once. */
+  const requestProjectDelete = (projectId: string) => {
+    const project = projects.find((item) => item.project_id === projectId);
+    setPendingProjectDelete({ projectId, name: project?.name ?? projectId });
+  };
+
+  const confirmProjectDelete = async () => {
+    const pending = pendingProjectDelete;
+    if (!pending) {
+      return;
+    }
+    setPendingProjectDelete(null);
+    await deleteProject(pending.projectId);
   };
 
   /** Reveals a local checkout through the desktop shell's file manager. */
@@ -1260,16 +1872,69 @@ export function App({ client, manager }: AppProps) {
   const renameThread = (threadId: string, title: string) => {
     // Renaming acts on a row, so that row stays the visible thread even when
     // the committed row's timestamp is not the newest in its project.
+    setAtHome(false);
     setExplicitThreadId(threadId);
     void runCommand({ method: "thread_rename", thread_id: threadId, title });
   };
 
+  const pinThread = (threadId: string) => {
+    void runCommand({ method: "thread_pin", thread_id: threadId }).then(
+      (result) => {
+        if (!commandRejected(result)) {
+          applyArrangement("thread_pin", threadId);
+          queueArrangement("thread_pin", threadId);
+        }
+      },
+    );
+  };
+
+  const unpinThread = (threadId: string) => {
+    void runCommand({ method: "thread_unpin", thread_id: threadId }).then(
+      (result) => {
+        if (!commandRejected(result)) {
+          applyArrangement("thread_unpin", threadId);
+          queueArrangement("thread_unpin", threadId);
+        }
+      },
+    );
+  };
+
+  const snoozeThreads = (threadIds: string[], snoozedUntil: number) =>
+    Promise.all(
+      threadIds.map(async (threadId) => {
+        const result = await runCommand({
+          method: "thread_snooze",
+          thread_id: threadId,
+          snoozed_until: snoozedUntil,
+        });
+        if (!commandRejected(result)) {
+          applyArrangement("thread_snooze", threadId, snoozedUntil);
+          queueArrangement("thread_snooze", threadId);
+        }
+        return result;
+      }),
+    );
+
   const archiveThread = (threadId: string) => {
-    void runCommand({ method: "thread_archive", thread_id: threadId });
+    void runCommand({ method: "thread_archive", thread_id: threadId }).then(
+      (result) => {
+        if (!commandRejected(result)) {
+          applyArrangement("thread_archive", threadId);
+          queueArrangement("thread_archive", threadId);
+        }
+      },
+    );
   };
 
   const unarchiveThread = (threadId: string) => {
-    void runCommand({ method: "thread_unarchive", thread_id: threadId });
+    void runCommand({ method: "thread_unarchive", thread_id: threadId }).then(
+      (result) => {
+        if (!commandRejected(result)) {
+          applyArrangement("thread_unarchive", threadId);
+          queueArrangement("thread_unarchive", threadId);
+        }
+      },
+    );
   };
 
   const deleteThread = (threadId: string) => {
@@ -1483,9 +2148,7 @@ export function App({ client, manager }: AppProps) {
     setApprovalsOpen(false);
     setSettingsOpen(false);
     setHostDialog(null);
-    revealProject(projectId);
-    setExplicitProjectId(projectId);
-    setExplicitThreadId(threadId);
+    selectThread(threadId, projectId);
     const known = threads.some(
       (thread) =>
         thread.thread_id === threadId && thread.project_id === projectId,
@@ -1595,9 +2258,7 @@ export function App({ client, manager }: AppProps) {
     }
     const known = jumpThread(target, threads);
     if (known) {
-      revealProject(known.project_id);
-      setExplicitProjectId(known.project_id);
-      setExplicitThreadId(known.thread_id);
+      selectThread(known.thread_id, known.project_id);
       if (target.tab) {
         client.store.setPreferences({
           drawer: { open: true, tab: target.tab },
@@ -1702,6 +2363,9 @@ export function App({ client, manager }: AppProps) {
 
   const desktopHosts = platformMode === "tauri" && manager ? manager : null;
 
+  const updateCenter = useUpdateCenter(client, descriptor);
+  const [updateEverythingOpen, setUpdateEverythingOpen] = useState(false);
+
   const sidebarBody = (
     <aside
       aria-label="Projects"
@@ -1712,7 +2376,7 @@ export function App({ client, manager }: AppProps) {
           size="sm"
           variant="ghost"
           className="px-1.5"
-          onClick={() => setSidebarOpen(false)}
+          onClick={() => setSidebarCollapsed(true)}
         >
           Hide sidebar
         </Button>
@@ -1724,6 +2388,12 @@ export function App({ client, manager }: AppProps) {
           open={hostsOpen}
           pendingApprovals={totalPendingApprovals}
           onToggleHosts={() => setHostsOpen((open) => !open)}
+          canGoBack={historyAvailability.canBack}
+          canGoForward={historyAvailability.canForward}
+          onBack={navigateBack}
+          onForward={navigateForward}
+          onHome={goToHome}
+          onCollapse={() => setSidebarCollapsed(true)}
         />
         {desktopHosts ? (
           <div
@@ -1751,76 +2421,206 @@ export function App({ client, manager }: AppProps) {
         ) : null}
       </div>
       <div className="flex shrink-0 flex-col gap-1.5 px-3 pb-2">
-        <Button
-          variant="secondary"
-          className="w-full justify-center gap-1.5 shadow-sm"
-          disabled={!selectedProjectId}
-          onClick={() => void newThread("auto")}
-        >
-          <Plus aria-hidden="true" className="size-4" />
-          New Thread
-        </Button>
+        <SidebarNewThreadMenu
+          projects={knownProjects}
+          noProjectProject={noProjectProject}
+          currentProjectId={selectedProjectId}
+          noProjectCurrent={explicitProjectId === NO_PROJECT_ID}
+          onCreateThread={(projectId) =>
+            void newThreadForProject(projectId, "auto")
+          }
+          loading={projectsQuery.isPending && projects.length === 0}
+        />
+      </div>
+      <SidebarProviderUpdatePill
+        providers={updateCenter.behindProviders}
+        onOpen={openSettings}
+      />
+      <div
+        data-testid="sidebar-toolbar"
+        data-fixed="true"
+        className="flex shrink-0 items-center gap-1 px-3 pb-2"
+      >
+        <div className="relative min-w-0 flex-1">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
+          />
+          <Input
+            type="search"
+            aria-label="Search threads"
+            placeholder="Search threads"
+            value={search.query}
+            onChange={(event) => search.setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && search.query) {
+                event.preventDefault();
+                search.clear();
+                return;
+              }
+              if (!search.active) {
+                return;
+              }
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                search.moveHighlight(1);
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                search.moveHighlight(-1);
+              } else if (event.key === "Enter") {
+                const row = search.results[search.highlightedIndex];
+                if (row) {
+                  event.preventDefault();
+                  openSearchResult(row);
+                }
+              }
+            }}
+            className="pr-7 pl-7"
+          />
+          {search.query ? (
+            <button
+              type="button"
+              aria-label="Clear search"
+              title="Clear search"
+              onClick={search.clear}
+              className="absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+            >
+              <X aria-hidden="true" className="size-3.5" />
+            </button>
+          ) : null}
+        </div>
+        <SidebarProjectFilter
+          projects={knownProjects}
+          selectedProjectIds={filterProjectIds}
+          showNoProject={threads.some(
+            (thread) => thread.project_id === NO_PROJECT_ID,
+          )}
+          noProjectLabel={noProjectProject?.name ?? "No Project"}
+          onSelectionChange={setFilterProjectIds}
+          onAddProject={() => setNewProjectOpen(true)}
+        />
+        <SidebarViewMenu
+          mode={sidebarPreferences.mode}
+          workingShelf={sidebarPreferences.workingShelf}
+          onModeChange={(mode) =>
+            client.store.setPreferences({
+              sidebar: { mode, workingShelf: sidebarPreferences.workingShelf },
+            })
+          }
+          onWorkingShelfChange={(workingShelf) =>
+            client.store.setPreferences({
+              sidebar: { mode: sidebarPreferences.mode, workingShelf },
+            })
+          }
+        />
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ProjectSidebar
           // A host switch replaces the pane so drafts and any open
           // directory browser belong to the host that owns them.
           key={client.hostId}
-          projects={projects}
+          projects={sidebarProjects}
           selectedProjectId={selectedProjectId}
           selectedThreadId={selectedThreadId}
-          threadsByProject={threadsByProject}
-          onSelectProject={setExplicitProjectId}
-          onSelectThread={(threadId, projectId) => {
-            revealProject(projectId);
+          threadsByProject={sidebarThreadsByProject}
+          onSelectProject={(projectId) => {
+            setAtHome(false);
             setExplicitProjectId(projectId);
-            setExplicitThreadId(threadId);
           }}
+          onSelectThread={selectThread}
           onCreateThread={(projectId) =>
             void newThreadForProject(projectId, "auto")
           }
           onOpenProjectSettings={openProjectSettings}
-          onDeleteProject={deleteProject}
+          onDeleteProject={requestProjectDelete}
           onRevealProject={(project) =>
             void revealProjectInFileManager(project)
           }
           collapsedProjectIds={collapsedProjectIds}
           onToggleProjectCollapsed={toggleProjectCollapsed}
           onCreateProject={createProject}
+          onAddProject={() => setNewProjectOpen(true)}
           mode={platformMode}
           hostKind={descriptor?.kind}
           capabilities={descriptor?.capabilities}
           remoteFs={remoteFs}
           noProjectThreads={
-            noProjectProject
-              ? (threadsByProject[NO_PROJECT_ID] ?? [])
+            noProjectProject && noProjectVisible
+              ? (sidebarThreadsByProject[NO_PROJECT_ID] ?? [])
               : undefined
           }
           noProjectProject={noProjectProject}
-          archivedThreads={archivedThreads}
+          archivedThreads={sidebarArchivedThreads}
+          storedArchivedThreads={sidebarStoredArchivedThreads}
+          search={searchList}
           onArchiveThread={archiveThread}
           onUnarchiveThread={unarchiveThread}
           onRenameThread={renameThread}
           onDeleteThread={deleteThread}
+          sidebarMode={sidebarPreferences.mode}
+          workingShelf={sidebarPreferences.workingShelf}
+          onPinThread={pinThread}
+          onUnpinThread={unpinThread}
+          onSnoozeThreads={(threadIds, snoozedUntil) =>
+            void snoozeThreads(threadIds, snoozedUntil)
+          }
         />
       </div>
-      <div className="shrink-0 border-t border-border px-2 py-2">
-        <Button
-          size="sm"
-          variant="ghost"
-          className="w-full justify-start"
-          aria-label="Settings"
-          onClick={openSettings}
-        >
-          <Settings aria-hidden="true" className="size-3.5" />
-          <span>Settings</span>
-        </Button>
-      </div>
+      <SidebarFooter
+        pendingApprovals={totalPendingApprovals}
+        capabilities={descriptor?.capabilities}
+        activeTool={toolPage}
+        onOpenTool={setToolPage}
+        undoNotice={undoNotice ? { summary: undoNotice.summary } : null}
+        onUndo={undoArrangement}
+        onOpenSettings={openSettings}
+        onOpenApprovals={() => setApprovalsOpen(true)}
+      />
+      {platformMode === "tauri" ? (
+        <SidebarUpdatePill
+          center={updateCenter}
+          onOpenUpdateEverything={() => {
+            updateCenter.clearEverythingError();
+            setUpdateEverythingOpen(true);
+          }}
+        />
+      ) : null}
     </aside>
   );
 
+  const toolBack = () => setToolPage(null);
+  const toolBody =
+    toolPage === "usage" ? (
+      <UsagePanel
+        key={`${client.hostId}:usage`}
+        hostId={client.hostId}
+        projects={knownProjects}
+        http={client.http}
+        onBack={toolBack}
+      />
+    ) : toolPage === "pull-requests" ? (
+      <PullRequestsPanel
+        key={`${client.hostId}:pull-requests`}
+        hostId={client.hostId}
+        projects={knownProjects}
+        http={client.http}
+        onBack={toolBack}
+      />
+    ) : toolPage === "issues" ? (
+      <IssuesPanel
+        key={`${client.hostId}:issues`}
+        hostId={client.hostId}
+        projects={knownProjects}
+        http={client.http}
+        onBack={toolBack}
+      />
+    ) : null;
+
   const workspaceBody =
-    knownProjects.length > 0 || threads.length > 0 ? (
+    toolBody ??
+    (knownProjects.length > 0 ||
+    threads.length > 0 ||
+    archivedRows.length > 0 ? (
       <ThreadWorkspace
         // Inline title edits and the in-flight stop belong to one thread on
         // one host, so a host or thread switch starts them fresh. A thread named
@@ -1891,9 +2691,10 @@ export function App({ client, manager }: AppProps) {
         aria-label="Workspace"
         className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       />
-    );
+    ));
 
   const drawerBody =
+    toolPage === null &&
     drawerOpen &&
     selectedThread &&
     workspace &&
@@ -1917,15 +2718,27 @@ export function App({ client, manager }: AppProps) {
 
   return (
     <div className="relative flex h-screen flex-col bg-background text-foreground">
-      {!sidebarOpen ? (
-        <button
-          type="button"
-          aria-label="Show sidebar"
-          onClick={() => setSidebarOpen(true)}
-          className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 items-center justify-center rounded-r-md border border-l-0 border-border bg-surface-raised/95 py-2 pr-1 pl-1 text-muted-foreground shadow-lg transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus min-[901px]:hidden"
-        >
-          <PanelLeft aria-hidden="true" className="size-4" />
-        </button>
+      {!sidebarVisible ? (
+        <div className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1 py-2 text-muted-foreground shadow-lg">
+          <button
+            type="button"
+            aria-label="New Thread"
+            title="New Thread"
+            disabled={!selectedProjectId}
+            onClick={() => void newThread("auto")}
+            className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:opacity-40"
+          >
+            <Plus aria-hidden="true" className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Show sidebar"
+            onClick={() => setSidebarCollapsed(false)}
+            className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <PanelLeft aria-hidden="true" className="size-4" />
+          </button>
+        </div>
       ) : null}
       {commandError ? (
         <div
@@ -1959,7 +2772,7 @@ export function App({ client, manager }: AppProps) {
               </div>
             </>
           ) : null}
-          {sidebarOpen ? (
+          {sidebarVisible ? (
             <>
               <div
                 className="absolute inset-0 z-30 bg-black/60 backdrop-blur-sm"
@@ -1996,17 +2809,24 @@ export function App({ client, manager }: AppProps) {
             });
           }}
         >
-          {sidebarOpen ? (
+          {sidebarVisible ? (
             <>
               <Panel
                 id="sidebar"
+                panelRef={sidebarPanelRef}
                 minSize="18%"
                 maxSize="40%"
                 defaultSize={`${sidebarPercent ?? DEFAULT_SIDEBAR_PERCENT}%`}
               >
                 {sidebarBody}
               </Panel>
-              <Separator className="w-px bg-border" />
+              <Separator
+                aria-label="Resize sidebar"
+                data-sidebar-resize="true"
+                disableDoubleClick
+                onDoubleClick={resetSidebarWidth}
+                className="w-px bg-border"
+              />
             </>
           ) : null}
           <Panel
@@ -2078,11 +2898,52 @@ export function App({ client, manager }: AppProps) {
           </div>
         </div>
       </Dialog>
+      <Dialog
+        open={pendingProjectDelete !== null}
+        onOpenChange={(next) => {
+          if (!next) {
+            setPendingProjectDelete(null);
+          }
+        }}
+        title="Delete project"
+        description={
+          pendingProjectDelete
+            ? `Remove ${pendingProjectDelete.name} from Braid? Its threads and checkpoints are deleted; files on disk stay.`
+            : undefined
+        }
+      >
+        <div className="flex justify-end gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setPendingProjectDelete(null)}
+          >
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            variant="danger"
+            onClick={() => void confirmProjectDelete()}
+          >
+            Delete project
+          </Button>
+        </div>
+      </Dialog>
       <HostSettingsDialog
         // Device rows and their pending request belong to one host at a time.
         key={client.hostId}
         open={settingsOpen}
         hostId={client.hostId}
+        checks={updateCenter.checks}
+        availableProviders={descriptor?.available_providers}
+        providerChecking={updateCenter.checking}
+        providerCheckError={updateCenter.checkError}
+        providerJob={updateCenter.providerJob}
+        providerStartError={updateCenter.startError}
+        providerError={updateCenter.providerError}
+        providerRunningId={updateCenter.runningProviderId}
+        onStartProviderUpdate={updateCenter.startProviderUpdate}
+        onCheckProviders={updateCenter.checkProviders}
         loadTokens={deviceSettings.loadTokens}
         onRevoke={deviceSettings.revokeToken}
         downloadDiagnostics={deviceSettings.downloadDiagnostics}
@@ -2093,6 +2954,17 @@ export function App({ client, manager }: AppProps) {
           setSettingsOpen(false);
           setFocusedProjectId(null);
         }}
+      />
+      <UpdateEverythingDialog
+        open={updateEverythingOpen}
+        onClose={() => setUpdateEverythingOpen(false)}
+        providers={updateCenter.behindProviders}
+        appUpdate={updateCenter.appUpdate}
+        running={updateCenter.everythingRunning}
+        error={updateCenter.everythingError}
+        onRun={() =>
+          updateCenter.runUpdateEverything(updateCenter.behindProviders)
+        }
       />
       {hostDialog ? (
         <RemoteHostDialog

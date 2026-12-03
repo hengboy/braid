@@ -31,6 +31,11 @@ import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import {
+  hasThreadDrag,
+  readThreadDragIds,
+  threadReference,
+} from "./thread-drag";
 
 /** A `[label](braid-ctx://v1/...)` reference offered by the host or a plugin. */
 export type ContextChip = { label: string; uri: string };
@@ -1261,6 +1266,28 @@ export function Composer({
           value={text}
           aria-label="Message"
           disabled={readOnly}
+          onDragOver={(event) => {
+            if (!readOnly && hasThreadDrag(event.dataTransfer)) {
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+            }
+          }}
+          onDrop={(event) => {
+            if (readOnly) {
+              return;
+            }
+            const ids = readThreadDragIds(event.dataTransfer);
+            if (ids.length === 0) {
+              return;
+            }
+            event.preventDefault();
+            const references = ids.map(threadReference).join(" ");
+            setText((current) =>
+              current.trim().length === 0
+                ? references
+                : `${current.trimEnd()} ${references}`,
+            );
+          }}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
             if (event.key !== "Enter") {

@@ -19,7 +19,8 @@ use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
 };
-use braid_protocol::http::PullRequestRecord;
+use braid_protocol::http::{IssueSummary, PullRequestRecord, PullRequestSummary};
+use braid_protocol::rpc::{ProviderUpdateCheck, ProviderUpdateStart, UpdateJob};
 use serde::{Deserialize, Serialize};
 
 /// An agent event normalised from a provider-specific wire format.
@@ -352,6 +353,29 @@ pub trait ProviderRegistry: Send + Sync {
     fn start_maintenance(&self) {}
 }
 
+/// Host-local maintenance of the installed provider CLIs.
+///
+/// The boxed futures keep the trait usable as `Arc<dyn ProviderMaintenance>` from the server, which
+/// answers update checks off its serialized runtime command path. Implementations own the latest
+/// version probe, the confined set of compiled update commands and the single running job slot.
+pub trait ProviderMaintenance: Send + Sync {
+    /// Report every registered provider's installed and published versions.
+    fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = Vec<ProviderUpdateCheck>> + Send + 'a>>;
+
+    /// Start one update after confirming `command_digest`, or report why nothing ran.
+    fn start<'a>(
+        &'a self,
+        provider_id: &'a str,
+        command_digest: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ProviderUpdateStart> + Send + 'a>>;
+
+    /// Read one update job, returning `None` for an unknown id.
+    fn status<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<UpdateJob>> + Send + 'a>>;
+}
+
 /// Failure returned by a secret backend.
 #[derive(Debug, thiserror::Error)]
 pub enum SecretError {
@@ -629,6 +653,42 @@ pub trait PullRequestPort: Send + Sync {
         _request: PullRequestSyncRequest,
     ) -> Result<Vec<PullRequestRecord>, PortError> {
         Ok(Vec::new())
+    }
+}
+
+/// A read-only request for the open forge work of one project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeReadRequest {
+    /// Project the repository belongs to.
+    pub project_id: String,
+    /// Repository root whose `origin` remote identifies the forge.
+    pub repository_root: PathBuf,
+}
+
+/// Read-only, bounded discovery of a project's open pull requests and issues.
+///
+/// A host without a forge client reports an error so the server can mark the project unavailable
+/// instead of showing an empty list as a successful read. Implementations bound both the number of
+/// rows and the time spent waiting for the forge.
+#[async_trait]
+pub trait ForgeReadPort: Send + Sync {
+    /// Return at most fifty open pull requests.
+    async fn pull_requests(
+        &self,
+        _request: ForgeReadRequest,
+    ) -> Result<Vec<PullRequestSummary>, PortError> {
+        Err(PortError::new(
+            ErrorCode::Unsupported,
+            "this host does not provide forge reads",
+        ))
+    }
+
+    /// Return at most fifty open issues.
+    async fn issues(&self, _request: ForgeReadRequest) -> Result<Vec<IssueSummary>, PortError> {
+        Err(PortError::new(
+            ErrorCode::Unsupported,
+            "this host does not provide forge reads",
+        ))
     }
 }
 

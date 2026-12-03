@@ -173,7 +173,7 @@ function createFakeClient() {
   return {
     hostId: "local-host",
     store,
-    submit: vi.fn(async () => ({
+    submit: vi.fn(async (_command: unknown) => ({
       command_id: "cmd-1",
       status: "accepted",
       data: null,
@@ -797,6 +797,7 @@ function hostCapabilities(
     supports_diagnostics: false,
     supports_pr_sync: false,
     supports_handoff: false,
+    supports_issue_sync: false,
     ...overrides,
   };
 }
@@ -987,6 +988,7 @@ describe("remote filesystem browsing and capability degradation", () => {
         projects={[trayProject("proj-1", "braid")]}
         threadsByProject={{ "proj-1": [phase3Thread()] }}
         selectedProjectId="proj-1"
+        sidebarMode="folders"
         hostKind="local_embedded"
       />,
     );
@@ -1138,6 +1140,7 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
       threads: Thread[];
       threadsByProject?: Record<string, Thread[]>;
       projects?: Project[];
+      mode?: "inbox" | "folders";
       selectedThreadId: string | null;
       selectedProjectId: string | null;
       onSelectThread: (id: string) => void;
@@ -1182,6 +1185,7 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
         projects={[project]}
         selectedThreadId="thread-1"
         selectedProjectId="proj-1"
+        mode="folders"
         onSelectThread={vi.fn()}
         onSelectProject={vi.fn()}
         onNewThread={vi.fn()}
@@ -1596,13 +1600,19 @@ describe("real App workbench wiring", () => {
   });
 
   it("approval_inbox_jump_expands_a_collapsed_target_project", async () => {
+    localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ sidebar: { mode: "folders", workingShelf: true } }),
+    );
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
 
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
-    const braidRow = within(sidebar).getByRole("button", { name: "braid" });
+    const braidRow = within(sidebar).getByRole("button", {
+      name: "braid folder",
+    });
     expect(braidRow).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(braidRow);
     expect(braidRow).toHaveAttribute("aria-expanded", "false");
@@ -1625,7 +1635,9 @@ describe("real App workbench wiring", () => {
       await within(sidebar).findByText("Approval thread"),
     ).toBeInTheDocument();
     expect(braidRow).toHaveAttribute("aria-expanded", "true");
-    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(
+      sidebar.querySelector('[data-thread-id="thread-2"]'),
+    ).toHaveAttribute("aria-current", "true");
     const pane = screen.getByRole("region", { name: "Thread workspace" });
     expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
   });
@@ -3310,6 +3322,11 @@ describe("project actions reveal visibility by host", () => {
     localStorage.clear();
     platformHarness.mode = "tauri";
     platformHarness.revealInFileManager.mockClear();
+    // Project rows live in the folder view; the default inbox is a flat list.
+    localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ sidebar: { mode: "folders", workingShelf: true } }),
+    );
   });
 
   function menuEntry(name: RegExp): HTMLElement | null {
@@ -3326,8 +3343,9 @@ describe("project actions reveal visibility by host", () => {
   }
 
   async function openActions(): Promise<void> {
-    const toggle = document.querySelector('[data-project-id="proj-1"]');
-    const row = toggle?.closest("li") as HTMLElement | null;
+    const header = document.querySelector('[data-project-id="proj-1"]');
+    expect(header, "project header in the folder view").not.toBeNull();
+    const row = (header as HTMLElement).closest("div") as HTMLElement | null;
     expect(row, "project row").not.toBeNull();
     fireEvent.mouseEnter(row as HTMLElement);
     const trigger = within(row as HTMLElement).queryByRole("button", {
@@ -3378,6 +3396,7 @@ describe("project actions reveal visibility by host", () => {
         threadsByProject={{ "proj-1": [] }}
         selectedProjectId="proj-1"
         mode="tauri"
+        sidebarMode="folders"
         hostKind="remote_headless"
         onCreateProject={vi.fn(async () => undefined)}
       />,
@@ -3592,5 +3611,204 @@ describe("provider refresh across hosts", () => {
     );
     expect(modelIds("host-b")).not.toContain("refreshed-model");
     expect(h.refreshCalls("host-b")).toBe(0);
+  });
+});
+
+/** Step 8 arrangement commands target only the active host's rows. */
+describe("Step 8 arrangement on the active host", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+  });
+
+  it("dispatches pin and snooze with the active host's thread id and no host override", async () => {
+    const client = createFakeClient();
+    const projectRow: Project = {
+      project_id: "proj-1",
+      name: "braid",
+      root_path: "/work/braid",
+      default_branch: "main",
+      created_at: 1,
+      updated_at: 1,
+    };
+    const row: Thread = {
+      ...phase3Thread(),
+      thread_id: "active-row",
+      title: "Active row",
+      status: "idle",
+      pinned_at: null,
+      snoozed_until: null,
+      archived_at: null,
+      updated_at: 10,
+    };
+    client.store.setHostDescriptor(client.hostId, wiredDescriptor(false));
+    client.store.setProjects(client.hostId, [projectRow]);
+    client.store.applySnapshot(client.hostId, row.thread_id, {
+      thread: row,
+      turns: [],
+      queued_turns: [],
+      approvals: [],
+      action_approvals: [],
+      attachments: [],
+      committed_seq: 1,
+      hot: null,
+    });
+    client.http.listProjects.mockResolvedValue([projectRow]);
+    client.http.listThreads.mockResolvedValue([row]);
+
+    render(
+      <AppProviders>
+        <App client={client as never} />
+      </AppProviders>,
+    );
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const card = await within(sidebar).findByRole("button", {
+      name: "Active row",
+    });
+    fireEvent.mouseEnter(card.closest("[data-thread-card]") as HTMLElement);
+    fireEvent.click(
+      within(card.closest("[data-thread-card]") as HTMLElement).getByRole(
+        "button",
+        { name: "Pin thread" },
+      ),
+    );
+
+    await waitFor(() =>
+      expect(
+        client.submit.mock.calls
+          .map(([command]) => command as Record<string, unknown>)
+          .filter((command) => command.method === "thread_pin"),
+      ).toEqual([
+        expect.objectContaining({
+          method: "thread_pin",
+          thread_id: "active-row",
+        }),
+      ]),
+    );
+    expect(
+      client.submit.mock.calls
+        .map(([command]) => command as Record<string, unknown>)
+        .every((command) => !("host_id" in command)),
+    ).toBe(true);
+  });
+});
+
+// Provider maintenance belongs to the active host only: a connected peer that
+// is not selected must neither be checked nor apply its behind result.
+
+type UpdateMockClient = {
+  store: AppProps["client"]["store"];
+  submit: {
+    getMockImplementation: () => ((command: unknown) => unknown) | undefined;
+    mockImplementation: (fn: (command: unknown) => unknown) => void;
+    mock: { calls: unknown[][] };
+  };
+};
+
+function updateProviderSummary(
+  providerId: string,
+  displayName: string,
+): import("@braid/protocol-ts").ProviderSummary {
+  return {
+    provider_id: providerId,
+    display_name: displayName,
+    version: "1.0.0",
+    health: { status: "ready", detail: null },
+    capabilities: {
+      supports_active_steering: true,
+      supports_queued_messages: true,
+      supports_interrupt_restart: true,
+      supports_active_approval: true,
+      supports_reasoning_effort: true,
+      supports_plan_mode: true,
+      supports_session_resume: true,
+    },
+    models: [],
+  };
+}
+
+function wireProviderCheck(
+  client: UpdateMockClient,
+  result: { providers: import("@braid/protocol-ts").ProviderUpdateCheck[] },
+): void {
+  const original = client.submit.getMockImplementation();
+  client.submit.mockImplementation(async (command: unknown) => {
+    const record = command as Record<string, unknown>;
+    if (record.method === "provider_update_check") {
+      return result;
+    }
+    return original?.(command);
+  });
+}
+
+function updateCalls(client: UpdateMockClient): number {
+  return client.submit.mock.calls.filter(([command]) => {
+    return (
+      (command as Record<string, unknown> | undefined)?.method ===
+      "provider_update_check"
+    );
+  }).length;
+}
+
+describe("provider update host isolation", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "tauri";
+  });
+
+  it("checks the active host only and applies the behind result after a switch", async () => {
+    const harness = createInboxHarness();
+    const local = harness.clients["local-host"] as unknown as UpdateMockClient;
+    const remote = harness.clients["remote-b"] as unknown as UpdateMockClient;
+    for (const [client, hostId, providerId, name] of [
+      [local, "local-host", "codex", "Codex"],
+      [remote, "remote-b", "opencode", "OpenCode"],
+    ] as const) {
+      const existing = client.store.getState().hosts[hostId]?.descriptor;
+      client.store.setHostDescriptor(hostId, {
+        ...(existing ?? { ...wiredDescriptor(false), host_id: hostId }),
+        host_id: hostId,
+        available_providers: [updateProviderSummary(providerId, name)],
+      });
+    }
+    wireProviderCheck(local, {
+      providers: [
+        {
+          provider_id: "codex",
+          installed_version: "1.0.0",
+          latest_version: "2.0.0",
+          availability: "available",
+          command: "codex update",
+          command_digest: "a".repeat(64),
+        },
+      ],
+    });
+    wireProviderCheck(remote, {
+      providers: [
+        {
+          provider_id: "opencode",
+          installed_version: "1.0.0",
+          latest_version: "2.0.0",
+          availability: "available",
+          command: "opencode upgrade",
+          command_digest: "b".repeat(64),
+        },
+      ],
+    });
+
+    render(<SwitchingApp harness={harness} />);
+    await waitFor(() => expect(updateCalls(local)).toBe(1));
+    expect(updateCalls(remote)).toBe(0);
+    expect(
+      await screen.findByRole("button", { name: "Provider updates" }),
+    ).toBeInTheDocument();
+
+    act(() => {
+      (harness.selectHost as unknown as (hostId: string) => void)("remote-b");
+    });
+    await waitFor(() => expect(updateCalls(remote)).toBe(1));
+    expect(updateCalls(local)).toBe(1);
   });
 });

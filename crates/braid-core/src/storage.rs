@@ -1,6 +1,6 @@
 //! SQLite persistence with isolated read and write pools.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,7 +11,10 @@ use braid_protocol::domain::{
     Project, QuickActionCommand, ServerEvent, Thread, ThreadStatus, ToolCallProgress, Turn,
     TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
-use braid_protocol::http::AttachmentInfo;
+use braid_protocol::http::{
+    AttachmentInfo, ThreadMatchKind, ThreadSearchResponse, ThreadSearchResult, UsageGroup,
+    UsageSummary,
+};
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::query::Query;
 use sqlx::sqlite::{
@@ -37,7 +40,7 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, stat
 /// Selected columns of a persisted thread, in the order [`thread_from_row`] reads them.
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
      provider, provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
-     queue_held, last_event_seq, updated_at, archived_at";
+     queue_held, last_event_seq, updated_at, archived_at, pinned_at, snoozed_until";
 
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
@@ -830,6 +833,109 @@ impl Storage {
         );
         let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
         rows.iter().map(thread_from_row).collect()
+    }
+
+    /// Search titles and stored turn text across every project, title matches first.
+    ///
+    /// Archived and hidden-project threads are included because search is how an operator reaches
+    /// them. The query is trimmed, wildcard characters are matched literally and the result count is
+    /// clamped, so a caller can neither scan without a bound nor turn `%` into a full-table match.
+    pub async fn search_threads(
+        &self,
+        query: &str,
+        project_ids: &[String],
+        limit: i64,
+    ) -> Result<ThreadSearchResponse, CoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(ThreadSearchResponse::default());
+        }
+        let pattern = format!("%{}%", escape_like(trimmed));
+        let limit = limit.clamp(1, 50);
+        let mut sql = String::from(
+            "SELECT thread_id, project_id, title, archived_at, updated_at, \
+             CASE WHEN title LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END AS title_match \
+             FROM proj_threads WHERE (title LIKE ? ESCAPE '\\' \
+             OR EXISTS (SELECT 1 FROM proj_turns \
+                        WHERE proj_turns.thread_id = proj_threads.thread_id \
+                        AND (json_extract(user_message_json, '$.text') LIKE ? ESCAPE '\\' \
+                             OR assistant_message LIKE ? ESCAPE '\\')))",
+        );
+        if !project_ids.is_empty() {
+            let placeholders = vec!["?"; project_ids.len()].join(", ");
+            sql.push_str(&format!(" AND project_id IN ({placeholders})"));
+        }
+        sql.push_str(" ORDER BY title_match DESC, updated_at DESC, thread_id LIMIT ?");
+        let mut query = sqlx::query(AssertSqlSafe(sql))
+            .bind(pattern.clone())
+            .bind(pattern.clone())
+            .bind(pattern.clone())
+            .bind(pattern);
+        for project_id in project_ids {
+            query = query.bind(project_id.clone());
+        }
+        let rows = self.fetch_all_read(query.bind(limit)).await?;
+        let mut results = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let match_kind = if row.try_get::<i64, _>("title_match")? > 0 {
+                ThreadMatchKind::Title
+            } else {
+                ThreadMatchKind::Message
+            };
+            results.push(ThreadSearchResult {
+                thread_id: row.try_get("thread_id")?,
+                project_id: row.try_get("project_id")?,
+                title: row.try_get("title")?,
+                match_kind,
+                archived_at: row.try_get("archived_at")?,
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+        Ok(ThreadSearchResponse { results })
+    }
+
+    /// Aggregate turn usage over the trailing `days` period, clamped to 1..=365.
+    ///
+    /// Tokens sum across every stored turn whose `created_at` falls inside the period. A cost is
+    /// reported only when every included turn reports a finite one, so a mixed group omits cost
+    /// instead of exposing a partial total. Missing usage rows contribute no tokens.
+    pub async fn usage_summary(&self, days: i64) -> Result<UsageSummary, CoreError> {
+        let days = days.clamp(1, 365);
+        let cutoff = crate::now_ms() - days * DAY_MS;
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT t.provider, t.model, th.project_id, t.usage_json \
+                     FROM proj_turns t JOIN proj_threads th ON th.thread_id = t.thread_id \
+                     WHERE t.created_at >= ?",
+                )
+                .bind(cutoff),
+            )
+            .await?;
+        let mut totals = UsageAccumulator::default();
+        let mut providers = BTreeMap::<String, UsageAccumulator>::new();
+        let mut models = BTreeMap::<String, UsageAccumulator>::new();
+        let mut projects = BTreeMap::<String, UsageAccumulator>::new();
+        for row in &rows {
+            let usage = match row.try_get::<Option<String>, _>("usage_json")? {
+                Some(raw) => serde_json::from_str::<Option<TurnUsage>>(&raw)?,
+                None => None,
+            };
+            let provider: String = row.try_get("provider")?;
+            let model: String = row.try_get("model")?;
+            let project_id: String = row.try_get("project_id")?;
+            totals.add(usage.as_ref());
+            providers.entry(provider).or_default().add(usage.as_ref());
+            models.entry(model).or_default().add(usage.as_ref());
+            projects.entry(project_id).or_default().add(usage.as_ref());
+        }
+        Ok(UsageSummary {
+            days,
+            totals: totals.finish(),
+            providers: usage_groups(providers),
+            models: usage_groups(models),
+            projects: usage_groups(projects),
+        })
     }
 
     /// Mark a thread archived and return its refreshed projection.
@@ -1777,6 +1883,82 @@ impl Storage {
     }
 }
 
+/// Escape a search term for a SQLite `LIKE ... ESCAPE '\'` pattern.
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '%' => escaped.push_str("\\%"),
+            '_' => escaped.push_str("\\_"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+/// Running token and cost total of one usage group.
+struct UsageAccumulator {
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+    cost_usd: f64,
+    turns: u64,
+    all_costed: bool,
+}
+
+impl Default for UsageAccumulator {
+    fn default() -> Self {
+        Self {
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            cost_usd: 0.0,
+            turns: 0,
+            all_costed: true,
+        }
+    }
+}
+
+impl UsageAccumulator {
+    fn add(&mut self, usage: Option<&TurnUsage>) {
+        self.turns += 1;
+        let Some(usage) = usage else {
+            self.all_costed = false;
+            return;
+        };
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
+        match usage.cost_usd {
+            Some(cost) if cost.is_finite() => self.cost_usd += cost,
+            _ => self.all_costed = false,
+        }
+    }
+
+    fn finish(&self) -> TurnUsage {
+        let cost_usd = (self.turns > 0 && self.all_costed && self.cost_usd.is_finite())
+            .then_some(self.cost_usd);
+        TurnUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            total_tokens: self.total_tokens,
+            cost_usd,
+        }
+    }
+}
+
+/// Project grouped accumulators into the wire groups in stable key order.
+fn usage_groups(groups: BTreeMap<String, UsageAccumulator>) -> Vec<UsageGroup> {
+    groups
+        .into_iter()
+        .map(|(key, accumulator)| UsageGroup {
+            key,
+            usage: accumulator.finish(),
+        })
+        .collect()
+}
+
 /// Deadline in epoch milliseconds used by the per-query progress handler.
 fn read_deadline(timeout: Duration) -> i64 {
     crate::now_ms() + timeout.as_millis() as i64
@@ -1847,6 +2029,8 @@ pub(crate) fn thread_from_row(row: &SqliteRow) -> Result<Thread, CoreError> {
         last_event_seq: row.try_get("last_event_seq")?,
         updated_at: row.try_get("updated_at")?,
         archived_at: row.try_get("archived_at")?,
+        pinned_at: row.try_get("pinned_at")?,
+        snoozed_until: row.try_get("snoozed_until")?,
     })
 }
 

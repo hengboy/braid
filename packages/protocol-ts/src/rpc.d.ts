@@ -9,12 +9,12 @@ import type { AttachmentInfo, ErrorBody } from "./http";
  * A `method` introduced by a newer client degrades to the `Unknown` fallback, while a known
  * method with a malformed payload is still rejected.
  */
-export type Command = { "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "queued_turn_edit", thread_id: string, turn_id: string, message: UserMessage, } | { "method": "queued_turn_reorder", thread_id: string, ordered_turn_ids: Array<string>, } | { "method": "queued_turn_promote_to_steer", thread_id: string, turn_id: string, } | { "method": "workspace_merge", project_id: string, workspace_id: string, merge_target_branch?: string | null, } | { "method": "workspace_clean", project_id: string, workspace_id: string, force: boolean, } | { "method": "checkpoint_restore", thread_id: string, target_turn_id: string, restore_mode: RestoreMode, checkpoint_id?: string | null, confirm_skipped_files: boolean, } | { "method": "checkpoint_undo_restore", thread_id: string, } | { "method": "quick_action_run", project_id: string, workspace_id: string, thread_id?: string | null, action_id: string, } | { "method": "action_approval_respond", approval_id: string, outcome: ActionApprovalOutcome, } | { "method": "global_subscribe" } | { "method": "session_ping" } | { "method": "thread_rename", thread_id: string, title: string, } | { "method": "thread_archive", thread_id: string, } | { "method": "thread_unarchive", thread_id: string, } | { "method": "thread_delete", thread_id: string, } | { "method": "project_delete", project_id: string, } | { "method": "unknown" };
+export type Command = { "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "queued_turn_edit", thread_id: string, turn_id: string, message: UserMessage, } | { "method": "queued_turn_reorder", thread_id: string, ordered_turn_ids: Array<string>, } | { "method": "queued_turn_promote_to_steer", thread_id: string, turn_id: string, } | { "method": "workspace_merge", project_id: string, workspace_id: string, merge_target_branch?: string | null, } | { "method": "workspace_clean", project_id: string, workspace_id: string, force: boolean, } | { "method": "checkpoint_restore", thread_id: string, target_turn_id: string, restore_mode: RestoreMode, checkpoint_id?: string | null, confirm_skipped_files: boolean, } | { "method": "checkpoint_undo_restore", thread_id: string, } | { "method": "quick_action_run", project_id: string, workspace_id: string, thread_id?: string | null, action_id: string, } | { "method": "action_approval_respond", approval_id: string, outcome: ActionApprovalOutcome, } | { "method": "global_subscribe" } | { "method": "session_ping" } | { "method": "thread_rename", thread_id: string, title: string, } | { "method": "thread_archive", thread_id: string, } | { "method": "thread_unarchive", thread_id: string, } | { "method": "thread_pin", thread_id: string, } | { "method": "thread_unpin", thread_id: string, } | { "method": "thread_snooze", thread_id: string, snoozed_until: number, } | { "method": "thread_wake", thread_id: string, } | { "method": "thread_delete", thread_id: string, } | { "method": "project_delete", project_id: string, } | { "method": "unknown" };
 
 /**
  * A command tagged with its idempotency key.
  */
-export type CommandEnvelope = { command_id: string, } & ({ "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "queued_turn_edit", thread_id: string, turn_id: string, message: UserMessage, } | { "method": "queued_turn_reorder", thread_id: string, ordered_turn_ids: Array<string>, } | { "method": "queued_turn_promote_to_steer", thread_id: string, turn_id: string, } | { "method": "workspace_merge", project_id: string, workspace_id: string, merge_target_branch?: string | null, } | { "method": "workspace_clean", project_id: string, workspace_id: string, force: boolean, } | { "method": "checkpoint_restore", thread_id: string, target_turn_id: string, restore_mode: RestoreMode, checkpoint_id?: string | null, confirm_skipped_files: boolean, } | { "method": "checkpoint_undo_restore", thread_id: string, } | { "method": "quick_action_run", project_id: string, workspace_id: string, thread_id?: string | null, action_id: string, } | { "method": "action_approval_respond", approval_id: string, outcome: ActionApprovalOutcome, } | { "method": "global_subscribe" } | { "method": "session_ping" } | { "method": "thread_rename", thread_id: string, title: string, } | { "method": "thread_archive", thread_id: string, } | { "method": "thread_unarchive", thread_id: string, } | { "method": "thread_delete", thread_id: string, } | { "method": "project_delete", project_id: string, } | { "method": "unknown" });
+export type CommandEnvelope = { command_id: string, } & ({ "method": "session_hello" } & HelloParams | { "method": "thread_create" } & ThreadCreateParams | { "method": "thread_subscribe" } & ThreadSubscribeParams | { "method": "message_submit" } & MessageSubmitParams | { "method": "turn_cancel", thread_id: string, turn_id: string, hold_queue: boolean, } | { "method": "queued_turn_cancel", thread_id: string, turn_id: string, } | { "method": "queue_resume", thread_id: string, } | { "method": "approval_respond", thread_id: string, approval_id: string, decision: ApprovalDecision, client_id?: string | null, } | { "method": "queued_turn_edit", thread_id: string, turn_id: string, message: UserMessage, } | { "method": "queued_turn_reorder", thread_id: string, ordered_turn_ids: Array<string>, } | { "method": "queued_turn_promote_to_steer", thread_id: string, turn_id: string, } | { "method": "workspace_merge", project_id: string, workspace_id: string, merge_target_branch?: string | null, } | { "method": "workspace_clean", project_id: string, workspace_id: string, force: boolean, } | { "method": "checkpoint_restore", thread_id: string, target_turn_id: string, restore_mode: RestoreMode, checkpoint_id?: string | null, confirm_skipped_files: boolean, } | { "method": "checkpoint_undo_restore", thread_id: string, } | { "method": "quick_action_run", project_id: string, workspace_id: string, thread_id?: string | null, action_id: string, } | { "method": "action_approval_respond", approval_id: string, outcome: ActionApprovalOutcome, } | { "method": "global_subscribe" } | { "method": "session_ping" } | { "method": "thread_rename", thread_id: string, title: string, } | { "method": "thread_archive", thread_id: string, } | { "method": "thread_unarchive", thread_id: string, } | { "method": "thread_pin", thread_id: string, } | { "method": "thread_unpin", thread_id: string, } | { "method": "thread_snooze", thread_id: string, snoozed_until: number, } | { "method": "thread_wake", thread_id: string, } | { "method": "thread_delete", thread_id: string, } | { "method": "project_delete", project_id: string, } | { "method": "unknown" });
 
 /**
  * The reply to a command envelope.
@@ -73,6 +73,34 @@ export type PongResult = { server_time: number, };
 export type ProviderRefreshResult = { providers: Array<ProviderSummary>, };
 
 /**
+ * One provider's installed and published versions with the compiled update action.
+ *
+ * `command` and `command_digest` are present only while an update is actually available, so a
+ * client confirms the exact command before starting anything.
+ */
+export type ProviderUpdateCheck = { provider_id: string, installed_version: string | null, latest_version: string | null, availability: UpdateAvailability, command: string | null, command_digest: string | null, };
+
+/**
+ * The provider update report returned by `provider_update_check`.
+ */
+export type ProviderUpdateCheckResult = { providers: Array<ProviderUpdateCheck>, };
+
+/**
+ * Outcome of `provider_update_start`: the job id, or the reason nothing ran.
+ */
+export type ProviderUpdateStart = { "status": "accepted", job_id: string, } | { "status": "rejected", reason: string, };
+
+/**
+ * Parameters for starting one provider update.
+ */
+export type ProviderUpdateStartParams = { provider_id: string, command_digest: string, };
+
+/**
+ * Parameters for reading one provider update job.
+ */
+export type ProviderUpdateStatusParams = { job_id: string, };
+
+/**
  * The structured error object carried by a JSON-RPC error frame.
  */
 export type RpcErrorObject = { code: number, message: string, data: unknown, };
@@ -116,3 +144,21 @@ export type ThreadSubscribeResult = { thread: Thread, turns: Array<Turn>, queued
  * The active-turn hot buffer snapshot returned when subscribing mid-stream.
  */
 export type TurnHotSnapshot = { turn_id: string, delta_seq: number, base_seq: number, text: string, reasoning: string, active_tools: Array<ToolCallProgress>, approx_bytes: number, overflow_blob_sha256: string | null, overflow_truncated: boolean, };
+
+/**
+ * Whether an installed built-in provider can be updated, or why it cannot be checked.
+ *
+ * A value introduced by a newer host degrades to `Unknown` instead of failing, because an older
+ * client can still render the other providers of the same result.
+ */
+export type UpdateAvailability = "available" | "up_to_date" | "unknown" | "unsupported";
+
+/**
+ * One provider update job with its bounded trailing output.
+ */
+export type UpdateJob = { job_id: string, provider_id: string, status: UpdateJobStatus, output_tail: string, restart_advisory: string | null, };
+
+/**
+ * Lifecycle of one provider update job.
+ */
+export type UpdateJobStatus = "running" | "succeeded" | "failed" | "unknown";

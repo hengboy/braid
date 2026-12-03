@@ -198,6 +198,7 @@ function descriptor(): HostDescriptor {
       supports_diagnostics: false,
       supports_pr_sync: false,
       supports_handoff: false,
+      supports_issue_sync: false,
     },
   };
 }
@@ -2721,5 +2722,163 @@ describe("quick actions, queued edits, undo feedback and safe PR links", () => {
     const link = screen.getByRole("link", { name: "#2 open" });
     expect(link).toHaveAttribute("href", "https://github.com/org/repo/pull/1");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+});
+
+/** Step 8 composer drop and per-thread batch application at the App boundary. */
+describe("Step 8 composer references and partial batch results", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  const composerPlaceholder = "Ask anything, @ to mention, / for actions";
+
+  function arrangementRow(
+    threadId: string,
+    overrides: Partial<Thread> = {},
+  ): Thread {
+    return threadFixture({
+      thread_id: threadId,
+      project_id: "proj-1",
+      title: `${threadId} title`,
+      pinned_at: null,
+      snoozed_until: null,
+      archived_at: null,
+      ...overrides,
+    });
+  }
+
+  function dropTransfer(ids: string[]): DataTransfer {
+    return {
+      getData: vi.fn((type: string) =>
+        type === "application/x-braid-threads" ? JSON.stringify(ids) : "",
+      ),
+      setData: vi.fn(),
+      clearData: vi.fn(),
+      effectAllowed: "move",
+      dropEffect: "move",
+      types: ["application/x-braid-threads"],
+      files: [],
+      items: [],
+    } as unknown as DataTransfer;
+  }
+
+  it("dropping a thread selection on the composer inserts one braid-ctx reference per thread", async () => {
+    const client = createFakeClient();
+    const rows = [arrangementRow("ctx-one"), arrangementRow("ctx-two")];
+    client.store.setHostDescriptor(HOST, descriptor());
+    client.store.setProjects(HOST, [projectFixture()]);
+    client.store.setThreads(HOST, "proj-1", rows);
+    for (const row of rows) {
+      client.store.applySnapshot(HOST, row.thread_id, {
+        thread: row,
+        turns: [],
+        queued_turns: [],
+        approvals: [],
+        action_approvals: [],
+        attachments: [],
+        committed_seq: 1,
+        hot: null,
+      });
+    }
+    client.http.listTurns.mockResolvedValue([]);
+
+    renderApp(client);
+    const composer = (await screen.findByPlaceholderText(
+      composerPlaceholder,
+    )) as HTMLTextAreaElement;
+    const transfer = dropTransfer(["ctx-one", "ctx-two"]);
+    fireEvent.dragOver(composer, { dataTransfer: transfer });
+    fireEvent.drop(composer, { dataTransfer: transfer });
+
+    await waitFor(() => {
+      expect(composer.value).toContain("braid-ctx://v1/thread/ctx-one");
+      expect(composer.value).toContain("braid-ctx://v1/thread/ctx-two");
+    });
+  });
+
+  it("a rejected archive member is reported without rolling back accepted members", async () => {
+    const client = createFakeClient();
+    const accepted = arrangementRow("accepted");
+    const queued = arrangementRow("queued");
+    client.store.setHostDescriptor(HOST, descriptor());
+    client.store.setProjects(HOST, [projectFixture()]);
+    client.store.setThreads(HOST, "proj-1", [accepted, queued]);
+    for (const row of [accepted, queued]) {
+      client.store.applySnapshot(HOST, row.thread_id, {
+        thread: row,
+        turns: [],
+        queued_turns: [],
+        approvals: [],
+        action_approvals: [],
+        attachments: [],
+        committed_seq: 1,
+        hot: null,
+      });
+    }
+    client.http.listTurns.mockResolvedValue([]);
+    client.submit.mockImplementation(async (command: AnyRecord) => {
+      if (
+        command.method === "thread_archive" &&
+        command.thread_id === "queued"
+      ) {
+        throw new Error("thread has a queued turn");
+      }
+      if (command.method === "thread_archive") {
+        const current = client.store
+          .getState()
+          .hosts[HOST]?.threads.find(
+            (item) => item.thread_id === command.thread_id,
+          );
+        client.store.applyEvent(HOST, {
+          seq: 20,
+          stream_id: `thread:${String(command.thread_id)}`,
+          event: {
+            type: "thread_updated",
+            thread: { ...(current as Thread), archived_at: 50 },
+          },
+        });
+      }
+      return {
+        command_id: String(command.command_id ?? "cmd-1"),
+        status: "accepted",
+        data: null,
+        error: null,
+      };
+    });
+
+    renderApp(client);
+    await screen.findByRole("region", { name: "Active" });
+    const first = document.querySelector(
+      '[data-thread-card][data-thread-id="accepted"]',
+    ) as HTMLElement;
+    const second = document.querySelector(
+      '[data-thread-card][data-thread-id="queued"]',
+    ) as HTMLElement;
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    fireEvent.click(first, { metaKey: true });
+    fireEvent.click(second, { metaKey: true });
+
+    const transfer = dropTransfer(["accepted", "queued"]);
+    const settled = screen.getByRole("region", { name: "Settled" });
+    fireEvent.dragStart(first, { dataTransfer: transfer });
+    fireEvent.dragOver(settled, { dataTransfer: transfer });
+    fireEvent.drop(settled, { dataTransfer: transfer });
+
+    await waitFor(() =>
+      expect(
+        dispatched(client, "thread_archive").map((entry) => entry.thread_id),
+      ).toEqual(expect.arrayContaining(["accepted", "queued"])),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(/queued/i);
+    const acceptedRow = document.querySelector(
+      '[data-thread-card][data-thread-id="accepted"]',
+    ) as HTMLElement;
+    expect(acceptedRow).toHaveAttribute("data-archived", "true");
+    const queuedRow = document.querySelector(
+      '[data-thread-card][data-thread-id="queued"]',
+    ) as HTMLElement;
+    expect(queuedRow).not.toHaveAttribute("data-archived", "true");
   });
 });

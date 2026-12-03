@@ -1,5 +1,11 @@
 import type { HostDescriptor } from "@braid/protocol-ts";
-import { ChevronDown, Monitor } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Monitor,
+  PanelLeft,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 
@@ -12,13 +18,27 @@ export type HostHeaderProps = {
   /** Pending approvals across every connected host. */
   pendingApprovals?: number;
   onToggleHosts?: () => void;
+  /** Whether an earlier history entry still exists. */
+  canGoBack?: boolean;
+  /** Whether a later history entry still exists. */
+  canGoForward?: boolean;
+  onBack?: () => void;
+  onForward?: () => void;
+  /** Returns to the empty thread workspace from anywhere in the workbench. */
+  onHome?: () => void;
+  /** Collapses the desktop sidebar pane. */
+  onCollapse?: () => void;
 };
 
+/** Compact icon control used by the history, brand and collapse actions. */
+const iconControlClass =
+  "inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
+
 /**
- * Sidebar brand and host identity row. It names the workbench and summarises
- * the active host with a readiness dot; provider names stay out of the
- * sidebar, so the host identity is the only thing this row reports. In desktop
- * multi-host mode the capsule is the trigger for the host switcher.
+ * Sidebar brand and host identity row. The Braid mark is the home action and
+ * sits beside the bounded history controls; provider names stay out of the
+ * sidebar, so the host capsule is the only thing that reports readiness. In
+ * desktop multi-host mode the capsule is the trigger for the host switcher.
  */
 export function HostHeader({
   descriptor,
@@ -26,6 +46,12 @@ export function HostHeader({
   open = false,
   pendingApprovals = 0,
   onToggleHosts,
+  canGoBack = false,
+  canGoForward = false,
+  onBack,
+  onForward,
+  onHome,
+  onCollapse,
 }: HostHeaderProps) {
   const allReady = (descriptor?.available_providers ?? []).every(
     (provider) => provider.health.status === "ready",
@@ -94,32 +120,71 @@ export function HostHeader({
     "flex min-w-0 items-center gap-1.5 rounded-full border border-border bg-surface-muted/60 px-2 py-1";
 
   return (
-    <header className="flex items-center justify-between gap-2 px-3 py-3">
-      <div className="flex min-w-0 items-center gap-2">
+    <header className="flex flex-wrap items-center gap-1.5 px-2 py-2">
+      <button
+        type="button"
+        aria-label="Braid home"
+        title="Braid home"
+        onClick={onHome}
+        className={iconControlClass}
+      >
         <img
           src="/favicon.svg"
-          alt="Braid"
+          alt=""
+          aria-hidden="true"
           className="size-[18px] shrink-0 invert opacity-80"
         />
-        <span className="text-sm font-semibold tracking-tight">Braid</span>
-      </div>
-      {interactive ? (
+      </button>
+      <div className="flex shrink-0 items-center gap-0.5">
         <button
           type="button"
-          aria-label={`Switch host: ${displayName}`}
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          onClick={onToggleHosts}
-          className={cn(
-            capsuleClass,
-            "transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-          )}
+          aria-label="Back"
+          title="Back"
+          disabled={!canGoBack}
+          onClick={onBack}
+          className={iconControlClass}
         >
-          {capsule}
+          <ChevronLeft aria-hidden="true" className="size-4" />
         </button>
-      ) : (
-        <div className={capsuleClass}>{capsule}</div>
-      )}
+        <button
+          type="button"
+          aria-label="Forward"
+          title="Forward"
+          disabled={!canGoForward}
+          onClick={onForward}
+          className={iconControlClass}
+        >
+          <ChevronRight aria-hidden="true" className="size-4" />
+        </button>
+      </div>
+      <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
+        {interactive ? (
+          <button
+            type="button"
+            aria-label={`Switch host: ${displayName}`}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            onClick={onToggleHosts}
+            className={cn(
+              capsuleClass,
+              "transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            )}
+          >
+            {capsule}
+          </button>
+        ) : (
+          <div className={capsuleClass}>{capsule}</div>
+        )}
+        <button
+          type="button"
+          aria-label="Collapse sidebar"
+          title="Collapse sidebar"
+          onClick={onCollapse}
+          className={iconControlClass}
+        >
+          <PanelLeft aria-hidden="true" className="size-3.5" />
+        </button>
+      </div>
     </header>
   );
 }

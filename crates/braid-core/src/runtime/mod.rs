@@ -32,9 +32,9 @@ use braid_protocol::error::ErrorCode;
 
 use crate::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
-    GitWorkspacePort, NormalizedAgentEvent, PortError, PullRequestPort, QuickActionRunnerPort,
-    QuickActionSpawnRequest, WorkspaceWatcherPort, WorktreeCheckout, WorktreeMergeOutcome,
-    WorktreeMergeRequest, WorktreeRequest,
+    ForgeReadPort, GitWorkspacePort, NormalizedAgentEvent, PortError, PullRequestPort,
+    QuickActionRunnerPort, QuickActionSpawnRequest, WorkspaceWatcherPort, WorktreeCheckout,
+    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRequest,
 };
 
 /// Externally owned capabilities the runtime invokes on behalf of a command.
@@ -53,6 +53,8 @@ pub struct RuntimePorts {
     pub quick_action: Arc<dyn QuickActionRunnerPort>,
     /// Read-only pull request stacks above a thread's branch.
     pub pull_request: Arc<dyn PullRequestPort>,
+    /// Read-only open pull requests and issues of a project.
+    pub forge: Arc<dyn ForgeReadPort>,
 }
 
 impl Default for RuntimePorts {
@@ -62,7 +64,8 @@ impl Default for RuntimePorts {
             git: ports.clone(),
             watcher: ports.clone(),
             quick_action: ports.clone(),
-            pull_request: ports,
+            pull_request: ports.clone(),
+            forge: ports,
         }
     }
 }
@@ -166,6 +169,9 @@ impl QuickActionRunnerPort for UnavailablePorts {
 
 /// A host without forge support reports an empty stack instead of an error.
 impl PullRequestPort for UnavailablePorts {}
+
+/// A host without forge support reports every project itself as unavailable.
+impl ForgeReadPort for UnavailablePorts {}
 
 /// Receives normalised agent events for persistence and fan-out.
 ///

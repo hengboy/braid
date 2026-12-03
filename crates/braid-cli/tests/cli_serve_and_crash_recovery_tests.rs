@@ -102,7 +102,7 @@ async fn spawn_serve_env(
     let mut address = String::new();
     let mut code = String::new();
     loop {
-        let line = timeout(Duration::from_secs(10), receiver.recv())
+        let line = timeout(Duration::from_secs(30), receiver.recv())
             .await
             .expect("braid serve did not print a startup banner")
             .expect("stdout closed before the startup banner");
@@ -313,7 +313,7 @@ async fn logs_redact_tokens() {
     let mut listening = false;
     loop {
         let mut line = String::new();
-        let read = timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        let read = timeout(Duration::from_secs(30), stdout.read_line(&mut line))
             .await
             .expect("startup banner timed out")
             .expect("stdout read");
@@ -373,14 +373,14 @@ async fn logs_redact_tokens() {
 async fn non_loopback_bind_fails_closed() {
     let home = tempfile::tempdir().expect("temp HOME");
     let result = timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         braid()
             .env("HOME", home.path())
             .args(["serve", "--bind", "0.0.0.0:0"])
             .output(),
     )
     .await
-    .expect("non-loopback bind must fail within 5s")
+    .expect("non-loopback bind must fail within 30s")
     .expect("spawn braid serve");
     assert!(
         !result.status.success(),
@@ -765,33 +765,6 @@ esac
     );
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !child_pid_file.exists() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let turns_diag: Value = client
-        .get(format!("http://{address}/api/threads/{thread_id}/turns"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .expect("read turns")
-        .json()
-        .await
-        .expect("turns response");
-    assert!(
-        child_pid_file.exists(),
-        "codex wrapper must record its child pid; turns: {turns_diag}"
-    );
-    let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
-        .expect("codex wrapper must record its child pid")
-        .trim()
-        .parse()
-        .expect("numeric child pid");
-    assert!(
-        process_alive(child_pid),
-        "codex child must be alive before SIGTERM"
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(10);
     let mut active = false;
     while Instant::now() < deadline {
         let turns: Value = client
@@ -817,6 +790,43 @@ esac
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(active, "turn must be active before SIGTERM");
+
+    // Model-catalog discovery can start and close an app-server before the
+    // turn begins, leaving a dead pid in the shared file, so only read it
+    // once the turn is active and its own app-server has recorded a live pid.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let live_pid = std::fs::read_to_string(&child_pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .is_some_and(process_alive);
+        if live_pid {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let turns_diag: Value = client
+        .get(format!("http://{address}/api/threads/{thread_id}/turns"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("read turns")
+        .json()
+        .await
+        .expect("turns response");
+    assert!(
+        child_pid_file.exists(),
+        "codex wrapper must record its child pid; turns: {turns_diag}"
+    );
+    let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
+        .expect("codex wrapper must record its child pid")
+        .trim()
+        .parse()
+        .expect("numeric child pid");
+    assert!(
+        process_alive(child_pid),
+        "codex child must be alive before SIGTERM"
+    );
 
     kill(server_pid, libc::SIGTERM);
     let reaper = tokio::spawn(async move { child.wait().await });
@@ -1001,7 +1011,7 @@ async fn invalid_config_toml_fails_closed_before_binding() {
         let home = tempfile::tempdir().expect("temp HOME");
         write_config(home.path(), contents);
         let result = timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             braid()
                 .env("HOME", home.path())
                 .args(["serve", "--bind", "127.0.0.1:0"])

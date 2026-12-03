@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use braid_adapters::acp::AcpAdapter;
+use braid_adapters::maintenance::ProviderMaintenanceService;
 use braid_adapters::opencode::OpenCodeAdapter;
 use braid_adapters::process::WatchdogTimeouts;
 use braid_adapters::registry::{AdapterRegistry, RuntimeLimits as AdapterRuntimeLimits};
@@ -26,14 +27,16 @@ use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
 use braid_core::host_registry::HostRegistry;
-use braid_core::ports::{ProviderAdapter, ProviderRegistry, QuickActionRunnerPort, SecretStore};
+use braid_core::ports::{
+    ProviderAdapter, ProviderMaintenance, ProviderRegistry, QuickActionRunnerPort, SecretStore,
+};
 use braid_core::runtime::{
     ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts,
 };
 use braid_core::storage::{Storage, StorageConfig, default_data_dir};
 use braid_git::{
-    GitDiffService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
-    WorkspaceWatcherConfig,
+    GitDiffService, GitForgeReadService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig,
+    WorkspaceWatcher, WorkspaceWatcherConfig,
 };
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind};
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION};
@@ -533,6 +536,12 @@ async fn start_host(
     }
     let providers: Arc<dyn ProviderRegistry> = registry;
 
+    // Provider maintenance shares the registry the runtime dispatches through, so a post-update
+    // probe observes the CLI that was just replaced.
+    let provider_maintenance: Arc<dyn ProviderMaintenance> = Arc::new(
+        ProviderMaintenanceService::production(Arc::clone(&providers)),
+    );
+
     let trust_store_path = data_dir.join("trusted_actions.json");
     let pty = Arc::new(PtyManager::new(PtyManagerConfig {
         max_sessions: usize::try_from(config.max_pty_sessions)
@@ -553,6 +562,7 @@ async fn start_host(
         watcher: watcher.clone(),
         quick_action: pty.clone(),
         pull_request: Arc::new(GitPullRequestService::new()),
+        forge: Arc::new(GitForgeReadService::new()),
     };
 
     let runtime_handle = Runtime::spawn_with_ports(
@@ -655,6 +665,7 @@ async fn start_host(
             data_dir: data_dir.clone(),
             supports_sdk_bridge,
             lightweight_generation_timeout,
+            provider_maintenance: Some(provider_maintenance),
             ..ServerCollaborators::default()
         },
     );
@@ -710,6 +721,7 @@ fn host_descriptor(
             supports_remote_fs,
             supports_diagnostics: true,
             supports_pr_sync: true,
+            supports_issue_sync: true,
             supports_handoff: true,
         },
     }
@@ -723,6 +735,8 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(move |app| {
             let handle = start_local_host(data_dir.clone()).map_err(std::io::Error::other)?;
             let store = handle.secret_store();
@@ -772,7 +786,8 @@ pub fn run() {
             commands::reveal_in_file_manager,
             commands::window_control,
             commands::update_tray_badge,
-            commands::update_tray_menu
+            commands::update_tray_menu,
+            commands::desktop_environment
         ])
         .on_window_event(|window, event| {
             let tauri::WindowEvent::CloseRequested { api, .. } = event else {

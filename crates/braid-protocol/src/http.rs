@@ -5,7 +5,7 @@ use ts_rs::TS;
 
 use crate::domain::{
     ActionApproval, CheckpointRecord, Project, QuickActionSummary, Thread, TrustWarning, Turn,
-    Workspace,
+    TurnUsage, Workspace,
 };
 use crate::error::ErrorCode;
 use crate::host::HostDescriptor;
@@ -523,6 +523,103 @@ pub struct PullRequestRecord {
 #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
 pub struct PullRequestsResponse {
     pub pull_requests: Vec<PullRequestRecord>,
+}
+
+wire_enum! {
+    /// Why one thread matched a search query.
+    #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+    ThreadMatchKind {
+        Title => "title",
+        Message => "message",
+    }
+}
+
+/// One thread returned by `GET /api/threads/search`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ThreadSearchResult {
+    pub thread_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub match_kind: ThreadMatchKind,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub archived_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+/// Bounded thread search answer, newest title match first.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ThreadSearchResponse {
+    pub results: Vec<ThreadSearchResult>,
+}
+
+/// Token and cost usage of one group or of the whole period.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UsageGroup {
+    pub key: String,
+    pub usage: TurnUsage,
+}
+
+/// Aggregated turn usage over one trailing period, grouped by provider, model and project.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UsageSummary {
+    pub days: i64,
+    pub totals: TurnUsage,
+    pub providers: Vec<UsageGroup>,
+    pub models: Vec<UsageGroup>,
+    pub projects: Vec<UsageGroup>,
+}
+
+/// One open pull request of a project.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct PullRequestSummary {
+    pub number: i64,
+    pub title: String,
+    pub state: PullRequestState,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub url: String,
+}
+
+/// One open issue of a project.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct IssueSummary {
+    pub number: i64,
+    pub title: String,
+    pub labels: Vec<String>,
+    pub url: String,
+}
+
+/// Live pull request listing for one project, or its explicit unavailable state.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProjectPullRequests {
+    pub project_id: String,
+    pub pull_requests: Vec<PullRequestSummary>,
+    pub unavailable: bool,
+}
+
+/// Live issue listing for one project, or its explicit unavailable state.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProjectIssues {
+    pub project_id: String,
+    pub issues: Vec<IssueSummary>,
+    pub unavailable: bool,
 }
 
 wire_enum! {

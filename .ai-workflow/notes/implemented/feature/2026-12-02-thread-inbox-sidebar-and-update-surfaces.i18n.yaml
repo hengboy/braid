@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (.ai-workflow/notes/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+# ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-02-thread-inbox-sidebar-and-update-surfaces.md
+2026-12-02-thread-inbox-sidebar-and-update-surfaces.md: 96f3420bcb105999aa86ab9b8f15b3399979a223
+2026-12-02-thread-inbox-sidebar-and-update-surfaces.zh.md: bdeee5cb068a29a8f7859de5c2a3c6d0a015dd37

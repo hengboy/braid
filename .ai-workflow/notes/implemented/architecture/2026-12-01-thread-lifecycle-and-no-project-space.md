@@ -38,3 +38,4 @@ Thread and project lifecycle are explicit, additive and guarded, and "no project
 - Assistant Markdown is inert: raw HTML never renders and an unsupported link scheme stays as plain text, so provider output cannot navigate or execute in the workbench origin.
 - The sidebar trades permanent chrome for hover and focus affordances, so the controls must stay reachable by keyboard and a destructive action always confirms.
 - No Project is a context, not a repository: it needs no registration, cannot be a Git checkout, and the model cascade, composer and All archived group treat it like any other selectable context.
+- The sidebar navigation and read surfaces layered over these lifecycle decisions are recorded by the [thread inbox feature note](../feature/2026-12-02-thread-inbox-sidebar-and-update-surfaces.md); the lifecycle, hidden No Project and workbench decisions in this record remain current.

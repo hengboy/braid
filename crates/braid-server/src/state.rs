@@ -10,7 +10,7 @@ use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
 use braid_core::host_registry::HostRegistry;
-use braid_core::ports::ProviderRegistry;
+use braid_core::ports::{ProviderMaintenance, ProviderRegistry};
 use braid_core::runtime::{RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, default_data_dir};
 use braid_git::GitDiffService;
@@ -66,6 +66,8 @@ pub struct ServerCollaborators {
     pub lightweight_generation_timeout: Duration,
     /// Web client assets compiled into the binary, served when no `web_dist` is configured.
     pub embedded_web: Option<Arc<dyn StaticAssets>>,
+    /// Provider update checks and jobs, absent on a host that does not maintain its CLIs.
+    pub provider_maintenance: Option<Arc<dyn ProviderMaintenance>>,
 }
 
 impl Default for ServerCollaborators {
@@ -86,6 +88,7 @@ impl Default for ServerCollaborators {
             started_at_ms: braid_core::now_ms(),
             lightweight_generation_timeout: DEFAULT_LIGHTWEIGHT_GENERATION_TIMEOUT,
             embedded_web: None,
+            provider_maintenance: None,
         }
     }
 }
@@ -132,6 +135,8 @@ pub struct ServerState {
     pub lightweight_generation_timeout: Duration,
     /// Web client assets compiled into the binary, served when no `web_dist` is configured.
     pub embedded_web: Option<Arc<dyn StaticAssets>>,
+    /// Provider update checks and jobs, absent when this host does not maintain its CLIs.
+    pub provider_maintenance: Option<Arc<dyn ProviderMaintenance>>,
     /// Monotonic counter used to label WebSocket sessions.
     sessions: AtomicU64,
     /// Digests of pairing codes this listener already burned, newest last.
@@ -202,6 +207,7 @@ impl ServerState {
             started_at_ms: collaborators.started_at_ms,
             lightweight_generation_timeout: collaborators.lightweight_generation_timeout,
             embedded_web: collaborators.embedded_web,
+            provider_maintenance: collaborators.provider_maintenance,
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
         })

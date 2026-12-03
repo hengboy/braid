@@ -10,7 +10,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { getPlatform, type PlatformMode } from "@/platform";
-import { ThreadListColumn } from "../thread";
+import { ThreadListColumn, type ThreadListSearch } from "../thread";
 import {
   RemoteDirectoryBrowser,
   type RemoteFsListing,
@@ -20,6 +20,12 @@ export type ProjectSidebarProps = {
   projects: Project[];
   onSelectProject?: (projectId: string) => void;
   onCreateProject: (request: CreateProjectRequest) => Promise<void>;
+  /**
+   * Opens the registration dialog instead of the inline form. When supplied,
+   * the sidebar never renders its own fields: the dialog owns the picker and
+   * the remote directory browser.
+   */
+  onAddProject?: () => void;
   mode: PlatformMode;
   /** Host the sidebar is acting on; an omitted kind is treated as local. */
   hostKind?: HostKind;
@@ -36,6 +42,7 @@ export type ProjectSidebarProps = {
   noProjectProject?: Project | null;
   /** Archived threads across every project and the hidden scratch space. */
   archivedThreads?: Thread[];
+  storedArchivedThreads?: Thread[];
   /** Flat thread list used when `threadsByProject` is not supplied. */
   threads?: Thread[];
   selectedProjectId: string | null;
@@ -58,6 +65,15 @@ export type ProjectSidebarProps = {
   onUnarchiveThread?: (threadId: string) => void;
   onRenameThread?: (threadId: string, title: string) => void;
   onDeleteThread?: (threadId: string) => void;
+  /** A settled search whose rows replace the grouped list. */
+  search?: ThreadListSearch | null;
+  /** Sidebar arrangement: one inbox or project folders. */
+  sidebarMode?: "inbox" | "folders";
+  /** Whether the Working shelf is enabled in inbox mode. */
+  workingShelf?: boolean;
+  onPinThread?: (threadId: string) => void;
+  onUnpinThread?: (threadId: string) => void;
+  onSnoozeThreads?: (threadIds: string[], snoozedUntil: number) => void;
 };
 
 /** Human-readable text for a rejected project registration. */
@@ -71,15 +87,16 @@ function projectErrorText(error: unknown): string {
 }
 
 /**
- * Sidebar navigation: the PROJECTS header with its icon add control, the
- * collapsible registration form directly below it, then the grouped projects.
- * The form is open while the host has no projects and collapses once a project
- * exists.
+ * Sidebar navigation: the PROJECTS header with its icon add control, then the
+ * grouped projects. A host that routes registration through the shared dialog
+ * renders only the control; a direct caller without that callback keeps the
+ * original inline form beside it.
  */
 export function ProjectSidebar({
   projects,
   onSelectProject,
   onCreateProject,
+  onAddProject,
   mode,
   hostKind,
   capabilities,
@@ -90,6 +107,7 @@ export function ProjectSidebar({
   noProjectThreads,
   noProjectProject,
   archivedThreads,
+  storedArchivedThreads,
   selectedProjectId,
   selectedThreadId,
   onSelectThread,
@@ -104,6 +122,12 @@ export function ProjectSidebar({
   onUnarchiveThread,
   onRenameThread,
   onDeleteThread,
+  search,
+  sidebarMode = "inbox",
+  workingShelf = true,
+  onPinThread,
+  onUnpinThread,
+  onSnoozeThreads,
 }: ProjectSidebarProps) {
   const [name, setName] = useState("");
   const [rootPath, setRootPath] = useState("");
@@ -113,7 +137,9 @@ export function ProjectSidebar({
   const hasProjects = projects.length > 0;
   const [formOpen, setFormOpen] = useState(!hasProjects);
   const [formTouched, setFormTouched] = useState(false);
+  const inlineForm = onAddProject === undefined;
   const formVisible =
+    inlineForm &&
     formOpen &&
     (formTouched ||
       !hasProjects ||
@@ -200,9 +226,13 @@ export function ProjectSidebar({
           className="size-6 shrink-0 p-0"
           aria-label="Add project"
           title="Add project"
-          aria-expanded={formVisible}
-          aria-controls="add-project-form"
+          aria-expanded={inlineForm ? formVisible : undefined}
+          aria-controls={inlineForm ? "add-project-form" : undefined}
           onClick={() => {
+            if (onAddProject) {
+              onAddProject();
+              return;
+            }
             setFormOpen(!formVisible);
             setFormTouched(true);
           }}
@@ -264,11 +294,16 @@ export function ProjectSidebar({
         </form>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+      <div
+        data-testid="thread-list-scroll"
+        data-scroll="true"
+        className="min-h-0 flex-1 overflow-y-auto pr-0.5"
+      >
         <ThreadListColumn
           projects={projects}
           threadsByProject={threadsByProject}
           threads={threads}
+          search={search}
           selectedProjectId={selectedProjectId}
           selectedThreadId={selectedThreadId}
           onSelectProject={onSelectProject}
@@ -288,10 +323,16 @@ export function ProjectSidebar({
           noProjectThreads={noProjectThreads}
           noProjectProject={noProjectProject}
           archivedThreads={archivedThreads}
+          storedArchivedThreads={storedArchivedThreads}
           onArchiveThread={onArchiveThread}
           onUnarchiveThread={onUnarchiveThread}
           onRenameThread={onRenameThread}
           onDeleteThread={onDeleteThread}
+          mode={sidebarMode}
+          workingShelf={workingShelf}
+          onPinThread={onPinThread}
+          onUnpinThread={onUnpinThread}
+          onSnoozeThreads={onSnoozeThreads}
           hideHeading
         />
       </div>

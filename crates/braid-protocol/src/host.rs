@@ -82,6 +82,7 @@ pub struct HostCapabilities {
     pub supports_remote_fs: bool,
     pub supports_diagnostics: bool,
     pub supports_pr_sync: bool,
+    pub supports_issue_sync: bool,
     pub supports_handoff: bool,
 }
 
