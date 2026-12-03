@@ -455,7 +455,7 @@ impl RuntimeSink for ChannelSink {
 /// An asynchronous follow-up that runs only after the command transaction commits.
 enum Action {
     Dispatch {
-        thread: Thread,
+        thread: Box<Thread>,
         turn: Box<Turn>,
         cwd: PathBuf,
         /// Portable handoff summary prefixed to the provider context only.
@@ -2334,7 +2334,7 @@ impl Actor {
                     ));
                 }
                 outcome.actions.push(Action::Dispatch {
-                    thread: thread_after.clone(),
+                    thread: Box::new(thread_after.clone()),
                     turn: Box::new(turn.clone()),
                     cwd,
                     handoff: handoff.as_ref().map(|handoff| handoff.summary.clone()),
@@ -2582,7 +2582,7 @@ impl Actor {
                     turn_id: cancelled.turn_id,
                 });
                 outcome.actions.push(Action::Dispatch {
-                    thread: thread_after.clone(),
+                    thread: Box::new(thread_after.clone()),
                     turn: Box::new(turn.clone()),
                     cwd,
                     handoff: handoff.as_ref().map(|handoff| handoff.summary.clone()),
@@ -2707,7 +2707,7 @@ impl Actor {
                     ServerEvent::TurnStarted { turn: next.clone() },
                 ));
                 outcome.actions.push(Action::Dispatch {
-                    thread: thread_after,
+                    thread: Box::new(thread_after),
                     turn: Box::new(next),
                     cwd,
                     handoff: None,
@@ -2879,7 +2879,7 @@ impl Actor {
                 },
             ));
             outcome.actions.push(Action::Dispatch {
-                thread: thread_after,
+                thread: Box::new(thread_after),
                 turn: Box::new(next),
                 cwd,
                 handoff: None,
@@ -3372,7 +3372,7 @@ impl Actor {
                     turn_id: target_turn_id,
                 });
                 outcome.actions.push(Action::Dispatch {
-                    thread: thread_after,
+                    thread: Box::new(thread_after),
                     turn: Box::new(promoted.clone()),
                     cwd,
                     handoff: None,
@@ -3430,7 +3430,7 @@ impl Actor {
                     .events
                     .push(queue_changed_event(transaction, thread_id, false).await?);
                 outcome.actions.push(Action::Dispatch {
-                    thread: thread_after,
+                    thread: Box::new(thread_after),
                     turn: Box::new(promoted.clone()),
                     cwd,
                     handoff: None,
@@ -5188,7 +5188,7 @@ impl Actor {
                 },
             ));
             actions.push(Action::Dispatch {
-                thread: thread_after,
+                thread: Box::new(thread_after),
                 turn: Box::new(promoted),
                 cwd,
                 handoff: None,
@@ -5212,7 +5212,7 @@ impl Actor {
                     },
                 ));
                 actions.push(Action::Dispatch {
-                    thread: thread_after,
+                    thread: Box::new(thread_after),
                     turn: Box::new(next),
                     cwd,
                     handoff: None,
