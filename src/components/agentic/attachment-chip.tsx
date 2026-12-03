@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "../../lib/utils";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { ImageLightbox } from "./image-lightbox";
 
 export type AttachmentChipProps = {
   attachment: AttachmentInfo;
@@ -70,6 +71,7 @@ export function AttachmentChip({
   className,
 }: AttachmentChipProps) {
   const [state, setState] = useState<PreviewState>({ status: "idle" });
+  const [lightboxOpen, setLightboxOpen] = useState(false);
   const urls = useRef<Set<string>>(new Set());
 
   const track = (url: string): string => {
@@ -166,11 +168,25 @@ export function AttachmentChip({
       ) : null}
       {state.status === "ready" ? (
         state.kind === "image" ? (
-          <img
-            src={state.objectUrl}
-            alt={attachment.name}
-            className="max-h-48 max-w-full rounded-md border border-border"
-          />
+          <>
+            <button
+              type="button"
+              aria-label={`Open image: ${attachment.name}`}
+              className="max-w-full cursor-zoom-in self-start"
+              onClick={() => setLightboxOpen(true)}
+            >
+              <img
+                src={state.objectUrl}
+                alt={attachment.name}
+                className="max-h-48 max-w-full rounded-md border border-border"
+              />
+            </button>
+            <ImageLightbox
+              src={lightboxOpen ? state.objectUrl : null}
+              alt={attachment.name}
+              onClose={() => setLightboxOpen(false)}
+            />
+          </>
         ) : state.kind === "text" ? (
           <pre className="max-h-48 overflow-auto rounded-md bg-surface-muted p-2 font-mono text-xs whitespace-pre-wrap text-foreground">
             {state.text}

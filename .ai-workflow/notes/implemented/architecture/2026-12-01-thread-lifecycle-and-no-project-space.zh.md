@@ -15,10 +15,10 @@ Status: implemented
 - 迁移 `0005_hidden_projects_and_thread_archives.sql` 增加带默认值的 `proj_projects.hidden` 标记和可空的 `proj_threads.archived_at` 标记。二者都是增量的，旧版本仍能读取自己的行。
 - 隐藏的 No Project 空间使用固定 id `no-project`（`NO_PROJECT_ID`）。`POST /api/no-project` 负责确保其存在，`GET /api/no-project` 负责读取。其唯一的主工作区在没有已注册项目占用该根时使用规范化的主目录，否则创建并使用主目录旁的 `Braid Scratch` 目录。宿主无法解析主目录、主目录不是目录，或两个候选根都已被注册时，以 `invalid_state` 失败关闭；根冲突在写事务内再次检查，因此两个并发的确保操作不会各自插入一条。
 - 可见的项目列表排除隐藏行。隐藏空间中的线程始终绑定主工作区，不附加工作区监视器，不捕获检查点，也不调度拉取请求同步，因为它的根是共享暂存目录而不是仓库检出。
-- `thread_archive` 写入 `proj_threads.archived_at` 并发布 `thread_updated`；`thread_unarchive` 清除它；`thread_delete` 只删除该线程的 Braid 行——轮次、审批、检查点和拉取请求行——并发布 `thread_deleted`。每个命令都拒绝带有排队、准备中、运行中或等待审批轮次的线程。已归档行离开项目列表和最近线程列表，而 `GET /api/archived-threads` 按最新归档优先跨项目列出它们，直接读取线程仍会返回该行。
+- `thread_archive` 写入 `proj_threads.archived_at` 并发布 `thread_updated`；`thread_unarchive` 清除它；`thread_delete` 只删除该线程的 Braid 行——轮次、包含子审批的审批、子代理运行及其按序条目、检查点和拉取请求行——并发布 `thread_deleted`。每个命令都拒绝带有排队、准备中、运行中或等待审批轮次的线程。已归档行离开项目列表和最近线程列表，而 `GET /api/archived-threads` 按最新归档优先跨项目列出它们，直接读取线程仍会返回该行。
 - `project_delete` 拒绝隐藏空间、任何排队、准备中、运行中或等待审批的轮次，以及任何带有运行中终端会话的工作区。成功时它在同一事务中取消该项目待处理的 Quick Action 审批，发布 `action_approval_resolved` 汇总事件，尽力关闭提供方会话，只删除 Braid 行并发布 `project_deleted`。它从不删除磁盘上的文件。
 - 桌面 Shell 新增 `reveal_in_file_manager`，在编辑器启动相同的允许根、数据目录和控制字符校验之后，以不经过 Shell 的方式在文件管理器中显示规范化路径。
-- 模型级联保持一个固定的面板高度，三列各自独立滚动；智能体行携带更大的真实内联 Codex、Claude 和 OpenCode 品牌标识与品牌感知的标题大小写名称，模型行保留两行标签并在 `title` 中携带完整文本，每个智能体的模型列表和 `Favorites` 列表以不区分大小写且感知数字的方式排序模型并合并重复的模型 id，带限定符的 OpenCode 模型行把其上游路由显示为第二行，切换当前智能体会把 `Models` 列的滚动位置重置到顶部。助手输出通过 `react-markdown` 和 `remark-gfm` 渲染 GitHub 风格 Markdown，在围栏代码之外对行首的原始 HTML 块起始符加反斜杠转义，使 CommonMark 无法吞掉其后的 Markdown，并且由于未配置原始 HTML 插件，原始标记只作为惰性文本出现，只让 `http`、`https`、`mailto`、相对/锚点和 `braid-ctx` 链接保持可导航。撰写器的项目控件从目录注册项目：本地桌面宿主使用原生选择器，否则使用宿主目录浏览器或手动输入，并提供分隔的 `No Project` 选项。线程行和项目行在悬停或焦点时显示同级控件，使用分组的 Base UI 菜单执行归档、重命名、删除、复制、项目设置和显示。一个可折叠的全局 `Archived` 分组位于项目与 `No Project` 之下、设置页脚之上，`Project Settings` 聚焦所选项目卡片，智能体在选择器中显示内联 SVG 品牌标识，在已选模型触发器中显示带标签的标识和模型名，而不显示提供方展示名文本。
+- 模型级联保持一个固定的面板高度，三列各自独立滚动；智能体行携带更大的真实内联 Codex、Claude 和 OpenCode 品牌标识与品牌感知的标题大小写名称，模型行保留两行标签并在 `title` 中携带完整文本，每个智能体的模型列表和 `Favorites` 列表以不区分大小写且感知数字的方式排序模型并合并重复的模型 id，带限定符的 OpenCode 模型行把其上游路由显示为第二行，切换当前智能体会把 `Models` 列的滚动位置重置到顶部。助手输出通过 `react-markdown` 和 `remark-gfm` 渲染 GitHub 风格 Markdown，在围栏代码之外对行首的原始 HTML 块起始符加反斜杠转义，使 CommonMark 无法吞掉其后的 Markdown，只把预解析的单行与块级 `<details>`/`<summary>` 披露子集渲染为受控标记，而其他所有原始标签、属性、处理器、样式或脚本都保持惰性，只让 `http`、`https`、`mailto`、相对/锚点和 `braid-ctx` 链接保持可导航。收窄后的安全 details 边界记录在[会话详情、工具证据与父流子代理线程](2026-12-02-session-detail-and-subagent-threads.zh.md)。撰写器的项目控件从目录注册项目：本地桌面宿主使用原生选择器，否则使用宿主目录浏览器或手动输入，并提供分隔的 `No Project` 选项。线程行和项目行在悬停或焦点时显示同级控件，使用分组的 Base UI 菜单执行归档、重命名、删除、复制、项目设置和显示。一个可折叠的全局 `Archived` 分组位于项目与 `No Project` 之下、设置页脚之上，`Project Settings` 聚焦所选项目卡片，智能体在选择器中显示内联 SVG 品牌标识，在已选模型触发器中显示带标签的标识和模型名，而不显示提供方展示名文本。
 
 ## Alternatives considered
 
@@ -35,7 +35,7 @@ Status: implemented
 - 归档是标记而非删除：已归档线程保留其轮次和检查点，仍可被直接读取，同时离开驱动活跃工作的列表。
 - 隐藏空间的工作隔离但持久：它跨重启存活，不出现在任何可见列表，无法通过 `project_delete` 删除，也从不针对共享暂存根生成检查点或拉取请求读取。
 - 带守卫的转换失败关闭：忙碌的线程或项目以 `invalid_state` 被拒绝，而不是静默丢失排队或运行中的工作；项目删除还会取消其待处理的 Quick Action 审批，因此没有审批指向已移除的项目。
-- 助手的 Markdown 是惰性的：原始 HTML 从不渲染，不受支持的链接方案保持为纯文本，因此提供方输出无法在工作台源中导航或执行。
+- 助手的 Markdown 在一个披露子集之外是惰性的：只有预解析的单行与块级 `<details>`/`<summary>` 形式渲染为受控标记，其他原始标签保持为纯文本，不受支持的链接方案也保持为纯文本，因此提供方输出无法在工作台源中导航或执行。
 - 侧边栏以常驻界面换取悬停和焦点控件，因此这些控件必须保持键盘可达，破坏性操作始终需要确认。
 - No Project 是上下文而非仓库：它无需注册，不能成为 Git 检出，而模型级联、撰写器和全局已归档分组像对待任何其他可选上下文一样对待它。
 - 叠加在这些生命周期决定之上的侧边栏导航与读取界面由[线程收件箱功能记录](../feature/2026-12-02-thread-inbox-sidebar-and-update-surfaces.md)记录；本记录中的生命周期、隐藏 No Project 与工作台决定仍然有效。

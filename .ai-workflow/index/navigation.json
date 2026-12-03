@@ -5,7 +5,7 @@
       "id": "protocol",
       "path": "crates/braid-protocol",
       "owner_role": "backend",
-      "responsibility": "Canonical braid.v1 wire schema, forward-compatible wire enums and the TypeScript export binary.",
+      "responsibility": "Canonical braid.v1 wire schema, forward-compatible wire enums, provider-neutral tool categories, parent-stream subagent and session-boundary types, and the TypeScript export binary.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -13,7 +13,7 @@
       "id": "core-runtime",
       "path": "crates/braid-core",
       "owner_role": "backend",
-      "responsibility": "SQLite persistence, host identity, credentials, blob storage, the serial turn runtime and the hidden No Project scratch space.",
+      "responsibility": "SQLite persistence, host identity, credentials, blob storage, provider-neutral tool classification, the parent-stream subagent projection, guarded thread fork, the serial turn runtime and the hidden No Project scratch space.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -21,7 +21,7 @@
       "id": "adapters",
       "path": "crates/braid-adapters",
       "owner_role": "backend",
-      "responsibility": "Native stdio drivers for installed coding-agent CLIs and the provider registry.",
+      "responsibility": "Native stdio drivers for installed coding-agent CLIs, their provider-native subagent event projection and capability bits, and the provider registry.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -45,7 +45,7 @@
       "id": "server",
       "path": "crates/braid-server",
       "owner_role": "backend",
-      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane including workspace PTY listing, recent and archived thread reads and the hidden No Project space, static hosting and auth enforcement.",
+      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane including workspace PTY listing, recent and archived thread reads, the hidden No Project space and the confined workspace-file preview, static hosting and auth enforcement.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -69,7 +69,7 @@
       "id": "sidecar-sdk-bridge",
       "path": "sidecars/sdk-bridge",
       "owner_role": "backend",
-      "responsibility": "Optional Bun/TypeScript bridge that adapts the Claude Agent SDK to Braid's turn protocol and is never required by the Rust host.",
+      "responsibility": "Optional Bun/TypeScript bridge that adapts the Claude Agent SDK to Braid's turn protocol, streams its native child blocks and is never required by the Rust host.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -77,7 +77,7 @@
       "id": "client-runtime",
       "path": "packages/client-runtime",
       "owner_role": "frontend",
-      "responsibility": "UI-free per-host state store with live thread, workspace, attachment and checkpoint projections, bare-DTO RPC client, HTTP client with the recent-thread read and query keys.",
+      "responsibility": "UI-free per-host state store with live thread, workspace, attachment, checkpoint and subagent projections, workspace-file reads, bare-DTO RPC client, HTTP client with the recent-thread read and query keys.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -85,7 +85,7 @@
       "id": "workbench-ui",
       "path": "src",
       "owner_role": "frontend",
-      "responsibility": "React workbench, feature views, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and Archived group, credential-free tray status-menu publication and action routing, on-demand Shiki diff highlighting and the platform boundary between browser and desktop environments.",
+      "responsibility": "React workbench, feature views, categorised work log and tool inspectors, live work state, session-boundary cards and dividers, subagent child pane, media and question surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and Archived group, credential-free tray status-menu publication and action routing, on-demand Shiki diff highlighting and the platform boundary between browser and desktop environments.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -102,7 +102,7 @@
     {
       "id": "protocol",
       "name": "braid.v1 wire protocol and generated bindings",
-      "aliases": ["protocol", "wire-schema", "braid.v1", "protocol-ts"],
+      "aliases": ["protocol", "wire-schema", "braid.v1", "protocol-ts", "tool-call-category", "session-boundary"],
       "module_root": "protocol",
       "entries": ["crates/braid-protocol/src/lib.rs"],
       "symbols": [
@@ -139,6 +139,72 @@
         {
           "file": "crates/braid-protocol/src/host.rs",
           "name": "HostDescriptor",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "ToolCallCategory",
+          "kind": "enum",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "ToolCallProgress",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "ToolCallMetadata",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "SubagentRun",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "SubagentSummary",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "SubagentItem",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "SubagentCapabilities",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "WorktreeSetupPayload",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/domain.rs",
+          "name": "ContextCompactionPayload",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/rpc.rs",
+          "name": "SubagentHistoryResult",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/host.rs",
+          "name": "ProviderCapabilities",
           "kind": "struct",
           "visibility": "public"
         }
@@ -179,7 +245,7 @@
     {
       "id": "core-runtime",
       "name": "Host core storage and turn runtime",
-      "aliases": ["core-runtime", "braid-core", "runtime", "storage", "host-config", "orchestrator", "hot-buffer", "outbox", "trust", "quick-actions", "host-registry", "federation-registry", "fs-sandbox", "redaction", "diagnostics", "handoff", "hidden-projects", "thread-archive", "project-delete", "hidden-no-project"],
+      "aliases": ["core-runtime", "braid-core", "runtime", "storage", "host-config", "orchestrator", "hot-buffer", "outbox", "trust", "quick-actions", "host-registry", "federation-registry", "fs-sandbox", "redaction", "diagnostics", "handoff", "hidden-projects", "thread-archive", "project-delete", "hidden-no-project", "tool-activity", "subagent-projection", "thread-fork", "worktree-setup", "context-compaction"],
       "module_root": "core-runtime",
       "entries": ["crates/braid-core/src/lib.rs"],
       "symbols": [
@@ -314,6 +380,36 @@
           "name": "Storage::list_archived_threads",
           "kind": "method",
           "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/tool_activity.rs",
+          "name": "classify",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/tool_activity.rs",
+          "name": "MAX_DISPLAY_INPUT_BYTES",
+          "kind": "constant",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/subagents.rs",
+          "name": "bounded_item_text",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/subagents.rs",
+          "name": "SubagentCursor",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-core/src/runtime/subagents.rs",
+          "name": "SUBAGENT_ITEM_INLINE_CAP",
+          "kind": "constant",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -344,19 +440,26 @@
         "crates/braid-core/src/runtime/supervisor.rs",
         "crates/braid-core/src/runtime/worker.rs",
         "crates/braid-core/src/storage.rs",
-        "crates/braid-core/src/trust.rs"
+        "crates/braid-core/src/trust.rs",
+        "crates/braid-core/migrations/0007_subagents.sql",
+        "crates/braid-core/migrations/0008_thread_forks.sql",
+        "crates/braid-core/src/runtime/tool_activity.rs",
+        "crates/braid-core/src/runtime/subagents.rs"
       ],
       "tests": [
         "crates/braid-core/tests/host_registry_and_handoff_tests.rs",
         "crates/braid-core/tests/hot_buffer_and_subscribe_tests.rs",
         "crates/braid-core/tests/orchestrator_and_concurrency_tests.rs",
         "crates/braid-core/tests/storage_and_auth_tests.rs",
-        "crates/braid-core/tests/trust_and_quick_actions_tests.rs"
+        "crates/braid-core/tests/trust_and_quick_actions_tests.rs",
+        "crates/braid-core/tests/tool_activity_tests.rs",
+        "crates/braid-core/tests/subagent_and_session_detail_tests.rs",
+        "crates/braid-core/tests/session_detail_integration_tests.rs"
       ],
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs, bounded hot state, the workspace trust ceiling, the peer-host registry with SecretStore-only credentials, the sandboxed directory listing, shared redaction and diagnostics, bounded handoff and title generation, the hidden fixed-id No Project scratch space, guarded thread archive and delete plus guarded project deletion, port traits for Git, terminal and pull-request services, and the project and workspace-thread lookups hosts use for checkpoint cleanup and file-change routing.",
+      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs, provider-neutral tool classification, the parent-stream subagent projection, guarded thread fork, bounded hot state, the workspace trust ceiling, the peer-host registry with SecretStore-only credentials, the sandboxed directory listing, shared redaction and diagnostics, bounded handoff and title generation, the hidden fixed-id No Project scratch space, guarded thread archive and delete plus guarded project deletion, port traits for Git, terminal and pull-request services, and the project and workspace-thread lookups hosts use for checkpoint cleanup and file-change routing.",
       "read_scope": [
         ".ai-workflow/notes/implemented/architecture/2026-11-28-multi-host-federation-adapters-and-single-binary.md",
         ".ai-workflow/notes/implemented/architecture/2026-12-01-thread-lifecycle-and-no-project-space.md",
@@ -391,14 +494,21 @@
         "crates/braid-core/tests/hot_buffer_and_subscribe_tests.rs",
         "crates/braid-core/tests/orchestrator_and_concurrency_tests.rs",
         "crates/braid-core/tests/storage_and_auth_tests.rs",
-        "crates/braid-core/tests/trust_and_quick_actions_tests.rs"
+        "crates/braid-core/tests/trust_and_quick_actions_tests.rs",
+        "crates/braid-core/migrations/0007_subagents.sql",
+        "crates/braid-core/migrations/0008_thread_forks.sql",
+        "crates/braid-core/src/runtime/tool_activity.rs",
+        "crates/braid-core/src/runtime/subagents.rs",
+        "crates/braid-core/tests/tool_activity_tests.rs",
+        "crates/braid-core/tests/subagent_and_session_detail_tests.rs",
+        "crates/braid-core/tests/session_detail_integration_tests.rs"
       ],
       "shared_entry": false
     },
     {
       "id": "adapters",
       "name": "Native L3 provider adapters",
-      "aliases": ["adapters", "braid-adapters", "codex", "claude-cli", "opencode", "acp", "claude-sdk-bridge", "provider-registry", "provider-model-catalog", "provider-maintenance", "tool-installer"],
+"aliases": ["adapters", "braid-adapters", "codex", "claude-cli", "opencode", "acp", "claude-sdk-bridge", "provider-registry", "provider-model-catalog", "provider-maintenance", "tool-installer", "subagent-events", "subagent-capabilities"],
       "module_root": "adapters",
       "entries": ["crates/braid-adapters/src/lib.rs"],
       "symbols": [
@@ -502,7 +612,7 @@
       "depends_on": ["protocol", "core-runtime"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Drives Codex app-server, Claude Code stream-json, OpenCode v2 HTTP and server-sent events, generic Agent Client Protocol v1 agents and the optional Claude Agent SDK bridge, supervises subprocesses with a staged watchdog, normalises their events for the runtime, runs the compiled provider update commands with digest confirmation, one slot and post-update verification, and installs digest-verified registry tools.",
+"responsibility": "Drives Codex app-server, Claude Code stream-json, OpenCode v2 HTTP and server-sent events, generic Agent Client Protocol v1 agents and the optional Claude Agent SDK bridge, supervises subprocesses with a staged watchdog, normalises their events including provider-native subagent runs for the runtime, runs the compiled provider update commands with digest confirmation, one slot and post-update verification, and installs digest-verified registry tools.",
       "read_scope": [
         "crates/braid-adapters/src/acp/adapter.rs",
         "crates/braid-adapters/src/acp/mod.rs",
@@ -659,7 +769,7 @@
     {
       "id": "server",
       "name": "Axum control and data plane",
-      "aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "recent-threads-api", "archived-threads-api", "thread-search-api", "usage-api", "forge-read-api", "no-project-api", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe", "provider-update-rpc"],
+"aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "recent-threads-api", "archived-threads-api", "thread-search-api", "usage-api", "forge-read-api", "no-project-api", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe", "provider-update-rpc", "workspace-file-preview"],
       "module_root": "server",
       "entries": ["crates/braid-server/src/lib.rs"],
       "symbols": [
@@ -705,23 +815,27 @@
         "crates/braid-server/src/router.rs",
         "crates/braid-server/src/state.rs",
         "crates/braid-server/src/ws_pty.rs",
-        "crates/braid-server/src/ws_rpc.rs"
+        "crates/braid-server/src/ws_rpc.rs",
+        "crates/braid-server/src/api_files.rs"
       ],
       "tests": [
         "crates/braid-server/tests/server_phase3_federation_fs_diagnostics_tests.rs",
         "crates/braid-server/tests/server_pty_diff_attachments_tests.rs",
         "crates/braid-server/tests/server_sidebar_reads_tests.rs",
+        "crates/braid-server/tests/server_file_preview_tests.rs",
+        "crates/braid-server/tests/session_detail_integration_tests.rs",
         "crates/braid-server/tests/server_ws_and_auth_tests.rs"
       ],
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem and diagnostics channels, answers the bounded cross-project recent-thread, archived-thread, thread-search, usage, per-project pull-request and per-project issue reads, ensures and reads the hidden No Project space, serves provider update checks, starts and status off the runtime command path, runs host-wide subscriptions, lists every retained workspace terminal session, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
+      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem, confined workspace-file preview and diagnostics channels, answers the bounded cross-project recent-thread, archived-thread, thread-search, usage, per-project pull-request and per-project issue reads, ensures and reads the hidden No Project space, serves provider update checks, starts and status off the runtime command path, runs host-wide subscriptions, lists every retained workspace terminal session, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
       "read_scope": [
         "crates/braid-server/src/api_attachments.rs",
         "crates/braid-server/src/api_auth.rs",
         "crates/braid-server/src/api_blobs.rs",
         "crates/braid-server/src/api_diagnostics.rs",
+        "crates/braid-server/src/api_files.rs",
         "crates/braid-server/src/api_fs.rs",
         "crates/braid-server/src/api_git.rs",
         "crates/braid-server/src/api_health.rs",
@@ -739,6 +853,8 @@
         "crates/braid-server/tests/server_phase3_federation_fs_diagnostics_tests.rs",
         "crates/braid-server/tests/server_pty_diff_attachments_tests.rs",
         "crates/braid-server/tests/server_sidebar_reads_tests.rs",
+        "crates/braid-server/tests/server_file_preview_tests.rs",
+        "crates/braid-server/tests/session_detail_integration_tests.rs",
         "crates/braid-server/tests/server_ws_and_auth_tests.rs"
       ],
       "shared_entry": false
@@ -886,7 +1002,7 @@
     {
       "id": "client-runtime",
       "name": "Frontend host state and transports",
-      "aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "archived-threads", "thread-search", "usage-read", "forge-reads", "no-project-space", "pty-client", "host-manager", "global-approvals"],
+"aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "archived-threads", "thread-search", "usage-read", "forge-reads", "no-project-space", "pty-client", "host-manager", "global-approvals", "subagent-store", "workspace-file-read"],
       "module_root": "client-runtime",
       "entries": ["packages/client-runtime/src/index.ts"],
       "symbols": [
@@ -957,6 +1073,18 @@
           "visibility": "public"
         },
         {
+          "file": "packages/client-runtime/src/store.ts",
+          "name": "BraidStoreApi::applySubagentHistory",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/rpc-client.ts",
+          "name": "RpcClient::subagentHistory",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
           "file": "packages/client-runtime/src/http-client.ts",
           "name": "HttpClient::getUsage",
           "kind": "method",
@@ -971,6 +1099,12 @@
         {
           "file": "packages/client-runtime/src/http-client.ts",
           "name": "HttpClient::getProjectIssues",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::getWorkspaceFile",
           "kind": "method",
           "visibility": "public"
         }
@@ -991,7 +1125,7 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment and checkpoint events, reads recent threads, archived threads, the hidden No Project space, bounded thread search, usage summaries and per-project pull requests and issues across projects, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
+"responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment, checkpoint and subagent events, reads recent threads, archived threads, the hidden No Project space, bounded thread search, usage summaries, per-project pull requests and issues and confined workspace files across projects, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
       "read_scope": [
         "packages/client-runtime/src/host-manager.ts",
         "packages/client-runtime/src/http-client.ts",
@@ -1009,7 +1143,7 @@
     {
       "id": "workbench-ui",
       "name": "React workbench and platform boundary",
-      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model", "markdown-rendering", "thread-actions", "project-actions", "archived-group", "no-project-context", "agent-brand-marks", "model-picker", "provider-refresh"],
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "review-drawer", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model", "markdown-rendering", "thread-actions", "project-actions", "archived-group", "no-project-context", "agent-brand-marks", "model-picker", "provider-refresh", "session-detail", "work-log", "tool-inspector", "file-preview", "subagent-panel", "compaction-divider", "model-switch-divider", "sticky-question-panel", "fork-action"],
       "module_root": "workbench-ui",
       "entries": ["src/main.tsx"],
       "symbols": [
@@ -1122,8 +1256,20 @@
           "visibility": "public"
         },
         {
+          "file": "src/components/agentic/work-log.tsx",
+          "name": "WorkLog",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
           "file": "src/features/thread/thread-sections.ts",
           "name": "buildInboxSections",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/components/agentic/tool-call-inspector.tsx",
+          "name": "ToolCallInspector",
           "kind": "function",
           "visibility": "public"
         },
@@ -1134,8 +1280,20 @@
           "visibility": "public"
         },
         {
+          "file": "src/components/agentic/file-preview.tsx",
+          "name": "FilePreview",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
           "file": "src/app/undo.ts",
           "name": "reduceUndoNotice",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/components/agentic/code-block.tsx",
+          "name": "CodeBlock",
           "kind": "function",
           "visibility": "public"
         },
@@ -1146,8 +1304,20 @@
           "visibility": "public"
         },
         {
+          "file": "src/components/agentic/image-lightbox.tsx",
+          "name": "ImageLightbox",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
           "file": "src/features/tools/PullRequestsPanel.tsx",
           "name": "PullRequestsPanel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/components/agentic/rehype-details.ts",
+          "name": "splitDetailsSegments",
           "kind": "function",
           "visibility": "public"
         },
@@ -1158,8 +1328,20 @@
           "visibility": "public"
         },
         {
+          "file": "src/components/agentic/pending-question-panel.tsx",
+          "name": "PendingQuestionPanel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
           "file": "src/features/host-status/useUpdateCenter.ts",
           "name": "useUpdateCenter",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/components/agentic/subagent-row.tsx",
+          "name": "SubagentRow",
           "kind": "function",
           "visibility": "public"
         },
@@ -1170,8 +1352,26 @@
           "visibility": "public"
         },
         {
+          "file": "src/features/thread/SubagentPanel.tsx",
+          "name": "SubagentPanel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
           "file": "src/features/host-status/SidebarArchitectureWarning.tsx",
           "name": "SidebarArchitectureWarning",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/WorktreeSetupCard.tsx",
+          "name": "WorktreeSetupCard",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/ThreadNow.tsx",
+          "name": "ThreadNow",
           "kind": "function",
           "visibility": "public"
         },
@@ -1211,7 +1411,6 @@
         "src/features/review/QuickActionsPanel.tsx",
         "src/features/review/ReviewDrawer.tsx",
         "src/features/review/TerminalPane.tsx",
-        "src/features/review/diff-highlighter.worker.ts",
         "src/features/review/index.ts",
         "src/features/thread/Composer.tsx",
         "src/features/thread/ProjectActionsMenu.tsx",
@@ -1236,14 +1435,31 @@
         "src/platform/index.ts",
         "src/platform/tauri-adapter.ts",
         "src/platform/types.ts",
-        "src/platform/web-adapter.ts"
+        "src/platform/web-adapter.ts",
+        "src/components/agentic/work-log.tsx",
+        "src/components/agentic/tool-call-inspector.tsx",
+        "src/components/agentic/blob-output.tsx",
+        "src/components/agentic/file-preview.tsx",
+        "src/components/agentic/code-block.tsx",
+        "src/components/agentic/image-lightbox.tsx",
+        "src/components/agentic/rehype-details.ts",
+        "src/components/agentic/pending-question-panel.tsx",
+        "src/components/agentic/subagent-row.tsx",
+        "src/components/ui/tooltip.tsx",
+        "src/features/thread/SubagentPanel.tsx",
+        "src/features/thread/WorktreeSetupCard.tsx",
+        "src/features/thread/ThreadNow.tsx",
+        "src/lib/code-highlight.ts",
+        "src/lib/code-highlighter.worker.ts"
       ],
       "tests": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
+        "src/__tests__/markdown-text.test.tsx",
         "src/__tests__/multi-host-and-phase3.test.tsx",
         "src/__tests__/navigation-history.test.ts",
         "src/__tests__/review-and-queue.test.tsx",
+        "src/__tests__/session-detail-integration.test.tsx",
         "src/__tests__/sidebar-inbox.test.tsx",
         "src/__tests__/sidebar-tools.test.tsx",
         "src/__tests__/thread-sections.test.ts",
@@ -1253,7 +1469,7 @@
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders projects, thread inbox and folder sidebar with durable arrangement, bounded navigation history, search and filter, row selection and drag, composer thread references, transient undo, the virtualized timeline, the queue bar, the multi-host switcher with remote-host administration, approval inbox with questionnaire cards and settings dialog, remote directory browsing, pull-request badges and handoff cards, Usage, Pull requests and Issues tool pages, provider and desktop update surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and a collapsible Archived group, inline agent brand marks, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders projects, thread inbox and folder sidebar with durable arrangement, bounded navigation history, search and filter, row selection and drag, composer thread references, transient undo, the virtualized timeline, the categorised work log and tool inspectors, live work state, workspace-file and image previews, the queue bar, the multi-host switcher with remote-host administration, approval inbox with ordered question fields, questionnaire cards and the sticky question panel, subagent rows and child pane, worktree setup, compaction and model-switch dividers, the guarded fork action, settings dialog, remote directory browsing, pull-request badges and handoff cards, Usage, Pull requests and Issues tool pages, provider and desktop update surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and a collapsible Archived group, inline agent brand marks, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration, fork and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
@@ -1290,7 +1506,6 @@
         "src/features/review/QuickActionsPanel.tsx",
         "src/features/review/ReviewDrawer.tsx",
         "src/features/review/TerminalPane.tsx",
-        "src/features/review/diff-highlighter.worker.ts",
         "src/features/review/index.ts",
         "src/features/thread/Composer.tsx",
         "src/features/thread/ProjectActionsMenu.tsx",
@@ -1316,7 +1531,24 @@
         "src/platform/index.ts",
         "src/platform/tauri-adapter.ts",
         "src/platform/types.ts",
-        "src/platform/web-adapter.ts"
+        "src/platform/web-adapter.ts",
+        "src/components/agentic/work-log.tsx",
+        "src/components/agentic/tool-call-inspector.tsx",
+        "src/components/agentic/blob-output.tsx",
+        "src/components/agentic/file-preview.tsx",
+        "src/components/agentic/code-block.tsx",
+        "src/components/agentic/image-lightbox.tsx",
+        "src/components/agentic/rehype-details.ts",
+        "src/components/agentic/pending-question-panel.tsx",
+        "src/components/agentic/subagent-row.tsx",
+        "src/components/ui/tooltip.tsx",
+        "src/features/thread/SubagentPanel.tsx",
+        "src/features/thread/WorktreeSetupCard.tsx",
+        "src/features/thread/ThreadNow.tsx",
+        "src/lib/code-highlight.ts",
+        "src/lib/code-highlighter.worker.ts",
+        "src/__tests__/markdown-text.test.tsx",
+        "src/__tests__/session-detail-integration.test.tsx"
       ],
       "shared_entry": false
     },
@@ -1686,7 +1918,7 @@
       "depends_on": [],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Adapts the Claude Agent SDK to Braid's newline-delimited turn protocol, keeps one shared sidecar across turns and cancels a turn without killing the shared child; it is built and installed only when the operator enables claude_sdk.",
+      "responsibility": "Adapts the Claude Agent SDK to Braid's newline-delimited turn protocol, streams its native child subagent blocks, keeps one shared sidecar across turns and cancels a turn without killing the shared child; it is built and installed only when the operator enables claude_sdk.",
       "read_scope": [
         "sidecars/sdk-bridge/package.json",
         "sidecars/sdk-bridge/src/bridge.ts",

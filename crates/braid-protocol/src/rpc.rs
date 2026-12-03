@@ -6,8 +6,8 @@ use ts_rs::TS;
 
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Approval, ApprovalDecision, DeliveryIntent,
-    DispatchMode, InteractionMode, PermissionMode, RestoreMode, ServerEvent, Thread,
-    ToolCallProgress, Turn, UserMessage, WorkspaceMode,
+    DispatchMode, InteractionMode, PermissionMode, RestoreMode, ServerEvent, SubagentItem,
+    SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -252,11 +252,34 @@ pub enum Command {
     ThreadWake {
         thread_id: String,
     },
+    /// Fork the completed conversation of an idle shared-main thread into a new thread.
+    ThreadFork {
+        thread_id: String,
+    },
     ThreadDelete {
         thread_id: String,
     },
     ProjectDelete {
         project_id: String,
+    },
+    /// Read one subagent run with only the items after `after_sequence`, when supplied.
+    SubagentHistory {
+        thread_id: String,
+        subagent_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        after_sequence: Option<i64>,
+    },
+    /// Send operator text to a live provider-native subagent, answering with its updated run.
+    SubagentSteer {
+        thread_id: String,
+        subagent_id: String,
+        text: String,
+    },
+    /// Cancel a live provider-native subagent, answering with its updated run.
+    SubagentCancel {
+        thread_id: String,
+        subagent_id: String,
     },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
@@ -292,7 +315,11 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "thread_snooze",
     "thread_wake",
     "thread_delete",
+    "thread_fork",
     "project_delete",
+    "subagent_history",
+    "subagent_steer",
+    "subagent_cancel",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -393,11 +420,30 @@ enum KnownCommand {
     ThreadWake {
         thread_id: String,
     },
+    /// Fork the completed conversation of an idle shared-main thread into a new thread.
+    ThreadFork {
+        thread_id: String,
+    },
     ThreadDelete {
         thread_id: String,
     },
     ProjectDelete {
         project_id: String,
+    },
+    SubagentHistory {
+        thread_id: String,
+        subagent_id: String,
+        #[serde(default)]
+        after_sequence: Option<i64>,
+    },
+    SubagentSteer {
+        thread_id: String,
+        subagent_id: String,
+        text: String,
+    },
+    SubagentCancel {
+        thread_id: String,
+        subagent_id: String,
     },
 }
 
@@ -520,8 +566,34 @@ impl From<KnownCommand> for Command {
                 snoozed_until,
             },
             KnownCommand::ThreadWake { thread_id } => Self::ThreadWake { thread_id },
+            KnownCommand::ThreadFork { thread_id } => Self::ThreadFork { thread_id },
             KnownCommand::ThreadDelete { thread_id } => Self::ThreadDelete { thread_id },
             KnownCommand::ProjectDelete { project_id } => Self::ProjectDelete { project_id },
+            KnownCommand::SubagentHistory {
+                thread_id,
+                subagent_id,
+                after_sequence,
+            } => Self::SubagentHistory {
+                thread_id,
+                subagent_id,
+                after_sequence,
+            },
+            KnownCommand::SubagentSteer {
+                thread_id,
+                subagent_id,
+                text,
+            } => Self::SubagentSteer {
+                thread_id,
+                subagent_id,
+                text,
+            },
+            KnownCommand::SubagentCancel {
+                thread_id,
+                subagent_id,
+            } => Self::SubagentCancel {
+                thread_id,
+                subagent_id,
+            },
         }
     }
 }
@@ -646,6 +718,20 @@ pub struct ThreadSubscribeResult {
     pub action_approvals: Vec<ActionApproval>,
     #[serde(default)]
     pub attachments: Vec<AttachmentInfo>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentSummary>,
+}
+
+/// The authoritative run and the ordered items of one subagent.
+///
+/// `items` carries only the items a client is missing when the command supplied
+/// `after_sequence`; the run summary stays complete so the client keeps the monotonic cursor.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct SubagentHistoryResult {
+    pub run: SubagentRun,
+    pub items: Vec<SubagentItem>,
 }
 
 /// The host-wide snapshot returned by `global_subscribe`.

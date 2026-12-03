@@ -10,7 +10,7 @@ use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext};
 use braid_core::testing::MockProvider;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
-    PermissionMode, UserMessage,
+    PermissionMode, SubagentItemKind, SubagentStatus, ToolCallStatus, UserMessage,
 };
 use braid_protocol::host::ProviderCapabilities;
 use serde_json::Value;
@@ -675,4 +675,272 @@ async fn bridge_failed_approval_reply_resumes_watchdog_and_fails_turn() {
     .await
     .expect("a failed approval reply must end the turn instead of waiting forever");
     assert!(ended);
+}
+
+// AC-003 / clarification: the Rust bridge adapter maps tool.started and tool.completed
+// sidecar events into NormalizedAgentEvent with the enriched fields.
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_maps_tool_started_and_completed_events() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("tool-bridge.mjs");
+    let mut f = std::fs::File::create(&script).expect("script");
+    writeln!(
+        f,
+        r#"import {{ createInterface }} from "node:readline";
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function emit(frame) {{ process.stdout.write(JSON.stringify(frame) + "\n"); }}
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method !== "turn.start") return;
+  const turnId = msg.params.turn_id;
+  emit({{ jsonrpc:"2.0", method:"turn.started", params:{{ turn_id: turnId }} }});
+  emit({{ jsonrpc:"2.0", method:"tool.started", params:{{ turn_id: turnId, tool_call_id:"toolu-cmd", name:"Bash", input:{{ command:"cargo test" }}, category:"command", title:"cargo test" }} }});
+  emit({{ jsonrpc:"2.0", method:"tool.completed", params:{{ turn_id: turnId, tool_call_id:"toolu-cmd", status:"completed", output_preview:"ok\n", exit_code:0, metadata:{{ files:[] }} }} }});
+  emit({{ jsonrpc:"2.0", method:"tool.started", params:{{ turn_id: turnId, tool_call_id:"toolu-skill", name:"Skill", input:{{ skill:"planning", args:"build" }}, category:"skill" }} }});
+  emit({{ jsonrpc:"2.0", method:"tool.completed", params:{{ turn_id: turnId, tool_call_id:"toolu-skill", status:"completed", output_preview:"done", metadata:{{ skill:{{ name:"planning", arguments:"build" }} }} }} }});
+  emit({{ jsonrpc:"2.0", method:"turn.completed", params:{{ turn_id: turnId }} }});
+}});"#
+    )
+    .expect("write script");
+
+    let adapter =
+        ClaudeSdkBridgeAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(32);
+    adapter
+        .start_turn(ctx(dir.path(), "turn-tools", Vec::new()), tx)
+        .await
+        .expect("start turn");
+
+    let mut events = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("terminal event");
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id,
+                name,
+                input,
+                ..
+            } => Some((tool_call_id.as_str(), name.as_str(), input.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0].0, "toolu-cmd");
+    assert_eq!(started[0].1, "Bash");
+    assert_eq!(started[0].2["command"], serde_json::json!("cargo test"));
+    assert_eq!(started[1].1, "Skill");
+
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id,
+                status,
+                output_preview,
+                exit_code,
+                metadata,
+                ..
+            } => Some((
+                tool_call_id.clone(),
+                *status,
+                output_preview.clone(),
+                *exit_code,
+                metadata.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0].0, "toolu-cmd");
+    assert!(matches!(completed[0].1, ToolCallStatus::Completed));
+    assert_eq!(completed[0].3, Some(0));
+    assert!(completed[0].4.is_some(), "metadata should be carried");
+    assert_eq!(completed[1].0, "toolu-skill");
+    let skill_meta = completed[1].4.as_ref().expect("skill metadata");
+    let skill = skill_meta.skill.as_ref().expect("skill field");
+    assert_eq!(skill.name, "planning");
+    assert_eq!(skill.arguments.as_deref(), Some("build"));
+}
+
+// REQ-016 / AC-022: the sidecar forwards a native child run as `subagent.*` notifications carrying
+// the launching tool id, and the adapter maps them to the parent-stream subagent projection.
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_maps_child_text_reasoning_and_tool_notifications() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("child-bridge.mjs");
+    let mut f = std::fs::File::create(&script).expect("script");
+    writeln!(
+        f,
+        r#"import {{ createInterface }} from "node:readline";
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function emit(frame) {{ process.stdout.write(JSON.stringify(frame) + "\n"); }}
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method !== "turn.start") return;
+  const turnId = msg.params.turn_id;
+  emit({{ jsonrpc:"2.0", method:"turn.started", params:{{ turn_id: turnId }} }});
+  emit({{ jsonrpc:"2.0", method:"subagent.started", params:{{
+    turn_id: turnId,
+    subagent_id: "child-1",
+    parent_tool_use_id: "toolu-task-1",
+    title: "Explore the adapter tests",
+    prompt: "Inspect the adapter tests",
+    capabilities: {{ native_child_events: true }},
+  }} }});
+  emit({{ jsonrpc:"2.0", method:"subagent.delta", params:{{
+    turn_id: turnId, subagent_id: "child-1", kind: "reasoning", text: "child reasoning",
+  }} }});
+  emit({{ jsonrpc:"2.0", method:"subagent.delta", params:{{
+    turn_id: turnId, subagent_id: "child-1", kind: "message", text: "child answer",
+  }} }});
+  emit({{ jsonrpc:"2.0", method:"subagent.delta", params:{{
+    turn_id: turnId, subagent_id: "child-1", kind: "tool", text: "Bash ls",
+  }} }});
+  emit({{ jsonrpc:"2.0", method:"subagent.completed", params:{{
+    turn_id: turnId, subagent_id: "child-1", status: "completed", result_preview: "child finished",
+  }} }});
+  emit({{ jsonrpc:"2.0", method:"turn.completed", params:{{ turn_id: turnId }} }});
+}});"#
+    )
+    .expect("write script");
+
+    let adapter =
+        ClaudeSdkBridgeAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(32);
+    adapter
+        .start_turn(ctx(dir.path(), "turn-child", Vec::new()), tx)
+        .await
+        .expect("start turn");
+
+    let mut events = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("terminal event");
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                title,
+                prompt,
+                capabilities,
+            } => Some((
+                subagent_id.clone(),
+                parent_tool_call_id.clone(),
+                title.clone(),
+                prompt.clone(),
+                capabilities.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started.len(),
+        1,
+        "the sidecar starts exactly one child run: {events:?}"
+    );
+    assert_eq!(started[0].0, "child-1");
+    assert_eq!(
+        started[0].1.as_deref(),
+        Some("toolu-task-1"),
+        "the child run is tied to the launching tool call"
+    );
+    assert!(started[0].2.contains("Explore"));
+    assert!(started[0].3.contains("Inspect"));
+    assert!(started[0].4.native_child_events);
+
+    let items: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem {
+                subagent_id,
+                kind,
+                text,
+                ..
+            } if subagent_id == "child-1" => Some((*kind, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        items,
+        vec![
+            (SubagentItemKind::Reasoning, "child reasoning".to_owned()),
+            (SubagentItemKind::Message, "child answer".to_owned()),
+            (SubagentItemKind::Tool, "Bash ls".to_owned()),
+        ],
+        "child notifications keep their provider order: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } if text == "child answer"
+        )),
+        "child text must not leak into the parent answer: {events:?}"
+    );
+
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                result_preview,
+                ..
+            } if subagent_id == "child-1" => Some((*status, result_preview.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].0, SubagentStatus::Completed);
+    assert_eq!(completed[0].1.as_deref(), Some("child finished"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ac023_bridge_capabilities_report_child_events_without_child_controls() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let adapter = bridge_adapter(&dir.path().join("log"), &dir.path().join("marker"));
+    let capabilities = adapter.capabilities();
+    assert!(
+        capabilities.supports_subagent_events,
+        "the sidecar forwards child blocks from parent_tool_use_id messages"
+    );
+    assert!(!capabilities.supports_subagent_steer);
+    assert!(!capabilities.supports_subagent_cancel);
+    assert!(!capabilities.supports_child_approval);
+    assert!(!capabilities.supports_session_fork);
 }

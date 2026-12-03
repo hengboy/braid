@@ -25,7 +25,8 @@ use braid_core::ports::{
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
-    PermissionMode, ToolCallStatus,
+    PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallMetadata,
+    ToolCallStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -79,6 +80,18 @@ enum DeltaStream {
     Reasoning,
 }
 
+/// Mutable state of one provider-native child run launched by a `Task` tool call.
+#[derive(Default)]
+struct ChildRunState {
+    completed: bool,
+    /// Child text already delivered through partial frames, used to suppress the repeated final
+    /// `assistant` text block.
+    streamed_text: String,
+    /// Child thinking already delivered through partial frames, used to suppress the repeated final
+    /// `assistant` thinking block.
+    streamed_reasoning: String,
+}
+
 /// Per-turn state shared by the reader, watchdog and public adapter calls.
 struct TurnRuntime {
     process: Arc<ManagedProcess>,
@@ -92,6 +105,8 @@ struct TurnRuntime {
     /// Thinking already delivered through partial frames, used to suppress the repeated final
     /// `assistant` thinking block.
     streamed_reasoning: Mutex<String>,
+    /// Native child runs launched by a `Task` tool call, keyed by that tool call id.
+    children: Mutex<HashMap<String, ChildRunState>>,
 }
 
 impl TurnRuntime {
@@ -131,6 +146,99 @@ impl TurnRuntime {
         }
         streamed.drain(..text.len());
         true
+    }
+
+    /// Registers a child run, reporting whether it is new.
+    fn start_child(&self, tool_call_id: &str) -> bool {
+        self.children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                tool_call_id.to_owned(),
+                ChildRunState {
+                    completed: false,
+                    ..ChildRunState::default()
+                },
+            )
+            .is_none()
+    }
+
+    /// Records `text` as a live partial delta of one child stream.
+    fn record_child_streamed(&self, child: &str, kind: SubagentItemKind, text: &str) {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(run) = children.get_mut(child) else {
+            return;
+        };
+        match kind {
+            SubagentItemKind::Message => run.streamed_text.push_str(text),
+            SubagentItemKind::Reasoning => run.streamed_reasoning.push_str(text),
+            _ => {}
+        }
+    }
+
+    /// Consumes `text` from one child's unstreamed remainder when a partial delta already delivered
+    /// it, mirroring the parent stream's final-block suppression.
+    fn take_child_streamed(&self, child: &str, kind: SubagentItemKind, text: &str) -> bool {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(run) = children.get_mut(child) else {
+            return false;
+        };
+        let streamed = match kind {
+            SubagentItemKind::Message => &mut run.streamed_text,
+            SubagentItemKind::Reasoning => &mut run.streamed_reasoning,
+            _ => return false,
+        };
+        if !streamed.starts_with(text) {
+            return false;
+        }
+        streamed.drain(..text.len());
+        true
+    }
+
+    /// Whether a run was launched for this tool call id.
+    fn is_child(&self, tool_call_id: &str) -> bool {
+        self.children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(tool_call_id)
+    }
+
+    /// Marks one child run completed, reporting whether this call is the first terminal one.
+    fn finish_child(&self, tool_call_id: &str) -> bool {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(run) = children.get_mut(tool_call_id) else {
+            return false;
+        };
+        if run.completed {
+            return false;
+        }
+        run.completed = true;
+        true
+    }
+
+    /// Marks every still-open child run completed and returns their ids.
+    fn finish_open_children(&self) -> Vec<String> {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        children
+            .iter_mut()
+            .filter(|(_, run)| !run.completed)
+            .map(|(tool_call_id, run)| {
+                run.completed = true;
+                tool_call_id.clone()
+            })
+            .collect()
     }
 }
 
@@ -636,6 +744,8 @@ impl ProviderAdapter for ClaudeCliAdapter {
             supports_reasoning_effort: true,
             supports_plan_mode: true,
             supports_session_resume: true,
+            supports_subagent_events: true,
+            ..ProviderCapabilities::default()
         }
     }
 
@@ -724,6 +834,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             monitor: monitor.clone(),
             streamed_text: Mutex::new(String::new()),
             streamed_reasoning: Mutex::new(String::new()),
+            children: Mutex::new(HashMap::new()),
         });
 
         let reader_runtime = runtime.clone();
@@ -874,9 +985,19 @@ async fn handle_frame(
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // A message naming its launching `Task` tool belongs to that child run; it must never reach the
+    // parent's own text, reasoning or tool stream.
+    if let Some(parent_tool_use_id) = frame
+        .get("parent_tool_use_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        return handle_child_frame(runtime, parent_tool_use_id, frame, tx).await;
+    }
     match kind {
         "system" => {
-            if frame.get("subtype").and_then(Value::as_str) == Some("init") {
+            let subtype = frame.get("subtype").and_then(Value::as_str);
+            if subtype == Some("init") {
                 let session_id = frame
                     .get("session_id")
                     .and_then(Value::as_str)
@@ -889,6 +1010,22 @@ async fn handle_frame(
                     tx,
                     NormalizedAgentEvent::TurnStarted {
                         provider_session_id: session_id,
+                    },
+                )
+                .await;
+            } else if subtype == Some("compact_boundary") {
+                let metadata = frame.get("compact_metadata");
+                send(
+                    tx,
+                    NormalizedAgentEvent::ContextCompacted {
+                        before_tokens: metadata
+                            .and_then(|metadata| metadata.get("pre_tokens"))
+                            .and_then(Value::as_u64),
+                        after_tokens: metadata
+                            .and_then(|metadata| metadata.get("post_tokens"))
+                            .and_then(Value::as_u64),
+                        failed: false,
+                        reason: None,
                     },
                 )
                 .await;
@@ -985,23 +1122,40 @@ async fn handle_frame(
                         }
                         Some("tool_use") => {
                             runtime.monitor.set_stage(ActivityStage::ToolRunning);
+                            let tool_call_id = part
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let name = part
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
                             send(
                                 tx,
                                 NormalizedAgentEvent::ToolStarted {
-                                    tool_call_id: part
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned(),
-                                    name: part
-                                        .get("name")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("tool")
-                                        .to_owned(),
+                                    tool_call_id: tool_call_id.clone(),
+                                    name,
                                     input: part.get("input").cloned().unwrap_or(Value::Null),
                                 },
                             )
                             .await;
+                            if let Some(launch) = task_launch(part)
+                                && runtime.start_child(&launch.tool_call_id)
+                            {
+                                send(
+                                    tx,
+                                    NormalizedAgentEvent::SubagentStarted {
+                                        subagent_id: launch.tool_call_id.clone(),
+                                        parent_tool_call_id: Some(launch.tool_call_id),
+                                        title: launch.title,
+                                        prompt: launch.prompt,
+                                        capabilities: claude_child_capabilities(),
+                                    },
+                                )
+                                .await;
+                            }
                         }
                         _ => {}
                     }
@@ -1019,23 +1173,48 @@ async fn handle_frame(
                         .get("is_error")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let tool_use_id = part
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let preview = protocol::result_preview(part.get("content"));
                     send(
                         tx,
                         NormalizedAgentEvent::ToolCompleted {
-                            tool_call_id: part
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned(),
+                            tool_call_id: tool_use_id.clone(),
                             status: if failed {
                                 ToolCallStatus::Failed
                             } else {
                                 ToolCallStatus::Completed
                             },
-                            output_preview: protocol::result_preview(part.get("content")),
+                            output_preview: preview.clone(),
+                            exit_code: part
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .and_then(|code| i32::try_from(code).ok()),
+                            metadata: part.get("metadata").cloned().and_then(|value| {
+                                serde_json::from_value::<ToolCallMetadata>(value).ok()
+                            }),
                         },
                     )
                     .await;
+                    if runtime.finish_child(&tool_use_id) {
+                        send(
+                            tx,
+                            NormalizedAgentEvent::SubagentCompleted {
+                                subagent_id: tool_use_id,
+                                status: if failed {
+                                    SubagentStatus::Failed
+                                } else {
+                                    SubagentStatus::Completed
+                                },
+                                result_preview: preview,
+                                error_code: None,
+                            },
+                        )
+                        .await;
+                    }
                     runtime.monitor.set_stage(ActivityStage::Streaming);
                 }
             }
@@ -1079,6 +1258,18 @@ async fn handle_frame(
                 .unwrap_or_default()
                 .to_owned();
             if subtype == "success" {
+                for subagent_id in runtime.finish_open_children() {
+                    send(
+                        tx,
+                        NormalizedAgentEvent::SubagentCompleted {
+                            subagent_id,
+                            status: SubagentStatus::Completed,
+                            result_preview: None,
+                            error_code: None,
+                        },
+                    )
+                    .await;
+                }
                 runtime.monitor.finish();
                 send(
                     tx,
@@ -1091,6 +1282,18 @@ async fn handle_frame(
                 // rollout/writer lock until the process exits; the next turn on the same session
                 // releases it before spawning its own process.
                 return false;
+            }
+            for subagent_id in runtime.finish_open_children() {
+                send(
+                    tx,
+                    NormalizedAgentEvent::SubagentCompleted {
+                        subagent_id,
+                        status: SubagentStatus::Failed,
+                        result_preview: None,
+                        error_code: Some(subtype.clone()),
+                    },
+                )
+                .await;
             }
             let message = frame
                 .get("result")
@@ -1114,5 +1317,161 @@ async fn handle_frame(
             true
         }
         _ => false,
+    }
+}
+
+/// The launching `Task` tool call carried by an assistant `tool_use` block.
+struct TaskLaunch {
+    tool_call_id: String,
+    title: String,
+    prompt: String,
+}
+
+/// Reads a `Task` tool_use block as a child launch.
+fn task_launch(part: &Value) -> Option<TaskLaunch> {
+    if part.get("type").and_then(Value::as_str) != Some("tool_use") {
+        return None;
+    }
+    let name = part
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?;
+    if !name.eq_ignore_ascii_case("task") {
+        return None;
+    }
+    let tool_call_id = part
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    let input = part.get("input");
+    let prompt = input
+        .and_then(|input| input.get("prompt"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let title = input
+        .and_then(|input| input.get("description"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .or_else(|| {
+            input
+                .and_then(|input| input.get("title"))
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+        })
+        .unwrap_or(name)
+        .to_owned();
+    Some(TaskLaunch {
+        tool_call_id,
+        title,
+        prompt,
+    })
+}
+
+/// Projects one message of a known child run onto the parent stream.
+async fn handle_child_frame(
+    runtime: &TurnRuntime,
+    child: &str,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) -> bool {
+    if !runtime.is_child(child) {
+        return false;
+    }
+    match frame
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "stream_event" => {
+            let delta = frame.pointer("/event/delta");
+            let item = match delta
+                .and_then(|delta| delta.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("thinking_delta") => delta
+                    .and_then(|delta| delta.get("thinking"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| (SubagentItemKind::Reasoning, text.to_owned())),
+                Some("text_delta") => delta
+                    .and_then(|delta| delta.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| (SubagentItemKind::Message, text.to_owned())),
+                _ => None,
+            };
+            if let Some((kind, text)) = item {
+                runtime.record_child_streamed(child, kind, &text);
+                send_child_item(tx, child, kind, text).await;
+            }
+        }
+        "assistant" => {
+            if let Some(content) = frame.pointer("/message/content").and_then(Value::as_array) {
+                for part in content {
+                    let item = match part.get("type").and_then(Value::as_str) {
+                        Some("text") => part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                            .map(|text| (SubagentItemKind::Message, text.to_owned())),
+                        Some("thinking") => part
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                            .map(|text| (SubagentItemKind::Reasoning, text.to_owned())),
+                        Some("tool_use") => {
+                            let name = part
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or("tool");
+                            let input = part.get("input").cloned().unwrap_or(Value::Null);
+                            Some((SubagentItemKind::Tool, format!("{name} {input}")))
+                        }
+                        _ => None,
+                    };
+                    if let Some((kind, text)) = item {
+                        // A block already delivered as a partial delta is not emitted twice.
+                        if runtime.take_child_streamed(child, kind, &text) {
+                            continue;
+                        }
+                        send_child_item(tx, child, kind, text).await;
+                    }
+                }
+            }
+        }
+        // A child tool result belongs to the child stream and never becomes a parent tool call.
+        _ => {}
+    }
+    false
+}
+
+/// Publishes one bounded child item.
+async fn send_child_item(
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+    child: &str,
+    kind: SubagentItemKind,
+    text: String,
+) {
+    let _ = tx
+        .send(NormalizedAgentEvent::SubagentItem {
+            subagent_id: child.to_owned(),
+            kind,
+            text,
+            blob_sha256: None,
+        })
+        .await;
+}
+
+/// Capability bits a Claude `Task` child run supports.
+fn claude_child_capabilities() -> SubagentCapabilities {
+    SubagentCapabilities {
+        native_child_events: true,
+        steer: false,
+        cancel: false,
+        child_approval: false,
+        session_fork: false,
     }
 }

@@ -2313,6 +2313,67 @@ async function runPureBrowserProfile({
     await page.keyboard.press("Escape");
     console.log("PASS pure-browser-agent-brand-marks");
 
+    // --------------------------------------------------------- session detail
+    // A seeded completed conversation drives the whole session-detail surface: an expanded work
+    // log, an on-demand workspace preview, the sticky two-field question and a live child view
+    // with its own approval.
+    const detailFixture = seedSessionDetailFixtures(home);
+    await page.reload({ waitUntil: "networkidle" });
+    await selectProject(page, "Session Detail Project");
+    await openSeededThread(page, detailFixture.threadId);
+    await waitForBodyText(page, "Session detail answer");
+
+    const workLog = page.locator("[data-work-log-summary]");
+    await workLog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await workLog.click();
+    const readRow = page.locator('[data-tool-call-id="call-read"]');
+    await readRow.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    check(
+      (await page.locator('[data-tool-call-id="call-command"]').count()) === 1,
+      "The work log did not mount the command entry.",
+    );
+    await readRow.locator("button").first().click();
+    await page
+      .getByRole("button", { name: "Load preview" })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page.getByRole("button", { name: "Load preview" }).click();
+    await waitForBodyText(page, "E2E PREVIEW CONTENT");
+    await screenshot(page, screenshotDir, "sd1-work-log-and-file-preview");
+
+    const questionHeading = page.getByText("Question from the agent");
+    await questionHeading.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await page.getByRole("button", { name: "Production", exact: true }).click();
+    await page
+      .getByRole("textbox", { name: "Explain the rollout rationale" })
+      .fill("because it is safe");
+    await screenshot(page, screenshotDir, "sd2-question-panel");
+    await page.getByRole("button", { name: "Submit", exact: true }).click();
+    await questionHeading.waitFor({
+      state: "hidden",
+      timeout: DEFAULT_TIMEOUT,
+    });
+    await waitForBodyText(page, "Answered 2 questions");
+
+    const childRow = page.locator('[data-subagent-id="sa-e2e-detail"]');
+    await childRow.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await childRow.getByRole("button", { name: /^Open/ }).click();
+    const childView = page.locator('[data-subagent-view="sa-e2e-detail"]');
+    await childView.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await childView
+      .getByText("Child inspected the workspace")
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await childView
+      .getByRole("button", { name: /Approve child-approval-e2e/i })
+      .click();
+    await childView
+      .getByText(/child-approval-e2e\s*·\s*approved/)
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "sd3-subagent-child-view");
+    console.log("PASS pure-browser-session-detail");
+
     check(pageErrors.length === 0, `Page errors: ${pageErrors.join("\n")}`);
     await context.close();
     await browser.close();
@@ -3357,6 +3418,169 @@ async function screenshot(page, screenshotDir, name) {
     path: path.join(screenshotDir, `${name}.png`),
     fullPage: true,
   });
+}
+
+/** Doubles single quotes so a value is safe inside one SQL string literal. */
+function sqlText(value) {
+  return String(value).replace(/'/g, "''");
+}
+
+/**
+ * Seeds one completed conversation with a work log, a workspace file, a two-field question and a
+ * live child run that carries a pending child approval.
+ *
+ * The host owns its SQLite state, so the fixture is written with the standard `sqlite3` client
+ * under a bounded busy retry while the idle host holds the writer connection. Every row is
+ * inserted through the same schema the migrations created; the workbench then loads it through its
+ * ordinary HTTP and WebSocket projection.
+ */
+function seedSessionDetailFixtures(home) {
+  const root = path.join(home, "projects", "session-detail");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(path.join(root, "preview.txt"), "E2E PREVIEW CONTENT\n");
+  const db = path.join(home, ".braid", "braid.db");
+  check(
+    existsSync(db),
+    `Session-detail fixture needs the host database: ${db}`,
+  );
+  const now = Date.now();
+  const toolCalls = JSON.stringify([
+    {
+      tool_call_id: "call-read",
+      name: "read_file",
+      status: "completed",
+      output_preview: "file content preview",
+      blob_sha256: null,
+      category: "file_read",
+      title: "Read preview.txt",
+      input: "preview.txt",
+      input_truncated: false,
+      started_at: now - 5000,
+      finished_at: now - 4900,
+      exit_code: null,
+      metadata: null,
+    },
+    {
+      tool_call_id: "call-command",
+      name: "shell",
+      status: "completed",
+      output_preview: "test run output",
+      blob_sha256: null,
+      category: "command",
+      title: "cargo test",
+      input: "cargo test",
+      input_truncated: false,
+      started_at: now - 4000,
+      finished_at: now - 3000,
+      exit_code: 1,
+      metadata: null,
+    },
+  ]);
+  const question = JSON.stringify({
+    tool_name: null,
+    command: null,
+    payload: {
+      questions: [
+        {
+          id: "env",
+          text: "Which environment should deploy?",
+          required: true,
+          options: [
+            { id: "prod", label: "Production", value: "prod" },
+            { id: "qa", label: "QA", value: "qa" },
+          ],
+        },
+        {
+          id: "why",
+          text: "Explain the rollout rationale",
+          required: true,
+        },
+      ],
+    },
+  });
+  const toolApproval = JSON.stringify({
+    tool_name: "shell",
+    command: "rm -rf build",
+    payload: null,
+  });
+  const capabilities = JSON.stringify({
+    native_child_events: true,
+    steer: true,
+    cancel: true,
+    child_approval: true,
+    session_fork: false,
+  });
+  const sql = `
+PRAGMA busy_timeout = 10000;
+BEGIN IMMEDIATE;
+DELETE FROM proj_threads WHERE thread_id = 'thread-e2e-detail';
+DELETE FROM proj_projects WHERE project_id = 'proj-e2e-detail';
+INSERT INTO proj_projects
+  (project_id, name, root_path, default_branch, created_at, updated_at, hidden)
+  VALUES ('proj-e2e-detail', 'Session Detail Project', '${sqlText(root)}', 'main',
+    ${now}, ${now}, 0);
+INSERT INTO proj_workspaces
+  (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, updated_at)
+  VALUES ('ws-e2e-detail', 'proj-e2e-detail', 'main', 'active', 'main',
+    '${sqlText(root)}', ${now}, ${now});
+INSERT INTO proj_threads
+  (thread_id, project_id, workspace_id, title, status, provider, provider_session_id, model,
+   reasoning_effort, permission_mode, interaction_mode, queue_held, last_event_seq, updated_at,
+   archived_at, forked_from_thread_id)
+  VALUES ('thread-e2e-detail', 'proj-e2e-detail', 'ws-e2e-detail', 'Session detail thread',
+    'idle', 'codex', NULL, 'gpt-6-luna', 'medium', 'supervised', 'normal', 0, 0, ${now},
+    NULL, NULL);
+INSERT INTO proj_turns
+  (turn_id, thread_id, ordinal, status, provider, model, reasoning_effort, user_message_json,
+   created_at, started_at, finished_at, assistant_message, reasoning_summary,
+   assistant_blob_sha256, tool_calls_json)
+  VALUES ('turn-e2e-detail', 'thread-e2e-detail', 1, 'completed', 'codex', 'gpt-6-luna',
+    'medium', '{"text":"do the session detail work","attachments":[]}', ${now},
+    ${now - 6000}, ${now - 2000}, 'Session detail answer',
+    'Chose the bounded evidence path.', NULL, '${sqlText(toolCalls)}');
+INSERT INTO proj_approvals
+  (approval_id, thread_id, turn_id, kind, status, request_json, subagent_id, created_at)
+  VALUES ('approval-e2e-question', 'thread-e2e-detail', 'turn-e2e-detail', 'user_input_question',
+    'pending', '${sqlText(question)}', NULL, ${now});
+INSERT INTO proj_subagents
+  (subagent_id, thread_id, parent_turn_id, parent_tool_call_id, provider, model, title, prompt,
+   status, progress, result_preview, error_code, started_at, finished_at, capabilities_json,
+   item_count, last_sequence)
+  VALUES ('sa-e2e-detail', 'thread-e2e-detail', 'turn-e2e-detail', 'call-read', 'codex',
+    'gpt-6-luna', 'Explore the workspace', 'Inspect the workspace', 'running',
+    'Reading preview.txt', NULL, NULL, ${now - 4000}, NULL, '${sqlText(capabilities)}', 2, 2);
+INSERT INTO proj_subagent_items
+  (item_id, subagent_id, ordinal, sequence, kind, text, text_truncated, blob_sha256, created_at)
+  VALUES ('child-e2e-1', 'sa-e2e-detail', 0, 1, 'message',
+    'Child inspected the workspace', 0, NULL, ${now - 3000});
+INSERT INTO proj_subagent_items
+  (item_id, subagent_id, ordinal, sequence, kind, text, text_truncated, blob_sha256, created_at)
+  VALUES ('child-e2e-2', 'sa-e2e-detail', 1, 2, 'tool',
+    'Child ran the file search', 0, NULL, ${now - 2000});
+INSERT INTO proj_approvals
+  (approval_id, thread_id, turn_id, kind, status, request_json, subagent_id, created_at)
+  VALUES ('child-approval-e2e', 'thread-e2e-detail', 'turn-e2e-detail', 'tool_approval',
+    'pending', '${sqlText(toolApproval)}', 'sa-e2e-detail', ${now});
+COMMIT;
+`;
+  let lastError = "";
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const result = spawnSync("sqlite3", [db], { input: sql, encoding: "utf8" });
+    if (result.status === 0) {
+      return { root, threadId: "thread-e2e-detail" };
+    }
+    lastError = `${result.stderr ?? ""}${result.stdout ?? ""}`.trim();
+    spawnSync("sleep", ["0.25"]);
+  }
+  fail(`Session-detail fixture insert failed: ${lastError}`);
+}
+
+async function openSeededThread(page, threadId) {
+  const card = page.locator(
+    `[data-thread-card][data-thread-id="${threadId}"] > button`,
+  );
+  await card.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await card.click();
 }
 
 async function createProjectThroughUi(page, name, rootPath) {

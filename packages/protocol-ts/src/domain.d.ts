@@ -30,17 +30,30 @@ export type Activity = { activity_id: string, thread_id: string, turn_id: string
 /**
  * Structured activity categories surfaced in the conversation timeline.
  */
-export type ActivityKind = "tool_call" | "file_change" | "approval" | "user_question" | "auth_required" | "checkpoint" | "checkpoint_skipped_files_warning" | "handoff" | "system" | "error" | "unknown";
+export type ActivityKind = "tool_call" | "file_change" | "approval" | "user_question" | "auth_required" | "checkpoint" | "checkpoint_skipped_files_warning" | "handoff" | "worktree_setup" | "context_compaction" | "fork" | "system" | "error" | "unknown";
+
+/**
+ * Provider-reported context compaction, persisted as a divider rather than tool work.
+ */
+export type ContextCompactionPayload = { before_tokens?: number | null, after_tokens?: number | null, failed: boolean, reason?: string | null, };
 
 /**
  * A pending or resolved human-in-the-loop request.
  */
-export type Approval = { approval_id: string, thread_id: string, turn_id: string, kind: ApprovalKind, status: ApprovalStatus, request: ApprovalRequest, decision: ApprovalDecision | null, resolved_by_client: string | null, created_at: number, resolved_at: number | null, };
+export type Approval = { approval_id: string, thread_id: string, turn_id: string, 
+/**
+ * Child run the approval belongs to, when a subagent raised it.
+ */
+subagent_id?: string | null, kind: ApprovalKind, status: ApprovalStatus, request: ApprovalRequest, decision: ApprovalDecision | null, resolved_by_client: string | null, created_at: number, resolved_at: number | null, };
 
 /**
  * The decision a client sends back for an approval request.
  */
-export type ApprovalDecision = { outcome: ApprovalOutcome, modified_input: unknown, answer: string | null, };
+export type ApprovalDecision = { outcome: ApprovalOutcome, modified_input: unknown, answer: string | null, 
+/**
+ * One answer per structured question, in question order.
+ */
+answers?: Array<string> | null, };
 
 /**
  * Kind of human interaction an approval row represents.
@@ -159,12 +172,53 @@ export type RestoreMode = "files_and_conversation" | "conversation_only" | "unkn
  * An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
  * payload is still rejected.
  */
-export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "unknown" };
+export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "unknown" };
+
+/**
+ * Interaction capabilities one adapter reports for a native subagent run.
+ *
+ * Every bit is opt-in: an adapter that does not implement the capability reports `false`, so a
+ * client hides or disables the corresponding control instead of offering a no-op action.
+ */
+export type SubagentCapabilities = { native_child_events: boolean, steer: boolean, cancel: boolean, child_approval: boolean, session_fork: boolean, };
+
+/**
+ * One ordered evidence item streamed by a native subagent.
+ *
+ * `ordinal` fixes render order while `sequence` is the per-run monotonic cursor a reconnecting
+ * client uses to replay only items it has not seen. Text is bounded on both the write and read
+ * paths; a truncated item keeps its `blob_sha256` so the complete text stays addressable.
+ */
+export type SubagentItem = { item_id: string, ordinal: number, sequence: number, kind: SubagentItemKind, text: string, text_truncated: boolean, blob_sha256?: string | null, created_at: number, };
+
+/**
+ * Kind of evidence one subagent item carries.
+ */
+export type SubagentItemKind = "message" | "reasoning" | "tool" | "unknown";
+
+/**
+ * One provider-native subagent run attached to a parent thread and turn.
+ */
+export type SubagentRun = { subagent_id: string, thread_id: string, parent_turn_id?: string | null, parent_tool_call_id?: string | null, provider: string, model: string, title: string, prompt: string, status: SubagentStatus, progress?: string | null, result_preview?: string | null, error_code?: string | null, started_at: number, finished_at?: number | null, capabilities: SubagentCapabilities, item_count: number, last_sequence: number, };
+
+/**
+ * Lifecycle of one provider-native subagent run.
+ */
+export type SubagentStatus = "running" | "completed" | "failed" | "cancelled" | "unknown";
+
+/**
+ * The bounded run summary carried by a parent thread snapshot.
+ */
+export type SubagentSummary = { subagent_id: string, thread_id: string, parent_turn_id?: string | null, parent_tool_call_id?: string | null, provider: string, model: string, title: string, status: SubagentStatus, progress?: string | null, result_preview?: string | null, error_code?: string | null, started_at: number, finished_at?: number | null, capabilities: SubagentCapabilities, item_count: number, last_sequence: number, };
 
 /**
  * A durable conversation that outlives any single agent subprocess.
  */
-export type Thread = { thread_id: string, project_id: string, workspace_id: string, title: string, status: ThreadStatus, provider: string, provider_session_id: string | null, model: string, reasoning_effort: string | null, permission_mode: PermissionMode, interaction_mode: InteractionMode, queue_held: boolean, last_event_seq: number, updated_at: number, archived_at?: number | null, pinned_at?: number | null, snoozed_until?: number | null, };
+export type Thread = { thread_id: string, project_id: string, workspace_id: string, title: string, status: ThreadStatus, provider: string, provider_session_id: string | null, model: string, reasoning_effort: string | null, permission_mode: PermissionMode, interaction_mode: InteractionMode, queue_held: boolean, last_event_seq: number, updated_at: number, archived_at?: number | null, pinned_at?: number | null, snoozed_until?: number | null, 
+/**
+ * Thread this conversation was forked from, when it was created by a fork.
+ */
+forked_from_thread_id?: string | null, };
 
 /**
  * Persisted conversation lifecycle state.
@@ -172,14 +226,64 @@ export type Thread = { thread_id: string, project_id: string, workspace_id: stri
 export type ThreadStatus = "idle" | "preparing" | "working" | "waiting_approval" | "auth_required" | "interrupted" | "error" | "unknown";
 
 /**
+ * Provider-neutral category of a tool invocation.
+ */
+export type ToolCallCategory = "command" | "file_read" | "file_change" | "file_search" | "web_search" | "web_fetch" | "todo_list" | "subagent" | "context_compaction" | "skill" | "dynamic" | "unknown";
+
+/**
+ * Typed evidence a provider may attach to one tool invocation.
+ */
+export type ToolCallMetadata = { files: Array<ToolFileChange>, search?: ToolSearchMetadata | null, web?: ToolWebMetadata | null, todos: Array<ToolTodoItem>, compaction?: ToolCompactionMetadata | null, skill?: ToolSkillMetadata | null, };
+
+/**
  * Progress of a single tool invocation inside an active turn.
  */
-export type ToolCallProgress = { tool_call_id: string, name: string, status: ToolCallStatus, output_preview: string | null, blob_sha256: string | null, };
+export type ToolCallProgress = { tool_call_id: string, name: string, status: ToolCallStatus, output_preview: string | null, blob_sha256: string | null, category?: ToolCallCategory | null, title?: string | null, input?: string | null, input_truncated?: boolean | null, started_at?: number | null, finished_at?: number | null, exit_code?: number | null, metadata?: ToolCallMetadata | null, };
 
 /**
  * Progress state of a single tool invocation.
  */
 export type ToolCallStatus = "running" | "completed" | "failed" | "cancelled" | "unknown";
+
+/**
+ * Token counts and failure state reported by a context-compaction tool.
+ */
+export type ToolCompactionMetadata = { before_tokens?: number | null, after_tokens?: number | null, failed: boolean, reason?: string | null, };
+
+/**
+ * One changed file reported by a file-change tool.
+ */
+export type ToolFileChange = { path: string, additions?: number | null, deletions?: number | null, diff?: string | null, };
+
+/**
+ * Pattern and matches reported by a file-search tool.
+ */
+export type ToolSearchMetadata = { pattern: string, matches: Array<string>, };
+
+/**
+ * Skill name and arguments reported by a skill invocation.
+ */
+export type ToolSkillMetadata = { name: string, arguments?: string | null, };
+
+/**
+ * One step of a planning tool's todo list.
+ */
+export type ToolTodoItem = { text: string, status: ToolTodoStatus, };
+
+/**
+ * Progress state of one step in a planning tool's todo list.
+ */
+export type ToolTodoStatus = "pending" | "in_progress" | "completed" | "unknown";
+
+/**
+ * Query, results and fetched content reported by a web tool.
+ */
+export type ToolWebMetadata = { query?: string | null, url?: string | null, results: Array<ToolWebResult>, content?: string | null, };
+
+/**
+ * One result row reported by a web-search tool.
+ */
+export type ToolWebResult = { title: string, url: string, snippet?: string | null, };
 
 /**
  * A fail-safe remark raised while reading an untrusted workspace config file.
@@ -235,3 +339,30 @@ export type WorkspaceMode = "auto" | "main" | "worktree" | "unknown";
  * Lifecycle of a workspace checkout.
  */
 export type WorkspaceStatus = "active" | "archived" | "cleaned" | "unknown";
+
+/**
+ * One setup action attached to a freshly created isolated worktree.
+ */
+export type WorktreeSetupAction = { action_id: string, commands: Array<QuickActionCommand>, status: WorktreeSetupStatus, 
+/**
+ * Terminal session running the action, when one was started.
+ */
+pty_session_id?: string | null, 
+/**
+ * Whether the action's terminal output is still retrievable.
+ */
+output_available: boolean, 
+/**
+ * Why the action failed or why its output is unavailable.
+ */
+reason?: string | null, };
+
+/**
+ * Timeline payload describing the checkout and ordered setup actions of a new worktree.
+ */
+export type WorktreeSetupPayload = { branch: string, base_branch?: string | null, path: string, setup_actions: Array<WorktreeSetupAction>, };
+
+/**
+ * Lifecycle of one setup action on a newly created isolated worktree.
+ */
+export type WorktreeSetupStatus = "running" | "pending_approval" | "failed" | "succeeded" | "unknown";

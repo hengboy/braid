@@ -344,6 +344,7 @@ function seedThread(client: FakeClient): void {
     approvals: [],
     action_approvals: [],
     attachments: [],
+    subagents: [],
     committed_seq: 1,
     hot: null,
   });
@@ -722,6 +723,11 @@ function offer(providerId: string, displayName: string): ProviderSummary {
       supports_reasoning_effort: true,
       supports_plan_mode: true,
       supports_session_resume: true,
+      supports_subagent_events: false,
+      supports_subagent_steer: false,
+      supports_subagent_cancel: false,
+      supports_child_approval: false,
+      supports_session_fork: false,
     },
     models: [],
   };

@@ -5,20 +5,33 @@ import type {
   AttachmentInfo,
   CheckpointRestoreResult,
   RestoreMode,
+  SubagentSummary,
   Turn,
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { GitFork, Minimize2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { ApprovalCard } from "@/components/agentic/approval-card";
+import {
+  ApprovalCard,
+  approvalFailureMessage,
+} from "@/components/agentic/approval-card";
+import { BlobOutput } from "@/components/agentic/blob-output";
+import { FilePreviewProvider } from "@/components/agentic/file-preview";
+import { MarkdownText } from "@/components/agentic/markdown-text";
 import { MessageBubble } from "@/components/agentic/message-bubble";
-import { QuestionnaireCard } from "@/components/agentic/questionnaire-card";
-import { BlobOutput, ToolTrace } from "@/components/agentic/tool-trace";
+import {
+  SubagentCompletionRow,
+  SubagentGroup,
+  SubagentRow,
+} from "@/components/agentic/subagent-row";
+import { WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { WorktreeSetupCard } from "./WorktreeSetupCard";
 
 export type VirtualTimelineProps = {
   turns: Turn[];
@@ -26,6 +39,8 @@ export type VirtualTimelineProps = {
   hot?: TurnHotSnapshot | null;
   onCommand?: (command: Record<string, unknown>) => unknown;
   onGetBlob?: (sha256: string) => Promise<Blob>;
+  /** Reads one file of the thread workspace as raw bytes. */
+  onGetWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
   /** Attachment metadata hydrated for the thread. */
   attachments?: AttachmentInfo[];
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
@@ -35,6 +50,25 @@ export type VirtualTimelineProps = {
   workspaceExclusive?: boolean;
   /** Committed warning activities surfaced beside the turns. */
   activities?: Activity[];
+  /** Child runs projected for this thread, linked to their parent turn. */
+  subagents?: SubagentSummary[];
+  /** Runs completed while the parent timeline was visible. */
+  subagentCompletions?: SubagentSummary[];
+  /** Switches the thread pane to the selected child run. */
+  onOpenSubagent?: (subagentId: string) => void;
+  /** Opens the review drawer focused on one changed path. */
+  onOpenDiff?: (path: string) => void;
+  /** Opens the review drawer's Terminal tab on one running setup PTY. */
+  onOpenTerminal?: (sessionId: string) => void;
+  /** Closes the running worktree setup action's PTY session. */
+  onCloseTerminal?: (sessionId: string) => void;
+  /** Streams a retained setup PTY's tail; returns its cleanup. */
+  onWatchTail?: (
+    sessionId: string,
+    onChunk: (text: string) => void,
+  ) => () => void;
+  /** Selects the target of a fork divider. */
+  onOpenFork?: (threadId: string) => void;
 };
 
 /** Estimated row height used before a row reports its measured size. */
@@ -42,11 +76,32 @@ const ROW_ESTIMATE = 120;
 /** Rows painted before the scroll element reports a viewport height. */
 const INITIAL_ROWS = 8;
 
+/**
+ * Blob reader for a timeline rendered without a host blob client. Tool rows
+ * still show their structured evidence; expanding spilled output then reports
+ * that the blob is unavailable instead of hiding the whole work log.
+ */
+function unavailableBlob(): Promise<Blob> {
+  return Promise.reject(new Error("Tool output is unavailable."));
+}
+
 type RolledBackGroup = { type: "rolled-back"; turns: Turn[] };
+type TurnRow = {
+  type: "turn";
+  turn: Turn;
+  /** Activities linked to this turn by `turn_id`. */
+  activities: Activity[];
+  /** Approvals linked to this turn by `turn_id`. */
+  approvals: Approval[];
+  /** Child runs this turn launched. */
+  subagents: SubagentSummary[];
+};
 type TimelineRow =
-  | { type: "turn"; turn: Turn }
+  | TurnRow
   | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
+  | { type: "subagent"; run: SubagentSummary; completion: boolean }
+  | { type: "model-switch"; previous: Turn; next: Turn }
   | { type: "hot" }
   | RolledBackGroup;
 
@@ -59,6 +114,12 @@ function turnKey(row: TimelineRow): string {
   }
   if (row.type === "approval") {
     return `approval-${row.approval.approval_id}`;
+  }
+  if (row.type === "subagent") {
+    return `${row.completion ? "completion" : "subagent"}-${row.run.subagent_id}`;
+  }
+  if (row.type === "model-switch") {
+    return `model-switch-${row.previous.turn_id}-${row.next.turn_id}`;
   }
   if (row.type === "hot") {
     return "hot";
@@ -86,11 +147,19 @@ function isWarningActivity(activity: Activity): boolean {
 }
 
 /**
- * Activity kinds the timeline renders as their own row: the warning notices
- * and the provider handoff card. Every other kind stays out of the timeline.
+ * Activity kinds the timeline renders as their own row: the warning notices,
+ * the provider handoff card, the resolved question history and the session
+ * boundary records. Every other kind stays out of the timeline.
  */
 function surfacesActivity(activity: Activity): boolean {
-  return activity.kind === "handoff" || isWarningActivity(activity);
+  return (
+    activity.kind === "handoff" ||
+    activity.kind === "user_question" ||
+    activity.kind === "worktree_setup" ||
+    activity.kind === "context_compaction" ||
+    activity.kind === "fork" ||
+    isWarningActivity(activity)
+  );
 }
 
 /** Structured fields of a handoff activity payload. */
@@ -130,6 +199,40 @@ function hasAssistantOutput(turn: Turn): boolean {
   );
 }
 
+/** Selection a turn ran with, used to compare consecutive turns. */
+function turnSelection(turn: Turn): {
+  provider: string;
+  model: string;
+  effort: string | null;
+} {
+  return {
+    provider: turn.provider,
+    model: turn.model,
+    effort: turn.reasoning_effort ?? null,
+  };
+}
+
+/**
+ * Whether two consecutive turns ran on a different agent selection. A model or
+ * effort change alone counts, so the divider appears even when the provider
+ * stayed the same.
+ */
+function selectionChanged(previous: Turn, next: Turn): boolean {
+  const left = turnSelection(previous);
+  const right = turnSelection(next);
+  return (
+    left.provider !== right.provider ||
+    left.model !== right.model ||
+    left.effort !== right.effort
+  );
+}
+
+/** Label of one side of a model-switch divider. */
+function selectionLabel(turn: Turn): string {
+  const model = turn.model || turn.provider || "unknown";
+  return turn.reasoning_effort ? `${model} (${turn.reasoning_effort})` : model;
+}
+
 /**
  * Reads a restore answer. The host returns the domain DTO bare; a receipt
  * envelope carrying it under `data` is accepted for older clients.
@@ -153,19 +256,42 @@ function asCheckpointRestoreResult(
 /**
  * Builds the rendered row list. Rolled-back turns are folded into one
  * collapsed group per contiguous run, so a rollback never floods the timeline
- * while the rolled-back prompts stay one click away.
+ * while the rolled-back prompts stay one click away. A turn-linked activity or
+ * approval renders inside its turn row, while every unassigned row joins the
+ * turns in `created_at` order.
  */
 function buildRows(
   turns: Turn[],
   approvals: Approval[],
   hot: TurnHotSnapshot | null | undefined,
   activities: Activity[],
+  subagents: SubagentSummary[],
+  subagentCompletions: SubagentSummary[],
 ): TimelineRow[] {
-  const rows: TimelineRow[] = [];
+  type PendingRow = { createdAt: number; row: TimelineRow };
+  const pending: PendingRow[] = [];
+  const byTurn = new Map<string, TurnRow>();
+  /** Activities are upserted by id, but a repeated row must never double up. */
+  const seenActivityIds = new Set<string>();
+  const runsByTurn = new Map<string, SubagentSummary[]>();
+  const linkedRuns = new Set<string>();
+  for (const run of subagents) {
+    if (!run.parent_turn_id) {
+      continue;
+    }
+    const runs = runsByTurn.get(run.parent_turn_id) ?? [];
+    runs.push(run);
+    runsByTurn.set(run.parent_turn_id, runs);
+  }
   let rolled: Turn[] = [];
+  /** Last committed turn, whose selection the next turn is compared against. */
+  let previousTurn: Turn | null = null;
   const flush = () => {
     if (rolled.length > 0) {
-      rows.push({ type: "rolled-back", turns: rolled });
+      pending.push({
+        createdAt: rolled[0]?.created_at ?? 0,
+        row: { type: "rolled-back", turns: rolled },
+      });
       rolled = [];
     }
   };
@@ -180,16 +306,75 @@ function buildRows(
       continue;
     }
     flush();
-    rows.push({ type: "turn", turn });
+    if (previousTurn && selectionChanged(previousTurn, turn)) {
+      pending.push({
+        createdAt: turn.created_at,
+        row: { type: "model-switch", previous: previousTurn, next: turn },
+      });
+    }
+    const row: TurnRow = {
+      type: "turn",
+      turn,
+      activities: [],
+      approvals: [],
+      subagents: runsByTurn.get(turn.turn_id) ?? [],
+    };
+    previousTurn = turn;
+    for (const run of row.subagents) {
+      linkedRuns.add(run.subagent_id);
+    }
+    byTurn.set(turn.turn_id, row);
+    pending.push({ createdAt: turn.created_at, row });
   }
   flush();
   for (const activity of activities) {
-    if (surfacesActivity(activity)) {
-      rows.push({ type: "activity", activity });
+    if (
+      !surfacesActivity(activity) ||
+      seenActivityIds.has(activity.activity_id)
+    ) {
+      continue;
     }
+    seenActivityIds.add(activity.activity_id);
+    const target = activity.turn_id ? byTurn.get(activity.turn_id) : undefined;
+    if (target) {
+      target.activities.push(activity);
+      continue;
+    }
+    pending.push({
+      createdAt: activity.created_at,
+      row: { type: "activity", activity },
+    });
   }
   for (const approval of approvals) {
-    rows.push({ type: "approval", approval });
+    // A user-input question is answered from the sticky panel above the
+    // composer and leaves a question-history activity; only tool approvals
+    // belong to the inline timeline.
+    if (approval.kind === "user_input_question") {
+      continue;
+    }
+    const target = byTurn.get(approval.turn_id);
+    if (target) {
+      target.approvals.push(approval);
+      continue;
+    }
+    pending.push({
+      createdAt: approval.created_at,
+      row: { type: "approval", approval },
+    });
+  }
+  for (const run of subagents) {
+    if (linkedRuns.has(run.subagent_id)) {
+      continue;
+    }
+    pending.push({
+      createdAt: run.started_at,
+      row: { type: "subagent", run, completion: false },
+    });
+  }
+  pending.sort((left, right) => left.createdAt - right.createdAt);
+  const rows = pending.map((entry) => entry.row);
+  for (const run of subagentCompletions) {
+    rows.push({ type: "subagent", run, completion: true });
   }
   if (hot) {
     rows.push({ type: "hot" });
@@ -253,6 +438,259 @@ function HandoffCard({
   );
 }
 
+/** One resolved question and the answer the reader submitted for it. */
+type QuestionAnswer = { text: string; answer: string | null };
+
+/**
+ * Reads a resolved question payload. The host persists the question list with
+ * each submitted answer, plus the ordered answer list; an entry's own answer
+ * wins and a positional fallback covers a host that only wrote the flat list.
+ */
+function asQuestionHistory(payload: unknown): QuestionAnswer[] {
+  if (typeof payload !== "object" || payload === null) {
+    return [];
+  }
+  const record = payload as Record<string, unknown>;
+  const listed = Array.isArray(record.answers) ? record.answers : [];
+  const entries = Array.isArray(record.questions) ? record.questions : [];
+  const rows: QuestionAnswer[] = [];
+  entries.forEach((entry, index) => {
+    const item =
+      typeof entry === "object" && entry !== null
+        ? (entry as Record<string, unknown>)
+        : null;
+    const questionText =
+      item && typeof item.text === "string" && item.text.trim()
+        ? item.text
+        : item && typeof item.question === "string" && item.question.trim()
+          ? item.question
+          : null;
+    const inlineAnswer =
+      item && typeof item.answer === "string" && item.answer.trim()
+        ? item.answer
+        : null;
+    const fallback = listed[index];
+    const answer =
+      inlineAnswer ??
+      (typeof fallback === "string" && fallback.trim() ? fallback : null);
+    if (!questionText && !answer) {
+      return;
+    }
+    rows.push({ text: questionText ?? `Question ${index + 1}`, answer });
+  });
+  return rows;
+}
+
+/**
+ * Compact history of one answered question, linked to the turn it resolved.
+ * The row stays one line with the question summary and answer count until the
+ * reader expands it into each question and the submitted answer.
+ */
+function QuestionHistory({ activity }: { activity: Activity }) {
+  const [expanded, setExpanded] = useState(false);
+  const rows = asQuestionHistory(activity.payload);
+  const answered = rows.filter((row) => row.answer !== null).length;
+  return (
+    <div className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          className="font-semibold text-foreground"
+          onClick={() => setExpanded((current) => !current)}
+        >
+          {activity.summary}
+        </button>
+        <Badge tone="neutral">
+          {answered} {answered === 1 ? "answer" : "answers"}
+        </Badge>
+      </div>
+      {expanded && rows.length > 0 ? (
+        <ul className="mt-1 flex flex-col gap-1">
+          {rows.map((row, index) => (
+            <li key={`${row.text}:${index}`} className="flex flex-col gap-0.5">
+              <span className="text-muted-foreground">{row.text}</span>
+              <span className="font-mono break-words text-foreground">
+                {row.answer ?? "No answer"}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+/** Centered model-switch record between two turns on a different selection. */
+function ModelSwitchDivider({
+  previous,
+  next,
+}: {
+  previous: Turn;
+  next: Turn;
+}) {
+  return (
+    <div className="flex items-center justify-center gap-2 py-1 text-center text-xs text-muted-foreground">
+      <span className="font-mono break-all text-foreground">
+        {selectionLabel(previous)}
+      </span>
+      <span aria-hidden="true">→</span>
+      <span className="font-mono break-all text-foreground">
+        {selectionLabel(next)}
+      </span>
+    </div>
+  );
+}
+
+/** Structured fields of a context-compaction activity payload. */
+type CompactionPayload = {
+  before: number | null;
+  after: number | null;
+  failed: boolean;
+  reason: string | null;
+};
+
+/**
+ * Reads a compaction payload without trusting its shape: token counts are only
+ * shown when the provider supplied numbers, and a failure keeps its reason.
+ */
+function asCompactionPayload(payload: unknown): CompactionPayload {
+  const record =
+    typeof payload === "object" && payload !== null
+      ? (payload as Record<string, unknown>)
+      : {};
+  const count = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) ? value : null;
+  return {
+    before: count(record.before_tokens),
+    after: count(record.after_tokens),
+    failed: record.failed === true,
+    reason:
+      typeof record.reason === "string" && record.reason.trim()
+        ? record.reason
+        : null,
+  };
+}
+
+/**
+ * Centered divider for a provider-reported compaction. It carries no expand
+ * action and never joins the work category counts, because compaction reports
+ * a session boundary rather than a tool invocation.
+ */
+function CompactionDivider({ activity }: { activity: Activity }) {
+  const compaction = asCompactionPayload(activity.payload);
+  return (
+    <div
+      className={cn(
+        "flex flex-col items-center justify-center gap-0.5 rounded-md border px-2 py-1 text-center text-xs",
+        compaction.failed
+          ? "border-danger/60 bg-danger-surface text-danger"
+          : "border-border bg-surface-muted text-muted-foreground",
+      )}
+    >
+      <span className="flex items-center gap-1 font-medium">
+        <Minimize2 aria-hidden="true" className="size-3.5 shrink-0" />
+        {activity.summary}
+      </span>
+      {compaction.before !== null && compaction.after !== null ? (
+        <span className="font-mono">
+          {compaction.before} → {compaction.after}
+        </span>
+      ) : null}
+      {compaction.failed && compaction.reason ? (
+        <span className="break-words">{compaction.reason}</span>
+      ) : null}
+    </div>
+  );
+}
+
+/** Target thread id of a fork activity payload. */
+function asForkTarget(payload: unknown): string | null {
+  if (typeof payload !== "object" || payload === null) {
+    return null;
+  }
+  const value = (payload as Record<string, unknown>).target_thread_id;
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+/**
+ * Centered source-side record of a fork. It links to the new thread, whose own
+ * conversation the source stream never carries.
+ */
+function ForkDivider({
+  activity,
+  onOpenFork,
+}: {
+  activity: Activity;
+  onOpenFork?: (threadId: string) => void;
+}) {
+  const targetThreadId = asForkTarget(activity.payload);
+  return (
+    <div className="flex flex-wrap items-center justify-center gap-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-center text-xs text-muted-foreground">
+      <GitFork aria-hidden="true" className="size-3.5 shrink-0" />
+      <span className="min-w-0 break-words text-foreground">
+        {activity.summary}
+      </span>
+      {targetThreadId && onOpenFork ? (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => onOpenFork(targetThreadId)}
+        >
+          Open fork
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Newest reasoning lines the live thinking preview keeps before expansion. */
+const THINKING_PREVIEW_LINES = 4;
+
+/**
+ * Streaming reasoning of the active turn. The preview shows at most the four
+ * newest non-empty lines beside a live marker; activating the row replaces the
+ * preview with the full reasoning through the Markdown renderer, so no line is
+ * ever shown twice.
+ */
+function LiveThinking({ reasoning }: { reasoning: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const lines = reasoning
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  const preview = lines.slice(-THINKING_PREVIEW_LINES);
+  return (
+    <div className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs">
+      <div className="flex items-center gap-2">
+        <Badge tone="info">Live</Badge>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((current) => !current)}
+        >
+          {expanded ? "Hide full reasoning" : "Show full reasoning"}
+        </Button>
+      </div>
+      {expanded ? (
+        <MarkdownText
+          text={reasoning}
+          className="mt-1 text-xs text-muted-foreground"
+        />
+      ) : (
+        <ul className="mt-1 flex flex-col gap-0.5 text-muted-foreground">
+          {preview.map((line, index) => (
+            <li key={`${index}-${line}`} className="truncate">
+              {line}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /** Warning that a checkpoint left files out of its snapshot. */
 function CheckpointSkippedFilesWarning({ summary }: { summary: string }) {
   return (
@@ -299,11 +737,20 @@ export function VirtualTimeline({
   hot,
   onCommand,
   onGetBlob,
+  onGetWorkspaceFile,
   attachments = [],
   onGetAttachment,
   workspace,
   workspaceExclusive = false,
   activities = [],
+  subagents = [],
+  subagentCompletions = [],
+  onOpenSubagent,
+  onOpenDiff,
+  onOpenTerminal,
+  onCloseTerminal,
+  onWatchTail,
+  onOpenFork,
 }: VirtualTimelineProps) {
   "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -314,6 +761,10 @@ export function VirtualTimeline({
   const [expandedHandoffs, setExpandedHandoffs] = useState<
     Record<string, boolean>
   >({});
+  /** Parent turns whose child-run group the reader expanded. */
+  const [expandedSubagentGroups, setExpandedSubagentGroups] = useState<
+    Record<string, boolean>
+  >({});
   const [pendingRestore, setPendingRestore] = useState<{
     mode: RestoreMode;
     threadId: string;
@@ -321,6 +772,10 @@ export function VirtualTimeline({
     checkpointId: string | null;
     skippedFiles: string[];
   } | null>(null);
+  /** Host error reported for a tool approval whose decision was rejected. */
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
+    {},
+  );
 
   const workspaceStatus = workspace?.status ?? "active";
   // Restoring files rewrites the checkout, so it needs an exclusive active
@@ -331,7 +786,14 @@ export function VirtualTimeline({
     workspace?.kind === "worktree" &&
     workspaceStatus === "active";
 
-  const rows = buildRows(turns, approvals, hot, activities);
+  const rows = buildRows(
+    turns,
+    approvals,
+    hot,
+    activities,
+    subagents,
+    subagentCompletions,
+  );
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -411,7 +873,116 @@ export function VirtualTimeline({
     }
   };
 
-  const renderTurn = (turn: Turn) => {
+  /** One activity row, either inside a turn or unassigned in the timeline. */
+  const renderActivity = (activity: Activity) => {
+    if (activity.kind === "handoff") {
+      const key = `activity-${activity.activity_id}`;
+      const expanded = expandedHandoffs[key] ?? false;
+      return (
+        <HandoffCard
+          activity={activity}
+          expanded={expanded}
+          onToggle={() =>
+            setExpandedHandoffs((current) => ({
+              ...current,
+              [key]: !expanded,
+            }))
+          }
+        />
+      );
+    }
+    if (activity.kind === "user_question") {
+      return <QuestionHistory activity={activity} />;
+    }
+    if (activity.kind === "worktree_setup") {
+      return (
+        <WorktreeSetupCard
+          activity={activity}
+          onOpenTerminal={onOpenTerminal}
+          onCloseTerminal={onCloseTerminal}
+          onWatchTail={onWatchTail}
+        />
+      );
+    }
+    if (activity.kind === "context_compaction") {
+      return <CompactionDivider activity={activity} />;
+    }
+    if (activity.kind === "fork") {
+      return <ForkDivider activity={activity} onOpenFork={onOpenFork} />;
+    }
+    return activity.kind === "checkpoint_skipped_files_warning" ? (
+      <CheckpointSkippedFilesWarning summary={activity.summary} />
+    ) : (
+      <SystemNotice
+        summary={activity.summary}
+        tone={activity.kind === "error" ? "danger" : "neutral"}
+      />
+    );
+  };
+
+  /**
+   * Sends one approval decision on the thread's command channel. A rejected
+   * answer keeps the request actionable and is reported on its own card, so a
+   * failed send can never read as a resolution.
+   */
+  const respondToApproval = (
+    approval: Approval,
+    decision: ApprovalDecision,
+  ) => {
+    void (async () => {
+      try {
+        const result = await onCommand?.({
+          method: "approval_respond",
+          thread_id: approval.thread_id,
+          approval_id: approval.approval_id,
+          decision,
+        });
+        const message = approvalFailureMessage(result);
+        if (message !== null) {
+          setApprovalErrors((current) => ({
+            ...current,
+            [approval.approval_id]: message,
+          }));
+          return;
+        }
+        setApprovalErrors((current) => {
+          if (!(approval.approval_id in current)) {
+            return current;
+          }
+          const next = { ...current };
+          delete next[approval.approval_id];
+          return next;
+        });
+      } catch (error) {
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : "The decision could not be sent.";
+        setApprovalErrors((current) => ({
+          ...current,
+          [approval.approval_id]: message,
+        }));
+      }
+    })();
+  };
+
+  /** One tool approval card on the same command channel as its thread. */
+  const renderApproval = (approval: Approval) => (
+    <ApprovalCard
+      approval={approval}
+      error={approvalErrors[approval.approval_id] ?? null}
+      onRespond={(outcome) =>
+        respondToApproval(approval, {
+          outcome,
+          modified_input: null,
+          answer: null,
+        })
+      }
+    />
+  );
+
+  const renderTurn = (row: TurnRow) => {
+    const turn = row.turn;
     const turnAttachments = turn.user_message.attachments
       .map((id) => knownAttachments.get(id))
       .filter(
@@ -458,9 +1029,53 @@ export function VirtualTimeline({
             text={turn.assistant_message ?? ""}
             reasoning={turn.reasoning_summary}
             tools={turn.tool_calls}
+            startedAt={turn.started_at}
+            finishedAt={turn.finished_at}
             blobSha256={turn.assistant_blob_sha256}
-            getBlob={onGetBlob}
+            getBlob={onGetBlob ?? unavailableBlob}
+            onOpenDiff={onOpenDiff}
           />
+        ) : null}
+        {row.subagents.length > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            {row.subagents.length === 1 ? (
+              <SubagentRow
+                run={row.subagents[0] as SubagentSummary}
+                onOpen={() => {
+                  const run = row.subagents[0];
+                  if (run) {
+                    onOpenSubagent?.(run.subagent_id);
+                  }
+                }}
+              />
+            ) : (
+              <SubagentGroup
+                runs={row.subagents}
+                expanded={expandedSubagentGroups[turn.turn_id] ?? false}
+                onToggle={() =>
+                  setExpandedSubagentGroups((current) => ({
+                    ...current,
+                    [turn.turn_id]: !(current[turn.turn_id] ?? false),
+                  }))
+                }
+                onOpen={(subagentId) => onOpenSubagent?.(subagentId)}
+              />
+            )}
+          </div>
+        ) : null}
+        {row.activities.length > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            {row.activities.map((activity) => (
+              <div key={activity.activity_id}>{renderActivity(activity)}</div>
+            ))}
+          </div>
+        ) : null}
+        {row.approvals.length > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            {row.approvals.map((approval) => (
+              <div key={approval.approval_id}>{renderApproval(approval)}</div>
+            ))}
+          </div>
         ) : null}
         <div
           data-turn-actions
@@ -481,62 +1096,35 @@ export function VirtualTimeline({
 
   const renderRow = (row: TimelineRow) => {
     if (row.type === "turn") {
-      return renderTurn(row.turn);
+      return renderTurn(row);
     }
     if (row.type === "activity") {
-      if (row.activity.kind === "handoff") {
-        const key = turnKey(row);
-        const expanded = expandedHandoffs[key] ?? false;
-        return (
-          <div className="py-1">
-            <HandoffCard
-              activity={row.activity}
-              expanded={expanded}
-              onToggle={() =>
-                setExpandedHandoffs((current) => ({
-                  ...current,
-                  [key]: !expanded,
-                }))
-              }
-            />
-          </div>
-        );
-      }
+      return <div className="py-1">{renderActivity(row.activity)}</div>;
+    }
+    if (row.type === "approval") {
+      return <div className="py-1">{renderApproval(row.approval)}</div>;
+    }
+    if (row.type === "subagent") {
       return (
         <div className="py-1">
-          {row.activity.kind === "checkpoint_skipped_files_warning" ? (
-            <CheckpointSkippedFilesWarning summary={row.activity.summary} />
+          {row.completion ? (
+            <SubagentCompletionRow
+              run={row.run}
+              onOpen={() => onOpenSubagent?.(row.run.subagent_id)}
+            />
           ) : (
-            <SystemNotice
-              summary={row.activity.summary}
-              tone={row.activity.kind === "error" ? "danger" : "neutral"}
+            <SubagentRow
+              run={row.run}
+              onOpen={() => onOpenSubagent?.(row.run.subagent_id)}
             />
           )}
         </div>
       );
     }
-    if (row.type === "approval") {
-      // A question needs a typed or picked answer rather than a plain approve,
-      // so it renders its own card on the same command channel.
-      const respond = (decision: ApprovalDecision) =>
-        void onCommand?.({
-          method: "approval_respond",
-          thread_id: row.approval.thread_id,
-          approval_id: row.approval.approval_id,
-          decision,
-        });
+    if (row.type === "model-switch") {
       return (
         <div className="py-1">
-          {row.approval.kind === "user_input_question" ? (
-            <QuestionnaireCard approval={row.approval} onRespond={respond} />
-          ) : (
-            <ApprovalCard
-              approval={row.approval}
-              onRespond={(outcome) =>
-                respond({ outcome, modified_input: null, answer: null })
-              }
-            />
-          )}
+          <ModelSwitchDivider previous={row.previous} next={row.next} />
         </div>
       );
     }
@@ -546,15 +1134,17 @@ export function VirtualTimeline({
       }
       return (
         <div className="flex flex-col gap-2 py-1">
-          {hot.text || hot.reasoning ? (
-            <MessageBubble
-              author="assistant"
-              text={hot.text}
-              reasoning={hot.reasoning}
-            />
+          {hot.text ? (
+            <MessageBubble author="assistant" text={hot.text} />
           ) : null}
+          {hot.reasoning ? <LiveThinking reasoning={hot.reasoning} /> : null}
           {hot.active_tools.length > 0 && onGetBlob ? (
-            <ToolTrace tools={hot.active_tools} getBlob={onGetBlob} />
+            <WorkLog
+              tools={hot.active_tools}
+              getBlob={onGetBlob}
+              onOpenDiff={onOpenDiff}
+              defaultExpanded
+            />
           ) : null}
           {hot.overflow_blob_sha256 && onGetBlob ? (
             <BlobOutput
@@ -584,7 +1174,13 @@ export function VirtualTimeline({
         {open
           ? row.turns.map((turn) => (
               <div key={turn.turn_id} className="opacity-70">
-                {renderTurn(turn)}
+                {renderTurn({
+                  type: "turn",
+                  turn,
+                  activities: [],
+                  approvals: [],
+                  subagents: [],
+                })}
               </div>
             ))
           : null}
@@ -592,73 +1188,85 @@ export function VirtualTimeline({
     );
   };
 
+  // The timeline binds the selected thread's workspace, so a tool preview can
+  // only read a file from the workspace shown here.
+  const workspaceFileFetcher =
+    onGetWorkspaceFile && workspace?.workspace_id
+      ? (path: string) => onGetWorkspaceFile(workspace.workspace_id, path)
+      : undefined;
+
   return (
-    <div
-      ref={scrollRef}
-      data-testid="virtual-timeline-scroll"
-      className="min-h-0 flex-1 overflow-y-auto px-4"
+    <FilePreviewProvider
+      fetcher={workspaceFileFetcher}
+      workspaceRoot={workspace?.worktree_path ?? null}
     >
-      <div className="relative w-full" style={{ height: `${totalSize}px` }}>
-        {items.map((item) => {
-          const row = rows[item.index];
-          if (!row) {
-            return null;
-          }
-          return (
-            <div
-              key={turnKey(row)}
-              data-index={item.index}
-              ref={virtualizer.measureElement}
-              className="absolute top-0 left-0 w-full"
-              style={{ transform: `translateY(${item.start}px)` }}
-            >
-              {renderRow(row)}
-            </div>
-          );
-        })}
-      </div>
-      <Dialog
-        open={pendingRestore !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setPendingRestore(null);
-          }
-        }}
-        title="Restore skipped files"
-        description="This checkpoint left some files out. Skipped paths that were never captured stay untouched on disk, while any of them that also exist in the target tree are overwritten and cannot be undone."
+      <div
+        ref={scrollRef}
+        data-testid="virtual-timeline-scroll"
+        className="min-h-0 flex-1 overflow-y-auto px-4"
       >
-        <div className="flex flex-col gap-2">
-          <ul className="max-h-40 overflow-auto font-mono text-xs text-foreground">
-            {(pendingRestore?.skippedFiles ?? []).map((file) => (
-              <li key={file}>{file}</li>
-            ))}
-          </ul>
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setPendingRestore(null)}>
-              Cancel
-            </Button>
-            <Button
-              onClick={() => {
-                const pending = pendingRestore;
-                setPendingRestore(null);
-                if (!pending || !onCommand) {
-                  return;
-                }
-                void onCommand({
-                  method: "checkpoint_restore",
-                  thread_id: pending.threadId,
-                  target_turn_id: pending.targetTurnId,
-                  restore_mode: pending.mode,
-                  checkpoint_id: pending.checkpointId,
-                  confirm_skipped_files: true,
-                });
-              }}
-            >
-              Confirm restore
-            </Button>
-          </div>
+        <div className="relative w-full" style={{ height: `${totalSize}px` }}>
+          {items.map((item) => {
+            const row = rows[item.index];
+            if (!row) {
+              return null;
+            }
+            return (
+              <div
+                key={turnKey(row)}
+                data-index={item.index}
+                ref={virtualizer.measureElement}
+                className="absolute top-0 left-0 w-full"
+                style={{ transform: `translateY(${item.start}px)` }}
+              >
+                {renderRow(row)}
+              </div>
+            );
+          })}
         </div>
-      </Dialog>
-    </div>
+        <Dialog
+          open={pendingRestore !== null}
+          onOpenChange={(open) => {
+            if (!open) {
+              setPendingRestore(null);
+            }
+          }}
+          title="Restore skipped files"
+          description="This checkpoint left some files out. Skipped paths that were never captured stay untouched on disk, while any of them that also exist in the target tree are overwritten and cannot be undone."
+        >
+          <div className="flex flex-col gap-2">
+            <ul className="max-h-40 overflow-auto font-mono text-xs text-foreground">
+              {(pendingRestore?.skippedFiles ?? []).map((file) => (
+                <li key={file}>{file}</li>
+              ))}
+            </ul>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setPendingRestore(null)}>
+                Cancel
+              </Button>
+              <Button
+                onClick={() => {
+                  const pending = pendingRestore;
+                  setPendingRestore(null);
+                  if (!pending || !onCommand) {
+                    return;
+                  }
+                  void onCommand({
+                    method: "checkpoint_restore",
+                    thread_id: pending.threadId,
+                    target_turn_id: pending.targetTurnId,
+                    restore_mode: pending.mode,
+                    checkpoint_id: pending.checkpointId,
+                    confirm_skipped_files: true,
+                  });
+                }}
+              >
+                Confirm restore
+              </Button>
+            </div>
+          </div>
+        </Dialog>
+      </div>
+    </FilePreviewProvider>
   );
 }

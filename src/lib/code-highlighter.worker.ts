@@ -1,9 +1,10 @@
 /**
- * Syntax highlighting worker for the review drawer. Shiki runs off the main
- * thread on its JavaScript regex engine, so the worker ships no WebAssembly,
- * and the theme and each grammar arrive as separate dynamic imports the first
- * time a patch asks for them. The answer is a plain token list rather than HTML
- * so the renderer stays the only place that writes markup.
+ * Syntax highlighting worker shared by assistant code blocks and the review
+ * drawer. Shiki runs off the main thread on its JavaScript regex engine, so the
+ * worker ships no WebAssembly, and the theme and each grammar arrive as separate
+ * dynamic imports the first time a block asks for them. The answer is a plain
+ * token list rather than HTML so the renderer stays the only place that writes
+ * markup.
  */
 import type { HighlighterCore, LanguageRegistration } from "shiki/core";
 import { createHighlighterCore } from "shiki/core";
@@ -31,7 +32,7 @@ const scope = self as unknown as WorkerScope;
 const THEME = "github-light";
 
 /**
- * Grammars that ship as their own chunk, keyed by the language id a patch
+ * Grammars that ship as their own chunk, keyed by the language id a caller
  * reports. A language outside this map highlights as plain text instead of
  * pulling in extra grammars.
  */

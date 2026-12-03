@@ -287,6 +287,7 @@ function seedThread(client: FakeClient, row: Thread, turns: Turn[] = []): void {
     approvals: [],
     action_approvals: [],
     attachments: [],
+    subagents: [],
     committed_seq: 1,
     hot: null,
   });

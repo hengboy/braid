@@ -6,7 +6,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { X } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -32,6 +32,12 @@ export type ReviewDrawerProps = {
   workspaceExclusive?: boolean;
   /** Thread checkpoints, newest last, shared by the diff and restore tabs. */
   checkpoints?: CheckpointRecord[];
+  /** Changed file a tool row asked the Diff tab to reveal. */
+  focusPath?: string | null;
+  /** Retained terminal a timeline row asked the Terminal tab to attach. */
+  terminalSessionId?: string | null;
+  /** Acknowledges a timeline-requested session so a later request can reapply. */
+  onTerminalSessionApplied?: () => void;
   makeSocket?: MakePtySocket;
   onTabChange?: (tab: ReviewTab) => void;
   /** Closes the whole drawer; when omitted no close control is rendered. */
@@ -96,6 +102,9 @@ export function ReviewDrawer({
   checkpointId = null,
   workspaceExclusive = true,
   checkpoints = [],
+  focusPath = null,
+  terminalSessionId = null,
+  onTerminalSessionApplied,
   makeSocket,
   onTabChange,
   onClose,
@@ -112,8 +121,19 @@ export function ReviewDrawer({
   const [terminalSelection, setTerminalSelection] = useState<{
     scope: string;
     id: string | null;
-  }>({ scope: sessionScope, id: null });
-  const terminalSessionId =
+  }>({ scope: sessionScope, id: terminalSessionId });
+  // A timeline row names a retained setup PTY, so the drawer attaches that
+  // session instead of opening a fresh interactive shell. The request is
+  // acknowledged once applied, so pressing the same control again re-attaches
+  // the retained session after the reader moved the pane to another terminal.
+  useEffect(() => {
+    if (!terminalSessionId) {
+      return;
+    }
+    setTerminalSelection({ scope: sessionScope, id: terminalSessionId });
+    onTerminalSessionApplied?.();
+  }, [onTerminalSessionApplied, sessionScope, terminalSessionId]);
+  const selectedTerminalSessionId =
     terminalSelection.scope === sessionScope ? terminalSelection.id : null;
   const [banner, setBanner] = useState<{
     scope: string;
@@ -306,6 +326,7 @@ export function ReviewDrawer({
           onCommand={onCommand}
           checkpoints={checkpoints}
           workspaceExclusive={workspaceExclusive}
+          focusPath={focusPath}
           onError={reportError}
         />
       ) : null}
@@ -314,7 +335,7 @@ export function ReviewDrawer({
         <TerminalPane
           client={client}
           workspace={workspace}
-          ptySessionId={terminalSessionId}
+          ptySessionId={selectedTerminalSessionId}
           makeSocket={makeSocket}
           active
           supportsPty={capabilities?.supports_pty !== false}

@@ -10,10 +10,11 @@ use braid_core::ports::{
     TurnContext,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
+    SubagentItemKind, SubagentStatus, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 /// One permission/interaction pair and the CLI flags it must produce:
@@ -53,6 +54,25 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
 fn adapter(log: &Path) -> ClaudeCliAdapter {
     ClaudeCliAdapter::with_command("node", vec![fixture().to_string_lossy().into_owned()])
         .with_env("FAKE_CLAUDE_LOG", log.to_string_lossy())
+}
+
+/// Writes a temporary copy of the fake CLI that emits one successful `compact_boundary` system
+/// frame after init. The checked-in fixture stays untouched.
+fn compaction_fixture(dir: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(fixture()).expect("read fake claude cli");
+    let anchor = r#"  emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });"#;
+    assert!(source.contains(anchor), "fixture init anchor changed");
+    let patched = source.replace(
+        anchor,
+        &format!(
+            "{anchor}\n  emit({{\"type\":\"system\",\"subtype\":\"compact_boundary\",\
+             \"compact_metadata\":{{\"trigger\":\"auto\",\"pre_tokens\":120000,\
+             \"post_tokens\":24000}}}});"
+        ),
+    );
+    let path = dir.join("fake_claude_compaction.mjs");
+    std::fs::write(&path, patched).expect("write compaction fixture");
+    path
 }
 
 fn log_lines(path: &Path) -> Vec<Value> {
@@ -537,6 +557,67 @@ async fn supervised_control_request_round_trip_and_watchdog_pause() {
     assert!(
         response_text.contains("allow") || response_text.contains("approv"),
         "control_response did not allow req-1: {response}"
+    );
+}
+
+// REQ-014 / AC-019 answer path: an answered decision keeps its single answer text on the control
+// response, so the Claude CLI user-input path does not regress.
+#[tokio::test]
+async fn answered_decision_keeps_the_single_answer_text_on_the_control_response() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("user-input.log");
+    let cli = adapter(&log).with_env("FAKE_CLAUDE_APPROVAL", "1");
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start answered turn");
+
+    let request_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested { request_id, .. }) => {
+                    break request_id;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the approval request"),
+            }
+        }
+    })
+    .await
+    .expect("approval request should arrive");
+
+    cli.respond_approval(
+        &handle,
+        &request_id,
+        ApprovalDecision {
+            outcome: ApprovalOutcome::Answered,
+            answer: Some("Use the staging branch".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("respond with the answer");
+
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn did not complete after the answer: {events:?}"
+    );
+
+    let response = log_lines(&log)
+        .into_iter()
+        .find(|entry| entry.get("type").and_then(Value::as_str) == Some("control_response"))
+        .expect("control_response should be logged");
+    assert!(
+        has_string_value(&response, "Use the staging branch"),
+        "the submitted answer text must reach the CLI: {response}"
+    );
+    assert!(
+        has_string_value(&response, "allow"),
+        "an answered decision allows the request: {response}"
     );
 }
 
@@ -1300,6 +1381,34 @@ async fn claude_custom_display_name_keeps_version_once_ac008() {
 }
 
 #[tokio::test]
+async fn compact_boundary_frame_normalizes_to_shared_compaction_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("compaction.log");
+    let script = compaction_fixture(dir.path());
+    let cli = ClaudeCliAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
+        .with_env("FAKE_CLAUDE_LOG", log.to_string_lossy());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start claude turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let compaction = events
+        .iter()
+        .find(|event| {
+            serde_json::to_value(event)
+                .ok()
+                .is_some_and(|value| value["type"] == json!("context_compacted"))
+        })
+        .unwrap_or_else(|| panic!("compact_boundary must normalize: {events:?}"));
+    let value = serde_json::to_value(compaction).expect("compaction event json");
+    assert_eq!(value["before_tokens"], json!(120000));
+    assert_eq!(value["after_tokens"], json!(24000));
+    assert_eq!(value["failed"], json!(false));
+    assert!(value["reason"].is_null(), "{value}");
+}
+
+#[tokio::test]
 async fn fork_and_rewind_report_unsupported() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cli = adapter(&dir.path().join("unsupported.log"));
@@ -1401,4 +1510,536 @@ async fn close_session_terminates_the_tracked_session_child() {
     })
     .await
     .expect("close_session should terminate adapter and child within 5s");
+}
+
+// AC-003: Claude tool frames normalize into the shared vocabulary with category evidence.
+#[tokio::test]
+async fn tool_frames_emit_shared_vocabulary_and_typed_evidence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let script = dir.path().join("fake-claude-tools.mjs");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function emit(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  // Claude stream-json: accept tool use/result and emit assistant blocks then result
+  emit({ type: "system", session_id: "sess-1" });
+  const tools = [
+    { id:"t1", name:"Bash", input:{ command:"cargo test" } },
+    { id:"t2", name:"Write", input:{ file_path:"src/a.ts", content:"x" } },
+    { id:"t3", name:"Read", input:{ file_path:"src/a.ts" } },
+    { id:"t4", name:"Grep", input:{ pattern:"needle" } },
+    { id:"t5", name:"WebSearch", input:{ query:"braid" } },
+    { id:"t6", name:"WebFetch", input:{ url:"https://example.test/doc" } },
+    { id:"t7", name:"Skill", input:{ skill:"planning", args:"build" } },
+    { id:"t8", name:"mystery_future_tool", input:{ } },
+  ];
+  for (const t of tools) {
+    emit({ type:"assistant", message:{ role:"assistant", content:[{ type:"tool_use", id:t.id, name:t.name, input:t.input }] } });
+    emit({ type:"user", message:{ role:"user", content:[{ type:"tool_result", tool_use_id:t.id, content:"ok" }] } });
+  }
+  emit({ type:"assistant", message:{ role:"assistant", content:[{ type:"text", text:"done" }] } });
+  emit({ type:"result", subtype:"success", is_error:false, result:"done", duration_ms:1, duration_api_ms:1, num_turns:1, session_id:"sess-1", total_cost_usd:0, uuid:"u1" });
+  process.exit(0);
+});
+"#,
+    ).expect("write script");
+    let ad = ClaudeCliAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<NormalizedAgentEvent>(128);
+    let _handle = ad
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start");
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(ev)) => {
+                let terminal = matches!(
+                    ev,
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                );
+                events.push(ev);
+                if terminal {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id,
+                name,
+                input,
+                ..
+            } => Some((tool_call_id.clone(), name.clone(), input.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        started.len() >= 8,
+        "expected 8 tool starts, got {started:?}"
+    );
+    let names: Vec<String> = started.iter().map(|(_, n, _)| n.clone()).collect();
+    for expected in [
+        "Bash",
+        "Write",
+        "Read",
+        "Grep",
+        "WebSearch",
+        "WebFetch",
+        "Skill",
+        "mystery_future_tool",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing tool {expected} in {names:?}"
+        );
+    }
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id,
+                status,
+                output_preview,
+                exit_code,
+                metadata,
+                ..
+            } => Some((
+                tool_call_id.clone(),
+                *status,
+                output_preview.clone(),
+                *exit_code,
+                metadata.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(completed.len() >= 8, "expected 8 tool completions");
+}
+
+// REQ-016 / AC-022: the CLI reports a subagent's own stream-json messages with
+// `parent_tool_use_id` set to the launching Task tool id. Those messages belong to the child run
+// and must not be published as parent text, reasoning or tools.
+const CHILD_STREAM_SCRIPT: &str = r#"
+import { createInterface } from "node:readline";
+
+const SESSION = "session-child-fake";
+function emit(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("line", (line) => {
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (frame?.type !== "user") return;
+  emit({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{
+        type: "tool_use",
+        id: "toolu-task-1",
+        name: "Task",
+        input: { description: "Explore the adapter tests", prompt: "Inspect the adapter tests" },
+      }],
+    },
+    parent_tool_use_id: null,
+    session_id: SESSION,
+  });
+  emit({
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "child reasoning" } },
+    parent_tool_use_id: "toolu-task-1",
+    session_id: SESSION,
+  });
+  emit({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "child answer" }] },
+    parent_tool_use_id: "toolu-task-1",
+    session_id: SESSION,
+  });
+  emit({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{ type: "tool_use", id: "toolu-child-1", name: "Bash", input: { command: "ls" } }],
+    },
+    parent_tool_use_id: "toolu-task-1",
+    session_id: SESSION,
+  });
+  emit({
+    type: "user",
+    message: {
+      role: "user",
+      content: [{
+        type: "tool_result",
+        tool_use_id: "toolu-child-1",
+        content: [{ type: "text", text: "listed" }],
+      }],
+    },
+    parent_tool_use_id: "toolu-task-1",
+    session_id: SESSION,
+  });
+  emit({
+    type: "user",
+    message: {
+      role: "user",
+      content: [{
+        type: "tool_result",
+        tool_use_id: "toolu-task-1",
+        content: [{ type: "text", text: "child finished the task" }],
+      }],
+    },
+    parent_tool_use_id: null,
+    session_id: SESSION,
+  });
+  emit({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    session_id: SESSION,
+    usage: { input_tokens: 1, output_tokens: 2 },
+  });
+  lines.close();
+});
+"#;
+
+fn child_stream_adapter(dir: &Path) -> ClaudeCliAdapter {
+    let script = dir.join("child-stream-claude.mjs");
+    std::fs::write(&script, CHILD_STREAM_SCRIPT).expect("child stream script should be written");
+    ClaudeCliAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
+}
+
+async fn collect_until_terminal(
+    rx: &mut mpsc::Receiver<NormalizedAgentEvent>,
+) -> Vec<NormalizedAgentEvent> {
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+                    | NormalizedAgentEvent::AuthRequired { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the turn reaches its terminal event");
+    events
+}
+
+#[tokio::test]
+async fn ac022_parent_tool_use_id_messages_stream_child_items_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let adapter = child_stream_adapter(dir.path());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start child stream turn");
+    let events = collect_until_terminal(&mut rx).await;
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                title,
+                prompt,
+                capabilities,
+            } => Some((
+                subagent_id.clone(),
+                parent_tool_call_id.clone(),
+                title.clone(),
+                prompt.clone(),
+                capabilities.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started.len(),
+        1,
+        "the launching Task tool_use starts exactly one child run: {events:?}"
+    );
+    let (subagent_id, parent_tool_call_id, title, prompt, capabilities) = started[0].clone();
+    assert_eq!(
+        parent_tool_call_id.as_deref(),
+        Some("toolu-task-1"),
+        "the child run id is tied to the launching Task tool call"
+    );
+    assert!(
+        title.contains("Explore the adapter tests"),
+        "the child run keeps the Task description: {title}"
+    );
+    assert!(
+        prompt.contains("Inspect the adapter tests"),
+        "the child run keeps the Task prompt: {prompt}"
+    );
+    assert!(
+        capabilities.native_child_events,
+        "parent_tool_use_id messages are native child events"
+    );
+
+    let items: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem {
+                subagent_id: id,
+                kind,
+                text,
+                ..
+            } if *id == subagent_id => Some((*kind, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        &items[..2],
+        &[
+            (SubagentItemKind::Reasoning, "child reasoning".to_owned()),
+            (SubagentItemKind::Message, "child answer".to_owned()),
+        ],
+        "child text and reasoning arrive first in provider order: {events:?}"
+    );
+    assert_eq!(items.len(), 3, "one child tool item is emitted: {items:?}");
+    assert_eq!(items[2].0, SubagentItemKind::Tool);
+    assert!(
+        items[2].1.contains("Bash"),
+        "the child tool item keeps its tool evidence: {items:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } | NormalizedAgentEvent::ReasoningDelta { text }
+                if text == "child answer" || text == "child reasoning"
+        )),
+        "child text must not be published as parent deltas: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolStarted { tool_call_id, .. } if tool_call_id == "toolu-child-1"
+        )),
+        "a child tool must not appear as a parent tool call: {events:?}"
+    );
+
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id: id,
+                status,
+                result_preview,
+                ..
+            } if *id == subagent_id => Some((*status, result_preview.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed.len(),
+        1,
+        "the Task tool result ends the child run exactly once: {events:?}"
+    );
+    assert_eq!(completed[0].0, SubagentStatus::Completed);
+    assert!(
+        completed[0]
+            .1
+            .as_deref()
+            .is_some_and(|preview| preview.contains("child finished")),
+        "the completed run carries the Task result preview: {completed:?}"
+    );
+}
+
+const CHILD_DELTA_SCRIPT: &str = r#"
+import { createInterface } from "node:readline";
+
+const SESSION = "session-child-delta";
+function emit(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("line", (line) => {
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (frame?.type !== "user") return;
+  emit({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{
+        type: "tool_use",
+        id: "toolu-task-delta",
+        name: "Task",
+        input: { description: "Inspect once", prompt: "Inspect the child stream" },
+      }],
+    },
+    parent_tool_use_id: null,
+    session_id: SESSION,
+  });
+  emit({
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "text_delta", text: "child answer" } },
+    parent_tool_use_id: "toolu-task-delta",
+    session_id: SESSION,
+  });
+  emit({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "child answer" }] },
+    parent_tool_use_id: "toolu-task-delta",
+    session_id: SESSION,
+  });
+  emit({
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "child reasoning" } },
+    parent_tool_use_id: "toolu-task-delta",
+    session_id: SESSION,
+  });
+  emit({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "thinking", thinking: "child reasoning" }] },
+    parent_tool_use_id: "toolu-task-delta",
+    session_id: SESSION,
+  });
+  emit({
+    type: "user",
+    message: {
+      role: "user",
+      content: [{
+        type: "tool_result",
+        tool_use_id: "toolu-task-delta",
+        content: [{ type: "text", text: "child finished the task" }],
+      }],
+    },
+    parent_tool_use_id: null,
+    session_id: SESSION,
+  });
+  emit({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    session_id: SESSION,
+    usage: { input_tokens: 1, output_tokens: 2 },
+  });
+  lines.close();
+});
+"#;
+
+#[tokio::test]
+async fn ac022_child_delta_and_final_assistant_message_emit_one_item_per_block() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("child-delta-claude.mjs");
+    std::fs::write(&script, CHILD_DELTA_SCRIPT).expect("child delta script should be written");
+    let adapter =
+        ClaudeCliAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start child delta turn");
+    let events = collect_until_terminal(&mut rx).await;
+
+    let subagent_id = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted { subagent_id, .. } => Some(subagent_id.clone()),
+            _ => None,
+        })
+        .expect("the Task launch registers one child run");
+    let items: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem {
+                subagent_id: id,
+                kind,
+                text,
+                ..
+            } if *id == subagent_id => Some((*kind, text.clone())),
+            _ => None,
+        })
+        .collect();
+
+    let messages: Vec<String> = items
+        .iter()
+        .filter(|(kind, _)| *kind == SubagentItemKind::Message)
+        .map(|(_, text)| text.clone())
+        .collect();
+    let reasoning: Vec<String> = items
+        .iter()
+        .filter(|(kind, _)| *kind == SubagentItemKind::Reasoning)
+        .map(|(_, text)| text.clone())
+        .collect();
+    assert_eq!(
+        messages,
+        vec!["child answer".to_owned()],
+        "a text block streamed as a delta and repeated in the assistant message is one item: {items:?}"
+    );
+    assert_eq!(
+        reasoning,
+        vec!["child reasoning".to_owned()],
+        "a thinking block streamed as a delta and repeated in the assistant message is one item: {items:?}"
+    );
+    assert_eq!(
+        items.len(),
+        2,
+        "the child stream must not duplicate a block already delivered as a delta: {items:?}"
+    );
+}
+
+#[test]
+fn ac023_claude_capabilities_advertise_child_events_without_fabricated_controls() {
+    let capabilities = ClaudeCliAdapter::with_command("node", Vec::new()).capabilities();
+    assert!(
+        capabilities.supports_subagent_events,
+        "parent_tool_use_id messages are native child events"
+    );
+    assert!(
+        !capabilities.supports_subagent_steer,
+        "stream-json exposes no per-child steering channel"
+    );
+    assert!(
+        !capabilities.supports_subagent_cancel,
+        "stream-json exposes no per-child cancellation channel"
+    );
+    assert!(
+        !capabilities.supports_child_approval,
+        "a control request carries no parent tool link, so it cannot be attributed to a child"
+    );
+    assert!(
+        !capabilities.supports_session_fork,
+        "the adapter implements no session fork"
+    );
 }

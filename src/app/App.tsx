@@ -37,6 +37,9 @@ import type {
   PtySessionInfo,
   PullRequestRecord,
   QuickActionsResponse,
+  SubagentHistoryResult,
+  SubagentItem,
+  SubagentSummary,
   Thread,
   ThreadSearchResponse,
   ThreadSearchResult,
@@ -51,6 +54,7 @@ import type {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { PanelLeft, Plus, Search, X } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useReducer,
@@ -160,6 +164,8 @@ export type AppHttp = {
   getProjectIssues?: (projectId: string) => Promise<ProjectIssues>;
   listTurns: (threadId: string) => Promise<Turn[]>;
   getBlob: (sha256: string) => Promise<Blob>;
+  /** Reads one workspace file as raw bytes for the preview surfaces. */
+  getWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
   pair: (request: PairRequest) => Promise<PairResponse>;
   listWorkspaces?: (projectId: string) => Promise<Workspace[]>;
   getDiff?: (
@@ -201,6 +207,12 @@ export type BraidClient = {
   store: BraidStoreApi;
   submit: (command: Record<string, unknown>) => Promise<unknown>;
   subscribeThread: (threadId: string) => Promise<unknown>;
+  /** Reads one child run's history without replacing the parent subscription. */
+  subagentHistory?: (
+    threadId: string,
+    subagentId: string,
+    afterSequence?: number,
+  ) => Promise<SubagentHistoryResult>;
   /** Re-establishes the RPC session, honouring a freshly set session cookie. */
   reconnect?: () => Promise<unknown>;
   /** Websocket origin of the host; the PTY channel is derived from it. */
@@ -286,6 +298,31 @@ function readHostSnapshot(
     pending: manager.pendingApprovals?.() ?? [],
     pendingActions: manager.pendingActionApprovals?.() ?? [],
     authRequired: manager.authRequiredThreads?.() ?? [],
+  };
+}
+
+/**
+ * Names the child run that raised an approval in the shared inbox row. The
+ * decision still routes by the approval id and thread, so this is display text
+ * only.
+ */
+function withSubagentApprovalContext(item: HostApprovalItem): HostApprovalItem {
+  const subagentId = item.approval.subagent_id;
+  if (!subagentId) {
+    return item;
+  }
+  const toolName = item.approval.request.tool_name?.trim();
+  return {
+    ...item,
+    approval: {
+      ...item.approval,
+      request: {
+        ...item.approval.request,
+        tool_name: toolName
+          ? `${toolName} · subagent ${subagentId}`
+          : `subagent ${subagentId}`,
+      },
+    },
   };
 }
 
@@ -407,12 +444,14 @@ function isThreadSubscribeResult(
 }
 
 /**
- * Reads the thread a `thread_create` command returned. The host answers with
- * the committed row, either directly under `data` or nested as `data.thread`.
+ * Reads the thread a thread-creating command returned. The host answers with
+ * the committed row either bare, directly under `data`, or nested as
+ * `data.thread`.
  */
 function createdThreadFromCommand(result: unknown): Thread | null {
-  const data = asRecord(asRecord(result)?.data);
-  for (const candidate of [data, asRecord(data?.thread)]) {
+  const direct = asRecord(result);
+  const data = asRecord(direct?.data);
+  for (const candidate of [direct, data, asRecord(data?.thread)]) {
     if (candidate && typeof candidate.thread_id === "string") {
       return candidate as unknown as Thread;
     }
@@ -548,7 +587,9 @@ export function App({ client, manager }: AppProps) {
     ...item,
     hostName: item.hostName ?? hostNames.get(item.hostId) ?? item.hostId,
   });
-  const pendingApprovals = hostSnapshot.pending.map(named);
+  const pendingApprovals = hostSnapshot.pending
+    .map(named)
+    .map(withSubagentApprovalContext);
   const pendingActionApprovals = hostSnapshot.pendingActions.map(named);
   const authRequiredThreads = hostSnapshot.authRequired.map(named);
 
@@ -833,6 +874,12 @@ export function App({ client, manager }: AppProps) {
 
   const drawerOpen = preferences.drawer?.open ?? false;
   const drawerTab = preferences.drawer?.tab ?? "diff";
+  /** Changed file a tool row asked the review drawer to reveal. */
+  const [focusedDiffPath, setFocusedDiffPath] = useState<string | null>(null);
+  /** Retained setup PTY a timeline row asked the Terminal tab to attach. */
+  const [focusedPtySession, setFocusedPtySession] = useState<string | null>(
+    null,
+  );
   const sidebarPercent = preferences.layout?.sidebarPercent;
 
   const threadsQueryKey = [...threadKeys.all(client.hostId), "composite"];
@@ -1048,10 +1095,11 @@ export function App({ client, manager }: AppProps) {
   const queuedTurns = selectedThreadId
     ? (host?.queuedTurns[selectedThreadId] ?? [])
     : [];
+  // Every recorded approval reaches the timeline so a resolved tool request
+  // keeps its outcome visible for the turn it belongs to; the pending-only
+  // surfaces filter for themselves.
   const approvals = selectedThreadId
-    ? (host?.approvalsByThread[selectedThreadId] ?? []).filter(
-        (approval) => approval.status === "pending",
-      )
+    ? (host?.approvalsByThread[selectedThreadId] ?? [])
     : [];
   const hot: TurnHotSnapshot | undefined = selectedThreadId
     ? host?.hotByThread[selectedThreadId]
@@ -1061,6 +1109,14 @@ export function App({ client, manager }: AppProps) {
     : [];
   const activities: Activity[] = selectedThreadId
     ? (host?.activitiesByThread[selectedThreadId] ?? [])
+    : [];
+  const subagents: SubagentSummary[] = selectedThreadId
+    ? (host?.subagentRunsByThread?.[selectedThreadId] ?? [])
+    : [];
+  const subagentItemsByRun: Record<string, SubagentItem[]> =
+    host?.subagentItemsByRun ?? {};
+  const subagentCompletions: SubagentSummary[] = selectedThreadId
+    ? (host?.subagentCompletionsByThread?.[selectedThreadId] ?? [])
     : [];
   const pullRequestsByThread = host?.pullRequestsByThread ?? {};
   const activeTurn =
@@ -1427,7 +1483,11 @@ export function App({ client, manager }: AppProps) {
       refreshWorkspaceProjection(command);
       return result;
     } catch (error) {
-      setCommandError(describeError(error));
+      // An approval decision reports its failure on the surface that owns the
+      // request, so the workbench banner does not repeat the same message.
+      if (command.method !== "approval_respond") {
+        setCommandError(describeError(error));
+      }
       return { ok: false, error };
     }
   };
@@ -1644,6 +1704,23 @@ export function App({ client, manager }: AppProps) {
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  const loadSubagentHistory = useCallback(
+    async (threadId: string, subagentId: string): Promise<unknown> => {
+      const result = client.subagentHistory
+        ? await client.subagentHistory(threadId, subagentId)
+        : ((await client.submit({
+            method: "subagent_history",
+            thread_id: threadId,
+            subagent_id: subagentId,
+            after_sequence: null,
+            command_id: nextCommandId(),
+          })) as SubagentHistoryResult);
+      client.store.applySubagentHistory(client.hostId, threadId, result);
+      return result;
+    },
+    [client],
+  );
 
   const createProject = async (request: CreateProjectRequest) => {
     const created = await client.http.createProject(request);
@@ -2014,14 +2091,152 @@ export function App({ client, manager }: AppProps) {
   };
 
   const toggleDrawer = () => {
+    if (drawerOpen) {
+      setFocusedDiffPath(null);
+      setFocusedPtySession(null);
+    }
     client.store.setPreferences({
       drawer: { open: !drawerOpen, tab: drawerTab },
     });
   };
 
   const changeDrawerTab = (tab: string) => {
+    if (tab !== "diff") {
+      setFocusedDiffPath(null);
+    }
     client.store.setPreferences({ drawer: { tab } });
   };
+
+  /** Opens the drawer on the Diff tab with one changed file in focus. */
+  const openDiff = (path: string) => {
+    setFocusedDiffPath(path);
+    client.store.setPreferences({ drawer: { open: true, tab: "diff" } });
+  };
+
+  /**
+   * Opens the drawer's Terminal tab on a retained session a timeline row named,
+   * so a worktree setup PTY reuses the drawer's single terminal surface.
+   */
+  const openTerminalSession = (sessionId: string) => {
+    setFocusedPtySession(sessionId);
+    client.store.setPreferences({ drawer: { open: true, tab: "terminal" } });
+  };
+
+  /** Closes the running setup action's PTY on the host. */
+  const closeTerminalSession = (sessionId: string) => {
+    const close = client.http.closePtySession?.bind(client.http);
+    if (!close) {
+      return;
+    }
+    void close(sessionId).catch((error: unknown) => {
+      setCommandError(describeError(error));
+    });
+  };
+
+  /**
+   * Streams one retained setup PTY's replay and live output to the worktree
+   * card. The socket lives on the same origin and authentication as the review
+   * drawer's terminal, and the returned cleanup closes only this socket.
+   */
+  const watchSetupTail = (
+    sessionId: string,
+    onChunk: (text: string) => void,
+  ): (() => void) => {
+    const base = (client.wsUrl ?? client.baseUrl ?? "ws://braid.local")
+      .replace(/\/+$/, "")
+      .replace(/^http:/i, "ws:")
+      .replace(/^https:/i, "wss:")
+      .replace(/\/ws\/rpc$/i, "");
+    const protocols = client.ptyToken
+      ? ["braid.v1", `auth.${client.ptyToken}`]
+      : ["braid.v1"];
+    const decoder = new TextDecoder();
+    const socket = new WebSocket(`${base}/ws/pty/${sessionId}`, protocols);
+    socket.binaryType = "arraybuffer";
+    socket.onmessage = (event) => {
+      const data = event.data as unknown;
+      if (typeof data === "string") {
+        return;
+      }
+      if (ArrayBuffer.isView(data)) {
+        onChunk(decoder.decode(data, { stream: true }));
+        return;
+      }
+      if (typeof data === "object" && data !== null && "byteLength" in data) {
+        // A frame from another realm still has an ArrayBuffer body even when
+        // `instanceof ArrayBuffer` fails here.
+        onChunk(
+          decoder.decode(new Uint8Array(data as ArrayBuffer), {
+            stream: true,
+          }),
+        );
+      }
+    };
+    return () => socket.close();
+  };
+
+  /**
+   * Forks the selected conversation into a new thread on the same shared
+   * workspace. The host is the authority on eligibility, so its refusal keeps
+   * the source selected and reports the canonical reason.
+   */
+  const forkThread = async () => {
+    if (!selectedThread) {
+      return;
+    }
+    const projectId = selectedThread.project_id;
+    const result = await runCommand({
+      method: "thread_fork",
+      thread_id: selectedThread.thread_id,
+    });
+    if (asRecord(result)?.ok === false) {
+      return;
+    }
+    const created = createdThreadFromCommand(result);
+    if (!created) {
+      return;
+    }
+    const current = client.store.getState().hosts[client.hostId]?.threads ?? [];
+    if (!current.some((thread) => thread.thread_id === created.thread_id)) {
+      client.store.setThreads(client.hostId, created.project_id, [
+        ...current,
+        created,
+      ]);
+    }
+    revealProject(created.project_id || projectId);
+    setExplicitProjectId(created.project_id || projectId);
+    setExplicitThreadId(created.thread_id);
+    // The fork commits a new thread row; a mutation refresh reconciles the
+    // merged row with the committed projection.
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: threadKeys.all(client.hostId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: workspaceKeys.byProject(
+          client.hostId,
+          created.project_id || projectId,
+        ).queryKey,
+      }),
+    ]);
+  };
+
+  /** Selects the target named by a source-side fork divider. */
+  const openForkThread = (threadId: string) => {
+    const target = threads.find((thread) => thread.thread_id === threadId);
+    if (!target) {
+      return;
+    }
+    revealProject(target.project_id);
+    setExplicitProjectId(target.project_id);
+    setExplicitThreadId(threadId);
+  };
+
+  // A retained terminal belongs to the thread that named it, so a thread switch
+  // drops the previous target instead of attaching it to the new conversation.
+  useEffect(() => {
+    setFocusedPtySession(null);
+  }, [selectedThreadId]);
 
   // A star only adds or removes its own pair. The next list is rebuilt from the
   // complete stored array, so favorites whose provider is absent on this host
@@ -2316,6 +2531,11 @@ export function App({ client, manager }: AppProps) {
     ? (attachmentId: string) =>
         client.http.getAttachment?.(attachmentId) ??
         Promise.reject(new Error("attachment download is unavailable"))
+    : undefined;
+  const getWorkspaceFile = client.http.getWorkspaceFile
+    ? (workspaceId: string, path: string) =>
+        client.http.getWorkspaceFile?.(workspaceId, path) ??
+        Promise.reject(new Error("workspace file read is unavailable"))
     : undefined;
 
   const contextChips = useMemo(() => {
@@ -2622,11 +2842,11 @@ export function App({ client, manager }: AppProps) {
     threads.length > 0 ||
     archivedRows.length > 0 ? (
       <ThreadWorkspace
-        // Inline title edits and the in-flight stop belong to one thread on
-        // one host, so a host or thread switch starts them fresh. A thread named
-        // before its project's list hydrates already identifies the pane, so its
-        // own rows swap in without remounting it.
-        key={`${client.hostId}:${selectedThreadId ?? explicitThreadId ?? ""}`}
+        // A host switch replaces the pane, while the workspace itself stays
+        // mounted across thread switches so a timeline link can select a fork
+        // without discarding the pane element; thread-local state and the
+        // composer reset from the selected-thread effects below.
+        key={client.hostId}
         descriptor={descriptor}
         thread={selectedThread}
         turns={turns}
@@ -2639,16 +2859,27 @@ export function App({ client, manager }: AppProps) {
         onComposerSubmit={submitMessage}
         onCommand={runCommand}
         onGetBlob={(sha256) => client.http.getBlob(sha256)}
+        onGetWorkspaceFile={getWorkspaceFile}
         workspace={workspace}
         attachments={attachments}
         activities={activities}
         workspaceExclusive={workspaceExclusive}
         contextChips={contextChips}
+        subagents={subagents}
+        subagentItemsByRun={subagentItemsByRun}
+        subagentCompletions={subagentCompletions}
+        onLoadSubagentHistory={loadSubagentHistory}
         onUploadAttachment={uploadAttachment}
         onGetAttachment={getAttachment}
         pullRequestsByThread={pullRequestsByThread}
         onRefreshPullRequests={refreshPullRequests}
         onRenameThread={renameThread}
+        onOpenDiff={openDiff}
+        onOpenTerminal={openTerminalSession}
+        onCloseTerminal={closeTerminalSession}
+        onWatchSetupTail={watchSetupTail}
+        onOpenFork={openForkThread}
+        onForkThread={() => void forkThread()}
         reviewOpen={drawerOpen}
         onToggleReview={toggleDrawer}
         projectName={
@@ -2706,6 +2937,9 @@ export function App({ client, manager }: AppProps) {
         threadId={selectedThread.thread_id}
         workspace={workspace}
         tab={drawerTab}
+        focusPath={focusedDiffPath}
+        terminalSessionId={focusedPtySession}
+        onTerminalSessionApplied={() => setFocusedPtySession(null)}
         workspaceExclusive={workspaceExclusive}
         checkpoints={checkpointsQuery.data ?? []}
         capabilities={descriptor?.capabilities}

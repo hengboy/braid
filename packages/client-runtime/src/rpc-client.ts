@@ -16,6 +16,7 @@ import type {
   RpcErrorObject,
   RpcId,
   ServerEvent,
+  SubagentHistoryResult,
   Thread,
   Turn,
   UserMessage,
@@ -326,6 +327,22 @@ export class RpcClient {
   /** Sends a `session.ping` heartbeat and resolves with the host clock. */
   ping(): Promise<PongResult> {
     return this.request<PongResult>("session_ping");
+  }
+
+  /**
+   * Reads one child run's ordered history, optionally after an already seen
+   * item sequence. The parent thread subscription stays open.
+   */
+  subagentHistory(
+    threadId: string,
+    subagentId: string,
+    afterSequence?: number,
+  ): Promise<SubagentHistoryResult> {
+    return this.request<SubagentHistoryResult>("subagent_history", {
+      thread_id: threadId,
+      subagent_id: subagentId,
+      after_sequence: afterSequence ?? null,
+    });
   }
 
   /** Renames a thread and locks the new title against automatic generation. */

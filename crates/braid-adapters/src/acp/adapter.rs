@@ -192,6 +192,7 @@ impl ProviderAdapter for AcpAdapter {
             supports_reasoning_effort: false,
             supports_plan_mode: false,
             supports_session_resume: true,
+            ..ProviderCapabilities::default()
         }
     }
 
@@ -509,6 +510,12 @@ async fn handle_frame(
     if let Some(method) = frame.get("method").and_then(Value::as_str) {
         match method {
             SESSION_UPDATE => {
+                if let Some(update) = compaction_update(frame)
+                    && runtime.session().as_deref() == Some(update.0.as_str())
+                {
+                    send(tx, update.1).await;
+                    return false;
+                }
                 if let Some((session, update)) = session_update(frame)
                     && runtime.session().as_deref() == Some(session.as_str())
                 {
@@ -525,6 +532,35 @@ async fn handle_frame(
         return true;
     }
     false
+}
+
+/// Parses a provider compaction frame that the pinned ACP schema does not yet type.
+///
+/// `compaction_update` carries only the provider's own status and optional error text; token counts
+/// are reported only when the frame includes them, so absent counts stay unknown instead of zero.
+fn compaction_update(frame: &Value) -> Option<(String, NormalizedAgentEvent)> {
+    let params = frame.get("params")?;
+    let session = params.get("sessionId")?.as_str()?.to_owned();
+    let update = params.get("update")?;
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("compaction_update") {
+        return None;
+    }
+    let failed = update.get("status").and_then(Value::as_str) == Some("failed");
+    Some((
+        session,
+        NormalizedAgentEvent::ContextCompacted {
+            before_tokens: update.get("beforeTokens").and_then(Value::as_u64),
+            after_tokens: update.get("afterTokens").and_then(Value::as_u64),
+            failed,
+            reason: failed.then(|| {
+                update
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("context compaction failed")
+                    .to_owned()
+            }),
+        },
+    ))
 }
 
 /// Parses a `session/update` notification into its session id and typed update.
@@ -672,6 +708,8 @@ async fn apply_update(
                             tool_call_id,
                             status: ToolCallStatus::Completed,
                             output_preview: preview,
+                            exit_code: None,
+                            metadata: None,
                         },
                     )
                     .await;
@@ -683,6 +721,8 @@ async fn apply_update(
                             tool_call_id,
                             status: ToolCallStatus::Failed,
                             output_preview: preview,
+                            exit_code: None,
+                            metadata: None,
                         },
                     )
                     .await;

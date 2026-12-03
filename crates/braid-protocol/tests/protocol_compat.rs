@@ -1,11 +1,16 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use braid_protocol::domain::{
-    Approval, ApprovalStatus, InteractionMode, PermissionMode, ServerEvent, Thread, ThreadStatus,
-    Turn, TurnStatus,
+    Activity, Approval, ApprovalDecision, ApprovalStatus, InteractionMode, PermissionMode,
+    ServerEvent, SubagentRun, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata,
+    ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata,
+    ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, Turn,
+    TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
-use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind, ProviderHealthStatus};
+use braid_protocol::host::{
+    HostCapabilities, HostDescriptor, HostKind, ProviderCapabilities, ProviderHealthStatus,
+};
 use braid_protocol::http::{
     ErrorBody, IssueSummary, ProjectIssues, ProjectPullRequests, PullRequestSummary,
     ThreadSearchResponse, ThreadSearchResult, UsageGroup, UsageSummary,
@@ -1232,6 +1237,7 @@ fn additive_commands_are_recognized_instead_of_falling_back_to_unknown() {
         "thread_archive",
         "thread_unarchive",
         "thread_delete",
+        "subagent_history",
     ] {
         assert!(command_method_is_known(method), "{method} must be known");
     }
@@ -1247,6 +1253,9 @@ fn additive_event_types_are_recognized_instead_of_falling_back_to_unknown() {
         "action_approval_requested",
         "action_approval_resolved",
         "quick_actions_updated",
+        "subagent_started",
+        "subagent_delta",
+        "subagent_completed",
     ] {
         assert!(
             event_type_is_known(event_type),
@@ -2187,4 +2196,893 @@ fn forge_read_summaries_round_trip_additively() {
         "number": 2, "title": "i", "labels": [], "url": "u"
     }))
     .expect("issue summary must deserialize");
+}
+
+// --- Structured tool execution evidence: additive wire fields and typed metadata. ---
+
+#[test]
+fn legacy_tool_call_row_decodes_with_new_fields_absent_and_reserializes() {
+    // AC-001: a row written before tool evidence existed still decodes cleanly.
+    let raw = r#"{
+        "tool_call_id": "tc-legacy",
+        "name": "Bash",
+        "status": "completed",
+        "output_preview": "ok",
+        "blob_sha256": "abc"
+    }"#;
+    let call: ToolCallProgress =
+        serde_json::from_str(raw).expect("a legacy tool call row must decode");
+
+    assert_eq!(call.tool_call_id, "tc-legacy");
+    assert_eq!(call.name, "Bash");
+    assert!(matches!(call.status, ToolCallStatus::Completed));
+    assert_eq!(call.output_preview.as_deref(), Some("ok"));
+    assert_eq!(call.blob_sha256.as_deref(), Some("abc"));
+    // Every new field degrades to an absent or neutral value on the wire.
+    assert_eq!(call.category, None);
+    assert_eq!(call.title, None);
+    assert_eq!(call.input, None);
+    assert_eq!(call.input_truncated, None);
+    assert_eq!(call.started_at, None);
+    assert_eq!(call.finished_at, None);
+    assert_eq!(call.exit_code, None);
+    assert_eq!(call.metadata, None);
+
+    let back = serde_json::to_value(&call).expect("reserialize must succeed");
+    assert_eq!(back["tool_call_id"], json!("tc-legacy"));
+    assert_eq!(back["name"], json!("Bash"));
+    assert_eq!(back["status"], json!("completed"));
+    assert_eq!(back["output_preview"], json!("ok"));
+}
+
+#[test]
+fn tool_call_category_uses_snake_case_and_unknown_fallback() {
+    // AC-002 / REQ-002: shared vocabulary with a forward-compatible fallback.
+    let cases = [
+        ("command", ToolCallCategory::Command),
+        ("file_read", ToolCallCategory::FileRead),
+        ("file_change", ToolCallCategory::FileChange),
+        ("file_search", ToolCallCategory::FileSearch),
+        ("web_search", ToolCallCategory::WebSearch),
+        ("web_fetch", ToolCallCategory::WebFetch),
+        ("todo_list", ToolCallCategory::TodoList),
+        ("subagent", ToolCallCategory::Subagent),
+        ("context_compaction", ToolCallCategory::ContextCompaction),
+        ("skill", ToolCallCategory::Skill),
+        ("dynamic", ToolCallCategory::Dynamic),
+    ];
+    for (wire, expected) in cases {
+        let decoded: ToolCallCategory =
+            serde_json::from_value(json!(wire)).expect("known category must decode");
+        assert_eq!(decoded, expected, "wire value {wire} must round-trip");
+        assert_eq!(serde_json::to_value(decoded).unwrap(), json!(wire));
+    }
+    let future: ToolCallCategory =
+        serde_json::from_value(json!("time_travel")).expect("unknown category must degrade");
+    assert!(matches!(future, ToolCallCategory::Unknown));
+    assert_eq!(serde_json::to_value(future).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn todo_status_uses_snake_case_and_unknown_fallback() {
+    let cases = [
+        ("pending", ToolTodoStatus::Pending),
+        ("in_progress", ToolTodoStatus::InProgress),
+        ("completed", ToolTodoStatus::Completed),
+    ];
+    for (wire, expected) in cases {
+        let decoded: ToolTodoStatus =
+            serde_json::from_value(json!(wire)).expect("known todo status must decode");
+        assert_eq!(decoded, expected);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), json!(wire));
+    }
+    let future: ToolTodoStatus =
+        serde_json::from_value(json!("deferred")).expect("unknown status must degrade");
+    assert!(matches!(future, ToolTodoStatus::Unknown));
+    assert_eq!(serde_json::to_value(future).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn enriched_tool_calls_round_trip_with_typed_metadata() {
+    // AC-002: command, file read, file change and web search carry evidence on the wire.
+    let calls = vec![
+        ToolCallProgress {
+            tool_call_id: "tc-cmd".to_owned(),
+            name: "shell".to_owned(),
+            status: ToolCallStatus::Completed,
+            category: Some(ToolCallCategory::Command),
+            title: Some("cargo test".to_owned()),
+            input: Some("cargo test -p braid-core".to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_000_000i64),
+            finished_at: Some(1_700_000_000_250i64),
+            exit_code: Some(1),
+            output_preview: Some("1 test failed".to_owned()),
+            blob_sha256: None,
+            metadata: None,
+        },
+        ToolCallProgress {
+            tool_call_id: "tc-read".to_owned(),
+            name: "read_file".to_owned(),
+            status: ToolCallStatus::Completed,
+            category: Some(ToolCallCategory::FileRead),
+            title: Some("Read src/app.ts".to_owned()),
+            input: Some(r#"{"path":"src/app.ts"}"#.to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_001_000i64),
+            finished_at: Some(1_700_000_001_010i64),
+            exit_code: None,
+            output_preview: Some("first line".to_owned()),
+            blob_sha256: None,
+            metadata: None,
+        },
+        ToolCallProgress {
+            tool_call_id: "tc-edit".to_owned(),
+            name: "apply_patch".to_owned(),
+            status: ToolCallStatus::Completed,
+            category: Some(ToolCallCategory::FileChange),
+            title: Some("Edit src/app.ts".to_owned()),
+            input: Some(r#"{"path":"src/app.ts"}"#.to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_002_000i64),
+            finished_at: Some(1_700_000_002_020i64),
+            exit_code: None,
+            output_preview: Some("patched".to_owned()),
+            blob_sha256: None,
+            metadata: Some(ToolCallMetadata {
+                files: vec![ToolFileChange {
+                    path: "src/app.ts".to_owned(),
+                    additions: Some(2),
+                    deletions: Some(1),
+                    diff: Some("@@ -1 +1 @@\n-old\n+new\n+touched".to_owned()),
+                }],
+                ..Default::default()
+            }),
+        },
+        ToolCallProgress {
+            tool_call_id: "tc-web".to_owned(),
+            name: "web_search".to_owned(),
+            status: ToolCallStatus::Completed,
+            category: Some(ToolCallCategory::WebSearch),
+            title: Some("Search braid".to_owned()),
+            input: Some(r#"{"query":"braid protocol"}"#.to_owned()),
+            input_truncated: Some(false),
+            started_at: Some(1_700_000_003_000i64),
+            finished_at: Some(1_700_000_003_900i64),
+            exit_code: None,
+            output_preview: Some("2 results".to_owned()),
+            blob_sha256: None,
+            metadata: Some(ToolCallMetadata {
+                search: Some(ToolSearchMetadata {
+                    pattern: "braid protocol".to_owned(),
+                    matches: vec!["src/protocol.rs".to_owned()],
+                }),
+                web: Some(ToolWebMetadata {
+                    query: Some("braid protocol".to_owned()),
+                    url: None,
+                    results: vec![ToolWebResult {
+                        title: "Braid".to_owned(),
+                        url: "https://example.test/braid".to_owned(),
+                        snippet: Some("Local workbench".to_owned()),
+                    }],
+                    content: None,
+                }),
+                ..Default::default()
+            }),
+        },
+    ];
+
+    let serialized = serde_json::to_string(&calls).expect("enriched calls must serialize");
+    let decoded: Vec<ToolCallProgress> =
+        serde_json::from_str(&serialized).expect("enriched calls must decode");
+    assert_eq!(decoded, calls);
+
+    let value = serde_json::to_value(&decoded[0]).unwrap();
+    assert_eq!(value["category"], json!("command"));
+    assert_eq!(value["title"], json!("cargo test"));
+    assert_eq!(value["input"], json!("cargo test -p braid-core"));
+    assert_eq!(value["input_truncated"], json!(false));
+    assert_eq!(value["started_at"], json!(1_700_000_000_000i64));
+    assert_eq!(value["finished_at"], json!(1_700_000_000_250i64));
+    assert_eq!(value["exit_code"], json!(1));
+
+    let edit = serde_json::to_value(&decoded[2]).unwrap();
+    assert_eq!(edit["category"], json!("file_change"));
+    assert_eq!(edit["metadata"]["files"][0]["path"], json!("src/app.ts"));
+    assert_eq!(edit["metadata"]["files"][0]["additions"], json!(2));
+    assert_eq!(edit["metadata"]["files"][0]["deletions"], json!(1));
+}
+
+#[test]
+fn tool_metadata_supports_todos_compaction_skill_and_web_fetch() {
+    // AC-008: the remaining typed metadata shapes round-trip and tolerate omission.
+    let metadata = ToolCallMetadata {
+        files: Vec::new(),
+        search: None,
+        web: Some(ToolWebMetadata {
+            query: None,
+            url: Some("https://example.test/doc.md".to_owned()),
+            results: Vec::new(),
+            content: Some("# Doc\nbody".to_owned()),
+        }),
+        todos: vec![
+            ToolTodoItem {
+                text: "one".to_owned(),
+                status: ToolTodoStatus::Completed,
+            },
+            ToolTodoItem {
+                text: "two".to_owned(),
+                status: ToolTodoStatus::InProgress,
+            },
+        ],
+        compaction: Some(ToolCompactionMetadata {
+            before_tokens: Some(120_000),
+            after_tokens: Some(24_000),
+            failed: false,
+            reason: None,
+        }),
+        skill: Some(ToolSkillMetadata {
+            name: "planning".to_owned(),
+            arguments: Some("build feature".to_owned()),
+        }),
+    };
+    let value = serde_json::to_value(&metadata).expect("metadata must serialize");
+    let decoded: ToolCallMetadata =
+        serde_json::from_value(value.clone()).expect("metadata must decode");
+    assert_eq!(decoded, metadata);
+    assert_eq!(value["web"]["url"], json!("https://example.test/doc.md"));
+    assert_eq!(value["web"]["content"], json!("# Doc\nbody"));
+    assert_eq!(value["todos"][0]["status"], json!("completed"));
+    assert_eq!(value["compaction"]["before_tokens"], json!(120_000u64));
+    assert_eq!(value["skill"]["name"], json!("planning"));
+
+    let empty: ToolCallMetadata = serde_json::from_value(json!({})).unwrap();
+    assert!(empty.files.is_empty());
+    assert!(empty.todos.is_empty());
+    assert_eq!(empty.web, None);
+    assert_eq!(empty.compaction, None);
+    assert_eq!(empty.skill, None);
+}
+
+#[test]
+fn oversized_inline_input_marker_round_trips_on_the_wire() {
+    // AC-002 counterexample: the truncation marker is explicit in the persisted field.
+    let preview = "x".repeat(8 * 1024);
+    let call = ToolCallProgress {
+        tool_call_id: "tc-big".to_owned(),
+        name: "shell".to_owned(),
+        status: ToolCallStatus::Completed,
+        category: Some(ToolCallCategory::Command),
+        title: Some("long command".to_owned()),
+        input: Some(preview.clone()),
+        input_truncated: Some(true),
+        started_at: Some(10),
+        finished_at: Some(11),
+        exit_code: Some(0),
+        output_preview: None,
+        blob_sha256: None,
+        metadata: None,
+    };
+    let value = serde_json::to_value(&call).unwrap();
+    assert_eq!(value["input_truncated"], json!(true));
+    assert_eq!(value["input"].as_str().map(str::len), Some(8 * 1024));
+
+    let decoded: ToolCallProgress = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.input.as_deref(), Some(preview.as_str()));
+    assert_eq!(decoded.input_truncated, Some(true));
+}
+
+// REQ-014 / AC-019: a decision for a multi-field question carries one answer per field as an
+// ordered list beside the legacy single `answer` field.
+#[test]
+fn approval_decision_answers_round_trip_in_field_order() {
+    let decision: ApprovalDecision = serde_json::from_value(json!({
+        "outcome": "answered",
+        "answers": ["first answer", "second answer"]
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&decision).unwrap();
+    assert_eq!(
+        value.get("answers"),
+        Some(&json!(["first answer", "second answer"])),
+        "an answered decision must serialize its ordered answers"
+    );
+    let decoded: ApprovalDecision = serde_json::from_value(value).unwrap();
+    let decoded_value = serde_json::to_value(&decoded).unwrap();
+    assert_eq!(
+        decoded_value["answers"],
+        json!(["first answer", "second answer"]),
+        "answers must keep their submitted field order across a round trip"
+    );
+}
+
+// REQ-014 / AC-019 legacy path: a decision from an older client carries only `answer`, and the
+// ordered list stays unset instead of being invented from that single string.
+#[test]
+fn legacy_decision_with_only_answer_keeps_answers_unset() {
+    let decision: ApprovalDecision = serde_json::from_value(json!({
+        "outcome": "answered",
+        "answer": "option-b"
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&decision).unwrap();
+    assert_eq!(value["answer"], json!("option-b"));
+    assert!(
+        value.get("answers").is_none_or(serde_json::Value::is_null),
+        "a legacy single answer must not populate the ordered answers: {value}"
+    );
+
+    let explicit_null: ApprovalDecision = serde_json::from_value(json!({
+        "outcome": "answered",
+        "answer": "option-b",
+        "answers": null
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&explicit_null).unwrap()["answer"],
+        json!("option-b")
+    );
+}
+
+// REQ-014: a decision that carries neither answer form stays valid, so an approve/deny decision
+// keeps decoding on the same type.
+#[test]
+fn decision_without_any_answer_round_trips_as_valid() {
+    let decision: ApprovalDecision =
+        serde_json::from_value(json!({ "outcome": "approved" })).unwrap();
+
+    let value = serde_json::to_value(&decision).unwrap();
+    assert_eq!(value["outcome"], json!("approved"));
+    let decoded: ApprovalDecision = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&decoded).unwrap()["outcome"],
+        json!("approved")
+    );
+}
+
+// REQ-001 / REQ-024: unknown additions stay ignored while the ordered answers survive.
+#[test]
+fn approval_decision_tolerates_unknown_extras_without_losing_answers() {
+    let decision: ApprovalDecision = serde_json::from_value(json!({
+        "outcome": "answered",
+        "answers": ["alpha", "beta"],
+        "future_field": { "nested": true }
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&decision).unwrap();
+    assert_eq!(value["answers"], json!(["alpha", "beta"]));
+    assert!(
+        value.get("future_field").is_none(),
+        "an unknown extra must not be written back onto the wire"
+    );
+}
+
+// --- Subagent domain, additive snapshot fields and parent-stream events (Step 8) ---
+
+/// A complete run payload as the wire must carry it. Optional fields stay null so the test pins
+/// presence rather than a particular omission convention.
+fn subagent_run_payload(status: &str) -> serde_json::Value {
+    json!({
+        "subagent_id": "sa-1",
+        "thread_id": "t-1",
+        "parent_turn_id": "turn-1",
+        "parent_tool_call_id": "call-1",
+        "provider": "opencode",
+        "model": "gpt-5",
+        "title": "Explore the module",
+        "prompt": "Inspect the parser and report the boundary.",
+        "status": status,
+        "progress": "reading files",
+        "result_preview": "parser boundary found",
+        "error_code": null,
+        "started_at": 1000,
+        "finished_at": null,
+        "capabilities": {
+            "native_child_events": true,
+            "steer": true,
+            "cancel": true,
+            "child_approval": true,
+            "session_fork": false
+        },
+        "item_count": 2,
+        "last_sequence": 2
+    })
+}
+
+fn subagent_summary_payload() -> serde_json::Value {
+    json!({
+        "subagent_id": "sa-1",
+        "thread_id": "t-1",
+        "parent_turn_id": "turn-1",
+        "parent_tool_call_id": "call-1",
+        "provider": "opencode",
+        "model": "gpt-5",
+        "title": "Explore the module",
+        "status": "running",
+        "progress": "reading files",
+        "result_preview": null,
+        "error_code": null,
+        "started_at": 1000,
+        "finished_at": null,
+        "capabilities": {
+            "native_child_events": true,
+            "steer": true,
+            "cancel": true,
+            "child_approval": true,
+            "session_fork": false
+        },
+        "item_count": 2,
+        "last_sequence": 2
+    })
+}
+
+fn subagent_item_payload(kind: &str, ordinal: u64, sequence: u64) -> serde_json::Value {
+    json!({
+        "item_id": format!("it-{sequence}"),
+        "ordinal": ordinal,
+        "sequence": sequence,
+        "kind": kind,
+        "text": format!("item {sequence}"),
+        "text_truncated": false,
+        "blob_sha256": null,
+        "created_at": 1000 + sequence as i64
+    })
+}
+
+/// REQ-015 / AC-021: a started run round-trips every parent link, identity, state, timing and
+/// capability field the snapshot and history consumers rely on.
+#[test]
+fn subagent_run_event_round_trips_parent_links_and_capabilities() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "subagent_started",
+        "run": subagent_run_payload("running")
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], json!("subagent_started"));
+
+    let run = &value["run"];
+    for field in [
+        "subagent_id",
+        "thread_id",
+        "parent_turn_id",
+        "parent_tool_call_id",
+        "provider",
+        "model",
+        "title",
+        "prompt",
+        "status",
+        "progress",
+        "result_preview",
+        "error_code",
+        "started_at",
+        "finished_at",
+        "capabilities",
+        "item_count",
+        "last_sequence",
+    ] {
+        assert!(
+            run.get(field).is_some(),
+            "a subagent run must expose {field}: {value}"
+        );
+    }
+    assert_eq!(run["subagent_id"], json!("sa-1"));
+    assert_eq!(run["parent_turn_id"], json!("turn-1"));
+    assert_eq!(run["parent_tool_call_id"], json!("call-1"));
+    assert_eq!(run["capabilities"]["native_child_events"], json!(true));
+    assert_eq!(run["capabilities"]["steer"], json!(true));
+    assert_eq!(run["capabilities"]["cancel"], json!(true));
+    assert_eq!(run["capabilities"]["child_approval"], json!(true));
+    assert_eq!(run["capabilities"]["session_fork"], json!(false));
+}
+
+/// REQ-024: a status outside the known set degrades to `Unknown` instead of failing the event.
+#[test]
+fn subagent_status_falls_back_to_unknown() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "subagent_started",
+        "run": subagent_run_payload("hibernating")
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&event).unwrap();
+
+    assert_eq!(value["type"], json!("subagent_started"));
+    assert_eq!(value["run"]["status"], json!("unknown"));
+}
+
+/// REQ-015: a parent-stream delta carries the item and a sequence that increases with ordinals.
+#[test]
+fn subagent_delta_items_carry_monotonic_sequences() {
+    let mut sequences = Vec::new();
+    for (ordinal, sequence) in [(0_u64, 1_u64), (1, 2), (2, 3)] {
+        let event: ServerEvent = serde_json::from_value(json!({
+            "type": "subagent_delta",
+            "thread_id": "t-1",
+            "subagent_id": "sa-1",
+            "item": subagent_item_payload("message", ordinal, sequence)
+        }))
+        .unwrap();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], json!("subagent_delta"));
+        assert_eq!(value["subagent_id"], json!("sa-1"));
+        assert_eq!(value["item"]["ordinal"], json!(ordinal));
+        sequences.push(
+            value["item"]["sequence"]
+                .as_u64()
+                .expect("the delta must carry a numeric item sequence"),
+        );
+    }
+    assert!(
+        sequences.windows(2).all(|pair| pair[0] < pair[1]),
+        "delta sequences must be strictly monotonic: {sequences:?}"
+    );
+}
+
+/// REQ-024: an item kind outside the known set degrades to `Unknown`.
+#[test]
+fn subagent_item_kind_falls_back_to_unknown() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "subagent_delta",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1",
+        "item": subagent_item_payload("telepathy", 0, 1)
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&event).unwrap();
+
+    assert_eq!(value["type"], json!("subagent_delta"));
+    assert_eq!(value["item"]["kind"], json!("unknown"));
+}
+
+/// REQ-015: the completion event carries the terminal run state and its result preview.
+#[test]
+fn subagent_completed_event_carries_terminal_run() {
+    let mut run = subagent_run_payload("completed");
+    run["result_preview"] = json!("all checks passed");
+    run["finished_at"] = json!(2000);
+
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "subagent_completed",
+        "thread_id": "t-1",
+        "run": run
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&event).unwrap();
+
+    assert_eq!(value["type"], json!("subagent_completed"));
+    assert_eq!(value["run"]["status"], json!("completed"));
+    assert_eq!(value["run"]["result_preview"], json!("all checks passed"));
+    assert_eq!(value["run"]["finished_at"], json!(2000));
+}
+
+/// REQ-017 / AC-033: an approval optionally names the child run it belongs to, while legacy
+/// approvals without the field keep decoding.
+#[test]
+fn approval_carries_optional_subagent_id() {
+    let child: Approval = serde_json::from_value(json!({
+        "approval_id": "ap-child",
+        "thread_id": "t-1",
+        "turn_id": "turn-1",
+        "subagent_id": "sa-1",
+        "status": "pending"
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&child).unwrap();
+    assert_eq!(value["subagent_id"], json!("sa-1"));
+
+    let legacy: Approval = serde_json::from_value(json!({
+        "approval_id": "ap-legacy",
+        "thread_id": "t-1",
+        "turn_id": "turn-1",
+        "status": "pending"
+    }))
+    .unwrap();
+    assert_eq!(legacy.thread_id, "t-1");
+    let legacy_value = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        legacy_value.get("subagent_id").is_none_or(Value::is_null),
+        "an approval without a child must not gain a subagent id: {legacy_value}"
+    );
+}
+
+/// REQ-015 / AC-021: a thread snapshot carries the additive subagent summary list and still
+/// decodes a legacy payload that has none.
+#[test]
+fn thread_subscribe_result_carries_additive_subagent_summaries() {
+    let result: ThreadSubscribeResult = serde_json::from_value(json!({
+        "thread": { "thread_id": "t-1" },
+        "committed_seq": 4,
+        "subagents": [subagent_summary_payload()]
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["subagents"][0]["subagent_id"], json!("sa-1"));
+    assert_eq!(value["subagents"][0]["parent_turn_id"], json!("turn-1"));
+    assert_eq!(value["subagents"][0]["last_sequence"], json!(2));
+    assert_eq!(
+        value["subagents"][0]["capabilities"]["child_approval"],
+        json!(true)
+    );
+
+    let legacy: ThreadSubscribeResult = serde_json::from_value(json!({
+        "thread": { "thread_id": "t-legacy" },
+        "committed_seq": 9
+    }))
+    .unwrap();
+    assert_eq!(legacy.thread.thread_id, "t-legacy");
+    let legacy_value = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        legacy_value["subagents"].is_array(),
+        "a snapshot without any run must still expose an empty subagent list: {legacy_value}"
+    );
+    assert_eq!(legacy_value["subagents"], json!([]));
+}
+
+/// REQ-015 / REQ-024: the history command decodes with its ordered-item selector while an older
+/// build maps it to `Unknown` only because the type is unrecognized, not because it is malformed.
+#[test]
+fn subagent_history_command_round_trips_thread_and_after_sequence() {
+    let command: Command = serde_json::from_value(json!({
+        "method": "subagent_history",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1",
+        "after_sequence": 2
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&command).unwrap();
+
+    assert_eq!(value["method"], json!("subagent_history"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["subagent_id"], json!("sa-1"));
+    assert_eq!(value["after_sequence"], json!(2));
+
+    let without_selector: Command = serde_json::from_value(json!({
+        "method": "subagent_history",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1"
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&without_selector).unwrap();
+    assert_eq!(value["method"], json!("subagent_history"));
+    assert!(
+        value.get("after_sequence").is_none_or(Value::is_null),
+        "an omitted selector resolves to the full ordered history: {value}"
+    );
+}
+
+/// REQ-017 / AC-023: child steer and cancel are additive commands that older builds keep
+/// rejecting as unrecognized methods, and each bare result is the updated run document.
+#[test]
+fn subagent_control_commands_round_trip_and_older_methods_stay_unknown() {
+    for method in ["subagent_steer", "subagent_cancel"] {
+        assert!(
+            command_method_is_known(method),
+            "{method} must be a known additive command"
+        );
+    }
+
+    let steer: Command = serde_json::from_value(json!({
+        "method": "subagent_steer",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1",
+        "text": "Focus on the parser boundary"
+    }))
+    .unwrap();
+    assert!(
+        matches!(
+            &steer,
+            Command::SubagentSteer { thread_id, subagent_id, text }
+                if thread_id == "t-1"
+                    && subagent_id == "sa-1"
+                    && text == "Focus on the parser boundary"
+        ),
+        "steer must decode into its additive variant: {steer:?}"
+    );
+    let value = serde_json::to_value(&steer).unwrap();
+    assert_eq!(value["method"], json!("subagent_steer"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["subagent_id"], json!("sa-1"));
+    assert_eq!(value["text"], json!("Focus on the parser boundary"));
+
+    let cancel: Command = serde_json::from_value(json!({
+        "method": "subagent_cancel",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1"
+    }))
+    .unwrap();
+    assert!(
+        matches!(
+            &cancel,
+            Command::SubagentCancel { thread_id, subagent_id }
+                if thread_id == "t-1" && subagent_id == "sa-1"
+        ),
+        "cancel must decode into its additive variant: {cancel:?}"
+    );
+    let value = serde_json::to_value(&cancel).unwrap();
+    assert_eq!(value["method"], json!("subagent_cancel"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["subagent_id"], json!("sa-1"));
+
+    for method in ["subagent_pause", "subagent_resume", "subagent_close"] {
+        let command: Command =
+            serde_json::from_value(json!({ "method": method, "thread_id": "t-1" })).unwrap();
+        assert!(
+            matches!(command, Command::Unknown),
+            "an unrecognized child command stays unknown: {method}"
+        );
+    }
+
+    // Both commands answer with the bare updated run DTO, so that document must round-trip.
+    let run: SubagentRun = serde_json::from_value(subagent_run_payload("running")).unwrap();
+    assert_eq!(run.subagent_id, "sa-1");
+    assert!(run.capabilities.steer && run.capabilities.cancel);
+    let round_trip = serde_json::to_value(&run).unwrap();
+    assert_eq!(
+        round_trip,
+        subagent_run_payload("running"),
+        "the updated run result keeps every additive field"
+    );
+}
+
+/// REQ-017 / AC-023: provider capability bits stay optional and defaulted for older adapters.
+#[test]
+fn provider_capabilities_expose_subagent_and_fork_bits() {
+    let legacy: ProviderCapabilities = serde_json::from_value(json!({})).unwrap();
+    let value = serde_json::to_value(&legacy).unwrap();
+    for flag in [
+        "supports_subagent_events",
+        "supports_subagent_steer",
+        "supports_subagent_cancel",
+        "supports_child_approval",
+        "supports_session_fork",
+    ] {
+        assert_eq!(value[flag], json!(false), "{flag} must default to false");
+    }
+
+    let enabled: ProviderCapabilities = serde_json::from_value(json!({
+        "supports_subagent_events": true,
+        "supports_subagent_steer": true,
+        "supports_subagent_cancel": true,
+        "supports_child_approval": true,
+        "supports_session_fork": true,
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&enabled).unwrap();
+    for flag in [
+        "supports_subagent_events",
+        "supports_subagent_steer",
+        "supports_subagent_cancel",
+        "supports_child_approval",
+        "supports_session_fork",
+    ] {
+        assert_eq!(value[flag], json!(true), "{flag} must round-trip");
+    }
+    assert!(
+        value.get("future").is_none(),
+        "an unknown capability must stay ignored: {value}"
+    );
+}
+
+/// REQ-024 / AC-031: payloads written and served before this change keep decoding through the
+/// unchanged types, so a legacy client never meets a protocol error.
+#[test]
+fn legacy_thread_and_approval_payloads_still_decode() {
+    let result: ThreadSubscribeResult = serde_json::from_value(json!({
+        "thread": { "thread_id": "t-legacy", "title": "Old thread" },
+        "turns": [],
+        "queued_turns": [],
+        "approvals": [{ "approval_id": "ap-legacy", "status": "pending" }],
+        "committed_seq": 12,
+        "hot": null
+    }))
+    .expect("a snapshot with no subagent fields must decode");
+    assert_eq!(result.thread.thread_id, "t-legacy");
+    assert_eq!(result.approvals[0].approval_id, "ap-legacy");
+
+    let approval: Approval = serde_json::from_value(json!({
+        "approval_id": "ap-legacy",
+        "thread_id": "t-legacy",
+        "turn_id": "turn-legacy",
+        "kind": "tool",
+        "status": "approved",
+        "request": { "tool_name": "shell" },
+        "created_at": 1000,
+        "resolved_at": 2000
+    }))
+    .expect("an approval without a subagent id must decode");
+    assert_eq!(approval.status, ApprovalStatus::Approved);
+    assert_eq!(approval.created_at, 1000);
+}
+
+/// REQ-019 / REQ-020 / REQ-022: the session-boundary dividers are additive activity kinds, while
+/// an activity row written by an older build keeps decoding.
+#[test]
+fn session_boundary_activity_kinds_are_additive() {
+    for expected in ["worktree_setup", "context_compaction", "fork"] {
+        let kind: ActivityKind = serde_json::from_value(json!(expected)).unwrap();
+        assert_eq!(
+            kind.as_str(),
+            expected,
+            "a session-boundary divider kind must stay known: {kind:?}"
+        );
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(expected));
+    }
+
+    let legacy: Activity = serde_json::from_value(json!({
+        "activity_id": "act-legacy",
+        "thread_id": "t-legacy",
+        "turn_id": "turn-legacy",
+        "kind": "system",
+        "summary": "old row",
+        "payload": { "message": "still readable" },
+        "created_at": 1000
+    }))
+    .expect("an activity row without a new divider kind must decode");
+    assert_eq!(legacy.kind, ActivityKind::System);
+    assert_eq!(legacy.payload, json!({ "message": "still readable" }));
+
+    let future: ActivityKind = serde_json::from_value(json!("future_divider")).unwrap();
+    assert_eq!(
+        future,
+        ActivityKind::Unknown,
+        "an unrecognized divider degrades instead of failing the row"
+    );
+}
+
+/// REQ-022 / REQ-024: the fork command is additive, and an older host's unknown-method behavior
+/// stays exactly as before.
+#[test]
+fn thread_fork_command_is_additive_and_unknown_methods_stay_unknown() {
+    let fork: Command = serde_json::from_value(json!({
+        "method": "thread_fork",
+        "thread_id": "t-source"
+    }))
+    .expect("thread_fork must decode");
+    let value = serde_json::to_value(&fork).unwrap();
+    assert_eq!(
+        value["method"],
+        json!("thread_fork"),
+        "thread_fork must be a known command: {fork:?}"
+    );
+    assert_eq!(value["thread_id"], json!("t-source"));
+
+    let unknown: Command = serde_json::from_value(json!({
+        "method": "thread_summon",
+        "thread_id": "t-source"
+    }))
+    .expect("an unknown command keeps decoding");
+    assert!(matches!(unknown, Command::Unknown));
+    assert_eq!(
+        serde_json::to_value(&unknown).unwrap()["method"],
+        json!("unknown"),
+        "an older build still rejects a newer method as unknown"
+    );
+}
+
+/// REQ-022 / REQ-024: a fork link is an optional, defaulted thread field so old rows and old
+/// clients still decode.
+#[test]
+fn thread_fork_link_is_an_optional_thread_field() {
+    let thread: Thread = serde_json::from_value(json!({
+        "thread_id": "t-legacy",
+        "project_id": "p-1",
+        "workspace_id": "ws-1",
+        "title": "Old thread",
+        "status": "idle",
+        "provider": "codex",
+        "model": "gpt-5"
+    }))
+    .expect("a legacy thread must decode");
+    let value = serde_json::to_value(&thread).unwrap();
+    assert!(
+        value
+            .get("forked_from_thread_id")
+            .is_some_and(serde_json::Value::is_null),
+        "a thread with no fork source must serialize a null link: {value}"
+    );
 }

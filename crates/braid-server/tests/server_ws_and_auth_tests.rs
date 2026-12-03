@@ -585,6 +585,7 @@ fn decision(outcome: ApprovalOutcome) -> Value {
         outcome,
         modified_input: None,
         answer: None,
+        answers: None,
     })
     .expect("decision")
 }
@@ -3560,5 +3561,136 @@ async fn provider_update_check_does_not_block_the_runtime_command_path() {
     gate.notify_one();
     let (_ws, checked) = check_task.await.expect("check task must finish");
     assert!(checked["providers"].is_array(), "{checked}");
+    handle.shutdown().await;
+}
+
+// REQ-015 / AC-021 / AC-033: the WS snapshot carries subagent summaries, history answers ordered
+// items, and an unknown run is a canonical `not_found` rather than an unknown method.
+#[tokio::test]
+async fn ws_subagent_history_rejects_an_unknown_run_with_not_found() {
+    let r = rig().await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+
+    let reply = rpc_frame(
+        &mut ws,
+        2,
+        "subagent_history",
+        json!({ "thread_id": r.thread_id, "subagent_id": "sa-missing" }),
+    )
+    .await;
+    let message = reply
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        message.contains("not_found"),
+        "an unknown subagent must be a canonical not_found: {reply}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_snapshot_carries_subagent_summaries_and_ordered_history() {
+    let r = rig().await;
+    let storage = r.storage.clone();
+    let created = now_ms();
+    let sql_text = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at) \
+             VALUES ('turn-ws-subagent', {}, 0, 'completed', 'opencode', 'gpt-5', \
+             '{{\"text\":\"launch\",\"attachments\":[]}}', {created})",
+            sql_text(&r.thread_id)
+        ))
+        .await
+        .expect("insert parent turn");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_subagents \
+             (subagent_id, thread_id, parent_turn_id, parent_tool_call_id, provider, model, \
+              title, prompt, status, progress, result_preview, error_code, started_at, finished_at, \
+              capabilities_json, item_count, last_sequence) \
+             VALUES ('sa-ws', {}, 'turn-ws-subagent', 'call-ws', 'opencode', 'gpt-5', \
+              'Explore', 'Inspect', 'running', 'reading', NULL, NULL, {created}, NULL, \
+              '{{\"native_child_events\":true,\"steer\":true,\"cancel\":true,\"child_approval\":true,\"session_fork\":false}}', \
+              2, 2)",
+            sql_text(&r.thread_id)
+        ))
+        .await
+        .expect("insert subagent run");
+    for (item_id, ordinal, sequence, kind) in
+        [("item-ws-1", 0, 1, "message"), ("item-ws-2", 1, 2, "tool")]
+    {
+        storage
+            .execute_write(&format!(
+                "INSERT INTO proj_subagent_items \
+                 (item_id, subagent_id, ordinal, sequence, kind, text, text_truncated, created_at) \
+                 VALUES ({}, 'sa-ws', {ordinal}, {sequence}, {}, {}, 0, {created})",
+                sql_text(item_id),
+                sql_text(kind),
+                sql_text(&format!("{kind} {sequence}"))
+            ))
+            .await
+            .expect("insert subagent item");
+    }
+
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+
+    let snapshot = rpc(
+        &mut ws,
+        2,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    let summaries = snapshot["subagents"]
+        .as_array()
+        .expect("the snapshot must carry an additive subagent summary list");
+    assert_eq!(summaries.len(), 1, "{snapshot}");
+    assert_eq!(summaries[0]["subagent_id"], json!("sa-ws"));
+    assert_eq!(summaries[0]["parent_turn_id"], json!("turn-ws-subagent"));
+    assert_eq!(summaries[0]["last_sequence"], json!(2));
+
+    let history = rpc(
+        &mut ws,
+        3,
+        "subagent_history",
+        json!({ "thread_id": r.thread_id, "subagent_id": "sa-ws" }),
+    )
+    .await;
+    assert_eq!(history["run"]["subagent_id"], json!("sa-ws"));
+    let items = history["items"]
+        .as_array()
+        .expect("history must carry ordered items");
+    let ordinals: Vec<i64> = items
+        .iter()
+        .map(|item| item["ordinal"].as_i64().expect("ordinal"))
+        .collect();
+    assert_eq!(ordinals, vec![0, 1]);
+    let sequences: Vec<i64> = items
+        .iter()
+        .map(|item| item["sequence"].as_i64().expect("sequence"))
+        .collect();
+    assert_eq!(sequences, vec![1, 2]);
+
     handle.shutdown().await;
 }

@@ -5,13 +5,13 @@
 //! output and overflowing text to the content-addressed blob store, and exposes a snapshot that a
 //! reconnecting client merges with committed events to recover without a gap.
 
-use std::collections::BTreeMap;
-
-use braid_protocol::domain::{ServerEvent, ToolCallProgress, ToolCallStatus};
+use braid_protocol::domain::{ServerEvent, ToolCallMetadata, ToolCallProgress, ToolCallStatus};
 use braid_protocol::rpc::TurnHotSnapshot;
+use serde_json::Value;
 
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
+use crate::runtime::tool_activity::classify;
 
 /// Bytes of head and tail kept from a spilled tool output.
 const TOOL_PREVIEW_EDGE_BYTES: usize = 4096;
@@ -44,7 +44,8 @@ impl Default for HotBufferLimits {
 ///
 /// Every field is private because the buffer maintains one invariant across them: the estimated
 /// footprint never exceeds [`HotBufferLimits::max_bytes`], so a caller cannot append text that the
-/// buffer has not accounted for. Tools are ordered by id so a snapshot is stable across reads.
+/// buffer has not accounted for. Tools keep the order they started in so a snapshot and the
+/// persisted turn preserve chronological history.
 pub struct ActiveTurnBuffer {
     thread_id: String,
     turn_id: String,
@@ -52,7 +53,7 @@ pub struct ActiveTurnBuffer {
     delta_seq: u64,
     text: String,
     reasoning: String,
-    active_tools: BTreeMap<String, ToolCallProgress>,
+    active_tools: Vec<ToolCallProgress>,
     approx_bytes: usize,
     overflow_blob_sha256: Option<String>,
     reasoning_blob_sha256: Option<String>,
@@ -84,7 +85,7 @@ impl ActiveTurnBuffer {
             delta_seq: 0,
             text: String::new(),
             reasoning: String::new(),
-            active_tools: BTreeMap::new(),
+            active_tools: Vec::new(),
             approx_bytes: 0,
             overflow_blob_sha256: None,
             reasoning_blob_sha256: None,
@@ -139,9 +140,9 @@ impl ActiveTurnBuffer {
         self.overflow_blob_sha256.as_deref()
     }
 
-    /// Tool calls known to this turn, ordered by tool-call identifier.
+    /// Tool calls known to this turn, in the order they started.
     pub fn tool_calls(&self) -> Vec<ToolCallProgress> {
-        self.active_tools.values().cloned().collect()
+        self.active_tools.clone()
     }
 
     /// Append an assistant text delta and return the event describing it.
@@ -173,18 +174,50 @@ impl ActiveTurnBuffer {
     }
 
     /// Record that a tool call started.
+    ///
+    /// This name-only form classifies the call from its name alone; the orchestrator uses
+    /// [`Self::tool_started_with_input`] to keep the provider's structured input.
     pub fn tool_started(&mut self, tool_call_id: &str, name: &str) {
-        self.active_tools.insert(
-            tool_call_id.to_owned(),
-            ToolCallProgress {
-                tool_call_id: tool_call_id.to_owned(),
-                name: name.to_owned(),
-                status: ToolCallStatus::Running,
-                output_preview: None,
-                blob_sha256: None,
-            },
-        );
+        self.tool_started_with_input(tool_call_id, name, &Value::Null, crate::now_ms());
+    }
+
+    /// Record that a tool call started, with its provider input and start timestamp.
+    ///
+    /// The call is classified once here so the live snapshot and the persisted turn expose the
+    /// same category, title and bounded input evidence.
+    pub fn tool_started_with_input(
+        &mut self,
+        tool_call_id: &str,
+        name: &str,
+        input: &Value,
+        started_at: i64,
+    ) -> ToolCallProgress {
+        let classified = classify(name, input);
+        let progress = ToolCallProgress {
+            tool_call_id: tool_call_id.to_owned(),
+            name: name.to_owned(),
+            status: ToolCallStatus::Running,
+            output_preview: None,
+            blob_sha256: None,
+            category: Some(classified.category),
+            title: classified.title,
+            input: classified.display_input,
+            input_truncated: classified.input_truncated,
+            started_at: Some(started_at),
+            finished_at: None,
+            exit_code: None,
+            metadata: classified.metadata,
+        };
+        match self
+            .active_tools
+            .iter_mut()
+            .find(|existing| existing.tool_call_id == tool_call_id)
+        {
+            Some(existing) => *existing = progress.clone(),
+            None => self.active_tools.push(progress.clone()),
+        }
         self.recompute();
+        progress
     }
 
     /// Append tool output and return the resulting progress event.
@@ -200,7 +233,7 @@ impl ActiveTurnBuffer {
         chunk: &str,
     ) -> Result<Option<ServerEvent>, CoreError> {
         let (final_output, previous_blob, mut preview) = {
-            let Some(existing) = self.active_tools.get_mut(tool_call_id) else {
+            let Some(existing) = self.tool_mut(tool_call_id) else {
                 return Ok(None);
             };
             (
@@ -224,7 +257,7 @@ impl ActiveTurnBuffer {
             }
             None => None,
         };
-        let Some(progress) = self.active_tools.get_mut(tool_call_id) else {
+        let Some(progress) = self.tool_mut(tool_call_id) else {
             return Ok(None);
         };
         match spilled {
@@ -258,7 +291,7 @@ impl ActiveTurnBuffer {
         tool_call_id: &str,
         chunk: &str,
     ) -> Result<Option<ServerEvent>, CoreError> {
-        let has_output = self.active_tools.get(tool_call_id).is_some_and(|progress| {
+        let has_output = self.tool(tool_call_id).is_some_and(|progress| {
             progress.blob_sha256.is_some()
                 || progress
                     .output_preview
@@ -268,7 +301,7 @@ impl ActiveTurnBuffer {
         if has_output {
             return Ok(None);
         }
-        if !self.active_tools.contains_key(tool_call_id) {
+        if self.tool(tool_call_id).is_none() {
             self.tool_started(tool_call_id, "");
         }
         self.push_tool_output(tool_call_id, chunk).await
@@ -277,21 +310,48 @@ impl ActiveTurnBuffer {
     /// Record that a tool call reached a terminal status.
     ///
     /// A terminal tool call advances durable progress, so it makes the next
-    /// [`Self::checkpoint_if_due`] call report due even inside the minimum interval.
+    /// [`Self::checkpoint_if_due`] call report due even inside the minimum interval. This form
+    /// leaves the finish time to the buffer; the orchestrator uses
+    /// [`Self::tool_completed_with_evidence`] so the persisted turn and the live snapshot share
+    /// the same timestamp.
     pub fn tool_completed(&mut self, tool_call_id: &str, status: ToolCallStatus) {
-        match self.active_tools.get_mut(tool_call_id) {
-            Some(progress) => progress.status = status,
+        self.tool_completed_with_evidence(tool_call_id, status, None, None, crate::now_ms());
+    }
+
+    /// Record a terminal tool status together with the evidence the provider supplied.
+    pub fn tool_completed_with_evidence(
+        &mut self,
+        tool_call_id: &str,
+        status: ToolCallStatus,
+        exit_code: Option<i32>,
+        metadata: Option<ToolCallMetadata>,
+        finished_at: i64,
+    ) {
+        match self.tool_mut(tool_call_id) {
+            Some(progress) => {
+                progress.status = status;
+                progress.finished_at = Some(finished_at);
+                progress.exit_code = exit_code;
+                if metadata.is_some() {
+                    progress.metadata = metadata;
+                }
+            }
             None => {
-                self.active_tools.insert(
-                    tool_call_id.to_owned(),
-                    ToolCallProgress {
-                        tool_call_id: tool_call_id.to_owned(),
-                        name: String::new(),
-                        status,
-                        output_preview: None,
-                        blob_sha256: None,
-                    },
-                );
+                self.active_tools.push(ToolCallProgress {
+                    tool_call_id: tool_call_id.to_owned(),
+                    name: String::new(),
+                    status,
+                    output_preview: None,
+                    blob_sha256: None,
+                    category: None,
+                    title: None,
+                    input: None,
+                    input_truncated: None,
+                    started_at: None,
+                    finished_at: Some(finished_at),
+                    exit_code,
+                    metadata,
+                });
             }
         }
         self.checkpoint_pending = true;
@@ -306,7 +366,7 @@ impl ActiveTurnBuffer {
             base_seq: self.base_seq,
             text: self.text.clone(),
             reasoning: self.reasoning.clone(),
-            active_tools: self.active_tools.values().cloned().collect(),
+            active_tools: self.active_tools.clone(),
             approx_bytes: self.approx_bytes as u64,
             overflow_blob_sha256: self.overflow_blob_sha256.clone(),
             overflow_truncated: self.overflow_truncated,
@@ -379,24 +439,24 @@ impl ActiveTurnBuffer {
         }
 
         while self.approx_bytes > self.limits.max_bytes {
-            let preview_owner = self.active_tools.iter().find_map(|(id, progress)| {
+            let preview_owner = self.active_tools.iter().find_map(|progress| {
                 progress
                     .output_preview
                     .as_deref()
                     .is_some_and(|preview| !preview.is_empty())
-                    .then(|| id.clone())
+                    .then(|| progress.tool_call_id.clone())
             });
             if let Some(id) = preview_owner {
-                if let Some(progress) = self.active_tools.get_mut(&id) {
+                if let Some(progress) = self.tool_mut(&id) {
                     progress.output_preview = None;
                 }
                 self.recompute();
                 continue;
             }
-            let Some(id) = self.active_tools.keys().next().cloned() else {
+            if self.active_tools.is_empty() {
                 break;
-            };
-            self.active_tools.remove(&id);
+            }
+            self.active_tools.remove(0);
             self.recompute();
         }
         Ok(())
@@ -509,7 +569,7 @@ impl ActiveTurnBuffer {
 
     fn recompute(&mut self) {
         let mut bytes = self.text.len() + self.reasoning.len();
-        for progress in self.active_tools.values() {
+        for progress in &self.active_tools {
             bytes += progress.tool_call_id.len() + progress.name.len();
             if let Some(preview) = &progress.output_preview {
                 bytes += preview.len();
@@ -517,9 +577,65 @@ impl ActiveTurnBuffer {
             if let Some(digest) = &progress.blob_sha256 {
                 bytes += digest.len();
             }
+            if let Some(title) = &progress.title {
+                bytes += title.len();
+            }
+            if let Some(input) = &progress.input {
+                bytes += input.len();
+            }
+            if let Some(metadata) = &progress.metadata {
+                bytes += metadata_bytes(metadata);
+            }
         }
         self.approx_bytes = bytes;
     }
+
+    fn tool(&self, tool_call_id: &str) -> Option<&ToolCallProgress> {
+        self.active_tools
+            .iter()
+            .find(|progress| progress.tool_call_id == tool_call_id)
+    }
+
+    fn tool_mut(&mut self, tool_call_id: &str) -> Option<&mut ToolCallProgress> {
+        self.active_tools
+            .iter_mut()
+            .find(|progress| progress.tool_call_id == tool_call_id)
+    }
+}
+
+/// Estimated memory footprint of one tool's typed metadata.
+fn metadata_bytes(metadata: &ToolCallMetadata) -> usize {
+    let mut bytes = 0;
+    for file in &metadata.files {
+        bytes += file.path.len();
+        if let Some(diff) = &file.diff {
+            bytes += diff.len();
+        }
+    }
+    if let Some(search) = &metadata.search {
+        bytes += search.pattern.len();
+        bytes += search.matches.iter().map(String::len).sum::<usize>();
+    }
+    if let Some(web) = &metadata.web {
+        bytes += web.query.as_ref().map_or(0, String::len);
+        bytes += web.url.as_ref().map_or(0, String::len);
+        bytes += web.content.as_ref().map_or(0, String::len);
+        for result in &web.results {
+            bytes += result.title.len() + result.url.len();
+            bytes += result.snippet.as_ref().map_or(0, String::len);
+        }
+    }
+    for todo in &metadata.todos {
+        bytes += todo.text.len();
+    }
+    if let Some(compaction) = &metadata.compaction {
+        bytes += compaction.reason.as_ref().map_or(0, String::len);
+    }
+    if let Some(skill) = &metadata.skill {
+        bytes += skill.name.len();
+        bytes += skill.arguments.as_ref().map_or(0, String::len);
+    }
+    bytes
 }
 
 /// Split off the prefix of `value` that no longer fits in the retained `keep` bytes.

@@ -11,6 +11,7 @@ use braid_core::ports::{
 };
 use braid_core::runtime::dispatch_policy::{ActiveTurn, DispatchDecision, DispatchRequest, decide};
 use braid_core::runtime::event_bus::EventBus;
+use braid_core::runtime::subagents::run_is_terminal;
 use braid_core::runtime::supervisor::{ActiveRunSupervisor, ReconcileReport};
 use braid_core::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
@@ -18,9 +19,11 @@ use braid_core::storage::{NO_PROJECT_ID, Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, ThreadStatus,
-    ToolCallStatus, TurnStatus, UserMessage, WorkspaceMode,
+    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent,
+    SubagentCapabilities, SubagentRun, SubagentStatus, ThreadStatus, ToolCallCategory,
+    ToolCallMetadata, ToolCallStatus, ToolFileChange, TurnStatus, UserMessage, WorkspaceMode,
 };
+use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
 };
@@ -358,6 +361,7 @@ impl Rig {
                     turn_status(&storage, &turn_id).await,
                     Some(TurnStatus::Preparing)
                         | Some(TurnStatus::Running)
+                        | Some(TurnStatus::WaitingApproval)
                         | Some(TurnStatus::Completed)
                 )
             }
@@ -1201,6 +1205,7 @@ fn decision(outcome: ApprovalOutcome) -> ApprovalDecision {
         outcome,
         modified_input: None,
         answer: None,
+        answers: None,
     }
 }
 
@@ -1979,6 +1984,8 @@ async fn demoted_second_staged_message_starts_after_target_completes() {
 struct RecordedResponses {
     user_inputs: Vec<(String, UserInputAnswers)>,
     tool_decisions: Vec<(String, ApprovalDecision)>,
+    subagent_steers: Vec<(String, String)>,
+    subagent_cancels: Vec<String>,
 }
 
 struct RecordingProvider {
@@ -2011,6 +2018,22 @@ impl RecordingProvider {
             .lock()
             .expect("recording lock")
             .tool_decisions
+            .clone()
+    }
+
+    fn subagent_steers(&self) -> Vec<(String, String)> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .subagent_steers
+            .clone()
+    }
+
+    fn subagent_cancels(&self) -> Vec<String> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .subagent_cancels
             .clone()
     }
 }
@@ -2051,6 +2074,33 @@ impl ProviderAdapter for RecordingProvider {
 
     async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
         self.inner.cancel(handle).await
+    }
+
+    async fn steer_subagent(
+        &self,
+        _handle: &TurnHandle,
+        subagent_id: &str,
+        text: &str,
+    ) -> Result<(), AdapterError> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .subagent_steers
+            .push((subagent_id.to_owned(), text.to_owned()));
+        Ok(())
+    }
+
+    async fn cancel_subagent(
+        &self,
+        _handle: &TurnHandle,
+        subagent_id: &str,
+    ) -> Result<(), AdapterError> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .subagent_cancels
+            .push(subagent_id.to_owned());
+        Ok(())
     }
 
     async fn respond_approval(
@@ -2234,6 +2284,71 @@ fn request_part(approval_id: &str) -> String {
         .expect("approval id should carry a request part")
 }
 
+/// A two-field question whose fields are both required and whose ids are not alphabetical, so a
+/// test can tell field order apart from a sorted key list.
+fn two_field_question_script() -> MockTurnScript {
+    MockTurnScript {
+        events: vec![NormalizedAgentEvent::ApprovalRequested {
+            request_id: "question-two".to_owned(),
+            kind: ApprovalKind::UserInputQuestion,
+            request: ApprovalRequest {
+                tool_name: None,
+                command: None,
+                payload: json!({
+                    "questions": [
+                        {
+                            "id": "zeta",
+                            "text": "Which branch?",
+                            "required": true,
+                            "options": ["option-a", "option-b"]
+                        },
+                        {
+                            "id": "alpha",
+                            "text": "Which reviewer?",
+                            "required": true,
+                            "options": ["option-c", "option-d"]
+                        }
+                    ]
+                }),
+            },
+        }],
+        await_approval: true,
+        ..Default::default()
+    }
+}
+
+/// Builds an answered decision carrying the ordered answers and nothing in the legacy field.
+///
+/// Built through JSON so the assertion stays a runtime observation of the wire contract rather
+/// than a compile-time reference to the field under test.
+fn answered_with_answers(answers: &[&str]) -> ApprovalDecision {
+    serde_json::from_value(json!({
+        "outcome": "answered",
+        "modified_input": null,
+        "answers": answers,
+    }))
+    .expect("an answered decision with ordered answers")
+}
+
+/// Every committed `user_question` activity on one thread's event stream, in commit order.
+async fn user_question_activities(storage: &Storage, thread_id: &str) -> Vec<Value> {
+    committed_payloads(storage, thread_id, "activity")
+        .await
+        .into_iter()
+        .filter(|event| event["type"] == json!("activity"))
+        .filter(|event| event["activity"]["kind"] == json!("user_question"))
+        .filter_map(|event| event.get("activity").cloned())
+        .collect()
+}
+
+fn decision_answers(decision: &ApprovalDecision) -> Value {
+    serde_json::to_value(decision)
+        .expect("decision json")
+        .get("answers")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
 // AC-006: an answered question is stored as answered, attributed to the client, and delivered to
 // the provider as a structured answer rather than a tool-approval decision.
 #[tokio::test]
@@ -2258,6 +2373,7 @@ async fn answered_question_persists_answer_and_calls_respond_user_input() {
                     outcome: ApprovalOutcome::Answered,
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
+                    answers: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -2389,6 +2505,7 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     outcome: ApprovalOutcome::Answered,
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
+                    answers: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -2413,6 +2530,7 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     outcome: ApprovalOutcome::Answered,
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
+                    answers: None,
                 },
                 client_id: Some("other-ui".to_owned()),
             },
@@ -2463,6 +2581,310 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
     assert_eq!(tool.provider.tool_decisions().len(), 1);
     assert!(tool.provider.user_input_answers().is_empty());
     tool.handle.shutdown().await;
+}
+
+// REQ-014 / AC-019: a two-field question resolves only when one non-blank answer per required
+// field arrives, and the provider receives both answers in field order.
+#[tokio::test]
+async fn two_field_question_resolves_with_ordered_answers() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    let submitted = rig.send("two-field-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    assert_eq!(approval.kind, ApprovalKind::UserInputQuestion);
+    assert_eq!(
+        approval.request.payload["questions"]
+            .as_array()
+            .expect("question list")
+            .len(),
+        2,
+        "the pending payload must carry both required fields: {:?}",
+        approval.request.payload
+    );
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "two-field-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one structured answer"
+    );
+    let answers = rig.provider.user_input_answers();
+    assert_eq!(answers[0].0, request_id);
+    assert_eq!(
+        answers[0].1.answers,
+        vec!["option-b".to_owned(), "option-d".to_owned()],
+        "both answers must reach the provider in field order"
+    );
+    assert!(
+        rig.provider.tool_decisions().is_empty(),
+        "an answered question must not be sent as a tool-approval decision"
+    );
+
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Answered);
+    assert_eq!(
+        decision_answers(stored.decision.as_ref().expect("decision")),
+        json!(["option-b", "option-d"]),
+        "the persisted decision must keep the ordered answers"
+    );
+
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
+}
+
+// REQ-014 / AC-019 counterexample: fewer answers than required fields, or a whitespace-only
+// answer, never resolves the question and never reaches the provider.
+#[tokio::test]
+async fn partial_or_blank_answers_leave_the_question_pending() {
+    for case in [vec!["option-b"], vec!["option-b", "   "]] {
+        let rig = QuestionRig::new(two_field_question_script()).await;
+        rig.send("partial-submit").await;
+        let approval = rig.wait_for_pending().await;
+
+        let response = rig
+            .submit(
+                "partial-answer",
+                Command::ApprovalRespond {
+                    thread_id: rig.tid.clone(),
+                    approval_id: approval.approval_id.clone(),
+                    decision: answered_with_answers(&case),
+                    client_id: Some("web-ui".to_owned()),
+                },
+            )
+            .await;
+        assert_ne!(
+            response.data["status"],
+            json!("answered"),
+            "a partial answer must not report the question answered: {:?} for {case:?}",
+            response.data
+        );
+
+        let stored = rig
+            .storage
+            .get_approval(&approval.approval_id)
+            .await
+            .expect("approval lookup")
+            .expect("approval exists");
+        assert_eq!(
+            stored.status,
+            ApprovalStatus::Pending,
+            "a partial answer must leave the approval pending: {case:?}"
+        );
+
+        // Give any stray provider delivery a chance to arrive before asserting that none did.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            rig.provider.user_input_answers().is_empty(),
+            "no partial answer may reach the provider: {case:?}"
+        );
+        assert!(
+            user_question_activities(&rig.storage, &rig.tid)
+                .await
+                .is_empty(),
+            "an unresolved question must not commit a history activity: {case:?}"
+        );
+        rig.handle.shutdown().await;
+    }
+}
+
+// REQ-014 / AC-019 legacy path: a one-field question still resolves from the single `answer`
+// field, and the submitted answer is recorded as a one-element ordered answer list.
+#[tokio::test]
+async fn legacy_single_answer_resolves_and_is_recorded() {
+    let rig = QuestionRig::new(question_script()).await;
+    let submitted = rig.send("legacy-answer-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+
+    let response = rig
+        .submit(
+            "legacy-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                    answers: None,
+                },
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive the single legacy answer"
+    );
+    assert_eq!(
+        rig.provider.user_input_answers()[0].1.answers,
+        vec!["option-b".to_owned()],
+        "the legacy single answer must arrive as a one-element ordered list"
+    );
+
+    let activities = user_question_activities(&rig.storage, &rig.tid).await;
+    assert_eq!(activities.len(), 1, "{activities:?}");
+    assert_eq!(activities[0]["payload"]["answers"], json!(["option-b"]));
+
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
+}
+
+// REQ-014 / AC-020: resolving an answered question commits exactly one resolved `user_question`
+// history activity in the same transaction as the approval resolution, and a replayed decision
+// never duplicates it.
+#[tokio::test]
+async fn answered_question_commits_one_history_activity_and_replays_do_not_duplicate_it() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    let submitted = rig.send("history-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+
+    let response = rig
+        .submit(
+            "history-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    // The command returns only after its transaction commits, so an immediate read shows the
+    // approval resolution and the history activity landing together.
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Answered);
+
+    let activities = user_question_activities(&rig.storage, &rig.tid).await;
+    assert_eq!(
+        activities.len(),
+        1,
+        "one resolved question must commit exactly one history activity: {activities:?}"
+    );
+    let activity = &activities[0];
+    assert_eq!(activity["thread_id"], json!(rig.tid.clone()));
+    assert_eq!(activity["turn_id"], json!(turn_id.clone()));
+    let activity_id = activity["activity_id"]
+        .as_str()
+        .expect("a committed history activity carries an id");
+    assert!(!activity_id.is_empty());
+    assert_ne!(activity_id, approval.approval_id);
+    assert_eq!(
+        activity["payload"]["answers"],
+        json!(["option-b", "option-d"]),
+        "the history activity must carry the submitted answers in order"
+    );
+    let payload = activity["payload"].to_string();
+    assert!(
+        payload.contains("zeta") && payload.contains("alpha"),
+        "the history activity must carry both questions: {payload}"
+    );
+    assert!(
+        payload.contains("Which branch?") && payload.contains("Which reviewer?"),
+        "the history activity must carry the question text: {payload}"
+    );
+    assert!(
+        !payload.contains("draft"),
+        "the history activity must not carry unresolved draft text: {payload}"
+    );
+
+    // A replay from another connected client is already accepted and writes nothing.
+    let replay = rig
+        .submit(
+            "history-answer-replay",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("other-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        replay.status,
+        CommandStatus::AlreadyAccepted,
+        "{:?}",
+        replay.data
+    );
+    assert_eq!(
+        user_question_activities(&rig.storage, &rig.tid).await.len(),
+        1,
+        "a replayed decision must not duplicate the history activity"
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "a replay must not send a second provider answer"
+    );
+    assert_eq!(rig.provider.user_input_answers().len(), 1);
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
 }
 
 // AC-006 / AC-002 terminal cleanup: a turn that buffered partial output and pended an approval
@@ -3275,6 +3697,8 @@ async fn completed_turn_persists_buffered_outputs_and_event_carries_them() {
                 tool_call_id: TOOL_ID.to_owned(),
                 status: ToolCallStatus::Completed,
                 output_preview: None,
+                exit_code: None,
+                metadata: None,
             },
         ],
         ..Default::default()
@@ -7543,6 +7967,8 @@ mod slice_b1 {
     struct B3QuickPorts {
         calls: Arc<Mutex<B3QuickCalls>>,
         outcome: Arc<Mutex<B3SpawnOutcome>>,
+        outcomes: Arc<Mutex<std::collections::HashMap<String, B3SpawnOutcome>>>,
+        running: Arc<Mutex<bool>>,
         session: Arc<Mutex<String>>,
     }
 
@@ -7551,6 +7977,8 @@ mod slice_b1 {
             Self {
                 calls: Arc::new(Mutex::new(B3QuickCalls::default())),
                 outcome: Arc::new(Mutex::new(B3SpawnOutcome::default())),
+                outcomes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                running: Arc::new(Mutex::new(false)),
                 session: Arc::new(Mutex::new("pty-b3-1".to_owned())),
             }
         }
@@ -7559,6 +7987,15 @@ mod slice_b1 {
     impl B3QuickPorts {
         fn set_outcome(&self, outcome: B3SpawnOutcome) {
             *self.outcome.lock().unwrap() = outcome;
+        }
+        fn set_action_outcome(&self, action_id: &str, outcome: B3SpawnOutcome) {
+            self.outcomes
+                .lock()
+                .unwrap()
+                .insert(action_id.to_owned(), outcome);
+        }
+        fn set_running(&self, running: bool) {
+            *self.running.lock().unwrap() = running;
         }
         fn calls(&self) -> B3QuickCalls {
             self.calls.lock().unwrap().clone()
@@ -7571,8 +8008,15 @@ mod slice_b1 {
             &self,
             request: QuickActionSpawnRequest,
         ) -> Result<String, PortError> {
-            self.calls.lock().unwrap().spawned.push(request);
-            match *self.outcome.lock().unwrap() {
+            self.calls.lock().unwrap().spawned.push(request.clone());
+            let outcome = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .get(&request.action_id)
+                .copied()
+                .unwrap_or_else(|| *self.outcome.lock().unwrap());
+            match outcome {
                 B3SpawnOutcome::Success => Ok(self.session.lock().unwrap().clone()),
                 B3SpawnOutcome::Quota => Err(PortError::new(ErrorCode::QuotaExceeded, "b3 quota")),
                 B3SpawnOutcome::System => {
@@ -7591,7 +8035,7 @@ mod slice_b1 {
         }
 
         async fn has_running_pty(&self, _workspace_id: &str) -> Result<bool, PortError> {
-            Ok(false)
+            Ok(*self.running.lock().unwrap())
         }
 
         async fn purge_exited_for_workspace(&self, _workspace_id: &str) -> Result<(), PortError> {
@@ -8617,6 +9061,134 @@ mod slice_b1 {
         rig.handle.shutdown().await;
     }
 
+    // REQ-019 / AC-025: one persisted worktree card carries the checkout identity, the ordered
+    // setup actions, their statuses and the PTY session ids.
+    #[tokio::test]
+    async fn b3_thread_create_emits_one_worktree_setup_card_with_statuses_and_pty_ids() {
+        let rig = B3Rig::new(None).await;
+        let config = [
+            b3_toml("setup_actions", "run", "echo", &["run"], "."),
+            b3_toml("setup_actions", "review", "echo", &["review"], "."),
+            b3_toml("setup_actions", "fail", "echo", &["fail"], "."),
+        ]
+        .concat();
+        write_b3_config(&rig.project_root.join("worktree"), &config);
+        for action in ["run", "fail"] {
+            let command = b3_command(action, "echo", &[action], ".");
+            rig.seed_trust(
+                &rig.project_root,
+                action,
+                &canonical_sha256(action, std::slice::from_ref(&command)),
+            );
+        }
+        rig.quick.set_running(true);
+        rig.quick.set_action_outcome("fail", B3SpawnOutcome::Quota);
+
+        let response = rig
+            .submit(
+                "b3-card",
+                b3_thread_create("b3-card", &rig.pid, Some(WorkspaceMode::Worktree)),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+
+        let cards = setup_card_activities(&rig.storage, &thread_id).await;
+        assert_eq!(
+            cards.len(),
+            1,
+            "a new worktree must emit exactly one persisted setup card: {cards:?}"
+        );
+        let payload = &cards[0]["activity"]["payload"];
+        assert_eq!(payload["branch"], json!("B3 setup"));
+        assert_eq!(payload["base_branch"], json!("main"));
+        assert_eq!(
+            payload["path"],
+            json!(rig.project_root.join("worktree").to_string_lossy())
+        );
+
+        let actions = payload["setup_actions"]
+            .as_array()
+            .expect("setup actions array");
+        assert_eq!(actions.len(), 3);
+        let ids: Vec<&str> = actions
+            .iter()
+            .map(|action| action["action_id"].as_str().expect("action id"))
+            .collect();
+        assert_eq!(ids, vec!["run", "review", "fail"]);
+        assert_eq!(actions[0]["status"], json!("running"));
+        assert_eq!(actions[0]["pty_session_id"], json!("pty-b3-1"));
+        assert_eq!(actions[0]["output_available"], json!(true));
+        assert_eq!(actions[0]["commands"][0]["command"], json!("echo"));
+        assert_eq!(actions[0]["commands"][0]["args"], json!(["run"]));
+        assert_eq!(actions[1]["status"], json!("pending_approval"));
+        assert_eq!(actions[1]["pty_session_id"], Value::Null);
+        assert_eq!(actions[2]["status"], json!("failed"));
+        assert_eq!(actions[2]["pty_session_id"], Value::Null);
+        assert_eq!(actions[2]["output_available"], json!(false));
+        assert!(
+            actions[2]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("quota")),
+            "the failed action must carry its reason: {:?}",
+            actions[2]["reason"]
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-019 / AC-025: a retained terminal that is gone reports unavailable output instead of a
+    // permanently running setup action.
+    #[tokio::test]
+    async fn b3_setup_card_reports_unavailable_output_when_pty_was_purged() {
+        let rig = B3Rig::new(None).await;
+        let config = b3_toml("setup_actions", "build", "echo", &["build"], ".");
+        write_b3_config(&rig.project_root.join("worktree"), &config);
+        let command = b3_command("build", "echo", &["build"], ".");
+        rig.seed_trust(
+            &rig.project_root,
+            "build",
+            &canonical_sha256("build", std::slice::from_ref(&command)),
+        );
+        rig.quick.set_running(false);
+
+        let response = rig
+            .submit(
+                "b3-purged",
+                b3_thread_create("b3-purged", &rig.pid, Some(WorkspaceMode::Worktree)),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let cards = setup_card_activities(&rig.storage, &thread_id).await;
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        let action = &cards[0]["activity"]["payload"]["setup_actions"][0];
+        assert_eq!(
+            action["status"],
+            json!("succeeded"),
+            "a purged terminal must not stay running: {action}"
+        );
+        assert_eq!(
+            action["output_available"],
+            json!(false),
+            "a purged terminal reports that the setup tail is unavailable: {action}"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    async fn setup_card_activities(storage: &Storage, thread_id: &str) -> Vec<Value> {
+        committed_payloads(storage, thread_id, "activity")
+            .await
+            .into_iter()
+            .filter(|event| event["activity"]["kind"] == json!("worktree_setup"))
+            .collect()
+    }
+
     // REQ-005 / AC-009: a setup spawn failure still creates the thread with a System warning.
     #[tokio::test]
     async fn b3_thread_create_setup_action_spawn_failure_still_succeeds() {
@@ -9363,6 +9935,625 @@ async fn reconciliation_commits_thread_updated_for_interrupted_status() {
     )
     .await;
     rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_compaction_frames_persist_a_divider_activity_without_tool_work() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    rig.provider.queue_turn(MockTurnScript {
+        events: vec![
+            serde_json::from_value(json!({
+                "type": "context_compacted",
+                "before_tokens": 120000,
+                "after_tokens": 24000,
+                "failed": false,
+                "reason": null
+            }))
+            .expect("a successful compaction frame must normalize"),
+        ],
+        ..Default::default()
+    });
+    let response = rig.send("compact-1", "hello").await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let first_turn = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+
+    rig.provider.queue_turn(MockTurnScript {
+        events: vec![
+            serde_json::from_value(json!({
+                "type": "context_compacted",
+                "before_tokens": null,
+                "after_tokens": null,
+                "failed": true,
+                "reason": "summary model unavailable"
+            }))
+            .expect("a failed compaction frame must normalize"),
+        ],
+        ..Default::default()
+    });
+    let response = rig.send("compact-2", "again").await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let second_turn = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&second_turn, TurnStatus::Completed).await);
+
+    let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
+    let compactions: Vec<&Value> = activities
+        .iter()
+        .filter(|event| event["activity"]["kind"] == json!("context_compaction"))
+        .collect();
+    assert_eq!(
+        compactions.len(),
+        2,
+        "each provider compaction frame must persist a divider activity: {activities:?}"
+    );
+
+    let success = compactions[0]["activity"]["payload"].clone();
+    assert_eq!(success["before_tokens"], json!(120000));
+    assert_eq!(success["after_tokens"], json!(24000));
+    assert_eq!(
+        success.get("failed").and_then(Value::as_bool),
+        Some(false),
+        "a successful compaction carries no failure tone: {success}"
+    );
+
+    let failure = compactions[1]["activity"]["payload"].clone();
+    assert_eq!(failure["failed"], json!(true));
+    assert_eq!(failure["reason"], json!("summary model unavailable"));
+
+    let turns = rig.storage.list_turns(&rig.tid).await.expect("turns");
+    for turn in turns
+        .iter()
+        .filter(|turn| turn.turn_id == first_turn || turn.turn_id == second_turn)
+    {
+        assert!(
+            turn.tool_calls.is_empty(),
+            "a compaction divider must not count as tool work: {:?}",
+            turn.tool_calls
+        );
+    }
+    rig.handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Current-state thread fork (AC-028/AC-029). The new command is decoded through JSON so the
+// assertions observe the public wire contract rather than a compile-time private type.
+// ---------------------------------------------------------------------------
+
+fn thread_fork_command(thread_id: &str) -> Command {
+    serde_json::from_value(json!({
+        "method": "thread_fork",
+        "thread_id": thread_id
+    }))
+    .expect("thread_fork must decode")
+}
+
+fn fork_caps() -> ProviderCapabilities {
+    ProviderCapabilities {
+        supports_session_fork: true,
+        ..Default::default()
+    }
+}
+
+async fn thread_count(storage: &Storage, project_id: &str) -> i64 {
+    storage
+        .read_scalar_i64(&format!(
+            "SELECT COUNT(*) FROM proj_threads WHERE project_id = '{}'",
+            project_id.replace('\'', "''")
+        ))
+        .await
+        .expect("thread count")
+}
+
+async fn turn_count(storage: &Storage, thread_id: &str) -> i64 {
+    storage
+        .read_scalar_i64(&format!(
+            "SELECT COUNT(*) FROM proj_turns WHERE thread_id = '{}'",
+            thread_id.replace('\'', "''")
+        ))
+        .await
+        .expect("turn count")
+}
+
+async fn activity_count(storage: &Storage, thread_id: &str) -> i64 {
+    storage
+        .read_scalar_i64(&format!(
+            "SELECT COUNT(*) FROM events WHERE stream_id = 'thread:{}' AND event_type = 'activity'",
+            thread_id.replace('\'', "''")
+        ))
+        .await
+        .expect("activity count")
+}
+
+fn is_fork_refusal(response: &CommandResponse) -> bool {
+    response.status == CommandStatus::Rejected
+        && matches!(
+            response.error.as_ref().map(|error| &error.code),
+            Some(ErrorCode::InvalidState) | Some(ErrorCode::Unsupported)
+        )
+        && response
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.to_lowercase().contains("fork"))
+}
+
+#[tokio::test]
+async fn thread_fork_copies_completed_conversation_and_publishes_source_divider() {
+    let rig = Rig::new(fork_caps(), None).await;
+    let first = rig.send("fork-source-turn", "hello").await;
+    assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+    let first_turn = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+
+    let source = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("source thread")
+        .expect("source thread exists");
+    let source_session = source
+        .provider_session_id
+        .clone()
+        .expect("a completed turn records a provider session");
+
+    rig.storage
+        .insert_attachment(
+            "att-fork",
+            Some(&rig.tid),
+            &"a".repeat(64),
+            "notes.txt",
+            "text/plain",
+            12,
+            now_ms(),
+        )
+        .await
+        .expect("seed source attachment");
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_turns SET user_message_json = \
+             '{{\"text\":\"hello\",\"attachments\":[\"att-fork\"]}}' WHERE turn_id = '{}'",
+            first_turn.replace('\'', "''")
+        ))
+        .await
+        .expect("bind the attachment to the completed turn");
+
+    let threads_before = thread_count(&rig.storage, &rig.pid).await;
+    let response = rig.submit("fork-1", thread_fork_command(&rig.tid)).await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let new_thread_id = response.data["thread_id"]
+        .as_str()
+        .expect("the fork result carries the new thread id")
+        .to_owned();
+    assert_ne!(new_thread_id, rig.tid);
+    assert_eq!(
+        thread_count(&rig.storage, &rig.pid).await,
+        threads_before + 1,
+        "a successful fork commits exactly one new thread"
+    );
+
+    let new_thread = rig
+        .storage
+        .get_thread(&new_thread_id)
+        .await
+        .expect("forked thread")
+        .expect("forked thread exists");
+    assert_eq!(new_thread.project_id, rig.pid);
+    assert_eq!(new_thread.workspace_id, source.workspace_id);
+    let expected_forked_session = format!("{source_session}-fork");
+    assert_eq!(
+        new_thread.provider_session_id.as_deref(),
+        Some(expected_forked_session.as_str()),
+        "the adapter's forked session must be stored"
+    );
+    let new_value = serde_json::to_value(&new_thread).expect("forked thread serializes");
+    assert_eq!(
+        new_value["forked_from_thread_id"],
+        json!(rig.tid),
+        "the forked thread must record its source link: {new_value}"
+    );
+
+    let source_turns: Vec<_> = rig
+        .storage
+        .list_turns(&rig.tid)
+        .await
+        .expect("source turns")
+        .into_iter()
+        .filter(|turn| turn.status == TurnStatus::Completed)
+        .collect();
+    let copied_turns = rig
+        .storage
+        .list_turns(&new_thread_id)
+        .await
+        .expect("forked turns");
+    assert_eq!(copied_turns.len(), source_turns.len());
+    for (source_turn, copied) in source_turns.iter().zip(copied_turns.iter()) {
+        // The prompt text is copied, but attachments become target-owned rows, so the
+        // copied message carries different attachment identifiers.
+        assert_eq!(copied.user_message.text, source_turn.user_message.text);
+        assert_eq!(copied.assistant_message, source_turn.assistant_message);
+        assert_eq!(copied.reasoning_summary, source_turn.reasoning_summary);
+        assert_eq!(copied.provider, source_turn.provider);
+        assert_eq!(copied.model, source_turn.model);
+        assert_eq!(copied.tool_calls, source_turn.tool_calls);
+    }
+
+    let source_attachments = rig
+        .storage
+        .list_attachments(&rig.tid)
+        .await
+        .expect("source attachments");
+    assert_eq!(
+        source_attachments.len(),
+        1,
+        "forking must not change the source thread's attachment rows"
+    );
+    assert_eq!(source_attachments[0].attachment_id, "att-fork");
+    assert_eq!(
+        source_attachments[0].thread_id.as_deref(),
+        Some(rig.tid.as_str())
+    );
+
+    let copied_turn = copied_turns.first().expect("one copied turn");
+    assert_eq!(copied_turn.user_message.attachments.len(), 1);
+    let copied_attachment_id = copied_turn.user_message.attachments[0].clone();
+    assert_ne!(
+        copied_attachment_id, "att-fork",
+        "a copied turn must reference a target-owned attachment row"
+    );
+
+    let copied_attachments = rig
+        .storage
+        .list_attachments(&new_thread_id)
+        .await
+        .expect("forked attachments");
+    assert_eq!(copied_attachments.len(), 1);
+    assert_eq!(copied_attachments[0].attachment_id, copied_attachment_id);
+    assert_eq!(copied_attachments[0].sha256, "a".repeat(64));
+    assert_eq!(copied_attachments[0].filename, "notes.txt");
+    assert_eq!(
+        copied_attachments[0].thread_id.as_deref(),
+        Some(new_thread_id.as_str())
+    );
+
+    let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
+    let divider = activities
+        .iter()
+        .find(|event| event["activity"]["kind"] == json!("fork"))
+        .unwrap_or_else(|| panic!("source fork divider missing: {activities:?}"));
+    assert_eq!(
+        divider["activity"]["payload"]["target_thread_id"],
+        json!(new_thread_id),
+        "the source divider must open the fork"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_fork_keeps_source_attachments_and_copies_them_for_the_target() {
+    const SOURCE_ATTACHMENT: &str = "att-retained";
+    const SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let rig = Rig::new(fork_caps(), None).await;
+    let first = rig.send("fork-attach-turn", "hello").await;
+    assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+    let first_turn = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+
+    rig.storage
+        .insert_attachment(
+            SOURCE_ATTACHMENT,
+            Some(&rig.tid),
+            SHA,
+            "diagram.png",
+            "image/png",
+            42,
+            now_ms(),
+        )
+        .await
+        .expect("seed source attachment");
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_turns SET user_message_json = \
+             '{{\"text\":\"hello\",\"attachments\":[\"{SOURCE_ATTACHMENT}\"]}}' \
+             WHERE turn_id = '{}'",
+            first_turn.replace('\'', "''")
+        ))
+        .await
+        .expect("bind the attachment to the completed turn");
+
+    let response = rig
+        .submit("fork-attachment", thread_fork_command(&rig.tid))
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let target_thread_id = response.data["thread_id"]
+        .as_str()
+        .expect("fork result thread id")
+        .to_owned();
+
+    // The source keeps its own attachment row and reference after the fork.
+    let source_attachments = rig
+        .storage
+        .list_attachments(&rig.tid)
+        .await
+        .expect("source attachments");
+    assert_eq!(
+        source_attachments.len(),
+        1,
+        "forking must not remove the source thread's attachment rows"
+    );
+    assert_eq!(source_attachments[0].attachment_id, SOURCE_ATTACHMENT);
+    assert_eq!(
+        source_attachments[0].thread_id.as_deref(),
+        Some(rig.tid.as_str())
+    );
+    let source_turn = rig
+        .storage
+        .get_turn(&first_turn)
+        .await
+        .expect("source turn")
+        .expect("source turn exists");
+    assert_eq!(
+        source_turn.user_message.attachments,
+        vec![SOURCE_ATTACHMENT.to_owned()],
+        "the source turn keeps pointing at its own attachment"
+    );
+
+    // The target carries a loadable copy with the same blob and metadata.
+    let target_attachments = rig
+        .storage
+        .list_attachments(&target_thread_id)
+        .await
+        .expect("target attachments");
+    assert_eq!(
+        target_attachments.len(),
+        1,
+        "the fork must copy the attachment into the target thread"
+    );
+    let target_attachment = &target_attachments[0];
+    assert_ne!(
+        target_attachment.attachment_id, SOURCE_ATTACHMENT,
+        "a copied attachment needs its own row identifier"
+    );
+    assert_eq!(
+        target_attachment.thread_id.as_deref(),
+        Some(target_thread_id.as_str())
+    );
+    assert_eq!(target_attachment.sha256, SHA, "the blob digest is shared");
+    assert_eq!(target_attachment.filename, "diagram.png");
+    assert_eq!(target_attachment.mime_type, "image/png");
+    assert_eq!(target_attachment.size_bytes, 42);
+
+    // The copy is loadable through the public attachment lookup.
+    let loaded = rig
+        .storage
+        .get_attachment(&target_attachment.attachment_id)
+        .await
+        .expect("target attachment lookup")
+        .expect("the copied attachment is loadable");
+    assert_eq!(loaded.sha256, SHA);
+    assert_eq!(loaded.thread_id.as_deref(), Some(target_thread_id.as_str()));
+    assert!(
+        rig.storage
+            .resolve_attachments(
+                &target_thread_id,
+                std::slice::from_ref(&loaded.attachment_id),
+            )
+            .await
+            .expect("the target thread resolves its copy")
+            .len()
+            == 1,
+        "the provider path resolves the copied attachment for the target thread"
+    );
+
+    // Every copied turn references the target's attachment identifier, not the source row.
+    let copied_turn = rig
+        .storage
+        .list_turns(&target_thread_id)
+        .await
+        .expect("forked turns")
+        .into_iter()
+        .next()
+        .expect("one copied turn");
+    assert_eq!(
+        copied_turn.user_message.attachments,
+        vec![loaded.attachment_id],
+        "copied turns must reference the target's attachment row"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_fork_without_a_provider_session_copies_the_conversation() {
+    let rig = Rig::new(fork_caps(), None).await;
+    let first = rig.send("fork-no-session-start", "hello").await;
+    assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+    let first_turn = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET provider_session_id = NULL WHERE thread_id = '{}'",
+            rig.tid.replace('\'', "''")
+        ))
+        .await
+        .expect("clear the provider session");
+
+    let response = rig
+        .submit("fork-no-session", thread_fork_command(&rig.tid))
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let new_thread_id = response.data["thread_id"]
+        .as_str()
+        .expect("fork result thread id")
+        .to_owned();
+    let new_thread = rig
+        .storage
+        .get_thread(&new_thread_id)
+        .await
+        .expect("forked thread")
+        .expect("forked thread exists");
+    assert_eq!(
+        new_thread.provider_session_id, None,
+        "without a source session no provider session can be forked"
+    );
+    assert_eq!(
+        rig.storage
+            .list_turns(&new_thread_id)
+            .await
+            .expect("forked turns")
+            .len(),
+        1,
+        "the conversation copy still succeeds"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_fork_refuses_worktree_and_non_forkable_sources_without_rows() {
+    let non_forkable = Rig::new(caps(true, true, true), None).await;
+    let before_threads = thread_count(&non_forkable.storage, &non_forkable.pid).await;
+    let before_turns = turn_count(&non_forkable.storage, &non_forkable.tid).await;
+    let before_activities = activity_count(&non_forkable.storage, &non_forkable.tid).await;
+    let response = non_forkable
+        .submit("fork-unsupported", thread_fork_command(&non_forkable.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&response),
+        "a provider without fork support must refuse: {response:?}"
+    );
+    assert_eq!(
+        thread_count(&non_forkable.storage, &non_forkable.pid).await,
+        before_threads
+    );
+    assert_eq!(
+        turn_count(&non_forkable.storage, &non_forkable.tid).await,
+        before_turns
+    );
+    assert_eq!(
+        activity_count(&non_forkable.storage, &non_forkable.tid).await,
+        before_activities
+    );
+    non_forkable.handle.shutdown().await;
+
+    let worktree = Rig::new(fork_caps(), None).await;
+    let thread = worktree
+        .storage
+        .get_thread(&worktree.tid)
+        .await
+        .expect("worktree thread")
+        .expect("thread exists");
+    worktree
+        .storage
+        .execute_write(&format!(
+            "UPDATE proj_workspaces SET kind = 'worktree' WHERE workspace_id = '{}'",
+            thread.workspace_id.replace('\'', "''")
+        ))
+        .await
+        .expect("mark the source workspace isolated");
+    let before_threads = thread_count(&worktree.storage, &worktree.pid).await;
+    let response = worktree
+        .submit("fork-worktree", thread_fork_command(&worktree.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&response),
+        "an isolated worktree source must refuse: {response:?}"
+    );
+    assert_eq!(
+        thread_count(&worktree.storage, &worktree.pid).await,
+        before_threads,
+        "a refused worktree fork writes no target thread"
+    );
+    worktree.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_fork_refuses_running_queued_and_approval_waiting_sources() {
+    let running = Rig::new(fork_caps(), Some(gated())).await;
+    let response = running.send("fork-running-start", "hold").await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let running_turn = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(running.started(&running_turn).await);
+    let before_threads = thread_count(&running.storage, &running.pid).await;
+    let refused = running
+        .submit("fork-running", thread_fork_command(&running.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&refused),
+        "a running source must refuse: {refused:?}"
+    );
+    assert_eq!(
+        thread_count(&running.storage, &running.pid).await,
+        before_threads
+    );
+    running.handle.shutdown().await;
+
+    let queued = Rig::new(fork_caps(), None).await;
+    sqlx::query(
+        "INSERT INTO proj_turns \
+         (turn_id, thread_id, ordinal, status, queue_position, provider, model, \
+          user_message_json, created_at) \
+         VALUES ('fork-queued-turn', ?, 1, 'queued', 0, 'codex', 'model-a', \
+          '{\"text\":\"queued\",\"attachments\":[]}', ?)",
+    )
+    .bind(&queued.tid)
+    .bind(now_ms())
+    .execute(queued.storage.write_pool())
+    .await
+    .expect("seed a queued turn");
+    let refused = queued
+        .submit("fork-queued", thread_fork_command(&queued.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&refused),
+        "a queued source must refuse: {refused:?}"
+    );
+    queued.handle.shutdown().await;
+
+    let waiting = Rig::new(
+        fork_caps(),
+        Some(MockTurnScript {
+            events: vec![NormalizedAgentEvent::ApprovalRequested {
+                request_id: "fork-approval".to_owned(),
+                kind: ApprovalKind::ToolApproval,
+                request: ApprovalRequest {
+                    tool_name: Some("shell".to_owned()),
+                    command: Some("ls".to_owned()),
+                    payload: json!({}),
+                },
+            }],
+            await_approval: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let response = waiting.send("fork-waiting-start", "approve").await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let waiting_turn = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let _approval = wait_for_pending(&waiting.storage, &waiting.tid).await;
+    assert!(waiting.started(&waiting_turn).await);
+    let before_threads = thread_count(&waiting.storage, &waiting.pid).await;
+    let refused = waiting
+        .submit("fork-waiting", thread_fork_command(&waiting.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&refused),
+        "an approval-waiting source must refuse: {refused:?}"
+    );
+    assert_eq!(
+        thread_count(&waiting.storage, &waiting.pid).await,
+        before_threads
+    );
+    waiting.handle.shutdown().await;
 }
 
 // Portable Handoff, fast-model titles and commit-message generation (AC-016/AC-017).
@@ -10616,6 +11807,609 @@ async fn thread_lifecycle_commands_reject_active_turns_without_mutation() {
     assert!(
         stored.archived_at.is_none(),
         "rejected lifecycle commands must not mutate the thread"
+    );
+    rig.handle.shutdown().await;
+}
+
+// REQ-001/REQ-003: enriched tool evidence is classified, bounded and persisted in start order.
+#[tokio::test]
+async fn turn_persists_enriched_tool_evidence_and_bounds_large_input() {
+    const KIB: usize = 1024;
+    const CMD_ID: &str = "cmd-z";
+    const READ_ID: &str = "read-a";
+
+    let large_command = format!("cargo test {}", "x".repeat(100 * KIB));
+    let script = MockTurnScript {
+        events: vec![
+            // Starts arrive in reverse lexicographic id order to prove chronological persistence.
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: CMD_ID.to_owned(),
+                name: "shell".to_owned(),
+                input: json!({ "command": large_command }),
+            },
+            NormalizedAgentEvent::ToolOutput {
+                tool_call_id: CMD_ID.to_owned(),
+                chunk: "test result".to_owned(),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: CMD_ID.to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: None,
+                exit_code: Some(1),
+                metadata: Some(ToolCallMetadata::default()),
+            },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: READ_ID.to_owned(),
+                name: "read_file".to_owned(),
+                input: json!({ "path": "src/app.ts" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: READ_ID.to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: Some("first line".to_owned()),
+                exit_code: None,
+                metadata: Some(ToolCallMetadata {
+                    files: vec![ToolFileChange {
+                        path: "src/app.ts".to_owned(),
+                        additions: Some(2),
+                        deletions: Some(1),
+                        diff: Some("+new\n-old".to_owned()),
+                    }],
+                    ..Default::default()
+                }),
+            },
+        ],
+        ..Default::default()
+    };
+    let rig = Rig::new(caps(true, true, true), Some(script)).await;
+    let submitted = rig.send("enriched-tools", "hello").await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Completed).await);
+
+    let persisted = rig
+        .storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn lookup")
+        .expect("turn must exist");
+    let calls = &persisted.tool_calls;
+    assert_eq!(calls.len(), 2, "both tools must persist");
+    let ids: Vec<&str> = calls.iter().map(|c| c.tool_call_id.as_str()).collect();
+    assert_eq!(ids, vec![CMD_ID, READ_ID], "start order must be persisted");
+
+    let cmd = &calls[0];
+    assert_eq!(cmd.category, Some(ToolCallCategory::Command));
+    assert!(
+        cmd.title.is_some(),
+        "a title must be derived for the command"
+    );
+    assert_eq!(
+        cmd.input_truncated,
+        Some(true),
+        "oversized input must be marked"
+    );
+    let input = cmd.input.as_deref().expect("truncated input preview");
+    assert!(
+        input.len() <= 8 * KIB + 256,
+        "inline input must stay bounded"
+    );
+    assert!(
+        input.starts_with("cargo test"),
+        "preview must keep the leading command"
+    );
+    assert!(cmd.started_at.is_some() && cmd.finished_at.is_some());
+    assert!(cmd.finished_at.unwrap() >= cmd.started_at.unwrap());
+    assert_eq!(cmd.exit_code, Some(1));
+
+    let read = &calls[1];
+    assert_eq!(read.category, Some(ToolCallCategory::FileRead));
+    let files = &read.metadata.as_ref().expect("read metadata").files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/app.ts");
+
+    rig.handle.shutdown().await;
+}
+
+// --- Subagent child controls (Step 10 material amendment) ---
+
+const CHILD_ID: &str = "sa-child";
+
+fn child_capabilities(steer: bool, cancel: bool) -> SubagentCapabilities {
+    SubagentCapabilities {
+        native_child_events: true,
+        steer,
+        cancel,
+        child_approval: false,
+        session_fork: false,
+    }
+}
+
+fn child_provider_capabilities() -> ProviderCapabilities {
+    ProviderCapabilities {
+        supports_active_steering: true,
+        supports_queued_messages: true,
+        supports_subagent_events: true,
+        supports_subagent_steer: true,
+        supports_subagent_cancel: true,
+        ..Default::default()
+    }
+}
+
+/// A script that announces one live child. When `ended` the child and parent both finish, so the
+/// run is no longer actionable; otherwise the parent turn stays live until cancellation.
+fn child_script(capabilities: SubagentCapabilities, ended: bool) -> MockTurnScript {
+    let mut events = vec![NormalizedAgentEvent::SubagentStarted {
+        subagent_id: CHILD_ID.to_owned(),
+        parent_tool_call_id: Some("call-child".to_owned()),
+        title: "Explore the module".to_owned(),
+        prompt: "Inspect the parser".to_owned(),
+        capabilities,
+    }];
+    if ended {
+        events.push(NormalizedAgentEvent::SubagentCompleted {
+            subagent_id: CHILD_ID.to_owned(),
+            status: SubagentStatus::Completed,
+            result_preview: Some("done".to_owned()),
+            error_code: None,
+        });
+    }
+    MockTurnScript {
+        events,
+        hold_until_cancel: !ended,
+        ..Default::default()
+    }
+}
+
+struct ChildControlRig {
+    _dir: tempfile::TempDir,
+    storage: Storage,
+    handle: RuntimeHandle,
+    provider: Arc<RecordingProvider>,
+    thread_id: String,
+}
+
+impl ChildControlRig {
+    async fn new(capabilities: SubagentCapabilities, ended: bool) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let provider = RecordingProvider::new(child_provider_capabilities());
+        provider
+            .inner()
+            .queue_turn(child_script(capabilities, ended));
+        let storage = open_storage(dir.path()).await;
+        let blobs = BlobStore::new(dir.path().join("blobs"));
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(RecordingRegistry {
+            provider: provider.clone(),
+        });
+        let handle = Runtime::spawn(storage.clone(), registry, blobs, fast_runtime_config())
+            .await
+            .expect("runtime should spawn");
+        let project_id = project(&storage).await;
+        let thread_id = create_thread(
+            &handle,
+            "thread-create",
+            &project_id,
+            "codex",
+            PermissionMode::Supervised,
+            InteractionMode::Normal,
+        )
+        .await;
+        Self {
+            _dir: dir,
+            storage,
+            handle,
+            provider,
+            thread_id,
+        }
+    }
+
+    async fn start_parent_turn(&self) -> String {
+        let response = self
+            .handle
+            .submit(envelope(
+                "parent-turn",
+                message(
+                    &self.thread_id,
+                    "launch a child",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .await
+            .expect("parent turn submit");
+        assert_eq!(response.status, CommandStatus::Accepted);
+        response.data["turn_id"]
+            .as_str()
+            .expect("turn id")
+            .to_owned()
+    }
+
+    async fn wait_for_run(&self, expected: SubagentStatus) -> SubagentRun {
+        let storage = self.storage.clone();
+        let found = wait_until(move || {
+            let storage = storage.clone();
+            async move {
+                storage
+                    .get_subagent(CHILD_ID)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|run| run.status == expected)
+            }
+        })
+        .await;
+        assert!(found, "child run never reached {expected:?}");
+        self.storage
+            .get_subagent(CHILD_ID)
+            .await
+            .expect("run lookup")
+            .expect("run exists")
+    }
+
+    async fn control(&self, id: &str, command: Command) -> CommandResponse {
+        self.handle
+            .submit(envelope(id, command))
+            .await
+            .expect("control submit")
+    }
+
+    async fn status(&self, turn_id: &str, expected: TurnStatus) -> bool {
+        let storage = self.storage.clone();
+        let turn_id = turn_id.to_owned();
+        wait_until(move || {
+            let storage = storage.clone();
+            let turn_id = turn_id.clone();
+            async move { turn_status(&storage, &turn_id).await == Some(expected) }
+        })
+        .await
+    }
+}
+
+fn steer_command(thread_id: &str, text: &str) -> Command {
+    Command::SubagentSteer {
+        thread_id: thread_id.to_owned(),
+        subagent_id: CHILD_ID.to_owned(),
+        text: text.to_owned(),
+    }
+}
+
+fn cancel_command(thread_id: &str) -> Command {
+    Command::SubagentCancel {
+        thread_id: thread_id.to_owned(),
+        subagent_id: CHILD_ID.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn ac023_steer_and_cancel_forward_to_a_live_child_and_answer_its_run() {
+    let rig = ChildControlRig::new(child_capabilities(true, true), false).await;
+    let turn_id = rig.start_parent_turn().await;
+    let run = rig.wait_for_run(SubagentStatus::Running).await;
+    assert!(
+        rig.status(&turn_id, TurnStatus::Running).await,
+        "the parent turn stays live"
+    );
+
+    let steered = rig
+        .control(
+            "steer-live",
+            steer_command(&rig.thread_id, "focus on tests"),
+        )
+        .await;
+    assert_eq!(steered.status, CommandStatus::Accepted);
+    assert_eq!(steered.data["subagent_id"], json!(CHILD_ID));
+    assert_eq!(
+        rig.provider.subagent_steers(),
+        vec![(CHILD_ID.to_owned(), "focus on tests".to_owned())],
+        "the child text must reach the adapter bound to the live run"
+    );
+
+    let cancelled = rig
+        .control("cancel-live", cancel_command(&rig.thread_id))
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+    assert_eq!(cancelled.data["subagent_id"], json!(CHILD_ID));
+    assert_eq!(
+        rig.provider.subagent_cancels(),
+        vec![CHILD_ID.to_owned()],
+        "the cancel must reach the child session"
+    );
+
+    let after = rig.storage.get_subagent(CHILD_ID).await.unwrap().unwrap();
+    assert_eq!(after.thread_id, run.thread_id);
+    assert_eq!(after.parent_turn_id, Some(turn_id));
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ac023_unsupported_and_ended_child_controls_are_rejected_without_side_effects() {
+    let unsupported = ChildControlRig::new(child_capabilities(false, false), false).await;
+    let _unsupported_turn = unsupported.start_parent_turn().await;
+    let before = unsupported.wait_for_run(SubagentStatus::Running).await;
+
+    let steer = unsupported
+        .control(
+            "steer-unsupported",
+            steer_command(&unsupported.thread_id, "too late"),
+        )
+        .await;
+    assert_eq!(steer.status, CommandStatus::Rejected);
+    let error = steer.error.expect("steer rejection body");
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    assert!(
+        error.message.to_lowercase().contains("unsupported"),
+        "an unsupported control names the missing capability: {}",
+        error.message
+    );
+    assert!(
+        unsupported.provider.subagent_steers().is_empty(),
+        "an unsupported steer must not call the adapter"
+    );
+
+    let cancel = unsupported
+        .control("cancel-unsupported", cancel_command(&unsupported.thread_id))
+        .await;
+    assert_eq!(cancel.status, CommandStatus::Rejected);
+    assert_eq!(
+        cancel.error.expect("cancel rejection body").code,
+        ErrorCode::InvalidState
+    );
+    assert!(
+        unsupported.provider.subagent_cancels().is_empty(),
+        "an unsupported cancel must not call the adapter"
+    );
+    assert_eq!(
+        unsupported
+            .storage
+            .get_subagent(CHILD_ID)
+            .await
+            .unwrap()
+            .unwrap(),
+        before,
+        "a rejected control must not change the run"
+    );
+    unsupported.handle.shutdown().await;
+
+    let ended = ChildControlRig::new(child_capabilities(true, true), true).await;
+    let ended_turn = ended.start_parent_turn().await;
+    ended.wait_for_run(SubagentStatus::Completed).await;
+    assert!(ended.status(&ended_turn, TurnStatus::Completed).await);
+
+    let steer = ended
+        .control(
+            "steer-ended",
+            steer_command(&ended.thread_id, "still there?"),
+        )
+        .await;
+    assert_eq!(steer.status, CommandStatus::Rejected);
+    let error = steer.error.expect("ended steer rejection body");
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    assert!(
+        error
+            .message
+            .to_lowercase()
+            .contains("no longer actionable"),
+        "an ended run reports that it is no longer actionable: {}",
+        error.message
+    );
+    assert!(
+        ended.provider.subagent_steers().is_empty(),
+        "an ended run accepts no steer"
+    );
+    assert_eq!(
+        ended
+            .storage
+            .get_subagent(CHILD_ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SubagentStatus::Completed,
+        "a rejected control must not reopen an ended run"
+    );
+    ended.handle.shutdown().await;
+}
+
+// REQ-015 / REQ-016: a child run is durable state, so a host restart or an operator cancel must
+// close it exactly like the provider's own completion frame, and a fresh parent snapshot must stop
+// reporting it as running.
+const RECONCILE_CHILD_ID: &str = "sa-reconcile-crash";
+const RECONCILE_TURN_ID: &str = "turn-with-live-child";
+
+async fn seed_running_child_run(storage: &Storage, run: &SubagentRun) {
+    let capabilities = serde_json::to_string(&run.capabilities).expect("capabilities json");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_subagents \
+             (subagent_id, thread_id, parent_turn_id, parent_tool_call_id, provider, model, title, \
+              prompt, status, progress, result_preview, error_code, started_at, finished_at, \
+              capabilities_json, item_count, last_sequence) \
+             VALUES ('{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', NULL, NULL, {}, \
+              NULL, '{}', 0, 0)",
+            run.subagent_id,
+            run.thread_id,
+            run.parent_turn_id.as_deref().unwrap_or_default(),
+            run.parent_tool_call_id.as_deref().unwrap_or_default(),
+            run.provider,
+            run.model,
+            run.title,
+            run.prompt,
+            run.status.as_str(),
+            run.progress.as_deref().unwrap_or_default(),
+            run.started_at,
+            capabilities,
+        ))
+        .await
+        .expect("seed the child run row");
+}
+
+#[tokio::test]
+async fn startup_reconciliation_closes_nonterminal_subagent_runs() {
+    let rig = Rig::new(child_provider_capabilities(), None).await;
+    let now = now_ms();
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at) \
+             VALUES ('{RECONCILE_TURN_ID}', '{}', 1, 'running', 'codex', 'model-a', \
+              '{{\"text\":\"x\",\"attachments\":[]}}', {now})",
+            rig.tid
+        ))
+        .await
+        .expect("seed the running turn");
+    let run = SubagentRun {
+        subagent_id: RECONCILE_CHILD_ID.to_owned(),
+        thread_id: rig.tid.clone(),
+        parent_turn_id: Some(RECONCILE_TURN_ID.to_owned()),
+        parent_tool_call_id: Some("call-reconcile".to_owned()),
+        provider: "codex".to_owned(),
+        model: "model-a".to_owned(),
+        title: "Survived child".to_owned(),
+        prompt: "inspect".to_owned(),
+        status: SubagentStatus::Running,
+        progress: Some("still working".to_owned()),
+        result_preview: None,
+        error_code: None,
+        started_at: now,
+        finished_at: None,
+        capabilities: child_capabilities(false, false),
+        item_count: 0,
+        last_sequence: 0,
+    };
+    seed_running_child_run(&rig.storage, &run).await;
+
+    let bus = EventBus::new();
+    let report = ActiveRunSupervisor::reconcile_startup(&rig.storage, &bus)
+        .await
+        .expect("reconciliation");
+    assert_eq!(report.turns_interrupted, 1);
+
+    let reconciled = rig
+        .storage
+        .get_subagent(RECONCILE_CHILD_ID)
+        .await
+        .expect("run lookup")
+        .expect("run survives reconciliation");
+    assert!(
+        run_is_terminal(reconciled.status),
+        "reconciliation must close a nonterminal child run: {reconciled:?}"
+    );
+    assert!(
+        reconciled.finished_at.is_some(),
+        "a closed run records when it finished: {reconciled:?}"
+    );
+    assert_eq!(reconciled.progress, None);
+
+    let completed = committed_payloads(&rig.storage, &rig.tid, "subagent_completed").await;
+    assert_eq!(
+        completed.len(),
+        1,
+        "reconciliation commits one subagent_completed event per closed run"
+    );
+    assert_eq!(
+        completed[0]["run"]["subagent_id"],
+        json!(RECONCILE_CHILD_ID)
+    );
+    assert_eq!(
+        completed[0]["run"]["status"],
+        json!(reconciled.status.as_str())
+    );
+    assert!(
+        !completed[0]["run"]["finished_at"].is_null(),
+        "the committed event carries the finish time"
+    );
+
+    let snapshot = rig
+        .storage
+        .list_subagent_summaries(&rig.tid)
+        .await
+        .expect("parent snapshot");
+    let reported = snapshot
+        .iter()
+        .find(|summary| summary.subagent_id == RECONCILE_CHILD_ID)
+        .expect("the closed run stays in the snapshot");
+    assert_ne!(
+        reported.status,
+        SubagentStatus::Running,
+        "a fresh snapshot no longer reports the run as running"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_closes_its_nonterminal_subagent_runs() {
+    let rig = ChildControlRig::new(child_capabilities(false, false), false).await;
+    let turn_id = rig.start_parent_turn().await;
+    rig.wait_for_run(SubagentStatus::Running).await;
+    assert!(rig.status(&turn_id, TurnStatus::Running).await);
+
+    let cancelled = rig
+        .control(
+            "cancel-parent-turn",
+            Command::TurnCancel {
+                thread_id: rig.thread_id.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: false,
+            },
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted, "{cancelled:?}");
+    assert!(rig.status(&turn_id, TurnStatus::Cancelled).await);
+
+    let wait_storage = rig.storage.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            async move {
+                storage
+                    .get_subagent(CHILD_ID)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|run| run_is_terminal(run.status))
+            }
+        })
+        .await,
+        "cancelling the parent turn must close its live child run"
+    );
+
+    let closed = rig
+        .storage
+        .get_subagent(CHILD_ID)
+        .await
+        .expect("run lookup")
+        .expect("run exists");
+    assert!(
+        closed.finished_at.is_some(),
+        "a cancelled child records its finish time: {closed:?}"
+    );
+    assert_eq!(closed.progress, None);
+
+    let completed = committed_payloads(&rig.storage, &rig.thread_id, "subagent_completed").await;
+    assert_eq!(
+        completed.len(),
+        1,
+        "the cancel commits one subagent_completed event for the run"
+    );
+    assert_eq!(completed[0]["run"]["subagent_id"], json!(CHILD_ID));
+    assert!(!completed[0]["run"]["finished_at"].is_null());
+
+    let snapshot = rig
+        .storage
+        .list_subagent_summaries(&rig.thread_id)
+        .await
+        .expect("parent snapshot");
+    assert!(
+        snapshot
+            .iter()
+            .all(|summary| summary.status != SubagentStatus::Running),
+        "a fresh snapshot no longer reports the cancelled run as running: {snapshot:?}"
     );
     rig.handle.shutdown().await;
 }

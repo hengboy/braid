@@ -22,6 +22,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { type HighlightToken, requestHighlight } from "@/lib/code-highlight";
 import { cn } from "@/lib/utils";
 
 /** Structural host client the review surfaces depend on. */
@@ -45,59 +46,9 @@ export type ReviewClient = {
 
 export type DiffViewSettings = "unified" | "split";
 
-type HighlightToken = { content: string; color?: string; fontStyle?: number };
-
-type WorkerResponse =
-  | { id: number; lines: HighlightToken[][] }
-  | { id: number; error: string };
-
-let worker: Worker | null = null;
-let workerUnavailable = false;
-let nextRequestId = 1;
-const pending = new Map<number, (response: WorkerResponse) => void>();
-
-/** Lazily creates the highlighting worker; an unavailable worker stays null. */
-function getHighlightWorker(): Worker | null {
-  if (workerUnavailable) {
-    return null;
-  }
-  if (worker) {
-    return worker;
-  }
-  if (typeof Worker === "undefined") {
-    workerUnavailable = true;
-    return null;
-  }
-  try {
-    const created = new Worker(
-      new URL("./diff-highlighter.worker.ts", import.meta.url),
-      { type: "module" },
-    );
-    created.onmessage = (event: MessageEvent<WorkerResponse>) => {
-      const handler = pending.get(event.data.id);
-      if (handler) {
-        pending.delete(event.data.id);
-        handler(event.data);
-      }
-    };
-    created.onerror = () => {
-      workerUnavailable = true;
-      for (const handler of pending.values()) {
-        handler({ id: 0, error: "highlight worker failed" });
-      }
-      pending.clear();
-    };
-    worker = created;
-    return worker;
-  } catch {
-    workerUnavailable = true;
-    return null;
-  }
-}
-
 const noopSubscribe = () => () => {};
 
-/** Asks the worker for tokens; without an answer the renderer stays plain. */
+/** Asks the shared worker for tokens; without an answer the renderer stays plain. */
 function useHighlightedLines(
   language: string,
   lines: string[],
@@ -107,27 +58,19 @@ function useHighlightedLines(
 
   useEffect(() => {
     setTokens(null);
-    const activeWorker = getHighlightWorker();
-    if (!activeWorker || key.length === 0) {
+    if (key.length === 0) {
       return;
     }
-    const id = nextRequestId;
-    nextRequestId += 1;
+    const request = requestHighlight(language, lines);
     let cancelled = false;
-    pending.set(id, (response) => {
-      if (cancelled || "error" in response) {
-        return;
+    void request.result.then((rows) => {
+      if (!cancelled && rows) {
+        setTokens(rows);
       }
-      setTokens(response.lines);
     });
-    try {
-      activeWorker.postMessage({ id, language, lines });
-    } catch {
-      pending.delete(id);
-    }
     return () => {
       cancelled = true;
-      pending.delete(id);
+      request.cancel();
     };
   }, [key, language, lines]);
 
@@ -534,6 +477,8 @@ export type DiffViewerProps = {
   checkpoints?: CheckpointRecord[];
   /** Whether this thread solely owns an active isolated worktree. */
   workspaceExclusive?: boolean;
+  /** Changed file to reveal; the matching loaded row becomes current. */
+  focusPath?: string | null;
   /** Announces a failed diff request or command to the drawer banner. */
   onError?: (message: string) => void;
 };
@@ -570,6 +515,7 @@ export function DiffViewer({
   onCommand,
   checkpoints = [],
   workspaceExclusive = true,
+  focusPath = null,
   onError,
 }: DiffViewerProps) {
   const [selection, setSelection] = useState<{
@@ -588,6 +534,7 @@ export function DiffViewer({
   const [forceClean, setForceClean] = useState(false);
   const [skippedRestore, setSkippedRestore] =
     useState<PendingSkippedRestore | null>(null);
+  const focusRowRef = useRef<HTMLDivElement | null>(null);
 
   const hostId = client.hostId ?? "";
   const store = client.store;
@@ -731,6 +678,27 @@ export function DiffViewer({
       })),
     [page],
   );
+  const focusPresent =
+    focusPath !== null &&
+    (page?.files ?? []).some((file) => file.path === focusPath);
+  // A requested path absent from the loaded page gets an explicit notice
+  // instead of an unexplained empty drawer.
+  const focusMissing =
+    focusPath !== null &&
+    page !== null &&
+    !focusPresent &&
+    !diffQuery.isPending;
+
+  useEffect(() => {
+    const node = focusRowRef.current;
+    if (!focusPath || !node) {
+      return;
+    }
+    if (typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({ block: "nearest" });
+    }
+    node.focus({ preventScroll: true });
+  }, [focusPath, files]);
 
   const advance = (next: string | null) => {
     updatePaging({ history: [...paging.history, paging.cursor], cursor: next });
@@ -1049,31 +1017,51 @@ export function DiffViewer({
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
         {queriesEnabled && diffQuery.isPending && !page ? (
-          <p className="text-xs text-muted-foreground">Loading diff…</p>
+          <p className="text-xs text-muted-foreground">
+            {focusPath ? `Opening ${focusPath}…` : "Loading diff…"}
+          </p>
+        ) : null}
+        {focusMissing ? (
+          <p
+            role="status"
+            className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-muted-foreground"
+          >
+            {focusPath} is not in the current diff.
+          </p>
         ) : null}
         {queriesEnabled && page && files.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             No changes in this workspace.
           </p>
         ) : null}
-        {files.map(({ patch, file }, index) => (
-          <div key={patch.path} id={`diff-file-${index}`}>
-            <FileSection
-              path={patch.path}
-              language={languageFor(patch.path)}
-              additionCount={
-                page?.files.find((summary) => summary.path === patch.path)
-                  ?.additions ?? 0
-              }
-              deletionCount={
-                page?.files.find((summary) => summary.path === patch.path)
-                  ?.deletions ?? 0
-              }
-              hunks={file.hunks}
-              view={view}
-            />
-          </div>
-        ))}
+        {files.map(({ patch, file }, index) => {
+          const focused = focusPath === patch.path;
+          return (
+            <div
+              key={patch.path}
+              id={`diff-file-${index}`}
+              ref={focused ? focusRowRef : undefined}
+              tabIndex={focused ? -1 : undefined}
+              aria-current={focused ? "true" : undefined}
+              className="scroll-mt-2 outline-none"
+            >
+              <FileSection
+                path={patch.path}
+                language={languageFor(patch.path)}
+                additionCount={
+                  page?.files.find((summary) => summary.path === patch.path)
+                    ?.additions ?? 0
+                }
+                deletionCount={
+                  page?.files.find((summary) => summary.path === patch.path)
+                    ?.deletions ?? 0
+                }
+                hunks={file.hunks}
+                view={view}
+              />
+            </div>
+          );
+        })}
         {page?.has_more ? (
           <p className="text-xs text-muted-foreground">
             More files are available on the next page.

@@ -665,13 +665,18 @@ case "$1" in
   login) echo '{"loggedIn":true}'; exit 0 ;;
   app-server)
     echo $$ > "$BRAID_TEST_WRAPPER_PID"
-    /bin/sh -c 'echo $$ > "$1"; exec sleep 300' sh "$BRAID_TEST_CHILD_PID" &
-    while IFS= read -r line; do
-      case "$line" in
-        *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
-        *'"method":"thread/start"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"test-thread","sessionId":"test-session"}}}' ;;
-      esac
-    done
+    /bin/sh -c 'exec sleep 300' &
+    sleep_child=$!
+    echo "$sleep_child" > "$BRAID_TEST_CHILD_PID"
+    (
+      while IFS= read -r line; do
+        case "$line" in
+          *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+          *'"method":"thread/start"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"test-thread","sessionId":"test-session"}}}' ;;
+        esac
+      done
+    ) <&0 &
+    wait "$sleep_child"
     ;;
 esac
 "#;

@@ -9,6 +9,7 @@ mod api_attachments;
 mod api_auth;
 mod api_blobs;
 mod api_diagnostics;
+mod api_files;
 mod api_forge;
 mod api_fs;
 mod api_git;

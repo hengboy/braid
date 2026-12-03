@@ -56,6 +56,10 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "checkpoint_undo_restore",
     "quick_action_run",
     "action_approval_respond",
+    "thread_fork",
+    "subagent_history",
+    "subagent_steer",
+    "subagent_cancel",
 ];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.
@@ -501,15 +505,33 @@ async fn open_subscription(
         .iter()
         .map(|record| braid_core::storage::attachment_to_wire(record, &params.thread_id))
         .collect();
+    let subagents = state
+        .storage
+        .list_subagent_summaries(&params.thread_id)
+        .await?;
+    let mut approvals = live.approvals.clone();
+    for approval in state
+        .storage
+        .list_pending_approvals(&params.thread_id)
+        .await?
+    {
+        if !approvals
+            .iter()
+            .any(|known| known.approval_id == approval.approval_id)
+        {
+            approvals.push(approval);
+        }
+    }
     let result = ThreadSubscribeResult {
         thread,
         turns,
         queued_turns,
-        approvals: live.approvals.clone(),
+        approvals,
         committed_seq: live.committed_seq,
         hot: live.hot.clone(),
         action_approvals,
         attachments,
+        subagents,
     };
     // The hidden "No Project" space runs in a shared scratch root, so its threads never attach a
     // workspace watcher for that root.

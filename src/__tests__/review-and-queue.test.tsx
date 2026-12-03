@@ -23,6 +23,7 @@ import type {
   QuickActionRunResult,
   QuickActionsResponse,
   Thread,
+  ToolCallProgress,
   Turn,
   Workspace,
   WorkspaceCleanResult,
@@ -80,6 +81,7 @@ type FakeClient = {
       Promise<QuickActionsResponse>
     >;
     getAttachment: MockCall<[string], Promise<Blob>>;
+    getWorkspaceFile: MockCall<[string, string], Promise<Blob>>;
     uploadAttachment: MockCall<[File], Promise<AttachmentInfo>>;
     listAttachments: MockCall<[string], Promise<AttachmentInfo[]>>;
     createPtySession: MockCall<[string], Promise<PtySessionInfo>>;
@@ -429,6 +431,12 @@ function createFakeClient(store = createBraidStore()): FakeClient {
         async (_projectId: string, _workspaceId?: string) => quickActions(),
       ),
       getAttachment: vi.fn(async (_id: string) => new Blob(["preview body"])),
+      getWorkspaceFile: vi.fn(
+        async (_workspaceId: string, _path: string) =>
+          new Blob(["relative workspace preview body"], {
+            type: "text/plain; charset=utf-8",
+          }),
+      ),
       uploadAttachment: vi.fn(async (_file: File) => attachmentFixture()),
       listAttachments: vi.fn(async (_threadId: string) => [
         attachmentFixture(),
@@ -438,19 +446,24 @@ function createFakeClient(store = createBraidStore()): FakeClient {
   };
 }
 
-function seed(client: FakeClient, thread = threadFixture()): void {
+function seed(
+  client: FakeClient,
+  thread = threadFixture(),
+  turns: Turn[] = [],
+): void {
   client.store.setHostDescriptor(HOST, descriptor());
   client.store.setProjects(HOST, [projectFixture()]);
   client.store.setThreads(HOST, "proj-1", [thread]);
   client.store.applySnapshot(HOST, thread.thread_id, {
     thread,
-    turns: [],
+    turns,
     queued_turns: [],
     approvals: [],
     committed_seq: 1,
     hot: null,
     action_approvals: [],
     attachments: [],
+    subagents: [],
   });
 }
 
@@ -2777,6 +2790,7 @@ describe("Step 8 composer references and partial batch results", () => {
         approvals: [],
         action_approvals: [],
         attachments: [],
+        subagents: [],
         committed_seq: 1,
         hot: null,
       });
@@ -2812,6 +2826,7 @@ describe("Step 8 composer references and partial batch results", () => {
         approvals: [],
         action_approvals: [],
         attachments: [],
+        subagents: [],
         committed_seq: 1,
         hot: null,
       });
@@ -2880,5 +2895,731 @@ describe("Step 8 composer references and partial batch results", () => {
       '[data-thread-card][data-thread-id="queued"]',
     ) as HTMLElement;
     expect(queuedRow).not.toHaveAttribute("data-archived", "true");
+  });
+});
+
+describe("session detail file-change evidence and Open diff", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  type User = ReturnType<typeof userEvent.setup>;
+
+  const WORK_LOG_NAME =
+    /work log|work summary|tool activity|tool calls|\btools?\b|activities|entries|\bsteps?\b|expand work/i;
+
+  function fileChangeTool(
+    overrides: Partial<ToolCallProgress> = {},
+  ): ToolCallProgress {
+    return {
+      tool_call_id: "change-1",
+      name: "apply_patch",
+      category: "file_change",
+      title: "Edit src/app.ts",
+      status: "completed",
+      output_preview: null,
+      blob_sha256: null,
+      started_at: 1000,
+      finished_at: 1100,
+      metadata: {
+        files: [
+          {
+            path: "src/app.ts",
+            additions: 2,
+            deletions: 1,
+            diff: "@@ -1 +1 @@\n-old-line\n+new-line diff-marker-7f3a",
+          },
+        ],
+        todos: [],
+      },
+      ...overrides,
+    };
+  }
+
+  /** Adapts the shared diff fixture so the focused path is present. */
+  function diffIncluding(path: string): PaginatedDiffResponse {
+    const base = diffPage(null);
+    return {
+      ...base,
+      files: base.files.map((file) => ({ ...file, path })),
+      patches: base.patches.map((patch) => ({
+        ...patch,
+        path,
+        patch: "@@ -1 +1 @@\n-old-line\n+new-line diff-marker-7f3a",
+      })),
+      has_more: false,
+      next_cursor: null,
+    };
+  }
+
+  function persistedTurn(overrides: Partial<Turn> = {}): Turn {
+    return turnFixture({
+      turn_id: "turn-file-change",
+      status: "completed",
+      started_at: 1,
+      finished_at: 2,
+      assistant_message: "done",
+      ...overrides,
+    });
+  }
+
+  function seedThread(tools: ToolCallProgress[]): FakeClient {
+    const client = createFakeClient();
+    seed(client, threadFixture({ title: "Session detail" }), [
+      persistedTurn({ tool_calls: tools }),
+    ]);
+    return client;
+  }
+
+  function turnRoot(turnId: string): HTMLElement {
+    const root = document.querySelector(
+      `[data-turn-id="${turnId}"]`,
+    ) as HTMLElement | null;
+    expect(root, `turn row ${turnId}`).not.toBeNull();
+    return root as HTMLElement;
+  }
+
+  function workLogSummary(root: HTMLElement): HTMLElement | null {
+    return (
+      within(root).queryByRole("button", { name: WORK_LOG_NAME }) ??
+      (root.querySelector("[data-work-log-summary]") as HTMLElement | null)
+    );
+  }
+
+  async function openWorkLog(user: User, turnId: string): Promise<HTMLElement> {
+    const root = turnRoot(turnId);
+    const summary = workLogSummary(root);
+    expect(summary, `collapsed work-log summary for ${turnId}`).not.toBeNull();
+    await user.click(summary as HTMLElement);
+    return root;
+  }
+
+  function expandControlFor(title: string): HTMLElement | null {
+    const label = screen.queryByText(title);
+    if (!label) return null;
+    let node: HTMLElement | null = label as HTMLElement;
+    while (node && node !== document.body) {
+      if (node.tagName === "BUTTON") return node;
+      node = node.parentElement;
+    }
+    node = label as HTMLElement;
+    while (node && node !== document.body) {
+      const button = within(node).queryByRole("button", {
+        name: /expand|details|show|view/i,
+      });
+      if (button) return button;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  async function expandEntry(user: User, title: string): Promise<void> {
+    const control = expandControlFor(title);
+    expect(control, `expand control for ${title}`).not.toBeNull();
+    await user.click(control as HTMLElement);
+  }
+
+  /** Accepts aria-current or an equivalent accessible current state on the row. */
+  function focusedFileRow(
+    drawer: HTMLElement,
+    path: string,
+  ): HTMLElement | null {
+    const mentionsPath = (element: Element): boolean =>
+      (element.getAttribute("aria-label") ?? "").includes(path) ||
+      (element.getAttribute("title") ?? "").includes(path) ||
+      (element.textContent ?? "").includes(path);
+    const current = Array.from(
+      drawer.querySelectorAll('[aria-current="true"]'),
+    ).find(mentionsPath);
+    if (current) return current as HTMLElement;
+    const selected = Array.from(
+      drawer.querySelectorAll('[aria-selected="true"]'),
+    ).find(mentionsPath);
+    return (selected as HTMLElement) ?? null;
+  }
+
+  it("AC-007 file-change evidence is inspectable and Open diff focuses the matching file row", async () => {
+    const user = userEvent.setup();
+    const client = seedThread([fileChangeTool()]);
+    client.http.getDiff.mockResolvedValue(diffIncluding("src/app.ts"));
+
+    renderApp(client);
+
+    const root = turnRoot("turn-file-change");
+    expect(
+      root,
+      "diff text hidden while the work log is collapsed",
+    ).not.toHaveTextContent(/diff-marker-7f3a/);
+    await openWorkLog(user, "turn-file-change");
+
+    expect(
+      await screen.findByText("Edit src/app.ts"),
+      "file-change entry after expanding the work log",
+    ).toBeInTheDocument();
+    await expandEntry(user, "Edit src/app.ts");
+
+    expect(root, "workspace-relative path").toHaveTextContent(/src\/app\.ts/);
+    expect(root, "addition count").toHaveTextContent(/\+2/);
+    expect(root, "deletion count").toHaveTextContent(/-1/);
+    expect(root, "diff text").toHaveTextContent(/diff-marker-7f3a/);
+
+    const openDiff = within(root).queryByRole("button", {
+      name: /open diff/i,
+    });
+    expect(openDiff, "Open diff control").not.toBeNull();
+    await user.click(openDiff as HTMLElement);
+
+    const drawer = await screen.findByRole("region", { name: "Review drawer" });
+    expect(
+      within(drawer).getByRole("tab", { name: /diff/i }),
+      "review drawer on the Diff tab",
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(drawer).getAllByText(/src\/app\.ts/).length,
+      "file path in the diff surface",
+    ).toBeGreaterThan(0);
+    expect(
+      focusedFileRow(drawer, "src/app.ts"),
+      "focused file row",
+    ).not.toBeNull();
+  });
+
+  it("AC-007 Open diff reports a file absent from the current diff", async () => {
+    const user = userEvent.setup();
+    const client = seedThread([
+      fileChangeTool({
+        tool_call_id: "change-missing",
+        title: "Edit src/missing.ts",
+        metadata: {
+          files: [
+            {
+              path: "src/missing.ts",
+              additions: 1,
+              deletions: 0,
+              diff: "@@ -0 +0 @@\n+absent-marker-9d2e",
+            },
+          ],
+          todos: [],
+        },
+      }),
+    ]);
+    client.http.getDiff.mockResolvedValue(diffPage(null));
+
+    renderApp(client);
+
+    const root = turnRoot("turn-file-change");
+    await openWorkLog(user, "turn-file-change");
+    await expandEntry(user, "Edit src/missing.ts");
+
+    const openDiff = within(root).queryByRole("button", {
+      name: /open diff/i,
+    });
+    expect(openDiff, "Open diff control").not.toBeNull();
+    await user.click(openDiff as HTMLElement);
+
+    const drawer = await screen.findByRole("region", { name: "Review drawer" });
+    expect(
+      within(drawer).getByRole("tab", { name: /diff/i }),
+      "review drawer on the Diff tab",
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      drawer,
+      "explicit absent-from-current-diff message instead of an empty drawer",
+    ).toHaveTextContent(
+      /not in the current diff|absent from the (current )?diff|not found in the (current )?diff/i,
+    );
+  });
+
+  it("REQ-006 a read tool's provider path renders workspace-relative and fetches that relative path", async () => {
+    const user = userEvent.setup();
+    const workspaceRoot = "/worktrees/braid/review";
+    const client = seedThread([
+      {
+        tool_call_id: "read-file-path",
+        name: "read",
+        category: "file_read",
+        title: "Read src/app.ts",
+        status: "completed",
+        output_preview: "file-path read content",
+        blob_sha256: null,
+        input: JSON.stringify({ file_path: `${workspaceRoot}/src/app.ts` }),
+        metadata: { files: [], todos: [] },
+      },
+      {
+        tool_call_id: "read-path",
+        name: "read",
+        category: "file_read",
+        title: "Read src/util.ts",
+        status: "completed",
+        output_preview: "path read content",
+        blob_sha256: null,
+        input: JSON.stringify({ path: `${workspaceRoot}/src/util.ts` }),
+        metadata: { files: [], todos: [] },
+      },
+    ]);
+
+    renderApp(client);
+    const root = turnRoot("turn-file-change");
+    await openWorkLog(user, "turn-file-change");
+
+    for (const [title, relative] of [
+      ["Read src/app.ts", "src/app.ts"],
+      ["Read src/util.ts", "src/util.ts"],
+    ] as const) {
+      await expandEntry(user, title);
+      expect(
+        root.textContent ?? "",
+        `${title} shows the workspace-relative path`,
+      ).not.toContain(workspaceRoot);
+      expect(root).toHaveTextContent(relative);
+    }
+
+    const firstEntry = root.querySelector(
+      '[data-tool-call-id="read-file-path"]',
+    ) as HTMLElement;
+    await user.click(
+      within(firstEntry).getByRole("button", { name: /load preview/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith(
+        "ws-1",
+        "src/app.ts",
+      ),
+    );
+    expect(
+      await within(firstEntry).findByText(/relative workspace preview body/i),
+    ).toBeInTheDocument();
+
+    const secondEntry = root.querySelector(
+      '[data-tool-call-id="read-path"]',
+    ) as HTMLElement;
+    await user.click(
+      within(secondEntry).getByRole("button", { name: /load preview/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith(
+        "ws-1",
+        "src/util.ts",
+      ),
+    );
+  });
+
+  it("AC-007 an edit tool's absolute provider path focuses the matching workspace-relative diff row", async () => {
+    const user = userEvent.setup();
+    const workspaceRoot = "/worktrees/braid/review";
+    const client = seedThread([
+      fileChangeTool({
+        tool_call_id: "change-absolute",
+        title: "Edit src/app.ts",
+        input: JSON.stringify({ path: `${workspaceRoot}/src/app.ts` }),
+        metadata: {
+          files: [
+            {
+              path: `${workspaceRoot}/src/app.ts`,
+              additions: 2,
+              deletions: 1,
+              diff: "@@ -1 +1 @@\n-old-line\n+new-line absolute-diff-marker",
+            },
+          ],
+          todos: [],
+        },
+      }),
+    ]);
+    client.http.getDiff.mockResolvedValue(diffIncluding("src/app.ts"));
+
+    renderApp(client);
+    const root = turnRoot("turn-file-change");
+    await openWorkLog(user, "turn-file-change");
+    await expandEntry(user, "Edit src/app.ts");
+
+    expect(root.textContent ?? "").not.toContain(workspaceRoot);
+    expect(root, "workspace-relative changed path").toHaveTextContent(
+      /src\/app\.ts/,
+    );
+    const openDiff = within(root).queryByRole("button", {
+      name: /open diff/i,
+    });
+    expect(openDiff, "Open diff control").not.toBeNull();
+    await user.click(openDiff as HTMLElement);
+
+    const drawer = await screen.findByRole("region", { name: "Review drawer" });
+    expect(
+      focusedFileRow(drawer, "src/app.ts"),
+      "focused workspace-relative file row",
+    ).not.toBeNull();
+    expect(drawer).not.toHaveTextContent(/not in the current diff/i);
+  });
+
+  it("REQ-005 expanded category rows show bounded preview or blob evidence without losing dedicated evidence", async () => {
+    const user = userEvent.setup();
+    const client = seedThread([
+      {
+        tool_call_id: "evidence-file-change",
+        name: "edit",
+        category: "file_change",
+        title: "Evidence file change",
+        status: "completed",
+        output_preview: "file-change-output-marker",
+        blob_sha256: null,
+        metadata: { files: [], todos: [] },
+      },
+      {
+        tool_call_id: "evidence-file-search",
+        name: "search",
+        category: "file_search",
+        title: "Evidence file search",
+        status: "completed",
+        output_preview: "file-search-output-marker",
+        blob_sha256: null,
+        metadata: {
+          search: { pattern: "needle-pattern", matches: [] },
+          files: [],
+          todos: [],
+        },
+      },
+      {
+        tool_call_id: "evidence-web-search",
+        name: "web_search",
+        category: "web_search",
+        title: "Evidence web search",
+        status: "completed",
+        output_preview: "web-search-output-marker",
+        blob_sha256: null,
+        metadata: {
+          web: { query: "web-query-marker", results: [] },
+          files: [],
+          todos: [],
+        },
+      },
+      {
+        tool_call_id: "evidence-web-fetch",
+        name: "web_fetch",
+        category: "web_fetch",
+        title: "Evidence web fetch",
+        status: "completed",
+        output_preview: "web-fetch-output-marker",
+        blob_sha256: null,
+        metadata: {
+          web: {
+            url: "https://example.com/fetched",
+            content: "dedicated fetched content",
+            results: [],
+          },
+          files: [],
+          todos: [],
+        },
+      },
+      {
+        tool_call_id: "evidence-todo",
+        name: "todo",
+        category: "todo_list",
+        title: "Evidence todo list",
+        status: "completed",
+        output_preview: "todo-output-marker",
+        blob_sha256: null,
+        metadata: {
+          files: [],
+          todos: [{ text: "step one", status: "completed" }],
+        },
+      },
+      {
+        tool_call_id: "evidence-blob",
+        name: "search",
+        category: "file_search",
+        title: "Evidence blob search",
+        status: "completed",
+        output_preview: null,
+        blob_sha256: "blob-evidence-1",
+        metadata: {
+          search: { pattern: "blob-pattern", matches: [] },
+          files: [],
+          todos: [],
+        },
+      },
+    ]);
+    client.http.getBlob.mockResolvedValue(
+      new Blob(["blob-evidence-result-marker"]),
+    );
+
+    renderApp(client);
+    const root = turnRoot("turn-file-change");
+    await openWorkLog(user, "turn-file-change");
+
+    for (const [title, marker] of [
+      ["Evidence file change", "file-change-output-marker"],
+      ["Evidence file search", "file-search-output-marker"],
+      ["Evidence web search", "web-search-output-marker"],
+      ["Evidence web fetch", "web-fetch-output-marker"],
+      ["Evidence todo list", "todo-output-marker"],
+    ] as const) {
+      await expandEntry(user, title);
+      expect(
+        root,
+        `${title} keeps its bounded output preview`,
+      ).toHaveTextContent(marker);
+    }
+
+    // The dedicated typed evidence stays alongside the generic preview.
+    expect(root).toHaveTextContent(/needle-pattern/);
+    expect(root).toHaveTextContent(/web-query-marker/);
+    expect(root).toHaveTextContent(/https:\/\/example\.com\/fetched/);
+    expect(root).toHaveTextContent(/dedicated fetched content/);
+    expect(root).toHaveTextContent(/step one/);
+
+    await expandEntry(user, "Evidence blob search");
+    const blobEntry = root.querySelector(
+      '[data-tool-call-id="evidence-blob"]',
+    ) as HTMLElement;
+    await user.click(
+      within(blobEntry).getByRole("button", { name: /expand output/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getBlob).toHaveBeenCalledWith("blob-evidence-1"),
+    );
+    expect(
+      await within(blobEntry).findByText(/blob-evidence-result-marker/i),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("session boundary dividers", () => {
+  function timelineText(): string {
+    return screen.getByTestId("virtual-timeline-scroll").textContent ?? "";
+  }
+
+  function commandTool(): ToolCallProgress {
+    return {
+      tool_call_id: "tool-command",
+      name: "shell",
+      category: "command",
+      title: "Run tests",
+      status: "completed",
+      output_preview: null,
+      blob_sha256: null,
+      started_at: 1,
+      finished_at: 2,
+      metadata: null,
+    };
+  }
+
+  function compactionActivity(
+    overrides: Partial<Activity> & { payload?: unknown } = {},
+  ): Activity {
+    return {
+      activity_id: "act-compaction",
+      thread_id: "thread-1",
+      turn_id: "turn-1",
+      kind: "context_compaction",
+      summary: "Context compacted",
+      payload: {
+        before_tokens: 120000,
+        after_tokens: 24000,
+        failed: false,
+        reason: null,
+      },
+      created_at: 2,
+      ...overrides,
+    };
+  }
+
+  function handoffActivity(): Activity {
+    return {
+      activity_id: "act-handoff",
+      thread_id: "thread-1",
+      turn_id: "turn-2",
+      kind: "handoff",
+      summary: "Continuing from the portable summary",
+      payload: {
+        previous_provider: "codex",
+        next_provider: "claude",
+        source: "provider_fast",
+        summary: "Portable summary of the prior turn",
+      },
+      created_at: 3,
+    };
+  }
+
+  /** Whether an ancestor paints the divider in a centered layout. */
+  function centered(element: HTMLElement): boolean {
+    let node: HTMLElement | null = element;
+    while (node) {
+      const classes = typeof node.className === "string" ? node.className : "";
+      if (/justify-center|items-center|text-center|mx-auto/.test(classes)) {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  /** Whether an ancestor paints a failure/danger tone. */
+  function failureTone(element: HTMLElement): boolean {
+    let node: HTMLElement | null = element;
+    while (node) {
+      const classes = typeof node.className === "string" ? node.className : "";
+      if (/danger|destructive|error/i.test(classes)) {
+        return true;
+      }
+      const tone =
+        node.getAttribute("data-tone") ?? node.getAttribute("data-status");
+      if (tone && /danger|error|failed/i.test(tone)) {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  it("AC-026 compaction renders a centered divider and stays out of the work summary", async () => {
+    const { container } = render(
+      <Timeline
+        turns={[turnFixture({ tool_calls: [commandTool()] })]}
+        activities={[compactionActivity()]}
+        workspace={workspaceFixture()}
+      />,
+    );
+
+    expect(await screen.findByText("prompt 0")).toBeInTheDocument();
+    const text = timelineText();
+    expect(text, "compaction summary").toMatch(/context compacted/i);
+    expect(text, "before and after tokens").toMatch(
+      /120000\s*(?:→|->)\s*24000/,
+    );
+    const compactionLabel = screen.getByText(/context compacted/i);
+    expect(compactionLabel, "centered divider").toBeTruthy();
+    expect(centered(compactionLabel), "centered layout").toBe(true);
+
+    const summary = screen.getByRole("button", { name: /work log/i });
+    const label = summary.getAttribute("aria-label") ?? "";
+    expect(label, "the turn still counts one command").toContain("1 command");
+    expect(label, "compaction adds no work category").not.toMatch(
+      /compact|context/i,
+    );
+    expect(
+      within(screen.getByTestId("virtual-timeline-scroll")).queryByRole(
+        "button",
+        { name: /compact|context/i },
+      ),
+      "no expand action on the compaction divider",
+    ).toBeNull();
+    expect(
+      container.querySelectorAll('[data-testid="virtual-timeline-scroll"]'),
+      "exactly one primary scroll container",
+    ).toHaveLength(1);
+  });
+
+  it("AC-026 a failed compaction shows a failure tone with the reason", async () => {
+    render(
+      <Timeline
+        turns={[turnFixture()]}
+        activities={[
+          compactionActivity({
+            summary: "Context compaction failed",
+            payload: {
+              before_tokens: 120000,
+              after_tokens: null,
+              failed: true,
+              reason: "Provider context window exceeded",
+            },
+          }),
+        ]}
+        workspace={workspaceFixture()}
+      />,
+    );
+
+    expect(await screen.findByText("prompt 0")).toBeInTheDocument();
+    expect(timelineText()).toMatch(/context compaction failed/i);
+    const reason = await screen.findByText(/provider context window exceeded/i);
+    expect(failureTone(reason), "failure tone on the divider").toBe(true);
+    expect(
+      screen.queryByRole("button", { name: /compact|context/i }),
+      "no expand action on the failed divider",
+    ).toBeNull();
+  });
+
+  it("AC-027 consecutive turns with a different model show an A → B divider", async () => {
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            turn_id: "turn-a",
+            ordinal: 1,
+            provider: "codex",
+            model: "codex-model-A",
+            reasoning_effort: "medium",
+            user_message: { text: "first prompt", attachments: [] },
+          }),
+          turnFixture({
+            turn_id: "turn-b",
+            ordinal: 2,
+            provider: "codex",
+            model: "codex-model-B",
+            reasoning_effort: "high",
+            user_message: { text: "second prompt", attachments: [] },
+          }),
+        ]}
+      />,
+    );
+
+    expect(await screen.findByText("first prompt")).toBeInTheDocument();
+    expect(timelineText()).toMatch(
+      /codex-model-A[\s\S]*?(?:→|->)[\s\S]*?codex-model-B/i,
+    );
+  });
+
+  it("AC-027 a provider change keeps the existing handoff card", async () => {
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            turn_id: "turn-1",
+            ordinal: 1,
+            provider: "codex",
+            model: "codex-model-1",
+            user_message: { text: "first prompt", attachments: [] },
+          }),
+          turnFixture({
+            turn_id: "turn-2",
+            ordinal: 2,
+            provider: "claude",
+            model: "claude-model-1",
+            user_message: { text: "second prompt", attachments: [] },
+          }),
+        ]}
+        activities={[handoffActivity()]}
+      />,
+    );
+
+    expect(await screen.findByText("first prompt")).toBeInTheDocument();
+    expect(await screen.findByText("Provider handoff")).toBeInTheDocument();
+    expect(timelineText()).toMatch(/codex[\s\S]*?(?:→|->)[\s\S]*?claude/i);
+  });
+
+  it("AC-027 identical provider, model and effort add no divider", async () => {
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            turn_id: "turn-1",
+            ordinal: 1,
+            provider: "codex",
+            model: "codex-model-1",
+            reasoning_effort: "medium",
+            user_message: { text: "first prompt", attachments: [] },
+          }),
+          turnFixture({
+            turn_id: "turn-2",
+            ordinal: 2,
+            provider: "codex",
+            model: "codex-model-1",
+            reasoning_effort: "medium",
+            user_message: { text: "second prompt", attachments: [] },
+          }),
+        ]}
+      />,
+    );
+
+    expect(await screen.findByText("first prompt")).toBeInTheDocument();
+    expect(timelineText(), "no model-switch divider").not.toMatch(/→|->/);
   });
 });

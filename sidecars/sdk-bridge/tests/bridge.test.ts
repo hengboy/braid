@@ -734,3 +734,273 @@ test("NDJSON streams permission requests and routes responses by turn and reques
   });
   expect(results.get("ndjson-a")?.behavior).toBe("deny");
 });
+
+function toolUseAssistantMessage(
+  blocks: Record<string, unknown>[],
+): Record<string, unknown> {
+  return {
+    type: "assistant",
+    message: { role: "assistant", content: blocks },
+    parent_tool_use_id: null,
+    uuid: "u-assistant",
+    session_id: "s",
+  };
+}
+
+function toolResultUserMessage(
+  blocks: Record<string, unknown>[],
+): Record<string, unknown> {
+  return {
+    type: "user",
+    message: { role: "user", content: blocks },
+    parent_tool_use_id: null,
+    uuid: "u-user",
+    session_id: "s",
+  };
+}
+
+test("assistant tool_use and user tool_result emit tool events with enriched evidence", async () => {
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      (async function* () {
+        yield toolUseAssistantMessage([
+          {
+            type: "tool_use",
+            id: "toolu-cmd",
+            name: "Bash",
+            input: { command: "cargo test -p braid-core" },
+          },
+        ]);
+        yield toolResultUserMessage([
+          {
+            type: "tool_result",
+            tool_use_id: "toolu-cmd",
+            is_error: false,
+            content: [{ type: "text", text: "ok\n" }],
+            exit_code: 0,
+            metadata: { files: [] },
+          },
+        ]);
+        yield toolUseAssistantMessage([
+          {
+            type: "tool_use",
+            id: "toolu-fail",
+            name: "Bash",
+            input: { command: "false" },
+          },
+        ]);
+        yield toolResultUserMessage([
+          {
+            type: "tool_result",
+            tool_use_id: "toolu-fail",
+            is_error: true,
+            content: "permission denied",
+          },
+        ]);
+        yield successResult();
+      })(),
+  });
+
+  const events = await withTimeout(
+    runTurn(manager, paramsFor("turn-tools", "/repo")),
+    2000,
+    "tool events",
+  );
+
+  const started = events.filter((e) => e.type === "tool.started") as any[];
+  expect(started).toHaveLength(2);
+  expect(started[0]).toMatchObject({
+    type: "tool.started",
+    turn_id: "turn-tools",
+    tool_call_id: "toolu-cmd",
+    name: "Bash",
+  });
+  expect(started[0].input).toEqual({ command: "cargo test -p braid-core" });
+  expect(started[1]).toMatchObject({
+    turn_id: "turn-tools",
+    tool_call_id: "toolu-fail",
+    name: "Bash",
+    input: { command: "false" },
+  });
+
+  const completed = events.filter((e) => e.type === "tool.completed") as any[];
+  expect(completed).toHaveLength(2);
+  expect(completed[0]).toMatchObject({
+    type: "tool.completed",
+    turn_id: "turn-tools",
+    tool_call_id: "toolu-cmd",
+    status: "completed",
+    output_preview: "ok\n",
+    exit_code: 0,
+  });
+  expect(completed[0].metadata).toEqual({ files: [] });
+  expect(completed[1]).toMatchObject({
+    type: "tool.completed",
+    turn_id: "turn-tools",
+    tool_call_id: "toolu-fail",
+    status: "failed",
+    output_preview: "permission denied",
+  });
+
+  // Existing turn terminal event remains intact.
+  expect(
+    events.some(
+      (e) => e.type === "turn.completed" && e.turn_id === "turn-tools",
+    ),
+  ).toBe(true);
+});
+
+// The SDK reports a subagent's own messages with `parent_tool_use_id` naming the launching Task
+// tool. Those blocks belong to the child run and must not be forwarded as parent deltas.
+function childAssistantMessage(
+  parentToolUseId: string,
+  blocks: Record<string, unknown>[],
+): Record<string, unknown> {
+  return {
+    type: "assistant",
+    message: { role: "assistant", content: blocks },
+    parent_tool_use_id: parentToolUseId,
+    uuid: "u-child",
+    session_id: "s",
+  };
+}
+
+function childToolResultMessage(
+  parentToolUseId: string,
+  blocks: Record<string, unknown>[],
+): Record<string, unknown> {
+  return {
+    type: "user",
+    message: { role: "user", content: blocks },
+    parent_tool_use_id: parentToolUseId,
+    uuid: "u-child-result",
+    session_id: "s",
+  };
+}
+
+test("child blocks forward as subagent items without parent deltas", async () => {
+  const manager = new SessionManager({
+    createMcpServer: () => ({}),
+    queryFn: () =>
+      (async function* () {
+        yield toolUseAssistantMessage([
+          {
+            type: "tool_use",
+            id: "toolu-task-1",
+            name: "Task",
+            input: {
+              description: "Explore the adapter tests",
+              prompt: "Inspect the adapter tests",
+            },
+          },
+        ]);
+        yield childAssistantMessage("toolu-task-1", [
+          { type: "thinking", thinking: "child reasoning" },
+          { type: "text", text: "child answer" },
+          {
+            type: "tool_use",
+            id: "toolu-child-1",
+            name: "Bash",
+            input: { command: "ls" },
+          },
+        ]);
+        yield childToolResultMessage("toolu-task-1", [
+          {
+            type: "tool_result",
+            tool_use_id: "toolu-child-1",
+            is_error: false,
+            content: [{ type: "text", text: "listed" }],
+          },
+        ]);
+        yield toolResultUserMessage([
+          {
+            type: "tool_result",
+            tool_use_id: "toolu-task-1",
+            is_error: false,
+            content: [{ type: "text", text: "child finished" }],
+          },
+        ]);
+        yield successResult();
+      })(),
+  });
+
+  const events = (await withTimeout(
+    runTurn(manager, paramsFor("turn-child", "/repo")),
+    2000,
+    "child turn",
+  )) as any[];
+
+  const started = events.filter((event) => event.type === "subagent.started");
+  expect(started).toHaveLength(1);
+  expect(started[0]).toMatchObject({
+    type: "subagent.started",
+    turn_id: "turn-child",
+    parent_tool_use_id: "toolu-task-1",
+  });
+  expect(typeof started[0].subagent_id).toBe("string");
+  expect(started[0].subagent_id.length).toBeGreaterThan(0);
+  expect(started[0].title).toContain("Explore the adapter tests");
+  expect(started[0].prompt).toContain("Inspect the adapter tests");
+
+  const childId = started[0].subagent_id;
+  const deltas = events.filter(
+    (event) => event.type === "subagent.delta" && event.subagent_id === childId,
+  );
+  const ordered = deltas.map((event) => event.kind);
+  expect(ordered.slice(0, 3)).toEqual(["reasoning", "message", "tool"]);
+  expect(deltas[0]).toMatchObject({
+    turn_id: "turn-child",
+    kind: "reasoning",
+    text: "child reasoning",
+  });
+  expect(deltas[1]).toMatchObject({ kind: "message", text: "child answer" });
+  expect(deltas[2]).toMatchObject({
+    kind: "tool",
+    tool_call_id: "toolu-child-1",
+    name: "Bash",
+  });
+  expect(
+    deltas.some(
+      (event) =>
+        event.kind === "tool" &&
+        event.tool_call_id === "toolu-child-1" &&
+        event.status === "completed",
+    ),
+  ).toBe(true);
+
+  const completed = events.filter(
+    (event) =>
+      event.type === "subagent.completed" && event.subagent_id === childId,
+  );
+  expect(completed).toHaveLength(1);
+  expect(completed[0]).toMatchObject({
+    turn_id: "turn-child",
+    status: "completed",
+    result_preview: "child finished",
+  });
+
+  expect(
+    events.some(
+      (event) => event.type === "text.delta" && event.text === "child answer",
+    ),
+  ).toBe(false);
+  expect(
+    events.some(
+      (event) =>
+        event.type === "reasoning.delta" && event.text === "child reasoning",
+    ),
+  ).toBe(false);
+  expect(
+    events.some(
+      (event) =>
+        event.type === "tool.started" && event.tool_call_id === "toolu-child-1",
+    ),
+  ).toBe(false);
+  expect(
+    events.some(
+      (event) =>
+        event.type === "turn.completed" && event.turn_id === "turn-child",
+    ),
+  ).toBe(true);
+});

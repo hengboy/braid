@@ -21,6 +21,9 @@ WebSocket 接口提供 React 工作台界面。
   为同一套事件。注册表工具只有在其 SHA-256 摘要匹配后才会安装。
 - **可恢复的轮次。** 每一轮对话都是至多执行一次的受监督任务。文本和工具输出经过有上限的热缓冲区
   流出；已提交事件写入只追加日志，因此重连时只补发缺失的那一段。
+- **会话详情。** 工具调用成为带分类、类型化证据与有界检查器的工作日志，工作区文件通过受限的只读
+  路由预览，问题按字段顺序作答，provider 原生子代理在能力门控下投影进父流，而工作树初始化、上下文
+  压缩、模型切换与带守卫的分叉各自拥有时间线记录。
 - **原生 provider 协议。** Codex 以 `codex app-server` 走 JSON-RPC，Claude Code 以
   `claude -p --output-format stream-json --input-format stream-json --verbose` 走流式 JSON。
   不使用厂商 SDK，也不抓取终端界面。
@@ -31,10 +34,11 @@ WebSocket 接口提供 React 工作台界面。
 
 Braid 已跑通完整的本地闭环：注册项目、创建线程、提交消息、观察轮次流式输出、应答审批、取消或排队
 轮次、断线重连并恢复、评审隔离 worktree、还原检查点、在终端中运行 Quick Action、浏览对等宿主的目录、
-读取 pull request 栈、导出脱敏诊断信息，并在联邦宿主之间切换。侧边栏可作为合并收件箱或项目文件夹
-使用，支持持久置顶与稍后提醒、有界的标题与消息搜索、用量 / 拉取请求 / 议题工具页、临时撤销与撰写器
-引用，并可从同一界面更新受支持的 provider CLI，以及在具备发布基础设施时更新已签名的桌面应用。
-数据库 schema 保持追加式，因此旧构建仍能读取自己的行。
+读取 pull request 栈、导出脱敏诊断信息，并在联邦宿主之间切换。会话视图新增分类工作日志、实时工作
+状态、工作区文件预览、多字段问题、父流子代理、工作树初始化、压缩与模型切换分隔线，以及带守卫的
+对话分叉。侧边栏可作为合并收件箱或项目文件夹使用，支持持久置顶与稍后提醒、有界的标题与消息搜索、
+用量 / 拉取请求 / 议题工具页、临时撤销与撰写器引用，并可从同一界面更新受支持的 provider CLI，以及
+在具备发布基础设施时更新已签名的桌面应用。数据库 schema 保持追加式，因此旧构建仍能读取自己的行。
 
 ## 仓库结构
 
@@ -43,18 +47,18 @@ Braid 已跑通完整的本地闭环：注册项目、创建线程、提交消�
 | 层 | 路径 | 职责 |
 | --- | --- | --- |
 | L1 线协议 | `crates/braid-protocol` | `braid.v1` 的领域、RPC、HTTP、宿主与错误类型；TypeScript 导出的唯一来源 |
-| L2 宿主核心 | `crates/braid-core` | SQLite schema 与连接池、宿主身份、凭据、对等宿主注册表、blob 存储、目录沙箱、诊断、轮次运行时 |
-| L3 适配器 | `crates/braid-adapters` | Codex、Claude Code、OpenCode v2 与 ACP v1 驱动、可选 `claude_sdk` 桥接、provider 注册表、工具安装器 |
+| L2 宿主核心 | `crates/braid-core` | SQLite schema 与连接池、宿主身份、凭据、对等宿主注册表、blob 存储、目录沙箱、诊断、工具分类、子代理投影、轮次运行时 |
+| L3 适配器 | `crates/braid-adapters` | Codex、Claude Code、OpenCode v2 与 ACP v1 驱动、可选 `claude_sdk` 桥接、provider 注册表、原生子代理事件与能力位、工具安装器 |
 | L3b Git workspace | `crates/braid-git` | 隔离 worktree、检查点、diff、pull request 栈读取、文件监视 |
 | L3c 终端 | `crates/braid-pty` | 有界的交互式与 Quick Action 终端会话 |
-| L4 服务端 | `crates/braid-server` | `axum` 路由、`/ws/rpc`、`/api`、静态托管、Origin 与配对校验 |
+| L4 服务端 | `crates/braid-server` | `axum` 路由、`/ws/rpc`、`/api`（含受限工作区文件预览）、静态托管、Origin 与配对校验 |
 | L5 入口 | `crates/braid-cli` | 无界面 `serve`、`pair`、`auth`、`tools` 命令，内嵌 Web 客户端 |
 | L5b 桌面外壳 | `src-tauri` | Tauri 2 窗口、内嵌宿主、对等宿主管理、原生 IPC、系统钥匙串凭据 |
 | S1 可选 sidecar | `sidecars/sdk-bridge` | 基于 Claude Agent SDK 的 Bun/TypeScript 桥接，仅在启用时构建 |
 | F1 绑定 | `packages/protocol-ts` | 生成的 TypeScript 声明 |
-| F2 客户端运行时 | `packages/client-runtime` | 按宿主隔离的状态存储、多宿主连接池、JSON-RPC、HTTP 与 PTY 客户端、查询键 |
+| F2 客户端运行时 | `packages/client-runtime` | 按宿主隔离的状态存储（含子代理投影）、多宿主连接池、JSON-RPC、HTTP 与 PTY 客户端、查询键 |
 | F3 平台边界 | `src/platform` | 环境边界：浏览器适配器、Tauri 适配器、端点契约 |
-| F4 工作台 | `src/` | React 应用、功能视图、宿主切换器与审批收件箱、共享组件 |
+| F4 工作台 | `src/` | React 应用、功能视图、会话详情、宿主切换器与审批收件箱、共享组件 |
 
 `braid-protocol` 不声明任何 `braid-*` 依赖。`crates/*` 不得声明 `tauri`、`tauri-build` 或
 `tauri-plugin-*`，桌面外壳是唯一的 Tauri 使用方。`packages/client-runtime` 不得声明 `react`、
@@ -123,12 +127,14 @@ Braid 以「一台机器一个宿主」为单位，而桌面工作台可以联�
 | --- | --- | --- |
 | 命令与事件日志 | `command_receipts`、`events`、`outbox_effects` | 幂等回执、有序历史、带租约的副作用 |
 | 领域投影 | `proj_projects`、`proj_workspaces`、`proj_threads`、`proj_turns`、`proj_approvals` | 每个接口读取的读模型 |
+| 子代理证据 | `proj_subagents`、`proj_subagent_items` | 每个 provider 原生子运行及其按序条目 |
 | 访问控制 | `auth_tokens` | 已配对设备令牌的 SHA-256 摘要 |
 | 联邦 | `remote_hosts` | 对等宿主的公开连接元数据；设备令牌留在密钥后端 |
 | 交付状态 | `proj_pull_requests`、`checkpoints`、`attachments`、`proj_action_approvals` | PR 栈、撤销点、上传附件、三选一 action 审批 |
 
-四个追加式迁移构成该 schema：初始表、持久化轮次输出、worktree 回滚与 action 审批，最后是对等宿主表
-与线程标题锁定。已应用的迁移绝不修改，新增列全部可空或有默认值。
+在初始表之后还有六个追加式迁移：持久化轮次输出、worktree 回滚与 action 审批、对等宿主表与线程
+标题锁定、隐藏项目与线程归档、子代理运行及其条目，以及可空的分叉来源。已应用的迁移绝不修改，
+新增列全部可空或有默认值。
 
 WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，使追加写入在各表间保持顺序可
 比。读取走只读连接池；一旦读路径试图写入，SQLite 层直接失败而不是静默成功。
@@ -160,6 +166,39 @@ WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，�
 它。标题、可移植交接与提交消息由 provider 的快速模型在有界超时内生成，失败时回落到确定性的本地文本，
 因此缓慢的模型永不阻塞轮次。pull request 栈通过运维方已登录的 `gh` CLI 读取，无法读取时退化为空列表。
 
+### 会话详情、子代理与边界
+
+会话视图建立在追加式投影之上，而不是第二条持久化路径。工具调用保留 provider 名称，同时获得共享
+分类、有界输入预览、时间戳、退出码与类型化元数据，其中元数据字符串以显式省略号截断；时间线把这些
+行折叠为可展开的工作日志，并按分类提供检查器，一次至多挂载 30 条条目并支持分页回看。变更文件行会在
+评审抽屉中聚焦其路径，文件读取行则通过 `GET /api/workspaces/{workspace_id}/file` 加载单个工作区
+文件：检出目录是被规范化后的边界，`..`、符号链接逃逸、数据目录（除非已注册检出根本身位于其中）、
+非普通文件与超过 2 MiB 的文件都会被拒绝；响应要么是光栅图片，要么是 UTF-8 文本，
+要么是带附件处置的不透明字节，并统一携带 `nosniff`、沙箱内容策略与 `no-store`。活动标记绝不会在
+宿主源中渲染。文件变更、文件搜索、网页搜索、网页抓取与待办列表检查器还会回退渲染该行的有界输出
+预览。
+
+助手 Markdown 保留原始 HTML 惰性规则，但有一个很窄的例外：单行或块级 `<details>`/`<summary>`
+披露块会预解析为受控披露，其他一切仍是纯文本。代码块共享按需高亮器并带复制与换行开关，图片打开
+共享灯箱，超过 800 字符的用户消息折叠显示。`http`/`https` 图片在桌面 `img-src 'self' data: blob:
+https:` 策略下以 `referrerPolicy="no-referrer"` 直接加载；Braid 不代理该图片，因此远端源仍会看到
+读者的请求，但不携带 referrer。结构化问题按字段顺序作答，已解决的问题保留为历史行。
+
+子代理是父流投影，而不是子线程：其运行摘要随父快照下发，按序条目通过 `subagent_history` 读取，
+进度是由历史与条目增量刷新的快照字段，而不是单独的实时进度事件，子审批只留在子面板中。仅当适配器
+声明对应能力时，子级控件与审批才会出现，因此没有原生子事件的 provider 只显示只读的启动记录与最终
+结果；被取消或中断的父轮次会为每个未终结的子运行写入完成事件。工作树初始化、上下文压缩与模型切换
+都是时间线记录；保留终端不再上报输出的初始化动作会显示为不可用，而不是陈旧的运行中或成功状态。分叉
+要求空闲的共享主工作区线程且至少一个已完成轮次；顶部动作始终提供，由宿主拒绝不受支持的 provider、
+活动轮次或隔离 worktree。分叉复制已完成轮次，并为每个被引用的附件复制一行具有相同 blob 与元数据的
+目标自有行，同时来源保留其对话与附件列表；它不复制子代理运行或逐轮审批，只写入带 `Open fork` 的
+来源 `Fork` 活动，绝不建立目标侧的来源链接。
+
+线协议与存储变更保持追加式：可选字段、枚举回退、`braid.v1` 下的新事件与命令，以及迁移 `0006` 与
+`0007` 中带默认值或可空的列与表。旧宿主对文件路由返回 `404`，客户端显示预览不可用回退；旧客户端
+忽略新投影。原生子代理一致性由适配器夹具证明，真实 CLI 套件仍是验证已登录二进制 provider 行为的
+可选层。
+
 ## 通信架构设计
 
 Braid 按载荷形态而不是按方便程度划分通道。控制流量小、有序且双向；读取幂等且可缓存；大体积字节
@@ -167,8 +206,8 @@ Braid 按载荷形态而不是按方便程度划分通道。控制流量小、�
 
 | 通道 | 协议 | 方向 | 承载 |
 | --- | --- | --- | --- |
-| `/ws/rpc` | WebSocket 上的 JSON-RPC 2.0 | 双向 | 命令、线程与宿主级订阅、已提交与瞬时事件 |
-| `/api/*` | HTTP/JSON | 请求/响应 | 身份、配对、设备管理、读投影、最近会话读取、对等宿主注册表、目录列举、诊断、pull request、提交消息、blob 字节 |
+| `/ws/rpc` | WebSocket 上的 JSON-RPC 2.0 | 双向 | 命令、线程与宿主级订阅、子代理与会话边界事件、已提交与瞬时事件 |
+| `/api/*` | HTTP/JSON | 请求/响应 | 身份、配对、设备管理、读投影、最近会话读取、对等宿主注册表、目录列举、诊断、pull request、提交消息、受限工作区文件预览、blob 字节 |
 | 静态资源 | HTTP | 请求/响应 | 构建产物工作台（`dist/`）或编译进二进制的副本 |
 | Tauri IPC | `invoke` | WebView → 外壳 | 端点、目录与编辑器、窗口控制、托盘徽标与状态菜单 |
 
@@ -259,8 +298,9 @@ Braid 按载荷形态而不是按方便程度划分通道。控制流量小、�
 
 第 2–5 步期间发布的事件会留在接收器队列里。随后按两条规则过滤投递：已提交帧若不高于捕获的水位，
 说明已被补发覆盖；文本或推理增量若不高于快照的 `delta_seq`，说明已体现在快照中。
-`thread.subscribe` 的应答携带线程、轮次、排队轮次、待处理审批、`committed_seq` 与 `hot` 快照，
-因此重连的客户端可用一次有序握手重建完整视图。
+`thread.subscribe` 的应答携带线程、轮次、排队轮次、待处理审批、有界子代理摘要列表、`committed_seq`
+与 `hot` 快照，因此重连的客户端可用一次有序握手重建完整视图。子代理证据条目通过
+`subagent_history` 配合 `after_sequence` 单独读取，因此父流仍是唯一的线程转发者。
 
 订阅方落后超过广播容量时，宿主发出 `thread_resync_required`，客户端从自己的最后序号重新订阅，
 而不是猜测丢失了什么。
@@ -281,14 +321,22 @@ Braid 按载荷形态而不是按方便程度划分通道。控制流量小、�
 每个轮次持有独立的长生命周期子进程。在 Unix 上子进程自成进程组，因此取消能覆盖整棵进程树；
 所有平台上终止都是分阶段的：先优雅停止，再等待有限宽限期，最后强制杀死，因此不会留下孤儿进程。
 事件流向为 适配器 → `mpsc`（1024）→ actor → 数据库与事件总线；适配器自身从不写入状态。
+provider 原生子代理同样归一化进这条流：适配器如实上报 `supports_subagent_events`、
+`supports_subagent_steer`、`supports_subagent_cancel` 与 `supports_child_approval`，并在能分叉
+provider 会话时上报 `supports_session_fork`。OpenCode 上报全部五项；Codex、Claude Code 与 SDK
+桥接以只读方式投影子事件；ACP 智能体保持只读。不受支持的操作会被隐藏或拒绝，而不是提供空操作。
 
 ### 审批、取消与 steer
 
 审批先持久化再广播，因此稍后接入的客户端仍然能看到它。决策沿同一条命令路径返回，提交成功后才通过
-内存路由唤醒被阻塞的轮次；首个决策生效，后续重复应答无副作用。
+内存路由唤醒被阻塞的轮次；首个决策生效，后续重复应答无副作用。结构化问题通过
+`ApprovalDecision.answers` 按字段顺序作答，单字段载荷仍保留旧的 `answer`；待处理问题只出现在撰写器
+上方的常驻面板，审批收件箱复用同一字段编辑器，结案时写入一条历史活动。子代理审批携带
+`subagent_id`，只在其子代理面板中出现，因此父级行内审批路径不会混入两个运行。
 
 取消与 steer 复用这条路径。正在停止的轮次、斜杠命令与切换 provider 都无法合并进运行中的轮次，
-因此派发策略会把它们排队。由于决策函数是纯函数，两个持有不同视图的客户端会收敛到同一结果。
+因此派发策略会把它们排队。由于决策函数是纯函数，两个持有不同视图的客户端会收敛到同一结果。活动
+子代理仅在适配器声明相应能力时，才通过 `subagent_steer` 与 `subagent_cancel` 复用同一条命令路径。
 
 ### 版本协商与失败行为
 
@@ -558,8 +606,18 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 - 能力位按宿主上报：`supports_remote_fs` 取决于已配置的项目根目录，`supports_sdk_bridge` 同时要求
   设置项与已安装的可执行文件，而 `supports_pty`、`supports_paginated_diff`、`supports_attachments`、
   `supports_diagnostics`、`supports_pr_sync` 与 `supports_handoff` 决定工作台中对应界面的可用性。
+  provider 级的 `supports_subagent_events`、`supports_subagent_steer`、`supports_subagent_cancel`、
+  `supports_child_approval` 与 `supports_session_fork` 描述各 provider 的能力：子级控件只在对应能力
+  存在时出现，而分叉动作始终提供，由宿主拒绝不受支持的来源。
 - 对等宿主管理与多宿主切换器只存在于桌面外壳；浏览器构建只与一个同源宿主通信。
 - pull request 栈需要已登录的 `gh` 与 GitHub 远端；其他情况退化为空列表，而不是让轮次失败。
+- 工作区文件预览只读且限制在记录的检出目录内：活动标记、二进制字节与超过 2 MiB 的文件绝不渲染，
+  位于数据目录中托管 worktree 根下的已注册检出仍可读取，旧宿主返回 `404` 而不是提供字节。
+- 对话分叉要求空闲的共享主工作区线程且至少一个已完成轮次；动作始终提供，由宿主拒绝未声明
+  `supports_session_fork` 的 provider、活动轮次或隔离 worktree。它复制已完成轮次与附件行，绝不复制
+  子代理运行或逐轮审批。
+- 原生子代理一致性由夹具证明：真实 CLI 套件是可选的，且需要已登录的 `codex` 与 `claude` 二进制，
+  因此缺失 CLI 视为失败，绝不据此声称真实一致性。
 - provider 探测有 4 秒启动预算；超时的探测转入后台继续，宿主描述会在之后刷新。
 - provider 更新会对全局安装的 CLI 执行真实的编译内置命令，只报告结果、绝不回滚；ACP 智能体与 Claude
   Agent SDK 桥接没有更新描述符，保持不支持。

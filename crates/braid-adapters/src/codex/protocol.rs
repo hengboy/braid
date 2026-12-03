@@ -6,7 +6,10 @@
 use std::time::Duration;
 
 use braid_core::ports::{AdapterError, ResolvedAttachment};
-use braid_protocol::domain::{ApprovalRequest, ToolCallStatus, TurnUsage};
+use braid_protocol::domain::{
+    ApprovalRequest, ToolCallMetadata, ToolCallStatus, ToolFileChange, ToolSearchMetadata,
+    ToolSkillMetadata, ToolWebMetadata, ToolWebResult, TurnUsage,
+};
 use braid_protocol::host::ModelDescriptor;
 use serde_json::{Value, json};
 use tokio::io::BufReader;
@@ -215,6 +218,129 @@ pub(crate) fn tool_output_preview(item: &Value) -> Option<String> {
         .iter()
         .find_map(|key| item.get(*key).and_then(Value::as_str))
         .map(str::to_owned)
+}
+
+/// Process exit code reported by a completed command item.
+pub(crate) fn tool_exit_code(item: &Value) -> Option<i32> {
+    ["exitCode", "exit_code"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(Value::as_i64))
+        .and_then(|code| i32::try_from(code).ok())
+}
+
+/// Typed evidence a completed tool item carries in its provider shape.
+///
+/// Only fields the provider actually reported are mapped; an item without typed evidence yields
+/// `None` instead of a fabricated default.
+pub(crate) fn tool_metadata(item: &Value) -> Option<ToolCallMetadata> {
+    let mut metadata = ToolCallMetadata::default();
+    match item.get("type").and_then(Value::as_str) {
+        Some("fileChange") => {
+            if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+                metadata.files = changes.iter().filter_map(file_change_row).collect();
+            }
+        }
+        Some("fileSearch") => {
+            if let Some(pattern) = item.get("pattern").and_then(Value::as_str) {
+                metadata.search = Some(ToolSearchMetadata {
+                    pattern: pattern.to_owned(),
+                    matches: string_rows(item, &["matches", "files", "results"]),
+                });
+            }
+        }
+        Some("webSearch") => {
+            metadata.web = Some(ToolWebMetadata {
+                query: item.get("query").and_then(Value::as_str).map(str::to_owned),
+                url: None,
+                results: web_result_rows(item),
+                content: None,
+            });
+        }
+        Some("webFetch") => {
+            metadata.web = Some(ToolWebMetadata {
+                query: None,
+                url: item.get("url").and_then(Value::as_str).map(str::to_owned),
+                results: Vec::new(),
+                content: item
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            });
+        }
+        Some("Skill") => {
+            if let Some(name) = item.get("skill").and_then(Value::as_str) {
+                metadata.skill = Some(ToolSkillMetadata {
+                    name: name.to_owned(),
+                    arguments: ["args", "arguments"]
+                        .iter()
+                        .find_map(|key| item.get(*key).and_then(Value::as_str))
+                        .map(str::to_owned),
+                });
+            }
+        }
+        _ => {}
+    }
+    (metadata != ToolCallMetadata::default()).then_some(metadata)
+}
+
+/// One `changes[]` row of a file-change item.
+fn file_change_row(change: &Value) -> Option<ToolFileChange> {
+    let path = change.get("path").and_then(Value::as_str)?;
+    Some(ToolFileChange {
+        path: path.to_owned(),
+        additions: change
+            .get("additions")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok()),
+        deletions: change
+            .get("deletions")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok()),
+        diff: change
+            .get("diff")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+/// First list-shaped string field among `keys`.
+fn string_rows(item: &Value, keys: &[&str]) -> Vec<String> {
+    keys.iter()
+        .find_map(|key| item.get(*key).and_then(Value::as_array))
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Result rows reported by a web-search item.
+fn web_result_rows(item: &Value) -> Vec<ToolWebResult> {
+    item.get("results")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(ToolWebResult {
+                        title: ["title", "name"]
+                            .iter()
+                            .find_map(|key| row.get(*key).and_then(Value::as_str))?
+                            .to_owned(),
+                        url: ["url", "link"]
+                            .iter()
+                            .find_map(|key| row.get(*key).and_then(Value::as_str))?
+                            .to_owned(),
+                        snippet: ["snippet", "description"]
+                            .iter()
+                            .find_map(|key| row.get(*key).and_then(Value::as_str))
+                            .map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Maps a `usage` object with camelCase token counts into the normalised usage type.

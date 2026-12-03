@@ -3,6 +3,7 @@ import type {
   ActionApprovalRespondResult,
   Activity,
   Approval,
+  ApprovalOutcome,
   AttachmentInfo,
   CheckpointRecord,
   CheckpointRestoreResult,
@@ -18,6 +19,11 @@ import type {
   QueueReorderResult,
   QuickActionRunResult,
   QuickActionsResponse,
+  SubagentCapabilities,
+  SubagentHistoryResult,
+  SubagentItem,
+  SubagentRun,
+  SubagentSummary,
   Thread,
   ThreadSubscribeResult,
   ToolCallProgress,
@@ -26,6 +32,8 @@ import type {
   Workspace,
   WorkspaceCleanResult,
   WorkspaceMergeResult,
+  WorktreeSetupAction,
+  WorktreeSetupPayload,
 } from "@braid/protocol-ts";
 import {
   act,
@@ -37,7 +45,15 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { type ReactNode, useEffect, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type Mock,
+  vi,
+} from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 
@@ -105,6 +121,11 @@ function providerSummary(providerId: string): ProviderSummary {
       supports_reasoning_effort: true,
       supports_plan_mode: true,
       supports_session_resume: true,
+      supports_subagent_events: false,
+      supports_subagent_steer: false,
+      supports_subagent_cancel: false,
+      supports_child_approval: false,
+      supports_session_fork: false,
     },
     models: [
       {
@@ -378,7 +399,7 @@ type SubmitImplementation = (command: unknown) => Promise<unknown>;
 type FakeClient = {
   hostId: string;
   store: BraidStoreApi;
-  submit: ReturnType<typeof vi.fn>;
+  submit: Mock<SubmitImplementation>;
   subscribeThread: ReturnType<typeof vi.fn>;
   reconnect: ReturnType<typeof vi.fn>;
   emit: (envelope: EventEnvelope) => void;
@@ -386,6 +407,9 @@ type FakeClient = {
   /** Set to reject one RPC method so app-side error banners can be exercised. */
   failMethod: string | null;
   failMessage: string;
+  /** Per-subagent history the fake host answers for a child-view read. */
+  subagentHistories: Record<string, SubagentHistoryResult>;
+  subagentHistory: ReturnType<typeof vi.fn>;
   http: {
     health: ReturnType<typeof vi.fn>;
     listProjects: ReturnType<typeof vi.fn>;
@@ -405,6 +429,7 @@ type FakeClient = {
     listAttachments: ReturnType<typeof vi.fn>;
     uploadAttachment: ReturnType<typeof vi.fn>;
     getAttachment: ReturnType<typeof vi.fn>;
+    getWorkspaceFile: ReturnType<typeof vi.fn>;
     getBlob: ReturnType<typeof vi.fn>;
     pair: ReturnType<typeof vi.fn>;
   };
@@ -419,12 +444,30 @@ function createFakeClient(): FakeClient {
     failMessage: "RPC command failed",
   };
   let seq = 10;
+  const subagentHistories: Record<string, SubagentHistoryResult> = {};
+  const historyFor = (
+    threadId: string,
+    subagentId: string,
+  ): SubagentHistoryResult =>
+    subagentHistories[subagentId] ?? {
+      run: subagentRun({ subagent_id: subagentId, thread_id: threadId }),
+      items: [],
+    };
+  const subagentHistory = vi.fn(async (threadId: string, subagentId: string) =>
+    historyFor(threadId, subagentId),
+  );
 
   const submit = vi.fn(async (command: unknown) => {
     const record = asRecord(command);
     const method = String(record?.method ?? "");
     if (config.failMethod === method) {
       throw new Error(config.failMessage);
+    }
+    if (method === "subagent_history") {
+      return historyFor(
+        String(record?.thread_id ?? "thread-1"),
+        String(record?.subagent_id ?? ""),
+      );
     }
     if (method === "thread_create") {
       const created = thread({
@@ -456,18 +499,41 @@ function createFakeClient(): FakeClient {
       });
     }
     if (method === "approval_respond") {
+      // The host commits the decision the client sent, so a denial must not
+      // surface as an approval in the workbench.
+      const decision = asRecord(record?.decision) ?? {};
+      const requested = String(decision.outcome ?? "approved");
+      const outcome: ApprovalOutcome =
+        requested === "denied" ||
+        requested === "answered" ||
+        requested === "cancelled"
+          ? requested
+          : "approved";
+      const threadId = String(record?.thread_id ?? "thread-1");
+      const approvalId = String(record?.approval_id ?? "approval-1");
+      const existing = (
+        store.getState().hosts[HOST_ID]?.approvalsByThread[threadId] ?? []
+      ).find((item) => item.approval_id === approvalId);
       store.applyEvent(HOST_ID, {
         seq: seq++,
         stream_id: HOST_ID,
         event: {
           type: "approval_resolved",
           approval: approval({
-            status: "approved",
+            ...existing,
+            approval_id: approvalId,
+            thread_id: threadId,
+            status: outcome,
             decision: {
-              outcome: "approved",
+              outcome,
               modified_input: null,
-              answer: null,
+              answer:
+                typeof decision.answer === "string" ? decision.answer : null,
+              answers: Array.isArray(decision.answers)
+                ? (decision.answers as string[])
+                : null,
             },
+            resolved_at: 2,
           }),
         },
       });
@@ -497,6 +563,8 @@ function createFakeClient(): FakeClient {
     hostId: HOST_ID,
     store,
     submit,
+    subagentHistories,
+    subagentHistory,
     subscribeThread: vi.fn(async () => undefined),
     reconnect: vi.fn(async () => undefined),
     get failMethod() {
@@ -583,6 +651,10 @@ function createFakeClient(): FakeClient {
           }) as AttachmentInfo,
       ),
       getAttachment: vi.fn(async () => new Blob(["attachment body"])),
+      getWorkspaceFile: vi.fn(
+        async (_workspaceId: string, _path: string) =>
+          new Blob(["default preview"], { type: "text/plain; charset=utf-8" }),
+      ),
       getBlob: vi.fn(async () => new Blob(["spilled blob content here"])),
       pair: vi.fn(async () => ({
         token: "super-secret-token",
@@ -601,6 +673,8 @@ function seedThread(
     queued?: Turn[];
     approvals?: Approval[];
     hot?: TurnHotSnapshot | null;
+    attachments?: AttachmentInfo[];
+    subagents?: SubagentSummary[];
   } = {},
 ): Thread {
   const seeded = thread(overrides);
@@ -610,9 +684,10 @@ function seedThread(
     queued_turns: extra.queued ?? [],
     approvals: extra.approvals ?? [],
     action_approvals: [],
-    attachments: [],
+    attachments: extra.attachments ?? [],
     committed_seq: 1,
     hot: extra.hot ?? null,
+    subagents: extra.subagents ?? [],
   });
   return seeded;
 }
@@ -665,6 +740,76 @@ function persistedTurn(overrides: Partial<Turn> = {}): Turn {
   };
 }
 
+function subagentCapabilities(
+  overrides: Partial<SubagentCapabilities> = {},
+): SubagentCapabilities {
+  return {
+    native_child_events: true,
+    steer: false,
+    cancel: false,
+    child_approval: false,
+    session_fork: false,
+    ...overrides,
+  };
+}
+
+function subagentRun(overrides: Partial<SubagentRun> = {}): SubagentRun {
+  return {
+    subagent_id: "sa-1",
+    thread_id: "thread-1",
+    parent_turn_id: "turn-1",
+    parent_tool_call_id: "tool-1",
+    provider: "codex",
+    model: "codex-model-1",
+    title: "Auth audit",
+    prompt: "audit the auth module",
+    status: "running",
+    progress: "Reading the auth module",
+    result_preview: null,
+    error_code: null,
+    started_at: 1_000,
+    finished_at: null,
+    capabilities: subagentCapabilities(),
+    item_count: 0,
+    last_sequence: 0,
+    ...overrides,
+  };
+}
+
+function subagentSummary(
+  overrides: Partial<SubagentSummary> = {},
+): SubagentSummary {
+  const summary: SubagentSummary & { prompt?: string } = {
+    ...subagentRun(overrides),
+  };
+  delete summary.prompt;
+  return summary;
+}
+
+function subagentItem(
+  sequence: number,
+  overrides: Partial<SubagentItem> = {},
+): SubagentItem {
+  return {
+    item_id: `item-${sequence}`,
+    ordinal: sequence,
+    sequence,
+    kind: "message",
+    text: `Child item ${String(sequence).padStart(3, "0")}`,
+    text_truncated: false,
+    blob_sha256: null,
+    created_at: 1_000 + sequence,
+    ...overrides,
+  };
+}
+
+function subagentHistoryResult(
+  run: SubagentRun,
+  items: SubagentItem[],
+): SubagentHistoryResult {
+  return { run, items };
+}
+
 function hotSnapshot(
   overrides: Partial<TurnHotSnapshot> = {},
 ): TurnHotSnapshot {
@@ -699,6 +844,7 @@ function snapshotFor(
     attachments: [],
     committed_seq: extra.committedSeq ?? 2,
     hot: extra.hot ?? null,
+    subagents: [],
   };
 }
 
@@ -838,6 +984,116 @@ describe("relative activity labels", () => {
     );
   });
 });
+
+/** Nearest element that contains every given node, such as one question panel. */
+function enclosingElement(nodes: Array<Element | null>): HTMLElement {
+  let candidate = nodes[0] as HTMLElement | null;
+  while (candidate) {
+    const current: HTMLElement = candidate;
+    if (nodes.every((node) => node !== null && current.contains(node))) {
+      return current;
+    }
+    candidate = current.parentElement;
+  }
+  throw new Error("no element contains the requested nodes");
+}
+
+/** The pending tool approval surface, located by its heading. */
+function approvalCard(): HTMLElement {
+  const heading = screen.getByRole("heading", { name: /approval/i });
+  const card = heading.parentElement?.parentElement;
+  if (!card) {
+    throw new Error("approval card container is missing");
+  }
+  return card as HTMLElement;
+}
+
+/** Visible "N of 2" progress for a two-field question panel. */
+const FIELD_PROGRESS = /\d+\s*(?:of|\/)\s*2/i;
+
+/** Text of the first visible field progress, when the panel is mounted. */
+function fieldProgressText(): string | null {
+  return screen.queryAllByText(FIELD_PROGRESS)[0]?.textContent ?? null;
+}
+
+/**
+ * Selects one offered option with the keyboard only. The panel may render its
+ * choices as buttons or radio inputs, so the helper activates whichever control
+ * is actually present and verifies the field progress advanced.
+ */
+async function selectOptionWithKeyboard(
+  user: ReturnType<typeof userEvent.setup>,
+  container: HTMLElement,
+  label: string,
+  progressBefore: string,
+): Promise<void> {
+  const radio = within(container).queryByRole("radio", { name: label });
+  const target =
+    radio ??
+    within(container)
+      .getByText(label)
+      .closest<HTMLElement>("button,[role='option'],[role='radio'],label") ??
+    within(container).getByText(label);
+  target.focus();
+  await user.keyboard("{ }");
+  if (fieldProgressText() === progressBefore) {
+    target.focus();
+    await user.keyboard("{Enter}");
+  }
+}
+
+/** A two-field structured question: one choice field and one free-text field. */
+function twoFieldQuestionApproval(): Approval {
+  return approval({
+    kind: "user_input_question",
+    request: {
+      tool_name: null,
+      command: null,
+      payload: {
+        questions: [
+          {
+            id: "env",
+            text: "Which environment should deploy?",
+            required: true,
+            options: [{ id: "prod", label: "Production", value: "prod" }, "QA"],
+          },
+          {
+            id: "why",
+            text: "Explain the rollout rationale",
+            required: true,
+          },
+        ],
+      },
+    },
+  });
+}
+
+/** The resolved history activity the host commits with an answered question. */
+function questionHistoryActivity(): Activity {
+  return {
+    activity_id: "act-question",
+    thread_id: "thread-1",
+    turn_id: "turn-1",
+    kind: "user_question",
+    summary: "Answered 2 questions",
+    payload: {
+      questions: [
+        {
+          id: "env",
+          text: "Which environment should deploy?",
+          answer: "prod",
+        },
+        {
+          id: "why",
+          text: "Explain the rollout rationale",
+          answer: "because it is safe",
+        },
+      ],
+      answers: ["prod", "because it is safe"],
+    },
+    created_at: 4,
+  };
+}
 
 describe("Braid workbench app flow", () => {
   beforeEach(() => {
@@ -1984,6 +2240,7 @@ describe("Braid workbench app flow", () => {
   });
 
   it("timeline separates user assistant and tool activity in one turn", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(
@@ -2026,6 +2283,12 @@ describe("Braid workbench app flow", () => {
     expect(
       within(assistant[0] as HTMLElement).queryByText("please refactor"),
     ).not.toBeInTheDocument();
+    // Tool evidence is collapsed behind a work-log summary by default; expand
+    // it before asserting the individual tool preview is visible.
+    const summary = within(root).getByRole("button", {
+      name: /work log|work summary|tool activity|tool calls|tools|activities/i,
+    });
+    await user.click(summary);
     expect(within(root).getByText("ran a command")).toBeInTheDocument();
     const actions = root.querySelector("[data-turn-actions]");
     expect(actions).not.toBeNull();
@@ -2235,9 +2498,264 @@ describe("Braid workbench app flow", () => {
         decision: expect.objectContaining({ outcome: "approved" }),
       }),
     );
-    await waitFor(() =>
-      expect(screen.queryByText("rm -rf /tmp/demo")).not.toBeInTheDocument(),
+    await waitFor(() => expect(document.body.textContent).toMatch(/approved/i));
+  });
+
+  it("AC-018 tool approval shows full evidence and round-trips a denial", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { status: "waiting_approval" },
+      {
+        turns: [turn({ status: "completed", finished_at: 2 })],
+        approvals: [
+          approval({
+            request: {
+              tool_name: "shell",
+              command: "rm -rf /tmp/demo\nmkdir -p /tmp/archive",
+              payload: {
+                reason: "The agent needs to rebuild the scratch workspace",
+                argv: ["rm", "-rf", "/tmp/demo"],
+              },
+            },
+          }),
+        ],
+      },
     );
+
+    renderApp(client);
+
+    const card = await waitFor(() => approvalCard());
+    // The reader must see the whole request before deciding: the tool, every
+    // command line, the payload reason and the pending status.
+    expect(card.textContent).toContain("shell");
+    expect(card.textContent).toContain("rm -rf /tmp/demo");
+    expect(card.textContent).toContain("mkdir -p /tmp/archive");
+    expect(card.textContent).toContain(
+      "The agent needs to rebuild the scratch workspace",
+    );
+    expect(card.textContent).toMatch(/pending/i);
+
+    await user.click(within(card).getByRole("button", { name: /deny/i }));
+    await waitFor(() =>
+      expect(dispatched(client, "approval_respond")).toHaveLength(1),
+    );
+    expect(dispatched(client, "approval_respond")[0]).toEqual(
+      expect.objectContaining({
+        approval_id: "approval-1",
+        decision: expect.objectContaining({ outcome: "denied" }),
+      }),
+    );
+    await waitFor(() => expect(document.body.textContent).toMatch(/denied/i));
+  });
+
+  it("AC-018 rejected approval RPC keeps the card pending with an error", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.failMethod = "approval_respond";
+    client.failMessage = "Approval channel unavailable";
+    seedThread(
+      client,
+      { status: "waiting_approval" },
+      { approvals: [approval()] },
+    );
+
+    renderApp(client);
+
+    const card = await waitFor(() => approvalCard());
+    await user.click(within(card).getByRole("button", { name: /deny/i }));
+    await screen.findByText("Approval channel unavailable");
+
+    // A rejected decision must keep the request actionable and must never show
+    // a resolved or successful state as if the host had accepted it.
+    const stillPending = await waitFor(() => approvalCard());
+    expect(stillPending.textContent).toMatch(/pending/i);
+    expect(
+      within(stillPending).getByRole("button", { name: /deny/i }),
+    ).toBeEnabled();
+    expect(document.body.textContent).not.toMatch(/\bapproved\b/i);
+    expect(document.body.textContent).not.toMatch(/\bsuccess/i);
+  });
+
+  it("AC-019 multi-question panel blocks blanks and submits ordered answers", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { status: "waiting_approval" },
+      {
+        turns: [turn({ status: "completed", finished_at: 2 })],
+        approvals: [twoFieldQuestionApproval()],
+      },
+    );
+
+    renderApp(client);
+
+    const first = await screen.findByText("Which environment should deploy?");
+    const second = screen.getByText("Explain the rollout rationale");
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    // A pending question belongs in the sticky panel above the composer, not
+    // in the inline timeline, and it must appear exactly once.
+    expect(timeline.textContent).not.toContain(
+      "Which environment should deploy?",
+    );
+    expect(timeline.textContent).not.toContain("Explain the rollout rationale");
+    expect(
+      screen.getAllByText("Which environment should deploy?"),
+    ).toHaveLength(1);
+
+    const progress = screen.getAllByText(FIELD_PROGRESS)[0] as HTMLElement;
+    const progressBefore = progress.textContent ?? "";
+    const panel = enclosingElement([progress, first, second]);
+    expect(panel.textContent).toContain("Production");
+    expect(panel.textContent).toContain("QA");
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    expect(
+      panel.compareDocumentPosition(composer) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const freeText = within(panel)
+      .getAllByRole("textbox")
+      .at(-1) as HTMLElement;
+    // The second required field counts as blank when it only holds whitespace.
+    await user.type(freeText, "   ");
+    await user.click(
+      within(panel).getByRole("button", { name: /submit|answer|send/i }),
+    );
+    expect(dispatched(client, "approval_respond")).toHaveLength(0);
+
+    await selectOptionWithKeyboard(user, panel, "Production", progressBefore);
+    await waitFor(() => expect(fieldProgressText()).not.toBe(progressBefore));
+    // Answering the first field must not resolve the question before the
+    // second required answer exists.
+    expect(dispatched(client, "approval_respond")).toHaveLength(0);
+
+    const rationale = within(panel)
+      .getAllByRole("textbox")
+      .at(-1) as HTMLElement;
+    await user.clear(rationale);
+    await user.type(rationale, "because it is safe  ");
+    await user.click(
+      within(panel).getByRole("button", { name: /submit|answer|send/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "approval_respond")).toHaveLength(1),
+    );
+    expect(dispatched(client, "approval_respond")[0]).toEqual(
+      expect.objectContaining({
+        approval_id: "approval-1",
+        decision: expect.objectContaining({
+          outcome: "answered",
+          answers: ["prod", "because it is safe"],
+        }),
+      }),
+    );
+  });
+
+  it("AC-020 answered questions leave one compact, expandable history row", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      {},
+      {
+        turns: [
+          turn({
+            status: "completed",
+            assistant_message: "deployed",
+            finished_at: 2,
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    await screen.findByText("hello");
+    act(() => {
+      client.emit({
+        seq: 40,
+        stream_id: "thread:thread-1",
+        event: { type: "activity", activity: questionHistoryActivity() },
+      });
+    });
+
+    const summary = await screen.findByText("Answered 2 questions");
+    expect(screen.getAllByText("Answered 2 questions")).toHaveLength(1);
+    expect(document.body.textContent).toMatch(
+      /2\s*(?:answers?|answered|of\s*2)/i,
+    );
+    // Compact: the per-question detail stays collapsed until the reader opens it.
+    expect(screen.queryByText("Which environment should deploy?")).toBeNull();
+    expect(screen.queryByText("because it is safe")).toBeNull();
+
+    fireEvent.click(summary);
+    expect(
+      await screen.findByText("Which environment should deploy?"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Explain the rollout rationale"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("prod")).toBeInTheDocument();
+    expect(screen.getByText("because it is safe")).toBeInTheDocument();
+    // Only submitted answers are shown; an unresolved draft never survives.
+    expect(document.body.textContent).not.toContain("draft");
+  });
+
+  it("AC-020 external resolution closes the panel and adds one history row", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const pending = twoFieldQuestionApproval();
+    seedThread(
+      client,
+      { status: "waiting_approval" },
+      {
+        turns: [turn({ status: "completed", finished_at: 2 })],
+        approvals: [pending],
+      },
+    );
+
+    renderApp(client);
+    await screen.findByText("Which environment should deploy?");
+    expect(fieldProgressText()).not.toBeNull();
+
+    act(() => {
+      client.emit({
+        seq: 50,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "approval_resolved",
+          approval: {
+            ...pending,
+            status: "answered",
+            decision: {
+              outcome: "answered",
+              modified_input: null,
+              answer: null,
+              answers: ["prod", "because it is safe"],
+            },
+            resolved_at: 4,
+          },
+        },
+      });
+      client.emit({
+        seq: 51,
+        stream_id: "thread:thread-1",
+        event: { type: "activity", activity: questionHistoryActivity() },
+      });
+    });
+
+    await waitFor(() => expect(fieldProgressText()).toBeNull());
+    expect(screen.getAllByText("Answered 2 questions")).toHaveLength(1);
+    // The panel's draft was never submitted: another client resolved it first.
+    expect(dispatched(client, "approval_respond")).toHaveLength(0);
   });
 
   it("queue_held_and_interrupted_and_auth_alerts_render", async () => {
@@ -2470,6 +2988,16 @@ describe("Braid workbench app flow", () => {
       "Chose the reversible design after comparing two options.",
     );
     expect(reasoning.closest("details")).not.toBeNull();
+    // The work log is collapsed by default; expand it before the persisted
+    // tool preview becomes visible.
+    const historyRoot = document.querySelector(
+      '[data-turn-id="turn-history"]',
+    ) as HTMLElement | null;
+    expect(historyRoot).not.toBeNull();
+    const summary = within(historyRoot as HTMLElement).getByRole("button", {
+      name: /work log|work summary|tool activity|tool calls|tools|activities/i,
+    });
+    await user.click(summary);
     expect(screen.getByText("first lines of the file")).toBeInTheDocument();
 
     for (const button of screen
@@ -6106,4 +6634,3072 @@ describe("browser app update boundary", () => {
       await screen.findByRole("region", { name: "Usage" }),
     ).toBeInTheDocument();
   });
+});
+
+describe("session detail work log and tool evidence", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  type User = ReturnType<typeof userEvent.setup>;
+
+  function evidenceTool(
+    seed: Partial<ToolCallProgress> &
+      Pick<ToolCallProgress, "tool_call_id" | "name" | "category">,
+  ): ToolCallProgress {
+    return {
+      status: "completed",
+      output_preview: null,
+      blob_sha256: null,
+      ...seed,
+    };
+  }
+
+  const WORK_LOG_NAME =
+    /work log|work summary|tool activity|tool calls|\btools?\b|activities|entries|\bsteps?\b|expand work/i;
+
+  function turnRoot(turnId: string): HTMLElement {
+    const root = document.querySelector(
+      `[data-turn-id="${turnId}"]`,
+    ) as HTMLElement | null;
+    expect(root, `turn row ${turnId}`).not.toBeNull();
+    return root as HTMLElement;
+  }
+
+  function workLogSummary(root: HTMLElement): HTMLElement | null {
+    return (
+      within(root).queryByRole("button", { name: WORK_LOG_NAME }) ??
+      (root.querySelector("[data-work-log-summary]") as HTMLElement | null)
+    );
+  }
+
+  async function openWorkLog(user: User, turnId: string): Promise<HTMLElement> {
+    const root = turnRoot(turnId);
+    const summary = workLogSummary(root);
+    expect(summary, `collapsed work log summary for ${turnId}`).not.toBeNull();
+    await user.click(summary as HTMLElement);
+    return root;
+  }
+
+  /** The nearest button that toggles one entry, or a nearby expand control. */
+  function expandControlFor(title: string): HTMLElement | null {
+    const label = screen.queryByText(title);
+    if (!label) return null;
+    let node: HTMLElement | null = label as HTMLElement;
+    while (node && node !== document.body) {
+      if (node.tagName === "BUTTON") return node;
+      node = node.parentElement;
+    }
+    node = label as HTMLElement;
+    while (node && node !== document.body) {
+      const button = within(node).queryByRole("button", {
+        name: /expand|details|show|view/i,
+      });
+      if (button) return button;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  async function expandEntry(user: User, title: string): Promise<void> {
+    const control = expandControlFor(title);
+    expect(control, `expand control for ${title}`).not.toBeNull();
+    await user.click(control as HTMLElement);
+  }
+
+  function precedes(a: HTMLElement, b: HTMLElement): boolean {
+    return (
+      (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    );
+  }
+
+  function entryText(label: string): string {
+    const element = screen.queryByText(label);
+    if (!element) return "";
+    const row = element.closest(
+      "[data-tool-call-id], li",
+    ) as HTMLElement | null;
+    return ((row ?? element.parentElement)?.textContent ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+  }
+
+  function mentions(text: string, count: number, category: RegExp): boolean {
+    const word: Record<number, string> = { 1: "one", 2: "two" };
+    const number = `(?:\\b${count}\\b|\\b${word[count] ?? count}\\b)`;
+    const countFirst = new RegExp(
+      `${number}[^\\d]{0,40}(?:${category.source})`,
+      "i",
+    );
+    const categoryFirst = new RegExp(
+      `(?:${category.source})[^\\d]{0,40}${number}`,
+      "i",
+    );
+    return countFirst.test(text) || categoryFirst.test(text);
+  }
+
+  function hasDuration(text: string): boolean {
+    return (
+      /\b\d+(?:\.\d+)?\s*(?:ms|s\b|sec\b|secs\b|seconds?\b|m\b|min\b|mins\b|minutes?\b|h\b|hours?\b)/i.test(
+        text,
+      ) || /\b\d+:\d{2}(?::\d{2})?\b/.test(text)
+    );
+  }
+
+  function boundedCodeElement(text: string): HTMLElement | null {
+    const label = screen.queryByText(text);
+    if (!label) return null;
+    let node: HTMLElement | null = label as HTMLElement;
+    let monospace = false;
+    let bounded = false;
+    while (node && node !== document.body) {
+      const className = String(node.className ?? "");
+      if (className.includes("font-mono")) monospace = true;
+      if (
+        /overflow-(auto|x-auto|hidden)|max-w-|max-h-|truncate|break-all/.test(
+          className,
+        )
+      ) {
+        bounded = true;
+      }
+      node = node.parentElement;
+    }
+    return monospace && bounded ? (label as HTMLElement) : null;
+  }
+
+  function copyButtonNear(text: string): HTMLElement | null {
+    const label = screen.queryByText(text);
+    if (!label) return null;
+    let node: HTMLElement | null = label as HTMLElement;
+    while (node && node !== document.body) {
+      const button = within(node).queryByRole("button", { name: /^copy\b/i });
+      if (button) return button;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function seedCompletedTurn(
+    tools: ToolCallProgress[],
+    overrides: Partial<Turn> = {},
+  ): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Session detail" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-detail",
+            user_message: { text: "do the work", attachments: [] },
+            assistant_message: "done",
+            tool_calls: tools,
+            ...overrides,
+          }),
+        ],
+      },
+    );
+    renderApp(client);
+    return client;
+  }
+
+  it("AC-005 collapses the work log and expands entries chronologically and independently", async () => {
+    const user = userEvent.setup();
+    seedCompletedTurn([
+      evidenceTool({
+        tool_call_id: "read-1",
+        name: "read_file",
+        category: "file_read",
+        title: "Read auth module",
+        input: "src/auth.ts",
+        started_at: 1000,
+        finished_at: 1100,
+      }),
+      evidenceTool({
+        tool_call_id: "read-2",
+        name: "read_file",
+        category: "file_read",
+        title: "Read config module",
+        input: "src/config.ts",
+        started_at: 2000,
+        finished_at: 2100,
+      }),
+      evidenceTool({
+        tool_call_id: "edit-1",
+        name: "apply_patch",
+        category: "file_change",
+        title: "Edit auth module",
+        started_at: 3000,
+        finished_at: 3200,
+      }),
+      evidenceTool({
+        tool_call_id: "cmd-1",
+        name: "shell",
+        category: "command",
+        title: "Run test suite",
+        input: "cargo test",
+        started_at: 4000,
+        finished_at: 9000,
+      }),
+      evidenceTool({
+        tool_call_id: "web-1",
+        name: "web_search",
+        category: "web_search",
+        title: "Search the web",
+        input: "rust ownership",
+        started_at: 10000,
+        finished_at: 10500,
+        metadata: {
+          files: [],
+          todos: [],
+          web: {
+            query: "rust ownership",
+            results: [
+              {
+                title: "Ownership chapter",
+                url: "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+                snippet: "ownership-snippet-only",
+              },
+            ],
+          },
+        },
+      }),
+    ]);
+
+    const root = turnRoot("turn-detail");
+    const summaries = within(root).getAllByRole("button", {
+      name: WORK_LOG_NAME,
+    });
+    expect(summaries, "exactly one work-log summary").toHaveLength(1);
+    const summaryText = summaries[0]!.textContent ?? "";
+    expect(mentions(summaryText, 2, /read/i), "two reads").toBe(true);
+    expect(mentions(summaryText, 1, /(change|edit)/i), "one edit").toBe(true);
+    expect(mentions(summaryText, 1, /(command|shell)/i), "one command").toBe(
+      true,
+    );
+    expect(mentions(summaryText, 1, /web/i), "one web search").toBe(true);
+    expect(hasDuration(summaryText), "elapsed duration").toBe(true);
+
+    const titles = [
+      "Read auth module",
+      "Read config module",
+      "Edit auth module",
+      "Run test suite",
+      "Search the web",
+    ];
+    for (const hidden of titles) {
+      expect(
+        screen.queryByText(hidden),
+        `${hidden} hidden while collapsed`,
+      ).not.toBeInTheDocument();
+    }
+
+    await user.click(summaries[0]!);
+
+    const nodes = titles.map((title) => {
+      const node = screen.queryByText(title);
+      expect(node, `${title} entry after expanding work log`).not.toBeNull();
+      return node as HTMLElement;
+    });
+    for (let index = 1; index < nodes.length; index += 1) {
+      expect(
+        precedes(nodes[index - 1]!, nodes[index]!),
+        `${titles[index - 1]} precedes ${titles[index]} by started_at`,
+      ).toBe(true);
+    }
+
+    await expandEntry(user, "Run test suite");
+    expect(await screen.findByText("cargo test")).toBeInTheDocument();
+    expect(
+      screen.queryByText("ownership-snippet-only"),
+      "another entry stays collapsed",
+    ).not.toBeInTheDocument();
+    await expandEntry(user, "Search the web");
+    expect(
+      await screen.findByText("ownership-snippet-only"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("cargo test")).toBeInTheDocument();
+  });
+
+  it("AC-006 shows command text, output, exit 1 in bounded monospace with a copy action", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      seedCompletedTurn([
+        evidenceTool({
+          tool_call_id: "cmd-evidence",
+          name: "shell",
+          category: "command",
+          title: "Run cargo test",
+          input: "cargo test",
+          input_truncated: false,
+          status: "failed",
+          output_preview: "1 test failed in main.rs",
+          exit_code: 1,
+          started_at: 1000,
+          finished_at: 9000,
+        }),
+      ]);
+      await openWorkLog(user, "turn-detail");
+      await expandEntry(user, "Run cargo test");
+
+      expect(await screen.findByText("cargo test")).toBeInTheDocument();
+      expect(screen.getByText("1 test failed in main.rs")).toBeInTheDocument();
+      expect(screen.getByText(/exit\s*1/i)).toBeInTheDocument();
+      expect(
+        boundedCodeElement("cargo test"),
+        "command in bounded monospace area",
+      ).not.toBeNull();
+      expect(
+        boundedCodeElement("1 test failed in main.rs"),
+        "output in bounded monospace area",
+      ).not.toBeNull();
+
+      const copy = copyButtonNear("cargo test");
+      expect(copy, "copy command action").not.toBeNull();
+      await user.click(copy as HTMLElement);
+      expect(writeText).toHaveBeenCalledWith("cargo test");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("AC-008 remaining categories expose their dedicated evidence", async () => {
+    const user = userEvent.setup();
+    seedCompletedTurn([
+      evidenceTool({
+        tool_call_id: "read-evidence",
+        name: "read_file",
+        category: "file_read",
+        title: "Read auth source",
+        input: "src/lib/auth.ts",
+        output_preview: "export function signIn() { return true; }",
+        metadata: { files: [{ path: "src/lib/auth.ts" }], todos: [] },
+      }),
+      evidenceTool({
+        tool_call_id: "search-evidence",
+        name: "grep",
+        category: "file_search",
+        title: "Find TODOs",
+        input: "TODO",
+        metadata: {
+          files: [],
+          todos: [],
+          search: { pattern: "TODO", matches: ["src/a.ts:12", "src/b.ts:30"] },
+        },
+      }),
+      evidenceTool({
+        tool_call_id: "web-search-evidence",
+        name: "web_search",
+        category: "web_search",
+        title: "Web query",
+        input: "rust ownership",
+        metadata: {
+          files: [],
+          todos: [],
+          web: {
+            query: "rust ownership",
+            results: [
+              {
+                title: "Ownership chapter",
+                url: "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+                snippet: "ownership-snippet-only",
+              },
+            ],
+          },
+        },
+      }),
+      evidenceTool({
+        tool_call_id: "web-fetch-evidence",
+        name: "web_fetch",
+        category: "web_fetch",
+        title: "Fetch docs",
+        metadata: {
+          files: [],
+          todos: [],
+          web: {
+            url: "https://example.com/docs",
+            results: [],
+            content: "Fetched document body",
+          },
+        },
+      }),
+      evidenceTool({
+        tool_call_id: "todo-evidence",
+        name: "update_plan",
+        category: "todo_list",
+        title: "Plan steps",
+        metadata: {
+          files: [],
+          todos: [
+            { text: "Write tests", status: "completed" },
+            { text: "Refactor parser", status: "in_progress" },
+            { text: "Ship release", status: "pending" },
+          ],
+        },
+      }),
+      evidenceTool({
+        tool_call_id: "dynamic-evidence",
+        name: "mcp__custom_tool",
+        category: "dynamic",
+        title: "Dynamic tool",
+        input: '{"query":"x","limit":5}',
+      }),
+      evidenceTool({
+        tool_call_id: "skill-evidence",
+        name: "Skill",
+        category: "skill",
+        title: "Run review skill",
+        metadata: {
+          files: [],
+          todos: [],
+          skill: { name: "review-skill", arguments: '{"scope":"auth"}' },
+        },
+      }),
+    ]);
+    await openWorkLog(user, "turn-detail");
+
+    await expandEntry(user, "Read auth source");
+    expect(await screen.findByText("src/lib/auth.ts")).toBeInTheDocument();
+    expect(screen.getByText(/export function signIn\(\)/)).toBeInTheDocument();
+
+    await expandEntry(user, "Find TODOs");
+    expect(await screen.findByText("src/a.ts:12")).toBeInTheDocument();
+    expect(screen.getByText("src/b.ts:30")).toBeInTheDocument();
+
+    await expandEntry(user, "Web query");
+    expect(await screen.findByText("rust ownership")).toBeInTheDocument();
+    const resultLink = await screen.findByRole("link", {
+      name: /Ownership chapter/i,
+    });
+    expect(resultLink).toHaveAttribute(
+      "href",
+      "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    );
+    expect(resultLink.getAttribute("rel") ?? "").toMatch(/noopener/);
+
+    await expandEntry(user, "Fetch docs");
+    expect(
+      await screen.findByText("Fetched document body"),
+    ).toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole("link")
+        .some(
+          (link) => link.getAttribute("href") === "https://example.com/docs",
+        ),
+    ).toBe(true);
+
+    await expandEntry(user, "Plan steps");
+    for (const text of ["Write tests", "Refactor parser", "Ship release"]) {
+      expect(await screen.findByText(text)).toBeInTheDocument();
+    }
+    const planText = entryText("Plan steps");
+    expect(planText).toMatch(/completed|done/i);
+    expect(planText).toMatch(/in.progress|active|running/i);
+    expect(planText).toMatch(/pending/i);
+
+    await expandEntry(user, "Dynamic tool");
+    expect(await screen.findByText("mcp__custom_tool")).toBeInTheDocument();
+    const dynamicText = entryText("Dynamic tool").replace(/\s+/g, " ");
+    expect(dynamicText).toMatch(/"query"\s*:\s*"x"/);
+    expect(dynamicText).toMatch(/"limit"\s*:\s*5/);
+
+    await expandEntry(user, "Run review skill");
+    const skillText = entryText("Run review skill").replace(/\s+/g, " ");
+    expect(skillText).toMatch(/skill/i);
+    expect(skillText).toContain("review-skill");
+    expect(skillText).toMatch(/"scope"\s*:\s*"auth"/);
+  });
+
+  it("AC-008 a missing optional field renders a neutral label rather than a broken panel", async () => {
+    const user = userEvent.setup();
+    seedCompletedTurn([
+      evidenceTool({
+        tool_call_id: "fetch-empty",
+        name: "web_fetch",
+        category: "web_fetch",
+        title: "Fetch without content",
+        metadata: {
+          files: [],
+          todos: [],
+          web: { url: "https://example.com/empty", results: [] },
+        },
+      }),
+    ]);
+    await openWorkLog(user, "turn-detail");
+    await expandEntry(user, "Fetch without content");
+    expect(
+      await screen.findByText("https://example.com/empty"),
+    ).toBeInTheDocument();
+    const panel = entryText("Fetch without content");
+    expect(panel).toMatch(
+      /not provided|no content|unavailable|not available|none|unknown|empty/i,
+    );
+    expect(panel).not.toMatch(/undefined|\[object Object\]|NaN/);
+  });
+
+  function fileLightbox(): HTMLElement | null {
+    return (document.querySelector('[role="dialog"]') ??
+      document.querySelector("[data-testid*=lightbox]") ??
+      document.querySelector("[data-testid*=Lightbox]") ??
+      document.querySelector("dialog")) as HTMLElement | null;
+  }
+
+  function seedFileReadTurn(
+    client: FakeClient,
+    turnId: string,
+    title: string,
+    path: string,
+  ): void {
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "File preview" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: turnId,
+            tool_calls: [
+              evidenceTool({
+                tool_call_id: `read-${turnId}`,
+                name: "read_file",
+                category: "file_read",
+                title,
+                input: path,
+                metadata: { files: [{ path }], todos: [] },
+              }),
+            ],
+          }),
+        ],
+      },
+    );
+  }
+
+  it("AC-009 PNG file read renders a bounded thumbnail that opens and dismisses the lightbox", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.http.getWorkspaceFile.mockResolvedValue(
+      new Blob(["png-bytes"], { type: "image/png" }),
+    );
+    const path = "docs/shot.png";
+    seedFileReadTurn(client, "turn-image", "Read screenshot", path);
+    renderApp(client);
+    await openWorkLog(user, "turn-image");
+    await expandEntry(user, "Read screenshot");
+
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith("ws-1", path),
+    );
+    const root = turnRoot("turn-image");
+    const thumbnail = await within(root).findByRole("img", {
+      name: /shot\.png/i,
+    });
+    expect(
+      thumbnail.getAttribute("alt") ?? "",
+      "thumbnail names the workspace file",
+    ).toContain("shot.png");
+    expect(
+      String(thumbnail.className),
+      "thumbnail carries a sizing class",
+    ).toMatch(/max-|w-|h-|size-|object-/i);
+
+    fireEvent.click(thumbnail);
+    const lightbox = fileLightbox();
+    expect(lightbox, "thumbnail opens the accessible lightbox").not.toBeNull();
+    expect(
+      within(lightbox as HTMLElement).getByRole("img"),
+      "lightbox shows the fetched image",
+    ).toBeInTheDocument();
+    await user.click(
+      within(lightbox as HTMLElement).getByRole("button", { name: /close/i }),
+    );
+    expect(fileLightbox(), "close action dismisses the lightbox").toBeNull();
+
+    fireEvent.click(thumbnail);
+    expect(fileLightbox()).not.toBeNull();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(fileLightbox(), "Escape dismisses the lightbox").toBeNull();
+  });
+
+  it("AC-009 UTF-8 text file is fetched on demand and rendered as selectable monospace", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const body = "export const answer = 42;\n// selectable text\n";
+    client.http.getWorkspaceFile.mockResolvedValue(
+      new Blob([body], { type: "text/plain; charset=utf-8" }),
+    );
+    const path = "src/answer.ts";
+    seedFileReadTurn(client, "turn-text", "Read answer source", path);
+    renderApp(client);
+    await openWorkLog(user, "turn-text");
+    await expandEntry(user, "Read answer source");
+
+    // On-demand fetch is satisfied either by an explicit load/preview action or
+    // by an automatic fetch when the expanded entry mounts its file view.
+    const root = turnRoot("turn-text");
+    const load = within(root).queryByRole("button", {
+      name: /load|preview|show file|fetch|open file/i,
+    });
+    if (load) await user.click(load);
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith("ws-1", path),
+    );
+
+    const content = await within(root).findByText(/answer = 42/);
+    expect(
+      content,
+      "fetched UTF-8 bytes are rendered as text",
+    ).toBeInTheDocument();
+    let node: HTMLElement | null = content as HTMLElement;
+    let monospace = false;
+    let bounded = false;
+    while (node && node !== document.body) {
+      const className = String(node.className ?? "");
+      if (className.includes("font-mono") || node.tagName === "PRE")
+        monospace = true;
+      if (
+        /overflow-(auto|x-auto|hidden)|max-w-|max-h-|truncate|break-all/.test(
+          className,
+        )
+      ) {
+        bounded = true;
+      }
+      node = node.parentElement;
+    }
+    expect(monospace, "text is selectable monospace content").toBe(true);
+    expect(bounded, "text stays bounded so it cannot widen the pane").toBe(
+      true,
+    );
+  });
+
+  async function fallbackPanel(
+    user: User,
+    title: string,
+    path: string,
+    fetchImpl: () => Promise<Blob>,
+  ): Promise<{ text: string; row: HTMLElement }> {
+    const client = createFakeClient();
+    client.http.getWorkspaceFile.mockImplementation(fetchImpl);
+    seedFileReadTurn(client, "turn-fallback", title, path);
+    const view = renderApp(client);
+    try {
+      await openWorkLog(user, "turn-fallback");
+      await expandEntry(user, title);
+      const label = screen.getByText(title);
+      const row = (label.closest("[data-tool-call-id], li") ??
+        label.parentElement) as HTMLElement;
+      return { text: (row.textContent ?? "").replace(/\s+/g, " "), row };
+    } finally {
+      view.unmount();
+    }
+  }
+
+  it("AC-009 missing and oversize files show explicit non-crashing fallbacks", async () => {
+    const user = userEvent.setup();
+    const cases = [
+      {
+        label: "missing",
+        title: "Read gone file",
+        path: "docs/gone.png",
+        fetch: () =>
+          Promise.reject(
+            Object.assign(new Error("Workspace file not found"), {
+              code: "not_found",
+              status: 404,
+            }),
+          ),
+        reason:
+          /not found|missing|unavailable|could not be found|does not exist/i,
+      },
+      {
+        label: "oversize",
+        title: "Read big file",
+        path: "assets/big.png",
+        fetch: () =>
+          Promise.reject(
+            Object.assign(new Error("preview is limited to 2097152 bytes"), {
+              code: "payload_too_large",
+              status: 413,
+            }),
+          ),
+        reason:
+          /too large|oversize|size limit|limited to|2\s*MiB|2\s*MB|exceeds/i,
+      },
+    ];
+    for (const testCase of cases) {
+      const { text, row } = await fallbackPanel(
+        user,
+        testCase.title,
+        testCase.path,
+        testCase.fetch,
+      );
+      expect(text, `${testCase.label} fallback names the reason`).toMatch(
+        testCase.reason,
+      );
+      expect(
+        text,
+        `${testCase.label} fallback never leaks raw values`,
+      ).not.toMatch(/undefined|\[object Object\]|NaN/);
+      expect(
+        within(row).queryByRole("img", {
+          name: new RegExp(testCase.path.split("/").pop() ?? "$^"),
+        }),
+        `${testCase.label} must not render a broken image`,
+      ).toBeNull();
+    }
+  });
+
+  it("AC-009 binary and active HTML/SVG files show explicit non-crashing fallbacks", async () => {
+    const user = userEvent.setup();
+    const binary = new Blob([new Uint8Array([0x00, 0xff, 0x80])], {
+      type: "application/octet-stream",
+    });
+    const activeSvg = new Blob(['<svg onload="alert(1)"></svg>'], {
+      type: "application/octet-stream",
+    });
+    const activeHtml = new Blob(["<script>alert(1)</script>"], {
+      type: "application/octet-stream",
+    });
+    const cases = [
+      {
+        label: "binary",
+        title: "Read data file",
+        path: "assets/blob.bin",
+        blob: binary,
+        reason:
+          /binary|not previewable|cannot (?:be )?preview|unsupported|unsafe/i,
+      },
+      {
+        label: "active SVG",
+        title: "Read vector file",
+        path: "assets/icon.svg",
+        blob: activeSvg,
+        reason:
+          /unsafe|active|script|not previewable|cannot (?:be )?preview|unsupported|blocked|disallowed/i,
+      },
+      {
+        label: "active HTML",
+        title: "Read markup file",
+        path: "assets/index.html",
+        blob: activeHtml,
+        reason:
+          /unsafe|active|script|not previewable|cannot (?:be )?preview|unsupported|blocked|disallowed/i,
+      },
+    ];
+    for (const testCase of cases) {
+      const { text, row } = await fallbackPanel(
+        user,
+        testCase.title,
+        testCase.path,
+        async () => testCase.blob,
+      );
+      expect(text, `${testCase.label} fallback names the reason`).toMatch(
+        testCase.reason,
+      );
+      expect(
+        text,
+        `${testCase.label} fallback never leaks raw values`,
+      ).not.toMatch(/undefined|\[object Object\]|NaN/);
+      expect(
+        text,
+        `${testCase.label} never echoes active markup`,
+      ).not.toContain("alert(1)");
+      expect(
+        within(row).queryByRole("img", {
+          name: new RegExp(
+            (testCase.path.split("/").pop() ?? "$^").replace(".", "\\."),
+          ),
+        }),
+        `${testCase.label} must not render a broken image`,
+      ).toBeNull();
+    }
+  });
+
+  it("AC-030 bounds the mounted work-log window and keeps one primary scroller", async () => {
+    const user = userEvent.setup();
+    const titles = Array.from(
+      { length: 40 },
+      (_, index) => `Bounded entry ${String(index).padStart(2, "0")}`,
+    );
+    seedCompletedTurn(
+      titles.map((title, index) =>
+        evidenceTool({
+          tool_call_id: `bounded-${index}`,
+          name: "shell",
+          category: "command",
+          title,
+          input: `echo ${index}`,
+          started_at: index * 1000,
+          finished_at: index * 1000 + 10,
+        }),
+      ),
+    );
+    await openWorkLog(user, "turn-detail");
+    const mounted = () => titles.filter((title) => screen.queryByText(title));
+    const initial = mounted();
+    expect(initial.length).toBeGreaterThan(0);
+    expect(
+      initial.length,
+      "mounted entries stay within the fixed window",
+    ).toBeLessThanOrEqual(30);
+    const control = screen.queryByRole("button", {
+      name: /show\s*(more|earlier)|more entries|earlier entries|older entries|show previous|show next/i,
+    });
+    expect(control, "explicit Show more/earlier control").not.toBeNull();
+    await user.click(control as HTMLElement);
+    const changed = mounted();
+    expect(
+      changed.some((title) => !initial.includes(title)),
+      "Show control changes the mounted window",
+    ).toBe(true);
+
+    const marked = Array.from(
+      document.querySelectorAll('[data-primary-scroll="true"]'),
+    ) as HTMLElement[];
+    const scrollers =
+      marked.length > 0
+        ? marked
+        : (Array.from(
+            document.querySelectorAll(
+              '[data-testid="virtual-timeline-scroll"]',
+            ),
+          ) as HTMLElement[]);
+    expect(scrollers, "exactly one primary scroll container").toHaveLength(1);
+  });
+
+  it("AC-030 a long path and command stay inside bounded monospace areas", async () => {
+    const user = userEvent.setup();
+    const longPath = `src/${"very-long-nested-directory/".repeat(12)}Module.ts`;
+    const longCommand =
+      `cargo test --workspace ${"--feature long-feature-name ".repeat(10)}`.trim();
+    seedCompletedTurn([
+      evidenceTool({
+        tool_call_id: "long-read",
+        name: "read_file",
+        category: "file_read",
+        title: "Read long path",
+        input: longPath,
+        metadata: { files: [{ path: longPath }], todos: [] },
+      }),
+      evidenceTool({
+        tool_call_id: "long-command",
+        name: "shell",
+        category: "command",
+        title: "Run long command",
+        input: longCommand,
+        started_at: 2000,
+        finished_at: 3000,
+      }),
+    ]);
+    await openWorkLog(user, "turn-detail");
+    await expandEntry(user, "Read long path");
+    await expandEntry(user, "Run long command");
+    expect(
+      boundedCodeElement(longPath),
+      "long path stays in a bounded monospace area",
+    ).not.toBeNull();
+    expect(
+      boundedCodeElement(longCommand),
+      "long command stays in a bounded monospace area",
+    ).not.toBeNull();
+  });
+
+  it("merges turn-linked activities into the turn row and orders unassigned activity by created_at", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const first = persistedTurn({
+      turn_id: "turn-first",
+      created_at: 10,
+      user_message: { text: "first prompt", attachments: [] },
+      assistant_message: "first done",
+    });
+    const second = persistedTurn({
+      turn_id: "turn-second",
+      ordinal: 2,
+      created_at: 30,
+      user_message: { text: "second prompt", attachments: [] },
+      assistant_message: "second done",
+    });
+    seedThread(client, { title: "Ordering" }, { turns: [first, second] });
+    renderApp(client);
+    expect(await screen.findByText("first prompt")).toBeInTheDocument();
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: {
+            activity_id: "act-linked",
+            thread_id: "thread-1",
+            turn_id: "turn-first",
+            kind: "system",
+            summary: "Linked notice",
+            payload: {},
+            created_at: 20,
+          },
+        },
+      });
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: {
+            activity_id: "act-loose",
+            thread_id: "thread-1",
+            turn_id: null,
+            kind: "system",
+            summary: "Unassigned notice",
+            payload: {},
+            created_at: 25,
+          },
+        },
+      });
+    });
+
+    const linked = await screen.findByText("Linked notice");
+    const loose = await screen.findByText("Unassigned notice");
+    const firstRoot = turnRoot("turn-first");
+    const secondRoot = turnRoot("turn-second");
+    expect(
+      firstRoot.contains(linked),
+      "turn-linked activity renders inside its turn row",
+    ).toBe(true);
+    expect(secondRoot.contains(linked)).toBe(false);
+    expect(
+      precedes(firstRoot, loose),
+      "unassigned activity follows the earlier turn",
+    ).toBe(true);
+    expect(
+      precedes(loose, secondRoot),
+      "unassigned activity precedes the later turn",
+    ).toBe(true);
+  });
+});
+
+describe("session detail live state and assistant output", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function nowRegion(): HTMLElement | null {
+    const candidates = [
+      ...document.querySelectorAll('[role="status"]'),
+      ...document.querySelectorAll("[data-testid*=now]"),
+      ...document.querySelectorAll(
+        '[aria-label*="status"], [aria-label*="Status"], [aria-label*="live"], [aria-label*="Live"]',
+      ),
+    ] as HTMLElement[];
+    return (
+      candidates.find((element) =>
+        /elapsed|running|tool|queue|approval|stop|working/i.test(
+          element.textContent ?? "",
+        ),
+      ) ?? null
+    );
+  }
+
+  function elapsedSeconds(text: string): number | null {
+    const colon = /(\d{1,2}):(\d{2})\b/.exec(text);
+    if (colon) {
+      return Number(colon[1]) * 60 + Number(colon[2]);
+    }
+    const bare = /(\d+(?:\.\d+)?)\s*s\b/i.exec(text);
+    return bare ? Number(bare[1]) : null;
+  }
+
+  function findLightbox(): HTMLElement | null {
+    return (document.querySelector('[role="dialog"]') ??
+      document.querySelector("[data-testid*=lightbox]") ??
+      document.querySelector("[data-testid*=Lightbox]") ??
+      document.querySelector("dialog")) as HTMLElement | null;
+  }
+
+  function hasGradient(root: HTMLElement): boolean {
+    return [...root.querySelectorAll("*")].some(
+      (element) =>
+        /gradient/.test(String(element.className)) ||
+        /gradient/.test(element.getAttribute("style") ?? ""),
+    );
+  }
+
+  function hasCollapseStyle(root: HTMLElement): boolean {
+    return [...root.querySelectorAll("*")].some((element) =>
+      /line-clamp|max-h|overflow-hidden|truncate|collapsed/i.test(
+        `${String(element.className)} ${element.getAttribute("style") ?? ""}`,
+      ),
+    );
+  }
+
+  function liveFixture(client: FakeClient, threadId = "thread-live"): void {
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const activeTool: ToolCallProgress = {
+      tool_call_id: "live-tool",
+      name: "shell",
+      status: "running",
+      output_preview: "running tests",
+      blob_sha256: null,
+    };
+    seedThread(
+      client,
+      { thread_id: threadId, title: "Live status", status: "working" },
+      {
+        turns: [
+          turn({
+            thread_id: threadId,
+            status: "running",
+            started_at: 1,
+          }),
+        ],
+        queued: [
+          turn({
+            thread_id: threadId,
+            turn_id: "q1",
+            status: "queued",
+            user_message: { text: "first queued", attachments: [] },
+          }),
+          turn({
+            thread_id: threadId,
+            turn_id: "q2",
+            status: "queued",
+            user_message: { text: "second queued", attachments: [] },
+          }),
+        ],
+        approvals: [approval({ thread_id: threadId, turn_id: "turn-1" })],
+        hot: hotSnapshot({ turn_id: "turn-1", active_tools: [activeTool] }),
+      },
+    );
+  }
+
+  it("AC-012 live status shows elapsed time, active tool, queue count and approval above the composer", async () => {
+    const base = new Date(2026, 0, 1, 0, 0, 0).getTime();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(base);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const client = createFakeClient();
+      liveFixture(client);
+
+      renderApp(client);
+      await waitFor(() => expect(nowRegion()).not.toBeNull());
+      const region = nowRegion() as HTMLElement;
+      const composer = screen.getByPlaceholderText(
+        "Ask anything, @ to mention, / for actions",
+      );
+      expect(
+        region.compareDocumentPosition(composer) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+
+      const text = () => region.textContent ?? "";
+      expect(text()).toMatch(/shell|thinking/i);
+      expect(text()).toMatch(/\b2\b[^\n]{0,30}queue|queue[^\n]{0,30}\b2\b/i);
+      expect(text()).toMatch(/approval/i);
+
+      const first = elapsedSeconds(text());
+      expect(first, "the status bar should show elapsed time").not.toBeNull();
+      act(() => {
+        nowSpy.mockReturnValue(base + 5000);
+        vi.advanceTimersByTime(5000);
+      });
+      const second = elapsedSeconds(text());
+      expect(second, "elapsed time should advance").not.toBeNull();
+      expect(second as number).toBeGreaterThan(first as number);
+    } finally {
+      vi.useRealTimers();
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("ThreadNow shows the active tool count and opens a waiting subagent child view", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const activeTools: ToolCallProgress[] = [
+      {
+        tool_call_id: "live-tool-a",
+        name: "shell",
+        status: "running",
+        output_preview: "running tests",
+        blob_sha256: null,
+      },
+      {
+        tool_call_id: "live-tool-b",
+        name: "read",
+        status: "running",
+        output_preview: "reading files",
+        blob_sha256: null,
+      },
+    ];
+    seedThread(
+      client,
+      { thread_id: "thread-live", title: "Live status", status: "working" },
+      {
+        turns: [
+          turn({ thread_id: "thread-live", status: "running", started_at: 1 }),
+        ],
+        approvals: [
+          approval({
+            thread_id: "thread-live",
+            turn_id: "turn-1",
+            approval_id: "child-approval-1",
+            subagent_id: "sa-wait",
+          }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-wait",
+            thread_id: "thread-live",
+            title: "Auth audit",
+            status: "running",
+            capabilities: subagentCapabilities({ child_approval: true }),
+          }),
+        ],
+        hot: hotSnapshot({
+          turn_id: "turn-1",
+          active_tools: activeTools,
+        }),
+      },
+    );
+    client.subagentHistories["sa-wait"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-wait",
+        thread_id: "thread-live",
+        title: "Auth audit",
+        status: "running",
+        capabilities: subagentCapabilities({ child_approval: true }),
+      }),
+      [subagentItem(1, { text: "Waiting on the child approval" })],
+    );
+
+    renderApp(client);
+    await waitFor(() => expect(nowRegion()).not.toBeNull());
+    const region = nowRegion() as HTMLElement;
+    expect(region.textContent ?? "").toMatch(
+      /2\s+(?:active\s+)?tools?\b|(?:active\s+)?tools?\s*[:=]?\s*2\b/i,
+    );
+
+    const waiting = within(region)
+      .getAllByRole("button")
+      .find((button) =>
+        /auth audit|waiting|needs (you|approval|input)/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    expect(waiting, "a waiting child subagent entry").toBeDefined();
+    await user.click(waiting as HTMLElement);
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-subagent-view="sa-wait"]'),
+      ).not.toBeNull(),
+    );
+  });
+
+  it("AC-012 stop controls stay actionable and the status explains stopping", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    liveFixture(client);
+
+    renderApp(client);
+    await waitFor(() => expect(nowRegion()).not.toBeNull());
+    const region = nowRegion() as HTMLElement;
+    const stop =
+      within(region).queryByRole("button", { name: /^stop$/i }) ??
+      within(region).queryByRole("button", { name: /cancel/i }) ??
+      screen.queryByRole("button", { name: /^cancel$/i });
+    expect(stop, "the status area should keep a Stop action").not.toBeNull();
+
+    await user.click(stop as HTMLElement);
+    await waitFor(() =>
+      expect(dispatched(client, "turn_cancel")).toHaveLength(1),
+    );
+    expect(dispatched(client, "turn_cancel")[0]).toEqual(
+      expect.objectContaining({ hold_queue: false }),
+    );
+
+    const holds = screen.getAllByRole("button", {
+      name: /stop\s*&\s*hold queue/i,
+    });
+    expect(holds.length).toBeGreaterThan(0);
+    await user.click(holds[0]!);
+    await waitFor(() =>
+      expect(dispatched(client, "turn_cancel")).toHaveLength(2),
+    );
+    expect(dispatched(client, "turn_cancel")[1]).toEqual(
+      expect.objectContaining({ hold_queue: true }),
+    );
+    expect(nowRegion()?.textContent).toMatch(/stopping|cancelling/i);
+  });
+
+  it("AC-013 live thinking caps the preview, marks it live and replaces it with full Markdown", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const markers = [
+      "decision start",
+      "line two alpha",
+      "line three bravo",
+      "line four charlie",
+      "line five delta",
+      "line six echo",
+    ];
+    const reasoning = ["**decision start**", ...markers.slice(1)].join("\n");
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { thread_id: "thread-think", title: "Live thinking", status: "working" },
+      {
+        turns: [
+          turn({
+            thread_id: "thread-think",
+            turn_id: "turn-think",
+            status: "running",
+          }),
+        ],
+        hot: hotSnapshot({ turn_id: "turn-think", reasoning }),
+      },
+    );
+
+    renderApp(client);
+    const pane = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const countMarkers = () =>
+      markers.filter((marker) => (pane.textContent ?? "").includes(marker))
+        .length;
+
+    expect(pane.textContent).toMatch(/live|streaming/i);
+    expect(
+      countMarkers(),
+      "the live preview should show at most four lines",
+    ).toBeLessThanOrEqual(4);
+
+    const thinkingRow =
+      within(pane).queryByRole("button", {
+        name: /thinking|reasoning|live/i,
+      }) ?? (pane.querySelector("summary") as HTMLElement | null);
+    expect(
+      thinkingRow,
+      "the thinking preview should be activatable",
+    ).not.toBeNull();
+    await user.click(thinkingRow as HTMLElement);
+
+    expect(countMarkers()).toBe(markers.length);
+    expect(
+      within(pane).getByText("decision start").closest("strong"),
+    ).not.toBeNull();
+    expect(
+      ((pane.textContent ?? "").match(/line six echo/g) ?? []).length,
+      "the preview must be replaced, not duplicated",
+    ).toBe(1);
+  });
+
+  it("AC-013 persisted reasoning stays collapsed and expands through the Markdown renderer", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { thread_id: "thread-done", title: "Done reasoning", status: "idle" },
+      {
+        turns: [
+          persistedTurn({
+            thread_id: "thread-done",
+            turn_id: "turn-done",
+            reasoning_summary: "**Chosen** design after review.\nsecond line",
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    const root = await waitFor(() => {
+      const found = document.querySelector(
+        '[data-turn-id="turn-done"]',
+      ) as HTMLElement | null;
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+
+    const collapsible: HTMLElement | null =
+      root.querySelector("details") ??
+      within(root).queryByRole("button", { name: /reasoning|thinking/i });
+    expect(
+      collapsible,
+      "persisted reasoning should be collapsed",
+    ).not.toBeNull();
+    if (collapsible instanceof HTMLDetailsElement) {
+      expect(collapsible).not.toHaveAttribute("open");
+      await user.click(collapsible.querySelector("summary") as HTMLElement);
+    } else {
+      expect(collapsible).toHaveAttribute("aria-expanded", "false");
+      await user.click(collapsible as HTMLElement);
+    }
+
+    expect(within(root).getByText("Chosen").closest("strong")).not.toBeNull();
+    expect(within(root).getByText(/second line/)).toBeInTheDocument();
+  });
+
+  it("AC-017 attachment image opens a lightbox that closes on close and Escape", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    descriptor.capabilities.supports_attachments = true;
+    descriptor.capabilities.max_attachment_bytes = 1_000_000;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    const picture: AttachmentInfo = {
+      attachment_id: "att-img",
+      thread_id: "thread-img",
+      name: "shot.png",
+      mime_type: "image/png",
+      size_bytes: 128,
+      sha256: "d".repeat(64),
+      created_at: 1,
+    };
+    client.http.getAttachment.mockResolvedValue(
+      new Blob(["png-bytes"], { type: "image/png" }),
+    );
+    seedThread(
+      client,
+      { thread_id: "thread-img", title: "Image attachment", status: "idle" },
+      {
+        turns: [
+          turn({
+            thread_id: "thread-img",
+            turn_id: "turn-img",
+            status: "completed",
+            user_message: { text: "look at this", attachments: ["att-img"] },
+          }),
+        ],
+        attachments: [picture],
+      },
+    );
+
+    renderApp(client);
+    await user.click(
+      await screen.findByRole("button", { name: "Preview shot.png" }),
+    );
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    const image = await within(timeline).findByRole("img", {
+      name: "shot.png",
+    });
+    fireEvent.click(image);
+
+    const lightbox = findLightbox();
+    expect(
+      lightbox,
+      "the attachment image should open a lightbox",
+    ).not.toBeNull();
+    expect(
+      within(lightbox as HTMLElement).getByRole("img"),
+      "the lightbox should show the attachment image",
+    ).toBeInTheDocument();
+    await user.click(
+      within(lightbox as HTMLElement).getByRole("button", { name: /close/i }),
+    );
+    expect(findLightbox()).toBeNull();
+
+    fireEvent.click(image);
+    expect(findLightbox()).not.toBeNull();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(findLightbox()).toBeNull();
+  });
+
+  it("AC-017 long user message starts collapsed with a gradient and keeps attachments", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    descriptor.capabilities.supports_attachments = true;
+    descriptor.capabilities.max_attachment_bytes = 1_000_000;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    const tail = "TAILMARKER-complete-message-ends-here";
+    const note: AttachmentInfo = {
+      attachment_id: "att-note",
+      thread_id: "thread-long",
+      name: "note.txt",
+      mime_type: "text/plain",
+      size_bytes: 32,
+      sha256: "e".repeat(64),
+      created_at: 1,
+    };
+    seedThread(
+      client,
+      { thread_id: "thread-long", title: "Long message", status: "idle" },
+      {
+        turns: [
+          turn({
+            thread_id: "thread-long",
+            turn_id: "turn-long",
+            status: "completed",
+            user_message: {
+              text: `${"BEGIN-LONG ".repeat(200)}${tail}`,
+              attachments: ["att-note"],
+            },
+          }),
+        ],
+        attachments: [note],
+      },
+    );
+
+    renderApp(client);
+    const root = await waitFor(() => {
+      const found = document.querySelector(
+        '[data-turn-id="turn-long"]',
+      ) as HTMLElement | null;
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+
+    const reveal = within(root).queryByRole("button", {
+      name: /show full message/i,
+    });
+    expect(
+      reveal,
+      "a collapsed long message needs a Show full message control",
+    ).not.toBeNull();
+    expect(
+      !(root.textContent ?? "").includes(tail) || hasCollapseStyle(root),
+      "the long message should start collapsed",
+    ).toBe(true);
+    expect(
+      hasGradient(root),
+      "the collapsed message should show a gradient fade",
+    ).toBe(true);
+    expect(
+      within(root).getByRole("button", { name: "Preview note.txt" }),
+    ).toBeInTheDocument();
+
+    await user.click(reveal as HTMLElement);
+    expect((root.textContent ?? "").includes(tail)).toBe(true);
+    expect(
+      within(root).getByRole("button", { name: "Preview note.txt" }),
+    ).toBeInTheDocument();
+  });
+});
+
+// Subagent rows, the child pane and child approvals. The expected markup
+// contract reuses the existing `data-agent-logo` marks and adds:
+// `[data-subagent-id]` rows, `[data-subagent-status]`/`[data-subagent-elapsed]`
+// inside a row or group, `[data-subagent-group]` for a stacked group,
+// `[data-subagent-completion]` for a finished-run activity,
+// `[data-subagent-view="<id>"]` for the child pane and `[data-subagent-item]`
+// for each rendered child evidence item.
+describe("subagent rows and child view", () => {
+  afterEach(() => {
+    platformHarness.mode = "web";
+  });
+
+  type DesktopManager = {
+    hosts: () => AnyRecord[];
+    totalPendingApprovals: () => number;
+    onUpdate: (listener: () => void) => () => void;
+    activeHostId: () => string;
+    selectHost: (hostId: string) => void;
+    pendingApprovals: () => Array<{
+      hostId: string;
+      hostName?: string;
+      approval: Approval;
+    }>;
+    pendingActionApprovals: () => unknown[];
+    authRequiredThreads: () => unknown[];
+    respondApproval: (
+      hostId: string,
+      threadId: string,
+      approvalId: string,
+      decision: unknown,
+    ) => Promise<unknown>;
+    notify: () => void;
+  };
+
+  function createDesktopManager(client: FakeClient): DesktopManager {
+    const listeners = new Set<() => void>();
+    const pendingApprovals = () =>
+      Object.values(
+        client.store.getState().hosts[client.hostId]?.approvalsByThread ?? {},
+      )
+        .flat()
+        .filter((item) => item.status === "pending")
+        .map((item) => ({
+          hostId: client.hostId,
+          hostName: "Local Host",
+          approval: item,
+        }));
+    return {
+      hosts: () => [
+        {
+          hostId: client.hostId,
+          displayName: "Local Host",
+          kind: "local_embedded",
+          status: "connected",
+          pendingApprovals: pendingApprovals().length,
+          enabled: true,
+        },
+      ],
+      totalPendingApprovals: () => pendingApprovals().length,
+      onUpdate: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      activeHostId: () => client.hostId,
+      selectHost: () => undefined,
+      pendingApprovals,
+      pendingActionApprovals: () => [],
+      authRequiredThreads: () => [],
+      respondApproval: (_hostId, threadId, approvalId, decision) =>
+        client.submit({
+          method: "approval_respond",
+          thread_id: threadId,
+          approval_id: approvalId,
+          decision,
+          command_id: "cmd-approval",
+        }),
+      notify: () => {
+        for (const listener of listeners) listener();
+      },
+    };
+  }
+
+  function renderDesktop(client: FakeClient, manager: DesktopManager) {
+    return render(
+      <AppProviders>
+        <App
+          client={client as unknown as AppClient}
+          manager={
+            manager as unknown as NonNullable<
+              Parameters<typeof App>[0]["manager"]
+            >
+          }
+        />
+      </AppProviders>,
+    );
+  }
+
+  async function findRow(subagentId: string): Promise<HTMLElement> {
+    return waitFor(() => {
+      const row = document.querySelector(`[data-subagent-id="${subagentId}"]`);
+      expect(row, `subagent row ${subagentId}`).not.toBeNull();
+      return row as HTMLElement;
+    });
+  }
+
+  function rowAction(row: HTMLElement): HTMLElement {
+    const action = within(row)
+      .getAllByRole("button")
+      .find((button) =>
+        /open|view/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    if (!action) throw new Error("subagent row open action is missing");
+    return action;
+  }
+
+  async function openChildView(
+    user: ReturnType<typeof userEvent.setup>,
+    subagentId: string,
+  ): Promise<HTMLElement> {
+    const row = await findRow(subagentId);
+    await user.click(rowAction(row));
+    return waitFor(() => {
+      const view = document.querySelector(
+        `[data-subagent-view="${subagentId}"]`,
+      );
+      expect(view, `child view ${subagentId}`).not.toBeNull();
+      return view as HTMLElement;
+    });
+  }
+
+  async function openApprovals(
+    user: ReturnType<typeof userEvent.setup>,
+  ): Promise<HTMLElement> {
+    await user.click(
+      await screen.findByRole("button", { name: /Switch host: Local Host/i }),
+    );
+    const switcher = await screen.findByRole("region", { name: "Hosts" });
+    await user.click(
+      within(switcher).getByRole("button", { name: /^Approvals/ }),
+    );
+    return waitFor(() => {
+      const inbox = document.querySelector(
+        'section[aria-label="Approval inbox"]',
+      );
+      expect(inbox).not.toBeNull();
+      return inbox as HTMLElement;
+    });
+  }
+
+  it("AC-024 renders one subagent row and a stacked group that expands", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const progressTail = "and never repeating the trailing fragment";
+    const longProgress = `Reading every auth call site ${progressTail} ${"detail ".repeat(40)}`;
+    seedThread(
+      client,
+      { title: "Subagent turns" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-1",
+            ordinal: 1,
+            assistant_message: "Parent one done",
+          }),
+          persistedTurn({
+            turn_id: "turn-2",
+            ordinal: 2,
+            assistant_message: "Parent two done",
+          }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-1",
+            parent_turn_id: "turn-1",
+            status: "running",
+            progress: longProgress,
+          }),
+          subagentSummary({
+            subagent_id: "sa-2",
+            parent_turn_id: "turn-2",
+            provider: "codex",
+            status: "running",
+          }),
+          subagentSummary({
+            subagent_id: "sa-3",
+            parent_turn_id: "turn-2",
+            provider: "claude",
+            status: "completed",
+            finished_at: 61_000,
+          }),
+          subagentSummary({
+            subagent_id: "sa-4",
+            parent_turn_id: "turn-2",
+            provider: "opencode",
+            status: "running",
+          }),
+          subagentSummary({
+            subagent_id: "sa-5",
+            parent_turn_id: "turn-2",
+            provider: "acp-custom",
+            status: "failed",
+            error_code: "child_failed",
+          }),
+        ],
+      },
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent one done")).toBeInTheDocument();
+
+    const single = await findRow("sa-1");
+    expect(single.closest('[data-turn-id="turn-1"]')).not.toBeNull();
+    expect(single.querySelectorAll("[data-agent-logo]")).toHaveLength(1);
+    expect(single.querySelector("[data-subagent-status]")).not.toBeNull();
+    expect(single).toHaveTextContent("Auth audit");
+    expect(
+      single.querySelector("[data-subagent-elapsed]")?.textContent ?? "",
+    ).toMatch(/\d/);
+    const visible = single.textContent ?? "";
+    const titled = Array.from(single.querySelectorAll("[title]")).some(
+      (element) => (element.getAttribute("title") ?? "").includes(progressTail),
+    );
+    expect(
+      !visible.includes(progressTail) || titled,
+      "progress stays truncated with the full text addressable",
+    ).toBe(true);
+    expect(within(single).getAllByRole("button").length).toBeGreaterThan(0);
+
+    const group = await waitFor(() => {
+      const element = document.querySelector("[data-subagent-group]");
+      expect(element, "subagent group").not.toBeNull();
+      return element as HTMLElement;
+    });
+    expect(group.closest('[data-turn-id="turn-2"]')).not.toBeNull();
+    expect(group.querySelectorAll("[data-agent-logo]")).toHaveLength(3);
+    expect(group.textContent ?? "").toContain("+1");
+    expect(group.querySelector("[data-subagent-status]")).not.toBeNull();
+    expect(
+      group.querySelector("[data-subagent-elapsed]")?.textContent ?? "",
+    ).toMatch(/\d/);
+    expect(document.querySelectorAll("[data-subagent-id]")).toHaveLength(1);
+
+    const expand = within(group)
+      .getAllByRole("button")
+      .find((button) =>
+        /expand|show|subagents?/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    expect(expand, "group expand action").toBeDefined();
+    await user.click(expand as HTMLElement);
+    await waitFor(() =>
+      expect(document.querySelectorAll("[data-subagent-id]")).toHaveLength(5),
+    );
+
+    const card = await findRow("sa-2");
+    await user.click(rowAction(card));
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-subagent-view="sa-2"]'),
+      ).not.toBeNull(),
+    );
+  });
+
+  it("AC-024 opens a child view with a back action and its own timeline", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Child views" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-1",
+            ordinal: 1,
+            assistant_message: "Parent one",
+          }),
+          persistedTurn({
+            turn_id: "turn-2",
+            ordinal: 2,
+            assistant_message: "Parent two",
+          }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-steer",
+            parent_turn_id: "turn-1",
+            title: "Steerable child",
+            status: "running",
+            capabilities: subagentCapabilities({
+              steer: true,
+              cancel: true,
+              child_approval: false,
+            }),
+          }),
+          subagentSummary({
+            subagent_id: "sa-readonly",
+            parent_turn_id: "turn-2",
+            title: "Read only child",
+            status: "completed",
+            finished_at: 61_000,
+            capabilities: subagentCapabilities({ native_child_events: false }),
+          }),
+        ],
+      },
+    );
+    client.subagentHistories["sa-steer"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-steer",
+        title: "Steerable child",
+        capabilities: subagentCapabilities({ steer: true, cancel: true }),
+      }),
+      [
+        subagentItem(1, { kind: "reasoning", text: "Child reasoning summary" }),
+        subagentItem(2, { kind: "tool", text: "Ran cargo test" }),
+      ],
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent one")).toBeInTheDocument();
+
+    const view = await openChildView(user, "sa-steer");
+    expect(within(view).getByRole("button", { name: /back/i })).toBeVisible();
+    expect(
+      within(view).getByText("Child reasoning summary"),
+    ).toBeInTheDocument();
+    expect(within(view).getByText("Ran cargo test")).toBeInTheDocument();
+    const steer =
+      within(view).queryByRole("textbox", { name: /steer/i }) ??
+      within(view).queryByPlaceholderText(/steer/i);
+    expect(steer, "steer composer").not.toBeNull();
+    expect(
+      within(view).getByRole("button", { name: /cancel/i }),
+    ).toBeInTheDocument();
+    expect(within(view).queryByRole("button", { name: /approve/i })).toBeNull();
+    expect(
+      within(view).getByText(
+        /no child approval|approvals? (are )?(not )?(available|supported)|child approval.*(disabled|unavailable)/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(view).getByRole("button", { name: /back/i }));
+    await waitFor(() =>
+      expect(document.querySelector("[data-subagent-view]")).toBeNull(),
+    );
+    expect(screen.getByText("Parent one")).toBeInTheDocument();
+
+    const readonly = await openChildView(user, "sa-readonly");
+    expect(within(readonly).getByText(/read-only/i)).toBeInTheDocument();
+    expect(within(readonly).queryByRole("textbox")).toBeNull();
+    expect(
+      within(readonly).queryByRole("button", { name: /cancel/i }),
+    ).toBeNull();
+    expect(
+      within(readonly).queryByRole("button", { name: /approve/i }),
+    ).toBeNull();
+  });
+
+  it("AC-024 a child with an already-applied delta still loads full ordered history once and expands a truncated item", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Hydrated child" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-hydrate",
+            title: "Hydrated child",
+            status: "running",
+            item_count: 3,
+            last_sequence: 3,
+          }),
+        ],
+      },
+    );
+    const ordered = [
+      subagentItem(1, { text: "Child item 001" }),
+      subagentItem(2, { text: "Already streamed item two" }),
+      subagentItem(3, {
+        text: "Truncated child preview",
+        text_truncated: true,
+        blob_sha256: "blob-hydrate-3",
+      }),
+    ];
+    // The parent stream already applied one delta before the pane was opened.
+    client.store.applyEvent(client.hostId, {
+      seq: 20,
+      stream_id: "thread:thread-1",
+      event: {
+        type: "subagent_delta",
+        thread_id: "thread-1",
+        subagent_id: "sa-hydrate",
+        item: ordered[1] as SubagentItem,
+      },
+    });
+    client.subagentHistories["sa-hydrate"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-hydrate",
+        title: "Hydrated child",
+        status: "running",
+        item_count: ordered.length,
+        last_sequence: ordered.length,
+      }),
+      ordered,
+    );
+    client.http.getBlob.mockResolvedValue(
+      new Blob(["complete truncated child text marker"]),
+    );
+
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    const view = await openChildView(user, "sa-hydrate");
+
+    await waitFor(() =>
+      expect(client.subagentHistory).toHaveBeenCalledWith(
+        "thread-1",
+        "sa-hydrate",
+      ),
+    );
+    await waitFor(() =>
+      expect(within(view).getByText("Child item 001")).toBeInTheDocument(),
+    );
+    expect(
+      within(view).getByText("Truncated child preview"),
+    ).toBeInTheDocument();
+    expect(
+      (view.textContent ?? "").match(/Already streamed item two/g) ?? [],
+      "a replayed delta is merged by sequence instead of duplicated",
+    ).toHaveLength(1);
+    const mounted = Array.from(
+      view.querySelectorAll("[data-subagent-item]"),
+    ).map((item) => item.textContent ?? "");
+    expect(mounted.join("\n")).toMatch(
+      /Child item 001[\s\S]*Already streamed item two[\s\S]*Truncated child preview/,
+    );
+
+    const expand = within(view)
+      .getAllByRole("button")
+      .find((button) =>
+        /show full|expand|full text|view full/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    expect(
+      expand,
+      "a truncated item expands through the blob reader",
+    ).toBeDefined();
+    await user.click(expand as HTMLElement);
+    await waitFor(() =>
+      expect(client.http.getBlob).toHaveBeenCalledWith("blob-hydrate-3"),
+    );
+    expect(
+      await within(view).findByText(/complete truncated child text marker/i),
+    ).toBeInTheDocument();
+  });
+
+  it("AC-023 unsupported steer and cancel leave the read-only run unchanged", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Read only run" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-readonly",
+            title: "Read only child",
+            status: "completed",
+            finished_at: 61_000,
+            capabilities: subagentCapabilities({ native_child_events: false }),
+          }),
+        ],
+      },
+    );
+    client.subagentHistories["sa-readonly"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-readonly",
+        title: "Read only child",
+        status: "completed",
+        finished_at: 61_000,
+        capabilities: subagentCapabilities({ native_child_events: false }),
+        item_count: 1,
+        last_sequence: 1,
+      }),
+      [subagentItem(1, { text: "Final child result" })],
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    const before = JSON.stringify(
+      client.store.getState().hosts[client.hostId]?.subagentRunsByThread?.[
+        "thread-1"
+      ],
+    );
+
+    const view = await openChildView(user, "sa-readonly");
+    expect(within(view).getByText(/read-only/i)).toBeInTheDocument();
+    expect(within(view).getByText("Final child result")).toBeInTheDocument();
+    expect(within(view).queryByRole("textbox")).toBeNull();
+    expect(
+      within(view).queryByRole("button", { name: /cancel|steer|approve/i }),
+    ).toBeNull();
+
+    const host = client.store.getState().hosts[client.hostId];
+    expect(
+      host?.subagentRunsByThread?.["thread-1"]?.find(
+        (run) => run.subagent_id === "sa-readonly",
+      )?.status,
+    ).toBe("completed");
+    expect(JSON.stringify(host?.subagentRunsByThread?.["thread-1"])).toBe(
+      before,
+    );
+    const controlMethods = client.submit.mock.calls
+      .map(([command]) => String(asRecord(command)?.method ?? ""))
+      .filter(
+        (method) =>
+          method.startsWith("subagent_steer") ||
+          method.startsWith("subagent_cancel"),
+      );
+    expect(controlMethods).toHaveLength(0);
+  });
+
+  it("AC-023 a capable child dispatches steer with trimmed text and cancel without fabricating unsupported controls", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Steerable child" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-steer",
+            title: "Steerable child",
+            status: "running",
+            capabilities: subagentCapabilities({ steer: true, cancel: true }),
+          }),
+        ],
+      },
+    );
+    client.subagentHistories["sa-steer"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-steer",
+        title: "Steerable child",
+        capabilities: subagentCapabilities({ steer: true, cancel: true }),
+      }),
+      [subagentItem(1, { text: "Child is running the tests" })],
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+
+    const view = await openChildView(user, "sa-steer");
+    const steerBox =
+      within(view).queryByRole("textbox", { name: /steer/i }) ??
+      within(view).queryByPlaceholderText(/steer/i);
+    expect(steerBox, "steer composer").not.toBeNull();
+    await user.type(
+      steerBox as HTMLElement,
+      "   focus on the parser boundary  ",
+    );
+
+    const send = within(view)
+      .getAllByRole("button")
+      .find((button) =>
+        /send|steer/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    if (send) {
+      await user.click(send);
+    } else {
+      await user.keyboard("{Enter}");
+    }
+
+    await waitFor(() => {
+      const steer = client.submit.mock.calls
+        .map(([command]) => asRecord(command))
+        .find((command) => command?.method === "subagent_steer");
+      expect(steer, "subagent_steer dispatch").toMatchObject({
+        thread_id: "thread-1",
+        subagent_id: "sa-steer",
+        text: "focus on the parser boundary",
+      });
+    });
+
+    await user.click(within(view).getByRole("button", { name: /cancel/i }));
+    await waitFor(() => {
+      const cancel = client.submit.mock.calls
+        .map(([command]) => asRecord(command))
+        .find((command) => command?.method === "subagent_cancel");
+      expect(cancel, "subagent_cancel dispatch").toMatchObject({
+        thread_id: "thread-1",
+        subagent_id: "sa-steer",
+      });
+    });
+  });
+
+  it("AC-024 completion notifications name Finished, Failed and Stopped and open the child view", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Completions" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-1",
+            ordinal: 1,
+            assistant_message: "One",
+          }),
+          persistedTurn({
+            turn_id: "turn-2",
+            ordinal: 2,
+            assistant_message: "Two",
+          }),
+          persistedTurn({
+            turn_id: "turn-3",
+            ordinal: 3,
+            assistant_message: "Three",
+          }),
+        ],
+        subagents: [
+          subagentSummary({ subagent_id: "sa-done", parent_turn_id: "turn-1" }),
+          subagentSummary({
+            subagent_id: "sa-failed",
+            parent_turn_id: "turn-2",
+          }),
+          subagentSummary({
+            subagent_id: "sa-stopped",
+            parent_turn_id: "turn-3",
+          }),
+        ],
+      },
+    );
+    renderApp(client);
+    expect(await screen.findByText("One")).toBeInTheDocument();
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "subagent_completed",
+          thread_id: "thread-1",
+          run: subagentRun({
+            subagent_id: "sa-done",
+            status: "completed",
+            finished_at: 2_000,
+            result_preview: "done",
+            item_count: 1,
+            last_sequence: 1,
+          }),
+        },
+      });
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "subagent_completed",
+          thread_id: "thread-1",
+          run: subagentRun({
+            subagent_id: "sa-failed",
+            status: "failed",
+            finished_at: 2_000,
+            error_code: "provider_failed",
+          }),
+        },
+      });
+      client.emit({
+        seq: 22,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "subagent_completed",
+          thread_id: "thread-1",
+          run: subagentRun({
+            subagent_id: "sa-stopped",
+            status: "cancelled",
+            finished_at: 2_000,
+          }),
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        document.querySelectorAll("[data-subagent-completion]"),
+      ).toHaveLength(3),
+    );
+    const completions = Array.from(
+      document.querySelectorAll("[data-subagent-completion]"),
+    ) as HTMLElement[];
+    const text = completions.map((row) => row.textContent ?? "").join(" ");
+    expect(text).toMatch(/Finished/);
+    expect(text).toMatch(/Failed/);
+    expect(text).toMatch(/Stopped/);
+
+    const finished = completions.find((row) =>
+      (row.textContent ?? "").includes("Finished"),
+    );
+    expect(finished).toBeDefined();
+    await user.click(within(finished as HTMLElement).getAllByRole("button")[0]);
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-subagent-view="sa-done"]'),
+      ).not.toBeNull(),
+    );
+  });
+
+  it("AC-033 a child approval appears once in the inbox and the child view and resolves in both", async () => {
+    platformHarness.mode = "tauri";
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Child approval" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        approvals: [
+          approval({
+            approval_id: "child-approval-1",
+            subagent_id: "sa-1",
+            status: "pending",
+          }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-1",
+            status: "running",
+            capabilities: subagentCapabilities({ child_approval: true }),
+          }),
+        ],
+      },
+    );
+    client.subagentHistories["sa-1"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-1",
+        capabilities: subagentCapabilities({ child_approval: true }),
+      }),
+      [subagentItem(1, { text: "Child asks to run the migration" })],
+    );
+    const manager = createDesktopManager(client);
+    renderDesktop(client, manager);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Approve child-approval-1/i }),
+      "a child approval stays out of the parent inline path",
+    ).toBeNull();
+
+    const inbox = await openApprovals(user);
+    expect(within(inbox).getAllByText(/child-approval-1/)).toHaveLength(1);
+    expect(inbox.textContent ?? "").toContain("sa-1");
+    await user.click(screen.getByRole("button", { name: "Close approvals" }));
+
+    const view = await openChildView(user, "sa-1");
+    expect(
+      within(view).getByText("Child asks to run the migration"),
+    ).toBeInTheDocument();
+    const approve = within(view).getAllByRole("button", {
+      name: /Approve child-approval-1/i,
+    });
+    expect(approve).toHaveLength(1);
+    await user.click(approve[0] as HTMLElement);
+
+    await waitFor(() =>
+      expect(dispatched(client, "approval_respond")).toHaveLength(1),
+    );
+    expect(dispatched(client, "approval_respond")[0]).toMatchObject({
+      thread_id: "thread-1",
+      approval_id: "child-approval-1",
+      decision: { outcome: "approved" },
+    });
+    await waitFor(() =>
+      expect(
+        within(view).queryAllByRole("button", {
+          name: /Approve child-approval-1/i,
+        }),
+      ).toHaveLength(0),
+    );
+    expect(view.textContent ?? "").toMatch(/approved/i);
+
+    act(() => manager.notify());
+    const resolvedInbox = await openApprovals(user);
+    expect(within(resolvedInbox).queryByText(/child-approval-1/)).toBeNull();
+  });
+
+  it("AC-033 a late child approval is no longer actionable without changing the run", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Late child approval" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-1",
+            status: "running",
+            capabilities: subagentCapabilities({ child_approval: true }),
+          }),
+        ],
+      },
+    );
+    const items = [
+      subagentItem(1, { text: "Child started the migration" }),
+      subagentItem(2, { text: "Child stopped before the commit" }),
+    ];
+    client.subagentHistories["sa-1"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-1",
+        capabilities: subagentCapabilities({ child_approval: true }),
+        item_count: items.length,
+        last_sequence: items.length,
+      }),
+      items,
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    const view = await openChildView(user, "sa-1");
+    const itemsBefore = JSON.stringify(
+      client.store.getState().hosts[client.hostId]?.subagentItemsByRun?.[
+        "sa-1"
+      ],
+    );
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "subagent_completed",
+          thread_id: "thread-1",
+          run: subagentRun({
+            subagent_id: "sa-1",
+            status: "cancelled",
+            finished_at: 5_000,
+            capabilities: subagentCapabilities({ child_approval: true }),
+            item_count: items.length,
+            last_sequence: items.length,
+          }),
+        },
+      });
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "approval_requested",
+          approval: approval({
+            approval_id: "child-late",
+            subagent_id: "sa-1",
+            status: "pending",
+          }),
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        within(view).getByText(
+          /no longer actionable|run (has )?(already )?ended|no longer pending/i,
+        ),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      within(view).queryByRole("button", { name: /Approve child-late/i }),
+    ).toBeNull();
+    const host = client.store.getState().hosts[client.hostId];
+    expect(
+      host?.subagentRunsByThread?.["thread-1"]?.find(
+        (run) => run.subagent_id === "sa-1",
+      )?.status,
+    ).toBe("cancelled");
+    expect(JSON.stringify(host?.subagentItemsByRun?.["sa-1"])).toBe(
+      itemsBefore,
+    );
+  });
+
+  it("AC-024 the child view keeps one primary scroller and a bounded item window", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Long child history" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [subagentSummary({ subagent_id: "sa-long" })],
+      },
+    );
+    const items = Array.from({ length: 200 }, (_, index) =>
+      subagentItem(index + 1),
+    );
+    client.subagentHistories["sa-long"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-long",
+        item_count: items.length,
+        last_sequence: items.length,
+      }),
+      items,
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    await openChildView(user, "sa-long");
+
+    await waitFor(() =>
+      expect(
+        document.querySelectorAll("[data-subagent-item]").length,
+      ).toBeGreaterThan(0),
+    );
+    const mounted = document.querySelectorAll("[data-subagent-item]").length;
+    expect(mounted, "virtualized or bounded child items").toBeLessThan(200);
+    const scrollers = document.querySelectorAll(
+      '[data-primary-scroll="true"], [data-testid="virtual-timeline-scroll"]',
+    );
+    expect(scrollers, "exactly one primary scroll container").toHaveLength(1);
+  });
+});
+
+describe("session boundary worktree setup and fork", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  type User = ReturnType<typeof userEvent.setup>;
+
+  function setupCommand(
+    actionId: string,
+    command: string,
+  ): WorktreeSetupAction["commands"][number] {
+    return { action_id: actionId, command, args: [], cwd: ".", env: {} };
+  }
+
+  function setupAction(
+    overrides: Partial<WorktreeSetupAction> = {},
+  ): WorktreeSetupAction {
+    const actionId = overrides.action_id ?? "install";
+    return {
+      action_id: actionId,
+      commands: [setupCommand(actionId, `run ${actionId}`)],
+      status: "running",
+      pty_session_id: null,
+      output_available: true,
+      reason: null,
+      ...overrides,
+    };
+  }
+
+  function worktreeSetupActivity(actions: WorktreeSetupAction[]): Activity {
+    const payload: WorktreeSetupPayload = {
+      branch: "braid/setup-card-4f2b",
+      base_branch: "release-base-7f3a",
+      path: "/worktrees/braid/setup-card-4f2b",
+      setup_actions: actions,
+    };
+    return {
+      activity_id: "act-worktree-setup",
+      thread_id: "thread-1",
+      turn_id: null,
+      kind: "worktree_setup",
+      summary: "Worktree setup",
+      payload,
+      created_at: 10,
+    };
+  }
+
+  function seedSetupThread(client: FakeClient): void {
+    const descriptor = hostDescriptor();
+    descriptor.capabilities.supports_pty = true;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Worktree setup" }),
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(
+      client,
+      { title: "Worktree setup" },
+      { turns: [persistedTurn({ assistant_message: "source ready" })] },
+    );
+  }
+
+  function setForkSupport(client: FakeClient, supportsFork: boolean): void {
+    const descriptor = hostDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) {
+      throw new Error("fixture codex provider missing");
+    }
+    codex.capabilities.supports_session_fork = supportsFork;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+  }
+
+  function seedForkSource(
+    client: FakeClient,
+    overrides: {
+      status?: Thread["status"];
+      supportsFork?: boolean;
+      workspace?: Workspace;
+    } = {},
+  ): void {
+    setForkSupport(client, overrides.supportsFork ?? true);
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Auth refactor", status: overrides.status ?? "idle" }),
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([
+      overrides.workspace ??
+        workspaceFixture({
+          kind: "main",
+          branch_name: "main",
+          worktree_path: "/work/braid",
+        }),
+    ]);
+    seedThread(
+      client,
+      { title: "Auth refactor", status: overrides.status ?? "idle" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-1",
+            assistant_message: "source done",
+          }),
+        ],
+      },
+    );
+  }
+
+  /** Clicks Fork conversation and confirms a dialog when one opens. */
+  async function requestFork(user: User): Promise<boolean> {
+    const action = screen.queryByRole("button", {
+      name: /fork conversation/i,
+    }) as HTMLButtonElement | null;
+    if (!action) {
+      return false;
+    }
+    if (action.disabled || action.getAttribute("aria-disabled") === "true") {
+      return false;
+    }
+    await user.click(action);
+    const dialog = screen.queryByRole("dialog");
+    if (dialog) {
+      const confirm = within(dialog).queryByRole("button", {
+        name: /^(confirm|create|fork|fork conversation|create fork)$/i,
+      });
+      if (confirm) {
+        await user.click(confirm);
+      }
+    }
+    return true;
+  }
+
+  function workspaceSurfaceText(): string {
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    const titled = Array.from(workspace.querySelectorAll("[title]"))
+      .map((element) => element.getAttribute("title") ?? "")
+      .join(" ");
+    return `${workspace.textContent ?? ""} ${titled}`;
+  }
+
+  it("AC-025 worktree setup card shows branch, base, path and every action status, and opens the running action's PTY", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seedSetupThread(client);
+    const originalWebSocket = globalThis.WebSocket;
+    class FakeWebSocket {
+      readyState = 0;
+      binaryType = "arraybuffer";
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(readonly url: string) {}
+      send(): void {}
+      close(): void {}
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    try {
+      renderApp(client);
+      expect(await screen.findByText("source ready")).toBeInTheDocument();
+      act(() => {
+        client.emit({
+          seq: 20,
+          stream_id: "thread:thread-1",
+          event: {
+            type: "activity",
+            activity: worktreeSetupActivity([
+              setupAction({
+                action_id: "install",
+                commands: [
+                  setupCommand("install", "npm install --frozen-lockfile"),
+                ],
+                status: "running",
+                pty_session_id: "pty-setup-run",
+                output_available: true,
+              }),
+              setupAction({
+                action_id: "build",
+                commands: [setupCommand("build", "npm run build")],
+                status: "succeeded",
+                pty_session_id: "pty-setup-build",
+                output_available: true,
+              }),
+              setupAction({
+                action_id: "migrate",
+                commands: [setupCommand("migrate", "npm run migrate")],
+                status: "pending_approval",
+                pty_session_id: null,
+                output_available: false,
+              }),
+              setupAction({
+                action_id: "lint",
+                commands: [setupCommand("lint", "npm run lint")],
+                status: "failed",
+                pty_session_id: "pty-setup-lint",
+                output_available: true,
+                reason: "permission denied while preparing toolcache",
+              }),
+            ]),
+          },
+        });
+      });
+
+      expect(
+        await screen.findByText("braid/setup-card-4f2b"),
+        "setup branch",
+      ).toBeInTheDocument();
+      expect(screen.getByText("release-base-7f3a")).toBeInTheDocument();
+      expect(
+        screen.getByText(/\/worktrees\/braid\/setup-card-4f2b/),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/npm install --frozen-lockfile/),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/pending approval/i)).toBeInTheDocument();
+      expect(screen.getByText(/^succeeded$/i)).toBeInTheDocument();
+      expect(screen.getByText(/^failed$/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/permission denied while preparing toolcache/i),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: /open terminal/i }));
+      const drawer = await screen.findByRole("region", {
+        name: "Review drawer",
+      });
+      expect(
+        within(drawer).getByRole("tab", { name: /terminal/i }),
+        "review drawer on the Terminal tab",
+      ).toHaveAttribute("aria-selected", "true");
+      await waitFor(() =>
+        expect(screen.getByLabelText("Terminal session")).toHaveValue(
+          "pty-setup-run",
+        ),
+      );
+      expect(
+        document.querySelectorAll('[data-testid="virtual-timeline-scroll"]'),
+        "exactly one primary scroll container",
+      ).toHaveLength(1);
+
+      await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+      await waitFor(() =>
+        expect(client.http.closePtySession).toHaveBeenCalledWith(
+          "pty-setup-run",
+        ),
+      );
+    } finally {
+      vi.stubGlobal("WebSocket", originalWebSocket);
+    }
+  });
+
+  it("AC-025 a purged worktree terminal explains that the tail is unavailable", async () => {
+    const client = createFakeClient();
+    seedSetupThread(client);
+    renderApp(client);
+    expect(await screen.findByText("source ready")).toBeInTheDocument();
+    act(() => {
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: worktreeSetupActivity([
+            setupAction({
+              action_id: "install",
+              commands: [setupCommand("install", "npm install")],
+              status: "running",
+              pty_session_id: "pty-purged",
+              output_available: false,
+              reason: "terminal output expired with the workspace purge",
+            }),
+          ]),
+        },
+      });
+    });
+
+    expect(
+      await screen.findByText(
+        /tail.*(unavailable|expired|gone)|output.*(unavailable|expired|no longer)/i,
+      ),
+      "explanation for a purged terminal",
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /open terminal/i }),
+      "no Open terminal for a purged session",
+    ).toBeNull();
+  });
+
+  /** Records the WebSockets a terminal surface opens, including setup tails. */
+  class RecordingWebSocket {
+    static instances: RecordingWebSocket[] = [];
+    readyState = 0;
+    binaryType = "arraybuffer";
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor(readonly url: string) {
+      RecordingWebSocket.instances.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+    send(): void {}
+    close(): void {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+
+  /** Finds the disclosure control owned by one setup action row. */
+  function setupActionToggle(actionId: string): HTMLElement | null {
+    const label = screen.getByText(new RegExp(`^${actionId}$`, "i"));
+    let node: HTMLElement | null = label as HTMLElement;
+    while (node && node !== document.body) {
+      if (node.tagName === "BUTTON" || node.tagName === "SUMMARY") {
+        return node;
+      }
+      const button = within(node).queryByRole("button", {
+        name: /expand|show|tail|output|details/i,
+      });
+      if (button) {
+        return button;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  it("AC-025 a purged or quick-exited setup action reports unavailable while a retained action expands its tail", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seedSetupThread(client);
+    const originalWebSocket = globalThis.WebSocket;
+    RecordingWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", RecordingWebSocket);
+    try {
+      renderApp(client);
+      expect(await screen.findByText("source ready")).toBeInTheDocument();
+      act(() => {
+        client.emit({
+          seq: 22,
+          stream_id: "thread:thread-1",
+          event: {
+            type: "activity",
+            activity: worktreeSetupActivity([
+              setupAction({
+                action_id: "install",
+                commands: [setupCommand("install", "npm install")],
+                status: "running",
+                pty_session_id: "pty-setup-run",
+                output_available: true,
+              }),
+              setupAction({
+                action_id: "verify",
+                commands: [setupCommand("verify", "npm run verify")],
+                status: "succeeded",
+                pty_session_id: "pty-setup-quick",
+                output_available: false,
+                reason:
+                  "the setup terminal is no longer running and its output is unavailable",
+              }),
+              setupAction({
+                action_id: "purge",
+                commands: [setupCommand("purge", "npm run purge")],
+                status: "running",
+                pty_session_id: "pty-purged",
+                output_available: false,
+                reason: "terminal output expired with the workspace purge",
+              }),
+            ]),
+          },
+        });
+      });
+
+      expect(
+        await screen.findByText("braid/setup-card-4f2b"),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryAllByText(/^Running$/i),
+        "an exited or purged setup terminal is not an empty running state",
+      ).toHaveLength(0);
+      expect(
+        screen.queryAllByText(/^Succeeded$/i),
+        "a quick-exited action is not permanently reported as succeeded",
+      ).toHaveLength(0);
+      expect(
+        screen.getAllByText(/unavailable|no longer running|expired/i).length,
+      ).toBeGreaterThan(0);
+
+      const toggle = setupActionToggle("install");
+      expect(toggle, "retained setup action expand control").not.toBeNull();
+      await user.click(toggle as HTMLElement);
+      await waitFor(() =>
+        expect(
+          RecordingWebSocket.instances.some((socket) =>
+            socket.url.includes("/ws/pty/pty-setup-run"),
+          ),
+        ).toBe(true),
+      );
+      const socket = RecordingWebSocket.instances.find((candidate) =>
+        candidate.url.includes("/ws/pty/pty-setup-run"),
+      );
+      act(() => {
+        socket?.onmessage?.({
+          data: new TextEncoder().encode("tail-line-from-replay").buffer,
+        });
+      });
+      expect(
+        await screen.findByText(/tail-line-from-replay/),
+        "the retained action streams its tail",
+      ).toBeInTheDocument();
+      expect(
+        RecordingWebSocket.instances.some((candidate) =>
+          candidate.url.includes("pty-purged"),
+        ),
+        "a purged action opens no tail socket",
+      ).toBe(false);
+    } finally {
+      vi.stubGlobal("WebSocket", originalWebSocket);
+    }
+  });
+
+  it("AC-025 Open terminal reopens the retained setup PTY after the drawer switched sessions", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seedSetupThread(client);
+    const originalWebSocket = globalThis.WebSocket;
+    RecordingWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", RecordingWebSocket);
+    try {
+      renderApp(client);
+      expect(await screen.findByText("source ready")).toBeInTheDocument();
+      act(() => {
+        client.emit({
+          seq: 23,
+          stream_id: "thread:thread-1",
+          event: {
+            type: "activity",
+            activity: worktreeSetupActivity([
+              setupAction({
+                action_id: "install",
+                commands: [setupCommand("install", "npm install")],
+                status: "running",
+                pty_session_id: "pty-setup-run",
+                output_available: true,
+              }),
+            ]),
+          },
+        });
+      });
+
+      await user.click(
+        await screen.findByRole("button", { name: /open terminal/i }),
+      );
+      await waitFor(() =>
+        expect(screen.getByLabelText("Terminal session")).toHaveValue(
+          "pty-setup-run",
+        ),
+      );
+
+      client.http.createPtySession.mockResolvedValue({
+        session_id: "pty-new",
+        status: "running",
+      });
+      await user.click(screen.getByRole("button", { name: /new terminal/i }));
+      await waitFor(() =>
+        expect(screen.getByLabelText("Terminal session")).toHaveValue(
+          "pty-new",
+        ),
+      );
+
+      await user.click(screen.getByRole("button", { name: /open terminal/i }));
+      await waitFor(() =>
+        expect(
+          screen.getByLabelText("Terminal session"),
+          "re-requesting the setup PTY restores the retained session",
+        ).toHaveValue("pty-setup-run"),
+      );
+    } finally {
+      vi.stubGlobal("WebSocket", originalWebSocket);
+    }
+  });
+
+  it("AC-028 fork conversation dispatches thread_fork, selects the fork, and the source divider reopens it", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seedForkSource(client);
+    const target = thread({
+      thread_id: "thread-fork",
+      title: "Auth refactor (fork)",
+      updated_at: 11,
+      forked_from_thread_id: "thread-1",
+    });
+    const baseSubmit = client.submit.getMockImplementation();
+    if (!baseSubmit) {
+      throw new Error("fake submit implementation missing");
+    }
+    client.submit.mockImplementation(async (command: unknown) => {
+      const record = asRecord(command);
+      if (record?.method === "thread_fork") {
+        client.emit({
+          seq: 60,
+          stream_id: "thread:thread-fork",
+          event: { type: "thread_created", thread: target },
+        });
+        client.emit({
+          seq: 61,
+          stream_id: "thread:thread-1",
+          event: {
+            type: "activity",
+            activity: {
+              activity_id: "act-fork",
+              thread_id: "thread-1",
+              turn_id: null,
+              kind: "fork",
+              summary: "Conversation forked to Auth refactor (fork)",
+              payload: { target_thread_id: "thread-fork" },
+              created_at: 61,
+            },
+          },
+        });
+        return target;
+      }
+      return baseSubmit(command);
+    });
+
+    renderApp(client);
+    expect(await screen.findByText("source done")).toBeInTheDocument();
+    const forkAction = await screen.findByRole("button", {
+      name: /fork conversation/i,
+    });
+    await user.click(forkAction);
+    const dialog = screen.queryByRole("dialog");
+    if (dialog) {
+      const confirm = within(dialog).queryByRole("button", {
+        name: /^(confirm|create|fork|fork conversation|create fork)$/i,
+      });
+      if (confirm) {
+        await user.click(confirm);
+      }
+    }
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_fork")).toEqual([
+        expect.objectContaining({
+          method: "thread_fork",
+          thread_id: "thread-1",
+        }),
+      ]),
+    );
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getAllByText("Auth refactor (fork)").length,
+      ).toBeGreaterThan(0),
+    );
+
+    const sidebar = screen.getByRole("complementary", {
+      name: /projects/i,
+    });
+    await user.click(within(sidebar).getByText("Auth refactor"));
+    await waitFor(() =>
+      expect(
+        within(workspace).getAllByText("Auth refactor").length,
+      ).toBeGreaterThan(0),
+    );
+    const openFork = await screen.findByRole("button", {
+      name: /open fork/i,
+    });
+    await user.click(openFork);
+    await waitFor(() =>
+      expect(
+        within(workspace).getAllByText("Auth refactor (fork)").length,
+      ).toBeGreaterThan(0),
+    );
+  });
+
+  type ForkRefusalCase = {
+    label: string;
+    status: Thread["status"];
+    supportsFork: boolean;
+    workspace: Workspace;
+    reason: string;
+    pattern: RegExp;
+  };
+
+  const forkRefusalCases: ForkRefusalCase[] = [
+    {
+      label: "an isolated worktree",
+      status: "idle",
+      supportsFork: true,
+      workspace: workspaceFixture(),
+      reason:
+        "forks require a shared main workspace; an isolated worktree cannot be forked",
+      pattern: /shared main workspace|isolated worktree|cannot be forked/i,
+    },
+    {
+      label: "a running source",
+      status: "working",
+      supportsFork: true,
+      workspace: workspaceFixture({
+        kind: "main",
+        branch_name: "main",
+        worktree_path: "/work/braid",
+      }),
+      reason:
+        "a thread with a queued, running or approval-waiting turn cannot be forked",
+      pattern:
+        /queued|running|approval-waiting|active turn|finish.*turn|cannot be forked/i,
+    },
+    {
+      label: "a non-forkable provider",
+      status: "idle",
+      supportsFork: false,
+      workspace: workspaceFixture({
+        kind: "main",
+        branch_name: "main",
+        worktree_path: "/work/braid",
+      }),
+      reason: "provider `codex` does not support forking this conversation",
+      pattern: /does not support forking|unsupported|not support.*fork/i,
+    },
+  ];
+
+  it.each(forkRefusalCases)(
+    "AC-029 a fork refusal for $label surfaces the reason and creates nothing",
+    async (refusal) => {
+      const user = userEvent.setup();
+      const client = createFakeClient();
+      seedForkSource(client, {
+        status: refusal.status,
+        supportsFork: refusal.supportsFork,
+        workspace: refusal.workspace,
+      });
+      client.failMethod = "thread_fork";
+      client.failMessage = refusal.reason;
+      renderApp(client);
+      expect(await screen.findByText("source done")).toBeInTheDocument();
+
+      const requested = await requestFork(user);
+      if (requested) {
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent(refusal.pattern);
+      } else {
+        expect(
+          workspaceSurfaceText(),
+          "the unavailable fork action explains its canonical reason",
+        ).toMatch(refusal.pattern);
+      }
+
+      const sidebar = screen.getByRole("complementary", {
+        name: /projects/i,
+      });
+      expect(within(sidebar).queryByText(/\(fork\)/)).toBeNull();
+      const workspace = screen.getByRole("region", {
+        name: /thread workspace/i,
+      });
+      expect(workspace).not.toHaveTextContent(/\(fork\)/);
+      expect(
+        within(workspace).getAllByText("Auth refactor").length,
+        "the source thread stays selected",
+      ).toBeGreaterThan(0);
+    },
+  );
 });

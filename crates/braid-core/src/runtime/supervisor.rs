@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    ServerEvent, Thread, Turn,
+    ServerEvent, SubagentStatus, Thread, Turn,
 };
 use braid_protocol::rpc::EventEnvelope;
+use serde_json::Value;
 use sqlx::{AssertSqlSafe, Row, Sqlite};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
@@ -22,13 +23,14 @@ use tokio::task::JoinHandle;
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
-    NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput, TurnContext,
-    UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
+    TurnContext, UserInputAnswers,
 };
 use crate::runtime::RuntimeSink;
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
+use crate::runtime::subagents;
 use crate::storage::{Storage, THREAD_COLUMNS, thread_from_row};
 
 /// Depth of the channel between an adapter and its forwarding task.
@@ -49,6 +51,90 @@ struct ActiveRun {
     handle: crate::ports::TurnHandle,
     adapter: Arc<dyn ProviderAdapter>,
     forwarder: Option<JoinHandle<()>>,
+}
+
+/// One field of the structured question recorded on an approval request.
+pub(crate) struct QuestionField {
+    pub(crate) id: String,
+    pub(crate) text: String,
+    pub(crate) required: bool,
+}
+
+/// The ordered answers a decision submits for one structured question.
+pub(crate) struct QuestionSubmission {
+    pub(crate) fields: Vec<QuestionField>,
+    pub(crate) answers: Vec<String>,
+}
+
+/// Reads the fields of a recorded structured question.
+///
+/// An OpenCode v2 form carries `fields` keyed by `key`, while a provider-neutral payload carries
+/// `questions` with an `id` and `text`. Absent, misshapen or non-array metadata yields no fields
+/// instead of an error, so an unreadable payload can never panic the provider path.
+pub(crate) fn question_fields(payload: &Value) -> Vec<QuestionField> {
+    let Some(fields) = payload
+        .get("questions")
+        .or_else(|| payload.get("fields"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .map(|field| QuestionField {
+            id: field
+                .get("id")
+                .or_else(|| field.get("key"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            text: field
+                .get("text")
+                .or_else(|| field.get("label"))
+                .or_else(|| field.get("title"))
+                .or_else(|| field.get("question"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            required: field
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        })
+        .collect()
+}
+
+/// The ordered answers a decision submits for a structured question.
+///
+/// `answers` is authoritative when the client sent it, and the legacy single `answer` becomes a
+/// one-element list otherwise. An answered decision that leaves a required field blank or
+/// unanswered yields `None`, so the command path can keep the approval pending and the provider
+/// path can refuse to resume with a partial answer.
+pub(crate) fn question_submission(
+    payload: &Value,
+    decision: &ApprovalDecision,
+) -> Option<QuestionSubmission> {
+    let answers = decision
+        .answers
+        .clone()
+        .unwrap_or_else(|| vec![decision.answer.clone().unwrap_or_default()]);
+    let fields = question_fields(payload);
+    if decision.outcome == ApprovalOutcome::Answered {
+        let satisfied = if fields.is_empty() {
+            answers.iter().any(|answer| !answer.trim().is_empty())
+        } else {
+            fields.iter().enumerate().all(|(index, field)| {
+                !field.required
+                    || answers
+                        .get(index)
+                        .is_some_and(|answer| !answer.trim().is_empty())
+            })
+        };
+        if !satisfied {
+            return None;
+        }
+    }
+    Some(QuestionSubmission { fields, answers })
 }
 
 /// Owns every running turn of this host.
@@ -184,11 +270,19 @@ impl ActiveRunSupervisor {
             while let Some(event) = received.recv().await {
                 let approval_request = match &event {
                     NormalizedAgentEvent::ApprovalRequested {
-                        request_id, kind, ..
-                    } => Some((request_id.clone(), *kind)),
+                        request_id,
+                        kind,
+                        request,
+                    } => Some((request_id.clone(), *kind, request.clone())),
+                    NormalizedAgentEvent::ChildApprovalRequested {
+                        request_id,
+                        kind,
+                        request,
+                        ..
+                    } => Some((request_id.clone(), *kind, request.clone())),
                     _ => None,
                 };
-                if let Some((request_id, kind)) = approval_request {
+                if let Some((request_id, kind, request)) = approval_request {
                     // Register before forwarding so a decision that arrives while the sink is still
                     // persisting the request is queued instead of lost.
                     let decision = router.register(&request_id);
@@ -199,17 +293,26 @@ impl ActiveRunSupervisor {
                         let Ok(decision) = decision.await else {
                             return;
                         };
-                        // A structured question resumes with the answer the client supplied; every
-                        // other kind resumes with the approve/deny decision itself.
+                        // A structured question resumes with the ordered answers the client
+                        // supplied; every other kind resumes with the approve/deny decision itself.
                         let result = match kind {
                             ApprovalKind::UserInputQuestion => {
-                                let answer = decision.answer.clone().unwrap_or_default();
+                                let Some(submission) =
+                                    question_submission(&request.payload, &decision)
+                                else {
+                                    tracing::warn!(
+                                        %request_id,
+                                        "structured question kept pending: the decision leaves \
+                                         a required answer blank"
+                                    );
+                                    return;
+                                };
                                 adapter
                                     .respond_user_input(
                                         &handle,
                                         &request_id,
                                         UserInputAnswers {
-                                            answers: vec![answer],
+                                            answers: submission.answers,
                                         },
                                     )
                                     .await
@@ -283,6 +386,51 @@ impl ActiveRunSupervisor {
             .map_err(|error| CoreError::Provider(error.to_string()))
     }
 
+    /// Send operator text to a live provider-native subagent of a supervised turn.
+    ///
+    /// Only an adapter that advertises the child steering capability is called; every other case
+    /// reports the command as rejected before any provider transport is touched.
+    pub async fn steer_subagent(
+        &self,
+        turn_id: &str,
+        subagent_id: &str,
+        text: &str,
+    ) -> Result<(), CoreError> {
+        let (handle, adapter) = self.run(turn_id).ok_or_else(|| {
+            CoreError::InvalidState(format!("turn `{turn_id}` is no longer actionable"))
+        })?;
+        if !adapter.capabilities().supports_subagent_steer {
+            return Err(CoreError::InvalidState(format!(
+                "subagent steer is unsupported for provider `{}`",
+                adapter.provider_id()
+            )));
+        }
+        adapter
+            .steer_subagent(&handle, subagent_id, text)
+            .await
+            .map_err(subagent_control_error)
+    }
+
+    /// Cancel a live provider-native subagent of a supervised turn.
+    ///
+    /// Only an adapter that advertises the child cancel capability is called; every other case
+    /// reports the command as rejected before any provider transport is touched.
+    pub async fn cancel_subagent(&self, turn_id: &str, subagent_id: &str) -> Result<(), CoreError> {
+        let (handle, adapter) = self.run(turn_id).ok_or_else(|| {
+            CoreError::InvalidState(format!("turn `{turn_id}` is no longer actionable"))
+        })?;
+        if !adapter.capabilities().supports_subagent_cancel {
+            return Err(CoreError::InvalidState(format!(
+                "subagent cancel is unsupported for provider `{}`",
+                adapter.provider_id()
+            )));
+        }
+        adapter
+            .cancel_subagent(&handle, subagent_id)
+            .await
+            .map_err(subagent_control_error)
+    }
+
     /// Whether a turn is currently supervised.
     pub fn is_active(&self, turn_id: &str) -> bool {
         lock(&self.runs).contains_key(turn_id)
@@ -344,7 +492,7 @@ impl ActiveRunSupervisor {
             .await?;
             let event = ServerEvent::TurnInterrupted {
                 thread_id: thread_id.clone(),
-                turn_id,
+                turn_id: turn_id.clone(),
             };
             let seq = insert_event(
                 &mut transaction,
@@ -354,7 +502,6 @@ impl ActiveRunSupervisor {
                 now,
             )
             .await?;
-            let update = mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
             let stream_id = thread_stream_id(&thread_id);
             published.push((
                 thread_id.clone(),
@@ -364,6 +511,39 @@ impl ActiveRunSupervisor {
                     event,
                 },
             ));
+            // A host that crashed mid-turn leaves its child runs nonterminal; close each one and
+            // commit its completion with the interruption so a fresh snapshot never shows a live
+            // child under a terminal turn.
+            let closed = subagents::close_turn_child_runs(
+                &mut transaction,
+                &turn_id,
+                SubagentStatus::Cancelled,
+                now,
+            )
+            .await?;
+            for run in closed {
+                let event = ServerEvent::SubagentCompleted {
+                    thread_id: thread_id.clone(),
+                    run,
+                };
+                let seq = insert_event(
+                    &mut transaction,
+                    &thread_id,
+                    "subagent_completed",
+                    &event,
+                    now,
+                )
+                .await?;
+                published.push((
+                    thread_id.clone(),
+                    EventEnvelope {
+                        seq,
+                        stream_id: stream_id.clone(),
+                        event,
+                    },
+                ));
+            }
+            let update = mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
             published.push((thread_id, update));
             turns_interrupted += 1;
         }
@@ -387,6 +567,7 @@ impl ActiveRunSupervisor {
                 outcome: ApprovalOutcome::Cancelled,
                 modified_input: None,
                 answer: None,
+                answers: None,
             };
             sqlx::query(
                 "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, resolved_at = ? \
@@ -403,6 +584,7 @@ impl ActiveRunSupervisor {
                     approval_id,
                     thread_id: thread_id.clone(),
                     turn_id,
+                    subagent_id: None,
                     kind: decode_wire(kind_raw)?,
                     status: ApprovalStatus::Cancelled,
                     request: serde_json::from_str::<ApprovalRequest>(&request_json)?,
@@ -537,6 +719,19 @@ async fn mark_thread_interrupted(
 
 fn decode_wire<T: serde::de::DeserializeOwned>(raw: String) -> Result<T, CoreError> {
     Ok(serde_json::from_value(serde_json::Value::String(raw))?)
+}
+
+/// Maps a failed child control onto the wire code that describes why it was rejected.
+///
+/// An adapter that reports the capability as unavailable is an invalid state for the addressed run
+/// rather than a provider failure, so a client can render it beside the disable reason.
+fn subagent_control_error(error: AdapterError) -> CoreError {
+    match error {
+        AdapterError::Unsupported(message) => {
+            CoreError::InvalidState(format!("subagent control is unsupported: {message}"))
+        }
+        other => CoreError::Provider(other.to_string()),
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

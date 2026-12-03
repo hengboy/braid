@@ -13,7 +13,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, CheckpointKind, InteractionMode,
-    PermissionMode, QuickActionCommand, ToolCallStatus, TurnUsage, UserMessage,
+    PermissionMode, QuickActionCommand, SubagentCapabilities, SubagentItemKind, SubagentStatus,
+    ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -27,9 +28,12 @@ use serde::{Deserialize, Serialize};
 ///
 /// The tagged representation is shared by the in-flight broadcast path and the persisted event
 /// log, so a resumed client decodes both through the same type. `Unknown` keeps a frame from a
-/// newer adapter from failing the whole decode.
+/// newer adapter from failing the whole decode. Every tool-completion frame carries its typed
+/// evidence inline because that evidence travels the same broadcast and persisted path and is
+/// decoded on every replay, so a boxed field would only add an allocation to each decode.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum NormalizedAgentEvent {
     /// The provider accepted the turn and, when it has one, its resumable session id.
     TurnStarted { provider_session_id: Option<String> },
@@ -50,6 +54,12 @@ pub enum NormalizedAgentEvent {
         tool_call_id: String,
         status: ToolCallStatus,
         output_preview: Option<String>,
+        /// Process exit code, when the provider reports one.
+        #[serde(default)]
+        exit_code: Option<i32>,
+        /// Typed evidence the provider attached to the result.
+        #[serde(default)]
+        metadata: Option<ToolCallMetadata>,
     },
     /// The provider needs a human decision before it may continue.
     ApprovalRequested {
@@ -57,8 +67,53 @@ pub enum NormalizedAgentEvent {
         kind: ApprovalKind,
         request: ApprovalRequest,
     },
+    /// A provider-native child run started under the parent turn.
+    SubagentStarted {
+        subagent_id: String,
+        parent_tool_call_id: Option<String>,
+        title: String,
+        prompt: String,
+        capabilities: SubagentCapabilities,
+    },
+    /// A child run reported newer short progress.
+    SubagentProgress {
+        subagent_id: String,
+        progress: String,
+    },
+    /// A child run streamed one bounded evidence item.
+    SubagentItem {
+        subagent_id: String,
+        kind: SubagentItemKind,
+        text: String,
+        blob_sha256: Option<String>,
+    },
+    /// A child run reached a terminal state.
+    SubagentCompleted {
+        subagent_id: String,
+        status: SubagentStatus,
+        result_preview: Option<String>,
+        error_code: Option<String>,
+    },
+    /// A child run needs a human decision, delivered through the parent transport.
+    ChildApprovalRequested {
+        subagent_id: String,
+        request_id: String,
+        kind: ApprovalKind,
+        request: ApprovalRequest,
+    },
     /// The provider's local credentials are missing, expired or rejected.
     AuthRequired { message: String },
+    /// The provider compacted its context, reporting token counts when it publishes them.
+    ContextCompacted {
+        #[serde(default)]
+        before_tokens: Option<u64>,
+        #[serde(default)]
+        after_tokens: Option<u64>,
+        #[serde(default)]
+        failed: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// The turn finished successfully, optionally reporting token usage.
     TurnCompleted { usage: Option<TurnUsage> },
     /// The turn stopped because of a provider or protocol error.
@@ -255,6 +310,37 @@ pub trait ProviderAdapter: Send + Sync {
 
     /// Cancel a running turn and release its resources.
     async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError>;
+
+    /// Send operator text to a live provider-native subagent owned by this turn.
+    ///
+    /// Adapters without native child sessions report unavailability, so the runtime rejects the
+    /// command instead of leaving a silent no-op.
+    async fn steer_subagent(
+        &self,
+        _handle: &TurnHandle,
+        _subagent_id: &str,
+        _text: &str,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support subagent steering",
+            self.provider_id()
+        )))
+    }
+
+    /// Cancel a live provider-native subagent owned by this turn.
+    ///
+    /// Adapters without native child sessions report unavailability, so the runtime rejects the
+    /// command instead of leaving a silent no-op.
+    async fn cancel_subagent(
+        &self,
+        _handle: &TurnHandle,
+        _subagent_id: &str,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support subagent cancellation",
+            self.provider_id()
+        )))
+    }
 
     /// Answer a pending approval request raised by the provider.
     async fn respond_approval(

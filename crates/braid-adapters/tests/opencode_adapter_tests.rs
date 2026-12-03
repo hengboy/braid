@@ -21,7 +21,7 @@ use braid_core::ports::{
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
-    ToolCallStatus, UserMessage,
+    SubagentItemKind, SubagentStatus, ToolCallStatus, UserMessage,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -592,7 +592,7 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::ToolCompleted { tool_call_id, status, output_preview }
+            NormalizedAgentEvent::ToolCompleted { tool_call_id, status, output_preview, .. }
                 if tool_call_id == "tool-1"
                     && *status == ToolCallStatus::Completed
                     && output_preview.as_deref() == Some("done")
@@ -602,7 +602,7 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
     assert!(
         events.iter().any(|event| matches!(
             event,
-            NormalizedAgentEvent::ToolCompleted { tool_call_id, status, output_preview }
+            NormalizedAgentEvent::ToolCompleted { tool_call_id, status, output_preview, .. }
                 if tool_call_id == "tool-2"
                     && *status == ToolCallStatus::Failed
                     && output_preview.as_deref() == Some("boom")
@@ -888,6 +888,92 @@ async fn approval_and_form_replies_use_v2_decision_and_answer_bodies() {
             json!({"answer":{"name":"Alice"}})
         ),
         "v2 replies must use decision and answer bodies"
+    );
+}
+
+// REQ-014 / AC-019: the ordered answers the supervisor extracts reach the OpenCode form-reply
+// body mapped positionally onto the recorded field keys, not onto sorted or invented keys.
+#[tokio::test]
+async fn two_field_form_reply_maps_ordered_answers_to_recorded_field_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"form.created","data":{"form":{"id":"form-2","sessionID":"session-1","title":"Release","fields":[{"key":"zeta","type":"string"},{"key":"alpha","type":"string"}]}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start two-field form turn");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested {
+                    request_id,
+                    kind,
+                    request,
+                }) => {
+                    assert_eq!(kind, ApprovalKind::UserInputQuestion);
+                    let keys: Vec<&str> = request.payload["fields"]
+                        .as_array()
+                        .expect("form fields")
+                        .iter()
+                        .filter_map(|field| field["key"].as_str())
+                        .collect();
+                    assert_eq!(
+                        keys,
+                        vec!["zeta", "alpha"],
+                        "the form keeps its recorded field order"
+                    );
+                    adapter
+                        .respond_user_input(
+                            &handle,
+                            &request_id,
+                            UserInputAnswers {
+                                answers: vec!["first answer".into(), "second answer".into()],
+                            },
+                        )
+                        .await
+                        .expect("respond with both answers");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the form request"),
+            }
+        }
+    })
+    .await
+    .expect("the form request should arrive within the timeout");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let form = requests
+        .iter()
+        .find(|entry| entry.path == "/api/session/session-1/form/form-2/reply")
+        .unwrap_or_else(|| panic!("form reply should be recorded: {requests:?}"));
+    let body: Value = serde_json::from_str(&form.body).expect("form reply body should be JSON");
+    let answer = body["answer"]
+        .as_object()
+        .unwrap_or_else(|| panic!("form reply must carry an answer object: {body}"));
+    assert_eq!(answer.len(), 2, "one answer per field: {body}");
+    assert_eq!(
+        answer.get("zeta"),
+        Some(&json!("first answer")),
+        "the first submitted answer maps to the first recorded field: {body}"
+    );
+    assert_eq!(
+        answer.get("alpha"),
+        Some(&json!("second answer")),
+        "the second submitted answer maps to the second recorded field: {body}"
     );
 }
 
@@ -2138,4 +2224,589 @@ async fn activation_only_provider_filter_that_drops_every_row_is_not_authoritati
         vec!["auto-only/auto-detected", "auto-only/second-detected"],
         "an activation-only filter that removes every row must not replace the catalog with the fallback: {models:?}"
     );
+}
+
+// AC-003: The adapter passes each provider tool name and structured input through
+// unchanged at the public event boundary. Classification is the shared core module's
+// responsibility, not an adapter wire field.
+#[test]
+fn tool_event_passthrough_preserves_name_and_input() {
+    let cases = [
+        ("bash", json!({ "command": "cargo test" })),
+        ("write", json!({ "filePath": "src/a.ts" })),
+        ("read", json!({ "filePath": "src/a.ts" })),
+        ("grep", json!({ "pattern": "needle" })),
+        ("websearch", json!({ "query": "braid" })),
+        ("webfetch", json!({ "url": "https://example.test/doc" })),
+        ("Skill", json!({ "skill": "planning", "args": "build it" })),
+        ("future_tool_xyz", json!({})),
+    ];
+    for (name, input) in cases {
+        let event = NormalizedAgentEvent::ToolStarted {
+            tool_call_id: format!("call-{name}"),
+            name: name.to_owned(),
+            input: input.clone(),
+        };
+        let value = serde_json::to_value(&event).expect("event must serialize");
+        assert_eq!(value["type"], json!("tool_started"));
+        assert_eq!(value["name"], json!(name), "name for {name}");
+        assert_eq!(value["input"], input, "input for {name}");
+    }
+}
+
+// REQ-016 / AC-022: a parent `session.tool.input.started` frame that launches a child tool is
+// followed by the child session's own recorded v2 frames. The child session id is the stable run
+// id, the launching tool id is the parent tool call, and the child frames become ordered subagent
+// items instead of leaking into the parent's text or tool stream.
+fn child_session_created() -> String {
+    json!({
+        "type": "session.created",
+        "data": {
+            "sessionID": "session-child",
+            "parentID": "session-1",
+            "title": "Explore the repo",
+        },
+    })
+    .to_string()
+}
+
+fn child_frame(kind: &str, data: Value) -> String {
+    json!({ "type": kind, "data": data }).to_string()
+}
+
+fn child_text(delta: &str) -> String {
+    child_frame(
+        "session.text.delta",
+        json!({ "sessionID": "session-child", "delta": delta }),
+    )
+}
+
+fn child_reasoning(delta: &str) -> String {
+    child_frame(
+        "session.reasoning.delta",
+        json!({ "sessionID": "session-child", "delta": delta }),
+    )
+}
+
+fn child_tool_started(id: &str, name: &str) -> String {
+    child_frame(
+        "session.tool.input.started",
+        json!({ "sessionID": "session-child", "id": id, "name": name, "input": {"command": "ls"} }),
+    )
+}
+
+fn child_tool_succeeded(id: &str, text: &str) -> String {
+    child_frame(
+        "session.tool.success",
+        json!({
+            "sessionID": "session-child",
+            "id": id,
+            "content": [{"type": "text", "text": text}],
+            "executed": true,
+        }),
+    )
+}
+
+fn child_execution_succeeded() -> String {
+    child_frame(
+        "session.execution.succeeded",
+        json!({ "sessionID": "session-child" }),
+    )
+}
+
+fn parent_tool_started(id: &str, name: &str, input: Value) -> String {
+    child_frame(
+        "session.tool.input.started",
+        json!({ "sessionID": "session-1", "id": id, "name": name, "input": input }),
+    )
+}
+
+fn parent_execution_succeeded() -> String {
+    child_frame(
+        "session.execution.succeeded",
+        json!({ "sessionID": "session-1" }),
+    )
+}
+
+fn subagent_items(events: &[NormalizedAgentEvent], subagent_id: &str) -> Vec<NormalizedAgentEvent> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::SubagentItem { subagent_id: id, .. } if id == subagent_id
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn ac022_child_session_frames_stream_ordered_subagent_items_and_completion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "tool-task-1",
+                "task",
+                json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
+            ),
+            child_session_created(),
+            child_reasoning("child reasoning"),
+            child_text("child answer"),
+            child_tool_started("child-tool-1", "shell"),
+            child_tool_succeeded("child-tool-1", "listed files"),
+            child_execution_succeeded(),
+            child_frame(
+                "session.tool.success",
+                json!({
+                    "sessionID": "session-1",
+                    "id": "tool-task-1",
+                    "content": [{"type": "text", "text": "child finished"}],
+                    "executed": true,
+                }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                title,
+                prompt,
+                capabilities,
+            } => Some((
+                subagent_id.clone(),
+                parent_tool_call_id.clone(),
+                title.clone(),
+                prompt.clone(),
+                capabilities.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started.len(),
+        1,
+        "one launching tool frame must start exactly one child run: {events:?}"
+    );
+    let (subagent_id, parent_tool_call_id, title, prompt, capabilities) = started[0].clone();
+    assert_eq!(
+        parent_tool_call_id.as_deref(),
+        Some("tool-task-1"),
+        "the child run must be tied to the parent tool call"
+    );
+    assert!(
+        title.contains("Explore"),
+        "the child run keeps the provider title: {title}"
+    );
+    assert!(
+        prompt.contains("Inspect the repo"),
+        "the child run keeps the launch prompt: {prompt}"
+    );
+    assert!(
+        capabilities.native_child_events,
+        "a child that streams items advertises native child events"
+    );
+
+    let items = subagent_items(&events, &subagent_id);
+    let kinds: Vec<SubagentItemKind> = items
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        &kinds[..3],
+        &[
+            SubagentItemKind::Reasoning,
+            SubagentItemKind::Message,
+            SubagentItemKind::Tool
+        ],
+        "child items arrive in provider order: {events:?}"
+    );
+    assert!(
+        kinds[3..]
+            .iter()
+            .all(|kind| *kind == SubagentItemKind::Tool),
+        "only further child tool evidence may follow: {kinds:?}"
+    );
+    let texts: Vec<&str> = items
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts[0], "child reasoning");
+    assert_eq!(texts[1], "child answer");
+    assert!(
+        texts[2].contains("shell"),
+        "the child tool item keeps its tool evidence: {texts:?}"
+    );
+    assert_eq!(
+        texts.iter().filter(|text| **text == "child answer").count(),
+        1,
+        "a child item already present must not be duplicated: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } if text == "child answer"
+        )),
+        "child text must not leak into the parent answer: {events:?}"
+    );
+
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                result_preview,
+                ..
+            } => Some((subagent_id.clone(), *status, result_preview.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed.len(),
+        1,
+        "the child must reach exactly one terminal state: {events:?}"
+    );
+    assert_eq!(completed[0].0, subagent_id);
+    assert_eq!(completed[0].1, SubagentStatus::Completed);
+    assert!(
+        completed[0]
+            .2
+            .as_deref()
+            .is_some_and(|preview| preview.contains("child finished")),
+        "the completed run reports its result preview: {completed:?}"
+    );
+}
+
+#[tokio::test]
+async fn ac023_child_approval_replies_to_the_child_session_transport() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "tool-task-1",
+                "task",
+                json!({ "prompt": "Inspect the repo" }),
+            ),
+            child_session_created(),
+            child_text("child answer"),
+            child_frame(
+                "permission.asked",
+                json!({
+                    "id": "perm-child",
+                    "sessionID": "session-child",
+                    "action": "bash",
+                    "resources": ["rm -rf build"],
+                }),
+            ),
+            child_execution_succeeded(),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut answered = false;
+        while let Some(event) = rx.recv().await {
+            if !answered
+                && let NormalizedAgentEvent::ChildApprovalRequested { request_id, .. } = &event
+            {
+                adapter
+                    .respond_approval(&handle, request_id, approved_once())
+                    .await
+                    .expect("a live child approval answers through the parent transport");
+                answered = true;
+            }
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the turn reaches its terminal event");
+
+    let request = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::ChildApprovalRequested {
+                subagent_id,
+                request_id,
+                kind,
+                request,
+            } => {
+                assert_eq!(*kind, ApprovalKind::ToolApproval);
+                assert_eq!(request.command.as_deref(), Some("rm -rf build"));
+                Some((subagent_id.clone(), request_id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the child permission frame raises a child approval");
+    assert!(!request.0.is_empty(), "the child approval names its run");
+    assert_eq!(request.1, "perm-child");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::SubagentItem { text, .. } if text == "child answer"
+        )),
+        "approval routing keeps the child stream alive: {events:?}"
+    );
+
+    let requests = server.state.requests.lock().await;
+    let reply = requests
+        .iter()
+        .find(|request| request.path == "/api/session/session-child/permission/perm-child/reply")
+        .unwrap_or_else(|| {
+            panic!("the reply must target the child session transport: {requests:?}")
+        });
+    let body: Value = serde_json::from_str(&reply.body).expect("reply body is JSON");
+    assert_eq!(
+        body["decision"],
+        json!("once"),
+        "the approval decision travels to the provider: {body}"
+    );
+}
+
+fn approved_once() -> ApprovalDecision {
+    ApprovalDecision {
+        outcome: ApprovalOutcome::Approved,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn ac033_late_child_approval_is_not_routed_to_the_live_transport() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "tool-task-1",
+                "task",
+                json!({ "prompt": "Inspect the repo" }),
+            ),
+            child_session_created(),
+            child_execution_succeeded(),
+            child_frame(
+                "permission.asked",
+                json!({
+                    "id": "perm-late",
+                    "sessionID": "session-child",
+                    "action": "bash",
+                    "resources": ["rm -rf build"],
+                }),
+            ),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let events = collect_to_completion(&mut rx).await;
+
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ChildApprovalRequested { request_id, .. }
+                if request_id == "perm-late"
+        )),
+        "an approval for an ended child run is not raised: {events:?}"
+    );
+    let refused = adapter
+        .respond_approval(&handle, "perm-late", approved_once())
+        .await;
+    assert!(
+        refused.is_err(),
+        "a late child approval must be refused instead of routed: {refused:?}"
+    );
+    let requests = server.state.requests.lock().await;
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.path.contains("perm-late")),
+        "no provider transport call may carry a late child approval: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn ac023_child_steer_and_cancel_post_to_the_child_session_endpoints() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "tool-task-1",
+                "task",
+                json!({ "prompt": "Inspect the repo" }),
+            ),
+            child_session_created(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let subagent_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::SubagentStarted { subagent_id, .. }) => {
+                    return subagent_id;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the child started"),
+            }
+        }
+    })
+    .await
+    .expect("the child session should announce its run");
+    assert_eq!(subagent_id, "session-child");
+
+    adapter
+        .steer_subagent(&handle, &subagent_id, "focus on the parser")
+        .await
+        .expect("a live child accepts a steer prompt");
+    adapter
+        .cancel_subagent(&handle, &subagent_id)
+        .await
+        .expect("a live child accepts a cancel interrupt");
+
+    let requests = server.state.requests.lock().await;
+    let prompt = requests
+        .iter()
+        .find(|request| request.path == "/api/session/session-child/prompt")
+        .unwrap_or_else(|| panic!("the steer must prompt the child session: {requests:?}"));
+    let body: Value = serde_json::from_str(&prompt.body).expect("steer body is JSON");
+    assert_eq!(
+        body,
+        json!({ "text": "focus on the parser" }),
+        "the steer text travels to the child session prompt"
+    );
+    let interrupt = requests
+        .iter()
+        .find(|request| request.path == "/api/session/session-child/interrupt")
+        .unwrap_or_else(|| panic!("the cancel must interrupt the child session: {requests:?}"));
+    assert!(
+        interrupt.body.is_empty(),
+        "an interrupt carries no body: {}",
+        interrupt.body
+    );
+}
+
+#[test]
+fn ac023_opencode_capabilities_report_native_child_events_and_controls() {
+    let capabilities = OpenCodeAdapter::new().capabilities();
+    assert!(
+        capabilities.supports_subagent_events,
+        "child session frames normalize to subagent events"
+    );
+    assert!(
+        capabilities.supports_subagent_steer,
+        "a child session accepts a new prompt"
+    );
+    assert!(
+        capabilities.supports_subagent_cancel,
+        "a child session accepts an interrupt"
+    );
+    assert!(
+        capabilities.supports_child_approval,
+        "a child session raises its own permission request"
+    );
+    assert!(
+        capabilities.supports_session_fork,
+        "the adapter implements session fork"
+    );
+}
+
+#[tokio::test]
+async fn session_compacted_event_normalizes_to_shared_compaction_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.compacted","data":{"sessionID":"session-1"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}})
+                .to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let events = collect_to_completion(&mut rx).await;
+    let compaction = events
+        .iter()
+        .find(|event| {
+            serde_json::to_value(event)
+                .ok()
+                .is_some_and(|value| value["type"] == json!("context_compacted"))
+        })
+        .unwrap_or_else(|| panic!("session.compacted must normalize: {events:?}"));
+    let value = serde_json::to_value(compaction).expect("compaction event json");
+    assert_eq!(value["failed"], json!(false));
+    assert!(value["before_tokens"].is_null(), "{value}");
+    assert!(value["after_tokens"].is_null(), "{value}");
 }

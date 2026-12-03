@@ -10,7 +10,7 @@ use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext, Turn
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, InteractionMode, PermissionMode, UserMessage,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 fn fixture() -> PathBuf {
@@ -48,6 +48,29 @@ fn adapter() -> AcpAdapter {
             args: vec![fixture().to_string_lossy().into_owned()],
         },
     )
+}
+
+/// Writes a temporary copy of the fake agent that also reports one successful and one failed
+/// `compaction_update`. The checked-in fixture stays untouched.
+fn compaction_fixture(dir: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(fixture()).expect("read fake acp agent");
+    let anchor = r#"    update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "hello from acp" },
+    });"#;
+    assert!(source.contains(anchor), "fixture chunk anchor changed");
+    let patched = source.replace(
+        anchor,
+        &format!(
+            "{anchor}\n    update({{\n      sessionUpdate: \"compaction_update\",\n      \
+             compactionId: \"cmp-1\",\n      status: \"completed\",\n    }});\n    \
+             update({{\n      sessionUpdate: \"compaction_update\",\n      compactionId: \
+             \"cmp-2\",\n      status: \"failed\",\n      error: \"summary model unavailable\",\n    }});"
+        ),
+    );
+    let path = dir.join("fake_acp_compaction.mjs");
+    std::fs::write(&path, patched).expect("write compaction fixture");
+    path
 }
 
 fn log_lines(path: &Path) -> Vec<Value> {
@@ -190,6 +213,42 @@ async fn acp_streams_text_reasoning_tools_and_permission() {
         "turn should complete: {events:?}"
     );
     assert_eq!(selected_option(&log), "allow_once");
+}
+
+#[tokio::test]
+async fn compaction_update_frames_normalize_to_shared_compaction_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("compaction.log");
+    let script = compaction_fixture(dir.path());
+    let acp = AcpAdapter::new(
+        "acp-fake",
+        AcpAgentConfig {
+            agent_id: "fake-acp".to_owned(),
+            command: "node".to_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let (_handle, events) = turn_with(&acp, ctx(dir.path(), &log), Some(approved())).await;
+    let compactions: Vec<Value> = events
+        .iter()
+        .filter_map(|event| {
+            let value = serde_json::to_value(event).ok()?;
+            (value["type"] == json!("context_compacted")).then_some(value)
+        })
+        .collect();
+    assert_eq!(
+        compactions.len(),
+        2,
+        "each ACP compaction_update must normalize: {events:?}"
+    );
+    assert_eq!(compactions[0]["failed"], json!(false));
+    assert!(compactions[0]["reason"].is_null(), "{}", compactions[0]);
+    assert_eq!(compactions[1]["failed"], json!(true));
+    assert_eq!(
+        compactions[1]["reason"],
+        json!("summary model unavailable"),
+        "a failed ACP compaction keeps its error text"
+    );
 }
 
 #[tokio::test]
@@ -758,4 +817,163 @@ mod tool_installer {
             "no escape target should appear"
         );
     }
+}
+
+// AC-003: ACP tool calls normalize into the shared vocabulary with category evidence.
+#[tokio::test]
+async fn tool_calls_emit_shared_vocabulary_and_typed_evidence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = dir.path().join("acp-tools.log");
+    let script = dir.path().join("fake-acp-tools.mjs");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+function notify(method, params) { send({ jsonrpc:"2.0", method, params }); }
+function reply(id, result) { send({ jsonrpc:"2.0", id, result }); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return reply(msg.id, { protocolVersion: 1, agentCapabilities: {} });
+  if (msg.method === "session/new") return reply(msg.id, { sessionId: "s1" });
+  if (msg.method !== "session/prompt") return;
+  notify("session/update", { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type:"text", text:"" } } });
+  const tools = [
+    { toolCallId:"t1", title:"bash", rawInput:{ command:"cargo test" }, kind:"execute" },
+    { toolCallId:"t2", title:"write_file", rawInput:{ path:"src/a.ts" }, kind:"edit" },
+    { toolCallId:"t3", title:"read_file", rawInput:{ path:"src/a.ts" }, kind:"read" },
+    { toolCallId:"t4", title:"grep", rawInput:{ pattern:"needle" }, kind:"search" },
+    { toolCallId:"t5", title:"web_search", rawInput:{ query:"braid" }, kind:"search" },
+    { toolCallId:"t6", title:"web_fetch", rawInput:{ url:"https://example.test/doc" }, kind:"fetch" },
+    { toolCallId:"t7", title:"Skill", rawInput:{ skill:"planning", args:"build" }, kind:"other" },
+    { toolCallId:"t8", title:"mystery_future_tool", rawInput:{}, kind:"other" },
+  ];
+  for (const t of tools) {
+    notify("session/update", { sessionId:"s1", update: { sessionUpdate:"tool_call", ...t, status:"in_progress" } });
+    notify("session/update", { sessionId:"s1", update: { sessionUpdate:"tool_call_update", toolCallId:t.toolCallId, status:"completed", rawOutput:{ output:"ok" } } });
+  }
+  reply(msg.id, { stopReason: "end_turn" });
+});
+"#,
+    ).expect("write script");
+    let ad = AcpAdapter::new(
+        "acp-test",
+        braid_core::config::AcpAgentConfig {
+            agent_id: "acp-test".to_owned(),
+            command: "node".to_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<NormalizedAgentEvent>(128);
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx.provider_session_id = None;
+    let _handle = ad.start_turn(turn_ctx, tx).await.expect("start");
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(ev)) => {
+                let terminal = matches!(
+                    ev,
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                );
+                events.push(ev);
+                if terminal {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id,
+                name,
+                input,
+                ..
+            } => Some((tool_call_id.clone(), name.clone(), input.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        started.len() >= 8,
+        "expected 8 tool starts, got {started:?}"
+    );
+    let names: Vec<String> = started.iter().map(|(_, n, _)| n.clone()).collect();
+    for expected in [
+        "bash",
+        "write_file",
+        "read_file",
+        "grep",
+        "web_search",
+        "web_fetch",
+        "Skill",
+        "mystery_future_tool",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing {expected} in {names:?}"
+        );
+    }
+}
+
+// REQ-016 / AC-022 / AC-023: generic ACP reports no native child capability and a normal
+// `session/update` stream never fabricates a subagent run, item or control.
+#[tokio::test]
+async fn ac023_acp_is_read_only_for_subagents_and_never_fabricates_child_items() {
+    let capabilities = adapter().capabilities();
+    assert!(
+        !capabilities.supports_subagent_events,
+        "ACP v1 carries no child-thread stream"
+    );
+    assert!(!capabilities.supports_subagent_steer);
+    assert!(!capabilities.supports_subagent_cancel);
+    assert!(!capabilities.supports_child_approval);
+    assert!(!capabilities.supports_session_fork);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("subagent.log");
+    let (handle, events) = turn_with(&adapter(), ctx(dir.path(), &log), Some(approved())).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } if text == "hello from acp"
+        )),
+        "the ACP turn still streams its own text: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::SubagentStarted { .. }
+                | NormalizedAgentEvent::SubagentProgress { .. }
+                | NormalizedAgentEvent::SubagentItem { .. }
+                | NormalizedAgentEvent::SubagentCompleted { .. }
+                | NormalizedAgentEvent::ChildApprovalRequested { .. }
+        )),
+        "a provider without native child events must not fabricate a child run: {events:?}"
+    );
+    let refused = handle;
+    let steer = adapter()
+        .steer_turn(
+            &refused,
+            braid_core::ports::SteerInput {
+                text: "steer the child".to_owned(),
+                attachments: Vec::new(),
+                resolved_attachments: Vec::new(),
+            },
+        )
+        .await;
+    assert!(
+        steer.is_err(),
+        "an unsupported steer is refused instead of silently accepted: {steer:?}"
+    );
 }

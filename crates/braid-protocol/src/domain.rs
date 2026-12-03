@@ -211,6 +211,9 @@ wire_enum! {
         Checkpoint => "checkpoint",
         CheckpointSkippedFilesWarning => "checkpoint_skipped_files_warning",
         Handoff => "handoff",
+        WorktreeSetup => "worktree_setup",
+        ContextCompaction => "context_compaction",
+        Fork => "fork",
         System => "system",
         Error => "error",
     }
@@ -224,6 +227,55 @@ wire_enum! {
         Completed => "completed",
         Failed => "failed",
         Cancelled => "cancelled",
+    }
+}
+
+wire_enum! {
+    /// Provider-neutral category of a tool invocation.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    ToolCallCategory {
+        Command => "command",
+        FileRead => "file_read",
+        FileChange => "file_change",
+        FileSearch => "file_search",
+        WebSearch => "web_search",
+        WebFetch => "web_fetch",
+        TodoList => "todo_list",
+        Subagent => "subagent",
+        ContextCompaction => "context_compaction",
+        Skill => "skill",
+        Dynamic => "dynamic",
+    }
+}
+
+wire_enum! {
+    /// Progress state of one step in a planning tool's todo list.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    ToolTodoStatus {
+        Pending => "pending",
+        InProgress => "in_progress",
+        Completed => "completed",
+    }
+}
+
+wire_enum! {
+    /// Lifecycle of one provider-native subagent run.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    SubagentStatus {
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
+wire_enum! {
+    /// Kind of evidence one subagent item carries.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    SubagentItemKind {
+        Message => "message",
+        Reasoning => "reasoning",
+        Tool => "tool",
     }
 }
 
@@ -289,6 +341,10 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub snoozed_until: Option<i64>,
+    /// Thread this conversation was forked from, when it was created by a fork.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub forked_from_thread_id: Option<String>,
 }
 
 /// One user-agent exchange, including first-class queued turns.
@@ -361,6 +417,10 @@ pub struct Approval {
     pub approval_id: String,
     pub thread_id: String,
     pub turn_id: String,
+    /// Child run the approval belongs to, when a subagent raised it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub subagent_id: Option<String>,
     pub kind: ApprovalKind,
     pub status: ApprovalStatus,
     pub request: ApprovalRequest,
@@ -390,6 +450,10 @@ pub struct ApprovalDecision {
     #[ts(type = "unknown")]
     pub modified_input: Option<Value>,
     pub answer: Option<String>,
+    /// One answer per structured question, in question order.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub answers: Option<Vec<String>>,
 }
 
 /// Progress of a single tool invocation inside an active turn.
@@ -402,6 +466,273 @@ pub struct ToolCallProgress {
     pub status: ToolCallStatus,
     pub output_preview: Option<String>,
     pub blob_sha256: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub category: Option<ToolCallCategory>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub input: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub input_truncated: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub started_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub metadata: Option<ToolCallMetadata>,
+}
+
+/// One changed file reported by a file-change tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolFileChange {
+    pub path: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub additions: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub deletions: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub diff: Option<String>,
+}
+
+/// Pattern and matches reported by a file-search tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolSearchMetadata {
+    pub pattern: String,
+    pub matches: Vec<String>,
+}
+
+/// One result row reported by a web-search tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolWebResult {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub snippet: Option<String>,
+}
+
+/// Query, results and fetched content reported by a web tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolWebMetadata {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub query: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    pub results: Vec<ToolWebResult>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub content: Option<String>,
+}
+
+/// One step of a planning tool's todo list.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolTodoItem {
+    pub text: String,
+    pub status: ToolTodoStatus,
+}
+
+/// Token counts and failure state reported by a context-compaction tool.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolCompactionMetadata {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub before_tokens: Option<u64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub after_tokens: Option<u64>,
+    pub failed: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reason: Option<String>,
+}
+
+/// Skill name and arguments reported by a skill invocation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolSkillMetadata {
+    pub name: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub arguments: Option<String>,
+}
+
+/// Typed evidence a provider may attach to one tool invocation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ToolCallMetadata {
+    pub files: Vec<ToolFileChange>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub search: Option<ToolSearchMetadata>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub web: Option<ToolWebMetadata>,
+    pub todos: Vec<ToolTodoItem>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub compaction: Option<ToolCompactionMetadata>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub skill: Option<ToolSkillMetadata>,
+}
+
+/// Interaction capabilities one adapter reports for a native subagent run.
+///
+/// Every bit is opt-in: an adapter that does not implement the capability reports `false`, so a
+/// client hides or disables the corresponding control instead of offering a no-op action.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SubagentCapabilities {
+    pub native_child_events: bool,
+    pub steer: bool,
+    pub cancel: bool,
+    pub child_approval: bool,
+    pub session_fork: bool,
+}
+
+/// One provider-native subagent run attached to a parent thread and turn.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SubagentRun {
+    pub subagent_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_turn_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_tool_call_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub title: String,
+    pub prompt: String,
+    pub status: SubagentStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub progress: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub result_preview: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error_code: Option<String>,
+    pub started_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+    pub capabilities: SubagentCapabilities,
+    pub item_count: i64,
+    pub last_sequence: i64,
+}
+
+/// The bounded run summary carried by a parent thread snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SubagentSummary {
+    pub subagent_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_turn_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_tool_call_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub title: String,
+    pub status: SubagentStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub progress: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub result_preview: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error_code: Option<String>,
+    pub started_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+    pub capabilities: SubagentCapabilities,
+    pub item_count: i64,
+    pub last_sequence: i64,
+}
+
+impl From<SubagentRun> for SubagentSummary {
+    fn from(run: SubagentRun) -> Self {
+        Self {
+            subagent_id: run.subagent_id,
+            thread_id: run.thread_id,
+            parent_turn_id: run.parent_turn_id,
+            parent_tool_call_id: run.parent_tool_call_id,
+            provider: run.provider,
+            model: run.model,
+            title: run.title,
+            status: run.status,
+            progress: run.progress,
+            result_preview: run.result_preview,
+            error_code: run.error_code,
+            started_at: run.started_at,
+            finished_at: run.finished_at,
+            capabilities: run.capabilities,
+            item_count: run.item_count,
+            last_sequence: run.last_sequence,
+        }
+    }
+}
+
+/// One ordered evidence item streamed by a native subagent.
+///
+/// `ordinal` fixes render order while `sequence` is the per-run monotonic cursor a reconnecting
+/// client uses to replay only items it has not seen. Text is bounded on both the write and read
+/// paths; a truncated item keeps its `blob_sha256` so the complete text stays addressable.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SubagentItem {
+    pub item_id: String,
+    pub ordinal: i64,
+    pub sequence: i64,
+    pub kind: SubagentItemKind,
+    pub text: String,
+    pub text_truncated: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub blob_sha256: Option<String>,
+    pub created_at: i64,
 }
 
 /// A snapshot a turn or a rollback captured for later restoration.
@@ -472,6 +803,50 @@ pub struct QuickActionCommand {
     pub args: Vec<String>,
     pub cwd: String,
     pub env: BTreeMap<String, String>,
+}
+
+wire_enum! {
+    /// Lifecycle of one setup action on a newly created isolated worktree.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    WorktreeSetupStatus {
+        Running => "running",
+        PendingApproval => "pending_approval",
+        Failed => "failed",
+        Succeeded => "succeeded",
+    }
+}
+
+/// One setup action attached to a freshly created isolated worktree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorktreeSetupAction {
+    pub action_id: String,
+    pub commands: Vec<QuickActionCommand>,
+    pub status: WorktreeSetupStatus,
+    /// Terminal session running the action, when one was started.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pty_session_id: Option<String>,
+    /// Whether the action's terminal output is still retrievable.
+    pub output_available: bool,
+    /// Why the action failed or why its output is unavailable.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reason: Option<String>,
+}
+
+/// Timeline payload describing the checkout and ordered setup actions of a new worktree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorktreeSetupPayload {
+    pub branch: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub base_branch: Option<String>,
+    pub path: String,
+    pub setup_actions: Vec<WorktreeSetupAction>,
 }
 
 /// A repository Quick Action as declared by an untrusted workspace config file.
@@ -624,6 +999,23 @@ pub struct WorkspaceCleanResult {
     pub cancelled_approval_ids: Vec<String>,
 }
 
+/// Provider-reported context compaction, persisted as a divider rather than tool work.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ContextCompactionPayload {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub before_tokens: Option<u64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub after_tokens: Option<u64>,
+    pub failed: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reason: Option<String>,
+}
+
 /// A structured timeline entry derived from provider or orchestrator state.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -689,6 +1081,18 @@ pub enum ServerEvent {
         thread_id: String,
         turn_id: String,
         progress: ToolCallProgress,
+    },
+    SubagentStarted {
+        run: SubagentRun,
+    },
+    SubagentDelta {
+        thread_id: String,
+        subagent_id: String,
+        item: SubagentItem,
+    },
+    SubagentCompleted {
+        thread_id: String,
+        run: SubagentRun,
     },
     Activity {
         activity: Activity,
@@ -788,6 +1192,9 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "reasoning_delta",
     "turn_hot_snapshot",
     "tool_progress",
+    "subagent_started",
+    "subagent_delta",
+    "subagent_completed",
     "activity",
     "approval_requested",
     "approval_resolved",
@@ -855,6 +1262,18 @@ enum KnownServerEvent {
         thread_id: String,
         turn_id: String,
         progress: ToolCallProgress,
+    },
+    SubagentStarted {
+        run: SubagentRun,
+    },
+    SubagentDelta {
+        thread_id: String,
+        subagent_id: String,
+        item: SubagentItem,
+    },
+    SubagentCompleted {
+        thread_id: String,
+        run: SubagentRun,
     },
     Activity {
         activity: Activity,
@@ -985,6 +1404,19 @@ impl From<KnownServerEvent> for ServerEvent {
                 turn_id,
                 progress,
             },
+            KnownServerEvent::SubagentStarted { run } => Self::SubagentStarted { run },
+            KnownServerEvent::SubagentDelta {
+                thread_id,
+                subagent_id,
+                item,
+            } => Self::SubagentDelta {
+                thread_id,
+                subagent_id,
+                item,
+            },
+            KnownServerEvent::SubagentCompleted { thread_id, run } => {
+                Self::SubagentCompleted { thread_id, run }
+            }
             KnownServerEvent::Activity { activity } => Self::Activity { activity },
             KnownServerEvent::ApprovalRequested { approval } => {
                 Self::ApprovalRequested { approval }
