@@ -194,27 +194,39 @@ to an empty list.
 
 The session view is built from additive projections rather than a second persistence path. A tool
 call keeps its provider name but gains a shared category, a bounded input preview, timestamps, an
-exit code and typed metadata; the timeline folds those rows into a collapsed work log with
-category-specific inspectors, and at most 30 entries mount behind a paged window. A changed file
-opens the review drawer on its path, while a file read loads one workspace file through
-`GET /api/workspaces/{workspace_id}/file`: the checkout is the canonical boundary, `..`, a symlink
-escape, the data directory, a non-regular file and anything above 2 MiB are refused, and the
+exit code and typed metadata whose strings are bounded with an explicit ellipsis; the timeline
+folds those rows into a collapsed work log with category-specific inspectors, and at most 30 entries
+mount behind a paged window. A changed file opens the review drawer on its path, while a file read
+loads one workspace file through `GET /api/workspaces/{workspace_id}/file`: the checkout is the
+canonical boundary, `..`, a symlink escape, the data directory (except a registered checkout root
+that itself lies inside it), a non-regular file and anything above 2 MiB are refused, and the
 response is a raster image, UTF-8 text or an opaque attachment with `nosniff`, a sandboxing content
-policy and `no-store`. Active markup never renders in the host origin.
+policy and `no-store`. Active markup never renders in the host origin. The file-change, file-search, web-search, web-fetch and todo-list inspectors also fall back
+to the row's bounded output preview.
 
-Assistant Markdown keeps its inert raw-HTML rule, with one narrow exception: a line-exact
+Assistant Markdown keeps its inert raw-HTML rule, with one narrow exception: a single-line or block
 `<details>`/`<summary>` disclosure is pre-parsed into a controlled disclosure and everything else
 stays text. Code blocks share one on-demand highlighter with copy and wrap controls, images open a
-shared lightbox, and a user message above 800 characters collapses. A structured question answers
-every field in order, and a resolved question remains as a history row.
+shared lightbox, and a user message above 800 characters collapses. An `http`/`https` image loads
+directly with `referrerPolicy="no-referrer"` under the desktop `img-src 'self' data: blob: https:`
+policy; Braid does not proxy it, so the remote origin still sees the reader's request without a
+referrer. A structured question answers every field in order, and a resolved question remains as a
+history row.
 
 A subagent is a parent-stream projection, not a child thread: its run summary rides the parent
-snapshot, its ordered items are read through `subagent_history`, and its child approvals stay in
-the child pane. The child controls and approvals appear only when the adapter advertises the
-matching capability, so a provider without native child events shows a read-only launch and result.
-Worktree setup, context compaction and model switches are timeline records; a fork requires an
-idle shared-main thread with at least one completed turn and a fork-capable provider, copies the
-completed conversation into a new thread and refuses an active turn or an isolated worktree.
+snapshot, its ordered items are read through `subagent_history`, its progress is a snapshot string
+refreshed by history and item deltas rather than a separate live progress event, and its child
+approvals stay in the child pane. The child controls and approvals appear only when the adapter
+advertises the matching capability, so a provider without native child events shows a read-only
+launch and result, and a cancelled or interrupted parent turn closes each nonterminal child run with
+a completion event. Worktree setup, context compaction and model switches are timeline records, and
+a setup action whose retained terminal no longer reports output is shown unavailable rather than as
+a stale running or succeeded state. A fork requires an idle shared-main thread with at least one
+completed turn; the top-bar action is offered and the host refuses an unsupported provider, an
+active turn or an isolated worktree. The fork copies the completed turns and copies each referenced
+attachment into a target-owned row with the same blob and metadata while the source keeps its
+conversation and attachment list, copies no subagent runs or per-turn approvals, and writes only a
+source `Fork` activity with `Open fork`, never a target-side source link.
 
 The wire and storage changes stay additive: optional fields, enum fallbacks, new events and
 commands under `braid.v1`, and defaulted or nullable migration `0006` and `0007` columns and
@@ -635,15 +647,21 @@ The same boundary keeps business logic out of the four desktop IPC commands.
   `supports_pty`, `supports_paginated_diff`, `supports_attachments`, `supports_diagnostics`,
   `supports_pr_sync` and `supports_handoff` gate their surfaces in the workbench. Provider-level
   `supports_subagent_events`, `supports_subagent_steer`, `supports_subagent_cancel`,
-  `supports_child_approval` and `supports_session_fork` gate child controls and the fork action.
+  `supports_child_approval` and `supports_session_fork` report what each provider can do: the child
+  controls appear only with their capability, while the fork action stays offered and the host
+  refuses an unsupported source.
 - Peer administration and the multi-host switcher exist only in the desktop shell; a browser build
   stays on one same-origin host.
 - Pull-request stacks need an authenticated `gh` and a GitHub remote; anything else degrades to an
   empty list instead of failing the turn.
 - Workspace-file preview is read-only and confined to the recorded checkout: active markup, binary
-  bytes and files above 2 MiB never render, and an older host answers `404` instead of serving.
-- A conversation fork needs an idle shared-main thread with at least one completed turn and a
-  provider advertising `supports_session_fork`; an active turn or an isolated worktree is refused.
+  bytes and files above 2 MiB never render, a registered checkout that lives under the managed
+  worktrees root inside the data directory stays readable, and an older host answers `404` instead
+  of serving.
+- A conversation fork needs an idle shared-main thread with at least one completed turn; the action
+  is offered and the host refuses a provider not advertising `supports_session_fork`, an active turn
+  or an isolated worktree. It copies completed turns and attachment rows, never subagent runs or
+  per-turn approvals.
 - Native subagent parity is fixture-proven: the live CLI suites are optional and require
   authenticated `codex` and `claude` binaries, so a missing CLI is a failure, never a claim of live
   parity.

@@ -97,8 +97,7 @@ disposition with an ASCII fallback plus an RFC 5987 UTF-8 name, `nosniff` and a 
 policy, and an active type such as HTML, SVG, XML or JavaScript is downgraded to
 `application/octet-stream`; blobs are always served as opaque octet-stream downloads with the same
 headers. A separate workspace-file preview route instead reads one file inside a recorded checkout:
-it canonicalizes the workspace boundary, refuses `..`, a symlink escape, the host data directory, a
-non-regular file and anything above 2 MiB, serves a raster image or UTF-8 text as a preview,
+it canonicalizes the workspace boundary, refuses `..`, a symlink escape, a non-workspace path under the host data directory (a registered checkout root inside it remains readable), a non-regular file and anything above 2 MiB, serves a raster image or UTF-8 text as a preview,
 downgrades active markup and every other byte sequence to an attachment, and always sends
 `nosniff`, a sandboxing content policy and `no-store`. Session detail and its boundaries are
 recorded in [Session detail, tool evidence and parent-stream subagent threads](2026-12-02-session-detail-and-subagent-threads.md).
@@ -158,8 +157,10 @@ most seven files including the active one, deleting the oldest history at startu
 redacting writer flushes a trailing partial line. The diagnostics tail spends its 256 KiB budget from
 the newest file backwards but joins the retained bytes oldest first, so the bundle reads
 chronologically. A strict production content policy allows same-origin scripts with no inline or
-evaluated code, forbids objects and a base URI, admits data and blob images and fonts, and keeps
-connections to the app origin, the Tauri IPC origin and http, https, ws and wss peers. Opening an editor
+evaluated code, forbids objects and a base URI, admits data, blob and `https:` images plus data fonts, and keeps
+connections to the app origin, the Tauri IPC origin and http, https, ws and wss peers. The `https:` image
+admission exists so an `http`/`https` Markdown image can load directly with `referrerPolicy="no-referrer"`;
+Braid never proxies that image, so the remote origin still sees the reader's request without a referrer. Opening an editor
 accepts only an allowlisted name, a canonical existing path that is not a URL or a flag and carries no
 control characters, confined to allowed project roots outside the data directory, and spawns the
 platform handler or editor binary directly with an argument terminator instead of through a shell. A

@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-12-02-session-detail-and-subagent-threads.md
-2026-12-02-session-detail-and-subagent-threads.md: 818ddeb7d87177acb4ac10d7cddd21b7b72ee5b2
-2026-12-02-session-detail-and-subagent-threads.zh.md: 55761eb673b3c65d372ed25d1c601f763de60ba0
+2026-12-02-session-detail-and-subagent-threads.md: b7956f45a47c1157383467eaaf8939c266af6c67
+2026-12-02-session-detail-and-subagent-threads.zh.md: cb113eb2d167f79137e64082beba9dcbf8d9e208
