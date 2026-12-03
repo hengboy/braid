@@ -776,6 +776,73 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     );
   });
 
+  it("reflects a committed archive in a filtered Settled projection", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    const live = thread({
+      thread_id: "live-alpha",
+      project_id: "proj-a",
+      title: "Live alpha work",
+    });
+    const archived = [
+      thread({
+        thread_id: "settled-a",
+        project_id: "proj-a",
+        title: "Alpha settled",
+        archived_at: 40,
+        updated_at: 40,
+      }),
+      thread({
+        thread_id: "settled-b",
+        project_id: "proj-b",
+        title: "Beta settled",
+        archived_at: 30,
+        updated_at: 30,
+      }),
+    ];
+    seedThread(client, live);
+    for (const row of archived) {
+      seedThread(client, row);
+    }
+    client.http.listArchivedThreads.mockResolvedValue(archived);
+
+    renderApp(client);
+    await sidebar();
+    const settled = await screen.findByRole("region", { name: "Settled" });
+    await waitFor(() =>
+      expect(
+        settled.querySelector('[data-thread-id="settled-a"]'),
+      ).not.toBeNull(),
+    );
+
+    const filter = await openFilter(user);
+    await user.click(within(filter).getByRole("option", { name: "Alpha" }));
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Project filter" }),
+      ).toBeNull(),
+    );
+    expect(
+      settled.querySelector('[data-thread-id="settled-a"]')?.textContent ?? "",
+    ).toContain("Alpha settled");
+    expect(settled.querySelector('[data-thread-id="settled-b"]')).toBeNull();
+
+    archiveViaEvent(client, live);
+
+    await waitFor(() => {
+      const row = settled.querySelector('[data-thread-id="live-alpha"]');
+      expect(row).not.toBeNull();
+      expect(row?.textContent ?? "").toContain("Live alpha work");
+    });
+    expect(client.http.listArchivedThreads).toHaveBeenCalledTimes(1);
+  });
+
   it("offers No Project only while that space has active threads", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
@@ -802,6 +869,12 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     expect(within(root).getByText("Scratch thread")).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
+    filter = await openFilter(user);
+    await user.click(
+      within(filter).getByRole("option", { name: "All projects" }),
+    );
+    await user.keyboard("{Escape}");
+
     archiveViaEvent(
       client,
       thread({
@@ -810,9 +883,18 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
         title: "Scratch thread",
       }),
     );
+    projectsByThread.set(NO_PROJECT_ID, []);
+    // The committed archive moves the row into the live Settled projection, so
+    // it leaves the Active list instead of disappearing from the sidebar.
+    const activeRegion = screen.getByRole("region", { name: "Active" });
     await waitFor(() =>
-      expect(within(root).queryByText("Scratch thread")).toBeNull(),
+      expect(within(activeRegion).queryByText("Scratch thread")).toBeNull(),
     );
+    expect(
+      within(screen.getByRole("region", { name: "Settled" })).getByText(
+        "Scratch thread",
+      ),
+    ).toBeInTheDocument();
     filter = await openFilter(user);
     expect(
       within(filter).queryByRole("option", { name: "No Project" }),

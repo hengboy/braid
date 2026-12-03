@@ -927,9 +927,10 @@ export function App({ client, manager }: AppProps) {
     archiveEnabled && (archivedRows.length > 0 || archivedThreadsQuery.data)
       ? archivedRows
       : undefined;
-  // The project filter narrows the host-wide Settled projection to the route's
-  // rows for those projects. `undefined` stays reserved for an absent archive
-  // route so the sidebar keeps its stored fallback and neutral label.
+  // The project filter narrows only the live stored archive projection
+  // (`archivedRows`, surfaced as `archivedThreads`), never a one-time route
+  // snapshot. `undefined` stays reserved for an absent archive route so the
+  // sidebar keeps its stored fallback and neutral label.
   const archivedFilter = useMemo(
     () => (filterProjectIds.length > 0 ? new Set(filterProjectIds) : null),
     [filterProjectIds],
@@ -938,9 +939,8 @@ export function App({ client, manager }: AppProps) {
     if (archivedThreads === undefined || archivedFilter === null) {
       return archivedThreads;
     }
-    const routeRows = archivedThreadsQuery.data ?? archivedThreads;
-    return routeRows.filter((row) => archivedFilter.has(row.project_id));
-  }, [archivedFilter, archivedThreads, archivedThreadsQuery.data]);
+    return archivedThreads.filter((row) => archivedFilter.has(row.project_id));
+  }, [archivedFilter, archivedThreads]);
   const sidebarStoredArchivedThreads = useMemo(
     () =>
       archivedFilter
