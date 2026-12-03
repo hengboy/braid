@@ -6877,7 +6877,7 @@ describe("session detail work log and tool evidence", () => {
     }
   });
 
-  it("AC-023 bounds the mounted work-log window and keeps one primary scroller", async () => {
+  it("AC-030 bounds the mounted work-log window and keeps one primary scroller", async () => {
     const user = userEvent.setup();
     const titles = Array.from(
       { length: 40 },
@@ -6929,7 +6929,7 @@ describe("session detail work log and tool evidence", () => {
     expect(scrollers, "exactly one primary scroll container").toHaveLength(1);
   });
 
-  it("AC-023 a long path and command stay inside bounded monospace areas", async () => {
+  it("AC-030 a long path and command stay inside bounded monospace areas", async () => {
     const user = userEvent.setup();
     const longPath = `src/${"very-long-nested-directory/".repeat(12)}Module.ts`;
     const longCommand =
