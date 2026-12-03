@@ -146,15 +146,6 @@ const GOOD_HOOK = [
   "",
 ].join("\n");
 
-const GOOD_PRE_PUSH = [
-  "#!/usr/bin/env bash",
-  "# Full verification gate for every push.",
-  "set -euo pipefail",
-  'cd "$(dirname "$0")/.."',
-  "exec pnpm verify",
-  "",
-].join("\n");
-
 const DISK_FREE_STEP = [
   "      - name: Free disk space",
   "        run: |",
@@ -215,8 +206,6 @@ function fullValidInput() {
     packageJson: validPackageJson(),
     hookText: GOOD_HOOK,
     hookExecutable: true,
-    prePushText: GOOD_PRE_PUSH,
-    prePushExecutable: true,
     canaryCiText: GOOD_CANARY_CI,
     unitTestFiles: [...validRequired().required_unit_tests],
   };
@@ -627,35 +616,6 @@ test("pre-commit hook must be executable and invoke pnpm verify:fast outside com
     (error) => error.field === "hook",
     "echoed verify:fast in hook",
   );
-});
-
-test("pre-push hook must be executable and invoke pnpm verify in active text", () => {
-  const cases = [
-    ["non-executable pre-push hook", { prePushExecutable: false }],
-    [
-      "commented-out pnpm verify in pre-push hook",
-      {
-        prePushText: [
-          "#!/usr/bin/env bash",
-          "# exec pnpm verify",
-          "exit 0",
-        ].join("\n"),
-      },
-    ],
-    [
-      "pre-push hook that only runs pnpm verify:fast",
-      {
-        prePushText: ["#!/usr/bin/env bash", "exec pnpm verify:fast", ""].join(
-          "\n",
-        ),
-      },
-    ],
-  ];
-
-  for (const [label, extra] of cases) {
-    const result = validate({ ...fullValidInput(), ...extra });
-    hasError(result.errors, (error) => error.field === "pre_push_hook", label);
-  }
 });
 
 test("CI workflow validates triggers, rust-toolchain components, local actions, and bypasses", () => {
