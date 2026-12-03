@@ -163,7 +163,6 @@ struct Rig {
     storage: Storage,
     handle: RuntimeHandle,
     provider: Arc<MockProvider>,
-    pid: String,
     tid: String,
 }
 
@@ -183,7 +182,6 @@ impl Rig {
             storage,
             handle,
             provider,
-            pid,
             tid,
         }
     }

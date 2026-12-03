@@ -127,7 +127,7 @@ async fn forge_read_is_bounded_to_fifty_rows() {
         let dir = repository("https://github.com/o/r.git");
         let json = many_rows(if issues { "issue" } else { "pr" }, 60);
         let gh = executable_script(
-            &dir.path().to_path_buf(),
+            dir.path(),
             &format!("gh-many-{kind}"),
             &format!("printf '%s\\n' '{json}'"),
         );

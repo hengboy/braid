@@ -82,20 +82,29 @@ async fn add_thread(
         .expect("insert thread");
 }
 
+#[derive(Default)]
+struct TurnExtras<'a> {
+    assistant: Option<&'a str>,
+    usage: Option<TurnUsage>,
+}
+
 async fn add_turn(
     storage: &Storage,
     turn_id: &str,
     thread_id: &str,
     ordinal: i64,
     text: &str,
-    assistant: Option<&str>,
-    usage: Option<&TurnUsage>,
+    extras: TurnExtras<'_>,
     created_at: i64,
 ) {
-    let usage_json = usage
-        .map(|usage| sql_text(&serde_json::to_string(usage).expect("serialize usage")))
+    let usage_json = extras
+        .usage
+        .map(|usage| sql_text(&serde_json::to_string(&usage).expect("serialize usage")))
         .unwrap_or_else(|| "NULL".to_owned());
-    let assistant_json = assistant.map(sql_text).unwrap_or_else(|| "NULL".to_owned());
+    let assistant_json = extras
+        .assistant
+        .map(sql_text)
+        .unwrap_or_else(|| "NULL".to_owned());
     storage
         .execute_write(&format!(
             "INSERT INTO proj_turns \
@@ -145,8 +154,7 @@ async fn search_matches_trimmed_titles_user_text_and_assistant_text() {
         "t-user",
         1,
         "  quasar ledger  ",
-        None,
-        None,
+        TurnExtras::default(),
         90,
     )
     .await;
@@ -156,8 +164,10 @@ async fn search_matches_trimmed_titles_user_text_and_assistant_text() {
         "t-assistant",
         1,
         "seed",
-        Some("The quasar ledger balances"),
-        None,
+        TurnExtras {
+            assistant: Some("The quasar ledger balances"),
+            ..TurnExtras::default()
+        },
         80,
     )
     .await;
@@ -217,8 +227,7 @@ async fn search_keeps_archived_markers_filters_projects_and_includes_no_project(
         "t-active",
         1,
         "needle in message",
-        None,
-        None,
+        TurnExtras::default(),
         300,
     )
     .await;
@@ -318,8 +327,10 @@ async fn usage_aggregates_selected_periods_and_groups() {
         "t-1",
         1,
         "x",
-        None,
-        Some(&usage(30, Some(0.3))),
+        TurnExtras {
+            usage: Some(usage(30, Some(0.3))),
+            ..TurnExtras::default()
+        },
         now - 3 * day,
     )
     .await;
@@ -329,8 +340,10 @@ async fn usage_aggregates_selected_periods_and_groups() {
         "t-1",
         2,
         "x",
-        None,
-        Some(&usage(50, Some(0.5))),
+        TurnExtras {
+            usage: Some(usage(50, Some(0.5))),
+            ..TurnExtras::default()
+        },
         now - 15 * day,
     )
     .await;
@@ -340,8 +353,10 @@ async fn usage_aggregates_selected_periods_and_groups() {
         "t-1",
         3,
         "x",
-        None,
-        Some(&usage(70, Some(0.7))),
+        TurnExtras {
+            usage: Some(usage(70, Some(0.7))),
+            ..TurnExtras::default()
+        },
         now - 60 * day,
     )
     .await;
@@ -372,8 +387,10 @@ async fn usage_omits_cost_when_a_group_mixes_costed_and_uncosted_turns() {
         "t-1",
         1,
         "x",
-        None,
-        Some(&usage(10, Some(0.1))),
+        TurnExtras {
+            usage: Some(usage(10, Some(0.1))),
+            ..TurnExtras::default()
+        },
         now,
     )
     .await;
@@ -383,12 +400,23 @@ async fn usage_omits_cost_when_a_group_mixes_costed_and_uncosted_turns() {
         "t-1",
         2,
         "x",
-        None,
-        Some(&usage(20, None)),
+        TurnExtras {
+            usage: Some(usage(20, None)),
+            ..TurnExtras::default()
+        },
         now,
     )
     .await;
-    add_turn(&storage, "turn-missing", "t-1", 3, "x", None, None, now).await;
+    add_turn(
+        &storage,
+        "turn-missing",
+        "t-1",
+        3,
+        "x",
+        TurnExtras::default(),
+        now,
+    )
+    .await;
 
     let summary = usage_summary(&storage, 30).await;
     assert_eq!(summary["totals"]["total_tokens"], json!(30));
@@ -419,8 +447,10 @@ async fn usage_handles_empty_periods_and_clamps_days() {
         "t-1",
         1,
         "x",
-        None,
-        Some(&usage(42, Some(0.4))),
+        TurnExtras {
+            usage: Some(usage(42, Some(0.4))),
+            ..TurnExtras::default()
+        },
         now - 100 * 86_400_000,
     )
     .await;

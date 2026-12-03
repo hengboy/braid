@@ -15,7 +15,7 @@ use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
 use braid_core::now_ms;
-use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
+use braid_core::runtime::{Runtime, RuntimeConfig, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry};
 use braid_git::GitForgeReadService;
@@ -31,7 +31,6 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 struct Rig {
     _dir: TempDir,
     storage: Storage,
-    runtime: RuntimeHandle,
     router: axum::Router,
     project_id: String,
 }
@@ -100,7 +99,6 @@ async fn rig(gh: Option<PathBuf>) -> Rig {
     Rig {
         _dir: dir,
         storage,
-        runtime,
         router: build_router(state),
         project_id: project.project_id,
     }

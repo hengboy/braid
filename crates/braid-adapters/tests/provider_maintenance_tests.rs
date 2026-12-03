@@ -67,14 +67,6 @@ impl FakeProvider {
     fn version_slot(&self) -> Arc<Mutex<String>> {
         self.version.clone()
     }
-
-    fn set_version(&self, version: &str) {
-        *self.version.lock().unwrap_or_else(|e| e.into_inner()) = version.to_owned();
-    }
-
-    fn probes(&self) -> usize {
-        self.probes.load(Ordering::SeqCst)
-    }
 }
 
 #[async_trait]
