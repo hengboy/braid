@@ -665,13 +665,18 @@ case "$1" in
   login) echo '{"loggedIn":true}'; exit 0 ;;
   app-server)
     echo $$ > "$BRAID_TEST_WRAPPER_PID"
-    /bin/sh -c 'echo $$ > "$1"; exec sleep 300' sh "$BRAID_TEST_CHILD_PID" &
-    while IFS= read -r line; do
-      case "$line" in
-        *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
-        *'"method":"thread/start"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"test-thread","sessionId":"test-session"}}}' ;;
-      esac
-    done
+    /bin/sh -c 'exec sleep 300' &
+    sleep_child=$!
+    echo "$sleep_child" > "$BRAID_TEST_CHILD_PID"
+    (
+      while IFS= read -r line; do
+        case "$line" in
+          *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+          *'"method":"thread/start"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"test-thread","sessionId":"test-session"}}}' ;;
+        esac
+      done
+    ) <&0 &
+    wait "$sleep_child"
     ;;
 esac
 "#;
@@ -765,7 +770,15 @@ esac
     );
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !child_pid_file.exists() && Instant::now() < deadline {
+    let mut recorded_pid: Option<u32> = None;
+    while Instant::now() < deadline {
+        let parsed = std::fs::read_to_string(&child_pid_file)
+            .ok()
+            .and_then(|contents| contents.trim().parse::<u32>().ok());
+        if let Some(pid) = parsed {
+            recorded_pid = Some(pid);
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let turns_diag: Value = client
@@ -778,14 +791,10 @@ esac
         .await
         .expect("turns response");
     assert!(
-        child_pid_file.exists(),
-        "codex wrapper must record its child pid; turns: {turns_diag}"
+        recorded_pid.is_some(),
+        "codex wrapper must record a numeric child pid; turns: {turns_diag}"
     );
-    let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
-        .expect("codex wrapper must record its child pid")
-        .trim()
-        .parse()
-        .expect("numeric child pid");
+    let child_pid = recorded_pid.expect("numeric child pid");
     assert!(
         process_alive(child_pid),
         "codex child must be alive before SIGTERM"
