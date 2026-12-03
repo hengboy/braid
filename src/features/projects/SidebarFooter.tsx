@@ -49,7 +49,7 @@ export function SidebarFooter({
   onOpenApprovals,
 }: SidebarFooterProps) {
   const controlClass =
-    "flex w-full items-center justify-start gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-pressed:bg-surface-muted aria-pressed:text-foreground";
+    "relative flex h-7 flex-1 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-pressed:bg-surface-muted aria-pressed:text-foreground";
 
   return (
     <div className="flex shrink-0 flex-col gap-0.5 border-t border-border px-2 py-2">
@@ -68,67 +68,72 @@ export function SidebarFooter({
           </button>
         </div>
       ) : null}
-      <button
-        type="button"
-        aria-label="Usage"
-        aria-pressed={activeTool === "usage"}
-        onClick={() => onOpenTool?.("usage")}
-        className={controlClass}
+      <fieldset
+        aria-label="Sidebar actions"
+        className="m-0 flex min-w-0 items-center gap-0.5 border-0 p-0"
       >
-        <ChartNoAxesColumn aria-hidden="true" className="size-3.5" />
-        <span>Usage</span>
-      </button>
-      {capabilities?.supports_pr_sync === true ? (
         <button
           type="button"
-          aria-label="Pull requests"
-          aria-pressed={activeTool === "pull-requests"}
-          onClick={() => onOpenTool?.("pull-requests")}
+          aria-label="Usage"
+          title="Usage"
+          aria-pressed={activeTool === "usage"}
+          onClick={() => onOpenTool?.("usage")}
           className={controlClass}
         >
-          <GitPullRequest aria-hidden="true" className="size-3.5" />
-          <span>Pull requests</span>
+          <ChartNoAxesColumn aria-hidden="true" className="size-4" />
         </button>
-      ) : null}
-      {capabilities?.supports_issue_sync === true ? (
-        <button
-          type="button"
-          aria-label="Issues"
-          aria-pressed={activeTool === "issues"}
-          onClick={() => onOpenTool?.("issues")}
-          className={controlClass}
-        >
-          <CircleDot aria-hidden="true" className="size-3.5" />
-          <span>Issues</span>
-        </button>
-      ) : null}
-      <button
-        type="button"
-        aria-label="Settings"
-        onClick={onOpenSettings}
-        className={controlClass}
-      >
-        <SlidersHorizontal aria-hidden="true" className="size-3.5" />
-        <span>Settings</span>
-      </button>
-      <button
-        type="button"
-        aria-label="Approvals"
-        onClick={onOpenApprovals}
-        className={controlClass}
-      >
-        <ShieldCheck aria-hidden="true" className="size-3.5" />
-        <span>Approvals</span>
-        {pendingApprovals > 0 ? (
-          <Badge
-            tone="warning"
-            aria-hidden="true"
-            className="ml-auto px-1.5 py-0 text-[0.6rem]"
+        {capabilities?.supports_pr_sync === true ? (
+          <button
+            type="button"
+            aria-label="Pull requests"
+            title="Pull requests"
+            aria-pressed={activeTool === "pull-requests"}
+            onClick={() => onOpenTool?.("pull-requests")}
+            className={controlClass}
           >
-            {pendingApprovals}
-          </Badge>
+            <GitPullRequest aria-hidden="true" className="size-4" />
+          </button>
         ) : null}
-      </button>
+        {capabilities?.supports_issue_sync === true ? (
+          <button
+            type="button"
+            aria-label="Issues"
+            title="Issues"
+            aria-pressed={activeTool === "issues"}
+            onClick={() => onOpenTool?.("issues")}
+            className={controlClass}
+          >
+            <CircleDot aria-hidden="true" className="size-4" />
+          </button>
+        ) : null}
+        <button
+          type="button"
+          aria-label="Settings"
+          title="Settings"
+          onClick={onOpenSettings}
+          className={controlClass}
+        >
+          <SlidersHorizontal aria-hidden="true" className="size-4" />
+        </button>
+        <button
+          type="button"
+          aria-label="Approvals"
+          title="Approvals"
+          onClick={onOpenApprovals}
+          className={controlClass}
+        >
+          <ShieldCheck aria-hidden="true" className="size-4" />
+          {pendingApprovals > 0 ? (
+            <Badge
+              tone="warning"
+              aria-hidden="true"
+              className="absolute -top-0.5 -right-0.5 min-w-3.5 justify-center px-1 py-0 text-[0.6rem] leading-none"
+            >
+              {pendingApprovals}
+            </Badge>
+          ) : null}
+        </button>
+      </fieldset>
     </div>
   );
 }

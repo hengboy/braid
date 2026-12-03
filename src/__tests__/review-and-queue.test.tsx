@@ -2876,10 +2876,10 @@ describe("Step 8 composer references and partial batch results", () => {
     fireEvent.click(second, { metaKey: true });
 
     const transfer = dropTransfer(["accepted", "queued"]);
-    const settled = screen.getByRole("region", { name: "Settled" });
+    const archived = screen.getByRole("region", { name: "Archived" });
     fireEvent.dragStart(first, { dataTransfer: transfer });
-    fireEvent.dragOver(settled, { dataTransfer: transfer });
-    fireEvent.drop(settled, { dataTransfer: transfer });
+    fireEvent.dragOver(archived, { dataTransfer: transfer });
+    fireEvent.drop(archived, { dataTransfer: transfer });
 
     await waitFor(() =>
       expect(

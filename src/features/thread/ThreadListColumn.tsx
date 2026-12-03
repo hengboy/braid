@@ -21,12 +21,12 @@ import {
   setThreadDragData,
 } from "./thread-drag";
 import {
+  ARCHIVED_INITIAL_COUNT,
   buildInboxSections,
   classifyThread,
   highestPriorityDot,
   type InboxViewMode,
-  nextSettledCount,
-  SETTLED_INITIAL_COUNT,
+  nextArchivedCount,
   type StatusDot,
   statusDot,
 } from "./thread-sections";
@@ -130,20 +130,20 @@ type SectionHeaderProps = {
   dot?: StatusDot;
 };
 
-/** A section's quiet caption line with its row count. */
+/** A section's quiet caption line with its row count and trailing status dot. */
 function SectionHeader({ title, count, dot }: SectionHeaderProps) {
   return (
     <div className="flex items-center gap-1.5 px-2 pt-1 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-      {dot ? (
+      <span data-section-title className="min-w-0 flex-1 truncate">
+        {title} <span className="tabular-nums">{count}</span>
+      </span>
+      {dot === undefined || dot === "none" ? null : (
         <span
           aria-hidden="true"
           data-status-signal={dot}
-          className={cn("size-1.5 rounded-full", dotClass(dot))}
+          className={cn("size-1.5 shrink-0 rounded-full", dotClass(dot))}
         />
-      ) : null}
-      <span>
-        {title} <span className="tabular-nums">{count}</span>
-      </span>
+      )}
     </div>
   );
 }
@@ -221,7 +221,7 @@ function FolderHeader({
 
 /**
  * Sidebar thread list. The inbox renders one flat newest-first Active list
- * beside Pinned, the Working shelf, Snoozed and Settled, and every row names
+ * beside Pinned, the Working shelf, Snoozed and Archived, and every row names
  * its project; folder mode replaces Active with project folders that list all
  * of a project's arranged threads and places No Project last. Rows carry the
  * selection, arrangement, context-menu and drag behaviour of the sidebar.
@@ -275,7 +275,7 @@ export function ThreadListColumn({
     {},
   );
   const [archivedCollapsed, setArchivedCollapsed] = useState(false);
-  const [settledShown, setSettledShown] = useState(SETTLED_INITIAL_COUNT);
+  const [archivedShown, setArchivedShown] = useState(ARCHIVED_INITIAL_COUNT);
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [anchorId, setAnchorId] = useState<string | null>(null);
   const [context, setContext] = useState<{
@@ -436,13 +436,13 @@ export function ThreadListColumn({
 
   // Archived rows are the one host-wide projection; without it the inventory
   // cannot know they exist. `undefined` means the archive route is absent.
-  const settledFromFallback = archivedThreads === undefined;
-  const settledThreads =
+  const archivedFromFallback = archivedThreads === undefined;
+  const archivedList =
     archivedThreads !== undefined
       ? newestFirst(archivedThreads)
-      : newestFirst(storedArchivedThreads ?? inbox.bySection.settled);
+      : newestFirst(storedArchivedThreads ?? inbox.bySection.archived);
 
-  const visibleSettled = settledThreads.slice(0, settledShown);
+  const visibleArchived = archivedList.slice(0, archivedShown);
 
   const folderRows = useMemo(() => {
     const known = new Map(
@@ -754,8 +754,8 @@ export function ThreadListColumn({
           )}
           {
             <section
-              aria-label="Settled"
-              data-inbox-section="settled"
+              aria-label="Archived"
+              data-inbox-section="archived"
               onDragOver={(event) => {
                 if (hasThreadDrag(event.dataTransfer)) {
                   event.preventDefault();
@@ -787,30 +787,29 @@ export function ThreadListColumn({
                   />
                 )}
                 <span className="min-w-0 flex-1 truncate text-[0.65rem] font-semibold tracking-widest uppercase">
-                  Settled{" "}
-                  <span aria-hidden="true">{settledThreads.length}</span>
+                  Archived <span aria-hidden="true">{archivedList.length}</span>
                 </span>
               </button>
-              {archivedCollapsed ? null : settledThreads.length === 0 ? (
+              {archivedCollapsed ? null : archivedList.length === 0 ? (
                 <p className="px-2 text-xs text-muted-foreground">
                   No archived threads.
                 </p>
               ) : (
                 <>
-                  {visibleSettled.map((thread) =>
+                  {visibleArchived.map((thread) =>
                     renderThreadRow(
                       thread,
                       projectForThread(thread),
                       true,
-                      settledFromFallback ? "Archived thread" : undefined,
+                      archivedFromFallback ? "Archived thread" : undefined,
                     ),
                   )}
-                  {settledShown < settledThreads.length ? (
+                  {archivedShown < archivedList.length ? (
                     <Button
                       size="sm"
                       variant="ghost"
                       onClick={() =>
-                        setSettledShown((shown) => nextSettledCount(shown))
+                        setArchivedShown((shown) => nextArchivedCount(shown))
                       }
                     >
                       Show more

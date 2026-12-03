@@ -1464,7 +1464,7 @@ async function runPureBrowserProfile({
       state: "visible",
       timeout: DEFAULT_TIMEOUT,
     });
-    const settledSection = page.locator('section[aria-label="Settled"]');
+    const settledSection = page.locator('section[aria-label="Archived"]');
     await settledSection.waitFor({
       state: "visible",
       timeout: DEFAULT_TIMEOUT,
@@ -1473,25 +1473,88 @@ async function runPureBrowserProfile({
       () =>
         document
           .querySelector(
-            'section[aria-label="Settled"] button[aria-label="Archived"]',
+            'section[aria-label="Archived"] button[aria-label="Archived"]',
           )
           ?.textContent?.includes("12") === true,
       { timeout: DEFAULT_TIMEOUT },
     );
     check(
       (await settledSection.locator("[data-thread-card]").count()) === 10,
-      "Settled must reveal ten rows before Show more.",
+      "Archived must reveal ten rows before Show more.",
     );
     await settledSection.getByRole("button", { name: "Show more" }).click();
     await page.waitForFunction(
       () =>
         document.querySelectorAll(
-          'section[aria-label="Settled"] [data-thread-card]',
+          'section[aria-label="Archived"] [data-thread-card]',
         ).length === 12,
       { timeout: DEFAULT_TIMEOUT },
     );
-    await screenshot(page, screenshotDir, "p9c-settled-show-more");
-    console.log("PASS pure-browser-settled-pagination");
+    await screenshot(page, screenshotDir, "p9c-archived-show-more");
+    console.log("PASS pure-browser-archived-pagination");
+
+    // Pinned, Active and Snoozed share one title origin, so their section
+    // titles line up in a single column.
+    const sectionTitleX = await page.evaluate(() => {
+      const read = (label) => {
+        const title = document.querySelector(
+          `section[aria-label="${label}"] [data-section-title]`,
+        );
+        return title === null ? null : title.getBoundingClientRect().x;
+      };
+      return {
+        pinned: read("Pinned"),
+        active: read("Active"),
+        snoozed: read("Snoozed"),
+      };
+    });
+    check(
+      sectionTitleX.pinned !== null &&
+        sectionTitleX.active !== null &&
+        sectionTitleX.snoozed !== null,
+      `A section title is missing its data-section-title anchor: ${JSON.stringify(sectionTitleX)}`,
+    );
+    check(
+      sectionTitleX.pinned === sectionTitleX.active &&
+        sectionTitleX.active === sectionTitleX.snoozed,
+      `Pinned, Active and Snoozed titles do not share one x origin: ${JSON.stringify(sectionTitleX)}`,
+    );
+
+    // The footer is one icon-only action row: a named group of five titled
+    // buttons, all on the same visual line.
+    const actionRow = await page.evaluate(() => {
+      const group = document.querySelector(
+        'fieldset[aria-label="Sidebar actions"]',
+      );
+      if (group === null) return { found: false };
+      const buttons = Array.from(group.querySelectorAll("button"));
+      return {
+        found: true,
+        count: buttons.length,
+        titles: buttons.map((button) => button.getAttribute("title")),
+        rows: buttons.map((button) =>
+          Math.round(button.getBoundingClientRect().y),
+        ),
+      };
+    });
+    check(
+      actionRow.found === true,
+      "The sidebar footer is missing the Sidebar actions group.",
+    );
+    check(
+      actionRow.count === 5,
+      `The Sidebar actions group must hold five buttons, saw ${actionRow.count}.`,
+    );
+    check(
+      actionRow.titles.every(
+        (title) => typeof title === "string" && title.length > 0,
+      ),
+      `Every Sidebar actions button needs a non-empty title: ${JSON.stringify(actionRow.titles)}`,
+    );
+    check(
+      actionRow.rows.every((row) => row === actionRow.rows[0]),
+      `Sidebar actions buttons are not on one row: ${JSON.stringify(actionRow.rows)}`,
+    );
 
     const undoNotice = sidebar.locator('[role="status"]');
     await cardByTitle(page, alphaTitle).hover();
@@ -1528,14 +1591,14 @@ async function runPureBrowserProfile({
     await cardByTitle(page, alphaTitle)
       .getByRole("button", { name: "Archive thread", exact: true })
       .click();
-    await waitForSectionTitle(page, "Settled", alphaTitle, true);
+    await waitForSectionTitle(page, "Archived", alphaTitle, true);
     await undoNotice.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     check(
       /archived 1 thread/i.test((await undoNotice.textContent()) ?? ""),
       "The archive notice did not report the reversed arrangement.",
     );
     await page.keyboard.press("Control+z");
-    await waitForSectionTitle(page, "Settled", alphaTitle, false);
+    await waitForSectionTitle(page, "Archived", alphaTitle, false);
     await waitForSectionTitle(page, "Active", alphaTitle, true);
     await undoNotice.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
     await screenshot(page, screenshotDir, "p9d-arrangement-undo");
@@ -2053,7 +2116,7 @@ async function runPureBrowserProfile({
     // One host-wide Archived group collects archived rows from every project and
     // the hidden scratch space, sits below the project groups and above the
     // Settings footer, and collapses without losing a row.
-    const archivedSection = page.locator('section[aria-label="Settled"]');
+    const archivedSection = page.locator('section[aria-label="Archived"]');
     await archivedSection.waitFor({
       state: "visible",
       timeout: DEFAULT_TIMEOUT,
@@ -2102,14 +2165,14 @@ async function runPureBrowserProfile({
 
     // The folder view keeps one header per project and No Project last, so the
     // layout is captured while both the project folders and the scratch folder
-    // are still mounted above the global Settled section.
+    // are still mounted above the global Archived section.
     await archivedSection.scrollIntoViewIfNeeded();
     const layout = await page.evaluate(() => {
       const box = (element) => {
         const rect = element.getBoundingClientRect();
         return { top: rect.top, bottom: rect.bottom };
       };
-      const archived = document.querySelector('section[aria-label="Settled"]');
+      const archived = document.querySelector('section[aria-label="Archived"]');
       const noProject = document.querySelector(
         '[data-folder-header][aria-label="No Project folder"]',
       );
@@ -2148,7 +2211,7 @@ async function runPureBrowserProfile({
     await page.waitForFunction(
       () =>
         document
-          .querySelector('section[aria-label="Settled"] button')
+          .querySelector('section[aria-label="Archived"] button')
           ?.getAttribute("aria-expanded") === "false",
       undefined,
       { timeout: DEFAULT_TIMEOUT },
@@ -2161,7 +2224,7 @@ async function runPureBrowserProfile({
     await page.waitForFunction(
       () =>
         document
-          .querySelector('section[aria-label="Settled"] button')
+          .querySelector('section[aria-label="Archived"] button')
           ?.getAttribute("aria-expanded") === "true",
       undefined,
       { timeout: DEFAULT_TIMEOUT },
@@ -2185,7 +2248,7 @@ async function runPureBrowserProfile({
     await page.waitForFunction(
       (id) =>
         document.querySelector(
-          `section[aria-label="Settled"] [data-thread-card][data-thread-id="${id}"]`,
+          `section[aria-label="Archived"] [data-thread-card][data-thread-id="${id}"]`,
         ) === null,
       copyId,
       { timeout: DEFAULT_TIMEOUT },
@@ -2218,7 +2281,7 @@ async function runPureBrowserProfile({
       ({ id, title }) =>
         document
           .querySelector(
-            `section[aria-label="Settled"] [data-thread-card][data-thread-id="${id}"]`,
+            `section[aria-label="Archived"] [data-thread-card][data-thread-id="${id}"]`,
           )
           ?.getAttribute("aria-label") === title,
       { id: archiveId, title: archivedRenamedTitle },
@@ -2262,7 +2325,7 @@ async function runPureBrowserProfile({
     await page.waitForFunction(
       (id) =>
         document.querySelector(
-          `section[aria-label="Settled"] [data-thread-card][data-thread-id="${id}"]`,
+          `section[aria-label="Archived"] [data-thread-card][data-thread-id="${id}"]`,
         ) === null,
       archiveId,
       { timeout: DEFAULT_TIMEOUT },

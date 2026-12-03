@@ -10,16 +10,16 @@ export type ThreadSectionId =
   | "active"
   | "working"
   | "snoozed"
-  | "settled";
+  | "archived";
 
 /** Highest-signal status color shared by rows and folder headers. */
 export type StatusDot = "danger" | "warning" | "accent" | "none";
 
-/** Initial Settled rows before Show more is activated. */
-export const SETTLED_INITIAL_COUNT = 10;
+/** Initial Archived rows before Show more is activated. */
+export const ARCHIVED_INITIAL_COUNT = 10;
 
-/** Additional Settled rows revealed by each Show more activation. */
-export const SETTLED_PAGE_SIZE = 25;
+/** Additional Archived rows revealed by each Show more activation. */
+export const ARCHIVED_PAGE_SIZE = 25;
 
 const WORKING_STATUSES: ReadonlySet<ThreadStatus> = new Set<ThreadStatus>([
   "preparing",
@@ -33,7 +33,7 @@ const SECTION_TITLES: Record<ThreadSectionId, string> = {
   active: "Active",
   working: "Working",
   snoozed: "Snoozed",
-  settled: "Settled",
+  archived: "Archived",
 };
 
 export type ClassificationOptions = {
@@ -78,7 +78,7 @@ function isSnoozed(thread: Thread, nowMs: number): boolean {
 }
 
 /**
- * Assigns one thread to exactly one section. Settled wins over a snooze and a
+ * Assigns one thread to exactly one section. Archived wins over a snooze and a
  * pin, a snooze wins over a pin, a pin wins over a Working-shelf slot, and
  * Working exists only in the inbox with the shelf enabled.
  */
@@ -87,7 +87,7 @@ export function classifyThread(
   options: ClassificationOptions,
 ): ThreadSectionId {
   if (thread.archived_at !== null && thread.archived_at !== undefined) {
-    return "settled";
+    return "archived";
   }
   if (isSnoozed(thread, options.nowMs)) {
     return "snoozed";
@@ -141,9 +141,9 @@ export function highestPriorityDot(threads: Thread[]): StatusDot {
   return winner;
 }
 
-/** The next Settled row count after Show more, starting at ten. */
-export function nextSettledCount(shown: number): number {
-  return shown <= 0 ? SETTLED_INITIAL_COUNT : shown + SETTLED_PAGE_SIZE;
+/** The next Archived row count after Show more, starting at ten. */
+export function nextArchivedCount(shown: number): number {
+  return shown <= 0 ? ARCHIVED_INITIAL_COUNT : shown + ARCHIVED_PAGE_SIZE;
 }
 
 function newestFirst(threads: Thread[]): Thread[] {
@@ -164,7 +164,7 @@ function projectName(
  * Builds every section assignment plus the folder groups for the given
  * arrangement. A thread appears in exactly one section; folder mode lists every
  * non-archived, non-snoozed thread of a project in that project's folder,
- * leaving snoozed and settled as their own sections.
+ * leaving snoozed and archived as their own sections.
  */
 export function buildInboxSections(
   threads: Thread[],
@@ -175,7 +175,7 @@ export function buildInboxSections(
     active: [],
     working: [],
     snoozed: [],
-    settled: [],
+    archived: [],
   };
   for (const thread of threads) {
     bySection[classifyThread(thread, options)].push(thread);
@@ -183,8 +183,8 @@ export function buildInboxSections(
 
   const sectionIds: ThreadSectionId[] =
     options.mode === "inbox"
-      ? ["pinned", "active", "working", "snoozed", "settled"]
-      : ["snoozed", "settled"];
+      ? ["pinned", "active", "working", "snoozed", "archived"]
+      : ["snoozed", "archived"];
   const sections: InboxSection[] = sectionIds.map((id) => ({
     id,
     title: SECTION_TITLES[id],

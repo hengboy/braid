@@ -525,17 +525,21 @@ endpoint or a credential.
 The sidebar is the primary navigation surface, and the same host algorithms drive both arrangements.
 
 - **Inbox or folders.** `src/features/thread/thread-sections.ts` assigns every thread to exactly one
-  of Pinned, Active, Working, Snoozed or Settled, in that precedence; Settled is any archived row, a
-  future snooze wins over a pin, and Working is exactly preparing, working, waiting-approval and
-  auth-required while the Working shelf is enabled. Folder mode folds pinned and active rows into
-  projects, keeps Snoozed and Settled global, merges the hidden No Project threads and sorts their
-  folder last. Settled shows 10 rows first and 25 more per **Show more**. The choice and the Working
-  shelf persist as `sidebar.mode` and `sidebar.workingShelf` beside the existing preferences.
+  of Pinned, Active, Working, Snoozed or Archived, in that precedence; Archived is any archived row
+  under the section id `archived`, a future snooze wins over a pin, and Working is exactly preparing,
+  working, waiting-approval and auth-required while the Working shelf is enabled. The inbox sections
+  are host-wide status groups of that one list, not children of the PROJECTS heading; only folder
+  mode nests rows under project folders, folding pinned and active rows into them while Snoozed and
+  Archived stay global, merges the hidden No Project threads and sorts their folder last. Pinned,
+  Active, Working, Snoozed and Archived share one title left edge with the PROJECTS heading, and a
+  group's status dot trails the title instead of shifting it. Archived shows 10 rows first and 25
+  more per **Show more**. The choice and the Working shelf persist as `sidebar.mode` and
+  `sidebar.workingShelf` beside the existing preferences.
 - **Durable arrangement.** `thread_pin`, `thread_unpin`, `thread_snooze` and `thread_wake` write the
   nullable `pinned_at` and `snoozed_until` columns from migration `0006_thread_arrangement.sql`.
   A snooze must end strictly in the future and within ten years; pin and snooze reject an archived
   thread, and archiving keeps the arrangement markers. Rows support Cmd/Ctrl and Shift selection,
-  batch context menus, pin/snooze/wake/archive actions, drag to Pinned or Settled, and a composer
+  batch context menus, pin/snooze/wake/archive actions, drag to Pinned or Archived, and a composer
   drop that inserts one `braid-ctx://v1/thread/<id>` reference per row.
 - **Search, filter and history.** The fixed toolbar searches thread titles and persisted turn text
   through `GET /api/threads/search`, bounded to 50 rows, with title matches first, deduplicated
@@ -550,7 +554,9 @@ The sidebar is the primary navigation surface, and the same host algorithms driv
   Pull requests and Issues read live forge data per project and gate on `supports_pr_sync` and
   `supports_issue_sync`; an older peer without a bit hides that entry, and a missing or
   unauthenticated `gh`, a non-GitHub remote or a timeout renders an explicit unavailable state
-  instead of a page failure.
+  instead of a page failure. The footer keeps Usage, Pull requests, Issues, Settings and Approvals as
+  icon-only buttons in one row, each with an accessible name and a matching title, with the
+  pending-approval badge on the Approvals icon.
 - **Provider maintenance.** Only compiled descriptors can run: `codex update`, `claude update` and
   `opencode upgrade`. A client sees the exact command and starts it only by confirming its digest;
   one host-wide slot runs at most one job, bounded to fifteen minutes with a 16 KiB output tail, and
