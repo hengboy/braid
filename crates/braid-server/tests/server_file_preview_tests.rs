@@ -18,7 +18,8 @@ use braid_core::ports::ProviderRegistry;
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry};
-use braid_protocol::domain::{InteractionMode, PermissionMode};
+use braid_git::{GitWorkspace, GitWorkspaceConfig};
+use braid_protocol::domain::{InteractionMode, PermissionMode, WorkspaceMode};
 use braid_protocol::rpc::{Command, CommandEnvelope, CommandStatus, ThreadCreateParams};
 use braid_server::{ServerCollaborators, ServerConfig, ServerState, build_router};
 use serde_json::Value;
@@ -93,6 +94,16 @@ async fn create_thread(
     project_id: &str,
     title: &str,
 ) -> (String, String) {
+    create_thread_with_mode(storage, runtime, project_id, title, None).await
+}
+
+async fn create_thread_with_mode(
+    storage: &Storage,
+    runtime: &RuntimeHandle,
+    project_id: &str,
+    title: &str,
+    workspace_mode: Option<WorkspaceMode>,
+) -> (String, String) {
     let response = runtime
         .submit(CommandEnvelope {
             command_id: format!("create-{title}-{}", now_ms()),
@@ -104,7 +115,7 @@ async fn create_thread(
                 reasoning_effort: None,
                 permission_mode: PermissionMode::Supervised,
                 interaction_mode: InteractionMode::Normal,
-                workspace_mode: None,
+                workspace_mode,
             }),
         })
         .await
@@ -227,6 +238,14 @@ struct FileResponse {
 }
 
 async fn file_get(rig: &Rig, workspace_id: &str, path: Option<&str>) -> FileResponse {
+    file_get_on(&rig.state, workspace_id, path).await
+}
+
+async fn file_get_on(
+    state: &Arc<ServerState>,
+    workspace_id: &str,
+    path: Option<&str>,
+) -> FileResponse {
     let uri = match path {
         Some(path) => format!(
             "/api/workspaces/{workspace_id}/file?path={}",
@@ -249,7 +268,7 @@ async fn file_get(rig: &Rig, workspace_id: &str, path: Option<&str>) -> FileResp
             [127, 0, 0, 1],
             51_515,
         ))));
-    let response = build_router(rig.state.clone())
+    let response = build_router(state.clone())
         .oneshot(request)
         .await
         .expect("router responds");
@@ -608,4 +627,212 @@ async fn file_route_downgrades_active_and_binary_and_enforces_ceiling() {
         "an oversize refusal must not stream the full body: {} bytes",
         too_large.bytes.len()
     );
+}
+
+// REQ-007 / AC-011: an isolated worktree checkout registered by the host lives under the managed
+// worktrees root, which normally sits inside `data_dir`. Its files are still workspace files and
+// must preview, while a non-workspace file under `data_dir` stays refused.
+struct WorktreeRig {
+    _data_dir: TempDir,
+    _repo_dir: TempDir,
+    state: Arc<ServerState>,
+    runtime: RuntimeHandle,
+    workspace_id: String,
+    workspace_root: PathBuf,
+    data_secret: PathBuf,
+}
+
+fn git_ok(root: &Path, home: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Braid Test",
+            "-c",
+            "user.email=test@braid.local",
+        ])
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", home.join("global.gitconfig"))
+        .env("HOME", home)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn new_worktree_rig() -> WorktreeRig {
+    let data_dir = TempDir::new().expect("temp data dir");
+    let repo_dir = TempDir::new().expect("temp repo parent");
+    let repo_root = repo_dir.path().join("workspace");
+    let home = repo_dir.path().join("home");
+    std::fs::create_dir_all(&repo_root).expect("create repo root");
+    std::fs::create_dir_all(&home).expect("create git home");
+    git_ok(&repo_root, &home, &["init", "-q", "-b", "main"]);
+    git_ok(&repo_root, &home, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo_root.join("README.md"), "base\n").expect("write base file");
+    git_ok(&repo_root, &home, &["add", "-A"]);
+    git_ok(&repo_root, &home, &["commit", "-q", "-m", "base"]);
+
+    let storage = Storage::open(StorageConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..StorageConfig::default()
+    })
+    .await
+    .expect("storage opens");
+    let blobs = BlobStore::new(data_dir.path().join("blobs"));
+    let tokens = TokenService::with_memory_token(storage.clone(), TOKEN);
+    let pairing = PairingStore::new(data_dir.path().join("pairing_codes.json"));
+    let identity =
+        HostIdentity::load_or_create(&data_dir.path().join("host.json")).expect("host identity");
+    let providers: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![Arc::new(
+        MockProvider::new("codex", Default::default()),
+    )]));
+    let trust_store_path = data_dir.path().join("trusted_actions.json");
+    // The managed worktrees root is exactly the `data_dir` subtree the route used to refuse.
+    let ports = RuntimePorts {
+        git: Arc::new(GitWorkspace::new(GitWorkspaceConfig {
+            worktrees_root: data_dir.path().join("worktrees"),
+            previous_worktrees_roots: Vec::new(),
+        })),
+        ..RuntimePorts::default()
+    };
+    let runtime = Runtime::spawn_with_ports(
+        storage.clone(),
+        providers.clone(),
+        blobs.clone(),
+        RuntimeConfig {
+            trust_store_path: trust_store_path.clone(),
+            ..RuntimeConfig::default()
+        },
+        ports,
+    )
+    .await
+    .expect("runtime spawns");
+    let project = storage
+        .create_project(
+            "Worktree Preview Rig",
+            repo_root.to_str().expect("utf8 root"),
+            "main",
+        )
+        .await
+        .expect("project created");
+    let _main = create_thread(&storage, &runtime, &project.project_id, "main-thread").await;
+    let (_, workspace_id) = create_thread_with_mode(
+        &storage,
+        &runtime,
+        &project.project_id,
+        "worktree-preview",
+        Some(WorkspaceMode::Worktree),
+    )
+    .await;
+    let workspace = storage
+        .get_workspace(&workspace_id)
+        .await
+        .expect("read workspace")
+        .expect("workspace exists");
+    assert_eq!(
+        workspace.kind,
+        braid_protocol::domain::WorkspaceKind::Worktree,
+        "the fixture must register an isolated checkout"
+    );
+    let workspace_root =
+        std::fs::canonicalize(&workspace.worktree_path).expect("canonical worktree root");
+    let canonical_data = std::fs::canonicalize(data_dir.path()).expect("canonical data dir");
+    assert!(
+        workspace_root.starts_with(&canonical_data),
+        "the managed worktree must live under data_dir: {}",
+        workspace_root.display()
+    );
+
+    let mut config = ServerConfig::loopback();
+    config.bind = "127.0.0.1:0".parse().expect("loopback bind");
+    config.allowed_origins = vec![ORIGIN.to_owned()];
+    let collaborators = ServerCollaborators {
+        trust_store_path,
+        allowed_project_roots: vec![repo_root.clone()],
+        data_dir: data_dir.path().to_path_buf(),
+        ..ServerCollaborators::default()
+    };
+    let state = ServerState::with_collaborators(
+        storage.clone(),
+        tokens,
+        pairing,
+        blobs,
+        runtime.clone(),
+        providers,
+        identity,
+        config,
+        collaborators,
+    );
+    let data_secret = data_dir.path().join("secret.txt");
+    std::fs::write(&data_secret, DATA_DIR_SECRET).expect("data dir fixture");
+    let data_secret = std::fs::canonicalize(&data_secret).expect("canonical data secret");
+    WorktreeRig {
+        _data_dir: data_dir,
+        _repo_dir: repo_dir,
+        state,
+        runtime,
+        workspace_id,
+        workspace_root,
+        data_secret,
+    }
+}
+
+#[tokio::test]
+async fn file_route_previews_a_registered_worktree_under_data_dir() {
+    let rig = new_worktree_rig().await;
+    let text = utf8_text();
+    write_file(&rig.workspace_root, "notes.txt", &text);
+
+    let preview = file_get_on(&rig.state, &rig.workspace_id, Some("notes.txt")).await;
+    assert_eq!(
+        preview.status,
+        StatusCode::OK,
+        "a registered worktree under data_dir must still preview: {}",
+        String::from_utf8_lossy(&preview.bytes)
+    );
+    assert_eq!(
+        header(&preview.headers, "content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_protective(&preview.headers, "worktree preview");
+    assert_eq!(preview.bytes, text, "the worktree file bytes must be exact");
+
+    let absolute = file_get_on(
+        &rig.state,
+        &rig.workspace_id,
+        Some(
+            rig.workspace_root
+                .join("notes.txt")
+                .to_str()
+                .expect("utf8 path"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        absolute.status,
+        StatusCode::OK,
+        "an absolute path inside the checkout previews too: {}",
+        String::from_utf8_lossy(&absolute.bytes)
+    );
+
+    // A file directly under data_dir but outside every workspace checkout is still refused.
+    let outside = file_get_on(
+        &rig.state,
+        &rig.workspace_id,
+        Some(rig.data_secret.to_str().expect("utf8 secret")),
+    )
+    .await;
+    assert_refusal(
+        &outside,
+        "non-workspace file under data_dir",
+        &["forbidden", "not_found", "invalid_state"],
+        &[DATA_DIR_SECRET],
+    );
+    rig.runtime.shutdown().await;
 }

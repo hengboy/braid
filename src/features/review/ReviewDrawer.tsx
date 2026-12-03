@@ -36,6 +36,8 @@ export type ReviewDrawerProps = {
   focusPath?: string | null;
   /** Retained terminal a timeline row asked the Terminal tab to attach. */
   terminalSessionId?: string | null;
+  /** Acknowledges a timeline-requested session so a later request can reapply. */
+  onTerminalSessionApplied?: () => void;
   makeSocket?: MakePtySocket;
   onTabChange?: (tab: ReviewTab) => void;
   /** Closes the whole drawer; when omitted no close control is rendered. */
@@ -102,6 +104,7 @@ export function ReviewDrawer({
   checkpoints = [],
   focusPath = null,
   terminalSessionId = null,
+  onTerminalSessionApplied,
   makeSocket,
   onTabChange,
   onClose,
@@ -120,13 +123,16 @@ export function ReviewDrawer({
     id: string | null;
   }>({ scope: sessionScope, id: terminalSessionId });
   // A timeline row names a retained setup PTY, so the drawer attaches that
-  // session instead of opening a fresh interactive shell.
+  // session instead of opening a fresh interactive shell. The request is
+  // acknowledged once applied, so pressing the same control again re-attaches
+  // the retained session after the reader moved the pane to another terminal.
   useEffect(() => {
     if (!terminalSessionId) {
       return;
     }
     setTerminalSelection({ scope: sessionScope, id: terminalSessionId });
-  }, [sessionScope, terminalSessionId]);
+    onTerminalSessionApplied?.();
+  }, [onTerminalSessionApplied, sessionScope, terminalSessionId]);
   const selectedTerminalSessionId =
     terminalSelection.scope === sessionScope ? terminalSelection.id : null;
   const [banner, setBanner] = useState<{

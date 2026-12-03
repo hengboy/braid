@@ -603,16 +603,40 @@ async fn fork_copies_the_conversation_and_refuses_unsupported_states() {
             .len(),
         "copied turns must keep their persisted output shape"
     );
-    let attachment_owner = rig
+    let source_attachments = rig
         .storage
-        .read_string_column("SELECT thread_id FROM attachments WHERE attachment_id = 'att-fork'")
+        .list_attachments(&source)
         .await
-        .expect("attachment owner");
+        .expect("source attachments");
+    let source_attachment = source_attachments
+        .iter()
+        .find(|record| record.attachment_id == "att-fork")
+        .expect("the source attachment row must stay on the source thread");
+    let copied_ids = &target_turns[0].user_message.attachments;
     assert_eq!(
-        attachment_owner.first().map(String::as_str),
-        Some(target.as_str()),
-        "the attachment reference must follow the fork"
+        copied_ids.len(),
+        1,
+        "the copied turn must carry its attachment reference"
     );
+    let copied_id = &copied_ids[0];
+    assert_ne!(
+        copied_id.as_str(),
+        "att-fork",
+        "the copied turn must reference a target-owned attachment, not the source row"
+    );
+    let target_attachments = rig
+        .storage
+        .list_attachments(&target)
+        .await
+        .expect("target attachments");
+    let copied_attachment = target_attachments
+        .iter()
+        .find(|record| &record.attachment_id == copied_id)
+        .expect("the copied attachment must resolve in the target thread");
+    assert_eq!(copied_attachment.sha256, source_attachment.sha256);
+    assert_eq!(copied_attachment.filename, source_attachment.filename);
+    assert_eq!(copied_attachment.mime_type, source_attachment.mime_type);
+    assert_eq!(copied_attachment.size_bytes, source_attachment.size_bytes);
     assert_eq!(
         rig.provider.fork_calls().len(),
         1,

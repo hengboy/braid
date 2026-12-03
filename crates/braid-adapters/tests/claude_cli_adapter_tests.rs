@@ -1877,6 +1877,148 @@ async fn ac022_parent_tool_use_id_messages_stream_child_items_once() {
     );
 }
 
+const CHILD_DELTA_SCRIPT: &str = r#"
+import { createInterface } from "node:readline";
+
+const SESSION = "session-child-delta";
+function emit(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("line", (line) => {
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (frame?.type !== "user") return;
+  emit({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{
+        type: "tool_use",
+        id: "toolu-task-delta",
+        name: "Task",
+        input: { description: "Inspect once", prompt: "Inspect the child stream" },
+      }],
+    },
+    parent_tool_use_id: null,
+    session_id: SESSION,
+  });
+  emit({
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "text_delta", text: "child answer" } },
+    parent_tool_use_id: "toolu-task-delta",
+    session_id: SESSION,
+  });
+  emit({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "child answer" }] },
+    parent_tool_use_id: "toolu-task-delta",
+    session_id: SESSION,
+  });
+  emit({
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "child reasoning" } },
+    parent_tool_use_id: "toolu-task-delta",
+    session_id: SESSION,
+  });
+  emit({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "thinking", thinking: "child reasoning" }] },
+    parent_tool_use_id: "toolu-task-delta",
+    session_id: SESSION,
+  });
+  emit({
+    type: "user",
+    message: {
+      role: "user",
+      content: [{
+        type: "tool_result",
+        tool_use_id: "toolu-task-delta",
+        content: [{ type: "text", text: "child finished the task" }],
+      }],
+    },
+    parent_tool_use_id: null,
+    session_id: SESSION,
+  });
+  emit({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    session_id: SESSION,
+    usage: { input_tokens: 1, output_tokens: 2 },
+  });
+  lines.close();
+});
+"#;
+
+#[tokio::test]
+async fn ac022_child_delta_and_final_assistant_message_emit_one_item_per_block() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("child-delta-claude.mjs");
+    std::fs::write(&script, CHILD_DELTA_SCRIPT).expect("child delta script should be written");
+    let adapter =
+        ClaudeCliAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start child delta turn");
+    let events = collect_until_terminal(&mut rx).await;
+
+    let subagent_id = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted { subagent_id, .. } => Some(subagent_id.clone()),
+            _ => None,
+        })
+        .expect("the Task launch registers one child run");
+    let items: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem {
+                subagent_id: id,
+                kind,
+                text,
+                ..
+            } if *id == subagent_id => Some((*kind, text.clone())),
+            _ => None,
+        })
+        .collect();
+
+    let messages: Vec<String> = items
+        .iter()
+        .filter(|(kind, _)| *kind == SubagentItemKind::Message)
+        .map(|(_, text)| text.clone())
+        .collect();
+    let reasoning: Vec<String> = items
+        .iter()
+        .filter(|(kind, _)| *kind == SubagentItemKind::Reasoning)
+        .map(|(_, text)| text.clone())
+        .collect();
+    assert_eq!(
+        messages,
+        vec!["child answer".to_owned()],
+        "a text block streamed as a delta and repeated in the assistant message is one item: {items:?}"
+    );
+    assert_eq!(
+        reasoning,
+        vec!["child reasoning".to_owned()],
+        "a thinking block streamed as a delta and repeated in the assistant message is one item: {items:?}"
+    );
+    assert_eq!(
+        items.len(),
+        2,
+        "the child stream must not duplicate a block already delivered as a delta: {items:?}"
+    );
+}
+
 #[test]
 fn ac023_claude_capabilities_advertise_child_events_without_fabricated_controls() {
     let capabilities = ClaudeCliAdapter::with_command("node", Vec::new()).capabilities();

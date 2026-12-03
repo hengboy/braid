@@ -11,6 +11,7 @@ use braid_core::ports::{
 };
 use braid_core::runtime::dispatch_policy::{ActiveTurn, DispatchDecision, DispatchRequest, decide};
 use braid_core::runtime::event_bus::EventBus;
+use braid_core::runtime::subagents::run_is_terminal;
 use braid_core::runtime::supervisor::{ActiveRunSupervisor, ReconcileReport};
 use braid_core::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
@@ -10171,7 +10172,9 @@ async fn thread_fork_copies_completed_conversation_and_publishes_source_divider(
         .expect("forked turns");
     assert_eq!(copied_turns.len(), source_turns.len());
     for (source_turn, copied) in source_turns.iter().zip(copied_turns.iter()) {
-        assert_eq!(copied.user_message, source_turn.user_message);
+        // The prompt text is copied, but attachments become target-owned rows, so the
+        // copied message carries different attachment identifiers.
+        assert_eq!(copied.user_message.text, source_turn.user_message.text);
         assert_eq!(copied.assistant_message, source_turn.assistant_message);
         assert_eq!(copied.reasoning_summary, source_turn.reasoning_summary);
         assert_eq!(copied.provider, source_turn.provider);
@@ -10179,14 +10182,43 @@ async fn thread_fork_copies_completed_conversation_and_publishes_source_divider(
         assert_eq!(copied.tool_calls, source_turn.tool_calls);
     }
 
+    let source_attachments = rig
+        .storage
+        .list_attachments(&rig.tid)
+        .await
+        .expect("source attachments");
+    assert_eq!(
+        source_attachments.len(),
+        1,
+        "forking must not change the source thread's attachment rows"
+    );
+    assert_eq!(source_attachments[0].attachment_id, "att-fork");
+    assert_eq!(
+        source_attachments[0].thread_id.as_deref(),
+        Some(rig.tid.as_str())
+    );
+
+    let copied_turn = copied_turns.first().expect("one copied turn");
+    assert_eq!(copied_turn.user_message.attachments.len(), 1);
+    let copied_attachment_id = copied_turn.user_message.attachments[0].clone();
+    assert_ne!(
+        copied_attachment_id, "att-fork",
+        "a copied turn must reference a target-owned attachment row"
+    );
+
     let copied_attachments = rig
         .storage
         .list_attachments(&new_thread_id)
         .await
         .expect("forked attachments");
     assert_eq!(copied_attachments.len(), 1);
-    assert_eq!(copied_attachments[0].attachment_id, "att-fork");
+    assert_eq!(copied_attachments[0].attachment_id, copied_attachment_id);
     assert_eq!(copied_attachments[0].sha256, "a".repeat(64));
+    assert_eq!(copied_attachments[0].filename, "notes.txt");
+    assert_eq!(
+        copied_attachments[0].thread_id.as_deref(),
+        Some(new_thread_id.as_str())
+    );
 
     let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
     let divider = activities
@@ -10197,6 +10229,140 @@ async fn thread_fork_copies_completed_conversation_and_publishes_source_divider(
         divider["activity"]["payload"]["target_thread_id"],
         json!(new_thread_id),
         "the source divider must open the fork"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_fork_keeps_source_attachments_and_copies_them_for_the_target() {
+    const SOURCE_ATTACHMENT: &str = "att-retained";
+    const SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let rig = Rig::new(fork_caps(), None).await;
+    let first = rig.send("fork-attach-turn", "hello").await;
+    assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+    let first_turn = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+
+    rig.storage
+        .insert_attachment(
+            SOURCE_ATTACHMENT,
+            Some(&rig.tid),
+            SHA,
+            "diagram.png",
+            "image/png",
+            42,
+            now_ms(),
+        )
+        .await
+        .expect("seed source attachment");
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_turns SET user_message_json = \
+             '{{\"text\":\"hello\",\"attachments\":[\"{SOURCE_ATTACHMENT}\"]}}' \
+             WHERE turn_id = '{}'",
+            first_turn.replace('\'', "''")
+        ))
+        .await
+        .expect("bind the attachment to the completed turn");
+
+    let response = rig
+        .submit("fork-attachment", thread_fork_command(&rig.tid))
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let target_thread_id = response.data["thread_id"]
+        .as_str()
+        .expect("fork result thread id")
+        .to_owned();
+
+    // The source keeps its own attachment row and reference after the fork.
+    let source_attachments = rig
+        .storage
+        .list_attachments(&rig.tid)
+        .await
+        .expect("source attachments");
+    assert_eq!(
+        source_attachments.len(),
+        1,
+        "forking must not remove the source thread's attachment rows"
+    );
+    assert_eq!(source_attachments[0].attachment_id, SOURCE_ATTACHMENT);
+    assert_eq!(
+        source_attachments[0].thread_id.as_deref(),
+        Some(rig.tid.as_str())
+    );
+    let source_turn = rig
+        .storage
+        .get_turn(&first_turn)
+        .await
+        .expect("source turn")
+        .expect("source turn exists");
+    assert_eq!(
+        source_turn.user_message.attachments,
+        vec![SOURCE_ATTACHMENT.to_owned()],
+        "the source turn keeps pointing at its own attachment"
+    );
+
+    // The target carries a loadable copy with the same blob and metadata.
+    let target_attachments = rig
+        .storage
+        .list_attachments(&target_thread_id)
+        .await
+        .expect("target attachments");
+    assert_eq!(
+        target_attachments.len(),
+        1,
+        "the fork must copy the attachment into the target thread"
+    );
+    let target_attachment = &target_attachments[0];
+    assert_ne!(
+        target_attachment.attachment_id, SOURCE_ATTACHMENT,
+        "a copied attachment needs its own row identifier"
+    );
+    assert_eq!(
+        target_attachment.thread_id.as_deref(),
+        Some(target_thread_id.as_str())
+    );
+    assert_eq!(target_attachment.sha256, SHA, "the blob digest is shared");
+    assert_eq!(target_attachment.filename, "diagram.png");
+    assert_eq!(target_attachment.mime_type, "image/png");
+    assert_eq!(target_attachment.size_bytes, 42);
+
+    // The copy is loadable through the public attachment lookup.
+    let loaded = rig
+        .storage
+        .get_attachment(&target_attachment.attachment_id)
+        .await
+        .expect("target attachment lookup")
+        .expect("the copied attachment is loadable");
+    assert_eq!(loaded.sha256, SHA);
+    assert_eq!(loaded.thread_id.as_deref(), Some(target_thread_id.as_str()));
+    assert!(
+        rig.storage
+            .resolve_attachments(
+                &target_thread_id,
+                std::slice::from_ref(&loaded.attachment_id),
+            )
+            .await
+            .expect("the target thread resolves its copy")
+            .len()
+            == 1,
+        "the provider path resolves the copied attachment for the target thread"
+    );
+
+    // Every copied turn references the target's attachment identifier, not the source row.
+    let copied_turn = rig
+        .storage
+        .list_turns(&target_thread_id)
+        .await
+        .expect("forked turns")
+        .into_iter()
+        .next()
+        .expect("one copied turn");
+    assert_eq!(
+        copied_turn.user_message.attachments,
+        vec![loaded.attachment_id],
+        "copied turns must reference the target's attachment row"
     );
     rig.handle.shutdown().await;
 }
@@ -12048,4 +12214,202 @@ async fn ac023_unsupported_and_ended_child_controls_are_rejected_without_side_ef
         "a rejected control must not reopen an ended run"
     );
     ended.handle.shutdown().await;
+}
+
+// REQ-015 / REQ-016: a child run is durable state, so a host restart or an operator cancel must
+// close it exactly like the provider's own completion frame, and a fresh parent snapshot must stop
+// reporting it as running.
+const RECONCILE_CHILD_ID: &str = "sa-reconcile-crash";
+const RECONCILE_TURN_ID: &str = "turn-with-live-child";
+
+async fn seed_running_child_run(storage: &Storage, run: &SubagentRun) {
+    let capabilities = serde_json::to_string(&run.capabilities).expect("capabilities json");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_subagents \
+             (subagent_id, thread_id, parent_turn_id, parent_tool_call_id, provider, model, title, \
+              prompt, status, progress, result_preview, error_code, started_at, finished_at, \
+              capabilities_json, item_count, last_sequence) \
+             VALUES ('{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', NULL, NULL, {}, \
+              NULL, '{}', 0, 0)",
+            run.subagent_id,
+            run.thread_id,
+            run.parent_turn_id.as_deref().unwrap_or_default(),
+            run.parent_tool_call_id.as_deref().unwrap_or_default(),
+            run.provider,
+            run.model,
+            run.title,
+            run.prompt,
+            run.status.as_str(),
+            run.progress.as_deref().unwrap_or_default(),
+            run.started_at,
+            capabilities,
+        ))
+        .await
+        .expect("seed the child run row");
+}
+
+#[tokio::test]
+async fn startup_reconciliation_closes_nonterminal_subagent_runs() {
+    let rig = Rig::new(child_provider_capabilities(), None).await;
+    let now = now_ms();
+    rig.storage
+        .execute_write(&format!(
+            "INSERT INTO proj_turns \
+             (turn_id, thread_id, ordinal, status, provider, model, user_message_json, created_at) \
+             VALUES ('{RECONCILE_TURN_ID}', '{}', 1, 'running', 'codex', 'model-a', \
+              '{{\"text\":\"x\",\"attachments\":[]}}', {now})",
+            rig.tid
+        ))
+        .await
+        .expect("seed the running turn");
+    let run = SubagentRun {
+        subagent_id: RECONCILE_CHILD_ID.to_owned(),
+        thread_id: rig.tid.clone(),
+        parent_turn_id: Some(RECONCILE_TURN_ID.to_owned()),
+        parent_tool_call_id: Some("call-reconcile".to_owned()),
+        provider: "codex".to_owned(),
+        model: "model-a".to_owned(),
+        title: "Survived child".to_owned(),
+        prompt: "inspect".to_owned(),
+        status: SubagentStatus::Running,
+        progress: Some("still working".to_owned()),
+        result_preview: None,
+        error_code: None,
+        started_at: now,
+        finished_at: None,
+        capabilities: child_capabilities(false, false),
+        item_count: 0,
+        last_sequence: 0,
+    };
+    seed_running_child_run(&rig.storage, &run).await;
+
+    let bus = EventBus::new();
+    let report = ActiveRunSupervisor::reconcile_startup(&rig.storage, &bus)
+        .await
+        .expect("reconciliation");
+    assert_eq!(report.turns_interrupted, 1);
+
+    let reconciled = rig
+        .storage
+        .get_subagent(RECONCILE_CHILD_ID)
+        .await
+        .expect("run lookup")
+        .expect("run survives reconciliation");
+    assert!(
+        run_is_terminal(reconciled.status),
+        "reconciliation must close a nonterminal child run: {reconciled:?}"
+    );
+    assert!(
+        reconciled.finished_at.is_some(),
+        "a closed run records when it finished: {reconciled:?}"
+    );
+    assert_eq!(reconciled.progress, None);
+
+    let completed = committed_payloads(&rig.storage, &rig.tid, "subagent_completed").await;
+    assert_eq!(
+        completed.len(),
+        1,
+        "reconciliation commits one subagent_completed event per closed run"
+    );
+    assert_eq!(
+        completed[0]["run"]["subagent_id"],
+        json!(RECONCILE_CHILD_ID)
+    );
+    assert_eq!(
+        completed[0]["run"]["status"],
+        json!(reconciled.status.as_str())
+    );
+    assert!(
+        !completed[0]["run"]["finished_at"].is_null(),
+        "the committed event carries the finish time"
+    );
+
+    let snapshot = rig
+        .storage
+        .list_subagent_summaries(&rig.tid)
+        .await
+        .expect("parent snapshot");
+    let reported = snapshot
+        .iter()
+        .find(|summary| summary.subagent_id == RECONCILE_CHILD_ID)
+        .expect("the closed run stays in the snapshot");
+    assert_ne!(
+        reported.status,
+        SubagentStatus::Running,
+        "a fresh snapshot no longer reports the run as running"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_closes_its_nonterminal_subagent_runs() {
+    let rig = ChildControlRig::new(child_capabilities(false, false), false).await;
+    let turn_id = rig.start_parent_turn().await;
+    rig.wait_for_run(SubagentStatus::Running).await;
+    assert!(rig.status(&turn_id, TurnStatus::Running).await);
+
+    let cancelled = rig
+        .control(
+            "cancel-parent-turn",
+            Command::TurnCancel {
+                thread_id: rig.thread_id.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: false,
+            },
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted, "{cancelled:?}");
+    assert!(rig.status(&turn_id, TurnStatus::Cancelled).await);
+
+    let wait_storage = rig.storage.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            async move {
+                storage
+                    .get_subagent(CHILD_ID)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|run| run_is_terminal(run.status))
+            }
+        })
+        .await,
+        "cancelling the parent turn must close its live child run"
+    );
+
+    let closed = rig
+        .storage
+        .get_subagent(CHILD_ID)
+        .await
+        .expect("run lookup")
+        .expect("run exists");
+    assert!(
+        closed.finished_at.is_some(),
+        "a cancelled child records its finish time: {closed:?}"
+    );
+    assert_eq!(closed.progress, None);
+
+    let completed = committed_payloads(&rig.storage, &rig.thread_id, "subagent_completed").await;
+    assert_eq!(
+        completed.len(),
+        1,
+        "the cancel commits one subagent_completed event for the run"
+    );
+    assert_eq!(completed[0]["run"]["subagent_id"], json!(CHILD_ID));
+    assert!(!completed[0]["run"]["finished_at"].is_null());
+
+    let snapshot = rig
+        .storage
+        .list_subagent_summaries(&rig.thread_id)
+        .await
+        .expect("parent snapshot");
+    assert!(
+        snapshot
+            .iter()
+            .all(|summary| summary.status != SubagentStatus::Running),
+        "a fresh snapshot no longer reports the cancelled run as running: {snapshot:?}"
+    );
+    rig.handle.shutdown().await;
 }

@@ -1,9 +1,11 @@
 /**
  * Narrow pre-parser for the one raw-HTML subset assistant Markdown may render:
- * a line holding exactly `<details>` or `<details open>`, a line holding
- * `<summary>…</summary>`, and a matching `</details>` line. Everything else —
- * any other tag, attribute, handler, style or script — stays inert Markdown
- * text. Fenced code is never inspected, so a block may document the markup.
+ * `<details>` or `<details open>` holding one `<summary>…</summary>` and a
+ * body. The tags may each sit on their own line or share a line with the body
+ * text, so both the block and single-line inline forms collapse into the same
+ * controlled disclosure. Everything else — any other tag, attribute, handler,
+ * style or script — stays inert Markdown text. Fenced code is never inspected,
+ * so a block may document the markup.
  */
 export type DetailsSegment =
   | { kind: "markdown"; text: string }
@@ -11,9 +13,9 @@ export type DetailsSegment =
 
 type Fence = { char: string; length: number } | null;
 
-const DETAILS_OPEN = /^<details(?:\s+open)?\s*>$/i;
-const DETAILS_CLOSE = /^<\/details\s*>$/i;
-const SUMMARY_LINE = /^<summary\s*>(.*)<\/summary\s*>$/i;
+const DETAILS_OPEN = /<details(?:\s+open)?\s*>/i;
+const DETAILS_CLOSE = /<\/details\s*>/i;
+const SUMMARY = /<summary\s*>([\s\S]*?)<\/summary\s*>/i;
 
 /**
  * Advances the fenced-code state for one line. `delimiter` reports whether the
@@ -43,26 +45,88 @@ function advanceFence(
   return { fence, delimiter: false };
 }
 
-/** Index of the `</details>` line closing the block that opens before `start`. */
-function findDetailsClose(lines: string[], start: number): number | null {
-  let fence: Fence = null;
-  for (let index = start; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    const step = advanceFence(line, fence);
-    if (step.delimiter) {
-      fence = step.fence;
-      continue;
+type ParsedDetails = {
+  open: boolean;
+  summary: string;
+  body: string;
+  /** Line holding the matching close tag. */
+  closeLine: number;
+  /** Text after the close tag on that line. */
+  rest: string;
+};
+
+/**
+ * Reads one details block starting at the given opener. The body may continue
+ * over later lines; a fenced block inside the body never contributes a close
+ * tag. Returns null when no close tag or no summary tag is present, which keeps
+ * the whole region as inert Markdown.
+ */
+function parseDetails(
+  lines: string[],
+  lineIndex: number,
+  opener: RegExpExecArray,
+): ParsedDetails | null {
+  const line = lines[lineIndex] ?? "";
+  const openTag = opener[0];
+  let inner = line.slice(opener.index + openTag.length);
+  let closeLine = lineIndex;
+  let rest = "";
+
+  const sameLine = DETAILS_CLOSE.exec(inner);
+  if (sameLine) {
+    rest = inner.slice(sameLine.index + sameLine[0].length);
+    inner = inner.slice(0, sameLine.index);
+  } else {
+    let fence: Fence = null;
+    let closeIndex = -1;
+    for (let next = lineIndex + 1; next < lines.length; next += 1) {
+      const candidate = lines[next] ?? "";
+      const step = advanceFence(candidate, fence);
+      if (step.delimiter) {
+        fence = step.fence;
+        continue;
+      }
+      if (fence !== null) {
+        continue;
+      }
+      if (DETAILS_CLOSE.test(candidate)) {
+        closeIndex = next;
+        break;
+      }
     }
-    if (fence === null && DETAILS_CLOSE.test(line)) {
-      return index;
+    if (closeIndex < 0) {
+      return null;
     }
+    const closeSource = lines[closeIndex] ?? "";
+    const match = DETAILS_CLOSE.exec(closeSource);
+    if (!match) {
+      return null;
+    }
+    inner = [
+      inner,
+      ...lines.slice(lineIndex + 1, closeIndex),
+      closeSource.slice(0, match.index),
+    ].join("\n");
+    rest = closeSource.slice(match.index + match[0].length);
+    closeLine = closeIndex;
   }
-  return null;
+
+  const summary = SUMMARY.exec(inner);
+  if (!summary) {
+    return null;
+  }
+  return {
+    open: /\sopen\s*>/i.test(openTag),
+    summary: (summary[1] ?? "").trim(),
+    body: inner.slice(summary.index + summary[0].length).trim(),
+    closeLine,
+    rest,
+  };
 }
 
 /**
  * Splits Markdown into plain segments and the details blocks it may render. A
- * details block without a summary line stays plain text, so no unlabelled
+ * details block without a summary stays plain text, so no unlabelled
  * collapsible region is invented.
  */
 export function splitDetailsSegments(text: string): DetailsSegment[] {
@@ -88,28 +152,30 @@ export function splitDetailsSegments(text: string): DetailsSegment[] {
       index += 1;
       continue;
     }
-    const opener = fence === null ? DETAILS_OPEN.exec(line) : null;
-    const closeIndex = opener ? findDetailsClose(lines, index + 1) : null;
-    if (opener && closeIndex !== null) {
-      const blockLines = lines.slice(index + 1, closeIndex);
-      const summaryIndex = blockLines.findIndex((candidate) =>
-        SUMMARY_LINE.test(candidate),
-      );
-      const summaryLine = blockLines[summaryIndex];
-      if (summaryIndex >= 0 && summaryLine) {
-        flush();
-        segments.push({
-          kind: "details",
-          open: /\sopen\s*>/i.test(line),
-          summary: SUMMARY_LINE.exec(summaryLine)?.[1]?.trim() ?? "",
-          body: blockLines
-            .slice(summaryIndex + 1)
-            .join("\n")
-            .trim(),
-        });
-        index = closeIndex + 1;
-        continue;
+    if (fence !== null) {
+      markdown.push(line);
+      index += 1;
+      continue;
+    }
+    const opener = DETAILS_OPEN.exec(line);
+    const parsed = opener ? parseDetails(lines, index, opener) : null;
+    if (opener && parsed) {
+      const prefix = line.slice(0, opener.index);
+      flush();
+      if (prefix.trim() !== "") {
+        segments.push({ kind: "markdown", text: prefix });
       }
+      segments.push({
+        kind: "details",
+        open: parsed.open,
+        summary: parsed.summary,
+        body: parsed.body,
+      });
+      if (parsed.rest !== "") {
+        markdown.push(parsed.rest);
+      }
+      index = parsed.closeLine + 1;
+      continue;
     }
     markdown.push(line);
     index += 1;

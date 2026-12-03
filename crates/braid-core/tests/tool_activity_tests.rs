@@ -367,3 +367,153 @@ fn shared_classifier_maps_provider_neutral_names_to_categories() {
         edit.title
     );
 }
+
+// REQ-003 / AC-002 counterexample: metadata derived from provider fields is persisted evidence, so
+// one huge diff, fetched page or search match must be bounded with a visible truncation marker
+// instead of storing the provider's whole value in the turn row.
+#[test]
+fn tool_metadata_bounds_large_provider_values_and_keeps_small_fields() {
+    use braid_core::runtime::tool_activity::classify;
+
+    let huge = "x".repeat(120 * KIB);
+
+    let file_change = classify("write", &json!({ "path": "src/app.ts", "diff": huge }));
+    let files = &file_change
+        .metadata
+        .as_ref()
+        .expect("file-change metadata")
+        .files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/app.ts", "the small path must survive");
+    let diff = files[0].diff.as_deref().expect("bounded diff");
+    assert!(
+        diff.len() < huge.len(),
+        "a file diff must not persist the provider's whole value: {} bytes",
+        diff.len()
+    );
+    assert!(
+        diff.ends_with('…'),
+        "a truncated metadata value carries a visible marker: {:?}",
+        &diff[diff.len().saturating_sub(8)..]
+    );
+
+    let web_fetch = classify(
+        "webfetch",
+        &json!({ "url": "https://example.test/doc", "content": huge }),
+    );
+    let web = web_fetch
+        .metadata
+        .as_ref()
+        .expect("web-fetch metadata")
+        .web
+        .as_ref()
+        .expect("web metadata");
+    assert_eq!(
+        web.url.as_deref(),
+        Some("https://example.test/doc"),
+        "the small URL must survive"
+    );
+    let content = web.content.as_deref().expect("bounded content");
+    assert!(
+        content.len() < huge.len(),
+        "fetched content must not persist the provider's whole value: {} bytes",
+        content.len()
+    );
+    assert!(
+        content.ends_with('…'),
+        "a truncated fetched page carries a visible marker"
+    );
+
+    let file_search = classify("grep", &json!({ "pattern": "needle", "matches": [huge] }));
+    let search = file_search
+        .metadata
+        .as_ref()
+        .expect("file-search metadata")
+        .search
+        .as_ref()
+        .expect("search metadata");
+    assert_eq!(search.pattern, "needle", "the small pattern must survive");
+    assert_eq!(search.matches.len(), 1);
+    let matched = &search.matches[0];
+    assert!(
+        matched.len() < huge.len(),
+        "a search match must not persist the provider's whole value: {} bytes",
+        matched.len()
+    );
+    assert!(
+        matched.ends_with('…'),
+        "a truncated search match carries a visible marker"
+    );
+
+    let persisted =
+        serde_json::to_value(file_change.metadata.clone().expect("file-change metadata"))
+            .expect("metadata serializes");
+    assert!(
+        persisted.to_string().len() < 64 * KIB,
+        "persisted metadata must stay bounded: {} bytes",
+        persisted.to_string().len()
+    );
+}
+
+// REQ-003 / AC-002: the row title is bounded to 120 bytes at a UTF-8 boundary including the
+// ellipsis marker.
+#[test]
+fn tool_title_stays_within_the_documented_byte_bound() {
+    use braid_core::runtime::tool_activity::classify;
+
+    let ascii = "a".repeat(300);
+    let classified = classify("bash", &json!({ "command": ascii }));
+    let title = classified.title.expect("command title");
+    assert!(
+        title.len() <= 120,
+        "a title must stay within 120 bytes including the marker: {} bytes",
+        title.len()
+    );
+    assert!(title.ends_with('…'), "a truncated title carries a marker");
+
+    let wide = "界".repeat(200);
+    let classified = classify("bash", &json!({ "command": wide }));
+    let title = classified.title.expect("command title");
+    assert!(
+        title.len() <= 120,
+        "a multibyte title must stay within 120 bytes including the marker: {} bytes",
+        title.len()
+    );
+    assert!(
+        title
+            .chars()
+            .all(|character| character == '界' || character == '…'),
+        "a bounded title never splits a multibyte character: {title:?}"
+    );
+}
+
+// REQ-005 / REQ-006 / AC-008: a file-read tool must expose the path as typed metadata so the
+// client can request the confined workspace preview.
+#[test]
+fn file_read_tools_expose_the_path_metadata() {
+    use braid_core::runtime::tool_activity::classify;
+
+    let cases = [
+        ("read", json!({ "file_path": "src/app.ts" })),
+        ("Read", json!({ "path": "src/app.ts" })),
+        ("read_file", json!({ "path": "src/app.ts" })),
+    ];
+    for (name, input) in cases {
+        let classified = classify(name, &input);
+        assert_eq!(
+            classified.category,
+            ToolCallCategory::FileRead,
+            "{name} must classify as a file read"
+        );
+        let files = &classified
+            .metadata
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} must expose file metadata"))
+            .files;
+        assert_eq!(files.len(), 1, "{name} must expose one file path");
+        assert_eq!(
+            files[0].path, "src/app.ts",
+            "{name} must keep the workspace-relative path for previewing"
+        );
+    }
+}

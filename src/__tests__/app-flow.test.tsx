@@ -7174,6 +7174,90 @@ describe("session detail live state and assistant output", () => {
     }
   });
 
+  it("ThreadNow shows the active tool count and opens a waiting subagent child view", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const activeTools: ToolCallProgress[] = [
+      {
+        tool_call_id: "live-tool-a",
+        name: "shell",
+        status: "running",
+        output_preview: "running tests",
+        blob_sha256: null,
+      },
+      {
+        tool_call_id: "live-tool-b",
+        name: "read",
+        status: "running",
+        output_preview: "reading files",
+        blob_sha256: null,
+      },
+    ];
+    seedThread(
+      client,
+      { thread_id: "thread-live", title: "Live status", status: "working" },
+      {
+        turns: [
+          turn({ thread_id: "thread-live", status: "running", started_at: 1 }),
+        ],
+        approvals: [
+          approval({
+            thread_id: "thread-live",
+            turn_id: "turn-1",
+            approval_id: "child-approval-1",
+            subagent_id: "sa-wait",
+          }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-wait",
+            thread_id: "thread-live",
+            title: "Auth audit",
+            status: "running",
+            capabilities: subagentCapabilities({ child_approval: true }),
+          }),
+        ],
+        hot: hotSnapshot({
+          turn_id: "turn-1",
+          active_tools: activeTools,
+        }),
+      },
+    );
+    client.subagentHistories["sa-wait"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-wait",
+        thread_id: "thread-live",
+        title: "Auth audit",
+        status: "running",
+        capabilities: subagentCapabilities({ child_approval: true }),
+      }),
+      [subagentItem(1, { text: "Waiting on the child approval" })],
+    );
+
+    renderApp(client);
+    await waitFor(() => expect(nowRegion()).not.toBeNull());
+    const region = nowRegion() as HTMLElement;
+    expect(region.textContent ?? "").toMatch(
+      /2\s+(?:active\s+)?tools?\b|(?:active\s+)?tools?\s*[:=]?\s*2\b/i,
+    );
+
+    const waiting = within(region)
+      .getAllByRole("button")
+      .find((button) =>
+        /auth audit|waiting|needs (you|approval|input)/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    expect(waiting, "a waiting child subagent entry").toBeDefined();
+    await user.click(waiting as HTMLElement);
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-subagent-view="sa-wait"]'),
+      ).not.toBeNull(),
+    );
+  });
+
   it("AC-012 stop controls stay actionable and the status explains stopping", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
@@ -7810,6 +7894,109 @@ describe("subagent rows and child view", () => {
     expect(
       within(readonly).queryByRole("button", { name: /approve/i }),
     ).toBeNull();
+  });
+
+  it("AC-024 a child with an already-applied delta still loads full ordered history once and expands a truncated item", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Hydrated child" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-hydrate",
+            title: "Hydrated child",
+            status: "running",
+            item_count: 3,
+            last_sequence: 3,
+          }),
+        ],
+      },
+    );
+    const ordered = [
+      subagentItem(1, { text: "Child item 001" }),
+      subagentItem(2, { text: "Already streamed item two" }),
+      subagentItem(3, {
+        text: "Truncated child preview",
+        text_truncated: true,
+        blob_sha256: "blob-hydrate-3",
+      }),
+    ];
+    // The parent stream already applied one delta before the pane was opened.
+    client.store.applyEvent(client.hostId, {
+      seq: 20,
+      stream_id: "thread:thread-1",
+      event: {
+        type: "subagent_delta",
+        thread_id: "thread-1",
+        subagent_id: "sa-hydrate",
+        item: ordered[1] as SubagentItem,
+      },
+    });
+    client.subagentHistories["sa-hydrate"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-hydrate",
+        title: "Hydrated child",
+        status: "running",
+        item_count: ordered.length,
+        last_sequence: ordered.length,
+      }),
+      ordered,
+    );
+    client.http.getBlob.mockResolvedValue(
+      new Blob(["complete truncated child text marker"]),
+    );
+
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    const view = await openChildView(user, "sa-hydrate");
+
+    await waitFor(() =>
+      expect(client.subagentHistory).toHaveBeenCalledWith(
+        "thread-1",
+        "sa-hydrate",
+      ),
+    );
+    await waitFor(() =>
+      expect(within(view).getByText("Child item 001")).toBeInTheDocument(),
+    );
+    expect(
+      within(view).getByText("Truncated child preview"),
+    ).toBeInTheDocument();
+    expect(
+      (view.textContent ?? "").match(/Already streamed item two/g) ?? [],
+      "a replayed delta is merged by sequence instead of duplicated",
+    ).toHaveLength(1);
+    const mounted = Array.from(
+      view.querySelectorAll("[data-subagent-item]"),
+    ).map((item) => item.textContent ?? "");
+    expect(mounted.join("\n")).toMatch(
+      /Child item 001[\s\S]*Already streamed item two[\s\S]*Truncated child preview/,
+    );
+
+    const expand = within(view)
+      .getAllByRole("button")
+      .find((button) =>
+        /show full|expand|full text|view full/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    expect(
+      expand,
+      "a truncated item expands through the blob reader",
+    ).toBeDefined();
+    await user.click(expand as HTMLElement);
+    await waitFor(() =>
+      expect(client.http.getBlob).toHaveBeenCalledWith("blob-hydrate-3"),
+    );
+    expect(
+      await within(view).findByText(/complete truncated child text marker/i),
+    ).toBeInTheDocument();
   });
 
   it("AC-023 unsupported steer and cancel leave the read-only run unchanged", async () => {
@@ -8577,6 +8764,203 @@ describe("session boundary worktree setup and fork", () => {
       screen.queryByRole("button", { name: /open terminal/i }),
       "no Open terminal for a purged session",
     ).toBeNull();
+  });
+
+  /** Records the WebSockets a terminal surface opens, including setup tails. */
+  class RecordingWebSocket {
+    static instances: RecordingWebSocket[] = [];
+    readyState = 0;
+    binaryType = "arraybuffer";
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor(readonly url: string) {
+      RecordingWebSocket.instances.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+    send(): void {}
+    close(): void {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+
+  /** Finds the disclosure control owned by one setup action row. */
+  function setupActionToggle(actionId: string): HTMLElement | null {
+    const label = screen.getByText(new RegExp(`^${actionId}$`, "i"));
+    let node: HTMLElement | null = label as HTMLElement;
+    while (node && node !== document.body) {
+      if (node.tagName === "BUTTON" || node.tagName === "SUMMARY") {
+        return node;
+      }
+      const button = within(node).queryByRole("button", {
+        name: /expand|show|tail|output|details/i,
+      });
+      if (button) {
+        return button;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  it("AC-025 a purged or quick-exited setup action reports unavailable while a retained action expands its tail", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seedSetupThread(client);
+    const originalWebSocket = globalThis.WebSocket;
+    RecordingWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", RecordingWebSocket);
+    try {
+      renderApp(client);
+      expect(await screen.findByText("source ready")).toBeInTheDocument();
+      act(() => {
+        client.emit({
+          seq: 22,
+          stream_id: "thread:thread-1",
+          event: {
+            type: "activity",
+            activity: worktreeSetupActivity([
+              setupAction({
+                action_id: "install",
+                commands: [setupCommand("install", "npm install")],
+                status: "running",
+                pty_session_id: "pty-setup-run",
+                output_available: true,
+              }),
+              setupAction({
+                action_id: "verify",
+                commands: [setupCommand("verify", "npm run verify")],
+                status: "succeeded",
+                pty_session_id: "pty-setup-quick",
+                output_available: false,
+                reason:
+                  "the setup terminal is no longer running and its output is unavailable",
+              }),
+              setupAction({
+                action_id: "purge",
+                commands: [setupCommand("purge", "npm run purge")],
+                status: "running",
+                pty_session_id: "pty-purged",
+                output_available: false,
+                reason: "terminal output expired with the workspace purge",
+              }),
+            ]),
+          },
+        });
+      });
+
+      expect(
+        await screen.findByText("braid/setup-card-4f2b"),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryAllByText(/^Running$/i),
+        "an exited or purged setup terminal is not an empty running state",
+      ).toHaveLength(0);
+      expect(
+        screen.queryAllByText(/^Succeeded$/i),
+        "a quick-exited action is not permanently reported as succeeded",
+      ).toHaveLength(0);
+      expect(
+        screen.getAllByText(/unavailable|no longer running|expired/i).length,
+      ).toBeGreaterThan(0);
+
+      const toggle = setupActionToggle("install");
+      expect(toggle, "retained setup action expand control").not.toBeNull();
+      await user.click(toggle as HTMLElement);
+      await waitFor(() =>
+        expect(
+          RecordingWebSocket.instances.some((socket) =>
+            socket.url.includes("/ws/pty/pty-setup-run"),
+          ),
+        ).toBe(true),
+      );
+      const socket = RecordingWebSocket.instances.find((candidate) =>
+        candidate.url.includes("/ws/pty/pty-setup-run"),
+      );
+      act(() => {
+        socket?.onmessage?.({
+          data: new TextEncoder().encode("tail-line-from-replay").buffer,
+        });
+      });
+      expect(
+        await screen.findByText(/tail-line-from-replay/),
+        "the retained action streams its tail",
+      ).toBeInTheDocument();
+      expect(
+        RecordingWebSocket.instances.some((candidate) =>
+          candidate.url.includes("pty-purged"),
+        ),
+        "a purged action opens no tail socket",
+      ).toBe(false);
+    } finally {
+      vi.stubGlobal("WebSocket", originalWebSocket);
+    }
+  });
+
+  it("AC-025 Open terminal reopens the retained setup PTY after the drawer switched sessions", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seedSetupThread(client);
+    const originalWebSocket = globalThis.WebSocket;
+    RecordingWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", RecordingWebSocket);
+    try {
+      renderApp(client);
+      expect(await screen.findByText("source ready")).toBeInTheDocument();
+      act(() => {
+        client.emit({
+          seq: 23,
+          stream_id: "thread:thread-1",
+          event: {
+            type: "activity",
+            activity: worktreeSetupActivity([
+              setupAction({
+                action_id: "install",
+                commands: [setupCommand("install", "npm install")],
+                status: "running",
+                pty_session_id: "pty-setup-run",
+                output_available: true,
+              }),
+            ]),
+          },
+        });
+      });
+
+      await user.click(
+        await screen.findByRole("button", { name: /open terminal/i }),
+      );
+      await waitFor(() =>
+        expect(screen.getByLabelText("Terminal session")).toHaveValue(
+          "pty-setup-run",
+        ),
+      );
+
+      client.http.createPtySession.mockResolvedValue({
+        session_id: "pty-new",
+        status: "running",
+      });
+      await user.click(screen.getByRole("button", { name: /new terminal/i }));
+      await waitFor(() =>
+        expect(screen.getByLabelText("Terminal session")).toHaveValue(
+          "pty-new",
+        ),
+      );
+
+      await user.click(screen.getByRole("button", { name: /open terminal/i }));
+      await waitFor(() =>
+        expect(
+          screen.getByLabelText("Terminal session"),
+          "re-requesting the setup PTY restores the retained session",
+        ).toHaveValue("pty-setup-run"),
+      );
+    } finally {
+      vi.stubGlobal("WebSocket", originalWebSocket);
+    }
   });
 
   it("AC-028 fork conversation dispatches thread_fork, selects the fork, and the source divider reopens it", async () => {

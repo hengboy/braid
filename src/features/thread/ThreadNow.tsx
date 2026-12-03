@@ -1,4 +1,9 @@
-import type { Thread, Turn, TurnHotSnapshot } from "@braid/protocol-ts";
+import type {
+  SubagentSummary,
+  Thread,
+  Turn,
+  TurnHotSnapshot,
+} from "@braid/protocol-ts";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -13,6 +18,10 @@ export type ThreadNowProps = {
   queuedCount: number;
   /** Approvals that still need an answer. */
   pendingApprovals: number;
+  /** Child runs blocked on an approval or input request from the operator. */
+  waitingSubagents?: SubagentSummary[];
+  /** Opens the child view of a waiting run. */
+  onOpenSubagent?: (subagentId: string) => void;
   /** Cancels the active turn; `holdQueue` keeps the queue after the stop. */
   onCancel: (holdQueue: boolean) => void;
 };
@@ -47,6 +56,8 @@ export function ThreadNow({
   hot,
   queuedCount,
   pendingApprovals,
+  waitingSubagents = [],
+  onOpenSubagent,
   onCancel,
 }: ThreadNowProps) {
   const marker = activeTurn?.turn_id ?? thread.status;
@@ -63,9 +74,9 @@ export function ThreadNow({
     return () => clearInterval(timer);
   }, [marker]);
 
+  const activeTools = hot?.active_tools ?? [];
   const activeTool =
-    hot?.active_tools.find((tool) => tool.status === "running") ??
-    hot?.active_tools[0];
+    activeTools.find((tool) => tool.status === "running") ?? activeTools[0];
   const activity =
     activeTool?.name ??
     (hot?.reasoning ? "Thinking" : (STATUS_LABEL[thread.status] ?? "Working"));
@@ -86,6 +97,15 @@ export function ThreadNow({
       </span>
       <span aria-hidden="true">·</span>
       <span className="truncate text-foreground">{activity}</span>
+      {activeTools.length > 0 ? (
+        <>
+          <span aria-hidden="true">·</span>
+          <span>
+            {activeTools.length} active{" "}
+            {activeTools.length === 1 ? "tool" : "tools"}
+          </span>
+        </>
+      ) : null}
       {queuedCount > 0 ? (
         <>
           <span aria-hidden="true">·</span>
@@ -103,6 +123,21 @@ export function ThreadNow({
           </span>
         </>
       ) : null}
+      {waitingSubagents.map((run) => (
+        <span key={run.subagent_id} className="flex items-center gap-1.5">
+          <span aria-hidden="true">·</span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-6 max-w-56 px-2 text-[0.7rem] text-warning"
+            onClick={() => onOpenSubagent?.(run.subagent_id)}
+          >
+            <span className="truncate">
+              {run.title || "Subagent"} · waiting for approval
+            </span>
+          </Button>
+        </span>
+      ))}
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {stopping ? (
           <span className="text-warning">Stopping…</span>

@@ -30,6 +30,8 @@ export type SubagentPanelProps = {
   onCommand?: (command: Record<string, unknown>) => unknown;
   /** Reads the authoritative item history and applies it to the client store. */
   onLoadHistory?: (threadId: string, subagentId: string) => Promise<unknown>;
+  /** Reads a blob the host spilled a long child item into. */
+  onGetBlob?: (sha256: string) => Promise<Blob>;
 };
 
 /** Row height used before a child item reports its measured size. */
@@ -47,6 +49,26 @@ const ENDED_STATUSES: ReadonlySet<SubagentSummary["status"]> = new Set([
 ]);
 
 /**
+ * Whether the items already in the store are authoritative for the run. A
+ * stream delta can arrive before the pane opens, so a partially applied list
+ * still needs the history read; only a list that reaches the run's own sequence
+ * and item count skips it.
+ */
+function isFullyLoaded(
+  run: SubagentSummary | undefined,
+  items: SubagentItem[],
+): boolean {
+  if (!run || run.last_sequence <= 0 || items.length < run.item_count) {
+    return false;
+  }
+  const highest = items.reduce(
+    (sequence, item) => Math.max(sequence, item.sequence),
+    0,
+  );
+  return highest >= run.last_sequence;
+}
+
+/**
  * Child run pane. It replaces the thread's timeline while keeping the parent
  * subscription untouched, renders the run's own bounded evidence list, its
  * child approvals and only the controls the adapter advertises.
@@ -60,21 +82,31 @@ export function SubagentPanel({
   onClose,
   onCommand,
   onLoadHistory,
+  onGetBlob,
 }: SubagentPanelProps) {
   "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const satisfied = isFullyLoaded(run, items);
   const [loadedFor, setLoadedFor] = useState<string | null>(
-    items.length > 0 ? subagentId : null,
+    satisfied ? subagentId : null,
   );
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<
+    Record<string, { text?: string; loading?: boolean; error?: string }>
+  >({});
   const [draft, setDraft] = useState("");
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {},
   );
 
-  // Fetch once per selected child, then reuse whatever the store already has.
+  // Fetch once per selected child unless the store already holds its complete
+  // authoritative history, then reuse whatever it has.
   useEffect(() => {
     if (loadedFor === subagentId) {
+      return;
+    }
+    if (isFullyLoaded(run, items)) {
+      setLoadedFor(subagentId);
       return;
     }
     let active = true;
@@ -117,7 +149,7 @@ export function SubagentPanel({
         }));
   const totalSize = virtualizer.getTotalSize() || items.length * ITEM_ESTIMATE;
 
-  if (loadedFor !== subagentId) {
+  if (!satisfied && loadedFor !== subagentId) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-sm text-muted-foreground">
         Loading child run…
@@ -180,6 +212,41 @@ export function SubagentPanel({
       thread_id: threadId,
       subagent_id: subagentId,
     });
+  };
+
+  /** Expands a truncated item through the host's blob reader. */
+  const expandItem = (item: SubagentItem) => {
+    const sha256 = item.blob_sha256;
+    if (!sha256 || expanded[item.item_id]?.text !== undefined) {
+      return;
+    }
+    setExpanded((current) => ({
+      ...current,
+      [item.item_id]: { loading: true },
+    }));
+    void (async () => {
+      try {
+        if (!onGetBlob) {
+          throw new Error("The full child text is unavailable here.");
+        }
+        const blob = await onGetBlob(sha256);
+        const text = await blob.text();
+        setExpanded((current) => ({
+          ...current,
+          [item.item_id]: { text },
+        }));
+      } catch (error) {
+        setExpanded((current) => ({
+          ...current,
+          [item.item_id]: {
+            error:
+              error instanceof Error && error.message
+                ? error.message
+                : "The full child text could not be read.",
+          },
+        }));
+      }
+    })();
   };
 
   return (
@@ -290,6 +357,7 @@ export function SubagentPanel({
               if (!entry) {
                 return null;
               }
+              const expansion = expanded[entry.item_id];
               return (
                 <div
                   key={entry.item_id}
@@ -304,9 +372,26 @@ export function SubagentPanel({
                       {entry.kind}
                     </span>
                     <p className="mt-0.5 text-xs whitespace-pre-wrap break-words text-foreground">
-                      {entry.text}
+                      {expansion?.text ?? entry.text}
                     </p>
-                    {entry.text_truncated ? (
+                    {expansion?.error ? (
+                      <p
+                        role="alert"
+                        className="mt-0.5 text-[0.7rem] text-danger"
+                      >
+                        {expansion.error}
+                      </p>
+                    ) : entry.text_truncated && entry.blob_sha256 ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="mt-0.5 h-5 px-1 text-[0.7rem]"
+                        disabled={expansion?.loading}
+                        onClick={() => expandItem(entry)}
+                      >
+                        Show full text
+                      </Button>
+                    ) : entry.text_truncated ? (
                       <span className="text-[0.7rem] text-warning">
                         Truncated
                       </span>

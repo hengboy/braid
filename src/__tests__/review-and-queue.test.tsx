@@ -81,6 +81,7 @@ type FakeClient = {
       Promise<QuickActionsResponse>
     >;
     getAttachment: MockCall<[string], Promise<Blob>>;
+    getWorkspaceFile: MockCall<[string, string], Promise<Blob>>;
     uploadAttachment: MockCall<[File], Promise<AttachmentInfo>>;
     listAttachments: MockCall<[string], Promise<AttachmentInfo[]>>;
     createPtySession: MockCall<[string], Promise<PtySessionInfo>>;
@@ -429,6 +430,12 @@ function createFakeClient(store = createBraidStore()): FakeClient {
         async (_projectId: string, _workspaceId?: string) => quickActions(),
       ),
       getAttachment: vi.fn(async (_id: string) => new Blob(["preview body"])),
+      getWorkspaceFile: vi.fn(
+        async (_workspaceId: string, _path: string) =>
+          new Blob(["relative workspace preview body"], {
+            type: "text/plain; charset=utf-8",
+          }),
+      ),
       uploadAttachment: vi.fn(async (_file: File) => attachmentFixture()),
       listAttachments: vi.fn(async (_threadId: string) => [
         attachmentFixture(),
@@ -2960,6 +2967,257 @@ describe("session detail file-change evidence and Open diff", () => {
     ).toHaveTextContent(
       /not in the current diff|absent from the (current )?diff|not found in the (current )?diff/i,
     );
+  });
+
+  it("REQ-006 a read tool's provider path renders workspace-relative and fetches that relative path", async () => {
+    const user = userEvent.setup();
+    const workspaceRoot = "/worktrees/braid/review";
+    const client = seedThread([
+      {
+        tool_call_id: "read-file-path",
+        name: "read",
+        category: "file_read",
+        title: "Read src/app.ts",
+        status: "completed",
+        output_preview: "file-path read content",
+        blob_sha256: null,
+        input: JSON.stringify({ file_path: `${workspaceRoot}/src/app.ts` }),
+        metadata: { files: [], todos: [] },
+      },
+      {
+        tool_call_id: "read-path",
+        name: "read",
+        category: "file_read",
+        title: "Read src/util.ts",
+        status: "completed",
+        output_preview: "path read content",
+        blob_sha256: null,
+        input: JSON.stringify({ path: `${workspaceRoot}/src/util.ts` }),
+        metadata: { files: [], todos: [] },
+      },
+    ]);
+
+    renderApp(client);
+    const root = turnRoot("turn-file-change");
+    await openWorkLog(user, "turn-file-change");
+
+    for (const [title, relative] of [
+      ["Read src/app.ts", "src/app.ts"],
+      ["Read src/util.ts", "src/util.ts"],
+    ] as const) {
+      await expandEntry(user, title);
+      expect(
+        root.textContent ?? "",
+        `${title} shows the workspace-relative path`,
+      ).not.toContain(workspaceRoot);
+      expect(root).toHaveTextContent(relative);
+    }
+
+    const firstEntry = root.querySelector(
+      '[data-tool-call-id="read-file-path"]',
+    ) as HTMLElement;
+    await user.click(
+      within(firstEntry).getByRole("button", { name: /load preview/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith(
+        "ws-1",
+        "src/app.ts",
+      ),
+    );
+    expect(
+      await within(firstEntry).findByText(/relative workspace preview body/i),
+    ).toBeInTheDocument();
+
+    const secondEntry = root.querySelector(
+      '[data-tool-call-id="read-path"]',
+    ) as HTMLElement;
+    await user.click(
+      within(secondEntry).getByRole("button", { name: /load preview/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith(
+        "ws-1",
+        "src/util.ts",
+      ),
+    );
+  });
+
+  it("AC-007 an edit tool's absolute provider path focuses the matching workspace-relative diff row", async () => {
+    const user = userEvent.setup();
+    const workspaceRoot = "/worktrees/braid/review";
+    const client = seedThread([
+      fileChangeTool({
+        tool_call_id: "change-absolute",
+        title: "Edit src/app.ts",
+        input: JSON.stringify({ path: `${workspaceRoot}/src/app.ts` }),
+        metadata: {
+          files: [
+            {
+              path: `${workspaceRoot}/src/app.ts`,
+              additions: 2,
+              deletions: 1,
+              diff: "@@ -1 +1 @@\n-old-line\n+new-line absolute-diff-marker",
+            },
+          ],
+          todos: [],
+        },
+      }),
+    ]);
+    client.http.getDiff.mockResolvedValue(diffIncluding("src/app.ts"));
+
+    renderApp(client);
+    const root = turnRoot("turn-file-change");
+    await openWorkLog(user, "turn-file-change");
+    await expandEntry(user, "Edit src/app.ts");
+
+    expect(root.textContent ?? "").not.toContain(workspaceRoot);
+    expect(root, "workspace-relative changed path").toHaveTextContent(
+      /src\/app\.ts/,
+    );
+    const openDiff = within(root).queryByRole("button", {
+      name: /open diff/i,
+    });
+    expect(openDiff, "Open diff control").not.toBeNull();
+    await user.click(openDiff as HTMLElement);
+
+    const drawer = await screen.findByRole("region", { name: "Review drawer" });
+    expect(
+      focusedFileRow(drawer, "src/app.ts"),
+      "focused workspace-relative file row",
+    ).not.toBeNull();
+    expect(drawer).not.toHaveTextContent(/not in the current diff/i);
+  });
+
+  it("REQ-005 expanded category rows show bounded preview or blob evidence without losing dedicated evidence", async () => {
+    const user = userEvent.setup();
+    const client = seedThread([
+      {
+        tool_call_id: "evidence-file-change",
+        name: "edit",
+        category: "file_change",
+        title: "Evidence file change",
+        status: "completed",
+        output_preview: "file-change-output-marker",
+        blob_sha256: null,
+        metadata: { files: [], todos: [] },
+      },
+      {
+        tool_call_id: "evidence-file-search",
+        name: "search",
+        category: "file_search",
+        title: "Evidence file search",
+        status: "completed",
+        output_preview: "file-search-output-marker",
+        blob_sha256: null,
+        metadata: {
+          search: { pattern: "needle-pattern", matches: [] },
+          files: [],
+          todos: [],
+        },
+      },
+      {
+        tool_call_id: "evidence-web-search",
+        name: "web_search",
+        category: "web_search",
+        title: "Evidence web search",
+        status: "completed",
+        output_preview: "web-search-output-marker",
+        blob_sha256: null,
+        metadata: {
+          web: { query: "web-query-marker", results: [] },
+          files: [],
+          todos: [],
+        },
+      },
+      {
+        tool_call_id: "evidence-web-fetch",
+        name: "web_fetch",
+        category: "web_fetch",
+        title: "Evidence web fetch",
+        status: "completed",
+        output_preview: "web-fetch-output-marker",
+        blob_sha256: null,
+        metadata: {
+          web: {
+            url: "https://example.com/fetched",
+            content: "dedicated fetched content",
+            results: [],
+          },
+          files: [],
+          todos: [],
+        },
+      },
+      {
+        tool_call_id: "evidence-todo",
+        name: "todo",
+        category: "todo_list",
+        title: "Evidence todo list",
+        status: "completed",
+        output_preview: "todo-output-marker",
+        blob_sha256: null,
+        metadata: {
+          files: [],
+          todos: [{ text: "step one", status: "completed" }],
+        },
+      },
+      {
+        tool_call_id: "evidence-blob",
+        name: "search",
+        category: "file_search",
+        title: "Evidence blob search",
+        status: "completed",
+        output_preview: null,
+        blob_sha256: "blob-evidence-1",
+        metadata: {
+          search: { pattern: "blob-pattern", matches: [] },
+          files: [],
+          todos: [],
+        },
+      },
+    ]);
+    client.http.getBlob.mockResolvedValue(
+      new Blob(["blob-evidence-result-marker"]),
+    );
+
+    renderApp(client);
+    const root = turnRoot("turn-file-change");
+    await openWorkLog(user, "turn-file-change");
+
+    for (const [title, marker] of [
+      ["Evidence file change", "file-change-output-marker"],
+      ["Evidence file search", "file-search-output-marker"],
+      ["Evidence web search", "web-search-output-marker"],
+      ["Evidence web fetch", "web-fetch-output-marker"],
+      ["Evidence todo list", "todo-output-marker"],
+    ] as const) {
+      await expandEntry(user, title);
+      expect(
+        root,
+        `${title} keeps its bounded output preview`,
+      ).toHaveTextContent(marker);
+    }
+
+    // The dedicated typed evidence stays alongside the generic preview.
+    expect(root).toHaveTextContent(/needle-pattern/);
+    expect(root).toHaveTextContent(/web-query-marker/);
+    expect(root).toHaveTextContent(/https:\/\/example\.com\/fetched/);
+    expect(root).toHaveTextContent(/dedicated fetched content/);
+    expect(root).toHaveTextContent(/step one/);
+
+    await expandEntry(user, "Evidence blob search");
+    const blobEntry = root.querySelector(
+      '[data-tool-call-id="evidence-blob"]',
+    ) as HTMLElement;
+    await user.click(
+      within(blobEntry).getByRole("button", { name: /expand output/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getBlob).toHaveBeenCalledWith("blob-evidence-1"),
+    );
+    expect(
+      await within(blobEntry).findByText(/blob-evidence-result-marker/i),
+    ).toBeInTheDocument();
   });
 });
 

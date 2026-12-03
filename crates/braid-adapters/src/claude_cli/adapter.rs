@@ -80,10 +80,16 @@ enum DeltaStream {
     Reasoning,
 }
 
-/// Terminal state of one provider-native child run launched by a `Task` tool call.
+/// Mutable state of one provider-native child run launched by a `Task` tool call.
 #[derive(Default)]
 struct ChildRunState {
     completed: bool,
+    /// Child text already delivered through partial frames, used to suppress the repeated final
+    /// `assistant` text block.
+    streamed_text: String,
+    /// Child thinking already delivered through partial frames, used to suppress the repeated final
+    /// `assistant` thinking block.
+    streamed_reasoning: String,
 }
 
 /// Per-turn state shared by the reader, watchdog and public adapter calls.
@@ -147,8 +153,52 @@ impl TurnRuntime {
         self.children
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .insert(tool_call_id.to_owned(), ChildRunState { completed: false })
+            .insert(
+                tool_call_id.to_owned(),
+                ChildRunState {
+                    completed: false,
+                    ..ChildRunState::default()
+                },
+            )
             .is_none()
+    }
+
+    /// Records `text` as a live partial delta of one child stream.
+    fn record_child_streamed(&self, child: &str, kind: SubagentItemKind, text: &str) {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(run) = children.get_mut(child) else {
+            return;
+        };
+        match kind {
+            SubagentItemKind::Message => run.streamed_text.push_str(text),
+            SubagentItemKind::Reasoning => run.streamed_reasoning.push_str(text),
+            _ => {}
+        }
+    }
+
+    /// Consumes `text` from one child's unstreamed remainder when a partial delta already delivered
+    /// it, mirroring the parent stream's final-block suppression.
+    fn take_child_streamed(&self, child: &str, kind: SubagentItemKind, text: &str) -> bool {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(run) = children.get_mut(child) else {
+            return false;
+        };
+        let streamed = match kind {
+            SubagentItemKind::Message => &mut run.streamed_text,
+            SubagentItemKind::Reasoning => &mut run.streamed_reasoning,
+            _ => return false,
+        };
+        if !streamed.starts_with(text) {
+            return false;
+        }
+        streamed.drain(..text.len());
+        true
     }
 
     /// Whether a run was launched for this tool call id.
@@ -1353,6 +1403,7 @@ async fn handle_child_frame(
                 _ => None,
             };
             if let Some((kind, text)) = item {
+                runtime.record_child_streamed(child, kind, &text);
                 send_child_item(tx, child, kind, text).await;
             }
         }
@@ -1382,6 +1433,10 @@ async fn handle_child_frame(
                         _ => None,
                     };
                     if let Some((kind, text)) = item {
+                        // A block already delivered as a partial delta is not emitted twice.
+                        if runtime.take_child_streamed(child, kind, &text) {
+                            continue;
+                        }
                         send_child_item(tx, child, kind, text).await;
                     }
                 }

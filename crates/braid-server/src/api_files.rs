@@ -89,7 +89,12 @@ pub(crate) async fn preview(
                 "host data directory is unavailable",
             )
         })?;
-    if canonical.starts_with(&data_dir) {
+    // A managed isolated worktree checkout may itself live under the host data directory. When the
+    // recorded checkout root is inside `data_dir`, the workspace containment check above is the
+    // boundary and the file is a legitimate workspace file. Any path that is not inside the
+    // registered checkout was already refused above, so a non-workspace file under `data_dir` still
+    // never leaves this route.
+    if !root.starts_with(&data_dir) && canonical.starts_with(&data_dir) {
         return Err(forbidden(
             "the requested path is inside the host data directory",
         ));

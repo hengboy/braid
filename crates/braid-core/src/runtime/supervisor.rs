@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    ServerEvent, Thread, Turn,
+    ServerEvent, SubagentStatus, Thread, Turn,
 };
 use braid_protocol::rpc::EventEnvelope;
 use serde_json::Value;
@@ -30,6 +30,7 @@ use crate::runtime::RuntimeSink;
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
+use crate::runtime::subagents;
 use crate::storage::{Storage, THREAD_COLUMNS, thread_from_row};
 
 /// Depth of the channel between an adapter and its forwarding task.
@@ -491,7 +492,7 @@ impl ActiveRunSupervisor {
             .await?;
             let event = ServerEvent::TurnInterrupted {
                 thread_id: thread_id.clone(),
-                turn_id,
+                turn_id: turn_id.clone(),
             };
             let seq = insert_event(
                 &mut transaction,
@@ -501,7 +502,6 @@ impl ActiveRunSupervisor {
                 now,
             )
             .await?;
-            let update = mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
             let stream_id = thread_stream_id(&thread_id);
             published.push((
                 thread_id.clone(),
@@ -511,6 +511,39 @@ impl ActiveRunSupervisor {
                     event,
                 },
             ));
+            // A host that crashed mid-turn leaves its child runs nonterminal; close each one and
+            // commit its completion with the interruption so a fresh snapshot never shows a live
+            // child under a terminal turn.
+            let closed = subagents::close_turn_child_runs(
+                &mut transaction,
+                &turn_id,
+                SubagentStatus::Cancelled,
+                now,
+            )
+            .await?;
+            for run in closed {
+                let event = ServerEvent::SubagentCompleted {
+                    thread_id: thread_id.clone(),
+                    run,
+                };
+                let seq = insert_event(
+                    &mut transaction,
+                    &thread_id,
+                    "subagent_completed",
+                    &event,
+                    now,
+                )
+                .await?;
+                published.push((
+                    thread_id.clone(),
+                    EventEnvelope {
+                        seq,
+                        stream_id: stream_id.clone(),
+                        event,
+                    },
+                ));
+            }
+            let update = mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
             published.push((thread_id, update));
             turns_interrupted += 1;
         }

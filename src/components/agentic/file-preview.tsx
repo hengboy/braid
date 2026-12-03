@@ -14,6 +14,7 @@ import { ImageLightbox } from "./image-lightbox";
 export type WorkspaceFileFetcher = (path: string) => Promise<Blob>;
 
 const WorkspaceFileContext = createContext<WorkspaceFileFetcher | null>(null);
+const WorkspaceRootContext = createContext<string | null>(null);
 
 /**
  * Supplies the selected thread's workspace file reader to every preview in the
@@ -22,16 +23,59 @@ const WorkspaceFileContext = createContext<WorkspaceFileFetcher | null>(null);
  */
 export function FilePreviewProvider({
   fetcher,
+  workspaceRoot = null,
   children,
 }: {
   fetcher?: WorkspaceFileFetcher;
+  /** Absolute checkout the thread's tools ran in, used to relativize paths. */
+  workspaceRoot?: string | null;
   children: ReactNode;
 }) {
   return (
     <WorkspaceFileContext.Provider value={fetcher ?? null}>
-      {children}
+      <WorkspaceRootContext.Provider value={workspaceRoot}>
+        {children}
+      </WorkspaceRootContext.Provider>
     </WorkspaceFileContext.Provider>
   );
+}
+
+/** Absolute checkout path the surrounding timeline's tools ran in. */
+export function useWorkspaceRoot(): string | null {
+  return useContext(WorkspaceRootContext);
+}
+
+/**
+ * Turns an absolute provider path inside the thread's workspace into the
+ * workspace-relative request path the host route expects. A relative path and
+ * an absolute path outside the workspace are returned unchanged, so the host
+ * still refuses an out-of-workspace reference instead of the client silently
+ * rebasing it.
+ */
+export function normalizeWorkspacePath(
+  path: string | null | undefined,
+  workspaceRoot: string | null | undefined,
+): string | null {
+  if (!path) {
+    return null;
+  }
+  const trimmed = path.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (!trimmed.startsWith("/") || !workspaceRoot) {
+    return trimmed;
+  }
+  const root = workspaceRoot.replace(/\/+$/, "");
+  if (!root) {
+    return trimmed;
+  }
+  if (trimmed === root) {
+    return "";
+  }
+  return trimmed.startsWith(`${root}/`)
+    ? trimmed.slice(root.length + 1)
+    : trimmed;
 }
 
 /** Extensions whose first bytes are only fetched behind an explicit action. */
@@ -88,7 +132,8 @@ function isTextPath(path: string): boolean {
 
 /**
  * Derives the workspace-relative path a tool referenced: the structured file
- * metadata wins, and a single-line, non-JSON input string is the fallback.
+ * metadata wins, then a recognized path field of a JSON input object, and a
+ * single-line, non-JSON input string last.
  */
 export function toolFilePath(
   tool: Pick<ToolCallProgress, "input" | "metadata">,
@@ -98,7 +143,31 @@ export function toolFilePath(
     return listed;
   }
   const raw = tool.input?.trim();
-  if (!raw || raw.startsWith("{") || raw.startsWith("[") || /\s/.test(raw)) {
+  if (!raw) {
+    return null;
+  }
+  if (raw.startsWith("{") || raw.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        !Array.isArray(parsed)
+      ) {
+        const record = parsed as Record<string, unknown>;
+        for (const key of ["file_path", "filePath", "path", "filename"]) {
+          const value = record[key];
+          if (typeof value === "string" && value.trim()) {
+            return value.trim();
+          }
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  if (/\s/.test(raw)) {
     return null;
   }
   return raw;
@@ -160,7 +229,9 @@ async function previewOf(path: string, blob: Blob): Promise<PreviewState> {
  * demand and shown as selectable monospace, and every failure or unsafe type
  * renders an explicit explanation instead of an empty or broken preview.
  */
-export function FilePreview({ path }: { path: string | null }) {
+export function FilePreview({ path: rawPath }: { path: string | null }) {
+  const workspaceRoot = useWorkspaceRoot();
+  const path = normalizeWorkspacePath(rawPath, workspaceRoot);
   const fetcher = useContext(WorkspaceFileContext);
   const [state, setState] = useState<PreviewState>({ status: "idle" });
   const [lightboxOpen, setLightboxOpen] = useState(false);

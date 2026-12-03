@@ -177,24 +177,50 @@ fn bounded(text: &str) -> (String, bool) {
     if text.len() <= MAX_DISPLAY_INPUT_BYTES {
         return (text.to_owned(), false);
     }
-    let mut end = MAX_DISPLAY_INPUT_BYTES;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = floor_char_boundary(text, MAX_DISPLAY_INPUT_BYTES);
     (text[..end].to_owned(), true)
 }
 
-/// Keeps a title on one line and within [`MAX_TITLE_BYTES`].
+/// Bounds one provider-supplied metadata string within [`MAX_DISPLAY_INPUT_BYTES`], marking a cut
+/// with a trailing ellipsis so the retained value visibly reads as truncated.
+///
+/// The marker is part of the retained string, so the whole value never exceeds the inline cap. A
+/// value already within the cap is returned unchanged.
+fn bounded_metadata(text: &str) -> String {
+    let marker = '…';
+    let marker_bytes = marker.len_utf8();
+    if text.len() <= MAX_DISPLAY_INPUT_BYTES {
+        return text.to_owned();
+    }
+    let end = floor_char_boundary(text, MAX_DISPLAY_INPUT_BYTES - marker_bytes);
+    let mut bounded = String::with_capacity(end + marker_bytes);
+    bounded.push_str(&text[..end]);
+    bounded.push(marker);
+    bounded
+}
+
+/// Keeps a title on one line and within [`MAX_TITLE_BYTES`], including the truncation marker.
 fn short_title(text: &str) -> String {
     let first_line = text.trim().lines().next().unwrap_or_default().trim();
     if first_line.len() <= MAX_TITLE_BYTES {
         return first_line.to_owned();
     }
-    let mut end = MAX_TITLE_BYTES;
-    while end > 0 && !first_line.is_char_boundary(end) {
+    let marker = '…';
+    let marker_bytes = marker.len_utf8();
+    let end = floor_char_boundary(first_line, MAX_TITLE_BYTES - marker_bytes);
+    let mut title = String::with_capacity(end + marker_bytes);
+    title.push_str(&first_line[..end]);
+    title.push(marker);
+    title
+}
+
+/// Largest byte offset at or below `limit` that lands on a UTF-8 boundary of `text`.
+fn floor_char_boundary(text: &str, limit: usize) -> usize {
+    let mut end = limit.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &first_line[..end])
+    end
 }
 
 /// Derives typed evidence only from fields the provider actually supplied.
@@ -205,29 +231,42 @@ fn metadata_for(
 ) -> Option<ToolCallMetadata> {
     let mut metadata = ToolCallMetadata::default();
     match category {
+        ToolCallCategory::FileRead => {
+            if let Some(path) = path {
+                metadata.files.push(ToolFileChange {
+                    path: bounded_metadata(path),
+                    additions: None,
+                    deletions: None,
+                    diff: None,
+                });
+            }
+        }
         ToolCallCategory::FileChange => {
             if let Some(changes) = input.get("changes").and_then(Value::as_array) {
                 metadata.files = changes.iter().filter_map(file_change).collect();
             } else if let Some(path) = path {
                 metadata.files.push(ToolFileChange {
-                    path: path.to_owned(),
+                    path: bounded_metadata(path),
                     additions: unsigned_field(input, "additions"),
                     deletions: unsigned_field(input, "deletions"),
-                    diff: string_field(input, &["diff"]).map(str::to_owned),
+                    diff: string_field(input, &["diff"]).map(bounded_metadata),
                 });
             }
         }
         ToolCallCategory::FileSearch => {
             if let Some(pattern) = string_field(input, &["pattern", "query"]) {
                 metadata.search = Some(ToolSearchMetadata {
-                    pattern: pattern.to_owned(),
-                    matches: string_list(input, &["matches", "files", "results"]),
+                    pattern: bounded_metadata(pattern),
+                    matches: string_list(input, &["matches", "files", "results"])
+                        .into_iter()
+                        .map(|matched| bounded_metadata(&matched))
+                        .collect(),
                 });
             }
         }
         ToolCallCategory::WebSearch => {
             metadata.web = Some(ToolWebMetadata {
-                query: string_field(input, &["query"]).map(str::to_owned),
+                query: string_field(input, &["query"]).map(bounded_metadata),
                 url: None,
                 results: web_results(input),
                 content: None,
@@ -236,9 +275,9 @@ fn metadata_for(
         ToolCallCategory::WebFetch => {
             metadata.web = Some(ToolWebMetadata {
                 query: None,
-                url: string_field(input, &["url"]).map(str::to_owned),
+                url: string_field(input, &["url"]).map(bounded_metadata),
                 results: Vec::new(),
-                content: string_field(input, &["content"]).map(str::to_owned),
+                content: string_field(input, &["content"]).map(bounded_metadata),
             });
         }
         ToolCallCategory::TodoList => {
@@ -247,8 +286,8 @@ fn metadata_for(
         ToolCallCategory::Skill => {
             if let Some(name) = string_field(input, &["skill", "name"]) {
                 metadata.skill = Some(ToolSkillMetadata {
-                    name: name.to_owned(),
-                    arguments: string_field(input, &["args", "arguments"]).map(str::to_owned),
+                    name: bounded_metadata(name),
+                    arguments: string_field(input, &["args", "arguments"]).map(bounded_metadata),
                 });
             }
         }
@@ -261,10 +300,10 @@ fn metadata_for(
 fn file_change(change: &Value) -> Option<ToolFileChange> {
     let path = change.get("path").and_then(Value::as_str)?;
     Some(ToolFileChange {
-        path: path.to_owned(),
+        path: bounded_metadata(path),
         additions: unsigned_field(change, "additions"),
         deletions: unsigned_field(change, "deletions"),
-        diff: string_field(change, &["diff"]).map(str::to_owned),
+        diff: string_field(change, &["diff"]).map(bounded_metadata),
     })
 }
 
@@ -290,9 +329,10 @@ fn web_results(input: &Value) -> Vec<ToolWebResult> {
             rows.iter()
                 .filter_map(|row| {
                     Some(ToolWebResult {
-                        title: string_field(row, &["title", "name"])?.to_owned(),
-                        url: string_field(row, &["url", "link"])?.to_owned(),
-                        snippet: string_field(row, &["snippet", "description"]).map(str::to_owned),
+                        title: bounded_metadata(string_field(row, &["title", "name"])?),
+                        url: bounded_metadata(string_field(row, &["url", "link"])?),
+                        snippet: string_field(row, &["snippet", "description"])
+                            .map(bounded_metadata),
                     })
                 })
                 .collect()
@@ -316,7 +356,7 @@ fn todo_items(input: &Value) -> Vec<ToolTodoItem> {
                         _ => ToolTodoStatus::Pending,
                     };
                     Some(ToolTodoItem {
-                        text: text.to_owned(),
+                        text: bounded_metadata(text),
                         status,
                     })
                 })

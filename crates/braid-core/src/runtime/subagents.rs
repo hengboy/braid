@@ -4,7 +4,11 @@
 //! turn, so the projection only has to bound one item and advance a per-run cursor; the durable
 //! ordering itself lives in `proj_subagent_items`.
 
-use braid_protocol::domain::SubagentStatus;
+use braid_protocol::domain::{SubagentRun, SubagentStatus};
+use sqlx::{Sqlite, Transaction};
+
+use crate::error::CoreError;
+use crate::storage::Storage;
 
 /// Largest item text kept inline in a row, a snapshot or a delta.
 pub const SUBAGENT_ITEM_INLINE_CAP: usize = 16 * 1024;
@@ -65,6 +69,30 @@ pub fn run_is_terminal(status: SubagentStatus) -> bool {
         status,
         SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Cancelled
     )
+}
+
+/// Closes every still-running child run of one turn inside the caller's transaction.
+///
+/// The run rows are updated to `status` with a finish time and a cleared progress cursor, and the
+/// updated runs are returned so the caller can commit the matching `subagent_completed` event in the
+/// same transaction. An already terminal run is left untouched, so a child outcome the provider
+/// reported is never rewritten.
+pub(crate) async fn close_turn_child_runs(
+    transaction: &mut Transaction<'_, Sqlite>,
+    turn_id: &str,
+    status: SubagentStatus,
+    now: i64,
+) -> Result<Vec<SubagentRun>, CoreError> {
+    let runs = Storage::list_nonterminal_subagents_for_turn_in_tx(transaction, turn_id).await?;
+    let mut closed = Vec::with_capacity(runs.len());
+    for mut run in runs {
+        run.status = status;
+        run.progress = None;
+        run.finished_at = Some(now);
+        Storage::update_subagent_run_in_tx(transaction, &run).await?;
+        closed.push(run);
+    }
+    Ok(closed)
 }
 
 #[cfg(test)]

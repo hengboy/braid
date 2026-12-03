@@ -7,7 +7,12 @@ import { type ReactNode, useState } from "react";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
-import { FilePreview, toolFilePath } from "./file-preview";
+import {
+  FilePreview,
+  normalizeWorkspacePath,
+  toolFilePath,
+  useWorkspaceRoot,
+} from "./file-preview";
 
 export type ToolCallInspectorProps = {
   tool: ToolCallProgress;
@@ -149,7 +154,8 @@ function FileReadEvidence({
   tool: ToolCallProgress;
   getBlob?: (sha256: string) => Promise<Blob>;
 }) {
-  const path = toolFilePath(tool);
+  const workspaceRoot = useWorkspaceRoot();
+  const path = normalizeWorkspacePath(toolFilePath(tool), workspaceRoot);
   return (
     <>
       <Section label="File path">
@@ -187,10 +193,12 @@ function FileChangeRow({
   file: ToolFileChange;
   onOpenDiff?: (path: string) => void;
 }) {
+  const workspaceRoot = useWorkspaceRoot();
+  const path = normalizeWorkspacePath(file.path, workspaceRoot) ?? file.path;
   return (
     <div className="flex flex-col gap-1 rounded-md border border-border/60 p-2">
       <div className="flex flex-wrap items-center gap-2">
-        <CodeBlock text={file.path} />
+        <CodeBlock text={path} />
         <Badge tone="success">+{file.additions ?? 0}</Badge>
         <Badge tone="danger">-{file.deletions ?? 0}</Badge>
       </div>
@@ -204,9 +212,9 @@ function FileChangeRow({
         variant="outline"
         className="self-start"
         disabled={!onOpenDiff}
-        onClick={() => onOpenDiff?.(file.path)}
+        onClick={() => onOpenDiff?.(path)}
       >
-        Open diff for {file.path}
+        Open diff for {path}
       </Button>
     </div>
   );
@@ -419,7 +427,8 @@ function SkillEvidence({ tool }: { tool: ToolCallProgress }) {
 }
 
 function GenericEvidence({ tool }: { tool: ToolCallProgress }) {
-  const path = toolFilePath(tool);
+  const workspaceRoot = useWorkspaceRoot();
+  const path = normalizeWorkspacePath(toolFilePath(tool), workspaceRoot);
   return (
     <>
       <Section label="Tool">
@@ -443,6 +452,14 @@ function GenericEvidence({ tool }: { tool: ToolCallProgress }) {
     </>
   );
 }
+
+const PREVIEW_CATEGORIES: ReadonlySet<ToolCallCategory> = new Set([
+  "file_change",
+  "file_search",
+  "web_search",
+  "web_fetch",
+  "todo_list",
+]);
 
 /**
  * Category-specific evidence of one expanded tool entry. Every optional field
@@ -480,6 +497,11 @@ export function ToolCallInspector({
           <p className="text-xs text-muted-foreground">
             {tool.output_preview ?? NO_CONTENT}
           </p>
+        </Section>
+      ) : null}
+      {PREVIEW_CATEGORIES.has(category) && tool.output_preview ? (
+        <Section label="Output">
+          <CodeBlock text={tool.output_preview} />
         </Section>
       ) : null}
       {tool.blob_sha256 &&

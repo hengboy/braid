@@ -5,6 +5,7 @@ import type {
   WorktreeSetupStatus,
 } from "@braid/protocol-ts";
 import { GitBranch, Terminal } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
@@ -14,16 +15,42 @@ export type WorktreeSetupCardProps = {
   onOpenTerminal?: (sessionId: string) => void;
   /** Asks the host to terminate the running setup action's PTY. */
   onCloseTerminal?: (sessionId: string) => void;
+  /**
+   * Streams one retained setup PTY's replay and live output. The opener returns
+   * its cleanup, so a collapsed row or an unmounted card closes the socket.
+   */
+  onWatchTail?: (
+    sessionId: string,
+    onChunk: (text: string) => void,
+  ) => () => void;
 };
 
-const STATUS: Record<WorktreeSetupStatus, { label: string; tone: BadgeTone }> =
-  {
-    running: { label: "Running", tone: "info" },
-    pending_approval: { label: "Pending approval", tone: "warning" },
-    succeeded: { label: "Succeeded", tone: "success" },
-    failed: { label: "Failed", tone: "danger" },
-    unknown: { label: "Unknown", tone: "neutral" },
-  };
+type DisplayStatus = WorktreeSetupStatus | "unavailable";
+
+const STATUS: Record<DisplayStatus, { label: string; tone: BadgeTone }> = {
+  running: { label: "In progress", tone: "info" },
+  pending_approval: { label: "Pending approval", tone: "warning" },
+  succeeded: { label: "Succeeded", tone: "success" },
+  failed: { label: "Failed", tone: "danger" },
+  unavailable: { label: "Unavailable", tone: "neutral" },
+  unknown: { label: "Unknown", tone: "neutral" },
+};
+
+/**
+ * A retained PTY that no longer reports output cannot prove the action is still
+ * running, so the card reports it as unavailable instead of a stale running or
+ * succeeded state. A failed action keeps its failure and reason.
+ */
+function displayStatus(action: WorktreeSetupAction): DisplayStatus {
+  if (
+    action.pty_session_id &&
+    !action.output_available &&
+    (action.status === "running" || action.status === "succeeded")
+  ) {
+    return "unavailable";
+  }
+  return action.status;
+}
 
 /**
  * Reads a worktree setup payload without trusting its shape. The host persists
@@ -55,22 +82,78 @@ function asWorktreeSetupPayload(payload: unknown): WorktreeSetupPayload | null {
 }
 
 /** Status badge of one setup action; an unknown status stays neutral. */
-function SetupStatus({ status }: { status: WorktreeSetupStatus }) {
+function SetupStatus({ status }: { status: DisplayStatus }) {
   const descriptor = STATUS[status] ?? STATUS.unknown;
   return <Badge tone={descriptor.tone}>{descriptor.label}</Badge>;
+}
+
+/** Bounded tail of one retained setup PTY, streamed while expanded. */
+function SetupTail({
+  sessionId,
+  onWatchTail,
+}: {
+  sessionId: string;
+  onWatchTail: (
+    sessionId: string,
+    onChunk: (text: string) => void,
+  ) => () => void;
+}) {
+  const [tail, setTail] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let stop: (() => void) | undefined;
+    try {
+      stop = onWatchTail(sessionId, (chunk) => {
+        if (active) {
+          setTail((current) => current + chunk);
+        }
+      });
+    } catch (caught) {
+      setError(
+        caught instanceof Error && caught.message
+          ? caught.message
+          : "The setup output tail could not be read.",
+      );
+    }
+    return () => {
+      active = false;
+      stop?.();
+    };
+  }, [onWatchTail, sessionId]);
+
+  return (
+    <div className="flex flex-col gap-1">
+      {tail ? (
+        <pre className="max-h-40 overflow-auto rounded-md bg-surface-muted p-2 font-mono text-[0.7rem] break-all whitespace-pre-wrap text-foreground">
+          {tail}
+        </pre>
+      ) : error ? (
+        <p role="alert" className="break-words text-danger">
+          {error}
+        </p>
+      ) : (
+        <p className="text-muted-foreground">Loading setup tail…</p>
+      )}
+    </div>
+  );
 }
 
 /**
  * Identity and setup progress of a newly created isolated worktree. The
  * running action owns the terminal controls, so a failed or already finished
- * action never offers them; a running action whose retained output was purged
- * explains why its tail is gone instead of pretending it still streams.
+ * action never offers them; a retained terminal streams its bounded tail on
+ * request, while a purged or exited one explains why its output is gone
+ * instead of pretending it still streams.
  */
 export function WorktreeSetupCard({
   activity,
   onOpenTerminal,
   onCloseTerminal,
+  onWatchTail,
 }: WorktreeSetupCardProps) {
+  const [expandedAction, setExpandedAction] = useState<string | null>(null);
   const setup = asWorktreeSetupPayload(activity.payload);
   if (!setup) {
     return (
@@ -125,6 +208,11 @@ export function WorktreeSetupCard({
               .map((command) => command.command)
               .filter(Boolean)
               .join("\n");
+            const status = displayStatus(action);
+            const retainedTail = Boolean(
+              action.pty_session_id && action.output_available,
+            );
+            const expanded = expandedAction === action.action_id;
             return (
               <li
                 key={action.action_id}
@@ -134,7 +222,20 @@ export function WorktreeSetupCard({
                   <span className="font-mono text-foreground">
                     {action.action_id}
                   </span>
-                  <SetupStatus status={action.status} />
+                  <SetupStatus status={status} />
+                  {retainedTail && onWatchTail ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-5 px-1 text-[0.7rem]"
+                      aria-expanded={expanded}
+                      onClick={() =>
+                        setExpandedAction(expanded ? null : action.action_id)
+                      }
+                    >
+                      {expanded ? "Hide tail" : "Show tail"}
+                    </Button>
+                  ) : null}
                 </div>
                 {commands ? (
                   <pre className="max-h-24 overflow-auto font-mono text-[0.7rem] break-all whitespace-pre-wrap text-muted-foreground">
@@ -144,12 +245,29 @@ export function WorktreeSetupCard({
                 {action.status === "failed" && action.reason ? (
                   <p className="break-words text-danger">{action.reason}</p>
                 ) : null}
-                {action.status === "running" && !action.output_available ? (
+                {status === "unavailable" ? (
                   <p className="break-words text-muted-foreground">
-                    The setup output tail is unavailable because the terminal
-                    was purged.
+                    The setup output tail is unavailable because the terminal is
+                    no longer running.
                     {action.reason ? ` ${action.reason}` : ""}
                   </p>
+                ) : null}
+                {action.status === "running" &&
+                !action.output_available &&
+                !action.pty_session_id ? (
+                  <p className="break-words text-muted-foreground">
+                    The setup output tail is unavailable because no terminal was
+                    retained.
+                  </p>
+                ) : null}
+                {expanded &&
+                retainedTail &&
+                action.pty_session_id &&
+                onWatchTail ? (
+                  <SetupTail
+                    sessionId={action.pty_session_id}
+                    onWatchTail={onWatchTail}
+                  />
                 ) : null}
               </li>
             );

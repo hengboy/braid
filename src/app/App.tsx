@@ -1469,6 +1469,48 @@ export function App({ client, manager }: AppProps) {
   };
 
   /**
+   * Streams one retained setup PTY's replay and live output to the worktree
+   * card. The socket lives on the same origin and authentication as the review
+   * drawer's terminal, and the returned cleanup closes only this socket.
+   */
+  const watchSetupTail = (
+    sessionId: string,
+    onChunk: (text: string) => void,
+  ): (() => void) => {
+    const base = (client.wsUrl ?? client.baseUrl ?? "ws://braid.local")
+      .replace(/\/+$/, "")
+      .replace(/^http:/i, "ws:")
+      .replace(/^https:/i, "wss:")
+      .replace(/\/ws\/rpc$/i, "");
+    const protocols = client.ptyToken
+      ? ["braid.v1", `auth.${client.ptyToken}`]
+      : ["braid.v1"];
+    const decoder = new TextDecoder();
+    const socket = new WebSocket(`${base}/ws/pty/${sessionId}`, protocols);
+    socket.binaryType = "arraybuffer";
+    socket.onmessage = (event) => {
+      const data = event.data as unknown;
+      if (typeof data === "string") {
+        return;
+      }
+      if (ArrayBuffer.isView(data)) {
+        onChunk(decoder.decode(data, { stream: true }));
+        return;
+      }
+      if (typeof data === "object" && data !== null && "byteLength" in data) {
+        // A frame from another realm still has an ArrayBuffer body even when
+        // `instanceof ArrayBuffer` fails here.
+        onChunk(
+          decoder.decode(new Uint8Array(data as ArrayBuffer), {
+            stream: true,
+          }),
+        );
+      }
+    };
+    return () => socket.close();
+  };
+
+  /**
    * Forks the selected conversation into a new thread on the same shared
    * workspace. The host is the authority on eligibility, so its refusal keeps
    * the source selected and reports the canonical reason.
@@ -2035,6 +2077,7 @@ export function App({ client, manager }: AppProps) {
         onOpenDiff={openDiff}
         onOpenTerminal={openTerminalSession}
         onCloseTerminal={closeTerminalSession}
+        onWatchSetupTail={watchSetupTail}
         onOpenFork={openForkThread}
         onForkThread={() => void forkThread()}
         reviewOpen={drawerOpen}
@@ -2095,6 +2138,7 @@ export function App({ client, manager }: AppProps) {
         tab={drawerTab}
         focusPath={focusedDiffPath}
         terminalSessionId={focusedPtySession}
+        onTerminalSessionApplied={() => setFocusedPtySession(null)}
         workspaceExclusive={workspaceExclusive}
         checkpoints={checkpointsQuery.data ?? []}
         capabilities={descriptor?.capabilities}

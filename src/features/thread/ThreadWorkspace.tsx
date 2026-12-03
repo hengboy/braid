@@ -105,6 +105,11 @@ export type ThreadWorkspaceProps = {
   onOpenTerminal?: (sessionId: string) => void;
   /** Closes the running worktree setup action's PTY session. */
   onCloseTerminal?: (sessionId: string) => void;
+  /** Streams a retained setup PTY's tail; returns its cleanup. */
+  onWatchSetupTail?: (
+    sessionId: string,
+    onChunk: (text: string) => void,
+  ) => () => void;
   /** Selects the target of a source-side fork divider. */
   onOpenFork?: (threadId: string) => void;
   /** Forks the current conversation into a new thread on the same workspace. */
@@ -268,6 +273,7 @@ export function ThreadWorkspace({
   onOpenDiff,
   onOpenTerminal,
   onCloseTerminal,
+  onWatchSetupTail,
   onOpenFork,
   onForkThread,
 }: ThreadWorkspaceProps) {
@@ -337,6 +343,21 @@ export function ThreadWorkspace({
     (approval) =>
       approval.kind === "user_input_question" && approval.status === "pending",
   );
+
+  /** Child runs blocked on an approval or input the operator must answer. */
+  const waitingSubagents = useMemo(() => {
+    const ids = new Set(
+      timelineApprovals
+        .filter(
+          (approval) => approval.subagent_id && approval.status === "pending",
+        )
+        .map((approval) => approval.subagent_id as string),
+    );
+    if (ids.size === 0) {
+      return [] as SubagentSummary[];
+    }
+    return subagents.filter((run) => ids.has(run.subagent_id));
+  }, [timelineApprovals, subagents]);
 
   /**
    * Sends one answer on the thread's command channel. A rejected answer stays
@@ -703,6 +724,7 @@ export function ThreadWorkspace({
             onClose={() => setOpenSubagentId(null)}
             onCommand={onCommand}
             onLoadHistory={onLoadSubagentHistory}
+            onGetBlob={onGetBlob}
           />
         ) : turns.length === 0 &&
           !hot &&
@@ -740,6 +762,7 @@ export function ThreadWorkspace({
             onOpenDiff={onOpenDiff}
             onOpenTerminal={onOpenTerminal}
             onCloseTerminal={onCloseTerminal}
+            onWatchTail={onWatchSetupTail}
             onOpenFork={onOpenFork}
           />
         )}
@@ -758,6 +781,8 @@ export function ThreadWorkspace({
                   (approval) => approval.status === "pending",
                 ).length
               }
+              waitingSubagents={waitingSubagents}
+              onOpenSubagent={setOpenSubagentId}
               onCancel={cancelCommand}
             />
           ) : null}

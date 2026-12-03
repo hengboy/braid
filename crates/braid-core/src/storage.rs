@@ -1696,6 +1696,26 @@ impl Storage {
         Ok(())
     }
 
+    /// Every nonterminal subagent run launched by one turn, inside a command transaction.
+    ///
+    /// A run that already reached a terminal state is excluded so closing an interrupted, cancelled
+    /// or failed turn never rewrites an outcome the provider already reported.
+    pub(crate) async fn list_nonterminal_subagents_for_turn_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        turn_id: &str,
+    ) -> Result<Vec<SubagentRun>, CoreError> {
+        let sql = format!(
+            "SELECT {SUBAGENT_COLUMNS} FROM proj_subagents \
+             WHERE parent_turn_id = ? AND status NOT IN ('completed', 'failed', 'cancelled') \
+             ORDER BY started_at, subagent_id"
+        );
+        let rows = sqlx::query(AssertSqlSafe(sql))
+            .bind(turn_id)
+            .fetch_all(&mut **transaction)
+            .await?;
+        rows.iter().map(subagent_from_row).collect()
+    }
+
     /// Look up one subagent run inside a command transaction.
     pub(crate) async fn get_subagent_in_tx(
         transaction: &mut Transaction<'_, Sqlite>,

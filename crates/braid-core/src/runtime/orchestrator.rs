@@ -7,6 +7,7 @@
 //! work. Provider events return through the same channel, which keeps persisted transitions and the
 //! in-memory supervision of live turns on one ordered path.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,10 +52,10 @@ use crate::runtime::tool_activity::classify;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
 use crate::runtime::{RuntimeConfig, RuntimePorts, RuntimeSink};
 use crate::storage::{
-    ACTION_APPROVAL_COLUMNS, APPROVAL_COLUMNS, ActionApprovalRecord, CHECKPOINT_COLUMNS, Storage,
-    THREAD_COLUMNS, TURN_COLUMNS, WORKSPACE_COLUMNS, action_approval_from_row,
-    action_approval_to_wire, approval_from_row, checkpoint_from_row, thread_from_row,
-    turn_from_row, workspace_from_row,
+    ACTION_APPROVAL_COLUMNS, APPROVAL_COLUMNS, ActionApprovalRecord, AttachmentRecord,
+    CHECKPOINT_COLUMNS, Storage, THREAD_COLUMNS, TURN_COLUMNS, WORKSPACE_COLUMNS,
+    action_approval_from_row, action_approval_to_wire, approval_from_row, checkpoint_from_row,
+    thread_from_row, turn_from_row, workspace_from_row,
 };
 use crate::trust::{
     canonical_sha256, parse_workspace_config, validate_action_cwd, workspace_config_path,
@@ -1150,21 +1151,40 @@ impl Actor {
             forked_from_thread_id: Some(current.thread_id.clone()),
         };
         insert_thread(&mut transaction, &target).await?;
-        for (index, turn) in completed.iter().enumerate() {
-            insert_forked_turn(&mut transaction, &target.thread_id, index as i64 + 1, turn).await?;
-        }
+        // Every attachment the copied turns reference keeps its source row untouched; the fork
+        // instead gets its own row per distinct source id, sharing only the content-addressed blob.
+        // Repeated ids across turns therefore resolve to the same copied row.
+        let mut copied_attachments: HashMap<String, String> = HashMap::new();
         for turn in &completed {
             for attachment_id in &turn.user_message.attachments {
-                sqlx::query(
-                    "UPDATE attachments SET thread_id = ? \
-                     WHERE attachment_id = ? AND thread_id = ?",
-                )
-                .bind(&target.thread_id)
-                .bind(attachment_id)
-                .bind(thread_id)
-                .execute(&mut *transaction)
-                .await?;
+                if copied_attachments.contains_key(attachment_id) {
+                    continue;
+                }
+                let Some(record) = self.storage.get_attachment(attachment_id).await? else {
+                    continue;
+                };
+                if record.thread_id.as_deref() != Some(thread_id) {
+                    continue;
+                }
+                let copied_id =
+                    copy_fork_attachment(&mut transaction, &target.thread_id, &record).await?;
+                copied_attachments.insert(attachment_id.clone(), copied_id);
             }
+        }
+        for (index, turn) in completed.iter().enumerate() {
+            let mut copied_turn = turn.clone();
+            for attachment_id in &mut copied_turn.user_message.attachments {
+                if let Some(copied_id) = copied_attachments.get(attachment_id) {
+                    *attachment_id = copied_id.clone();
+                }
+            }
+            insert_forked_turn(
+                &mut transaction,
+                &target.thread_id,
+                index as i64 + 1,
+                &copied_turn,
+            )
+            .await?;
         }
 
         let source_activity = Activity {
@@ -3095,6 +3115,23 @@ impl Actor {
             outcome
                 .events
                 .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
+
+            let closed_children = subagents::close_turn_child_runs(
+                transaction,
+                turn_id,
+                SubagentStatus::Cancelled,
+                now,
+            )
+            .await?;
+            for run in closed_children {
+                outcome.events.push((
+                    "subagent_completed",
+                    ServerEvent::SubagentCompleted {
+                        thread_id: run.thread_id.clone(),
+                        run,
+                    },
+                ));
+            }
 
             let mut dequeued = None;
             if !hold_queue {
@@ -5989,10 +6026,27 @@ impl Actor {
             .await?
             .ok_or(CoreError::NotFound)?;
         let staged = list_staged(&mut transaction, &thread_id, &turn_id).await?;
+        // A child the provider never reported as finished must not outlive its terminal parent.
+        let closed_children = subagents::close_turn_child_runs(
+            &mut transaction,
+            &turn_id,
+            SubagentStatus::Cancelled,
+            now,
+        )
+        .await?;
         let mut events = vec![(
             "turn_completed",
             ServerEvent::TurnCompleted { turn: completed },
         )];
+        for run in closed_children {
+            events.push((
+                "subagent_completed",
+                ServerEvent::SubagentCompleted {
+                    thread_id: run.thread_id.clone(),
+                    run,
+                },
+            ));
+        }
         let mut actions = Vec::new();
         let mut staged_turns = staged.into_iter();
 
@@ -6197,6 +6251,23 @@ impl Actor {
                 queued_turn_ids,
             },
         ));
+        // A child still running under a failed turn is closed with the same commit.
+        let closed_children = subagents::close_turn_child_runs(
+            &mut transaction,
+            &turn_id,
+            SubagentStatus::Failed,
+            now,
+        )
+        .await?;
+        for run in closed_children {
+            events.push((
+                "subagent_completed",
+                ServerEvent::SubagentCompleted {
+                    thread_id: run.thread_id.clone(),
+                    run,
+                },
+            ));
+        }
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
         self.release_terminal_state(TerminalCleanup {
@@ -6303,6 +6374,23 @@ impl Actor {
                 },
             },
         ));
+        // A credential abort also ends any child run it left live.
+        let closed_children = subagents::close_turn_child_runs(
+            &mut transaction,
+            &turn_id,
+            SubagentStatus::Failed,
+            now,
+        )
+        .await?;
+        for run in closed_children {
+            events.push((
+                "subagent_completed",
+                ServerEvent::SubagentCompleted {
+                    thread_id: run.thread_id.clone(),
+                    run,
+                },
+            ));
+        }
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
         self.release_terminal_state(TerminalCleanup {
@@ -6958,6 +7046,33 @@ async fn insert_thread(
     .execute(&mut **transaction)
     .await?;
     Ok(())
+}
+
+/// Copies one source attachment into a target-owned row sharing its blob digest and metadata.
+///
+/// The source row keeps its own identifier and thread binding; only the copied turn references the
+/// returned identifier. Runs inside the caller's transaction so a fork is all-or-nothing.
+async fn copy_fork_attachment(
+    transaction: &mut Transaction<'_, Sqlite>,
+    target_thread_id: &str,
+    record: &AttachmentRecord,
+) -> Result<String, CoreError> {
+    let copied_id = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO attachments \
+         (attachment_id, thread_id, sha256, filename, mime_type, size_bytes, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&copied_id)
+    .bind(target_thread_id)
+    .bind(&record.sha256)
+    .bind(&record.filename)
+    .bind(&record.mime_type)
+    .bind(record.size_bytes)
+    .bind(record.created_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(copied_id)
 }
 
 async fn insert_forked_turn(

@@ -62,6 +62,11 @@ export type VirtualTimelineProps = {
   onOpenTerminal?: (sessionId: string) => void;
   /** Closes the running worktree setup action's PTY session. */
   onCloseTerminal?: (sessionId: string) => void;
+  /** Streams a retained setup PTY's tail; returns its cleanup. */
+  onWatchTail?: (
+    sessionId: string,
+    onChunk: (text: string) => void,
+  ) => () => void;
   /** Selects the target of a fork divider. */
   onOpenFork?: (threadId: string) => void;
 };
@@ -744,6 +749,7 @@ export function VirtualTimeline({
   onOpenDiff,
   onOpenTerminal,
   onCloseTerminal,
+  onWatchTail,
   onOpenFork,
 }: VirtualTimelineProps) {
   "use no memo";
@@ -894,6 +900,7 @@ export function VirtualTimeline({
           activity={activity}
           onOpenTerminal={onOpenTerminal}
           onCloseTerminal={onCloseTerminal}
+          onWatchTail={onWatchTail}
         />
       );
     }
@@ -1189,7 +1196,10 @@ export function VirtualTimeline({
       : undefined;
 
   return (
-    <FilePreviewProvider fetcher={workspaceFileFetcher}>
+    <FilePreviewProvider
+      fetcher={workspaceFileFetcher}
+      workspaceRoot={workspace?.worktree_path ?? null}
+    >
       <div
         ref={scrollRef}
         data-testid="virtual-timeline-scroll"

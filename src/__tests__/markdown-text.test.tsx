@@ -283,6 +283,45 @@ describe("safe details subset", () => {
     ).toHaveAttribute("href", "https://example.com");
   });
 
+  it("AC-015 renders a single-line inline details block collapsed and opens Markdown summary and body", () => {
+    const exact = "<details><summary>More</summary>body</details>";
+    const { container } = render(<MarkdownText text={exact} />);
+    const details = container.querySelector("details");
+    expect(
+      details,
+      "a single-line inline details block should render",
+    ).not.toBeNull();
+    expect(details).not.toHaveAttribute("open");
+    expect(
+      within(details as HTMLElement).getByText("More"),
+    ).toBeInTheDocument();
+    expect(
+      within(details as HTMLElement).getByText("body"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(details as HTMLElement).getByText("More"));
+    expect(details).toHaveAttribute("open");
+
+    // The inline summary and body still run through the Markdown renderer.
+    const marked = render(
+      <MarkdownText text="<details><summary>**Bold summary**</summary>**Bold body**</details>" />,
+    );
+    const markdownDetails = marked.container.querySelector(
+      "details",
+    ) as HTMLElement | null;
+    expect(markdownDetails).not.toBeNull();
+    expect(
+      within(markdownDetails as HTMLElement)
+        .getByText("Bold summary")
+        .closest("strong"),
+    ).not.toBeNull();
+    expect(
+      within(markdownDetails as HTMLElement)
+        .getByText("Bold body")
+        .closest("strong"),
+    ).not.toBeNull();
+  });
+
   it("AC-016 keeps other raw HTML inert including a details handler and summary script", () => {
     delete unsafeWindow().__braidXss;
     const markdown = [
