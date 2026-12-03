@@ -11,6 +11,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { GitFork, Minimize2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   ApprovalCard,
@@ -30,6 +31,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { WorktreeSetupCard } from "./WorktreeSetupCard";
 
 export type VirtualTimelineProps = {
   turns: Turn[];
@@ -56,12 +58,27 @@ export type VirtualTimelineProps = {
   onOpenSubagent?: (subagentId: string) => void;
   /** Opens the review drawer focused on one changed path. */
   onOpenDiff?: (path: string) => void;
+  /** Opens the review drawer's Terminal tab on one running setup PTY. */
+  onOpenTerminal?: (sessionId: string) => void;
+  /** Closes the running worktree setup action's PTY session. */
+  onCloseTerminal?: (sessionId: string) => void;
+  /** Selects the target of a fork divider. */
+  onOpenFork?: (threadId: string) => void;
 };
 
 /** Estimated row height used before a row reports its measured size. */
 const ROW_ESTIMATE = 120;
 /** Rows painted before the scroll element reports a viewport height. */
 const INITIAL_ROWS = 8;
+
+/**
+ * Blob reader for a timeline rendered without a host blob client. Tool rows
+ * still show their structured evidence; expanding spilled output then reports
+ * that the blob is unavailable instead of hiding the whole work log.
+ */
+function unavailableBlob(): Promise<Blob> {
+  return Promise.reject(new Error("Tool output is unavailable."));
+}
 
 type RolledBackGroup = { type: "rolled-back"; turns: Turn[] };
 type TurnRow = {
@@ -79,6 +96,7 @@ type TimelineRow =
   | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
   | { type: "subagent"; run: SubagentSummary; completion: boolean }
+  | { type: "model-switch"; previous: Turn; next: Turn }
   | { type: "hot" }
   | RolledBackGroup;
 
@@ -94,6 +112,9 @@ function turnKey(row: TimelineRow): string {
   }
   if (row.type === "subagent") {
     return `${row.completion ? "completion" : "subagent"}-${row.run.subagent_id}`;
+  }
+  if (row.type === "model-switch") {
+    return `model-switch-${row.previous.turn_id}-${row.next.turn_id}`;
   }
   if (row.type === "hot") {
     return "hot";
@@ -122,13 +143,16 @@ function isWarningActivity(activity: Activity): boolean {
 
 /**
  * Activity kinds the timeline renders as their own row: the warning notices,
- * the provider handoff card and the resolved question history. Every other
- * kind stays out of the timeline.
+ * the provider handoff card, the resolved question history and the session
+ * boundary records. Every other kind stays out of the timeline.
  */
 function surfacesActivity(activity: Activity): boolean {
   return (
     activity.kind === "handoff" ||
     activity.kind === "user_question" ||
+    activity.kind === "worktree_setup" ||
+    activity.kind === "context_compaction" ||
+    activity.kind === "fork" ||
     isWarningActivity(activity)
   );
 }
@@ -168,6 +192,40 @@ function hasAssistantOutput(turn: Turn): boolean {
       turn.tool_calls.length > 0 ||
       turn.assistant_blob_sha256,
   );
+}
+
+/** Selection a turn ran with, used to compare consecutive turns. */
+function turnSelection(turn: Turn): {
+  provider: string;
+  model: string;
+  effort: string | null;
+} {
+  return {
+    provider: turn.provider,
+    model: turn.model,
+    effort: turn.reasoning_effort ?? null,
+  };
+}
+
+/**
+ * Whether two consecutive turns ran on a different agent selection. A model or
+ * effort change alone counts, so the divider appears even when the provider
+ * stayed the same.
+ */
+function selectionChanged(previous: Turn, next: Turn): boolean {
+  const left = turnSelection(previous);
+  const right = turnSelection(next);
+  return (
+    left.provider !== right.provider ||
+    left.model !== right.model ||
+    left.effort !== right.effort
+  );
+}
+
+/** Label of one side of a model-switch divider. */
+function selectionLabel(turn: Turn): string {
+  const model = turn.model || turn.provider || "unknown";
+  return turn.reasoning_effort ? `${model} (${turn.reasoning_effort})` : model;
 }
 
 /**
@@ -221,6 +279,8 @@ function buildRows(
     runsByTurn.set(run.parent_turn_id, runs);
   }
   let rolled: Turn[] = [];
+  /** Last committed turn, whose selection the next turn is compared against. */
+  let previousTurn: Turn | null = null;
   const flush = () => {
     if (rolled.length > 0) {
       pending.push({
@@ -241,6 +301,12 @@ function buildRows(
       continue;
     }
     flush();
+    if (previousTurn && selectionChanged(previousTurn, turn)) {
+      pending.push({
+        createdAt: turn.created_at,
+        row: { type: "model-switch", previous: previousTurn, next: turn },
+      });
+    }
     const row: TurnRow = {
       type: "turn",
       turn,
@@ -248,6 +314,7 @@ function buildRows(
       approvals: [],
       subagents: runsByTurn.get(turn.turn_id) ?? [],
     };
+    previousTurn = turn;
     for (const run of row.subagents) {
       linkedRuns.add(run.subagent_id);
     }
@@ -449,6 +516,129 @@ function QuestionHistory({ activity }: { activity: Activity }) {
   );
 }
 
+/** Centered model-switch record between two turns on a different selection. */
+function ModelSwitchDivider({
+  previous,
+  next,
+}: {
+  previous: Turn;
+  next: Turn;
+}) {
+  return (
+    <div className="flex items-center justify-center gap-2 py-1 text-center text-xs text-muted-foreground">
+      <span className="font-mono break-all text-foreground">
+        {selectionLabel(previous)}
+      </span>
+      <span aria-hidden="true">→</span>
+      <span className="font-mono break-all text-foreground">
+        {selectionLabel(next)}
+      </span>
+    </div>
+  );
+}
+
+/** Structured fields of a context-compaction activity payload. */
+type CompactionPayload = {
+  before: number | null;
+  after: number | null;
+  failed: boolean;
+  reason: string | null;
+};
+
+/**
+ * Reads a compaction payload without trusting its shape: token counts are only
+ * shown when the provider supplied numbers, and a failure keeps its reason.
+ */
+function asCompactionPayload(payload: unknown): CompactionPayload {
+  const record =
+    typeof payload === "object" && payload !== null
+      ? (payload as Record<string, unknown>)
+      : {};
+  const count = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) ? value : null;
+  return {
+    before: count(record.before_tokens),
+    after: count(record.after_tokens),
+    failed: record.failed === true,
+    reason:
+      typeof record.reason === "string" && record.reason.trim()
+        ? record.reason
+        : null,
+  };
+}
+
+/**
+ * Centered divider for a provider-reported compaction. It carries no expand
+ * action and never joins the work category counts, because compaction reports
+ * a session boundary rather than a tool invocation.
+ */
+function CompactionDivider({ activity }: { activity: Activity }) {
+  const compaction = asCompactionPayload(activity.payload);
+  return (
+    <div
+      className={cn(
+        "flex flex-col items-center justify-center gap-0.5 rounded-md border px-2 py-1 text-center text-xs",
+        compaction.failed
+          ? "border-danger/60 bg-danger-surface text-danger"
+          : "border-border bg-surface-muted text-muted-foreground",
+      )}
+    >
+      <span className="flex items-center gap-1 font-medium">
+        <Minimize2 aria-hidden="true" className="size-3.5 shrink-0" />
+        {activity.summary}
+      </span>
+      {compaction.before !== null && compaction.after !== null ? (
+        <span className="font-mono">
+          {compaction.before} → {compaction.after}
+        </span>
+      ) : null}
+      {compaction.failed && compaction.reason ? (
+        <span className="break-words">{compaction.reason}</span>
+      ) : null}
+    </div>
+  );
+}
+
+/** Target thread id of a fork activity payload. */
+function asForkTarget(payload: unknown): string | null {
+  if (typeof payload !== "object" || payload === null) {
+    return null;
+  }
+  const value = (payload as Record<string, unknown>).target_thread_id;
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+/**
+ * Centered source-side record of a fork. It links to the new thread, whose own
+ * conversation the source stream never carries.
+ */
+function ForkDivider({
+  activity,
+  onOpenFork,
+}: {
+  activity: Activity;
+  onOpenFork?: (threadId: string) => void;
+}) {
+  const targetThreadId = asForkTarget(activity.payload);
+  return (
+    <div className="flex flex-wrap items-center justify-center gap-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-center text-xs text-muted-foreground">
+      <GitFork aria-hidden="true" className="size-3.5 shrink-0" />
+      <span className="min-w-0 break-words text-foreground">
+        {activity.summary}
+      </span>
+      {targetThreadId && onOpenFork ? (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => onOpenFork(targetThreadId)}
+        >
+          Open fork
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
 /** Newest reasoning lines the live thinking preview keeps before expansion. */
 const THINKING_PREVIEW_LINES = 4;
 
@@ -552,6 +742,9 @@ export function VirtualTimeline({
   subagentCompletions = [],
   onOpenSubagent,
   onOpenDiff,
+  onOpenTerminal,
+  onCloseTerminal,
+  onOpenFork,
 }: VirtualTimelineProps) {
   "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -695,6 +888,21 @@ export function VirtualTimeline({
     if (activity.kind === "user_question") {
       return <QuestionHistory activity={activity} />;
     }
+    if (activity.kind === "worktree_setup") {
+      return (
+        <WorktreeSetupCard
+          activity={activity}
+          onOpenTerminal={onOpenTerminal}
+          onCloseTerminal={onCloseTerminal}
+        />
+      );
+    }
+    if (activity.kind === "context_compaction") {
+      return <CompactionDivider activity={activity} />;
+    }
+    if (activity.kind === "fork") {
+      return <ForkDivider activity={activity} onOpenFork={onOpenFork} />;
+    }
     return activity.kind === "checkpoint_skipped_files_warning" ? (
       <CheckpointSkippedFilesWarning summary={activity.summary} />
     ) : (
@@ -817,7 +1025,7 @@ export function VirtualTimeline({
             startedAt={turn.started_at}
             finishedAt={turn.finished_at}
             blobSha256={turn.assistant_blob_sha256}
-            getBlob={onGetBlob}
+            getBlob={onGetBlob ?? unavailableBlob}
             onOpenDiff={onOpenDiff}
           />
         ) : null}
@@ -903,6 +1111,13 @@ export function VirtualTimeline({
               onOpen={() => onOpenSubagent?.(row.run.subagent_id)}
             />
           )}
+        </div>
+      );
+    }
+    if (row.type === "model-switch") {
+      return (
+        <div className="py-1">
+          <ModelSwitchDivider previous={row.previous} next={row.next} />
         </div>
       );
     }

@@ -32,6 +32,8 @@ import type {
   Workspace,
   WorkspaceCleanResult,
   WorkspaceMergeResult,
+  WorktreeSetupAction,
+  WorktreeSetupPayload,
 } from "@braid/protocol-ts";
 import {
   act,
@@ -8284,4 +8286,480 @@ describe("subagent rows and child view", () => {
     );
     expect(scrollers, "exactly one primary scroll container").toHaveLength(1);
   });
+});
+
+describe("session boundary worktree setup and fork", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  type User = ReturnType<typeof userEvent.setup>;
+
+  function setupCommand(
+    actionId: string,
+    command: string,
+  ): WorktreeSetupAction["commands"][number] {
+    return { action_id: actionId, command, args: [], cwd: ".", env: {} };
+  }
+
+  function setupAction(
+    overrides: Partial<WorktreeSetupAction> = {},
+  ): WorktreeSetupAction {
+    const actionId = overrides.action_id ?? "install";
+    return {
+      action_id: actionId,
+      commands: [setupCommand(actionId, `run ${actionId}`)],
+      status: "running",
+      pty_session_id: null,
+      output_available: true,
+      reason: null,
+      ...overrides,
+    };
+  }
+
+  function worktreeSetupActivity(actions: WorktreeSetupAction[]): Activity {
+    const payload: WorktreeSetupPayload = {
+      branch: "braid/setup-card-4f2b",
+      base_branch: "release-base-7f3a",
+      path: "/worktrees/braid/setup-card-4f2b",
+      setup_actions: actions,
+    };
+    return {
+      activity_id: "act-worktree-setup",
+      thread_id: "thread-1",
+      turn_id: null,
+      kind: "worktree_setup",
+      summary: "Worktree setup",
+      payload,
+      created_at: 10,
+    };
+  }
+
+  function seedSetupThread(client: FakeClient): void {
+    const descriptor = hostDescriptor();
+    descriptor.capabilities.supports_pty = true;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Worktree setup" }),
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(
+      client,
+      { title: "Worktree setup" },
+      { turns: [persistedTurn({ assistant_message: "source ready" })] },
+    );
+  }
+
+  function setForkSupport(client: FakeClient, supportsFork: boolean): void {
+    const descriptor = hostDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) {
+      throw new Error("fixture codex provider missing");
+    }
+    codex.capabilities.supports_session_fork = supportsFork;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+  }
+
+  function seedForkSource(
+    client: FakeClient,
+    overrides: {
+      status?: Thread["status"];
+      supportsFork?: boolean;
+      workspace?: Workspace;
+    } = {},
+  ): void {
+    setForkSupport(client, overrides.supportsFork ?? true);
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Auth refactor", status: overrides.status ?? "idle" }),
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([
+      overrides.workspace ??
+        workspaceFixture({
+          kind: "main",
+          branch_name: "main",
+          worktree_path: "/work/braid",
+        }),
+    ]);
+    seedThread(
+      client,
+      { title: "Auth refactor", status: overrides.status ?? "idle" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-1",
+            assistant_message: "source done",
+          }),
+        ],
+      },
+    );
+  }
+
+  /** Clicks Fork conversation and confirms a dialog when one opens. */
+  async function requestFork(user: User): Promise<boolean> {
+    const action = screen.queryByRole("button", {
+      name: /fork conversation/i,
+    }) as HTMLButtonElement | null;
+    if (!action) {
+      return false;
+    }
+    if (action.disabled || action.getAttribute("aria-disabled") === "true") {
+      return false;
+    }
+    await user.click(action);
+    const dialog = screen.queryByRole("dialog");
+    if (dialog) {
+      const confirm = within(dialog).queryByRole("button", {
+        name: /^(confirm|create|fork|fork conversation|create fork)$/i,
+      });
+      if (confirm) {
+        await user.click(confirm);
+      }
+    }
+    return true;
+  }
+
+  function workspaceSurfaceText(): string {
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    const titled = Array.from(workspace.querySelectorAll("[title]"))
+      .map((element) => element.getAttribute("title") ?? "")
+      .join(" ");
+    return `${workspace.textContent ?? ""} ${titled}`;
+  }
+
+  it("AC-025 worktree setup card shows branch, base, path and every action status, and opens the running action's PTY", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seedSetupThread(client);
+    const originalWebSocket = globalThis.WebSocket;
+    class FakeWebSocket {
+      readyState = 0;
+      binaryType = "arraybuffer";
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(readonly url: string) {}
+      send(): void {}
+      close(): void {}
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    try {
+      renderApp(client);
+      expect(await screen.findByText("source ready")).toBeInTheDocument();
+      act(() => {
+        client.emit({
+          seq: 20,
+          stream_id: "thread:thread-1",
+          event: {
+            type: "activity",
+            activity: worktreeSetupActivity([
+              setupAction({
+                action_id: "install",
+                commands: [
+                  setupCommand("install", "npm install --frozen-lockfile"),
+                ],
+                status: "running",
+                pty_session_id: "pty-setup-run",
+                output_available: true,
+              }),
+              setupAction({
+                action_id: "build",
+                commands: [setupCommand("build", "npm run build")],
+                status: "succeeded",
+                pty_session_id: "pty-setup-build",
+                output_available: true,
+              }),
+              setupAction({
+                action_id: "migrate",
+                commands: [setupCommand("migrate", "npm run migrate")],
+                status: "pending_approval",
+                pty_session_id: null,
+                output_available: false,
+              }),
+              setupAction({
+                action_id: "lint",
+                commands: [setupCommand("lint", "npm run lint")],
+                status: "failed",
+                pty_session_id: "pty-setup-lint",
+                output_available: true,
+                reason: "permission denied while preparing toolcache",
+              }),
+            ]),
+          },
+        });
+      });
+
+      expect(
+        await screen.findByText("braid/setup-card-4f2b"),
+        "setup branch",
+      ).toBeInTheDocument();
+      expect(screen.getByText("release-base-7f3a")).toBeInTheDocument();
+      expect(
+        screen.getByText(/\/worktrees\/braid\/setup-card-4f2b/),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/npm install --frozen-lockfile/),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/pending approval/i)).toBeInTheDocument();
+      expect(screen.getByText(/^succeeded$/i)).toBeInTheDocument();
+      expect(screen.getByText(/^failed$/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/permission denied while preparing toolcache/i),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: /open terminal/i }));
+      const drawer = await screen.findByRole("region", {
+        name: "Review drawer",
+      });
+      expect(
+        within(drawer).getByRole("tab", { name: /terminal/i }),
+        "review drawer on the Terminal tab",
+      ).toHaveAttribute("aria-selected", "true");
+      await waitFor(() =>
+        expect(screen.getByLabelText("Terminal session")).toHaveValue(
+          "pty-setup-run",
+        ),
+      );
+      expect(
+        document.querySelectorAll('[data-testid="virtual-timeline-scroll"]'),
+        "exactly one primary scroll container",
+      ).toHaveLength(1);
+
+      await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+      await waitFor(() =>
+        expect(client.http.closePtySession).toHaveBeenCalledWith(
+          "pty-setup-run",
+        ),
+      );
+    } finally {
+      vi.stubGlobal("WebSocket", originalWebSocket);
+    }
+  });
+
+  it("AC-025 a purged worktree terminal explains that the tail is unavailable", async () => {
+    const client = createFakeClient();
+    seedSetupThread(client);
+    renderApp(client);
+    expect(await screen.findByText("source ready")).toBeInTheDocument();
+    act(() => {
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "activity",
+          activity: worktreeSetupActivity([
+            setupAction({
+              action_id: "install",
+              commands: [setupCommand("install", "npm install")],
+              status: "running",
+              pty_session_id: "pty-purged",
+              output_available: false,
+              reason: "terminal output expired with the workspace purge",
+            }),
+          ]),
+        },
+      });
+    });
+
+    expect(
+      await screen.findByText(
+        /tail.*(unavailable|expired|gone)|output.*(unavailable|expired|no longer)/i,
+      ),
+      "explanation for a purged terminal",
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /open terminal/i }),
+      "no Open terminal for a purged session",
+    ).toBeNull();
+  });
+
+  it("AC-028 fork conversation dispatches thread_fork, selects the fork, and the source divider reopens it", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    seedForkSource(client);
+    const target = thread({
+      thread_id: "thread-fork",
+      title: "Auth refactor (fork)",
+      updated_at: 11,
+      forked_from_thread_id: "thread-1",
+    });
+    const baseSubmit = client.submit.getMockImplementation();
+    if (!baseSubmit) {
+      throw new Error("fake submit implementation missing");
+    }
+    client.submit.mockImplementation(async (command: unknown) => {
+      const record = asRecord(command);
+      if (record?.method === "thread_fork") {
+        client.emit({
+          seq: 60,
+          stream_id: "thread:thread-fork",
+          event: { type: "thread_created", thread: target },
+        });
+        client.emit({
+          seq: 61,
+          stream_id: "thread:thread-1",
+          event: {
+            type: "activity",
+            activity: {
+              activity_id: "act-fork",
+              thread_id: "thread-1",
+              turn_id: null,
+              kind: "fork",
+              summary: "Conversation forked to Auth refactor (fork)",
+              payload: { target_thread_id: "thread-fork" },
+              created_at: 61,
+            },
+          },
+        });
+        return target;
+      }
+      return baseSubmit(command);
+    });
+
+    renderApp(client);
+    expect(await screen.findByText("source done")).toBeInTheDocument();
+    const forkAction = await screen.findByRole("button", {
+      name: /fork conversation/i,
+    });
+    await user.click(forkAction);
+    const dialog = screen.queryByRole("dialog");
+    if (dialog) {
+      const confirm = within(dialog).queryByRole("button", {
+        name: /^(confirm|create|fork|fork conversation|create fork)$/i,
+      });
+      if (confirm) {
+        await user.click(confirm);
+      }
+    }
+
+    await waitFor(() =>
+      expect(dispatched(client, "thread_fork")).toEqual([
+        expect.objectContaining({
+          method: "thread_fork",
+          thread_id: "thread-1",
+        }),
+      ]),
+    );
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getAllByText("Auth refactor (fork)").length,
+      ).toBeGreaterThan(0),
+    );
+
+    const sidebar = screen.getByRole("complementary", {
+      name: /projects/i,
+    });
+    await user.click(within(sidebar).getByText("Auth refactor"));
+    await waitFor(() =>
+      expect(
+        within(workspace).getAllByText("Auth refactor").length,
+      ).toBeGreaterThan(0),
+    );
+    const openFork = await screen.findByRole("button", {
+      name: /open fork/i,
+    });
+    await user.click(openFork);
+    await waitFor(() =>
+      expect(
+        within(workspace).getAllByText("Auth refactor (fork)").length,
+      ).toBeGreaterThan(0),
+    );
+  });
+
+  type ForkRefusalCase = {
+    label: string;
+    status: Thread["status"];
+    supportsFork: boolean;
+    workspace: Workspace;
+    reason: string;
+    pattern: RegExp;
+  };
+
+  const forkRefusalCases: ForkRefusalCase[] = [
+    {
+      label: "an isolated worktree",
+      status: "idle",
+      supportsFork: true,
+      workspace: workspaceFixture(),
+      reason:
+        "forks require a shared main workspace; an isolated worktree cannot be forked",
+      pattern: /shared main workspace|isolated worktree|cannot be forked/i,
+    },
+    {
+      label: "a running source",
+      status: "working",
+      supportsFork: true,
+      workspace: workspaceFixture({
+        kind: "main",
+        branch_name: "main",
+        worktree_path: "/work/braid",
+      }),
+      reason:
+        "a thread with a queued, running or approval-waiting turn cannot be forked",
+      pattern:
+        /queued|running|approval-waiting|active turn|finish.*turn|cannot be forked/i,
+    },
+    {
+      label: "a non-forkable provider",
+      status: "idle",
+      supportsFork: false,
+      workspace: workspaceFixture({
+        kind: "main",
+        branch_name: "main",
+        worktree_path: "/work/braid",
+      }),
+      reason: "provider `codex` does not support forking this conversation",
+      pattern: /does not support forking|unsupported|not support.*fork/i,
+    },
+  ];
+
+  it.each(forkRefusalCases)(
+    "AC-029 a fork refusal for $label surfaces the reason and creates nothing",
+    async (refusal) => {
+      const user = userEvent.setup();
+      const client = createFakeClient();
+      seedForkSource(client, {
+        status: refusal.status,
+        supportsFork: refusal.supportsFork,
+        workspace: refusal.workspace,
+      });
+      client.failMethod = "thread_fork";
+      client.failMessage = refusal.reason;
+      renderApp(client);
+      expect(await screen.findByText("source done")).toBeInTheDocument();
+
+      const requested = await requestFork(user);
+      if (requested) {
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent(refusal.pattern);
+      } else {
+        expect(
+          workspaceSurfaceText(),
+          "the unavailable fork action explains its canonical reason",
+        ).toMatch(refusal.pattern);
+      }
+
+      const sidebar = screen.getByRole("complementary", {
+        name: /projects/i,
+      });
+      expect(within(sidebar).queryByText(/\(fork\)/)).toBeNull();
+      const workspace = screen.getByRole("region", {
+        name: /thread workspace/i,
+      });
+      expect(workspace).not.toHaveTextContent(/\(fork\)/);
+      expect(
+        within(workspace).getAllByText("Auth refactor").length,
+        "the source thread stays selected",
+      ).toBeGreaterThan(0);
+    },
+  );
 });

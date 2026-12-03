@@ -388,12 +388,14 @@ function isThreadSubscribeResult(
 }
 
 /**
- * Reads the thread a `thread_create` command returned. The host answers with
- * the committed row, either directly under `data` or nested as `data.thread`.
+ * Reads the thread a thread-creating command returned. The host answers with
+ * the committed row either bare, directly under `data`, or nested as
+ * `data.thread`.
  */
 function createdThreadFromCommand(result: unknown): Thread | null {
-  const data = asRecord(asRecord(result)?.data);
-  for (const candidate of [data, asRecord(data?.thread)]) {
+  const direct = asRecord(result);
+  const data = asRecord(direct?.data);
+  for (const candidate of [direct, data, asRecord(data?.thread)]) {
     if (candidate && typeof candidate.thread_id === "string") {
       return candidate as unknown as Thread;
     }
@@ -572,6 +574,10 @@ export function App({ client, manager }: AppProps) {
   const drawerTab = preferences.drawer?.tab ?? "diff";
   /** Changed file a tool row asked the review drawer to reveal. */
   const [focusedDiffPath, setFocusedDiffPath] = useState<string | null>(null);
+  /** Retained setup PTY a timeline row asked the Terminal tab to attach. */
+  const [focusedPtySession, setFocusedPtySession] = useState<string | null>(
+    null,
+  );
   const sidebarPercent = preferences.layout?.sidebarPercent;
 
   const threadsQueryKey = [...threadKeys.all(client.hostId), "composite"];
@@ -1422,6 +1428,7 @@ export function App({ client, manager }: AppProps) {
   const toggleDrawer = () => {
     if (drawerOpen) {
       setFocusedDiffPath(null);
+      setFocusedPtySession(null);
     }
     client.store.setPreferences({
       drawer: { open: !drawerOpen, tab: drawerTab },
@@ -1440,6 +1447,89 @@ export function App({ client, manager }: AppProps) {
     setFocusedDiffPath(path);
     client.store.setPreferences({ drawer: { open: true, tab: "diff" } });
   };
+
+  /**
+   * Opens the drawer's Terminal tab on a retained session a timeline row named,
+   * so a worktree setup PTY reuses the drawer's single terminal surface.
+   */
+  const openTerminalSession = (sessionId: string) => {
+    setFocusedPtySession(sessionId);
+    client.store.setPreferences({ drawer: { open: true, tab: "terminal" } });
+  };
+
+  /** Closes the running setup action's PTY on the host. */
+  const closeTerminalSession = (sessionId: string) => {
+    const close = client.http.closePtySession?.bind(client.http);
+    if (!close) {
+      return;
+    }
+    void close(sessionId).catch((error: unknown) => {
+      setCommandError(describeError(error));
+    });
+  };
+
+  /**
+   * Forks the selected conversation into a new thread on the same shared
+   * workspace. The host is the authority on eligibility, so its refusal keeps
+   * the source selected and reports the canonical reason.
+   */
+  const forkThread = async () => {
+    if (!selectedThread) {
+      return;
+    }
+    const projectId = selectedThread.project_id;
+    const result = await runCommand({
+      method: "thread_fork",
+      thread_id: selectedThread.thread_id,
+    });
+    if (asRecord(result)?.ok === false) {
+      return;
+    }
+    const created = createdThreadFromCommand(result);
+    if (!created) {
+      return;
+    }
+    const current = client.store.getState().hosts[client.hostId]?.threads ?? [];
+    if (!current.some((thread) => thread.thread_id === created.thread_id)) {
+      client.store.setThreads(client.hostId, created.project_id, [
+        ...current,
+        created,
+      ]);
+    }
+    revealProject(created.project_id || projectId);
+    setExplicitProjectId(created.project_id || projectId);
+    setExplicitThreadId(created.thread_id);
+    // The fork commits a new thread row; a mutation refresh reconciles the
+    // merged row with the committed projection.
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: threadKeys.all(client.hostId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: workspaceKeys.byProject(
+          client.hostId,
+          created.project_id || projectId,
+        ).queryKey,
+      }),
+    ]);
+  };
+
+  /** Selects the target named by a source-side fork divider. */
+  const openForkThread = (threadId: string) => {
+    const target = threads.find((thread) => thread.thread_id === threadId);
+    if (!target) {
+      return;
+    }
+    revealProject(target.project_id);
+    setExplicitProjectId(target.project_id);
+    setExplicitThreadId(threadId);
+  };
+
+  // A retained terminal belongs to the thread that named it, so a thread switch
+  // drops the previous target instead of attaching it to the new conversation.
+  useEffect(() => {
+    setFocusedPtySession(null);
+  }, [selectedThreadId]);
 
   // A star only adds or removes its own pair. The next list is rebuilt from the
   // complete stored array, so favorites whose provider is absent on this host
@@ -1910,11 +2000,11 @@ export function App({ client, manager }: AppProps) {
   const workspaceBody =
     knownProjects.length > 0 || threads.length > 0 ? (
       <ThreadWorkspace
-        // Inline title edits and the in-flight stop belong to one thread on
-        // one host, so a host or thread switch starts them fresh. A thread named
-        // before its project's list hydrates already identifies the pane, so its
-        // own rows swap in without remounting it.
-        key={`${client.hostId}:${selectedThreadId ?? explicitThreadId ?? ""}`}
+        // A host switch replaces the pane, while the workspace itself stays
+        // mounted across thread switches so a timeline link can select a fork
+        // without discarding the pane element; thread-local state and the
+        // composer reset from the selected-thread effects below.
+        key={client.hostId}
         descriptor={descriptor}
         thread={selectedThread}
         turns={turns}
@@ -1943,6 +2033,10 @@ export function App({ client, manager }: AppProps) {
         onRefreshPullRequests={refreshPullRequests}
         onRenameThread={renameThread}
         onOpenDiff={openDiff}
+        onOpenTerminal={openTerminalSession}
+        onCloseTerminal={closeTerminalSession}
+        onOpenFork={openForkThread}
+        onForkThread={() => void forkThread()}
         reviewOpen={drawerOpen}
         onToggleReview={toggleDrawer}
         projectName={
@@ -2000,6 +2094,7 @@ export function App({ client, manager }: AppProps) {
         workspace={workspace}
         tab={drawerTab}
         focusPath={focusedDiffPath}
+        terminalSessionId={focusedPtySession}
         workspaceExclusive={workspaceExclusive}
         checkpoints={checkpointsQuery.data ?? []}
         capabilities={descriptor?.capabilities}

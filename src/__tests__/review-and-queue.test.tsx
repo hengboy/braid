@@ -2962,3 +2962,245 @@ describe("session detail file-change evidence and Open diff", () => {
     );
   });
 });
+
+describe("session boundary dividers", () => {
+  function timelineText(): string {
+    return screen.getByTestId("virtual-timeline-scroll").textContent ?? "";
+  }
+
+  function commandTool(): ToolCallProgress {
+    return {
+      tool_call_id: "tool-command",
+      name: "shell",
+      category: "command",
+      title: "Run tests",
+      status: "completed",
+      output_preview: null,
+      blob_sha256: null,
+      started_at: 1,
+      finished_at: 2,
+      metadata: null,
+    };
+  }
+
+  function compactionActivity(
+    overrides: Partial<Activity> & { payload?: unknown } = {},
+  ): Activity {
+    return {
+      activity_id: "act-compaction",
+      thread_id: "thread-1",
+      turn_id: "turn-1",
+      kind: "context_compaction",
+      summary: "Context compacted",
+      payload: {
+        before_tokens: 120000,
+        after_tokens: 24000,
+        failed: false,
+        reason: null,
+      },
+      created_at: 2,
+      ...overrides,
+    };
+  }
+
+  function handoffActivity(): Activity {
+    return {
+      activity_id: "act-handoff",
+      thread_id: "thread-1",
+      turn_id: "turn-2",
+      kind: "handoff",
+      summary: "Continuing from the portable summary",
+      payload: {
+        previous_provider: "codex",
+        next_provider: "claude",
+        source: "provider_fast",
+        summary: "Portable summary of the prior turn",
+      },
+      created_at: 3,
+    };
+  }
+
+  /** Whether an ancestor paints the divider in a centered layout. */
+  function centered(element: HTMLElement): boolean {
+    let node: HTMLElement | null = element;
+    while (node) {
+      const classes = typeof node.className === "string" ? node.className : "";
+      if (/justify-center|items-center|text-center|mx-auto/.test(classes)) {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  /** Whether an ancestor paints a failure/danger tone. */
+  function failureTone(element: HTMLElement): boolean {
+    let node: HTMLElement | null = element;
+    while (node) {
+      const classes = typeof node.className === "string" ? node.className : "";
+      if (/danger|destructive|error/i.test(classes)) {
+        return true;
+      }
+      const tone =
+        node.getAttribute("data-tone") ?? node.getAttribute("data-status");
+      if (tone && /danger|error|failed/i.test(tone)) {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  it("AC-026 compaction renders a centered divider and stays out of the work summary", async () => {
+    const { container } = render(
+      <Timeline
+        turns={[turnFixture({ tool_calls: [commandTool()] })]}
+        activities={[compactionActivity()]}
+        workspace={workspaceFixture()}
+      />,
+    );
+
+    expect(await screen.findByText("prompt 0")).toBeInTheDocument();
+    const text = timelineText();
+    expect(text, "compaction summary").toMatch(/context compacted/i);
+    expect(text, "before and after tokens").toMatch(
+      /120000\s*(?:→|->)\s*24000/,
+    );
+    const compactionLabel = screen.getByText(/context compacted/i);
+    expect(compactionLabel, "centered divider").toBeTruthy();
+    expect(centered(compactionLabel), "centered layout").toBe(true);
+
+    const summary = screen.getByRole("button", { name: /work log/i });
+    const label = summary.getAttribute("aria-label") ?? "";
+    expect(label, "the turn still counts one command").toContain("1 command");
+    expect(label, "compaction adds no work category").not.toMatch(
+      /compact|context/i,
+    );
+    expect(
+      within(screen.getByTestId("virtual-timeline-scroll")).queryByRole(
+        "button",
+        { name: /compact|context/i },
+      ),
+      "no expand action on the compaction divider",
+    ).toBeNull();
+    expect(
+      container.querySelectorAll('[data-testid="virtual-timeline-scroll"]'),
+      "exactly one primary scroll container",
+    ).toHaveLength(1);
+  });
+
+  it("AC-026 a failed compaction shows a failure tone with the reason", async () => {
+    render(
+      <Timeline
+        turns={[turnFixture()]}
+        activities={[
+          compactionActivity({
+            summary: "Context compaction failed",
+            payload: {
+              before_tokens: 120000,
+              after_tokens: null,
+              failed: true,
+              reason: "Provider context window exceeded",
+            },
+          }),
+        ]}
+        workspace={workspaceFixture()}
+      />,
+    );
+
+    expect(await screen.findByText("prompt 0")).toBeInTheDocument();
+    expect(timelineText()).toMatch(/context compaction failed/i);
+    const reason = await screen.findByText(/provider context window exceeded/i);
+    expect(failureTone(reason), "failure tone on the divider").toBe(true);
+    expect(
+      screen.queryByRole("button", { name: /compact|context/i }),
+      "no expand action on the failed divider",
+    ).toBeNull();
+  });
+
+  it("AC-027 consecutive turns with a different model show an A → B divider", async () => {
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            turn_id: "turn-a",
+            ordinal: 1,
+            provider: "codex",
+            model: "codex-model-A",
+            reasoning_effort: "medium",
+            user_message: { text: "first prompt", attachments: [] },
+          }),
+          turnFixture({
+            turn_id: "turn-b",
+            ordinal: 2,
+            provider: "codex",
+            model: "codex-model-B",
+            reasoning_effort: "high",
+            user_message: { text: "second prompt", attachments: [] },
+          }),
+        ]}
+      />,
+    );
+
+    expect(await screen.findByText("first prompt")).toBeInTheDocument();
+    expect(timelineText()).toMatch(
+      /codex-model-A[\s\S]*?(?:→|->)[\s\S]*?codex-model-B/i,
+    );
+  });
+
+  it("AC-027 a provider change keeps the existing handoff card", async () => {
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            turn_id: "turn-1",
+            ordinal: 1,
+            provider: "codex",
+            model: "codex-model-1",
+            user_message: { text: "first prompt", attachments: [] },
+          }),
+          turnFixture({
+            turn_id: "turn-2",
+            ordinal: 2,
+            provider: "claude",
+            model: "claude-model-1",
+            user_message: { text: "second prompt", attachments: [] },
+          }),
+        ]}
+        activities={[handoffActivity()]}
+      />,
+    );
+
+    expect(await screen.findByText("first prompt")).toBeInTheDocument();
+    expect(await screen.findByText("Provider handoff")).toBeInTheDocument();
+    expect(timelineText()).toMatch(/codex[\s\S]*?(?:→|->)[\s\S]*?claude/i);
+  });
+
+  it("AC-027 identical provider, model and effort add no divider", async () => {
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            turn_id: "turn-1",
+            ordinal: 1,
+            provider: "codex",
+            model: "codex-model-1",
+            reasoning_effort: "medium",
+            user_message: { text: "first prompt", attachments: [] },
+          }),
+          turnFixture({
+            turn_id: "turn-2",
+            ordinal: 2,
+            provider: "codex",
+            model: "codex-model-1",
+            reasoning_effort: "medium",
+            user_message: { text: "second prompt", attachments: [] },
+          }),
+        ]}
+      />,
+    );
+
+    expect(await screen.findByText("first prompt")).toBeInTheDocument();
+    expect(timelineText(), "no model-switch divider").not.toMatch(/→|->/);
+  });
+});

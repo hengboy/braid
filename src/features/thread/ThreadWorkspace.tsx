@@ -20,7 +20,7 @@ import type {
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { Folder, PanelRight, Pencil } from "lucide-react";
+import { Folder, GitFork, PanelRight, Pencil } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { approvalFailureMessage } from "@/components/agentic/approval-card";
 import { PendingQuestionPanel } from "@/components/agentic/pending-question-panel";
@@ -101,6 +101,14 @@ export type ThreadWorkspaceProps = {
   onRenameThread?: (threadId: string, title: string) => void;
   /** Opens the review drawer focused on one changed file path. */
   onOpenDiff?: (path: string) => void;
+  /** Opens the review drawer's Terminal tab on one running setup PTY. */
+  onOpenTerminal?: (sessionId: string) => void;
+  /** Closes the running worktree setup action's PTY session. */
+  onCloseTerminal?: (sessionId: string) => void;
+  /** Selects the target of a source-side fork divider. */
+  onOpenFork?: (threadId: string) => void;
+  /** Forks the current conversation into a new thread on the same workspace. */
+  onForkThread?: () => void;
 };
 
 const THREAD_STATUS: Record<
@@ -258,6 +266,10 @@ export function ThreadWorkspace({
   onRefreshPullRequests,
   onRenameThread,
   onOpenDiff,
+  onOpenTerminal,
+  onCloseTerminal,
+  onOpenFork,
+  onForkThread,
 }: ThreadWorkspaceProps) {
   /** Turn whose stop was already requested from the primary cancel action. */
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
@@ -579,6 +591,19 @@ export function ThreadWorkspace({
             )}
           </div>
           <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
+            {hiddenSpace || !onForkThread ? null : (
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label="Fork conversation"
+                onClick={onForkThread}
+              >
+                <GitFork aria-hidden="true" className="size-3.5" />
+                <span className="hidden min-[1200px]:inline">
+                  Fork conversation
+                </span>
+              </Button>
+            )}
             {hiddenSpace ? null : (
               <Button
                 size="sm"
@@ -713,6 +738,9 @@ export function ThreadWorkspace({
             subagentCompletions={subagentCompletions}
             onOpenSubagent={setOpenSubagentId}
             onOpenDiff={onOpenDiff}
+            onOpenTerminal={onOpenTerminal}
+            onCloseTerminal={onCloseTerminal}
+            onOpenFork={onOpenFork}
           />
         )}
       </section>
