@@ -927,14 +927,20 @@ export function App({ client, manager }: AppProps) {
     archiveEnabled && (archivedRows.length > 0 || archivedThreadsQuery.data)
       ? archivedRows
       : undefined;
-  // The project filter narrows the host-wide Settled projection too: without
-  // this, archived rows from filtered-out projects stay visible. While a
-  // filter is active the sidebar reads these filtered stored rows through its
-  // fallback, so an absent archive route keeps the same `undefined` distinct.
+  // The project filter narrows the host-wide Settled projection to the route's
+  // rows for those projects. `undefined` stays reserved for an absent archive
+  // route so the sidebar keeps its stored fallback and neutral label.
   const archivedFilter = useMemo(
     () => (filterProjectIds.length > 0 ? new Set(filterProjectIds) : null),
     [filterProjectIds],
   );
+  const sidebarArchivedThreads = useMemo(() => {
+    if (archivedThreads === undefined || archivedFilter === null) {
+      return archivedThreads;
+    }
+    const routeRows = archivedThreadsQuery.data ?? archivedThreads;
+    return routeRows.filter((row) => archivedFilter.has(row.project_id));
+  }, [archivedFilter, archivedThreads, archivedThreadsQuery.data]);
   const sidebarStoredArchivedThreads = useMemo(
     () =>
       archivedFilter
@@ -2544,9 +2550,7 @@ export function App({ client, manager }: AppProps) {
               : undefined
           }
           noProjectProject={noProjectProject}
-          archivedThreads={
-            filterProjectIds.length > 0 ? undefined : archivedThreads
-          }
+          archivedThreads={sidebarArchivedThreads}
           storedArchivedThreads={sidebarStoredArchivedThreads}
           search={searchList}
           onArchiveThread={archiveThread}

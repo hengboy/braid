@@ -707,6 +707,7 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     for (const row of [...active, ...archived]) {
       seedThread(client, row);
     }
+    client.http.listArchivedThreads.mockResolvedValue(archived);
 
     renderApp(client);
     const root = await sidebar();
@@ -747,6 +748,13 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       expect.arrayContaining(["archived-a", "archived-c"]),
     );
     expect(filteredSettledIds).not.toContain("archived-b");
+    const filteredSettledRow = filteredSettled.querySelector(
+      '[data-thread-id="archived-a"]',
+    );
+    expect(filteredSettledRow?.textContent ?? "").toContain("Alpha archived");
+    expect(filteredSettledRow?.textContent ?? "").not.toContain(
+      "Archived thread",
+    );
     expect(within(root).queryByText("Beta archived")).toBeNull();
 
     filter = await openFilter(user);
