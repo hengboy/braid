@@ -10,7 +10,7 @@ use std::path::Path;
 use braid_core::ports::{NormalizedAgentEvent, UserInputAnswers};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
-    ToolCallMetadata, ToolCallStatus, TurnUsage,
+    SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage,
 };
 use braid_protocol::host::ModelDescriptor;
 use serde_json::{Value, json};
@@ -362,6 +362,223 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
             }
         }
         _ => return None,
+    })
+}
+
+/// The provider session a standard v2 frame names in its payload.
+pub fn frame_session(frame: &Value) -> Option<&str> {
+    frame
+        .get("data")
+        .and_then(|data| data.get("sessionID"))
+        .and_then(Value::as_str)
+        .filter(|session| !session.is_empty())
+}
+
+/// One child session the server announced under the parent session.
+pub struct ChildSession {
+    pub session_id: String,
+    pub title: String,
+}
+
+/// Reads a child-session announcement from a `session.created` frame.
+///
+/// The server names the new session and its parent in that frame, so only a frame whose parent is
+/// the active turn's session is a child of this turn. A foreign or root session is not a child.
+pub fn child_session(frame: &Value, parent_session: &str) -> Option<ChildSession> {
+    if frame.get("type").and_then(Value::as_str) != Some("session.created") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    let session_id = non_blank(data.get("sessionID"))?;
+    if session_id == parent_session || non_blank(data.get("parentID")) != Some(parent_session) {
+        return None;
+    }
+    Some(ChildSession {
+        session_id: session_id.to_owned(),
+        title: non_blank(data.get("title")).unwrap_or_default().to_owned(),
+    })
+}
+
+/// The launching task tool call a parent tool-start frame carries.
+pub struct TaskLaunch {
+    pub tool_call_id: String,
+    pub title: String,
+    pub prompt: String,
+}
+
+/// Reads a parent `session.tool.input.started` frame that launches a child task.
+///
+/// The `task` tool carries the child's prompt and description in its input; any other tool is not a
+/// child launcher and is left to the regular tool event mapping.
+pub fn task_launch(frame: &Value) -> Option<TaskLaunch> {
+    if frame.get("type").and_then(Value::as_str) != Some("session.tool.input.started") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    let name = non_blank(data.get("name"))?;
+    if !name.eq_ignore_ascii_case("task") {
+        return None;
+    }
+    let input = data.get("input");
+    let prompt = input
+        .and_then(|input| non_blank(input.get("prompt")))
+        .unwrap_or_default()
+        .to_owned();
+    let title = input
+        .and_then(|input| non_blank(input.get("description")))
+        .or_else(|| input.and_then(|input| non_blank(input.get("title"))))
+        .unwrap_or(name)
+        .to_owned();
+    Some(TaskLaunch {
+        tool_call_id: non_blank(data.get("id")).unwrap_or_default().to_owned(),
+        title,
+        prompt,
+    })
+}
+
+/// One child-session frame normalised into a parent-stream item.
+pub struct ChildItem {
+    pub kind: SubagentItemKind,
+    pub text: String,
+}
+
+/// Reads one child-session frame as a bounded subagent item.
+///
+/// Child text and reasoning deltas become message and reasoning items, and a child tool start
+/// becomes a tool item carrying the provider's tool evidence. Only a frame that names the given
+/// child session is considered, so parent and sibling frames never leak into the child run.
+pub fn child_item(frame: &Value, child_session: &str) -> Option<ChildItem> {
+    if frame.get("data")?.get("sessionID").and_then(Value::as_str) != Some(child_session) {
+        return None;
+    }
+    match frame.get("type").and_then(Value::as_str)? {
+        "session.reasoning.delta" => Some(ChildItem {
+            kind: SubagentItemKind::Reasoning,
+            text: non_empty(frame.get("data")?, "delta")?,
+        }),
+        "session.text.delta" => Some(ChildItem {
+            kind: SubagentItemKind::Message,
+            text: non_empty(frame.get("data")?, "delta")?,
+        }),
+        "session.tool.input.started" => {
+            let data = frame.get("data")?;
+            let name = non_blank(data.get("name")).unwrap_or("tool");
+            let text = match data.get("input").filter(|input| !input.is_null()) {
+                Some(input) => format!("{name} {input}"),
+                None => name.to_owned(),
+            };
+            Some(ChildItem {
+                kind: SubagentItemKind::Tool,
+                text,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Reads a child-session permission request into the provider-neutral approval shape.
+pub fn child_permission(frame: &Value, child_session: &str) -> Option<(String, ApprovalRequest)> {
+    if frame.get("type").and_then(Value::as_str) != Some("permission.asked") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    if data.get("sessionID").and_then(Value::as_str) != Some(child_session) {
+        return None;
+    }
+    Some((
+        text_field(data, "id"),
+        ApprovalRequest {
+            tool_name: data
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            command: data
+                .get("resources")
+                .and_then(Value::as_array)
+                .and_then(|resources| resources.first())
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            payload: data.clone(),
+        },
+    ))
+}
+
+/// A terminal child-session execution frame.
+pub struct ChildTerminal {
+    pub status: SubagentStatus,
+    pub result_preview: Option<String>,
+    pub error_code: Option<String>,
+}
+
+/// Reads the terminal execution frame of one child session.
+pub fn child_terminal(frame: &Value, child_session: &str) -> Option<ChildTerminal> {
+    let data = frame.get("data")?;
+    if data.get("sessionID").and_then(Value::as_str) != Some(child_session) {
+        return None;
+    }
+    match frame.get("type").and_then(Value::as_str)? {
+        "session.execution.succeeded" => Some(ChildTerminal {
+            status: SubagentStatus::Completed,
+            result_preview: None,
+            error_code: None,
+        }),
+        "session.execution.failed" => {
+            let error = data.get("error");
+            Some(ChildTerminal {
+                status: SubagentStatus::Failed,
+                result_preview: None,
+                error_code: Some(
+                    error
+                        .and_then(|error| error.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("execution_failed")
+                        .to_owned(),
+                ),
+            })
+        }
+        "session.execution.interrupted" => Some(ChildTerminal {
+            status: SubagentStatus::Cancelled,
+            result_preview: None,
+            error_code: Some("execution_interrupted".to_owned()),
+        }),
+        _ => None,
+    }
+}
+
+/// A completed parent task tool call that carries the child's final result.
+pub struct TaskResult {
+    pub tool_call_id: String,
+    pub result_preview: Option<String>,
+    pub failed: bool,
+}
+
+/// Reads the parent tool completion that ends a launched child task.
+///
+/// The completion of the launching `task` tool carries the child's final content, which is the
+/// result preview of the child run; a failure frame keeps its error text as the preview.
+pub fn task_result(frame: &Value, parent_session: &str) -> Option<TaskResult> {
+    let kind = frame.get("type").and_then(Value::as_str)?;
+    let failed = match kind {
+        "session.tool.success" => false,
+        "session.tool.failed" => true,
+        _ => return None,
+    };
+    let data = frame.get("data")?;
+    if data.get("sessionID").and_then(Value::as_str) != Some(parent_session) {
+        return None;
+    }
+    let tool_call_id = non_blank(data.get("id"))?.to_owned();
+    let preview = first_text_content(data).or_else(|| {
+        data.get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .map(str::to_owned)
+    });
+    Some(TaskResult {
+        tool_call_id,
+        result_preview: preview,
+        failed,
     })
 }
 

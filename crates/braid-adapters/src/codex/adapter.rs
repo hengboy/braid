@@ -18,6 +18,7 @@ use braid_core::ports::{
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
+    SubagentCapabilities, SubagentItemKind, SubagentStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -50,6 +51,12 @@ const MAX_MODEL_PAGES: usize = 64;
 /// Model id of the neutral descriptor used when the CLI reports no model at all.
 const DEFAULT_MODEL_ID: &str = "codex/default";
 
+/// Terminal state of one provider-native child thread launched by a collab item.
+#[derive(Default)]
+struct ChildThreadState {
+    completed: bool,
+}
+
 /// Per-turn state shared by the reader, watchdog and public adapter calls.
 struct TurnRuntime {
     thread_id: String,
@@ -60,6 +67,8 @@ struct TurnRuntime {
     awaited: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>,
     monitor: Arc<ActivityMonitor>,
     next_id: AtomicU64,
+    /// Child threads launched by collab items on this parent turn, keyed by thread id.
+    children: Mutex<HashMap<String, ChildThreadState>>,
 }
 
 impl TurnRuntime {
@@ -101,6 +110,39 @@ impl TurnRuntime {
             return;
         };
         let _ = sender.send(result);
+    }
+
+    /// Registers a child thread, reporting whether it is new.
+    fn start_child(&self, thread_id: &str) -> bool {
+        self.children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(thread_id.to_owned(), ChildThreadState { completed: false })
+            .is_none()
+    }
+
+    /// Whether a thread was launched as a child of this turn.
+    fn is_child(&self, thread_id: &str) -> bool {
+        self.children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(thread_id)
+    }
+
+    /// Marks one child thread completed, reporting whether this is its first terminal event.
+    fn finish_child(&self, thread_id: &str) -> bool {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(child) = children.get_mut(thread_id) else {
+            return false;
+        };
+        if child.completed {
+            return false;
+        }
+        child.completed = true;
+        true
     }
 }
 
@@ -479,6 +521,7 @@ impl ProviderAdapter for CodexAdapter {
             supports_plan_mode: true,
             supports_session_resume: true,
             supports_session_fork: true,
+            supports_subagent_events: true,
             ..ProviderCapabilities::default()
         }
     }
@@ -583,6 +626,7 @@ impl ProviderAdapter for CodexAdapter {
             awaited: Mutex::new(HashMap::new()),
             monitor: monitor.clone(),
             next_id: AtomicU64::new(3),
+            children: Mutex::new(HashMap::new()),
         });
 
         let turn_start_id = runtime.next_request_id();
@@ -826,6 +870,17 @@ async fn handle_frame(
     };
     let params = frame.get("params").cloned().unwrap_or(Value::Null);
 
+    // Item and turn notifications for a launched child thread belong to that child run; they never
+    // reach the parent's own text, reasoning, tool or terminal stream.
+    if let Some(thread) = params.get("threadId").and_then(Value::as_str)
+        && thread != runtime.thread_id
+    {
+        if runtime.is_child(thread) {
+            handle_child_frame(runtime, thread, method, &params, tx).await;
+        }
+        return false;
+    }
+
     if protocol::is_approval_method(method) {
         runtime.monitor.pause();
         let raw_id = frame.get("id").cloned().unwrap_or(Value::Null);
@@ -864,19 +919,20 @@ async fn handle_frame(
             false
         }
         "item/started" => {
-            if let Some(item) = params.get("item")
-                && protocol::is_tool_item(item)
-            {
-                runtime.monitor.set_stage(ActivityStage::ToolRunning);
-                send(
-                    tx,
-                    NormalizedAgentEvent::ToolStarted {
-                        tool_call_id: protocol::item_own_id(item),
-                        name: protocol::item_name(item),
-                        input: item.clone(),
-                    },
-                )
-                .await;
+            if let Some(item) = params.get("item") {
+                register_collab_item(runtime, item, tx).await;
+                if protocol::is_tool_item(item) {
+                    runtime.monitor.set_stage(ActivityStage::ToolRunning);
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ToolStarted {
+                            tool_call_id: protocol::item_own_id(item),
+                            name: protocol::item_name(item),
+                            input: item.clone(),
+                        },
+                    )
+                    .await;
+                }
             }
             false
         }
@@ -895,21 +951,22 @@ async fn handle_frame(
             false
         }
         "item/completed" => {
-            if let Some(item) = params.get("item")
-                && protocol::is_tool_item(item)
-            {
-                send(
-                    tx,
-                    NormalizedAgentEvent::ToolCompleted {
-                        tool_call_id: protocol::item_own_id(item),
-                        status: protocol::tool_status(item),
-                        output_preview: protocol::tool_output_preview(item),
-                        exit_code: protocol::tool_exit_code(item),
-                        metadata: protocol::tool_metadata(item),
-                    },
-                )
-                .await;
-                runtime.monitor.set_stage(ActivityStage::Streaming);
+            if let Some(item) = params.get("item") {
+                register_collab_item(runtime, item, tx).await;
+                if protocol::is_tool_item(item) {
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ToolCompleted {
+                            tool_call_id: protocol::item_own_id(item),
+                            status: protocol::tool_status(item),
+                            output_preview: protocol::tool_output_preview(item),
+                            exit_code: protocol::tool_exit_code(item),
+                            metadata: protocol::tool_metadata(item),
+                        },
+                    )
+                    .await;
+                    runtime.monitor.set_stage(ActivityStage::Streaming);
+                }
             }
             false
         }
@@ -961,5 +1018,163 @@ async fn handle_frame(
             true
         }
         _ => false,
+    }
+}
+
+/// Launch details carried by a collab tool item that spawns a child thread.
+struct CollabLaunch {
+    child_thread_id: String,
+    parent_tool_call_id: String,
+    title: String,
+    prompt: String,
+}
+
+/// Reads a collab tool item as a child-thread launch.
+fn collab_launch(item: &Value) -> Option<CollabLaunch> {
+    if item.get("type").and_then(Value::as_str) != Some("collabToolCall") {
+        return None;
+    }
+    let child_thread_id = item
+        .get("newThreadId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            item.get("receiverThreadIds")
+                .and_then(Value::as_array)
+                .and_then(|ids| {
+                    ids.iter()
+                        .find_map(|id| id.as_str().filter(|id| !id.is_empty()))
+                })
+        })?
+        .to_owned();
+    let prompt = item
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let title = if prompt.is_empty() {
+        item.get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("spawn_agent")
+            .to_owned()
+    } else {
+        prompt.clone()
+    };
+    Some(CollabLaunch {
+        child_thread_id,
+        parent_tool_call_id: protocol::item_own_id(item),
+        title,
+        prompt,
+    })
+}
+
+/// Registers a collab item's child thread and reports it once.
+async fn register_collab_item(
+    runtime: &TurnRuntime,
+    item: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    let Some(launch) = collab_launch(item) else {
+        return;
+    };
+    if !runtime.start_child(&launch.child_thread_id) {
+        return;
+    }
+    let _ = tx
+        .send(NormalizedAgentEvent::SubagentStarted {
+            subagent_id: launch.child_thread_id,
+            parent_tool_call_id: Some(launch.parent_tool_call_id),
+            title: launch.title,
+            prompt: launch.prompt,
+            capabilities: codex_child_capabilities(),
+        })
+        .await;
+}
+
+/// Projects one notification of a known child thread onto the parent stream.
+async fn handle_child_frame(
+    runtime: &TurnRuntime,
+    thread: &str,
+    method: &str,
+    params: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    match method {
+        "item/agentMessage/delta" => {
+            if let Some(text) = protocol::delta_text(params) {
+                send_child_item(tx, thread, SubagentItemKind::Message, text).await;
+            }
+        }
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            if let Some(text) = protocol::delta_text(params) {
+                send_child_item(tx, thread, SubagentItemKind::Reasoning, text).await;
+            }
+        }
+        "item/started" => {
+            if let Some(item) = params.get("item")
+                && protocol::is_tool_item(item)
+            {
+                let text = format!("{} {item}", protocol::item_name(item));
+                send_child_item(tx, thread, SubagentItemKind::Tool, text).await;
+            }
+        }
+        // A completed child item is already covered by its start, so it is never repeated.
+        "item/completed" => {}
+        "turn/completed" => {
+            if runtime.finish_child(thread) {
+                let _ = tx
+                    .send(NormalizedAgentEvent::SubagentCompleted {
+                        subagent_id: thread.to_owned(),
+                        status: SubagentStatus::Completed,
+                        result_preview: None,
+                        error_code: None,
+                    })
+                    .await;
+            }
+        }
+        "turn/failed" => {
+            if runtime.finish_child(thread) {
+                let _ = tx
+                    .send(NormalizedAgentEvent::SubagentCompleted {
+                        subagent_id: thread.to_owned(),
+                        status: SubagentStatus::Failed,
+                        result_preview: None,
+                        error_code: params
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    })
+                    .await;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Publishes one bounded child item.
+async fn send_child_item(
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+    thread: &str,
+    kind: SubagentItemKind,
+    text: String,
+) {
+    let _ = tx
+        .send(NormalizedAgentEvent::SubagentItem {
+            subagent_id: thread.to_owned(),
+            kind,
+            text,
+            blob_sha256: None,
+        })
+        .await;
+}
+
+/// Capability bits a Codex collab child thread supports.
+fn codex_child_capabilities() -> SubagentCapabilities {
+    SubagentCapabilities {
+        native_child_events: true,
+        steer: false,
+        cancel: false,
+        child_approval: false,
+        session_fork: false,
     }
 }

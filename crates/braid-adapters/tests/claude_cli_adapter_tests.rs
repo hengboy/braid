@@ -10,7 +10,8 @@ use braid_core::ports::{
     TurnContext,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
+    SubagentItemKind, SubagentStatus, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
 use serde_json::Value;
@@ -1581,4 +1582,275 @@ rl.on("line", (line) => {
         })
         .collect();
     assert!(completed.len() >= 8, "expected 8 tool completions");
+}
+
+// REQ-016 / AC-022: the CLI reports a subagent's own stream-json messages with
+// `parent_tool_use_id` set to the launching Task tool id. Those messages belong to the child run
+// and must not be published as parent text, reasoning or tools.
+const CHILD_STREAM_SCRIPT: &str = r#"
+import { createInterface } from "node:readline";
+
+const SESSION = "session-child-fake";
+function emit(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("line", (line) => {
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (frame?.type !== "user") return;
+  emit({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{
+        type: "tool_use",
+        id: "toolu-task-1",
+        name: "Task",
+        input: { description: "Explore the adapter tests", prompt: "Inspect the adapter tests" },
+      }],
+    },
+    parent_tool_use_id: null,
+    session_id: SESSION,
+  });
+  emit({
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "child reasoning" } },
+    parent_tool_use_id: "toolu-task-1",
+    session_id: SESSION,
+  });
+  emit({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "child answer" }] },
+    parent_tool_use_id: "toolu-task-1",
+    session_id: SESSION,
+  });
+  emit({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{ type: "tool_use", id: "toolu-child-1", name: "Bash", input: { command: "ls" } }],
+    },
+    parent_tool_use_id: "toolu-task-1",
+    session_id: SESSION,
+  });
+  emit({
+    type: "user",
+    message: {
+      role: "user",
+      content: [{
+        type: "tool_result",
+        tool_use_id: "toolu-child-1",
+        content: [{ type: "text", text: "listed" }],
+      }],
+    },
+    parent_tool_use_id: "toolu-task-1",
+    session_id: SESSION,
+  });
+  emit({
+    type: "user",
+    message: {
+      role: "user",
+      content: [{
+        type: "tool_result",
+        tool_use_id: "toolu-task-1",
+        content: [{ type: "text", text: "child finished the task" }],
+      }],
+    },
+    parent_tool_use_id: null,
+    session_id: SESSION,
+  });
+  emit({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    session_id: SESSION,
+    usage: { input_tokens: 1, output_tokens: 2 },
+  });
+  lines.close();
+});
+"#;
+
+fn child_stream_adapter(dir: &Path) -> ClaudeCliAdapter {
+    let script = dir.join("child-stream-claude.mjs");
+    std::fs::write(&script, CHILD_STREAM_SCRIPT).expect("child stream script should be written");
+    ClaudeCliAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
+}
+
+async fn collect_until_terminal(
+    rx: &mut mpsc::Receiver<NormalizedAgentEvent>,
+) -> Vec<NormalizedAgentEvent> {
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+                    | NormalizedAgentEvent::AuthRequired { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the turn reaches its terminal event");
+    events
+}
+
+#[tokio::test]
+async fn ac022_parent_tool_use_id_messages_stream_child_items_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let adapter = child_stream_adapter(dir.path());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start child stream turn");
+    let events = collect_until_terminal(&mut rx).await;
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                title,
+                prompt,
+                capabilities,
+            } => Some((
+                subagent_id.clone(),
+                parent_tool_call_id.clone(),
+                title.clone(),
+                prompt.clone(),
+                capabilities.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started.len(),
+        1,
+        "the launching Task tool_use starts exactly one child run: {events:?}"
+    );
+    let (subagent_id, parent_tool_call_id, title, prompt, capabilities) = started[0].clone();
+    assert_eq!(
+        parent_tool_call_id.as_deref(),
+        Some("toolu-task-1"),
+        "the child run id is tied to the launching Task tool call"
+    );
+    assert!(
+        title.contains("Explore the adapter tests"),
+        "the child run keeps the Task description: {title}"
+    );
+    assert!(
+        prompt.contains("Inspect the adapter tests"),
+        "the child run keeps the Task prompt: {prompt}"
+    );
+    assert!(
+        capabilities.native_child_events,
+        "parent_tool_use_id messages are native child events"
+    );
+
+    let items: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem {
+                subagent_id: id,
+                kind,
+                text,
+                ..
+            } if *id == subagent_id => Some((*kind, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        &items[..2],
+        &[
+            (SubagentItemKind::Reasoning, "child reasoning".to_owned()),
+            (SubagentItemKind::Message, "child answer".to_owned()),
+        ],
+        "child text and reasoning arrive first in provider order: {events:?}"
+    );
+    assert_eq!(items.len(), 3, "one child tool item is emitted: {items:?}");
+    assert_eq!(items[2].0, SubagentItemKind::Tool);
+    assert!(
+        items[2].1.contains("Bash"),
+        "the child tool item keeps its tool evidence: {items:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } | NormalizedAgentEvent::ReasoningDelta { text }
+                if text == "child answer" || text == "child reasoning"
+        )),
+        "child text must not be published as parent deltas: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolStarted { tool_call_id, .. } if tool_call_id == "toolu-child-1"
+        )),
+        "a child tool must not appear as a parent tool call: {events:?}"
+    );
+
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id: id,
+                status,
+                result_preview,
+                ..
+            } if *id == subagent_id => Some((*status, result_preview.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed.len(),
+        1,
+        "the Task tool result ends the child run exactly once: {events:?}"
+    );
+    assert_eq!(completed[0].0, SubagentStatus::Completed);
+    assert!(
+        completed[0]
+            .1
+            .as_deref()
+            .is_some_and(|preview| preview.contains("child finished")),
+        "the completed run carries the Task result preview: {completed:?}"
+    );
+}
+
+#[test]
+fn ac023_claude_capabilities_advertise_child_events_without_fabricated_controls() {
+    let capabilities = ClaudeCliAdapter::with_command("node", Vec::new()).capabilities();
+    assert!(
+        capabilities.supports_subagent_events,
+        "parent_tool_use_id messages are native child events"
+    );
+    assert!(
+        !capabilities.supports_subagent_steer,
+        "stream-json exposes no per-child steering channel"
+    );
+    assert!(
+        !capabilities.supports_subagent_cancel,
+        "stream-json exposes no per-child cancellation channel"
+    );
+    assert!(
+        !capabilities.supports_child_approval,
+        "a control request carries no parent tool link, so it cannot be attributed to a child"
+    );
+    assert!(
+        !capabilities.supports_session_fork,
+        "the adapter implements no session fork"
+    );
 }

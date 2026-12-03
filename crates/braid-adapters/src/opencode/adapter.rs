@@ -13,7 +13,7 @@
 //! turn instead of leaving it hanging. One managed child is shared by every turn of an adapter so a
 //! resumed session keeps its server; `close_session` terminates it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,7 +23,10 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
     TurnHandle, UserInputAnswers,
 };
-use braid_protocol::domain::{ApprovalDecision, ApprovalKind, PermissionMode, TurnUsage};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalKind, PermissionMode, SubagentCapabilities, SubagentItemKind,
+    SubagentStatus, TurnUsage,
+};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
 };
@@ -80,6 +83,165 @@ struct ManagedServer {
     _stdin: ChildStdin,
 }
 
+/// One parent tool call that launched a child session and has not been matched yet.
+struct PendingLaunch {
+    tool_call_id: String,
+    title: String,
+    prompt: String,
+}
+
+/// Live state of one child session under the parent turn.
+struct ChildRun {
+    parent_tool_call_id: Option<String>,
+    /// The child reported its own execution terminal, so it accepts no new approval.
+    ended: bool,
+    /// The parent-stream completion was already published, so it is never reported twice.
+    completed: bool,
+}
+
+/// Child sessions and their launching tool calls for one turn.
+#[derive(Default)]
+struct SubagentTracker {
+    launches: VecDeque<PendingLaunch>,
+    children: HashMap<String, ChildRun>,
+}
+
+/// What a newly registered child run reports to the parent stream.
+struct StartedChild {
+    subagent_id: String,
+    parent_tool_call_id: Option<String>,
+    title: String,
+    prompt: String,
+}
+
+/// A child run that reached its terminal state in the parent stream.
+struct FinishedChild {
+    subagent_id: String,
+    status: SubagentStatus,
+    result_preview: Option<String>,
+    error_code: Option<String>,
+}
+
+impl SubagentTracker {
+    /// Remembers a parent task tool call until its child session is announced.
+    fn record_launch(&mut self, launch: PendingLaunch) {
+        self.launches.push_back(launch);
+    }
+
+    /// Registers a child session and pairs it with the oldest unmatched launch.
+    fn start_child(&mut self, session_id: &str, title: &str) -> StartedChild {
+        let launch = self.launches.pop_front();
+        let title = if title.is_empty() {
+            launch
+                .as_ref()
+                .map(|launch| launch.title.clone())
+                .unwrap_or_default()
+        } else {
+            title.to_owned()
+        };
+        let prompt = launch
+            .as_ref()
+            .map(|launch| launch.prompt.clone())
+            .unwrap_or_default();
+        let parent_tool_call_id = launch.map(|launch| launch.tool_call_id);
+        self.children.insert(
+            session_id.to_owned(),
+            ChildRun {
+                parent_tool_call_id: parent_tool_call_id.clone(),
+                ended: false,
+                completed: false,
+            },
+        );
+        StartedChild {
+            subagent_id: session_id.to_owned(),
+            parent_tool_call_id,
+            title,
+            prompt,
+        }
+    }
+
+    fn is_child(&self, session_id: &str) -> bool {
+        self.children.contains_key(session_id)
+    }
+
+    /// Whether a child session may still raise a new approval.
+    fn accepts_approval(&self, session_id: &str) -> bool {
+        self.children
+            .get(session_id)
+            .is_some_and(|run| !run.ended && !run.completed)
+    }
+
+    /// Whether child items may still be published for a session.
+    fn accepts_items(&self, session_id: &str) -> bool {
+        self.children
+            .get(session_id)
+            .is_some_and(|run| !run.completed)
+    }
+
+    fn mark_ended(&mut self, session_id: &str) {
+        if let Some(run) = self.children.get_mut(session_id) {
+            run.ended = true;
+        }
+    }
+
+    /// Completes one child exactly once.
+    fn finish(
+        &mut self,
+        session_id: &str,
+        status: SubagentStatus,
+        result_preview: Option<String>,
+        error_code: Option<String>,
+    ) -> Option<FinishedChild> {
+        let run = self.children.get_mut(session_id)?;
+        if run.completed {
+            return None;
+        }
+        run.completed = true;
+        run.ended = true;
+        Some(FinishedChild {
+            subagent_id: session_id.to_owned(),
+            status,
+            result_preview,
+            error_code,
+        })
+    }
+
+    /// Completes the child launched by one parent task tool call, when it is still open.
+    fn finish_for_tool(
+        &mut self,
+        tool_call_id: &str,
+        failed: bool,
+        result_preview: Option<String>,
+    ) -> Option<FinishedChild> {
+        let session_id = self
+            .children
+            .iter()
+            .find(|(_, run)| {
+                run.parent_tool_call_id.as_deref() == Some(tool_call_id) && !run.completed
+            })
+            .map(|(session_id, _)| session_id.clone())?;
+        let status = if failed {
+            SubagentStatus::Failed
+        } else {
+            SubagentStatus::Completed
+        };
+        self.finish(&session_id, status, result_preview, None)
+    }
+
+    /// Completes every still-open child with one terminal status.
+    fn finish_open(&mut self, status: SubagentStatus) -> Vec<FinishedChild> {
+        let ids: Vec<String> = self
+            .children
+            .iter()
+            .filter(|(_, run)| !run.completed)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|session_id| self.finish(&session_id, status, None, None))
+            .collect()
+    }
+}
+
 /// Per-turn state shared by the stream reader and the public adapter calls.
 struct TurnRuntime {
     endpoint: Arc<ServerEndpoint>,
@@ -91,6 +253,10 @@ struct TurnRuntime {
     last_usage: Mutex<Option<TurnUsage>>,
     /// Ordered field keys of each structured form observed for this turn, keyed by form id.
     form_fields: Mutex<HashMap<String, Vec<String>>>,
+    /// Child sessions and their launching tool calls.
+    subagents: Mutex<SubagentTracker>,
+    /// Provider session that owns each pending approval, keyed by request id.
+    approval_sessions: Mutex<HashMap<String, String>>,
     /// Handle that stops the stream reader once the turn is cancelled.
     abort: Mutex<Option<AbortHandle>>,
 }
@@ -140,6 +306,40 @@ impl TurnRuntime {
             .get(form_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Runs one action against the turn's child-session bookkeeping.
+    fn subagents<T>(&self, action: impl FnOnce(&mut SubagentTracker) -> T) -> T {
+        let mut tracker = self
+            .subagents
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        action(&mut tracker)
+    }
+
+    /// Binds a raised approval to the provider session that owns it.
+    fn record_approval_session(&self, request_id: &str, session: &str) {
+        self.approval_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(request_id.to_owned(), session.to_owned());
+    }
+
+    /// Returns the provider session bound to one raised approval, without consuming it.
+    fn approval_session(&self, request_id: &str) -> Option<String> {
+        self.approval_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(request_id)
+            .cloned()
+    }
+
+    /// Consumes the provider session bound to one raised approval.
+    fn take_approval_session(&self, request_id: &str) -> Option<String> {
+        self.approval_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id)
     }
 }
 
@@ -606,7 +806,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             supports_plan_mode: false,
             supports_session_resume: true,
             supports_session_fork: true,
-            ..ProviderCapabilities::default()
+            supports_subagent_events: true,
+            supports_subagent_steer: true,
+            supports_subagent_cancel: true,
+            supports_child_approval: true,
         }
     }
 
@@ -724,6 +927,8 @@ impl ProviderAdapter for OpenCodeAdapter {
             streamed_text: Mutex::new(String::new()),
             last_usage: Mutex::new(None),
             form_fields: Mutex::new(HashMap::new()),
+            subagents: Mutex::new(SubagentTracker::default()),
+            approval_sessions: Mutex::new(HashMap::new()),
             abort: Mutex::new(None),
         });
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
@@ -803,10 +1008,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             .turns
             .get(&handle.turn_id)
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
-        let Some(session) = session_for(&runtime, handle) else {
-            return Err(AdapterError::Internal(
-                "approval reply needs a provider session".to_owned(),
-            ));
+        let Some(session) = runtime.approval_session(request_id) else {
+            return Err(AdapterError::Protocol(format!(
+                "no pending approval {request_id}"
+            )));
         };
         let path = format!("/api/session/{session}/permission/{request_id}/reply");
         let replied = self
@@ -822,6 +1027,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         // before the error propagates and the watchdog can fail the turn instead of it waiting.
         runtime.monitor.resume();
         replied?;
+        runtime.take_approval_session(request_id);
         Ok(())
     }
 
@@ -959,6 +1165,8 @@ impl TurnReader {
 /// Every decoded frame proves the stream is alive, so the activity monitor is touched before the
 /// payload is classified. A `session.usage.updated` frame only refreshes the running accounting and
 /// is not published, while a completion without its own accounting reuses the newest tokens seen.
+/// A child session's frames are projected onto the parent stream as subagent events and never reach
+/// the parent's own text, reasoning or tool stream.
 async fn ingest(
     runtime: &TurnRuntime,
     session_id: &str,
@@ -973,6 +1181,46 @@ async fn ingest(
         runtime.record_usage(&Some(usage));
         return false;
     }
+    if let Some(child) = protocol::child_session(&frame, session_id) {
+        // A replayed announcement must not register the same child twice.
+        if runtime.subagents(|tracker| tracker.is_child(&child.session_id)) {
+            return false;
+        }
+        let started =
+            runtime.subagents(|tracker| tracker.start_child(&child.session_id, &child.title));
+        let _ = tx
+            .send(NormalizedAgentEvent::SubagentStarted {
+                subagent_id: started.subagent_id,
+                parent_tool_call_id: started.parent_tool_call_id,
+                title: started.title,
+                prompt: started.prompt,
+                capabilities: subagent_capabilities(),
+            })
+            .await;
+        return false;
+    }
+    if let Some(frame_session) = protocol::frame_session(&frame)
+        && frame_session != session_id
+        && runtime.subagents(|tracker| tracker.is_child(frame_session))
+    {
+        return ingest_child(runtime, frame_session, &frame, tx).await;
+    }
+    if let Some(launch) = protocol::task_launch(&frame) {
+        runtime.subagents(|tracker| {
+            tracker.record_launch(PendingLaunch {
+                tool_call_id: launch.tool_call_id,
+                title: launch.title,
+                prompt: launch.prompt,
+            });
+        });
+    }
+    if let Some(result) = protocol::task_result(&frame, session_id)
+        && let Some(finished) = runtime.subagents(|tracker| {
+            tracker.finish_for_tool(&result.tool_call_id, result.failed, result.result_preview)
+        })
+    {
+        publish_finished(tx, finished).await;
+    }
     let Some(mut event) = protocol::translate(&frame, session_id) else {
         return false;
     };
@@ -983,6 +1231,9 @@ async fn ingest(
     } = &event
     {
         runtime.record_form(request_id, protocol::form_field_keys(&request.payload));
+    }
+    if let NormalizedAgentEvent::ApprovalRequested { request_id, .. } = &event {
+        runtime.record_approval_session(request_id, session_id);
     }
     match &event {
         NormalizedAgentEvent::ToolStarted { .. } => {
@@ -1013,10 +1264,12 @@ async fn ingest(
             false
         }
         NormalizedAgentEvent::TurnCompleted { .. } => {
+            finish_open_children(runtime, SubagentStatus::Completed, tx).await;
             runtime.monitor.finish();
             true
         }
         NormalizedAgentEvent::TurnFailed { .. } | NormalizedAgentEvent::AuthRequired { .. } => {
+            finish_open_children(runtime, SubagentStatus::Failed, tx).await;
             runtime.monitor.finish();
             true
         }
@@ -1024,6 +1277,99 @@ async fn ingest(
     };
     let _ = tx.send(event).await;
     terminal
+}
+
+/// Projects one frame of a known child session onto the parent stream.
+async fn ingest_child(
+    runtime: &TurnRuntime,
+    child_session: &str,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) -> bool {
+    if let Some(item) = protocol::child_item(frame, child_session) {
+        if runtime.subagents(|tracker| tracker.accepts_items(child_session)) {
+            runtime.monitor.set_stage(match item.kind {
+                SubagentItemKind::Reasoning => ActivityStage::Reasoning,
+                SubagentItemKind::Tool => ActivityStage::ToolRunning,
+                SubagentItemKind::Message | SubagentItemKind::Unknown => ActivityStage::Streaming,
+            });
+            let _ = tx
+                .send(NormalizedAgentEvent::SubagentItem {
+                    subagent_id: child_session.to_owned(),
+                    kind: item.kind,
+                    text: item.text,
+                    blob_sha256: None,
+                })
+                .await;
+        }
+        return false;
+    }
+    if let Some((request_id, request)) = protocol::child_permission(frame, child_session) {
+        if runtime.subagents(|tracker| tracker.accepts_approval(child_session)) {
+            runtime.record_approval_session(&request_id, child_session);
+            runtime.monitor.pause();
+            let _ = tx
+                .send(NormalizedAgentEvent::ChildApprovalRequested {
+                    subagent_id: child_session.to_owned(),
+                    request_id,
+                    kind: ApprovalKind::ToolApproval,
+                    request,
+                })
+                .await;
+        }
+        return false;
+    }
+    if let Some(terminal) = protocol::child_terminal(frame, child_session) {
+        runtime.subagents(|tracker| tracker.mark_ended(child_session));
+        if terminal.status != SubagentStatus::Completed
+            && let Some(finished) = runtime.subagents(|tracker| {
+                tracker.finish(
+                    child_session,
+                    terminal.status,
+                    terminal.result_preview,
+                    terminal.error_code,
+                )
+            })
+        {
+            publish_finished(tx, finished).await;
+        }
+    }
+    false
+}
+
+/// Completes every open child run with one terminal status.
+async fn finish_open_children(
+    runtime: &TurnRuntime,
+    status: SubagentStatus,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    let finished = runtime.subagents(|tracker| tracker.finish_open(status));
+    for child in finished {
+        publish_finished(tx, child).await;
+    }
+}
+
+/// Publishes one child run's terminal event.
+async fn publish_finished(tx: &mpsc::Sender<NormalizedAgentEvent>, finished: FinishedChild) {
+    let _ = tx
+        .send(NormalizedAgentEvent::SubagentCompleted {
+            subagent_id: finished.subagent_id,
+            status: finished.status,
+            result_preview: finished.result_preview,
+            error_code: finished.error_code,
+        })
+        .await;
+}
+
+/// Capability bits a native OpenCode child session supports.
+fn subagent_capabilities() -> SubagentCapabilities {
+    SubagentCapabilities {
+        native_child_events: true,
+        steer: true,
+        cancel: true,
+        child_approval: true,
+        session_fork: false,
+    }
 }
 
 /// Fails a turn whose stream stayed silent past the current stage's budget.

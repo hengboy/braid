@@ -83,12 +83,71 @@ export interface ToolCompletedEvent {
   metadata?: Record<string, unknown>;
 }
 
+/** Interaction capabilities a native child run reports to the host. */
+export interface SubagentCapabilities {
+  native_child_events?: boolean;
+  steer?: boolean;
+  cancel?: boolean;
+  child_approval?: boolean;
+  session_fork?: boolean;
+}
+
+/** A provider-native child run launched by a parent tool call. */
+export interface SubagentStartedEvent {
+  type: "subagent.started";
+  turn_id: string;
+  subagent_id: string;
+  /** Identifier of the parent tool call that launched the child. */
+  parent_tool_use_id: string;
+  title: string;
+  prompt: string;
+  capabilities?: SubagentCapabilities;
+}
+
+/** A newer short progress line of one child run. */
+export interface SubagentProgressEvent {
+  type: "subagent.progress";
+  turn_id: string;
+  subagent_id: string;
+  progress: string;
+}
+
+/** One bounded evidence item streamed by a child run. */
+export interface SubagentDeltaEvent {
+  type: "subagent.delta";
+  turn_id: string;
+  subagent_id: string;
+  kind: "reasoning" | "message" | "tool";
+  text: string;
+  /** Present for a tool item: the child tool call it describes. */
+  tool_call_id?: string;
+  /** Present for a tool item: the tool name. */
+  name?: string;
+  /** Present for a completed child tool item. */
+  status?: "completed" | "failed" | "cancelled";
+  output_preview?: string;
+}
+
+/** A child run that reached its terminal state. */
+export interface SubagentCompletedEvent {
+  type: "subagent.completed";
+  turn_id: string;
+  subagent_id: string;
+  status: "completed" | "failed" | "cancelled";
+  result_preview?: string;
+  error_code?: string;
+}
+
 /** Every event a turn can stream back to the host. */
 export type TurnEvent =
   | TextDeltaEvent
   | ReasoningDeltaEvent
   | ToolStartedEvent
   | ToolCompletedEvent
+  | SubagentStartedEvent
+  | SubagentProgressEvent
+  | SubagentDeltaEvent
+  | SubagentCompletedEvent
   | TurnCompletedEvent
   | TurnFailedEvent
   | TurnCancelledEvent

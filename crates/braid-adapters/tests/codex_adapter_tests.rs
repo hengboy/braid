@@ -15,7 +15,8 @@ use braid_core::ports::{
     TurnContext, TurnHandle,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
+    SubagentItemKind, SubagentStatus, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
 use serde_json::Value;
@@ -1556,4 +1557,268 @@ rl.on("line", (line) => {
         })
         .collect();
     assert!(completed.len() >= 8, "all tool completions must be emitted");
+}
+
+// REQ-016 / AC-022: a `collabToolCall` item on the parent thread launches a child thread, and the
+// child thread's own recorded item notifications map to the parent-stream subagent run instead of
+// the parent turn's text, reasoning or tool stream.
+const CHILD_COLLAB_SCRIPT: &str = r#"
+import { createInterface } from "node:readline";
+
+const THREAD = "thread-parent";
+const CHILD = "thread-child";
+
+function send(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+function reply(id, result) {
+  send({ jsonrpc: "2.0", id, result });
+}
+function notify(method, params) {
+  send({ jsonrpc: "2.0", method, params });
+}
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("line", (line) => {
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (frame.method === "initialize") {
+    reply(frame.id, { userAgent: "fake-codex-child" });
+    return;
+  }
+  if (frame.method === "thread/start" || frame.method === "thread/resume") {
+    reply(frame.id, { thread: { id: THREAD, sessionId: THREAD } });
+    return;
+  }
+  if (frame.method !== "turn/start") {
+    if (frame.id !== undefined) reply(frame.id, {});
+    return;
+  }
+  notify("turn/started", { threadId: THREAD });
+  notify("item/started", {
+    threadId: THREAD,
+    item: {
+      id: "call-collab",
+      type: "collabToolCall",
+      tool: "spawn_agent",
+      status: "inProgress",
+      prompt: "Inspect the adapter tests",
+      newThreadId: CHILD,
+      receiverThreadIds: [CHILD],
+    },
+  });
+  notify("item/reasoning/textDelta", {
+    threadId: CHILD,
+    itemId: "child-reason",
+    delta: "child reasoning",
+  });
+  notify("item/agentMessage/delta", {
+    threadId: CHILD,
+    itemId: "child-msg",
+    delta: "child answer",
+  });
+  notify("item/started", {
+    threadId: CHILD,
+    item: {
+      id: "child-tool-1",
+      type: "commandExecution",
+      command: "ls",
+      status: "inProgress",
+    },
+  });
+  notify("item/completed", {
+    threadId: CHILD,
+    item: {
+      id: "child-tool-1",
+      type: "commandExecution",
+      command: "ls",
+      status: "completed",
+      aggregatedOutput: "listed",
+    },
+  });
+  notify("item/completed", {
+    threadId: CHILD,
+    item: { id: "child-msg", type: "agentMessage", text: "child answer" },
+  });
+  notify("turn/completed", { threadId: CHILD });
+  notify("item/completed", {
+    threadId: THREAD,
+    item: {
+      id: "call-collab",
+      type: "collabToolCall",
+      tool: "spawn_agent",
+      status: "completed",
+      newThreadId: CHILD,
+      receiverThreadIds: [CHILD],
+    },
+  });
+  notify("turn/completed", {
+    threadId: THREAD,
+    usage: { inputTokens: 1, outputTokens: 2 },
+  });
+  lines.close();
+});
+"#;
+
+fn child_collab_adapter(dir: &Path) -> CodexAdapter {
+    let script = dir.join("child-collab-app-server.mjs");
+    std::fs::write(&script, CHILD_COLLAB_SCRIPT).expect("child collab script should be written");
+    CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
+}
+
+#[tokio::test]
+async fn ac022_collab_child_thread_frames_stream_subagent_items_and_completion() {
+    let dir = temp_dir("collab-child");
+    let adapter = child_collab_adapter(&dir);
+    let (_, mut rx) = start(&adapter, &dir, None).await;
+
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = timeout(remaining, rx.recv())
+            .await
+            .expect("the parent turn reaches its terminal event")
+            .expect("the event channel stays open");
+        let terminal = matches!(
+            event,
+            NormalizedAgentEvent::TurnCompleted { .. }
+                | NormalizedAgentEvent::TurnFailed { .. }
+                | NormalizedAgentEvent::AuthRequired { .. }
+        );
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                title,
+                prompt,
+                capabilities,
+            } => Some((
+                subagent_id.clone(),
+                parent_tool_call_id.clone(),
+                title.clone(),
+                prompt.clone(),
+                capabilities.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started.len(),
+        1,
+        "the collab item starts exactly one child run: {events:?}"
+    );
+    let (subagent_id, parent_tool_call_id, title, prompt, capabilities) = started[0].clone();
+    assert_eq!(
+        parent_tool_call_id.as_deref(),
+        Some("call-collab"),
+        "the child run is tied to the launching collab tool call"
+    );
+    assert!(
+        title.contains("Inspect the adapter tests") || title.contains("spawn_agent"),
+        "the child run keeps a provider title: {title}"
+    );
+    assert!(
+        prompt.contains("Inspect the adapter tests"),
+        "the child run keeps the launch prompt: {prompt}"
+    );
+    assert!(
+        capabilities.native_child_events,
+        "child-thread item notifications are native child events"
+    );
+
+    let items: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentItem {
+                subagent_id: id,
+                kind,
+                text,
+                ..
+            } if *id == subagent_id => Some((*kind, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        &items[..2],
+        &[
+            (SubagentItemKind::Reasoning, "child reasoning".to_owned()),
+            (SubagentItemKind::Message, "child answer".to_owned()),
+        ],
+        "child reasoning and text arrive in provider order: {events:?}"
+    );
+    assert_eq!(items.len(), 3, "one child tool item is emitted: {items:?}");
+    assert_eq!(items[2].0, SubagentItemKind::Tool);
+    assert!(
+        items[2].1.contains("commandExecution") || items[2].1.contains("ls"),
+        "the child tool item keeps its tool evidence: {items:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } if text == "child answer"
+        )),
+        "child text must not leak into the parent answer: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolStarted { tool_call_id, .. } if tool_call_id == "child-tool-1"
+        )),
+        "a child tool must not appear as a parent tool call: {events:?}"
+    );
+
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id: id,
+                status,
+                ..
+            } if *id == subagent_id => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        vec![SubagentStatus::Completed],
+        "the child thread's turn/completed ends the run exactly once: {events:?}"
+    );
+}
+
+#[test]
+fn ac023_codex_capabilities_report_child_events_and_existing_session_fork() {
+    let capabilities = CodexAdapter::with_command("node", Vec::new()).capabilities();
+    assert!(
+        capabilities.supports_subagent_events,
+        "collab child-thread notifications are native child events"
+    );
+    assert!(
+        !capabilities.supports_subagent_steer,
+        "app-server exposes no per-child steering method"
+    );
+    assert!(
+        !capabilities.supports_subagent_cancel,
+        "app-server exposes no per-child cancellation method"
+    );
+    assert!(
+        !capabilities.supports_child_approval,
+        "a child approval carries no parent tool link"
+    );
+    assert!(
+        capabilities.supports_session_fork,
+        "the adapter implements thread/fork"
+    );
 }

@@ -866,3 +866,55 @@ rl.on("line", (line) => {
         );
     }
 }
+
+// REQ-016 / AC-022 / AC-023: generic ACP reports no native child capability and a normal
+// `session/update` stream never fabricates a subagent run, item or control.
+#[tokio::test]
+async fn ac023_acp_is_read_only_for_subagents_and_never_fabricates_child_items() {
+    let capabilities = adapter().capabilities();
+    assert!(
+        !capabilities.supports_subagent_events,
+        "ACP v1 carries no child-thread stream"
+    );
+    assert!(!capabilities.supports_subagent_steer);
+    assert!(!capabilities.supports_subagent_cancel);
+    assert!(!capabilities.supports_child_approval);
+    assert!(!capabilities.supports_session_fork);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("subagent.log");
+    let (handle, events) = turn_with(&adapter(), ctx(dir.path(), &log), Some(approved())).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } if text == "hello from acp"
+        )),
+        "the ACP turn still streams its own text: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::SubagentStarted { .. }
+                | NormalizedAgentEvent::SubagentProgress { .. }
+                | NormalizedAgentEvent::SubagentItem { .. }
+                | NormalizedAgentEvent::SubagentCompleted { .. }
+                | NormalizedAgentEvent::ChildApprovalRequested { .. }
+        )),
+        "a provider without native child events must not fabricate a child run: {events:?}"
+    );
+    let refused = handle;
+    let steer = adapter()
+        .steer_turn(
+            &refused,
+            braid_core::ports::SteerInput {
+                text: "steer the child".to_owned(),
+                attachments: Vec::new(),
+                resolved_attachments: Vec::new(),
+            },
+        )
+        .await;
+    assert!(
+        steer.is_err(),
+        "an unsupported steer is refused instead of silently accepted: {steer:?}"
+    );
+}

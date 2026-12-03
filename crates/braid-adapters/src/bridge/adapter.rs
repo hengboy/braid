@@ -20,8 +20,8 @@ use braid_core::ports::{
     TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ToolCallMetadata,
-    ToolCallStatus,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, SubagentCapabilities,
+    SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -327,6 +327,47 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
                 .cloned()
                 .and_then(|value| serde_json::from_value::<ToolCallMetadata>(value).ok()),
         },
+        "subagent.started" => NormalizedAgentEvent::SubagentStarted {
+            subagent_id: string_field(&params, frame, "subagent_id")
+                .unwrap_or_default()
+                .to_owned(),
+            parent_tool_call_id: string_field(&params, frame, "parent_tool_use_id")
+                .map(str::to_owned),
+            title: string_field(&params, frame, "title")
+                .unwrap_or_default()
+                .to_owned(),
+            prompt: string_field(&params, frame, "prompt")
+                .unwrap_or_default()
+                .to_owned(),
+            capabilities: subagent_capabilities(params.get("capabilities")),
+        },
+        "subagent.progress" => NormalizedAgentEvent::SubagentProgress {
+            subagent_id: string_field(&params, frame, "subagent_id")
+                .unwrap_or_default()
+                .to_owned(),
+            progress: string_field(&params, frame, "progress")
+                .or_else(|| string_field(&params, frame, "text"))
+                .unwrap_or_default()
+                .to_owned(),
+        },
+        "subagent.delta" => NormalizedAgentEvent::SubagentItem {
+            subagent_id: string_field(&params, frame, "subagent_id")
+                .unwrap_or_default()
+                .to_owned(),
+            kind: subagent_item_kind(string_field(&params, frame, "kind")),
+            text: string_field(&params, frame, "text")
+                .unwrap_or_default()
+                .to_owned(),
+            blob_sha256: None,
+        },
+        "subagent.completed" => NormalizedAgentEvent::SubagentCompleted {
+            subagent_id: string_field(&params, frame, "subagent_id")
+                .unwrap_or_default()
+                .to_owned(),
+            status: subagent_status(string_field(&params, frame, "status")),
+            result_preview: string_field(&params, frame, "result_preview").map(str::to_owned),
+            error_code: string_field(&params, frame, "error_code").map(str::to_owned),
+        },
         "permission.requested" => {
             let input = params
                 .get("input")
@@ -407,6 +448,57 @@ fn tool_status(status: Option<&str>) -> ToolCallStatus {
     }
 }
 
+/// Maps one sidecar child-item kind into the shared item vocabulary.
+fn subagent_item_kind(kind: Option<&str>) -> SubagentItemKind {
+    match kind {
+        Some("reasoning") => SubagentItemKind::Reasoning,
+        Some("tool") => SubagentItemKind::Tool,
+        Some("message") => SubagentItemKind::Message,
+        _ => SubagentItemKind::Unknown,
+    }
+}
+
+/// Maps one sidecar child-run status into the shared run vocabulary.
+fn subagent_status(status: Option<&str>) -> SubagentStatus {
+    match status {
+        Some("running") => SubagentStatus::Running,
+        Some("failed") => SubagentStatus::Failed,
+        Some("cancelled" | "canceled") => SubagentStatus::Cancelled,
+        _ => SubagentStatus::Completed,
+    }
+}
+
+/// Reads the child interaction capabilities the sidecar reports.
+fn subagent_capabilities(value: Option<&Value>) -> SubagentCapabilities {
+    let Some(value) = value.and_then(Value::as_object) else {
+        // A started notification proves child events are streaming even when the sidecar omits
+        // the capability object.
+        return SubagentCapabilities {
+            native_child_events: true,
+            ..SubagentCapabilities::default()
+        };
+    };
+    SubagentCapabilities {
+        native_child_events: value
+            .get("native_child_events")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        steer: value.get("steer").and_then(Value::as_bool).unwrap_or(false),
+        cancel: value
+            .get("cancel")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        child_approval: value
+            .get("child_approval")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        session_fork: value
+            .get("session_fork")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
 /// Fails a turn whose sidecar stream stayed silent past the current stage's budget.
 ///
 /// The shared process is never terminated: the failed turn is forgotten, a `turn.cancel` is queued
@@ -471,6 +563,7 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
         ProviderCapabilities {
             supports_active_approval: true,
             supports_queued_messages: true,
+            supports_subagent_events: true,
             ..ProviderCapabilities::default()
         }
     }
