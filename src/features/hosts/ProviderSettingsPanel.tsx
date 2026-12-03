@@ -26,6 +26,8 @@ export type ProviderSettingsPanelProps = {
   providerError?: string | null;
   runningProviderId?: string | null;
   onStart?: (check: ProviderUpdateCheck) => Promise<unknown> | unknown;
+  /** Re-runs the host-wide provider update check on demand. */
+  onCheck?: () => Promise<unknown> | unknown;
 };
 
 function fallbackName(providerId: string): string {
@@ -93,6 +95,7 @@ export function ProviderSettingsPanel({
   providerError = null,
   runningProviderId = null,
   onStart,
+  onCheck,
 }: ProviderSettingsPanelProps) {
   const [confirming, setConfirming] = useState<Row | null>(null);
 
@@ -137,9 +140,19 @@ export function ProviderSettingsPanel({
 
   return (
     <section className="flex flex-col gap-2">
-      <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-        Providers
-      </h3>
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+          Providers
+        </h3>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={checking || onCheck === undefined}
+          onClick={() => void onCheck?.()}
+        >
+          Check for provider updates
+        </Button>
+      </div>
       {checking ? (
         <p className="text-xs text-muted-foreground">Checking providers…</p>
       ) : null}

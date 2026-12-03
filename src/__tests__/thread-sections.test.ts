@@ -170,15 +170,23 @@ describe("thread section classification", () => {
     ).toBe("settled");
   });
 
-  it("groups folder-mode active threads by project and places No Project last", () => {
+  it("lists each project's pinned, active and working rows newest-first in folder mode", () => {
     const result = buildInboxSections(
       [
-        row("beta", { project_id: "proj-b" }),
+        row("beta-active", { project_id: "proj-b", updated_at: 60 }),
         row("alpha", { project_id: "proj-a", updated_at: 90 }),
         row("newer-alpha", { project_id: "proj-a", updated_at: 200 }),
-        row("scratch", { project_id: "no-project" }),
-        row("working", { project_id: "proj-a", status: "working" }),
-        row("pinned", { project_id: "proj-b", pinned_at: 50 }),
+        row("scratch", { project_id: "no-project", updated_at: 40 }),
+        row("working", {
+          project_id: "proj-a",
+          status: "working",
+          updated_at: 50,
+        }),
+        row("pinned", {
+          project_id: "proj-b",
+          pinned_at: 50,
+          updated_at: 100,
+        }),
       ],
       { ...FOLDERS, projectNames: { "proj-a": "Alpha", "proj-b": "Beta" } },
     );
@@ -199,8 +207,18 @@ describe("thread section classification", () => {
       "Beta",
       "No Project",
     ]);
-    expect(ids(result.folders[0]!.threads)).toEqual(["newer-alpha", "alpha"]);
-    expect(ids(result.folders[1]!.threads)).toEqual(["pinned"]);
+
+    const alpha = result.folders[0]!;
+    expect(ids(alpha.threads)).toEqual(["newer-alpha", "alpha", "working"]);
+    expect(alpha.count).toBe(alpha.threads.length);
+    expect(alpha.statusDot).toBe("accent");
+
+    const beta = result.folders[1]!;
+    expect(ids(beta.threads)).toEqual(["pinned", "beta-active"]);
+    expect(beta.count).toBe(beta.threads.length);
+    expect(beta.statusDot).toBe("none");
+
+    expect(ids(result.folders[2]!.threads)).toEqual(["scratch"]);
     expect(result.folders[2]!.statusDot).toBe("none");
   });
 

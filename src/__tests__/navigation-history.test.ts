@@ -8,6 +8,7 @@ import {
   type NavigationHistory,
   navigationAvailability,
   recordSelection,
+  type ThreadSelection,
 } from "../app/navigation-history";
 
 /**
@@ -31,9 +32,16 @@ const threadEntry = (
 function select(
   state: NavigationHistory,
   threadId: string,
-  overrides: Partial<{ hostId: string; projectId: string }> = {},
+  identity: { hostId: string; projectId: string } = {
+    hostId: "host-a",
+    projectId: "proj-1",
+  },
 ): NavigationHistory {
-  return recordSelection(state, { threadId, ...overrides });
+  return recordSelection(state, {
+    threadId,
+    hostId: identity.hostId,
+    projectId: identity.projectId,
+  });
 }
 
 function threadIds(state: NavigationHistory): string[] {
@@ -69,6 +77,21 @@ describe("navigation history", () => {
       canForward: false,
       current: threadEntry("t1", { hostId: "host-b", projectId: "proj-2" }),
     });
+  });
+
+  it("rejects a thread selection that omits its host or project identity", () => {
+    const state = emptyNavigationHistory();
+    expect(() =>
+      recordSelection(state, {
+        threadId: "t1",
+      } as unknown as ThreadSelection),
+    ).toThrow();
+    expect(() =>
+      recordSelection(state, {
+        threadId: "t2",
+        hostId: "host-a",
+      } as unknown as ThreadSelection),
+    ).toThrow();
   });
 
   it("keeps only the newest fifty selections", () => {

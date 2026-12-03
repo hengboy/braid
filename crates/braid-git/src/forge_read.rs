@@ -7,14 +7,15 @@
 //! rather than a failed page.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_core::ports::{ForgeReadPort, ForgeReadRequest, PortError};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{IssueSummary, PullRequestState, PullRequestSummary};
 use serde_json::Value;
+use tokio::process::Command;
 
 use crate::args;
 use crate::git_text;
@@ -59,7 +60,8 @@ impl ForgeReadPort for GitForgeReadService {
         request: ForgeReadRequest,
     ) -> Result<Vec<PullRequestSummary>, PortError> {
         let gh = self.gh_executable.clone();
-        read(gh, request.repository_root, ForgeKind::PullRequests).await
+        let rows = read_json(gh, request.repository_root, ForgeKind::PullRequests).await?;
+        parse_pull_requests(&rows)
     }
 
     async fn issues(&self, request: ForgeReadRequest) -> Result<Vec<IssueSummary>, PortError> {
@@ -93,87 +95,68 @@ impl ForgeKind {
 
     fn fields(self) -> &'static str {
         match self {
-            Self::PullRequests => "number,title,state,headRefName,baseRefName,url",
+            Self::PullRequests => "number,title,state,isDraft,headRefName,baseRefName,url",
             Self::Issues => "number,title,labels,url",
         }
     }
 }
 
-/// Run one blocking forge read off the async worker.
-async fn read(
-    gh: PathBuf,
-    root: PathBuf,
-    kind: ForgeKind,
-) -> Result<Vec<PullRequestSummary>, PortError> {
-    let rows = read_json(gh, root, kind).await?;
-    parse_pull_requests(&rows)
-}
-
 async fn read_json(gh: PathBuf, root: PathBuf, kind: ForgeKind) -> Result<Vec<Value>, PortError> {
-    tokio::task::spawn_blocking(move || run_blocking(&gh, &root, kind))
+    let origin_root = root.clone();
+    tokio::task::spawn_blocking(move || ensure_github_origin(&origin_root, kind))
         .await
         .map_err(|error| {
             PortError::new(
                 ErrorCode::GitUnavailable,
                 format!("{} task failed: {error}", kind.context()),
             )
-        })?
+        })??;
+    run_command(&gh, &root, kind).await
 }
 
-/// Verify the origin, run `gh` under a bounded timeout and decode its document.
-fn run_blocking(gh: &Path, root: &Path, kind: ForgeKind) -> Result<Vec<Value>, PortError> {
-    ensure_github_origin(root, kind)?;
+/// Run `gh` under a bounded timeout and decode its document.
+///
+/// `wait_with_output` drains stdout and stderr concurrently while the child runs, so a document
+/// above the OS pipe buffer never blocks the child; the budget is enforced around that wait and
+/// the child is killed if it outlives the budget.
+async fn run_command(gh: &Path, root: &Path, kind: ForgeKind) -> Result<Vec<Value>, PortError> {
     let mut command = Command::new(gh);
-    let arguments = kind.arguments();
-    command.args(arguments);
-    let mut child = command
+    command
+        .args(kind.arguments())
+        .arg("--limit")
+        .arg(MAX_FORGE_ROWS.to_string())
         .arg("--json")
         .arg(kind.fields())
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            PortError::new(
-                ErrorCode::GitUnavailable,
-                format!("{} could not start gh: {error}", kind.context()),
-            )
-        })?;
-    let deadline = Instant::now() + GH_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(PortError::new(
-                    ErrorCode::GitUnavailable,
-                    format!(
-                        "{} timed out after {} seconds",
-                        kind.context(),
-                        GH_TIMEOUT.as_secs()
-                    ),
-                ));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                return Err(PortError::new(
-                    ErrorCode::GitUnavailable,
-                    format!("{} failed while waiting for gh: {error}", kind.context()),
-                ));
-            }
-        }
-    }
-    let output = child.wait_with_output().map_err(|error| {
+        .kill_on_drop(true);
+    let child = command.spawn().map_err(|error| {
         PortError::new(
             ErrorCode::GitUnavailable,
-            format!("{} could not read gh output: {error}", kind.context()),
+            format!("{} could not start gh: {error}", kind.context()),
         )
     })?;
+    let output = match tokio::time::timeout(GH_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return Err(PortError::new(
+                ErrorCode::GitUnavailable,
+                format!("{} could not read gh output: {error}", kind.context()),
+            ));
+        }
+        Err(_) => {
+            return Err(PortError::new(
+                ErrorCode::GitUnavailable,
+                format!(
+                    "{} timed out after {} seconds",
+                    kind.context(),
+                    GH_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -221,15 +204,25 @@ fn parse_pull_requests(values: &[Value]) -> Result<Vec<PullRequestSummary>, Port
     values
         .iter()
         .map(|value| {
+            let state = wire_state(
+                value
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            );
+            // GitHub reports a draft as an OPEN pull request with `isDraft` set; the wire keeps a
+            // distinct draft state so the page can distinguish it.
+            let state = if state == PullRequestState::Open
+                && value.get("isDraft").and_then(Value::as_bool) == Some(true)
+            {
+                PullRequestState::Draft
+            } else {
+                state
+            };
             Ok(PullRequestSummary {
                 number: required_i64(value, "number", "pull request")?,
                 title: required_str(value, "title", "pull request")?,
-                state: wire_state(
-                    value
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                ),
+                state,
                 head_branch: required_str(value, "headRefName", "pull request")?,
                 base_branch: required_str(value, "baseRefName", "pull request")?,
                 url: required_str(value, "url", "pull request")?,
@@ -246,12 +239,25 @@ fn parse_issues(values: &[Value]) -> Result<Vec<IssueSummary>, PortError> {
                 Some(Value::Array(items)) => items
                     .iter()
                     .map(|label| {
-                        label.as_str().map(str::to_owned).ok_or_else(|| {
-                            PortError::new(
+                        // `gh --json labels` serializes label objects; older documents and fakes
+                        // carry plain strings.
+                        match label {
+                            Value::String(name) => Ok(name.clone()),
+                            Value::Object(_) => label
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .ok_or_else(|| {
+                                    PortError::new(
+                                        ErrorCode::GitUnavailable,
+                                        "issue read returned a label without a name",
+                                    )
+                                }),
+                            _ => Err(PortError::new(
                                 ErrorCode::GitUnavailable,
-                                "issue read returned a non-string label",
-                            )
-                        })
+                                "issue read returned a malformed label",
+                            )),
+                        }
                     })
                     .collect::<Result<Vec<_>, _>>()?,
                 Some(_) => {

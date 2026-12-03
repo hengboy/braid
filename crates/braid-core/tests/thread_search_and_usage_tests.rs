@@ -182,6 +182,38 @@ async fn search_matches_trimmed_titles_user_text_and_assistant_text() {
 }
 
 #[tokio::test]
+async fn search_matches_user_message_text_but_not_its_json_field_names() {
+    let dir = TempDir::new().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    add_project(&storage, "p-1", "Alpha", false).await;
+    add_thread(&storage, "t-json", "p-1", "Unrelated title", 100, false).await;
+    add_turn(
+        &storage,
+        "turn-json",
+        "t-json",
+        1,
+        "hello",
+        TurnExtras::default(),
+        100,
+    )
+    .await;
+
+    assert!(
+        search(&storage, "attachments", &[], 50).await.is_empty(),
+        "the user_message_json field name must not match"
+    );
+    assert!(
+        search(&storage, "text", &[], 50).await.is_empty(),
+        "the user_message_json field name must not match"
+    );
+    assert_eq!(
+        thread_ids(&search(&storage, "hello", &[], 50).await),
+        vec!["t-json"],
+        "the stored user message text must still match"
+    );
+}
+
+#[tokio::test]
 async fn search_bounds_results_and_clamps_the_limit() {
     let dir = TempDir::new().expect("temp dir");
     let storage = open_storage(dir.path()).await;

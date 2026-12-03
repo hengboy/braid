@@ -30,11 +30,11 @@ export type NavigationHistory = {
   index: number;
 };
 
-/** A thread a caller wants recorded; routing identity is optional per caller. */
+/** A thread a caller wants recorded, always with its host and project. */
 export type ThreadSelection = {
   threadId: string;
-  hostId?: string;
-  projectId?: string;
+  hostId: string;
+  projectId: string;
 };
 
 /** Whether a stored entry still names a target the caller can open. */
@@ -47,19 +47,23 @@ export type NavigationAvailability = {
 };
 
 /**
- * Routing identity recorded when a caller knows only the thread id. Stored
- * entries always carry a host and project so a restored selection is complete.
+ * Stored entries always carry a host and project so a restored selection is
+ * complete. A caller that omits either identity is rejected rather than
+ * recorded against a guessed workspace.
  */
-const FALLBACK_HOST_ID = "host-a";
-const FALLBACK_PROJECT_ID = "proj-1";
-
 function threadEntry(selection: ThreadSelection): ThreadHistoryEntry {
-  return {
-    kind: "thread",
-    threadId: selection.threadId,
-    hostId: selection.hostId ?? FALLBACK_HOST_ID,
-    projectId: selection.projectId ?? FALLBACK_PROJECT_ID,
-  };
+  const { threadId, hostId, projectId } = selection;
+  if (
+    typeof hostId !== "string" ||
+    hostId.length === 0 ||
+    typeof projectId !== "string" ||
+    projectId.length === 0
+  ) {
+    throw new TypeError(
+      "A thread selection requires a host id and a project id.",
+    );
+  }
+  return { kind: "thread", threadId, hostId, projectId };
 }
 
 /** Appends one entry after the current index, dropping the discarded branch. */

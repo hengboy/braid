@@ -201,6 +201,30 @@ fn is_newer(candidate: &[u64], baseline: &[u64]) -> bool {
     false
 }
 
+/// Read the provider adapter's reported version after an update.
+async fn adapter_version(registry: &dyn ProviderRegistry, provider: &str) -> Option<Vec<u64>> {
+    let adapter = registry.get(provider)?;
+    let health = adapter.probe_health().await;
+    if health.status != ProviderHealthStatus::Ready {
+        return None;
+    }
+    health.detail.as_deref().and_then(parse_version)
+}
+
+/// Ask a compiled CLI for its installed version through the injected runner.
+///
+/// The probe is the read-only `--version` invocation; it never runs an update command.
+async fn probe_cli_version(runner: &dyn UpdateCommandRunner, program: &str) -> Option<String> {
+    let args = ["--version".to_owned()];
+    let outcome = runner.run(program, &args).await.ok()?;
+    if outcome.exit_code != 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&outcome.stdout);
+    let version = text.trim();
+    parse_version(version).map(|_| version.to_owned())
+}
+
 struct CachedLatest {
     fetched_at: Instant,
     raw: String,
@@ -335,10 +359,23 @@ impl ProviderMaintenanceService {
                 });
                 continue;
             }
-            let Some(installed_version) = installed.as_deref().and_then(parse_version) else {
+            let descriptor = descriptor.expect("checked above");
+            let mut installed_text = installed.clone();
+            let mut installed_version = installed.as_deref().and_then(parse_version);
+            // OpenCode's summary version is often the server URL or the CLI path rather than a
+            // version; the CLI itself is the authoritative installed version.
+            if installed_version.is_none()
+                && descriptor.provider_id == "opencode"
+                && let Some(probed) =
+                    probe_cli_version(self.runner.as_ref(), descriptor.program).await
+            {
+                installed_text = Some(probed.clone());
+                installed_version = parse_version(&probed);
+            }
+            let Some(installed_version) = installed_version else {
                 checks.push(ProviderUpdateCheck {
                     provider_id: summary.provider_id,
-                    installed_version: installed,
+                    installed_version: installed_text,
                     latest_version: None,
                     availability: UpdateAvailability::Unknown,
                     command: None,
@@ -350,7 +387,7 @@ impl ProviderMaintenanceService {
             let Some(latest_raw) = latest else {
                 checks.push(ProviderUpdateCheck {
                     provider_id: summary.provider_id,
-                    installed_version: installed,
+                    installed_version: installed_text,
                     latest_version: None,
                     availability: UpdateAvailability::Unknown,
                     command: None,
@@ -359,14 +396,13 @@ impl ProviderMaintenanceService {
                 continue;
             };
             let latest_version = parse_version(&latest_raw);
-            let descriptor = descriptor.expect("checked above");
             let available = latest_version
                 .as_deref()
                 .is_some_and(|latest| is_newer(latest, &installed_version));
             let command = descriptor.command();
             checks.push(ProviderUpdateCheck {
                 provider_id: summary.provider_id,
-                installed_version: installed,
+                installed_version: installed_text,
                 latest_version: Some(latest_raw),
                 availability: if available {
                     UpdateAvailability::Available
@@ -452,30 +488,19 @@ impl ProviderMaintenanceService {
             };
 
             let status = if exit_code == Some(0) {
-                // A registry refresh may still serve its throttled catalog, so the post-update
-                // verification probes the provider adapter itself.
-                let probe = match registry.get(&provider) {
-                    Some(adapter) => adapter.probe_health().await,
-                    None => {
-                        jobs.lock().unwrap_or_else(|e| e.into_inner()).update(
-                            &task_job_id,
-                            UpdateJob {
-                                job_id: task_job_id.clone(),
-                                provider_id: provider,
-                                status: UpdateJobStatus::Failed,
-                                output_tail,
-                                restart_advisory: None,
-                            },
-                        );
-                        running.store(false, Ordering::SeqCst);
-                        return;
+                // A registry refresh may still serve its throttled catalog. The adapter health
+                // probe keeps the existing verification rule, and OpenCode falls back to the CLI
+                // because its adapter detail is an attached URL or executable path, not a version.
+                let probe = if provider == "opencode" {
+                    match adapter_version(registry.as_ref(), &provider).await {
+                        Some(version) => Some(version),
+                        None => probe_cli_version(runner.as_ref(), &program)
+                            .await
+                            .and_then(|raw| parse_version(&raw)),
                     }
+                } else {
+                    adapter_version(registry.as_ref(), &provider).await
                 };
-                let probe = (probe.status == ProviderHealthStatus::Ready)
-                    .then_some(probe.detail)
-                    .flatten()
-                    .as_deref()
-                    .and_then(parse_version);
                 match parse_version(&expected_latest) {
                     None => UpdateJobStatus::Failed,
                     Some(latest) => match probe {

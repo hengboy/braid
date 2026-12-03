@@ -977,8 +977,20 @@ async function runPureBrowserProfile({
       .getByRole("button", { name: "Create project", exact: true })
       .click();
     await page
-      .getByRole("button", { name: "Browser Project", exact: true })
+      .getByRole("button", { name: "View options", exact: true })
+      .click();
+    await page
+      .getByRole("menuitemradio", { name: "Folders", exact: true })
+      .click();
+    await page
+      .getByRole("button", { name: "Browser Project folder", exact: true })
       .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await page
+      .getByRole("button", { name: "View options", exact: true })
+      .click();
+    await page
+      .getByRole("menuitemradio", { name: "Inbox", exact: true })
+      .click();
     const projects = await apiJson(page, "/api/projects");
     const list = Array.isArray(projects) ? projects : projects.projects;
     const created = list.find((project) => project.name === "Browser Project");
@@ -1260,9 +1272,10 @@ async function runPureBrowserProfile({
       .getByLabel(/directory path/i)
       .fill(composerProjectPath);
     await newProjectDialog.getByRole("button", { name: /create/i }).click();
-    await page
-      .locator('[data-project-id][aria-label="composer-project"]')
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await newProjectDialog.waitFor({
+      state: "hidden",
+      timeout: DEFAULT_TIMEOUT,
+    });
     await page.waitForFunction(
       () => {
         const trigger = document.querySelector('[aria-label="Project"]');
@@ -1271,6 +1284,7 @@ async function runPureBrowserProfile({
       undefined,
       { timeout: DEFAULT_TIMEOUT },
     );
+    await projectIdByName(page, "composer-project");
     await screenshot(page, screenshotDir, "p8-composer-new-project");
     console.log("PASS pure-browser-composer-new-project");
 
@@ -1294,14 +1308,15 @@ async function runPureBrowserProfile({
     await selectCodexModel(page);
     await submitViaForm(page, "hello no project");
     await waitForBodyText(page, "hello from fake");
-    const noProjectGroup = page.locator('section[aria-label="No Project"]');
-    await noProjectGroup.waitFor({
-      state: "visible",
-      timeout: DEFAULT_TIMEOUT,
-    });
+    // The flat Active inbox is where a No Project row reveals its project chip.
+    await setSidebarMode(page, "inbox");
+    const noProjectGroup = activeProjectCards(page, "No Project");
+    await noProjectGroup
+      .first()
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     check(
-      (await noProjectGroup.locator("[data-thread-card]").count()) >= 1,
-      "The No Project thread is not listed under the No Project group.",
+      (await noProjectGroup.count()) >= 1,
+      "The No Project thread is not listed in the flat Active inbox.",
     );
     check(
       (await page
@@ -1319,15 +1334,11 @@ async function runPureBrowserProfile({
     console.log("PASS pure-browser-no-project-session");
 
     // --------------------------------------- inbox arrangement, filter, search
-    // The sidebar switches between one merged inbox and project folders. The
-    // filter narrows both arrangements and can hide the hidden No Project
-    // space; the search box then replaces the grouped rows with keyboard-
-    // selectable title and message matches.
-    const noProjectSection = page.locator('section[aria-label="No Project"]');
-    await noProjectSection.waitFor({
-      state: "visible",
-      timeout: DEFAULT_TIMEOUT,
-    });
+    // The repaired default inbox is one flat Active list: every row names its
+    // project. The filter narrows that list and can hide the hidden No Project
+    // space; folder mode is where project rows exist. The search box then
+    // replaces the rows with keyboard-selectable title and message matches.
+    await setSidebarMode(page, "inbox");
     const sidebar = page.locator('aside[aria-label="Projects"]');
     await page
       .getByRole("button", { name: "Project filter", exact: true })
@@ -1337,23 +1348,45 @@ async function runPureBrowserProfile({
     await filterDialog
       .getByRole("option", { name: "Browser Project", exact: true })
       .click();
+    // Browser Project owns no thread yet, so the filtered inbox is empty and
+    // the Mobile Project and No Project rows must be gone.
     await page.waitForFunction(
-      () =>
-        document.querySelector(
-          '[data-project-id][aria-label="Mobile Project"]',
-        ) === null &&
-        document.querySelector('section[aria-label="No Project"]') === null,
+      () => {
+        const cards = Array.from(
+          document.querySelectorAll(
+            '[data-inbox-section="active"] [data-thread-card]',
+          ),
+        );
+        return !cards.some(
+          (card) =>
+            card.textContent?.includes("Mobile Project") ||
+            card.textContent?.includes("No Project"),
+        );
+      },
+      undefined,
       { timeout: DEFAULT_TIMEOUT },
+    );
+    check(
+      (await activeProjectCards(page, "Mobile Project").count()) === 0 &&
+        (await activeProjectCards(page, "No Project").count()) === 0,
+      "The project filter left another project's thread in the flat inbox.",
     );
     await filterDialog
       .getByRole("option", { name: "All projects", exact: true })
       .click();
     await page.waitForFunction(
-      () =>
-        document.querySelector(
-          '[data-project-id][aria-label="Mobile Project"]',
-        ) !== null &&
-        document.querySelector('section[aria-label="No Project"]') !== null,
+      () => {
+        const cards = Array.from(
+          document.querySelectorAll(
+            '[data-inbox-section="active"] [data-thread-card]',
+          ),
+        );
+        return (
+          cards.some((card) => card.textContent?.includes("Mobile Project")) &&
+          cards.some((card) => card.textContent?.includes("No Project"))
+        );
+      },
+      undefined,
       { timeout: DEFAULT_TIMEOUT },
     );
     await page.keyboard.press("Escape");
@@ -1361,14 +1394,7 @@ async function runPureBrowserProfile({
     await screenshot(page, screenshotDir, "p9a-inbox-project-filter");
     console.log("PASS pure-browser-project-filter-and-no-project-visibility");
 
-    await page
-      .getByRole("button", { name: "View options", exact: true })
-      .click();
-    let viewMenu = page.getByRole("menu", { name: "View options" });
-    await viewMenu.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    await viewMenu
-      .getByRole("menuitemradio", { name: "Folders", exact: true })
-      .click();
+    await setSidebarMode(page, "folders");
     await page.waitForFunction(
       () =>
         document.querySelectorAll("[data-folder-header]").length >= 2 &&
@@ -1382,14 +1408,7 @@ async function runPureBrowserProfile({
       "Folder mode must place the No Project folder last.",
     );
     await screenshot(page, screenshotDir, "p9b-inbox-folder-mode");
-    await page
-      .getByRole("button", { name: "View options", exact: true })
-      .click();
-    viewMenu = page.getByRole("menu", { name: "View options" });
-    await viewMenu.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-    await viewMenu
-      .getByRole("menuitemradio", { name: "Inbox", exact: true })
-      .click();
+    await setSidebarMode(page, "inbox");
     await page.waitForFunction(
       () =>
         document.querySelectorAll("[data-folder-header]").length === 0 &&
@@ -1734,10 +1753,10 @@ async function runPureBrowserProfile({
       );
     }
     await selectProject(page, "Lifecycle Project");
-    const lifecycleCards = page
-      .locator('[data-project-id][aria-current="true"]')
-      .locator("xpath=..")
-      .locator("[data-thread-card]");
+    const lifecycleFolder = projectFolder(page, "Lifecycle Project").locator(
+      "xpath=ancestor::li[1]",
+    );
+    const lifecycleCards = lifecycleFolder.locator("[data-thread-card]");
     const lifecycleCount = await lifecycleCards.count();
     check(
       lifecycleCount === 4,
@@ -1795,11 +1814,13 @@ async function runPureBrowserProfile({
     // group may still list it, so the wait is scoped to the selected project.
     await page.waitForFunction(
       (id) => {
-        const selectedProject = document.querySelector(
-          '[data-project-id][aria-current="true"]',
-        );
+        const folder = document
+          .querySelector(
+            '[data-folder-header][aria-label="Lifecycle Project folder"]',
+          )
+          ?.closest("li");
         return (
-          selectedProject?.parentElement?.querySelector(
+          folder?.querySelector(
             `[data-thread-card][data-thread-id="${id}"]`,
           ) === null
         );
@@ -1908,24 +1929,26 @@ async function runPureBrowserProfile({
     console.log("PASS pure-browser-thread-lifecycle-actions");
 
     // ------------------------------------------------- project lifecycle actions
-    // A project row reveals its New Thread and actions controls beside the
-    // select button. The actions menu copies the project name, opens its
-    // settings card and deletes the project behind a confirmation; a browser
-    // host never renders the desktop-only Reveal in Finder entry.
+    // A project folder header reveals its actions control on hover. The actions
+    // menu copies the project name, opens its settings card and deletes the
+    // project behind a confirmation; a browser host never renders the
+    // desktop-only Reveal in Finder entry.
     const lifecycleProjectId = await projectIdByName(page, "Lifecycle Project");
     const projectRowFor = (projectId) =>
       page
-        .locator(`[data-project-id="${projectId}"]`)
+        .locator(`[data-folder-header][data-project-id="${projectId}"]`)
         .locator("xpath=ancestor::li[1]");
     const revealProjectControls = async (projectId) => {
       const row = projectRowFor(projectId);
       await row.hover();
       await page.waitForFunction(
         (id) => {
-          const rowElement = document
-            .querySelector(`[data-project-id="${id}"]`)
-            ?.closest("li");
-          const controls = rowElement?.querySelector("[data-project-controls]");
+          const header = document.querySelector(
+            `[data-folder-header][data-project-id="${id}"]`,
+          );
+          const controls = header?.parentElement?.querySelector(
+            '[aria-label="Project actions"]',
+          )?.parentElement;
           return (
             controls !== null &&
             controls !== undefined &&
@@ -1938,9 +1961,6 @@ async function runPureBrowserProfile({
       return row;
     };
     const lifecycleRow = await revealProjectControls(lifecycleProjectId);
-    await lifecycleRow
-      .getByRole("button", { name: "New Thread", exact: true })
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     await lifecycleRow
       .getByRole("button", { name: "Project actions", exact: true })
       .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
@@ -2022,7 +2042,7 @@ async function runPureBrowserProfile({
     await page.waitForFunction(
       () =>
         document.querySelector(
-          '[data-project-id][aria-label="Disposable Project"]',
+          '[data-folder-header][aria-label="Disposable Project folder"]',
         ) === null,
       undefined,
       { timeout: DEFAULT_TIMEOUT },
@@ -2042,21 +2062,19 @@ async function runPureBrowserProfile({
       name: "Archived",
       exact: true,
     });
-    const archiveFromGroup = async (groupId, threadId) => {
+    const folderThreadCard = (folderLabel, threadId) =>
+      page
+        .locator(`[data-folder-header][aria-label="${folderLabel}"]`)
+        .locator("xpath=ancestor::li[1]")
+        .locator(`[data-thread-card][data-thread-id="${threadId}"]`);
+    const archiveFromGroup = async (groupLabel, threadId) => {
       const inArchive = archivedSection.locator(
         `[data-thread-card][data-thread-id="${threadId}"]`,
       );
       if ((await inArchive.count()) > 0) {
         return;
       }
-      const card = groupId
-        ? page
-            .locator(`[data-project-id="${groupId}"]`)
-            .locator("xpath=..")
-            .locator(`[data-thread-card][data-thread-id="${threadId}"]`)
-        : noProjectGroup.locator(
-            `[data-thread-card][data-thread-id="${threadId}"]`,
-          );
+      const card = folderThreadCard(groupLabel, threadId);
       await card.hover();
       await card
         .getByRole("button", { name: "Archive thread", exact: true })
@@ -2064,18 +2082,27 @@ async function runPureBrowserProfile({
       await inArchive.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     };
 
-    await archiveFromGroup(lifecycleProjectId, copyId);
-    const noProjectActiveCard = noProjectGroup
+    await archiveFromGroup("Lifecycle Project folder", copyId);
+    const noProjectFolderRow = page
+      .locator('[data-folder-header][aria-label="No Project folder"]')
+      .locator("xpath=ancestor::li[1]");
+    const noProjectActiveCard = noProjectFolderRow
       .locator("[data-thread-card]")
       .first();
+    await noProjectActiveCard.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
     const noProjectActiveId =
       await noProjectActiveCard.getAttribute("data-thread-id");
     check(
       typeof noProjectActiveId === "string" && noProjectActiveId.length > 0,
-      "The No Project group must expose an active thread to archive.",
+      "The No Project folder must expose an active thread to archive.",
     );
-    await archiveFromGroup(null, noProjectActiveId);
 
+    // The folder view keeps one header per project and No Project last, so the
+    // layout is captured while both the project folders and the scratch folder
+    // are still mounted above the global Settled section.
     await archivedSection.scrollIntoViewIfNeeded();
     const layout = await page.evaluate(() => {
       const box = (element) => {
@@ -2084,28 +2111,31 @@ async function runPureBrowserProfile({
       };
       const archived = document.querySelector('section[aria-label="Settled"]');
       const noProject = document.querySelector(
-        'section[aria-label="No Project"]',
+        '[data-folder-header][aria-label="No Project folder"]',
       );
       const settings = document.querySelector('button[aria-label="Settings"]');
       return {
         archived: box(archived),
-        projects: [...document.querySelectorAll("[data-project-id]")].map(box),
+        projects: [...document.querySelectorAll("[data-folder-header]")].map(
+          box,
+        ),
         noProject: box(noProject),
         settings: box(settings),
       };
     });
     check(
       layout.projects.every((project) => layout.archived.top >= project.bottom),
-      "The Archived group does not sit below every project row.",
+      "The Archived group does not sit below every project folder.",
     );
     check(
       layout.archived.top >= layout.noProject.bottom,
-      "The Archived group does not sit below the No Project group.",
+      "The Archived group does not sit below the No Project folder.",
     );
     check(
       layout.settings.top >= layout.archived.bottom,
       "The Archived group does not sit above the Settings footer.",
     );
+    await archiveFromGroup("No Project folder", noProjectActiveId);
 
     const archivedBefore = await archivedSection
       .locator("[data-thread-card]")
@@ -2160,11 +2190,10 @@ async function runPureBrowserProfile({
       copyId,
       { timeout: DEFAULT_TIMEOUT },
     );
-    await page
-      .locator(`[data-project-id="${lifecycleProjectId}"]`)
-      .locator("xpath=..")
-      .locator(`[data-thread-card][data-thread-id="${copyId}"]`)
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await folderThreadCard("Lifecycle Project folder", copyId).waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
     console.log("PASS pure-browser-archived-section-unarchive");
 
     const archivedActionCard = archivedSection.locator(
@@ -2529,10 +2558,13 @@ async function runDesktopBridgeProfile({
     mkdirSync(remote1ProjectRoot, { recursive: true });
     mkdirSync(remote2ProjectRoot, { recursive: true });
     await createProjectThroughUi(page, "Local Project", localProjectRoot);
+    await setSidebarMode(page, "folders");
+    await projectFolder(page, "Local Project").waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
     check(
-      (await page
-        .getByRole("button", { name: "Remote One Project" })
-        .count()) === 0,
+      (await projectFolder(page, "Remote One Project").count()) === 0,
       "A remote project leaked into the local list.",
     );
 
@@ -2588,22 +2620,21 @@ async function runDesktopBridgeProfile({
     for (const name of ["Local Workbench", "Remote One", "Remote Two"]) {
       await waitForHostStatus(page, name, "Connected", DEFAULT_TIMEOUT);
     }
-    await page
-      .getByRole("button", { name: "Local Project", exact: true })
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await setSidebarMode(page, "folders");
+    await projectFolder(page, "Local Project").waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
     check(
-      (await page
-        .getByRole("button", { name: "Remote One Project" })
-        .count()) === 0 &&
-        (await page
-          .getByRole("button", { name: "Remote Two Project" })
-          .count()) === 0,
+      (await projectFolder(page, "Remote One Project").count()) === 0 &&
+        (await projectFolder(page, "Remote Two Project").count()) === 0,
       "Remote projects leaked into the local project list.",
     );
     await selectHost(page, "Remote One");
-    await page
-      .getByRole("button", { name: "Remote One Project", exact: true })
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await projectFolder(page, "Remote One Project").waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
     console.log("PASS desktop-host-scoped-project-lists");
 
     // ---------------------------------------------------------- cross-host approval
@@ -2748,9 +2779,11 @@ async function runDesktopBridgeProfile({
     // The local embedded host owns the checkout on this machine, so its project
     // menu reveals the exact root path through the native bridge.
     await selectHost(page, "Local Workbench");
-    await page
-      .getByRole("button", { name: "Local Project", exact: true })
-      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+    await setSidebarMode(page, "folders");
+    await projectFolder(page, "Local Project").waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
+    });
     const localProjects = await harnessJson(
       localBase,
       localToken,
@@ -2761,16 +2794,18 @@ async function runDesktopBridgeProfile({
       (project) => project.name === "Local Project",
     );
     check(localProject, "The local host persisted no Local Project row.");
-    const localProjectRow = page
-      .locator('[data-project-id][aria-label="Local Project"]')
-      .locator("xpath=ancestor::li[1]");
+    const localProjectRow = projectFolder(page, "Local Project").locator(
+      "xpath=ancestor::li[1]",
+    );
     await localProjectRow.hover();
     await page.waitForFunction(
       () => {
-        const row = document
-          .querySelector('[data-project-id][aria-label="Local Project"]')
-          ?.closest("li");
-        const controls = row?.querySelector("[data-project-controls]");
+        const header = document.querySelector(
+          '[data-folder-header][aria-label="Local Project folder"]',
+        );
+        const controls = header?.parentElement?.querySelector(
+          '[aria-label="Project actions"]',
+        )?.parentElement;
         return (
           controls !== null &&
           controls !== undefined &&
@@ -3047,6 +3082,17 @@ function cardByTitle(page, title) {
   );
 }
 
+/**
+ * Flat inbox rows whose visible project chip names `projectName`. The inbox
+ * Active list shows every project's threads together, so the chip is the only
+ * project association on the row.
+ */
+function activeProjectCards(page, projectName) {
+  return page
+    .locator('[data-inbox-section="active"] [data-thread-card]')
+    .filter({ has: page.getByText(projectName, { exact: true }) });
+}
+
 /** Waits for an inbox section either to list or to drop the named title. */
 async function waitForSectionTitle(page, sectionLabel, title, present) {
   await page.waitForFunction(
@@ -3318,15 +3364,17 @@ async function createProjectThroughUi(page, name, rootPath) {
     path.basename(rootPath) === name,
     `Project "${name}" must be registered from a directory with that name: ${rootPath}`,
   );
+  const previousMode = await sidebarMode(page);
   const dialog = await openNewProjectDialog(page);
   await dialog.locator("#new-project-path").fill(rootPath);
   await dialog
     .getByRole("button", { name: "Create project", exact: true })
     .click();
   await dialog.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
-  await page
-    .getByRole("button", { name, exact: true })
-    .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  // The folder header is where the delivered sidebar exposes a registered
+  // project; selecting it drives the workspace and composer project control.
+  await selectProject(page, name);
+  await setSidebarMode(page, previousMode ?? "inbox");
 }
 
 /** Opens the shared project registration dialog. */
@@ -3337,28 +3385,90 @@ async function openNewProjectDialog(page) {
   return dialog;
 }
 
+/**
+ * Selects the sidebar arrangement through the View options radio group. The
+ * inbox is one flat Active list; folder mode is where project rows exist.
+ */
+async function sidebarMode(page) {
+  return page.evaluate(() => {
+    if (document.querySelectorAll("[data-folder-header]").length > 0) {
+      return "folders";
+    }
+    return document.querySelector('section[aria-label="Active"]') !== null
+      ? "inbox"
+      : null;
+  });
+}
+
+async function setSidebarMode(page, mode) {
+  const currentMode = await sidebarMode(page);
+  if (currentMode === mode) return;
+  await page.getByRole("button", { name: "View options", exact: true }).click();
+  const menu = page.getByRole("menu", { name: "View options" });
+  await menu.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  await menu
+    .getByRole("menuitemradio", {
+      name: mode === "folders" ? "Folders" : "Inbox",
+      exact: true,
+    })
+    .click();
+  if (mode === "folders") {
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll("[data-folder-header]").length > 0 &&
+        document.querySelector('section[aria-label="Active"]') === null,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+  } else {
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll("[data-folder-header]").length === 0 &&
+        document.querySelector('section[aria-label="Active"]') !== null,
+      { timeout: DEFAULT_TIMEOUT },
+    );
+  }
+}
+
+/** The folder header row that owns one project's threads. */
+function projectFolder(page, name) {
+  return page.locator(`[data-folder-header][aria-label="${name} folder"]`);
+}
+
 async function selectProject(page, name) {
-  const row = page.locator(`[data-project-id][aria-label="${name}"]`);
+  await setSidebarMode(page, "folders");
+  const row = projectFolder(page, name);
   await row.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   const expanded = (await row.getAttribute("aria-expanded")) === "true";
-  const selected = (await row.getAttribute("aria-current")) === "true";
-  if (expanded && !selected) {
+  const selected = await page.evaluate((projectName) => {
+    const trigger = document.querySelector('[aria-label="Project"]');
+    return Boolean(trigger?.textContent?.trim() === projectName);
+  }, name);
+  if (!expanded) {
     await row.click();
+  } else if (!selected) {
+    // Expanding a folder also selects its project; collapse first so one more
+    // click both expands and selects it.
     await row.click();
-  } else if (!expanded) {
     await row.click();
   }
   await page.waitForFunction(
     (projectName) =>
-      Array.from(document.querySelectorAll("[data-project-id]")).some(
-        (candidate) =>
-          candidate.getAttribute("aria-label") === projectName &&
-          candidate.getAttribute("aria-current") === "true",
-      ),
+      document
+        .querySelector(
+          `[data-folder-header][aria-label="${projectName} folder"]`,
+        )
+        ?.getAttribute("aria-expanded") === "true" &&
+      document
+        .querySelector('button[aria-label="Project"]')
+        ?.textContent?.trim() === projectName,
     name,
     { timeout: DEFAULT_TIMEOUT },
   );
+  currentProjectName = name;
 }
+
+/** Updates the project whose folder currently owns the selected thread. */
+let currentProjectName = null;
 
 async function createThreadThroughUi(page, workspaceMode = "auto") {
   const textbox = page.getByRole("textbox", { name: "Message" });
@@ -3420,10 +3530,15 @@ async function reloadWorkspace(page, projectName) {
   await selectThread(page, 0);
 }
 
-/** Thread cards inside the expanded group of the currently selected project. */
+/** Thread cards inside the folder of the most recently selected project. */
 function selectedProjectThreadButtons(page) {
-  const row = page.locator('[data-project-id][aria-current="true"]');
-  return row.locator("xpath=..").locator("[data-thread-card] > button");
+  const name = currentProjectName;
+  if (name) {
+    return projectFolder(page, name)
+      .locator("xpath=ancestor::li[1]")
+      .locator("[data-thread-card] > button");
+  }
+  return page.locator("[data-thread-card] > button");
 }
 
 async function selectThread(page, index = 0) {

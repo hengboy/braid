@@ -858,7 +858,7 @@ impl Storage {
              FROM proj_threads WHERE (title LIKE ? ESCAPE '\\' \
              OR EXISTS (SELECT 1 FROM proj_turns \
                         WHERE proj_turns.thread_id = proj_threads.thread_id \
-                        AND (user_message_json LIKE ? ESCAPE '\\' \
+                        AND (json_extract(user_message_json, '$.text') LIKE ? ESCAPE '\\' \
                              OR assistant_message LIKE ? ESCAPE '\\')))",
         );
         if !project_ids.is_empty() {

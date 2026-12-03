@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-02-thread-inbox-sidebar-and-update-surfaces.md
-2026-12-02-thread-inbox-sidebar-and-update-surfaces.md: 7ba54b9fec91cc482efc36c032614d8e421eb247
-2026-12-02-thread-inbox-sidebar-and-update-surfaces.zh.md: acfcbf35b25b771145c835980caefe295877be76
+2026-12-02-thread-inbox-sidebar-and-update-surfaces.md: f3447507d598eb4037f5ab32cf1cde303e552b91
+2026-12-02-thread-inbox-sidebar-and-update-surfaces.zh.md: b293aa3fab049bfaeccaed1b1b274a75ceaaeba2

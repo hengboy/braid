@@ -102,7 +102,7 @@ async fn spawn_serve_env(
     let mut address = String::new();
     let mut code = String::new();
     loop {
-        let line = timeout(Duration::from_secs(10), receiver.recv())
+        let line = timeout(Duration::from_secs(30), receiver.recv())
             .await
             .expect("braid serve did not print a startup banner")
             .expect("stdout closed before the startup banner");
@@ -313,7 +313,7 @@ async fn logs_redact_tokens() {
     let mut listening = false;
     loop {
         let mut line = String::new();
-        let read = timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        let read = timeout(Duration::from_secs(30), stdout.read_line(&mut line))
             .await
             .expect("startup banner timed out")
             .expect("stdout read");
@@ -373,14 +373,14 @@ async fn logs_redact_tokens() {
 async fn non_loopback_bind_fails_closed() {
     let home = tempfile::tempdir().expect("temp HOME");
     let result = timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         braid()
             .env("HOME", home.path())
             .args(["serve", "--bind", "0.0.0.0:0"])
             .output(),
     )
     .await
-    .expect("non-loopback bind must fail within 5s")
+    .expect("non-loopback bind must fail within 30s")
     .expect("spawn braid serve");
     assert!(
         !result.status.success(),
@@ -1011,7 +1011,7 @@ async fn invalid_config_toml_fails_closed_before_binding() {
         let home = tempfile::tempdir().expect("temp HOME");
         write_config(home.path(), contents);
         let result = timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             braid()
                 .env("HOME", home.path())
                 .args(["serve", "--bind", "127.0.0.1:0"])

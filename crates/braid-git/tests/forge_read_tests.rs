@@ -47,8 +47,8 @@ fn request(root: &Path) -> ForgeReadRequest {
 }
 
 const PRS_JSON: &str = r#"[
-  {"number":5,"title":"Sidebar search","state":"OPEN","headRefName":"feat/search","baseRefName":"main","url":"https://github.com/o/r/pull/5"},
-  {"number":6,"title":"Draft panel","state":"DRAFT","headRefName":"feat/panel","baseRefName":"feat/search","url":"https://github.com/o/r/pull/6"}
+  {"number":5,"title":"Sidebar search","state":"OPEN","isDraft":false,"headRefName":"feat/search","baseRefName":"main","url":"https://github.com/o/r/pull/5"},
+  {"number":6,"title":"Draft panel","state":"OPEN","isDraft":true,"headRefName":"feat/panel","baseRefName":"feat/search","url":"https://github.com/o/r/pull/6"}
 ]"#;
 
 const ISSUES_JSON: &str = r#"[
@@ -59,10 +59,14 @@ const ISSUES_JSON: &str = r#"[
 #[tokio::test]
 async fn forge_read_returns_pull_request_identity_state_branches_and_link() {
     let dir = repository("https://github.com/o/r.git");
+    let args_path = dir.path().join("pr-args.txt");
     let gh = executable_script(
         dir.path(),
         "gh-prs",
-        &format!("printf '%s\\n' '{PRS_JSON}'"),
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{PRS_JSON}'",
+            args_path.display()
+        ),
     );
     let service = GitForgeReadService::with_gh_executable(gh);
     let records = service
@@ -73,12 +77,23 @@ async fn forge_read_returns_pull_request_identity_state_branches_and_link() {
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].number, 5);
     assert_eq!(records[0].title, "Sidebar search");
+    assert_eq!(
+        records[0].state,
+        braid_protocol::http::PullRequestState::Open
+    );
     assert_eq!(records[0].head_branch, "feat/search");
     assert_eq!(records[0].base_branch, "main");
     assert_eq!(records[0].url, "https://github.com/o/r/pull/5");
     assert_eq!(
         records[1].state,
-        braid_protocol::http::PullRequestState::Draft
+        braid_protocol::http::PullRequestState::Draft,
+        "a GitHub draft is an OPEN pull request whose isDraft field is true"
+    );
+
+    let args = std::fs::read_to_string(args_path).expect("recorded gh arguments");
+    assert!(
+        args.lines().any(|argument| argument.contains("isDraft")),
+        "the gh invocation must request the isDraft field: {args:?}"
     );
 }
 
@@ -103,6 +118,34 @@ async fn forge_read_returns_issue_number_title_labels_and_link() {
     assert_eq!(issues[0].url, "https://github.com/o/r/issues/9");
     assert_eq!(issues[1].number, 10);
     assert!(issues[1].labels.is_empty());
+}
+
+const OBJECT_LABEL_ISSUES_JSON: &str = r#"[
+  {"number":11,"title":"Object labels","labels":[{"id":"LA_1","name":"bug","description":"Something is broken","color":"d73a4a"},{"id":"LA_2","name":"sidebar","description":null,"color":"0e8a16"}],"url":"https://github.com/o/r/issues/11"}
+]"#;
+
+#[tokio::test]
+async fn forge_read_reads_github_label_objects_by_name() {
+    let dir = repository("https://github.com/o/r.git");
+    let gh = executable_script(
+        dir.path(),
+        "gh-object-issues",
+        &format!("printf '%s\\n' '{OBJECT_LABEL_ISSUES_JSON}'"),
+    );
+    let service = GitForgeReadService::with_gh_executable(gh);
+    let issues = service
+        .issues(request(dir.path()))
+        .await
+        .expect("gh returns labels as objects with id, name, description and color");
+
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].number, 11);
+    assert_eq!(issues[0].title, "Object labels");
+    assert_eq!(
+        issues[0].labels,
+        vec!["bug".to_owned(), "sidebar".to_owned()],
+        "the label name is the visible summary, not the object"
+    );
 }
 
 fn many_rows(kind: &str, count: usize) -> String {
@@ -140,6 +183,72 @@ async fn forge_read_is_bounded_to_fifty_rows() {
             let rows = service.pull_requests(req).await.expect("bounded PRs");
             assert_eq!(rows.len(), 50, "pull requests must be bounded to fifty");
         }
+    }
+}
+
+fn large_output_rows(kind: &str, count: usize) -> String {
+    let title = "row ".to_owned() + &"x".repeat(4000);
+    let mut rows = Vec::new();
+    for index in 1..=count {
+        rows.push(if kind == "pr" {
+            format!(
+                "{{\"number\":{index},\"title\":\"{title}\",\"state\":\"OPEN\",\"isDraft\":false,\"headRefName\":\"head\",\"baseRefName\":\"main\",\"url\":\"https://github.com/o/r/pull/{index}\"}}"
+            )
+        } else {
+            format!(
+                "{{\"number\":{index},\"title\":\"{title}\",\"labels\":[{{\"id\":\"LA_1\",\"name\":\"kind\",\"description\":\"long label\",\"color\":\"d73a4a\"}}],\"url\":\"https://github.com/o/r/issues/{index}\"}}"
+            )
+        });
+    }
+    format!("[{}]", rows.join(","))
+}
+
+#[tokio::test]
+async fn forge_read_drains_large_output_and_requests_the_bounded_page() {
+    for (kind, issues) in [("pr", false), ("issue", true)] {
+        let dir = repository("https://github.com/o/r.git");
+        let rows_path = dir.path().join(format!("large-{kind}.json"));
+        let rows_json = large_output_rows(kind, 60);
+        assert!(
+            rows_json.len() > 128 * 1024,
+            "fixture must exceed the OS pipe buffer"
+        );
+        std::fs::write(&rows_path, &rows_json).expect("large forge fixture");
+        let args_path = dir.path().join(format!("large-{kind}-args.txt"));
+        let gh = executable_script(
+            dir.path(),
+            &format!("gh-large-{kind}"),
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\ncat '{}'",
+                args_path.display(),
+                rows_path.display()
+            ),
+        );
+        let service = GitForgeReadService::with_gh_executable(gh);
+        let req = request(dir.path());
+        let count = if issues {
+            service
+                .issues(req)
+                .await
+                .expect("a large issue document must be drained, not time out")
+                .len()
+        } else {
+            service
+                .pull_requests(req)
+                .await
+                .expect("a large pull request document must be drained, not time out")
+                .len()
+        };
+        assert_eq!(count, 50, "{kind} rows must stay bounded to fifty");
+
+        let args = std::fs::read_to_string(&args_path).expect("recorded gh arguments");
+        let args: Vec<&str> = args.split_whitespace().collect();
+        let limit = args.iter().position(|argument| *argument == "--limit");
+        assert_eq!(
+            limit.and_then(|index| args.get(index + 1)).copied(),
+            Some("50"),
+            "{kind} gh invocation must request --limit 50: {args:?}"
+        );
     }
 }
 

@@ -29,7 +29,7 @@
       "id": "git-worktree",
       "path": "crates/braid-git",
       "owner_role": "backend",
-      "responsibility": "Digest-identified isolated Git worktrees, temporary-index checkpoints and index-clean restores, working-tree diff and workspace file watching.",
+      "responsibility": "Digest-identified isolated Git worktrees, temporary-index checkpoints and index-clean restores, working-tree diff, bounded read-only per-project forge reads and workspace file watching.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -539,7 +539,7 @@
       "name": "Isolated worktrees, checkpoints and workspace Git services",
       "aliases": ["git-worktree", "braid-git", "worktree-isolation", "worktree-identity", "checkpoint", "checkpoints", "checkpoint-restore", "rollback", "snapshot", "diff-service", "workspace-watcher", "workspace-files-changed"],
       "module_root": "git-worktree",
-      "entries": ["crates/braid-git/src/lib.rs"],
+      "entries": ["crates/braid-git/src/lib.rs", "crates/braid-git/src/forge_read.rs"],
       "symbols": [
         {
           "file": "crates/braid-git/src/worktree.rs",
@@ -560,6 +560,12 @@
           "visibility": "public"
         },
         {
+          "file": "crates/braid-git/src/forge_read.rs",
+          "name": "GitForgeReadService",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
           "file": "crates/braid-git/src/watcher.rs",
           "name": "WorkspaceWatcher",
           "kind": "struct",
@@ -570,6 +576,7 @@
         "crates/braid-git/src/checkpoint.rs",
         "crates/braid-git/src/diff.rs",
         "crates/braid-git/src/error.rs",
+        "crates/braid-git/src/forge_read.rs",
         "crates/braid-git/src/lib.rs",
         "crates/braid-git/src/lock.rs",
         "crates/braid-git/src/watcher.rs",
@@ -578,22 +585,25 @@
       ],
       "tests": [
         "crates/braid-git/tests/diff_and_watcher_tests.rs",
+        "crates/braid-git/tests/forge_read_tests.rs",
         "crates/braid-git/tests/worktree_and_checkpoint_tests.rs"
       ],
       "depends_on": ["protocol", "core-runtime"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Creates and removes digest-identified managed worktrees, captures temporary-index checkpoints, restores the working tree through a temporary index without writing `.git/index`, computes paginated diffs and watches workspace files without writing host state into the repository.",
+      "responsibility": "Creates and removes digest-identified managed worktrees, captures temporary-index checkpoints, restores the working tree through a temporary index without writing `.git/index`, computes paginated diffs, reads open pull requests and issues read-only for one project through the bounded `gh` adapter and watches workspace files without writing host state into the repository.",
       "read_scope": [
         "crates/braid-core/src/ports.rs",
         "crates/braid-git/src/checkpoint.rs",
         "crates/braid-git/src/diff.rs",
         "crates/braid-git/src/error.rs",
+        "crates/braid-git/src/forge_read.rs",
         "crates/braid-git/src/lib.rs",
         "crates/braid-git/src/lock.rs",
         "crates/braid-git/src/watcher.rs",
         "crates/braid-git/src/worktree.rs",
         "crates/braid-git/tests/diff_and_watcher_tests.rs",
+        "crates/braid-git/tests/forge_read_tests.rs",
         "crates/braid-git/tests/worktree_and_checkpoint_tests.rs"
       ],
       "shared_entry": false

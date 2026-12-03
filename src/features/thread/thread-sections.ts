@@ -51,9 +51,9 @@ export type InboxSection = {
 export type InboxFolder = {
   projectId: string;
   name: string;
-  /** Rows the folder lists: pinned and active threads, newest first. */
+  /** Every non-archived, non-snoozed thread of the project, newest first. */
   threads: Thread[];
-  /** Every non-settled, non-snoozed thread of the project, including working. */
+  /** Number of listed rows, matching `threads.length`. */
   count: number;
   statusDot: StatusDot;
 };
@@ -162,9 +162,9 @@ function projectName(
 
 /**
  * Builds every section assignment plus the folder groups for the given
- * arrangement. A thread appears in exactly one section; folder mode folds
- * pinned and active rows into project folders, leaving snoozed and settled as
- * their own sections.
+ * arrangement. A thread appears in exactly one section; folder mode lists every
+ * non-archived, non-snoozed thread of a project in that project's folder,
+ * leaving snoozed and settled as their own sections.
  */
 export function buildInboxSections(
   threads: Thread[],
@@ -225,20 +225,13 @@ export function buildInboxSections(
   }
 
   const folders: InboxFolder[] = orderedProjectIds.map((projectId) => {
+    // `byProject` already excludes archived and snoozed rows, and it keeps
+    // pinned and working rows alongside active ones, so a folder is complete.
     const rows = byProject.get(projectId) ?? [];
-    const pinned = rows.filter(
-      (thread) => thread.pinned_at !== null && thread.pinned_at !== undefined,
-    );
-    const listed = rows.filter(
-      (thread) =>
-        !(options.workingShelf && WORKING_STATUSES.has(thread.status)),
-    );
-    // A project's folder lists its pinned rows when it has any; otherwise its
-    // active rows stand in their own right.
     return {
       projectId,
       name: projectName(projectId, options.projectNames),
-      threads: newestFirst(pinned.length > 0 ? pinned : listed),
+      threads: newestFirst(rows),
       count: rows.length,
       statusDot: highestPriorityDot(rows),
     };

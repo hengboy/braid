@@ -988,6 +988,7 @@ describe("remote filesystem browsing and capability degradation", () => {
         projects={[trayProject("proj-1", "braid")]}
         threadsByProject={{ "proj-1": [phase3Thread()] }}
         selectedProjectId="proj-1"
+        sidebarMode="folders"
         hostKind="local_embedded"
       />,
     );
@@ -1139,6 +1140,7 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
       threads: Thread[];
       threadsByProject?: Record<string, Thread[]>;
       projects?: Project[];
+      mode?: "inbox" | "folders";
       selectedThreadId: string | null;
       selectedProjectId: string | null;
       onSelectThread: (id: string) => void;
@@ -1183,6 +1185,7 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
         projects={[project]}
         selectedThreadId="thread-1"
         selectedProjectId="proj-1"
+        mode="folders"
         onSelectThread={vi.fn()}
         onSelectProject={vi.fn()}
         onNewThread={vi.fn()}
@@ -1597,13 +1600,19 @@ describe("real App workbench wiring", () => {
   });
 
   it("approval_inbox_jump_expands_a_collapsed_target_project", async () => {
+    localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ sidebar: { mode: "folders", workingShelf: true } }),
+    );
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
 
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
-    const braidRow = within(sidebar).getByRole("button", { name: "braid" });
+    const braidRow = within(sidebar).getByRole("button", {
+      name: "braid folder",
+    });
     expect(braidRow).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(braidRow);
     expect(braidRow).toHaveAttribute("aria-expanded", "false");
@@ -1626,7 +1635,9 @@ describe("real App workbench wiring", () => {
       await within(sidebar).findByText("Approval thread"),
     ).toBeInTheDocument();
     expect(braidRow).toHaveAttribute("aria-expanded", "true");
-    expect(braidRow).toHaveAttribute("aria-current", "true");
+    expect(
+      sidebar.querySelector('[data-thread-id="thread-2"]'),
+    ).toHaveAttribute("aria-current", "true");
     const pane = screen.getByRole("region", { name: "Thread workspace" });
     expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
   });
@@ -3311,6 +3322,11 @@ describe("project actions reveal visibility by host", () => {
     localStorage.clear();
     platformHarness.mode = "tauri";
     platformHarness.revealInFileManager.mockClear();
+    // Project rows live in the folder view; the default inbox is a flat list.
+    localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ sidebar: { mode: "folders", workingShelf: true } }),
+    );
   });
 
   function menuEntry(name: RegExp): HTMLElement | null {
@@ -3327,8 +3343,9 @@ describe("project actions reveal visibility by host", () => {
   }
 
   async function openActions(): Promise<void> {
-    const toggle = document.querySelector('[data-project-id="proj-1"]');
-    const row = toggle?.closest("li") as HTMLElement | null;
+    const header = document.querySelector('[data-project-id="proj-1"]');
+    expect(header, "project header in the folder view").not.toBeNull();
+    const row = (header as HTMLElement).closest("div") as HTMLElement | null;
     expect(row, "project row").not.toBeNull();
     fireEvent.mouseEnter(row as HTMLElement);
     const trigger = within(row as HTMLElement).queryByRole("button", {
@@ -3379,6 +3396,7 @@ describe("project actions reveal visibility by host", () => {
         threadsByProject={{ "proj-1": [] }}
         selectedProjectId="proj-1"
         mode="tauri"
+        sidebarMode="folders"
         hostKind="remote_headless"
         onCreateProject={vi.fn(async () => undefined)}
       />,

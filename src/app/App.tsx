@@ -825,6 +825,11 @@ export function App({ client, manager }: AppProps) {
   }, [threads]);
 
   const [commandError, setCommandError] = useState<string | null>(null);
+  /** The one project awaiting delete confirmation; the command runs only after. */
+  const [pendingProjectDelete, setPendingProjectDelete] = useState<{
+    projectId: string;
+    name: string;
+  } | null>(null);
 
   const drawerOpen = preferences.drawer?.open ?? false;
   const drawerTab = preferences.drawer?.tab ?? "diff";
@@ -1796,6 +1801,21 @@ export function App({ client, manager }: AppProps) {
     await runCommand({ method: "project_delete", project_id: projectId });
   };
 
+  /** Opens the confirmation for one project instead of deleting it at once. */
+  const requestProjectDelete = (projectId: string) => {
+    const project = projects.find((item) => item.project_id === projectId);
+    setPendingProjectDelete({ projectId, name: project?.name ?? projectId });
+  };
+
+  const confirmProjectDelete = async () => {
+    const pending = pendingProjectDelete;
+    if (!pending) {
+      return;
+    }
+    setPendingProjectDelete(null);
+    await deleteProject(pending.projectId);
+  };
+
   /** Reveals a local checkout through the desktop shell's file manager. */
   const revealProjectInFileManager = async (project: Project) => {
     try {
@@ -2491,7 +2511,7 @@ export function App({ client, manager }: AppProps) {
             void newThreadForProject(projectId, "auto")
           }
           onOpenProjectSettings={openProjectSettings}
-          onDeleteProject={deleteProject}
+          onDeleteProject={requestProjectDelete}
           onRevealProject={(project) =>
             void revealProjectInFileManager(project)
           }
@@ -2859,6 +2879,37 @@ export function App({ client, manager }: AppProps) {
           </div>
         </div>
       </Dialog>
+      <Dialog
+        open={pendingProjectDelete !== null}
+        onOpenChange={(next) => {
+          if (!next) {
+            setPendingProjectDelete(null);
+          }
+        }}
+        title="Delete project"
+        description={
+          pendingProjectDelete
+            ? `Remove ${pendingProjectDelete.name} from Braid? Its threads and checkpoints are deleted; files on disk stay.`
+            : undefined
+        }
+      >
+        <div className="flex justify-end gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setPendingProjectDelete(null)}
+          >
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            variant="danger"
+            onClick={() => void confirmProjectDelete()}
+          >
+            Delete project
+          </Button>
+        </div>
+      </Dialog>
       <HostSettingsDialog
         // Device rows and their pending request belong to one host at a time.
         key={client.hostId}
@@ -2873,6 +2924,7 @@ export function App({ client, manager }: AppProps) {
         providerError={updateCenter.providerError}
         providerRunningId={updateCenter.runningProviderId}
         onStartProviderUpdate={updateCenter.startProviderUpdate}
+        onCheckProviders={updateCenter.checkProviders}
         loadTokens={deviceSettings.loadTokens}
         onRevoke={deviceSettings.revokeToken}
         downloadDiagnostics={deviceSettings.downloadDiagnostics}

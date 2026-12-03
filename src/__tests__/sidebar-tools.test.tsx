@@ -873,6 +873,34 @@ describe("provider and desktop update chrome", () => {
     expect(within(rootSidebar).getByText(/2\.0\.0/)).toBeInTheDocument();
   });
 
+  it("re-checks provider updates on demand from Settings providers", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    programUpdates(client, {
+      check: () => ({ providers: [current("codex")] }),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Settings" }),
+    );
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await within(settings).findByRole("heading", { name: "Providers" });
+    const checkButton = within(settings).getByRole("button", {
+      name: "Check for provider updates",
+    });
+    await waitFor(() => expect(checkButton).toBeEnabled());
+    await user.click(checkButton);
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(2),
+    );
+  });
+
   it("keeps the pill idle when every provider is current, unknown or unsupported", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());

@@ -334,6 +334,56 @@ impl UpdateCommandRunner for FakeRunner {
     }
 }
 
+/// Runner that answers `opencode --version` and flips both version sources on `opencode upgrade`.
+struct OpenCodeVersionRunner {
+    version: Mutex<String>,
+    provider_version: Arc<Mutex<String>>,
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl OpenCodeVersionRunner {
+    fn new(provider_version: Arc<Mutex<String>>) -> Arc<Self> {
+        Arc::new(Self {
+            version: Mutex::new("0.5.0".to_owned()),
+            provider_version,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<(String, Vec<String>)> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[async_trait]
+impl UpdateCommandRunner for OpenCodeVersionRunner {
+    async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutcome, String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((program.to_owned(), args.to_vec()));
+        match (program, args) {
+            ("opencode", [flag]) if flag == "--version" => {
+                let version = self
+                    .version
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                Ok(success(&version))
+            }
+            ("opencode", [subcommand]) if subcommand == "upgrade" => {
+                *self.version.lock().unwrap_or_else(|e| e.into_inner()) = "0.6.0".to_owned();
+                *self
+                    .provider_version
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = "0.6.0".to_owned();
+                Ok(success("upgraded opencode"))
+            }
+            _ => Ok(success("ok")),
+        }
+    }
+}
+
 fn success(stdout: &str) -> CommandOutcome {
     CommandOutcome {
         exit_code: 0,
@@ -462,6 +512,63 @@ async fn check_reports_versions_command_and_digest_for_builtin_providers() {
         lookup.calls(),
         3,
         "only compiled descriptors look up a latest version"
+    );
+}
+
+#[tokio::test]
+async fn check_and_start_probe_the_opencode_cli_when_the_summary_version_is_a_path() {
+    // A URL or filesystem path is a valid summary version slot but never a version. The CLI
+    // itself must be asked, and the post-update verification must accept the probe's new answer.
+    let provider = FakeProvider::new("opencode", "/usr/local/bin/opencode", true);
+    let slot = provider.version_slot();
+    let lookup = FakeLookup::new();
+    lookup.push("opencode", Ok("0.6.0".to_owned()));
+    let runner = OpenCodeVersionRunner::new(slot);
+    let (maintenance, _) = service(vec![provider], lookup, runner.clone(), FakeClock::new());
+
+    let checks = maintenance.check().await;
+    let c = check_for(&checks, "opencode");
+    assert_eq!(c.installed_version.as_deref(), Some("0.5.0"));
+    assert_eq!(c.latest_version.as_deref(), Some("0.6.0"));
+    assert_eq!(c.availability, UpdateAvailability::Available);
+    assert_eq!(c.command.as_deref(), Some("opencode upgrade"));
+    assert_eq!(
+        c.command_digest.as_deref(),
+        Some(digest("opencode upgrade").as_str())
+    );
+    assert!(
+        runner.calls().iter().any(|(program, args)| {
+            program == "opencode" && args.len() == 1 && args[0] == "--version"
+        }),
+        "installed version must come from `opencode --version` when the summary is a path: {:?}",
+        runner.calls()
+    );
+
+    let job_id = maintenance
+        .start("opencode", &digest("opencode upgrade"))
+        .await
+        .expect("matching digest starts");
+    let job = wait_status(&maintenance, &job_id, UpdateJobStatus::Succeeded).await;
+
+    assert_eq!(
+        runner
+            .calls()
+            .iter()
+            .filter(|(program, args)| program == "opencode"
+                && args.len() == 1
+                && args[0] == "upgrade")
+            .count(),
+        1,
+        "the compiled upgrade command must run exactly once"
+    );
+    assert!(
+        job.output_tail.contains("upgraded opencode"),
+        "captured output is missing: {}",
+        job.output_tail
+    );
+    assert!(
+        job.restart_advisory.is_some(),
+        "OpenCode success must advise an application restart"
     );
 }
 

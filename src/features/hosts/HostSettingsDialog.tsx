@@ -28,6 +28,8 @@ export type HostSettingsDialogProps = {
   onStartProviderUpdate?: (
     check: ProviderUpdateCheck,
   ) => Promise<unknown> | unknown;
+  /** Re-runs the provider update check for the active host on demand. */
+  onCheckProviders?: () => Promise<unknown> | unknown;
   /** Loads the active host's paired devices, also refreshing after a revoke. */
   loadTokens?: () => Promise<AuthTokenInfo[]>;
   /** Revokes one paired device; a rejection renders inside the dialog. */
@@ -104,6 +106,7 @@ export function HostSettingsDialog({
   providerError,
   providerRunningId,
   onStartProviderUpdate,
+  onCheckProviders,
   loadTokens,
   onRevoke,
   downloadDiagnostics,
@@ -325,6 +328,7 @@ export function HostSettingsDialog({
             providerError={providerError}
             runningProviderId={providerRunningId}
             onStart={onStartProviderUpdate}
+            onCheck={onCheckProviders}
           />
         ) : null}
         <section className="flex flex-col gap-2">

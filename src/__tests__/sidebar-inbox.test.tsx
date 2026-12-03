@@ -1021,6 +1021,81 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     expect(within(section("Settled")).getAllByRole("article")).toHaveLength(35);
   });
 
+  it("renders the inbox as one flat newest-first list naming each row's project", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+      project("proj-c", "Gamma"),
+    ]);
+    client.http.listThreads.mockImplementation(async (projectId: string) => {
+      if (projectId === "proj-a") {
+        return [
+          arranged({
+            thread_id: "a-old",
+            project_id: "proj-a",
+            title: "old-one",
+            updated_at: BASE - 200,
+          }),
+        ];
+      }
+      if (projectId === "proj-b") {
+        return [
+          arranged({
+            thread_id: "b-new",
+            project_id: "proj-b",
+            title: "new-one",
+            updated_at: BASE,
+          }),
+        ];
+      }
+      if (projectId === "proj-c") {
+        return [
+          arranged({
+            thread_id: "c-mid",
+            project_id: "proj-c",
+            title: "mid-one",
+            updated_at: BASE - 100,
+          }),
+        ];
+      }
+      return [];
+    });
+
+    renderApp(client);
+    const active = await screen.findByRole("region", { name: "Active" });
+    await waitFor(() =>
+      expect(within(active).getAllByRole("article")).toHaveLength(3),
+    );
+    expect(
+      within(active)
+        .getAllByRole("article")
+        .map((row) => row.getAttribute("data-thread-id")),
+    ).toEqual(["b-new", "c-mid", "a-old"]);
+    expect(card("b-new")).toHaveTextContent("Beta");
+    expect(card("c-mid")).toHaveTextContent("Gamma");
+    expect(card("a-old")).toHaveTextContent("Alpha");
+    expect(active.querySelectorAll("[data-folder-header]")).toHaveLength(0);
+    expect(
+      within(active).queryByRole("button", { name: / folder$/ }),
+    ).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "View options" }));
+    await user.click(
+      within(
+        await screen.findByRole("menu", { name: "View options" }),
+      ).getByRole("menuitemradio", { name: "Folders" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Alpha folder" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Beta folder" }),
+    ).toBeInTheDocument();
+  });
+
   it("folder headers report counts and the highest-priority dot with No Project last", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
@@ -1033,11 +1108,17 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
       ...project(NO_PROJECT_ID, "No Project"),
     });
     seedRows(client, [
-      arranged({ thread_id: "a1", project_id: "proj-a", status: "working" }),
+      arranged({
+        thread_id: "a1",
+        project_id: "proj-a",
+        status: "working",
+        updated_at: BASE + 200,
+      }),
       arranged({
         thread_id: "a2",
         project_id: "proj-a",
         status: "auth_required",
+        updated_at: BASE + 100,
       }),
       arranged({ thread_id: "b1", project_id: "proj-b" }),
       arranged({ thread_id: "s1", project_id: NO_PROJECT_ID }),
@@ -1054,6 +1135,15 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     const alpha = screen.getByRole("button", { name: "Alpha folder" });
     expect(alpha).toHaveAttribute("data-status-dot", "danger");
     expect(alpha).toHaveTextContent("2");
+    await waitFor(() => {
+      const rows = [
+        ...(alpha.parentElement?.querySelectorAll("[data-thread-card]") ?? []),
+      ];
+      expect(rows.map((row) => row.getAttribute("data-thread-id"))).toEqual([
+        "a1",
+        "a2",
+      ]);
+    });
     expect(screen.getByRole("button", { name: "Beta folder" })).toHaveAttribute(
       "data-status-dot",
       "none",

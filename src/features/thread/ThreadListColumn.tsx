@@ -1,17 +1,14 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type { Project, Thread, ThreadSearchResult } from "@braid/protocol-ts";
-import { ChevronDown, ChevronRight, Folder, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder } from "lucide-react";
 import {
   type DragEvent,
   type MouseEvent,
-  type ReactNode,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from "react";
 import { Button } from "@/components/ui/button";
-import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { SnoozeDialog } from "./SnoozeDialog";
@@ -113,16 +110,6 @@ function groupByProject(
   return grouped;
 }
 
-/** Human-readable text for a rejected project deletion. */
-function deleteErrorText(error: unknown): string {
-  if (error instanceof Error && error.message.length > 0) {
-    return error.message;
-  }
-  return typeof error === "string" && error.length > 0
-    ? error
-    : "Could not delete the project.";
-}
-
 function newestFirst(threads: Thread[]): Thread[] {
   return [...threads].sort((left, right) => right.updated_at - left.updated_at);
 }
@@ -161,243 +148,6 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
   );
 }
 
-type ProjectRowProps = {
-  project: Project;
-  projectThreads: Thread[];
-  /** Active plus Working rows this project contributes. */
-  threadCount: number;
-  selected: boolean;
-  collapsed: boolean;
-  showRevealInFinder: boolean;
-  onSelectProject?: (projectId: string) => void;
-  onToggleCollapsed: (projectId: string, collapsed: boolean) => void;
-  onCreateThread?: (projectId: string) => void;
-  onOpenSettings?: (projectId: string) => void;
-  onDeleteProject?: (projectId: string) => Promise<void> | void;
-  onRevealProject?: (project: Project) => void;
-  renderThreadRow: (thread: Thread, project: Project) => ReactNode;
-  workingRegion?: ReactNode;
-};
-
-/**
- * One project row: the select/toggle button plus its sibling conversation
- * list. Hovering or focusing any part of the row reveals a New Thread control
- * and the project actions menu beside the select button.
- */
-function ProjectRow({
-  project,
-  projectThreads,
-  threadCount,
-  selected,
-  collapsed,
-  showRevealInFinder,
-  onSelectProject,
-  onToggleCollapsed,
-  onCreateThread,
-  onOpenSettings,
-  onDeleteProject,
-  onRevealProject,
-  renderThreadRow,
-  workingRegion,
-}: ProjectRowProps) {
-  const [revealed, setRevealed] = useState(false);
-  const [copyError, setCopyError] = useState<string | null>(null);
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState(false);
-  const controlsRef = useRef<HTMLDivElement | null>(null);
-
-  const copyName = async () => {
-    try {
-      await navigator.clipboard.writeText(project.name);
-      setCopyError(null);
-    } catch {
-      setCopyError("Could not copy the project name to the clipboard.");
-    }
-  };
-
-  const confirmDelete = async () => {
-    setDeleting(true);
-    setDeleteError(null);
-    try {
-      await onDeleteProject?.(project.project_id);
-      setConfirmingDelete(false);
-    } catch (error) {
-      // The row outlives the dialog, so a rejection closes it and reports on
-      // the row that stayed in place.
-      setDeleteError(deleteErrorText(error));
-      setConfirmingDelete(false);
-    } finally {
-      setDeleting(false);
-    }
-  };
-
-  const hasRows =
-    projectThreads.length > 0 ||
-    (workingRegion !== null && workingRegion !== undefined);
-
-  return (
-    <li
-      className="flex flex-col"
-      onMouseEnter={() => setRevealed(true)}
-      onMouseLeave={() => setRevealed(false)}
-      // Keyboard focus reveals the controls once it reaches them; focusing the
-      // row's own select button does not, so pressing the row keeps the
-      // transient controls out of the way of the selection it performs.
-      onFocusCapture={(event) => {
-        if (controlsRef.current?.contains(event.target as Node)) {
-          setRevealed(true);
-        }
-      }}
-      onBlurCapture={(event) => {
-        if (!controlsRef.current?.contains(event.relatedTarget as Node)) {
-          setRevealed(false);
-        }
-      }}
-    >
-      <div className="relative flex flex-col">
-        <button
-          type="button"
-          data-project-id={project.project_id}
-          aria-label={project.name}
-          aria-current={selected ? "true" : undefined}
-          aria-expanded={!collapsed}
-          onPointerDown={() => setRevealed(false)}
-          onClick={() => {
-            if (collapsed) {
-              onToggleCollapsed(project.project_id, false);
-              onSelectProject?.(project.project_id);
-              return;
-            }
-            onToggleCollapsed(project.project_id, true);
-          }}
-          className={cn(
-            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 pr-12 text-left text-sm transition-colors",
-            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-            selected
-              ? "bg-surface-muted font-medium text-foreground"
-              : "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
-          )}
-        >
-          {collapsed ? (
-            <ChevronRight
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-          ) : (
-            <ChevronDown
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-          )}
-          <Folder
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-muted-foreground"
-          />
-          <span className="min-w-0 flex-1 truncate">{project.name}</span>
-          <span
-            aria-hidden="true"
-            className="shrink-0 text-xs text-muted-foreground"
-          >
-            {threadCount}
-          </span>
-        </button>
-        {/* Hidden from the accessibility tree until the row is hovered or
-            focused, so the row controls never duplicate the sidebar's primary
-            New Thread control for assistive navigation. */}
-        <div
-          ref={controlsRef}
-          data-project-controls
-          aria-hidden={!revealed}
-          className={cn(
-            "absolute top-0 right-1 flex h-8 items-center gap-0.5 transition-opacity",
-            revealed ? "opacity-100" : "pointer-events-none opacity-0",
-          )}
-        >
-          <button
-            type="button"
-            aria-label="New Thread"
-            title="New Thread"
-            onClick={() => onCreateThread?.(project.project_id)}
-            className={cn(
-              "inline-flex size-5 items-center justify-center rounded-sm bg-surface-raised text-muted-foreground transition-colors",
-              "hover:bg-surface-muted hover:text-foreground",
-              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-            )}
-          >
-            <Plus aria-hidden="true" className="size-3.5" />
-          </button>
-          <ProjectActionsMenu
-            showRevealInFinder={showRevealInFinder}
-            onCopyName={() => void copyName()}
-            onOpenSettings={() => onOpenSettings?.(project.project_id)}
-            onRevealInFinder={() => onRevealProject?.(project)}
-            onDelete={() => setConfirmingDelete(true)}
-          />
-        </div>
-        {copyError ? (
-          <p role="alert" className="px-2 pb-1 text-[11px] text-danger">
-            {copyError}
-          </p>
-        ) : null}
-        {deleteError ? (
-          <p role="alert" className="px-2 pb-1 text-[11px] text-danger">
-            {deleteError}
-          </p>
-        ) : null}
-        {collapsed ? null : (
-          <div className="mt-1 mb-1 ml-4 flex flex-col gap-1 border-l border-border pl-2">
-            {hasRows ? (
-              <>
-                {projectThreads.map((thread) =>
-                  renderThreadRow(thread, project),
-                )}
-                {workingRegion}
-              </>
-            ) : (
-              <p className="px-1 text-xs text-muted-foreground">
-                No conversations yet.
-              </p>
-            )}
-          </div>
-        )}
-      </div>
-      <Dialog
-        open={confirmingDelete}
-        onOpenChange={(open) => {
-          if (!open) {
-            setConfirmingDelete(false);
-            setDeleteError(null);
-          }
-        }}
-        title="Delete project"
-        description={`Delete "${project.name}" and its threads? This cannot be undone.`}
-      >
-        <div className="flex justify-end gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setConfirmingDelete(false);
-              setDeleteError(null);
-            }}
-          >
-            Cancel
-          </Button>
-          <Button
-            variant="danger"
-            size="sm"
-            disabled={deleting}
-            onClick={() => void confirmDelete()}
-          >
-            Delete project
-          </Button>
-        </div>
-      </Dialog>
-    </li>
-  );
-}
-
 type FolderHeaderProps = {
   projectId: string;
   name: string;
@@ -432,7 +182,7 @@ function FolderHeader({
         onToggle(projectId);
       }}
       className={cn(
-        "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors",
+        "flex w-full items-center gap-2 rounded-md px-2 py-1.5 pr-7 text-left text-sm transition-colors",
         "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
         "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
       )}
@@ -470,27 +220,26 @@ function FolderHeader({
 }
 
 /**
- * Sidebar thread list. The inbox renders Pinned, Active (grouped by project),
- * the Working shelf, Snoozed and Settled; folder mode replaces Active with
- * project folders and places No Project last. Rows carry the selection,
- * arrangement, context-menu and drag behaviour of the sidebar.
+ * Sidebar thread list. The inbox renders one flat newest-first Active list
+ * beside Pinned, the Working shelf, Snoozed and Settled, and every row names
+ * its project; folder mode replaces Active with project folders that list all
+ * of a project's arranged threads and places No Project last. Rows carry the
+ * selection, arrangement, context-menu and drag behaviour of the sidebar.
  */
 export function ThreadListColumn({
   projects = [],
   threadsByProject,
   threads,
-  selectedProjectId,
   selectedThreadId,
   onSelectProject,
   onSelectThread,
-  onCreateThread,
   search,
+  collapsedProjectIds,
+  onToggleProjectCollapsed,
   onOpenProjectSettings,
   onDeleteProject,
   onRevealProject,
   showRevealInFinder = false,
-  collapsedProjectIds,
-  onToggleProjectCollapsed,
   hideHeading = false,
   noProjectThreads,
   noProjectProject,
@@ -539,6 +288,29 @@ export function ThreadListColumn({
     threadId: string;
     nonce: number;
   } | null>(null);
+  const [projectActionError, setProjectActionError] = useState<string | null>(
+    null,
+  );
+
+  const copyProjectName = async (name: string) => {
+    try {
+      await navigator.clipboard.writeText(name);
+      setProjectActionError(null);
+    } catch {
+      setProjectActionError(
+        "Could not copy the project name to the clipboard.",
+      );
+    }
+  };
+
+  const removeProject = async (projectId: string) => {
+    setProjectActionError(null);
+    try {
+      await onDeleteProject?.(projectId);
+    } catch {
+      setProjectActionError("Could not delete the project.");
+    }
+  };
 
   const collapsedMap = collapsedProjectIds ?? localCollapsed;
   const setCollapsed = (projectId: string, collapsed: boolean) => {
@@ -619,8 +391,10 @@ export function ThreadListColumn({
     ...options,
     projectNames,
   });
-  const activeThreads = inbox.bySection.active;
-  const workingThreads = inbox.bySection.working;
+  const activeThreads = newestFirst(inbox.bySection.active);
+  const workingThreads = newestFirst(inbox.bySection.working);
+  const pinnedThreads = newestFirst(inbox.bySection.pinned);
+  const snoozedThreads = newestFirst(inbox.bySection.snoozed);
 
   const renderThreadRow = (
     thread: Thread,
@@ -660,88 +434,6 @@ export function ThreadListColumn({
     />
   );
 
-  const workingRegionFor = (rows: Thread[], project: Project): ReactNode => {
-    if (mode !== "inbox" || !workingShelf || rows.length === 0) {
-      return null;
-    }
-    return (
-      <section
-        aria-label="Working"
-        data-inbox-section="working"
-        className="flex flex-col gap-0.5"
-      >
-        <SectionHeader title="Working" count={rows.length} />
-        {rows.map((thread) => renderThreadRow(thread, project))}
-      </section>
-    );
-  };
-
-  // A project row counts its Active and Working rows, so the caption reports
-  // every conversation the project would reveal when expanded.
-  const projectCounts = new Map<string, number>();
-  for (const thread of [...activeThreads, ...workingThreads]) {
-    projectCounts.set(
-      thread.project_id,
-      (projectCounts.get(thread.project_id) ?? 0) + 1,
-    );
-  }
-
-  const renderProjectRows = (
-    projectList: Project[],
-    rows: Thread[],
-    render: (thread: Thread, project: Project) => ReactNode,
-  ) =>
-    projectList.map((project) => {
-      const active = newestFirst(
-        rows.filter(
-          (thread) =>
-            thread.project_id === project.project_id &&
-            classifyThread(thread, options) === "active",
-        ),
-      );
-      const working = newestFirst(
-        rows.filter(
-          (thread) =>
-            thread.project_id === project.project_id &&
-            classifyThread(thread, options) === "working",
-        ),
-      );
-      return (
-        <ProjectRow
-          key={project.project_id}
-          project={project}
-          projectThreads={active}
-          threadCount={projectCounts.get(project.project_id) ?? 0}
-          selected={project.project_id === selectedProjectId}
-          collapsed={collapsedMap[project.project_id] === true}
-          showRevealInFinder={showRevealInFinder}
-          onSelectProject={onSelectProject}
-          onToggleCollapsed={setCollapsed}
-          onCreateThread={onCreateThread}
-          onOpenSettings={onOpenProjectSettings}
-          onDeleteProject={onDeleteProject}
-          onRevealProject={onRevealProject}
-          renderThreadRow={render}
-          workingRegion={workingRegionFor(working, project)}
-        />
-      );
-    });
-
-  const projectRows = renderProjectRows(
-    displayProjects,
-    [...activeThreads, ...workingThreads],
-    (thread, project) => renderThreadRow(thread, project),
-  );
-  const pinnedThreads = newestFirst(inbox.bySection.pinned);
-  const snoozedThreads = newestFirst(inbox.bySection.snoozed);
-
-  const noProjectActive = newestFirst(
-    activeThreads.filter((thread) => thread.project_id === NO_PROJECT_ID),
-  );
-  const noProjectWorking = newestFirst(
-    workingThreads.filter((thread) => thread.project_id === NO_PROJECT_ID),
-  );
-
   // Archived rows are the one host-wide projection; without it the inventory
   // cannot know they exist. `undefined` means the archive route is absent.
   const settledFromFallback = archivedThreads === undefined;
@@ -774,37 +466,21 @@ export function ThreadListColumn({
         project,
       };
     });
-    const hasNoProjectThreads = flatThreads.some(
-      (thread) => thread.project_id === NO_PROJECT_ID,
-    );
-    if (hasNoProjectThreads) {
-      const folder = known.get(NO_PROJECT_ID);
-      const noProjectRows = flatThreads.filter(
-        (thread) => thread.project_id === NO_PROJECT_ID,
-      );
+    // The hidden space has a folder only while it has a thread that is neither
+    // archived nor snoozed, so archiving its last row removes the folder.
+    const noProjectFolder = known.get(NO_PROJECT_ID);
+    if (noProjectFolder) {
       rows.push({
         projectId: NO_PROJECT_ID,
-        name: folder?.name ?? noProjectPlaceholder.name,
-        threads: folder?.threads ?? [],
-        count:
-          folder?.count ??
-          noProjectRows.filter(
-            (thread) =>
-              classifyThread(thread, options) !== "settled" &&
-              classifyThread(thread, options) !== "snoozed",
-          ).length,
-        statusDot: folder?.statusDot ?? highestPriorityDot(noProjectRows),
+        name: noProjectFolder.name,
+        threads: noProjectFolder.threads,
+        count: noProjectFolder.count,
+        statusDot: noProjectFolder.statusDot,
         project: noProjectPlaceholder,
       });
     }
     return rows;
-  }, [
-    inbox.folders,
-    displayProjects,
-    flatThreads,
-    noProjectPlaceholder,
-    options,
-  ]);
+  }, [inbox.folders, displayProjects, noProjectPlaceholder]);
 
   // The rendered order drives Shift ranges; it follows the DOM order the
   // inbox and folder view paint, including archived rows.
@@ -814,29 +490,19 @@ export function ThreadListColumn({
         collapsedMap[folder.projectId] === true ? [] : folder.threads,
       );
     }
-    const rows: Thread[] = [...pinnedThreads];
-    for (const project of displayProjects) {
-      rows.push(
-        ...activeThreads.filter(
-          (thread) => thread.project_id === project.project_id,
-        ),
-        ...workingThreads.filter(
-          (thread) => thread.project_id === project.project_id,
-        ),
-      );
-    }
-    rows.push(...noProjectActive, ...noProjectWorking, ...snoozedThreads);
-    return rows;
+    return [
+      ...pinnedThreads,
+      ...activeThreads,
+      ...workingThreads,
+      ...snoozedThreads,
+    ];
   }, [
     mode,
     folderRows,
     collapsedMap,
     pinnedThreads,
-    displayProjects,
     activeThreads,
     workingThreads,
-    noProjectActive,
-    noProjectWorking,
     snoozedThreads,
   ]);
 
@@ -953,40 +619,70 @@ export function ThreadListColumn({
                   No projects yet.
                 </p>
               ) : (
-                folderRows.map((folder) => {
-                  const collapsed = collapsedMap[folder.projectId] === true;
-                  return (
-                    <div key={folder.projectId} className="flex flex-col">
-                      <FolderHeader
-                        projectId={folder.projectId}
-                        name={folder.name}
-                        count={folder.count}
-                        dot={folder.statusDot}
-                        collapsed={collapsed}
-                        onToggle={(projectId) =>
-                          setCollapsed(
-                            projectId,
-                            collapsedMap[projectId] !== true,
-                          )
-                        }
-                        onSelectProject={onSelectProject}
-                      />
-                      {collapsed ? null : (
-                        <div className="mt-1 mb-1 ml-4 flex flex-col gap-1 border-l border-border pl-2">
-                          {folder.threads.length === 0 ? (
-                            <p className="px-1 text-xs text-muted-foreground">
-                              No conversations yet.
-                            </p>
-                          ) : (
-                            folder.threads.map((thread) =>
-                              renderThreadRow(thread, folder.project),
-                            )
+                <ul className="flex flex-col gap-1">
+                  {folderRows.map((folder) => {
+                    const collapsed = collapsedMap[folder.projectId] === true;
+                    const isNoProject = folder.projectId === NO_PROJECT_ID;
+                    return (
+                      <li key={folder.projectId} className="flex flex-col">
+                        <div className="group relative flex flex-col">
+                          <FolderHeader
+                            projectId={folder.projectId}
+                            name={folder.name}
+                            count={folder.count}
+                            dot={folder.statusDot}
+                            collapsed={collapsed}
+                            onToggle={(projectId) =>
+                              setCollapsed(
+                                projectId,
+                                collapsedMap[projectId] !== true,
+                              )
+                            }
+                            onSelectProject={onSelectProject}
+                          />
+                          {isNoProject ? null : (
+                            <div
+                              className={cn(
+                                "pointer-events-none absolute top-1 right-1 opacity-0 transition-opacity",
+                                "group-hover:pointer-events-auto group-hover:opacity-100",
+                                "group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+                              )}
+                            >
+                              <ProjectActionsMenu
+                                showRevealInFinder={showRevealInFinder}
+                                onCopyName={() => {
+                                  void copyProjectName(folder.name);
+                                }}
+                                onOpenSettings={() =>
+                                  onOpenProjectSettings?.(folder.projectId)
+                                }
+                                onRevealInFinder={() =>
+                                  onRevealProject?.(folder.project)
+                                }
+                                onDelete={() => {
+                                  void removeProject(folder.projectId);
+                                }}
+                              />
+                            </div>
+                          )}
+                          {collapsed ? null : (
+                            <div className="mt-1 mb-1 ml-4 flex flex-col gap-1 border-l border-border pl-2">
+                              {folder.threads.length === 0 ? (
+                                <p className="px-1 text-xs text-muted-foreground">
+                                  No conversations yet.
+                                </p>
+                              ) : (
+                                folder.threads.map((thread) =>
+                                  renderThreadRow(thread, folder.project),
+                                )
+                              )}
+                            </div>
                           )}
                         </div>
-                      )}
-                    </div>
-                  );
-                })
+                      </li>
+                    );
+                  })}
+                </ul>
               )}
             </div>
           ) : (
@@ -1016,33 +712,34 @@ export function ThreadListColumn({
                 data-inbox-section="active"
                 className="flex flex-col gap-0.5"
               >
-                <SectionHeader
-                  title="Active"
-                  count={activeThreads.length + workingThreads.length}
-                />
+                <SectionHeader title="Active" count={activeThreads.length} />
                 {displayProjects.length === 0 &&
-                noProjectThreads === undefined ? (
+                noProjectThreads === undefined &&
+                activeThreads.length === 0 ? (
                   <p className="px-2 text-xs text-muted-foreground">
                     No projects yet.
                   </p>
                 ) : (
-                  <ul className="flex flex-col gap-0.5">{projectRows}</ul>
+                  activeThreads.map((thread) =>
+                    renderThreadRow(thread, projectForThread(thread), true),
+                  )
                 )}
-                {noProjectThreads !== undefined ? (
-                  <section
-                    aria-label="No Project"
-                    className="mt-1 flex flex-col gap-0.5 border-t border-border pt-1"
-                  >
-                    <h2 className="px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-                      {noProjectPlaceholder.name}
-                    </h2>
-                    {noProjectActive.map((thread) =>
-                      renderThreadRow(thread, noProjectPlaceholder),
-                    )}
-                    {workingRegionFor(noProjectWorking, noProjectPlaceholder)}
-                  </section>
-                ) : null}
               </section>
+              {workingShelf && workingThreads.length > 0 ? (
+                <section
+                  aria-label="Working"
+                  data-inbox-section="working"
+                  className="flex flex-col gap-0.5"
+                >
+                  <SectionHeader
+                    title="Working"
+                    count={workingThreads.length}
+                  />
+                  {workingThreads.map((thread) =>
+                    renderThreadRow(thread, projectForThread(thread), true),
+                  )}
+                </section>
+              ) : null}
               <section
                 aria-label="Snoozed"
                 data-inbox-section="snoozed"
@@ -1125,6 +822,11 @@ export function ThreadListColumn({
           }
         </>
       )}
+      {projectActionError ? (
+        <p role="alert" className="px-2 text-[11px] text-danger">
+          {projectActionError}
+        </p>
+      ) : null}
       <ThreadContextMenu
         open={context !== null}
         x={context?.x ?? 0}
