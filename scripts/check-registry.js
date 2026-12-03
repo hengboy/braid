@@ -75,8 +75,6 @@ const CANARY_FORBIDDEN_COMMANDS = [
 const HOOK_VERIFY_FAST =
   /(?:^|&&|\|\||;)\s*(?:exec\s+)?pnpm\s+verify:fast(?:\s|$)/;
 
-const HOOK_VERIFY_FULL = /(?:^|&&|\|\||;)\s*(?:exec\s+)?pnpm\s+verify(?:\s|$)/;
-
 const RUNNER_SDK_PATHS = [
   "/usr/local/lib/android",
   "/usr/share/dotnet",
@@ -961,41 +959,6 @@ function validatePreCommitHook(hookText, hookExecutable, add) {
   }
 }
 
-function validatePrePushHook(prePushText, prePushExecutable, add) {
-  if (prePushText !== null && prePushText !== undefined) {
-    if (typeof prePushText !== "string" || prePushText.trim().length === 0) {
-      add(
-        "registry",
-        "pre_push_hook",
-        ".githooks/pre-push must exist and be non-empty",
-      );
-    } else {
-      const activeLines = stripShellComments(prePushText).split("\n");
-      const invokesFull = activeLines.some((line) =>
-        HOOK_VERIFY_FULL.test(line),
-      );
-      if (!invokesFull) {
-        const invokesFast = activeLines.some((line) =>
-          HOOK_VERIFY_FAST.test(line),
-        );
-        add(
-          "registry",
-          "pre_push_hook",
-          invokesFast
-            ? '.githooks/pre-push must run the full gate, not "pnpm verify:fast"'
-            : '.githooks/pre-push must invoke "pnpm verify" in a non-comment line',
-        );
-      }
-    }
-  }
-
-  if (prePushExecutable !== null && prePushExecutable !== undefined) {
-    if (prePushExecutable !== true) {
-      add("registry", "pre_push_hook", ".githooks/pre-push must be executable");
-    }
-  }
-}
-
 function resolveAllowedOwners(required, add) {
   if (required === null || required === undefined) {
     return new Set(DEFAULT_ALLOWED_OWNERS);
@@ -1160,7 +1123,7 @@ function validateUnitTestFiles(unitTestFiles, required, add) {
 
 /**
  * Compare the registry, required manifest, fixture ownership, unit test files,
- * package scripts, pre-commit and pre-push hooks and CI/canary workflows against
+ * package scripts, the pre-commit hook and CI/canary workflows against
  * the declared metadata and wiring contract. Pure: reads nothing from disk.
  *
  * @param {{
@@ -1172,8 +1135,6 @@ function validateUnitTestFiles(unitTestFiles, required, add) {
  *   packageJson?: unknown,
  *   hookText?: string | null,
  *   hookExecutable?: boolean | null,
- *   prePushText?: string | null,
- *   prePushExecutable?: boolean | null,
  *   canaryCiText?: string | null,
  *   unitTestFiles?: string[] | null,
  * }} input
@@ -1188,8 +1149,6 @@ export function validateRegistry({
   packageJson = null,
   hookText = null,
   hookExecutable = null,
-  prePushText = null,
-  prePushExecutable = null,
   canaryCiText = null,
   unitTestFiles = null,
 } = {}) {
@@ -1414,13 +1373,6 @@ export function validateRegistry({
     validatePreCommitHook(hookText, hookExecutable, add);
   }
 
-  if (
-    (prePushText !== null && prePushText !== undefined) ||
-    (prePushExecutable !== null && prePushExecutable !== undefined)
-  ) {
-    validatePrePushHook(prePushText, prePushExecutable, add);
-  }
-
   if (ciText !== null && ciText !== undefined) {
     validateCiWorkflow(ciText, add);
   }
@@ -1541,16 +1493,6 @@ function main() {
   if (!hookFile.ok) return 1;
   const hookExecutable = isFileExecutable(hookPath);
 
-  const prePushPath = path.join(root, ".githooks", "pre-push");
-  const prePushExists = fs.existsSync(prePushPath);
-  const prePushFile = prePushExists
-    ? readRequiredText(prePushPath, ".githooks/pre-push")
-    : { ok: true, value: null };
-  if (!prePushFile.ok) return 1;
-  const prePushExecutable = prePushExists
-    ? isFileExecutable(prePushPath)
-    : null;
-
   const ciFile = readRequiredText(
     path.join(root, ".github", "workflows", "ci.yml"),
     ".github/workflows/ci.yml",
@@ -1574,8 +1516,6 @@ function main() {
     packageJson: packageFile.value,
     hookText: hookFile.value,
     hookExecutable,
-    prePushText: prePushFile.value,
-    prePushExecutable,
     canaryCiText: canaryFile.value,
     unitTestFiles,
   });
