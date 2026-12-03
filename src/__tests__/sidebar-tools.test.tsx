@@ -422,6 +422,27 @@ describe("sidebar tool pages", () => {
     expect(
       within(secondSidebar).getByRole("button", { name: "Issues" }),
     ).toBeInTheDocument();
+
+    const actionGroups = within(secondSidebar).getAllByRole("group", {
+      name: "Sidebar actions",
+    });
+    expect(actionGroups).toHaveLength(1);
+    const actionGroup = actionGroups[0];
+    const actionButtons = within(actionGroup).getAllByRole("button");
+    expect(actionButtons).toHaveLength(5);
+    for (const name of [
+      "Usage",
+      "Pull requests",
+      "Issues",
+      "Settings",
+      "Approvals",
+    ]) {
+      const button = within(actionGroup).getByRole("button", { name });
+      expect(button).toHaveAttribute("title", name);
+    }
+    for (const button of actionButtons) {
+      expect(button.textContent).toBe("");
+    }
   });
 
   it("replaces the workspace, hides the drawer and restores it on Back", async () => {

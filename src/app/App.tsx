@@ -491,8 +491,8 @@ export function App({ client, manager }: AppProps) {
   const descriptor: HostDescriptor | undefined = host?.descriptor;
   const projects = host?.projects ?? [];
   // An archived row never reaches the visible groups or the implicit selection
-  // fallback, but an explicit selection may still name one: opening a settled
-  // thread from the archived group shows it read-only without unarchiving it.
+  // fallback, but an explicit selection may still name one: opening an archived
+  // thread from the Archived group shows it read-only without unarchiving it.
   const threads = (host?.threads ?? []).filter(
     (thread) => thread.archived_at === null || thread.archived_at === undefined,
   );

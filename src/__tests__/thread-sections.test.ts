@@ -1,13 +1,13 @@
 import type { Thread, ThreadStatus } from "@braid/protocol-ts";
 import { describe, expect, it } from "vitest";
 import {
+  ARCHIVED_INITIAL_COUNT,
+  ARCHIVED_PAGE_SIZE,
   buildInboxSections,
   classifyThread,
   highestPriorityDot,
   type InboxViewMode,
-  nextSettledCount,
-  SETTLED_INITIAL_COUNT,
-  SETTLED_PAGE_SIZE,
+  nextArchivedCount,
   type StatusDot,
   statusDot,
   type ThreadSectionId,
@@ -17,8 +17,8 @@ import {
  * Public classification contract for the thread inbox. Implementation must
  * export exactly these names from `src/features/thread/thread-sections.ts`:
  * `classifyThread(thread, options)`, `buildInboxSections(threads, options)`,
- * `statusDot(thread)`, `highestPriorityDot(threads)`, `nextSettledCount(shown)`,
- * `SETTLED_INITIAL_COUNT`, `SETTLED_PAGE_SIZE`, and the `InboxViewMode`,
+ * `statusDot(thread)`, `highestPriorityDot(threads)`, `nextArchivedCount(shown)`,
+ * `ARCHIVED_INITIAL_COUNT`, `ARCHIVED_PAGE_SIZE`, and the `InboxViewMode`,
  * `ThreadSectionId` and `StatusDot` types.
  */
 const NOW = 1_000_000;
@@ -67,7 +67,7 @@ describe("thread section classification", () => {
     const working = row("working", { status: "auth_required" });
     const active = row("active");
 
-    expect(classifyThread(everything, INBOX)).toBe("settled");
+    expect(classifyThread(everything, INBOX)).toBe("archived");
     expect(classifyThread({ ...everything, archived_at: null }, INBOX)).toBe(
       "snoozed",
     );
@@ -89,17 +89,17 @@ describe("thread section classification", () => {
     const assigned = Object.values(result.bySection).flat();
     expect(assigned).toHaveLength(5);
     expect(new Set(assigned.map((thread) => thread.thread_id)).size).toBe(5);
-    expect(ids(result.bySection.settled)).toEqual(["everything"]);
+    expect(ids(result.bySection.archived)).toEqual(["everything"]);
     expect(ids(result.bySection.snoozed)).toEqual(["snoozed"]);
     expect(ids(result.bySection.pinned)).toEqual(["pinned"]);
     expect(ids(result.bySection.working)).toEqual(["working"]);
     expect(ids(result.bySection.active)).toEqual(["active"]);
   });
 
-  it("renders sections in Pinned, Active, Working, Snoozed, Settled order", () => {
+  it("renders sections in Pinned, Active, Working, Snoozed, Archived order", () => {
     const result = buildInboxSections(
       [
-        row("settled", { archived_at: 90 }),
+        row("archived", { archived_at: 90 }),
         row("snoozed", { snoozed_until: NOW + 60_000 }),
         row("working", { status: "preparing" }),
         row("active"),
@@ -112,14 +112,14 @@ describe("thread section classification", () => {
       "active",
       "working",
       "snoozed",
-      "settled",
+      "archived",
     ] as ThreadSectionId[]);
     expect(result.sections.map((section) => section.title)).toEqual([
       "Pinned",
       "Active",
       "Working",
       "Snoozed",
-      "Settled",
+      "Archived",
     ]);
   });
 
@@ -167,7 +167,7 @@ describe("thread section classification", () => {
         row("archived-working", { status: "working", archived_at: 90 }),
         INBOX,
       ),
-    ).toBe("settled");
+    ).toBe("archived");
   });
 
   it("lists each project's pinned, active and working rows newest-first in folder mode", () => {
@@ -253,29 +253,29 @@ describe("thread section classification", () => {
     expect(highestPriorityDot([row("a", { status: "idle" })])).toBe("none");
   });
 
-  it("paginates Settled ten initially and twenty-five per Show more", () => {
-    expect(SETTLED_INITIAL_COUNT).toBe(10);
-    expect(SETTLED_PAGE_SIZE).toBe(25);
-    expect(nextSettledCount(0)).toBe(10);
-    expect(nextSettledCount(10)).toBe(35);
-    expect(nextSettledCount(35)).toBe(60);
+  it("paginates Archived ten initially and twenty-five per Show more", () => {
+    expect(ARCHIVED_INITIAL_COUNT).toBe(10);
+    expect(ARCHIVED_PAGE_SIZE).toBe(25);
+    expect(nextArchivedCount(0)).toBe(10);
+    expect(nextArchivedCount(10)).toBe(35);
+    expect(nextArchivedCount(35)).toBe(60);
 
-    const settled = Array.from({ length: 80 }, (_, index) =>
-      row(`settled-${index}`, { archived_at: 90, updated_at: index }),
+    const archived = Array.from({ length: 80 }, (_, index) =>
+      row(`archived-${index}`, { archived_at: 90, updated_at: index }),
     );
-    const result = buildInboxSections([...settled, row("active")], INBOX);
-    expect(result.bySection.settled).toHaveLength(80);
+    const result = buildInboxSections([...archived, row("active")], INBOX);
+    expect(result.bySection.archived).toHaveLength(80);
     expect(
-      ids(result.bySection.settled.slice(0, SETTLED_INITIAL_COUNT)),
-    ).toEqual(ids(settled.slice(0, 10)));
+      ids(result.bySection.archived.slice(0, ARCHIVED_INITIAL_COUNT)),
+    ).toEqual(ids(archived.slice(0, 10)));
     expect(
       ids(
-        result.bySection.settled.slice(
+        result.bySection.archived.slice(
           0,
-          nextSettledCount(SETTLED_INITIAL_COUNT),
+          nextArchivedCount(ARCHIVED_INITIAL_COUNT),
         ),
       ),
-    ).toEqual(ids(settled.slice(0, 35)));
+    ).toEqual(ids(archived.slice(0, 35)));
   });
 
   it("returns an expired snooze to Pinned or Active from the minute tick alone", () => {

@@ -709,7 +709,7 @@ function renderApp(client: FakeClient) {
 /**
  * The delivered sidebar opens as a flat inbox; project folder rows, collapse,
  * the merged No Project folder and project lifecycle actions live in folder
- * view. The Settled group stays global in both arrangements.
+ * view. The Archived group stays global in both arrangements.
  */
 async function useFolderView(
   user: ReturnType<typeof userEvent.setup>,
@@ -6034,11 +6034,11 @@ describe("global archived sidebar section", () => {
     section: HTMLElement;
   }> {
     const section = await within(sidebar).findByRole("region", {
-      name: "Settled",
+      name: "Archived",
     });
-    expect(section, "Settled region").toHaveAttribute(
+    expect(section, "Archived region").toHaveAttribute(
       "data-inbox-section",
-      "settled",
+      "archived",
     );
     const header = within(section).getByRole("button", {
       name: "Archived",
@@ -6051,7 +6051,7 @@ describe("global archived sidebar section", () => {
     return { header, section };
   }
 
-  /** The Settled group stays global; folder view supplies the project rows. */
+  /** The Archived group stays global; folder view supplies the project rows. */
   function archivedCard(section: HTMLElement, title: string): HTMLElement {
     const card = within(section).getByText(title).closest("[data-thread-card]");
     expect(card, `${title} archived row`).not.toBeNull();
@@ -6147,7 +6147,7 @@ describe("global archived sidebar section", () => {
     expect(projectRows.length).toBeGreaterThan(0);
 
     expect(
-      sidebar.querySelectorAll('[data-inbox-section="settled"]'),
+      sidebar.querySelectorAll('[data-inbox-section="archived"]'),
     ).toHaveLength(1);
     expect(
       within(sidebar).getAllByRole("button", { name: "Archived" }),
@@ -6374,12 +6374,12 @@ describe("global archived sidebar section", () => {
     }
   });
 
-  it("pages more than ten settled rows through Show more", async () => {
+  it("pages more than ten archived rows through Show more", async () => {
     const user = userEvent.setup();
     const rows = Array.from({ length: 12 }, (_, index) =>
       archivedThread(
-        `thread-settled-${index}`,
-        `Settled thread ${index}`,
+        `thread-archived-page-${index}`,
+        `Archived thread ${index}`,
         "proj-1",
         100 - index,
       ),

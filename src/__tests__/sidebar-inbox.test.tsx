@@ -656,7 +656,7 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     expect(within(root).getByText("Alpha thread")).toBeInTheDocument();
   });
 
-  it("narrows Settled to the filtered projects and restores it when cleared", async () => {
+  it("narrows Archived to the filtered projects and restores it when cleared", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -717,7 +717,7 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       expect(within(activeSection).getAllByRole("article")).toHaveLength(3),
     );
     expect(
-      within(screen.getByRole("region", { name: "Settled" })).getAllByRole(
+      within(screen.getByRole("region", { name: "Archived" })).getAllByRole(
         "article",
       ),
     ).toHaveLength(3);
@@ -741,19 +741,19 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     expect(within(activeSection).getByText("Gamma active")).toBeInTheDocument();
     expect(within(activeSection).queryByText("Beta active")).toBeNull();
 
-    const filteredSettled = screen.getByRole("region", { name: "Settled" });
-    const filteredSettledIds = [
-      ...filteredSettled.querySelectorAll("[data-thread-card]"),
+    const filteredArchived = screen.getByRole("region", { name: "Archived" });
+    const filteredArchivedIds = [
+      ...filteredArchived.querySelectorAll("[data-thread-card]"),
     ].map((row) => row.getAttribute("data-thread-id"));
-    expect(filteredSettledIds).toEqual(
+    expect(filteredArchivedIds).toEqual(
       expect.arrayContaining(["archived-a", "archived-c"]),
     );
-    expect(filteredSettledIds).not.toContain("archived-b");
-    const filteredSettledRow = filteredSettled.querySelector(
+    expect(filteredArchivedIds).not.toContain("archived-b");
+    const filteredArchivedRow = filteredArchived.querySelector(
       '[data-thread-id="archived-a"]',
     );
-    expect(filteredSettledRow?.textContent ?? "").toContain("Alpha archived");
-    expect(filteredSettledRow?.textContent ?? "").not.toContain(
+    expect(filteredArchivedRow?.textContent ?? "").toContain("Alpha archived");
+    expect(filteredArchivedRow?.textContent ?? "").not.toContain(
       "Archived thread",
     );
     expect(within(root).queryByText("Beta archived")).toBeNull();
@@ -767,17 +767,17 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       expect(within(activeSection).getAllByRole("article")).toHaveLength(3),
     );
     expect(within(activeSection).getByText("Beta active")).toBeInTheDocument();
-    const restoredSettled = screen.getByRole("region", { name: "Settled" });
+    const restoredArchived = screen.getByRole("region", { name: "Archived" });
     await waitFor(() =>
       expect(
-        [...restoredSettled.querySelectorAll("[data-thread-card]")].map((row) =>
-          row.getAttribute("data-thread-id"),
+        [...restoredArchived.querySelectorAll("[data-thread-card]")].map(
+          (row) => row.getAttribute("data-thread-id"),
         ),
       ).toEqual(expect.arrayContaining(["archived-b"])),
     );
   });
 
-  it("reflects a committed archive in a filtered Settled projection", async () => {
+  it("reflects a committed archive in a filtered Archived projection", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -792,16 +792,16 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     });
     const archived = [
       thread({
-        thread_id: "settled-a",
+        thread_id: "archived-a",
         project_id: "proj-a",
-        title: "Alpha settled",
+        title: "Alpha archived",
         archived_at: 40,
         updated_at: 40,
       }),
       thread({
-        thread_id: "settled-b",
+        thread_id: "archived-b",
         project_id: "proj-b",
-        title: "Beta settled",
+        title: "Beta archived",
         archived_at: 30,
         updated_at: 30,
       }),
@@ -814,10 +814,12 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
 
     renderApp(client);
     await sidebar();
-    const settled = await screen.findByRole("region", { name: "Settled" });
+    const archivedRegion = await screen.findByRole("region", {
+      name: "Archived",
+    });
     await waitFor(() =>
       expect(
-        settled.querySelector('[data-thread-id="settled-a"]'),
+        archivedRegion.querySelector('[data-thread-id="archived-a"]'),
       ).not.toBeNull(),
     );
 
@@ -830,14 +832,17 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       ).toBeNull(),
     );
     expect(
-      settled.querySelector('[data-thread-id="settled-a"]')?.textContent ?? "",
-    ).toContain("Alpha settled");
-    expect(settled.querySelector('[data-thread-id="settled-b"]')).toBeNull();
+      archivedRegion.querySelector('[data-thread-id="archived-a"]')
+        ?.textContent ?? "",
+    ).toContain("Alpha archived");
+    expect(
+      archivedRegion.querySelector('[data-thread-id="archived-b"]'),
+    ).toBeNull();
 
     archiveViaEvent(client, live);
 
     await waitFor(() => {
-      const row = settled.querySelector('[data-thread-id="live-alpha"]');
+      const row = archivedRegion.querySelector('[data-thread-id="live-alpha"]');
       expect(row).not.toBeNull();
       expect(row?.textContent ?? "").toContain("Live alpha work");
     });
@@ -885,14 +890,14 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       }),
     );
     projectsByThread.set(NO_PROJECT_ID, []);
-    // The committed archive moves the row into the live Settled projection, so
+    // The committed archive moves the row into the live Archived projection, so
     // it leaves the Active list instead of disappearing from the sidebar.
     const activeRegion = screen.getByRole("region", { name: "Active" });
     await waitFor(() =>
       expect(within(activeRegion).queryByText("Scratch thread")).toBeNull(),
     );
     expect(
-      within(screen.getByRole("region", { name: "Settled" })).getByText(
+      within(screen.getByRole("region", { name: "Archived" })).getByText(
         "Scratch thread",
       ),
     ).toBeInTheDocument();
@@ -1075,7 +1080,7 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
 
 /**
  * Step 8 observable contracts. The section containers use role `region` with
- * labels Pinned/Active/Working/Snoozed/Settled and `data-inbox-section`;
+ * labels Pinned/Active/Working/Snoozed/Archived and `data-inbox-section`;
  * folder headers are buttons named `<project> folder` with `data-folder-header`
  * and `data-status-dot`; rows keep `[data-thread-card][data-thread-id]` and add
  * `data-status-dot`, `data-archived`, `data-snoozed` and `data-selected`.
@@ -1184,7 +1189,7 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     return screen.findByRole("dialog", { name: "Snooze thread" });
   }
 
-  it("renders named sections with counts and dots, and Settled reveals 10 then 25", async () => {
+  it("renders named sections with counts and dots, and Archived reveals 10 then 25", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -1195,7 +1200,7 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
       arranged({ thread_id: "snoozed", snoozed_until: BASE + 60_000 }),
       ...Array.from({ length: 40 }, (_, index) =>
         arranged({
-          thread_id: `settled-${index}`,
+          thread_id: `archived-${index}`,
           archived_at: BASE,
           updated_at: index,
         }),
@@ -1211,18 +1216,22 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     expect(inSection("Working", "working")).toBe(true);
     expect(inSection("Snoozed", "snoozed")).toBe(true);
     expect(within(section("Working")).getByText(/1/)).toBeInTheDocument();
-    expect(within(section("Settled")).getAllByRole("article")).toHaveLength(10);
-    expect(within(section("Settled")).getByText("Settled").textContent).toMatch(
-      /40/,
+    expect(within(section("Archived")).getAllByRole("article")).toHaveLength(
+      10,
     );
+    expect(
+      within(section("Archived")).getByRole("button", { name: "Archived" }),
+    ).toHaveTextContent(/40/);
     expect(card("working")).toHaveAttribute("data-status-dot", "danger");
 
     await userEvent
       .setup()
       .click(
-        within(section("Settled")).getByRole("button", { name: "Show more" }),
+        within(section("Archived")).getByRole("button", { name: "Show more" }),
       );
-    expect(within(section("Settled")).getAllByRole("article")).toHaveLength(35);
+    expect(within(section("Archived")).getAllByRole("article")).toHaveLength(
+      35,
+    );
   });
 
   it("renders the inbox as one flat newest-first list naming each row's project", async () => {
@@ -1567,7 +1576,7 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     }
   });
 
-  it("drag to Pinned pins and drag to Settled archives the selected set", async () => {
+  it("drag to Pinned pins and drag to Archived archives the selected set", async () => {
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -1608,13 +1617,13 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
 
     const second = transfer();
     fireEvent.dragStart(card("one"), { dataTransfer: second });
-    fireEvent.dragOver(section("Settled"), { dataTransfer: second });
-    fireEvent.drop(section("Settled"), { dataTransfer: second });
+    fireEvent.dragOver(section("Archived"), { dataTransfer: second });
+    fireEvent.drop(section("Archived"), { dataTransfer: second });
     await waitFor(() =>
       expect(dispatched(client, "thread_archive")).toHaveLength(2),
     );
-    expect(inSection("Settled", "one")).toBe(true);
-    expect(inSection("Settled", "two")).toBe(true);
+    expect(inSection("Archived", "one")).toBe(true);
+    expect(inSection("Archived", "two")).toBe(true);
 
     const beforeInert = dispatched(client, "thread_archive").length;
     const inert = transfer();

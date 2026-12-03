@@ -1643,7 +1643,7 @@
     {
       "id": "sidebar-inbox",
       "name": "Thread inbox, arrangement and navigation",
-      "aliases": ["sidebar-inbox", "thread-inbox", "thread-sections", "folder-view", "thread-pin", "thread-snooze", "settled-pagination", "thread-drag", "composer-thread-reference", "navigation-history", "arrangement-undo"],
+      "aliases": ["sidebar-inbox", "thread-inbox", "thread-sections", "folder-view", "thread-pin", "thread-snooze", "archived-pagination", "thread-drag", "composer-thread-reference", "navigation-history", "arrangement-undo"],
       "module_root": "workbench-ui",
       "entries": ["src/features/thread/thread-sections.ts"],
       "symbols": [
@@ -1720,7 +1720,7 @@
       "depends_on": ["protocol", "client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Classifies every thread into one Pinned/Active/Working/Snoozed/Settled section with the documented precedence, renders inbox and folder arrangements with No Project visibility and Settled pagination, persists sidebar mode and Working shelf, searches titles and turn text through the bounded read, records a 50-entry navigation history, and offers selection, drag, context menus, composer thread references and transient arrangement undo.",
+      "responsibility": "Classifies every thread into one Pinned/Active/Working/Snoozed/Archived section with the documented precedence, renders inbox and folder arrangements with No Project visibility and Archived pagination, aligns the inbox section titles with the PROJECTS heading, keeps the footer's Usage, Pull requests, Issues, Settings and Approvals controls in one icon-only row, persists sidebar mode and Working shelf, searches titles and turn text through the bounded read, records a 50-entry navigation history, and offers selection, drag, context menus, composer thread references and transient arrangement undo.",
       "read_scope": [
         "src/__tests__/navigation-history.test.ts",
         "src/__tests__/sidebar-inbox.test.tsx",

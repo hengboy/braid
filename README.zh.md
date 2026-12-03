@@ -453,15 +453,18 @@ cargo tauri build                                # 需要 Tauri CLI
 侧边栏是主要的导航界面，两种排列由同一套宿主算法驱动。
 
 - **收件箱或文件夹。** `src/features/thread/thread-sections.ts` 把每个线程恰好归入 Pinned、Active、
-  Working、Snoozed 或 Settled 之一，优先级同上；Settled 是任何已归档行，未来的稍后提醒优先于置顶，
-  Working 在启用 Working 层架时恰好是 preparing、working、waiting-approval 与 auth-required。文件夹
-  模式把置顶与活跃行折入项目，Snoozed 与 Settled 保持全局，合并隐藏的 No Project 线程并把其文件夹排在
-  最后。Settled 先显示 10 行，每次 **Show more** 再显示 25 行。该选择与 Working 层架以 `sidebar.mode`
-  和 `sidebar.workingShelf` 与既有偏好一同持久化。
+  Working、Snoozed 或 Archived 之一，优先级同上；Archived 是任何已归档行，其分组 id 为 `archived`，
+  未来的稍后提醒优先于置顶，Working 在启用 Working 层架时恰好是 preparing、working、waiting-approval
+  与 auth-required。收件箱分组是这同一份列表的宿主级状态分组，而不是 PROJECTS 标题的子级；只有文件夹
+  模式把行嵌套在项目文件夹下，将置顶与活跃行折入其中而 Snoozed 与 Archived 保持全局，合并隐藏的
+  No Project 线程并把其文件夹排在最后。Pinned、Active、Working、Snoozed 与 Archived 的标题与
+  PROJECTS 标题共享同一左边缘，分组的状态点跟在标题之后而不使标题位移。Archived 先显示 10 行，每次
+  **Show more** 再显示 25 行。该选择与 Working 层架以 `sidebar.mode` 和 `sidebar.workingShelf` 与
+  既有偏好一同持久化。
 - **持久排列。** `thread_pin`、`thread_unpin`、`thread_snooze` 与 `thread_wake` 写入迁移
   `0006_thread_arrangement.sql` 带来的可空 `pinned_at` 与 `snoozed_until` 列。稍后提醒必须严格在未来
   且不超过十年；置顶与稍后提醒拒绝已归档线程，归档会保留排列标记。行支持 Cmd/Ctrl 与 Shift 多选、
-  批量上下文菜单、置顶/稍后提醒/唤醒/归档操作、拖到 Pinned 或 Settled，以及向撰写器拖放时为每行插入
+  批量上下文菜单、置顶/稍后提醒/唤醒/归档操作、拖到 Pinned 或 Archived，以及向撰写器拖放时为每行插入
   一个 `braid-ctx://v1/thread/<id>` 引用。
 - **搜索、筛选与历史。** 固定工具栏通过 `GET /api/threads/search` 搜索线程标题与已持久化的轮次文本，
   上限 50 行，标题匹配优先、线程去重，对早于该路由的宿主回退到本地标题搜索。方向键移动高亮，Enter
@@ -471,7 +474,9 @@ cargo tauri build                                # 需要 Tauri CLI
 - **工具页。** Usage 按 provider、模型与项目聚合 `proj_turns.usage_json`，周期钳制在 `1..=365` 天，
   并解析项目名与 No Project 标签。Pull requests 与 Issues 按项目读取实时代码托管数据，分别以
   `supports_pr_sync` 与 `supports_issue_sync` 为门控；缺少对应能力位的旧对等宿主隐藏该入口，而缺失或
-  未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。
+  未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。页脚把 Usage、
+  Pull requests、Issues、Settings 与 Approvals 保持为一行纯图标按钮，每个按钮都有无障碍名称与匹配的
+  title，待处理审批徽标位于 Approvals 图标上。
 - **Provider 维护。** 只有编译内置的描述符可以执行：`codex update`、`claude update` 与
   `opencode upgrade`。客户端看到确切的命令，并只能通过确认其摘要来启动；一个宿主级槽位串行执行，
   任务上限十五分钟并保留 16 KiB 输出尾部，只有更新后的健康探测达到至少期望的最新版本才报告成功。
