@@ -1,10 +1,11 @@
 use serde_json::{Value, json};
 
 use braid_protocol::domain::{
-    Approval, ApprovalDecision, ApprovalStatus, InteractionMode, PermissionMode, ServerEvent,
-    SubagentRun, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata, ToolCallProgress,
-    ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata, ToolSkillMetadata,
-    ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, Turn, TurnStatus,
+    Activity, Approval, ApprovalDecision, ApprovalStatus, InteractionMode, PermissionMode,
+    ServerEvent, SubagentRun, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata,
+    ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata,
+    ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, Turn,
+    TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -2830,4 +2831,92 @@ fn legacy_thread_and_approval_payloads_still_decode() {
     .expect("an approval without a subagent id must decode");
     assert_eq!(approval.status, ApprovalStatus::Approved);
     assert_eq!(approval.created_at, 1000);
+}
+
+/// REQ-019 / REQ-020 / REQ-022: the session-boundary dividers are additive activity kinds, while
+/// an activity row written by an older build keeps decoding.
+#[test]
+fn session_boundary_activity_kinds_are_additive() {
+    for expected in ["worktree_setup", "context_compaction", "fork"] {
+        let kind: ActivityKind = serde_json::from_value(json!(expected)).unwrap();
+        assert_eq!(
+            kind.as_str(),
+            expected,
+            "a session-boundary divider kind must stay known: {kind:?}"
+        );
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(expected));
+    }
+
+    let legacy: Activity = serde_json::from_value(json!({
+        "activity_id": "act-legacy",
+        "thread_id": "t-legacy",
+        "turn_id": "turn-legacy",
+        "kind": "system",
+        "summary": "old row",
+        "payload": { "message": "still readable" },
+        "created_at": 1000
+    }))
+    .expect("an activity row without a new divider kind must decode");
+    assert_eq!(legacy.kind, ActivityKind::System);
+    assert_eq!(legacy.payload, json!({ "message": "still readable" }));
+
+    let future: ActivityKind = serde_json::from_value(json!("future_divider")).unwrap();
+    assert_eq!(
+        future,
+        ActivityKind::Unknown,
+        "an unrecognized divider degrades instead of failing the row"
+    );
+}
+
+/// REQ-022 / REQ-024: the fork command is additive, and an older host's unknown-method behavior
+/// stays exactly as before.
+#[test]
+fn thread_fork_command_is_additive_and_unknown_methods_stay_unknown() {
+    let fork: Command = serde_json::from_value(json!({
+        "method": "thread_fork",
+        "thread_id": "t-source"
+    }))
+    .expect("thread_fork must decode");
+    let value = serde_json::to_value(&fork).unwrap();
+    assert_eq!(
+        value["method"],
+        json!("thread_fork"),
+        "thread_fork must be a known command: {fork:?}"
+    );
+    assert_eq!(value["thread_id"], json!("t-source"));
+
+    let unknown: Command = serde_json::from_value(json!({
+        "method": "thread_summon",
+        "thread_id": "t-source"
+    }))
+    .expect("an unknown command keeps decoding");
+    assert!(matches!(unknown, Command::Unknown));
+    assert_eq!(
+        serde_json::to_value(&unknown).unwrap()["method"],
+        json!("unknown"),
+        "an older build still rejects a newer method as unknown"
+    );
+}
+
+/// REQ-022 / REQ-024: a fork link is an optional, defaulted thread field so old rows and old
+/// clients still decode.
+#[test]
+fn thread_fork_link_is_an_optional_thread_field() {
+    let thread: Thread = serde_json::from_value(json!({
+        "thread_id": "t-legacy",
+        "project_id": "p-1",
+        "workspace_id": "ws-1",
+        "title": "Old thread",
+        "status": "idle",
+        "provider": "codex",
+        "model": "gpt-5"
+    }))
+    .expect("a legacy thread must decode");
+    let value = serde_json::to_value(&thread).unwrap();
+    assert!(
+        value
+            .get("forked_from_thread_id")
+            .is_some_and(serde_json::Value::is_null),
+        "a thread with no fork source must serialize a null link: {value}"
+    );
 }

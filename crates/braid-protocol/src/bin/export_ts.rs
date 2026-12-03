@@ -13,15 +13,16 @@ use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus,
     Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome,
     ApprovalRequest, ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
-    CheckpointUndoResult, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, Project,
-    PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult, QuickActionCommand,
-    QuickActionRunResult, QuickActionSummary, QuickActionTrustStatus, RestoreMode, ServerEvent,
-    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
-    SubagentSummary, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata, ToolCallProgress,
-    ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata, ToolSkillMetadata,
-    ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, TrustWarning, Turn, TurnStatus,
-    TurnUsage, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
-    WorkspaceMode, WorkspaceStatus,
+    CheckpointUndoResult, ContextCompactionPayload, DeliveryIntent, DispatchMode, InteractionMode,
+    PermissionMode, Project, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
+    QuickActionCommand, QuickActionRunResult, QuickActionSummary, QuickActionTrustStatus,
+    RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun,
+    SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata,
+    ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata,
+    ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, TrustWarning,
+    Turn, TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind,
+    WorkspaceMergeResult, WorkspaceMode, WorkspaceStatus, WorktreeSetupAction,
+    WorktreeSetupPayload, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -123,6 +124,7 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<ActionApprovalStatus>(cfg),
         chunk::<Activity>(cfg),
         chunk::<ActivityKind>(cfg),
+        chunk::<ContextCompactionPayload>(cfg),
         chunk::<Approval>(cfg),
         chunk::<ApprovalDecision>(cfg),
         chunk::<ApprovalKind>(cfg),
@@ -178,6 +180,9 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<WorkspaceMergeResult>(cfg),
         chunk::<WorkspaceMode>(cfg),
         chunk::<WorkspaceStatus>(cfg),
+        chunk::<WorktreeSetupAction>(cfg),
+        chunk::<WorktreeSetupPayload>(cfg),
+        chunk::<WorktreeSetupStatus>(cfg),
     ])
 }
 

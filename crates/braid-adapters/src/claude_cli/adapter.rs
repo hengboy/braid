@@ -946,7 +946,8 @@ async fn handle_frame(
     }
     match kind {
         "system" => {
-            if frame.get("subtype").and_then(Value::as_str) == Some("init") {
+            let subtype = frame.get("subtype").and_then(Value::as_str);
+            if subtype == Some("init") {
                 let session_id = frame
                     .get("session_id")
                     .and_then(Value::as_str)
@@ -959,6 +960,22 @@ async fn handle_frame(
                     tx,
                     NormalizedAgentEvent::TurnStarted {
                         provider_session_id: session_id,
+                    },
+                )
+                .await;
+            } else if subtype == Some("compact_boundary") {
+                let metadata = frame.get("compact_metadata");
+                send(
+                    tx,
+                    NormalizedAgentEvent::ContextCompacted {
+                        before_tokens: metadata
+                            .and_then(|metadata| metadata.get("pre_tokens"))
+                            .and_then(Value::as_u64),
+                        after_tokens: metadata
+                            .and_then(|metadata| metadata.get("post_tokens"))
+                            .and_then(Value::as_u64),
+                        failed: false,
+                        reason: None,
                     },
                 )
                 .await;

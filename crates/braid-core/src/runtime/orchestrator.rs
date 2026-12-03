@@ -16,12 +16,13 @@ use braid_protocol::domain::{
     ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus, Activity,
     ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest,
     ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
-    CheckpointUndoResult, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
-    QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus, RestoreMode, ServerEvent,
-    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus, Thread,
-    ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning, Turn,
-    TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
-    WorkspaceMode, WorkspaceStatus,
+    CheckpointUndoResult, ContextCompactionPayload, PromoteDispatchOutcome, PromoteToSteerResult,
+    QueueReorderResult, QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus,
+    RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun,
+    SubagentStatus, Thread, ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus,
+    TrustWarning, Turn, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind,
+    WorkspaceMergeResult, WorkspaceMode, WorkspaceStatus, WorktreeSetupAction,
+    WorktreeSetupPayload, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
@@ -784,6 +785,12 @@ impl Actor {
                 error: outcome.error,
             });
         }
+        // A fork needs its provider session forked before the copy transaction opens, so a slow
+        // provider call never holds the single writer; the transaction re-checks every guard before
+        // it writes any row.
+        if let Command::ThreadFork { thread_id } = &envelope.command {
+            return self.execute_thread_fork(&command_id, thread_id, now).await;
+        }
         // A cross-provider handoff is generated before the write transaction opens: the fast model
         // reads persisted state only, and a slow model must never hold the single writer open.
         let prepared_handoff = match &envelope.command {
@@ -854,6 +861,7 @@ impl Actor {
             Command::SessionHello(_)
             | Command::ThreadSubscribe(_)
             | Command::SubagentHistory { .. }
+            | Command::ThreadFork { .. }
             | Command::SubagentSteer { .. }
             | Command::SubagentCancel { .. }
             | Command::GlobalSubscribe
@@ -993,6 +1001,297 @@ impl Actor {
             data: outcome.data,
             error: outcome.error,
         })
+    }
+
+    /// Fork one idle shared-main conversation into a new thread.
+    ///
+    /// Every refusal is decided before the copy transaction writes a row, and the provider session
+    /// fork happens outside the transaction. The commit then writes the new thread, its copied
+    /// completed turns and attachment references, the source divider and the target creation event
+    /// together; both streams are published only after that commit.
+    async fn execute_thread_fork(
+        &self,
+        command_id: &str,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<CommandResponse, CoreError> {
+        let Some(source) = self.storage.get_thread(thread_id).await? else {
+            return Ok(fork_refusal(
+                command_id,
+                ErrorCode::NotFound,
+                format!("thread `{thread_id}` does not exist and cannot be forked"),
+            ));
+        };
+        if let Some(response) = self.fork_preconditions(&source).await? {
+            return Ok(fork_refusal(command_id, response.0, response.1));
+        }
+        let Some(adapter) = self.providers.get(&source.provider) else {
+            return Ok(fork_refusal(
+                command_id,
+                ErrorCode::Unsupported,
+                format!(
+                    "provider `{}` is not available here, so this conversation cannot be forked",
+                    source.provider
+                ),
+            ));
+        };
+        if !adapter.capabilities().supports_session_fork {
+            return Ok(fork_refusal(
+                command_id,
+                ErrorCode::Unsupported,
+                format!(
+                    "provider `{}` does not support forking this conversation",
+                    source.provider
+                ),
+            ));
+        }
+        let forked_session = match source.provider_session_id.as_deref() {
+            Some(session) => match adapter.fork_session(session).await {
+                Ok(forked) => Some(forked),
+                Err(AdapterError::Unsupported(message)) => {
+                    return Ok(fork_refusal(
+                        command_id,
+                        ErrorCode::Unsupported,
+                        format!(
+                            "provider `{}` cannot fork this session: {message}",
+                            source.provider
+                        ),
+                    ));
+                }
+                Err(error) => {
+                    return Ok(fork_refusal(
+                        command_id,
+                        ErrorCode::InvalidState,
+                        format!("the provider session could not be forked: {error}"),
+                    ));
+                }
+            },
+            None => None,
+        };
+
+        let mut transaction = self.storage.write_pool().begin().await?;
+        // Re-check the guards under the writer so a source that started moving after the read is
+        // still refused without writing any row.
+        let Some(current) = load_thread(&mut transaction, thread_id).await? else {
+            return Ok(fork_refusal(
+                command_id,
+                ErrorCode::NotFound,
+                format!("thread `{thread_id}` does not exist and cannot be forked"),
+            ));
+        };
+        let Some(current_workspace) =
+            load_workspace(&mut transaction, &current.workspace_id).await?
+        else {
+            return Ok(fork_refusal(
+                command_id,
+                ErrorCode::InvalidState,
+                "the source workspace no longer exists, so this conversation cannot be forked"
+                    .to_owned(),
+            ));
+        };
+        if current.status != ThreadStatus::Idle || current_workspace.kind != WorkspaceKind::Main {
+            return Ok(fork_refusal(
+                command_id,
+                ErrorCode::InvalidState,
+                "forks require an idle thread on a shared main workspace".to_owned(),
+            ));
+        }
+        let locked_active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proj_turns WHERE thread_id = ? \
+             AND status IN ('queued', 'preparing', 'running', 'waiting_approval')",
+        )
+        .bind(thread_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if locked_active > 0 {
+            return Ok(fork_refusal(
+                command_id,
+                ErrorCode::InvalidState,
+                "a thread with a queued, running or approval-waiting turn cannot be forked"
+                    .to_owned(),
+            ));
+        }
+        let turn_sql = format!(
+            "SELECT {TURN_COLUMNS} FROM proj_turns WHERE thread_id = ? AND status = 'completed' \
+             ORDER BY ordinal, turn_id"
+        );
+        let rows = sqlx::query(AssertSqlSafe(turn_sql))
+            .bind(thread_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let completed: Vec<Turn> = rows
+            .iter()
+            .map(turn_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        if completed.is_empty() {
+            return Ok(fork_refusal(
+                command_id,
+                ErrorCode::InvalidState,
+                "a thread needs at least one completed turn before it can be forked".to_owned(),
+            ));
+        }
+
+        let target = Thread {
+            thread_id: uuid::Uuid::now_v7().to_string(),
+            project_id: current.project_id.clone(),
+            workspace_id: current.workspace_id.clone(),
+            title: format!("{} (fork)", current.title),
+            status: ThreadStatus::Idle,
+            provider: current.provider.clone(),
+            provider_session_id: forked_session,
+            model: current.model.clone(),
+            reasoning_effort: current.reasoning_effort.clone(),
+            permission_mode: current.permission_mode,
+            interaction_mode: current.interaction_mode,
+            queue_held: false,
+            last_event_seq: 0,
+            updated_at: now,
+            archived_at: None,
+            forked_from_thread_id: Some(current.thread_id.clone()),
+        };
+        insert_thread(&mut transaction, &target).await?;
+        for (index, turn) in completed.iter().enumerate() {
+            insert_forked_turn(&mut transaction, &target.thread_id, index as i64 + 1, turn).await?;
+        }
+        for turn in &completed {
+            for attachment_id in &turn.user_message.attachments {
+                sqlx::query(
+                    "UPDATE attachments SET thread_id = ? \
+                     WHERE attachment_id = ? AND thread_id = ?",
+                )
+                .bind(&target.thread_id)
+                .bind(attachment_id)
+                .bind(thread_id)
+                .execute(&mut *transaction)
+                .await?;
+            }
+        }
+
+        let source_activity = Activity {
+            activity_id: uuid::Uuid::now_v7().to_string(),
+            thread_id: thread_id.to_owned(),
+            turn_id: None,
+            kind: ActivityKind::Fork,
+            summary: format!("Conversation forked to {}", target.title),
+            payload: json!({ "target_thread_id": target.thread_id }),
+            created_at: now,
+        };
+        let source_event = ServerEvent::Activity {
+            activity: source_activity,
+        };
+        let target_event = ServerEvent::ThreadCreated {
+            thread: target.clone(),
+        };
+        let source_seq =
+            append_event(&mut transaction, thread_id, "activity", &source_event, now).await?;
+        sqlx::query(
+            "UPDATE proj_threads SET last_event_seq = ?, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(source_seq)
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut *transaction)
+        .await?;
+        let target_seq = append_event(
+            &mut transaction,
+            &target.thread_id,
+            "thread_created",
+            &target_event,
+            now,
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE proj_threads SET last_event_seq = ?, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(target_seq)
+        .bind(now)
+        .bind(&target.thread_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        let data = serde_json::to_value(&target)?;
+        sqlx::query(
+            "INSERT INTO command_receipts (command_id, accepted_at, result_json) \
+             VALUES (?, ?, ?)",
+        )
+        .bind(command_id)
+        .bind(now)
+        .bind(serde_json::to_string(&data)?)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+
+        for (stream_thread, seq, event) in [
+            (thread_id.to_owned(), source_seq, source_event),
+            (target.thread_id.clone(), target_seq, target_event),
+        ] {
+            let envelope = EventEnvelope {
+                seq,
+                stream_id: thread_stream_id(&stream_thread),
+                event,
+            };
+            self.bus.set_committed_seq(&stream_thread, seq);
+            self.bus.broadcast(envelope);
+        }
+        Ok(CommandResponse {
+            command_id: command_id.to_owned(),
+            status: CommandStatus::Accepted,
+            data,
+            error: None,
+        })
+    }
+
+    /// Read-only fork eligibility that must hold before the provider is asked to fork a session.
+    async fn fork_preconditions(
+        &self,
+        source: &Thread,
+    ) -> Result<Option<(ErrorCode, String)>, CoreError> {
+        let Some(workspace) = self.storage.get_workspace(&source.workspace_id).await? else {
+            return Ok(Some((
+                ErrorCode::InvalidState,
+                "the source workspace no longer exists, so this conversation cannot be forked"
+                    .to_owned(),
+            )));
+        };
+        if workspace.kind != WorkspaceKind::Main {
+            return Ok(Some((
+                ErrorCode::InvalidState,
+                "forks require a shared main workspace; an isolated worktree cannot be forked"
+                    .to_owned(),
+            )));
+        }
+        if source.status != ThreadStatus::Idle {
+            return Ok(Some((
+                ErrorCode::InvalidState,
+                "forks require an idle thread; finish or cancel the active turn first".to_owned(),
+            )));
+        }
+        let turns = self.storage.list_turns(&source.thread_id).await?;
+        if turns.iter().any(|turn| {
+            matches!(
+                turn.status,
+                TurnStatus::Queued
+                    | TurnStatus::Preparing
+                    | TurnStatus::Running
+                    | TurnStatus::WaitingApproval
+            )
+        }) {
+            return Ok(Some((
+                ErrorCode::InvalidState,
+                "a thread with a queued, running or approval-waiting turn cannot be forked"
+                    .to_owned(),
+            )));
+        }
+        if !turns
+            .iter()
+            .any(|turn| turn.status == TurnStatus::Completed)
+        {
+            return Ok(Some((
+                ErrorCode::InvalidState,
+                "a thread needs at least one completed turn before it can be forked".to_owned(),
+            )));
+        }
+        Ok(None)
     }
 
     /// Insert events, advance the thread watermark, store the receipt and publish after commit.
@@ -2069,6 +2368,7 @@ impl Actor {
             last_event_seq: 0,
             updated_at: now,
             archived_at: None,
+            forked_from_thread_id: None,
         };
         insert_thread(transaction, &thread).await?;
 
@@ -2125,6 +2425,7 @@ impl Actor {
     ) -> Result<(), CoreError> {
         let root = Path::new(&workspace.worktree_path);
         let config = parse_workspace_config(&workspace_config_path(root));
+        let mut setup_actions = Vec::new();
         for warning in &config.warnings {
             outcome.events.push((
                 "activity",
@@ -2134,6 +2435,7 @@ impl Actor {
             ));
         }
         if config.parse_failed {
+            push_worktree_setup_card(thread, workspace, setup_actions, now, outcome)?;
             return Ok(());
         }
         for action_id in &config.setup_action_ids {
@@ -2157,16 +2459,50 @@ impl Actor {
                     workspace_id: workspace.workspace_id.clone(),
                     worktree_path: root.to_path_buf(),
                     action_id: action_id.clone(),
-                    commands,
+                    commands: commands.clone(),
                 };
                 match self.ports.quick_action.spawn_action(request).await {
-                    Ok(_) => outcome.events.push((
-                        "quick_actions_updated",
-                        ServerEvent::QuickActionsUpdated {
-                            workspace_id: workspace.workspace_id.clone(),
-                        },
-                    )),
+                    Ok(pty_session_id) => {
+                        // A terminal that is no longer running cannot be reported as a running
+                        // setup action; the card keeps its id while naming the output as gone.
+                        let running = self
+                            .ports
+                            .quick_action
+                            .has_running_pty(&workspace.workspace_id)
+                            .await
+                            .unwrap_or(false);
+                        setup_actions.push(WorktreeSetupAction {
+                            action_id: action_id.clone(),
+                            commands,
+                            status: if running {
+                                WorktreeSetupStatus::Running
+                            } else {
+                                WorktreeSetupStatus::Succeeded
+                            },
+                            pty_session_id: Some(pty_session_id),
+                            output_available: running,
+                            reason: (!running).then(|| {
+                                "the setup terminal is no longer running and its output is \
+                                 unavailable"
+                                    .to_owned()
+                            }),
+                        });
+                        outcome.events.push((
+                            "quick_actions_updated",
+                            ServerEvent::QuickActionsUpdated {
+                                workspace_id: workspace.workspace_id.clone(),
+                            },
+                        ));
+                    }
                     Err(error) => {
+                        setup_actions.push(WorktreeSetupAction {
+                            action_id: action_id.clone(),
+                            commands,
+                            status: WorktreeSetupStatus::Failed,
+                            pty_session_id: None,
+                            output_available: false,
+                            reason: Some(error.message.clone()),
+                        });
                         let warning = TrustWarning {
                             action_id: action_id.clone(),
                             message: format!(
@@ -2184,6 +2520,14 @@ impl Actor {
                 }
                 continue;
             }
+            setup_actions.push(WorktreeSetupAction {
+                action_id: action_id.clone(),
+                commands: commands.clone(),
+                status: WorktreeSetupStatus::PendingApproval,
+                pty_session_id: None,
+                output_available: false,
+                reason: None,
+            });
             let record = ActionApprovalRecord {
                 approval_id: uuid::Uuid::now_v7().to_string(),
                 project_id: thread.project_id.clone(),
@@ -2207,6 +2551,7 @@ impl Actor {
                 },
             ));
         }
+        push_worktree_setup_card(thread, workspace, setup_actions, now, outcome)?;
         Ok(())
     }
 
@@ -4901,6 +5246,25 @@ impl Actor {
                 )
                 .await
             }
+            NormalizedAgentEvent::ContextCompacted {
+                before_tokens,
+                after_tokens,
+                failed,
+                reason,
+            } => {
+                self.agent_context_compacted(
+                    &thread_id,
+                    &turn_id,
+                    ContextCompactionPayload {
+                        before_tokens,
+                        after_tokens,
+                        failed,
+                        reason,
+                    },
+                    now,
+                )
+                .await
+            }
             NormalizedAgentEvent::TurnCompleted { usage } => {
                 self.agent_turn_completed(turn, usage, now).await
             }
@@ -5501,6 +5865,41 @@ impl Actor {
         .await?;
         self.bus.insert_pending_approval(&approval);
         Ok(())
+    }
+
+    /// Persist one provider context compaction as a timeline divider.
+    ///
+    /// The divider is an activity rather than a tool row, so it never appears in tool category
+    /// counts while still reaching the timeline with its token counts or failure reason.
+    async fn agent_context_compacted(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        payload: ContextCompactionPayload,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let activity = Activity {
+            activity_id: uuid::Uuid::now_v7().to_string(),
+            thread_id: thread_id.to_owned(),
+            turn_id: Some(turn_id.to_owned()),
+            kind: ActivityKind::ContextCompaction,
+            summary: if payload.failed {
+                "Context compaction failed".to_owned()
+            } else {
+                "Context compacted".to_owned()
+            },
+            payload: serde_json::to_value(payload)?,
+            created_at: now,
+        };
+        let transaction = self.storage.write_pool().begin().await?;
+        self.finalize(
+            transaction,
+            thread_id,
+            &[("activity", ServerEvent::Activity { activity })],
+            None,
+            now,
+        )
+        .await
     }
 
     async fn agent_turn_completed(
@@ -6370,6 +6769,51 @@ fn setup_warning_activity(thread: &Thread, warning: &TrustWarning, now: i64) -> 
     }
 }
 
+/// Timeline card describing the checkout and ordered setup actions of a new worktree.
+fn push_worktree_setup_card(
+    thread: &Thread,
+    workspace: &Workspace,
+    setup_actions: Vec<WorktreeSetupAction>,
+    now: i64,
+    outcome: &mut Outcome,
+) -> Result<(), CoreError> {
+    let payload = WorktreeSetupPayload {
+        branch: workspace.branch_name.clone(),
+        base_branch: workspace.base_branch.clone(),
+        path: workspace.worktree_path.clone(),
+        setup_actions,
+    };
+    outcome.events.push((
+        "activity",
+        ServerEvent::Activity {
+            activity: Activity {
+                activity_id: uuid::Uuid::now_v7().to_string(),
+                thread_id: thread.thread_id.clone(),
+                turn_id: None,
+                kind: ActivityKind::WorktreeSetup,
+                summary: format!("Worktree {} setup", workspace.branch_name),
+                payload: serde_json::to_value(payload)?,
+                created_at: now,
+            },
+        },
+    ));
+    Ok(())
+}
+
+/// Rejection returned by a fork request that must not write any row.
+fn fork_refusal(command_id: &str, code: ErrorCode, message: String) -> CommandResponse {
+    CommandResponse {
+        command_id: command_id.to_owned(),
+        status: CommandStatus::Rejected,
+        data: Value::Null,
+        error: Some(ErrorBody {
+            code,
+            message,
+            detail: None,
+        }),
+    }
+}
+
 /// Rejection for a lifecycle command that addresses a thread this host does not know.
 fn thread_not_found(thread_id: &str) -> Outcome {
     Outcome::rejected_with(
@@ -6493,8 +6937,8 @@ async fn insert_thread(
         "INSERT INTO proj_threads \
          (thread_id, project_id, workspace_id, title, status, provider, provider_session_id, model, \
           reasoning_effort, permission_mode, interaction_mode, queue_held, last_event_seq, \
-          updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          updated_at, forked_from_thread_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&thread.thread_id)
     .bind(&thread.project_id)
@@ -6510,6 +6954,51 @@ async fn insert_thread(
     .bind(if thread.queue_held { 1i64 } else { 0 })
     .bind(thread.last_event_seq)
     .bind(thread.updated_at)
+    .bind(&thread.forked_from_thread_id)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+async fn insert_forked_turn(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    ordinal: i64,
+    source: &Turn,
+) -> Result<(), CoreError> {
+    let user_message_json = serde_json::to_string(&source.user_message)?;
+    let usage_json = source
+        .usage
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let tool_calls_json = serde_json::to_string(&source.tool_calls)?;
+    sqlx::query(
+        "INSERT INTO proj_turns \
+         (turn_id, thread_id, ordinal, status, queue_position, steer_when_ready_turn_id, provider, \
+          model, reasoning_effort, user_message_json, usage_json, error_code, created_at, started_at, \
+          finished_at, checkpoint_id, assistant_message, reasoning_summary, assistant_blob_sha256, \
+          tool_calls_json, rolled_back_at, rolled_back_by_checkpoint_id) \
+         VALUES (?, ?, ?, 'completed', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(thread_id)
+    .bind(ordinal)
+    .bind(&source.provider)
+    .bind(&source.model)
+    .bind(source.reasoning_effort.as_deref())
+    .bind(user_message_json)
+    .bind(usage_json)
+    .bind(source.error_code.as_deref())
+    .bind(source.created_at)
+    .bind(source.started_at)
+    .bind(source.finished_at)
+    .bind(source.assistant_message.as_deref())
+    .bind(source.reasoning_summary.as_deref())
+    .bind(source.assistant_blob_sha256.as_deref())
+    .bind(tool_calls_json)
+    .bind(source.rolled_back_at)
+    .bind(source.rolled_back_by_checkpoint_id.as_deref())
     .execute(&mut **transaction)
     .await?;
     Ok(())

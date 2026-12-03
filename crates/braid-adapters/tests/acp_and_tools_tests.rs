@@ -10,7 +10,7 @@ use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext, Turn
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, InteractionMode, PermissionMode, UserMessage,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 fn fixture() -> PathBuf {
@@ -48,6 +48,29 @@ fn adapter() -> AcpAdapter {
             args: vec![fixture().to_string_lossy().into_owned()],
         },
     )
+}
+
+/// Writes a temporary copy of the fake agent that also reports one successful and one failed
+/// `compaction_update`. The checked-in fixture stays untouched.
+fn compaction_fixture(dir: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(fixture()).expect("read fake acp agent");
+    let anchor = r#"    update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "hello from acp" },
+    });"#;
+    assert!(source.contains(anchor), "fixture chunk anchor changed");
+    let patched = source.replace(
+        anchor,
+        &format!(
+            "{anchor}\n    update({{\n      sessionUpdate: \"compaction_update\",\n      \
+             compactionId: \"cmp-1\",\n      status: \"completed\",\n    }});\n    \
+             update({{\n      sessionUpdate: \"compaction_update\",\n      compactionId: \
+             \"cmp-2\",\n      status: \"failed\",\n      error: \"summary model unavailable\",\n    }});"
+        ),
+    );
+    let path = dir.join("fake_acp_compaction.mjs");
+    std::fs::write(&path, patched).expect("write compaction fixture");
+    path
 }
 
 fn log_lines(path: &Path) -> Vec<Value> {
@@ -190,6 +213,42 @@ async fn acp_streams_text_reasoning_tools_and_permission() {
         "turn should complete: {events:?}"
     );
     assert_eq!(selected_option(&log), "allow_once");
+}
+
+#[tokio::test]
+async fn compaction_update_frames_normalize_to_shared_compaction_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("compaction.log");
+    let script = compaction_fixture(dir.path());
+    let acp = AcpAdapter::new(
+        "acp-fake",
+        AcpAgentConfig {
+            agent_id: "fake-acp".to_owned(),
+            command: "node".to_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let (_handle, events) = turn_with(&acp, ctx(dir.path(), &log), Some(approved())).await;
+    let compactions: Vec<Value> = events
+        .iter()
+        .filter_map(|event| {
+            let value = serde_json::to_value(event).ok()?;
+            (value["type"] == json!("context_compacted")).then_some(value)
+        })
+        .collect();
+    assert_eq!(
+        compactions.len(),
+        2,
+        "each ACP compaction_update must normalize: {events:?}"
+    );
+    assert_eq!(compactions[0]["failed"], json!(false));
+    assert!(compactions[0]["reason"].is_null(), "{}", compactions[0]);
+    assert_eq!(compactions[1]["failed"], json!(true));
+    assert_eq!(
+        compactions[1]["reason"],
+        json!("summary model unavailable"),
+        "a failed ACP compaction keeps its error text"
+    );
 }
 
 #[tokio::test]

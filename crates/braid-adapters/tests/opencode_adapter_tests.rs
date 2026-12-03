@@ -2773,3 +2773,40 @@ fn ac023_opencode_capabilities_report_native_child_events_and_controls() {
         "the adapter implements session fork"
     );
 }
+
+#[tokio::test]
+async fn session_compacted_event_normalizes_to_shared_compaction_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.compacted","data":{"sessionID":"session-1"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}})
+                .to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let events = collect_to_completion(&mut rx).await;
+    let compaction = events
+        .iter()
+        .find(|event| {
+            serde_json::to_value(event)
+                .ok()
+                .is_some_and(|value| value["type"] == json!("context_compacted"))
+        })
+        .unwrap_or_else(|| panic!("session.compacted must normalize: {events:?}"));
+    let value = serde_json::to_value(compaction).expect("compaction event json");
+    assert_eq!(value["failed"], json!(false));
+    assert!(value["before_tokens"].is_null(), "{value}");
+    assert!(value["after_tokens"].is_null(), "{value}");
+}

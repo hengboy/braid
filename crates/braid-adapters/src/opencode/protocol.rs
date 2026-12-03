@@ -335,6 +335,15 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
                 },
             }
         }
+        "session.compacted" => NormalizedAgentEvent::ContextCompacted {
+            before_tokens: data.get("beforeTokens").and_then(Value::as_u64),
+            after_tokens: data.get("afterTokens").and_then(Value::as_u64),
+            failed: data.get("failed").and_then(Value::as_bool).unwrap_or(false),
+            reason: data
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        },
         "session.execution.succeeded" => NormalizedAgentEvent::TurnCompleted { usage: None },
         "session.execution.failed" => {
             let error = data.get("error");

@@ -389,6 +389,22 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
                 },
             }
         }
+        "context.compacted" | "context_compacted" => NormalizedAgentEvent::ContextCompacted {
+            before_tokens: params
+                .get("before_tokens")
+                .or_else(|| frame.get("before_tokens"))
+                .and_then(Value::as_u64),
+            after_tokens: params
+                .get("after_tokens")
+                .or_else(|| frame.get("after_tokens"))
+                .and_then(Value::as_u64),
+            failed: params
+                .get("failed")
+                .or_else(|| frame.get("failed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            reason: string_field(&params, frame, "reason").map(str::to_owned),
+        },
         "turn.completed" => NormalizedAgentEvent::TurnCompleted { usage: None },
         "turn.failed" => NormalizedAgentEvent::TurnFailed {
             error_code: string_field(&params, frame, "error_code")

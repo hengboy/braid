@@ -14,7 +14,7 @@ use braid_protocol::domain::{
     SubagentItemKind, SubagentStatus, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 /// One permission/interaction pair and the CLI flags it must produce:
@@ -54,6 +54,25 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
 fn adapter(log: &Path) -> ClaudeCliAdapter {
     ClaudeCliAdapter::with_command("node", vec![fixture().to_string_lossy().into_owned()])
         .with_env("FAKE_CLAUDE_LOG", log.to_string_lossy())
+}
+
+/// Writes a temporary copy of the fake CLI that emits one successful `compact_boundary` system
+/// frame after init. The checked-in fixture stays untouched.
+fn compaction_fixture(dir: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(fixture()).expect("read fake claude cli");
+    let anchor = r#"  emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });"#;
+    assert!(source.contains(anchor), "fixture init anchor changed");
+    let patched = source.replace(
+        anchor,
+        &format!(
+            "{anchor}\n  emit({{\"type\":\"system\",\"subtype\":\"compact_boundary\",\
+             \"compact_metadata\":{{\"trigger\":\"auto\",\"pre_tokens\":120000,\
+             \"post_tokens\":24000}}}});"
+        ),
+    );
+    let path = dir.join("fake_claude_compaction.mjs");
+    std::fs::write(&path, patched).expect("write compaction fixture");
+    path
 }
 
 fn log_lines(path: &Path) -> Vec<Value> {
@@ -1359,6 +1378,34 @@ async fn claude_custom_display_name_keeps_version_once_ac008() {
         1,
         "version must appear exactly once: {row:?}"
     );
+}
+
+#[tokio::test]
+async fn compact_boundary_frame_normalizes_to_shared_compaction_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("compaction.log");
+    let script = compaction_fixture(dir.path());
+    let cli = ClaudeCliAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
+        .with_env("FAKE_CLAUDE_LOG", log.to_string_lossy());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start claude turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let compaction = events
+        .iter()
+        .find(|event| {
+            serde_json::to_value(event)
+                .ok()
+                .is_some_and(|value| value["type"] == json!("context_compacted"))
+        })
+        .unwrap_or_else(|| panic!("compact_boundary must normalize: {events:?}"));
+    let value = serde_json::to_value(compaction).expect("compaction event json");
+    assert_eq!(value["before_tokens"], json!(120000));
+    assert_eq!(value["after_tokens"], json!(24000));
+    assert_eq!(value["failed"], json!(false));
+    assert!(value["reason"].is_null(), "{value}");
 }
 
 #[tokio::test]

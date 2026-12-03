@@ -55,6 +55,7 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "checkpoint_undo_restore",
     "quick_action_run",
     "action_approval_respond",
+    "thread_fork",
     "subagent_history",
     "subagent_steer",
     "subagent_cancel",

@@ -19,7 +19,7 @@ use braid_protocol::domain::{
     SubagentItemKind, SubagentStatus, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::Receiver;
 use tokio::time::{Instant, timeout};
 
@@ -41,6 +41,23 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn adapter(log: &Path) -> CodexAdapter {
     CodexAdapter::with_command("node", vec![fixture().to_string_lossy().into_owned()])
         .with_env("FAKE_CODEX_LOG", log.to_string_lossy().into_owned())
+}
+
+/// Writes a temporary copy of the fake app-server that also emits one `thread/compacted`
+/// notification after the turn starts. The checked-in fixture stays untouched.
+fn compaction_fixture(dir: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(fixture()).expect("read fake codex app-server");
+    let anchor = r#"  notify("turn/started", { threadId: THREAD_ID });"#;
+    assert!(source.contains(anchor), "fixture turn start anchor changed");
+    let patched = source.replace(
+        anchor,
+        &format!(
+            "{anchor}\n  notify(\"thread/compacted\", {{ threadId: THREAD_ID, turnId: \"turn-1\" }});"
+        ),
+    );
+    let path = dir.join("fake_codex_compaction.mjs");
+    std::fs::write(&path, patched).expect("write compaction fixture");
+    path
 }
 
 fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
@@ -991,6 +1008,30 @@ async fn fork_session_issues_thread_fork_and_returns_provider_thread_id() {
         Some("session-source"),
         "thread/fork must carry the source session: {fork}"
     );
+}
+
+#[tokio::test]
+async fn thread_compacted_frame_normalizes_to_shared_compaction_event() {
+    let dir = temp_dir("compaction");
+    let log = dir.join("frames.log");
+    let script = compaction_fixture(&dir);
+    let adapter = CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
+        .with_env("FAKE_CODEX_LOG", log.to_string_lossy().into_owned());
+
+    let (_handle, mut rx) = start(&adapter, &dir, None).await;
+    let event = next_until(&mut rx, Duration::from_secs(5), |event| {
+        serde_json::to_value(event)
+            .ok()
+            .and_then(|value| value["type"].as_str().map(str::to_owned))
+            .as_deref()
+            == Some("context_compacted")
+    })
+    .await
+    .unwrap_or_else(|| panic!("Codex thread/compacted frame must normalize"));
+    let value = serde_json::to_value(event).expect("compaction event json");
+    assert_eq!(value["failed"], json!(false));
+    assert!(value["before_tokens"].is_null(), "{value}");
+    assert!(value["after_tokens"].is_null(), "{value}");
 }
 
 // AC-006: rewind sends the exact turn count for the session and surfaces provider errors as

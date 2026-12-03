@@ -1091,8 +1091,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 6,
-        "all six additive migrations must be recorded once"
+        applied, 7,
+        "all seven additive migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1106,9 +1106,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "3".to_string(),
             "4".to_string(),
             "5".to_string(),
-            "6".to_string()
+            "6".to_string(),
+            "7".to_string()
         ],
-        "all six additive migrations must be recorded once"
+        "all seven additive migrations must be recorded once"
     );
 
     let decoded = second
@@ -1539,8 +1540,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        6,
-        "all six additive migrations must be recorded"
+        7,
+        "all seven additive migrations must be recorded"
     );
 }
 
@@ -3650,5 +3651,59 @@ async fn migration_adds_nullable_child_approval_link_and_legacy_row_stays_readab
             .expect("nullable link count"),
         1,
         "a legacy approval must read as unlinked"
+    );
+}
+
+/// REQ-022 / REQ-024: the fork migration is additive and defaulted, so a thread row written by an
+/// older build reads back with no fork source and stays insertable.
+#[tokio::test]
+async fn migration_adds_defaulted_thread_fork_link_and_legacy_row_stays_readable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+
+    let thread_columns = columns_of(&storage, "proj_threads").await;
+    assert!(
+        thread_columns
+            .iter()
+            .any(|name| name == "forked_from_thread_id"),
+        "proj_threads must carry a nullable fork source link: {thread_columns:?}"
+    );
+
+    let created = now_ms();
+    insert_project_row(&storage, "project-fork-link", "Fork link", created).await;
+    insert_workspace_row(&storage, "ws-fork-link", "project-fork-link", created).await;
+    insert_thread_row(
+        &storage,
+        "thread-fork-legacy",
+        "project-fork-link",
+        "ws-fork-link",
+        "Legacy thread",
+        "idle",
+        created,
+    )
+    .await;
+
+    let fetched = storage
+        .get_thread("thread-fork-legacy")
+        .await
+        .expect("get legacy thread")
+        .expect("legacy thread must survive the migration");
+    let value = serde_json::to_value(&fetched).expect("legacy thread serializes");
+    assert!(
+        value
+            .get("forked_from_thread_id")
+            .is_some_and(serde_json::Value::is_null),
+        "an ordinary thread must report no fork source: {value}"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM proj_threads WHERE thread_id = 'thread-fork-legacy' \
+                 AND forked_from_thread_id IS NULL"
+            )
+            .await
+            .expect("defaulted fork link count"),
+        1,
+        "a legacy thread must read as unlinked"
     );
 }

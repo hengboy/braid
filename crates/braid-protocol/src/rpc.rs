@@ -239,6 +239,10 @@ pub enum Command {
     ThreadUnarchive {
         thread_id: String,
     },
+    /// Fork the completed conversation of an idle shared-main thread into a new thread.
+    ThreadFork {
+        thread_id: String,
+    },
     ThreadDelete {
         thread_id: String,
     },
@@ -294,6 +298,7 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "thread_archive",
     "thread_unarchive",
     "thread_delete",
+    "thread_fork",
     "project_delete",
     "subagent_history",
     "subagent_steer",
@@ -383,6 +388,10 @@ enum KnownCommand {
         thread_id: String,
     },
     ThreadUnarchive {
+        thread_id: String,
+    },
+    /// Fork the completed conversation of an idle shared-main thread into a new thread.
+    ThreadFork {
         thread_id: String,
     },
     ThreadDelete {
@@ -517,6 +526,7 @@ impl From<KnownCommand> for Command {
             }
             KnownCommand::ThreadArchive { thread_id } => Self::ThreadArchive { thread_id },
             KnownCommand::ThreadUnarchive { thread_id } => Self::ThreadUnarchive { thread_id },
+            KnownCommand::ThreadFork { thread_id } => Self::ThreadFork { thread_id },
             KnownCommand::ThreadDelete { thread_id } => Self::ThreadDelete { thread_id },
             KnownCommand::ProjectDelete { project_id } => Self::ProjectDelete { project_id },
             KnownCommand::SubagentHistory {

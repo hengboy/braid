@@ -360,6 +360,7 @@ impl Rig {
                     turn_status(&storage, &turn_id).await,
                     Some(TurnStatus::Preparing)
                         | Some(TurnStatus::Running)
+                        | Some(TurnStatus::WaitingApproval)
                         | Some(TurnStatus::Completed)
                 )
             }
@@ -7965,6 +7966,8 @@ mod slice_b1 {
     struct B3QuickPorts {
         calls: Arc<Mutex<B3QuickCalls>>,
         outcome: Arc<Mutex<B3SpawnOutcome>>,
+        outcomes: Arc<Mutex<std::collections::HashMap<String, B3SpawnOutcome>>>,
+        running: Arc<Mutex<bool>>,
         session: Arc<Mutex<String>>,
     }
 
@@ -7973,6 +7976,8 @@ mod slice_b1 {
             Self {
                 calls: Arc::new(Mutex::new(B3QuickCalls::default())),
                 outcome: Arc::new(Mutex::new(B3SpawnOutcome::default())),
+                outcomes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                running: Arc::new(Mutex::new(false)),
                 session: Arc::new(Mutex::new("pty-b3-1".to_owned())),
             }
         }
@@ -7981,6 +7986,15 @@ mod slice_b1 {
     impl B3QuickPorts {
         fn set_outcome(&self, outcome: B3SpawnOutcome) {
             *self.outcome.lock().unwrap() = outcome;
+        }
+        fn set_action_outcome(&self, action_id: &str, outcome: B3SpawnOutcome) {
+            self.outcomes
+                .lock()
+                .unwrap()
+                .insert(action_id.to_owned(), outcome);
+        }
+        fn set_running(&self, running: bool) {
+            *self.running.lock().unwrap() = running;
         }
         fn calls(&self) -> B3QuickCalls {
             self.calls.lock().unwrap().clone()
@@ -7993,8 +8007,15 @@ mod slice_b1 {
             &self,
             request: QuickActionSpawnRequest,
         ) -> Result<String, PortError> {
-            self.calls.lock().unwrap().spawned.push(request);
-            match *self.outcome.lock().unwrap() {
+            self.calls.lock().unwrap().spawned.push(request.clone());
+            let outcome = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .get(&request.action_id)
+                .copied()
+                .unwrap_or_else(|| *self.outcome.lock().unwrap());
+            match outcome {
                 B3SpawnOutcome::Success => Ok(self.session.lock().unwrap().clone()),
                 B3SpawnOutcome::Quota => Err(PortError::new(ErrorCode::QuotaExceeded, "b3 quota")),
                 B3SpawnOutcome::System => {
@@ -8013,7 +8034,7 @@ mod slice_b1 {
         }
 
         async fn has_running_pty(&self, _workspace_id: &str) -> Result<bool, PortError> {
-            Ok(false)
+            Ok(*self.running.lock().unwrap())
         }
 
         async fn purge_exited_for_workspace(&self, _workspace_id: &str) -> Result<(), PortError> {
@@ -9039,6 +9060,134 @@ mod slice_b1 {
         rig.handle.shutdown().await;
     }
 
+    // REQ-019 / AC-025: one persisted worktree card carries the checkout identity, the ordered
+    // setup actions, their statuses and the PTY session ids.
+    #[tokio::test]
+    async fn b3_thread_create_emits_one_worktree_setup_card_with_statuses_and_pty_ids() {
+        let rig = B3Rig::new(None).await;
+        let config = [
+            b3_toml("setup_actions", "run", "echo", &["run"], "."),
+            b3_toml("setup_actions", "review", "echo", &["review"], "."),
+            b3_toml("setup_actions", "fail", "echo", &["fail"], "."),
+        ]
+        .concat();
+        write_b3_config(&rig.project_root.join("worktree"), &config);
+        for action in ["run", "fail"] {
+            let command = b3_command(action, "echo", &[action], ".");
+            rig.seed_trust(
+                &rig.project_root,
+                action,
+                &canonical_sha256(action, std::slice::from_ref(&command)),
+            );
+        }
+        rig.quick.set_running(true);
+        rig.quick.set_action_outcome("fail", B3SpawnOutcome::Quota);
+
+        let response = rig
+            .submit(
+                "b3-card",
+                b3_thread_create("b3-card", &rig.pid, Some(WorkspaceMode::Worktree)),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+
+        let cards = setup_card_activities(&rig.storage, &thread_id).await;
+        assert_eq!(
+            cards.len(),
+            1,
+            "a new worktree must emit exactly one persisted setup card: {cards:?}"
+        );
+        let payload = &cards[0]["activity"]["payload"];
+        assert_eq!(payload["branch"], json!("B3 setup"));
+        assert_eq!(payload["base_branch"], json!("main"));
+        assert_eq!(
+            payload["path"],
+            json!(rig.project_root.join("worktree").to_string_lossy())
+        );
+
+        let actions = payload["setup_actions"]
+            .as_array()
+            .expect("setup actions array");
+        assert_eq!(actions.len(), 3);
+        let ids: Vec<&str> = actions
+            .iter()
+            .map(|action| action["action_id"].as_str().expect("action id"))
+            .collect();
+        assert_eq!(ids, vec!["run", "review", "fail"]);
+        assert_eq!(actions[0]["status"], json!("running"));
+        assert_eq!(actions[0]["pty_session_id"], json!("pty-b3-1"));
+        assert_eq!(actions[0]["output_available"], json!(true));
+        assert_eq!(actions[0]["commands"][0]["command"], json!("echo"));
+        assert_eq!(actions[0]["commands"][0]["args"], json!(["run"]));
+        assert_eq!(actions[1]["status"], json!("pending_approval"));
+        assert_eq!(actions[1]["pty_session_id"], Value::Null);
+        assert_eq!(actions[2]["status"], json!("failed"));
+        assert_eq!(actions[2]["pty_session_id"], Value::Null);
+        assert_eq!(actions[2]["output_available"], json!(false));
+        assert!(
+            actions[2]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("quota")),
+            "the failed action must carry its reason: {:?}",
+            actions[2]["reason"]
+        );
+        rig.handle.shutdown().await;
+    }
+
+    // REQ-019 / AC-025: a retained terminal that is gone reports unavailable output instead of a
+    // permanently running setup action.
+    #[tokio::test]
+    async fn b3_setup_card_reports_unavailable_output_when_pty_was_purged() {
+        let rig = B3Rig::new(None).await;
+        let config = b3_toml("setup_actions", "build", "echo", &["build"], ".");
+        write_b3_config(&rig.project_root.join("worktree"), &config);
+        let command = b3_command("build", "echo", &["build"], ".");
+        rig.seed_trust(
+            &rig.project_root,
+            "build",
+            &canonical_sha256("build", std::slice::from_ref(&command)),
+        );
+        rig.quick.set_running(false);
+
+        let response = rig
+            .submit(
+                "b3-purged",
+                b3_thread_create("b3-purged", &rig.pid, Some(WorkspaceMode::Worktree)),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let thread_id = response.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let cards = setup_card_activities(&rig.storage, &thread_id).await;
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        let action = &cards[0]["activity"]["payload"]["setup_actions"][0];
+        assert_eq!(
+            action["status"],
+            json!("succeeded"),
+            "a purged terminal must not stay running: {action}"
+        );
+        assert_eq!(
+            action["output_available"],
+            json!(false),
+            "a purged terminal reports that the setup tail is unavailable: {action}"
+        );
+        rig.handle.shutdown().await;
+    }
+
+    async fn setup_card_activities(storage: &Storage, thread_id: &str) -> Vec<Value> {
+        committed_payloads(storage, thread_id, "activity")
+            .await
+            .into_iter()
+            .filter(|event| event["activity"]["kind"] == json!("worktree_setup"))
+            .collect()
+    }
+
     // REQ-005 / AC-009: a setup spawn failure still creates the thread with a System warning.
     #[tokio::test]
     async fn b3_thread_create_setup_action_spawn_failure_still_succeeds() {
@@ -9785,6 +9934,460 @@ async fn reconciliation_commits_thread_updated_for_interrupted_status() {
     )
     .await;
     rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_compaction_frames_persist_a_divider_activity_without_tool_work() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    rig.provider.queue_turn(MockTurnScript {
+        events: vec![
+            serde_json::from_value(json!({
+                "type": "context_compacted",
+                "before_tokens": 120000,
+                "after_tokens": 24000,
+                "failed": false,
+                "reason": null
+            }))
+            .expect("a successful compaction frame must normalize"),
+        ],
+        ..Default::default()
+    });
+    let response = rig.send("compact-1", "hello").await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let first_turn = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+
+    rig.provider.queue_turn(MockTurnScript {
+        events: vec![
+            serde_json::from_value(json!({
+                "type": "context_compacted",
+                "before_tokens": null,
+                "after_tokens": null,
+                "failed": true,
+                "reason": "summary model unavailable"
+            }))
+            .expect("a failed compaction frame must normalize"),
+        ],
+        ..Default::default()
+    });
+    let response = rig.send("compact-2", "again").await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let second_turn = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&second_turn, TurnStatus::Completed).await);
+
+    let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
+    let compactions: Vec<&Value> = activities
+        .iter()
+        .filter(|event| event["activity"]["kind"] == json!("context_compaction"))
+        .collect();
+    assert_eq!(
+        compactions.len(),
+        2,
+        "each provider compaction frame must persist a divider activity: {activities:?}"
+    );
+
+    let success = compactions[0]["activity"]["payload"].clone();
+    assert_eq!(success["before_tokens"], json!(120000));
+    assert_eq!(success["after_tokens"], json!(24000));
+    assert_eq!(
+        success.get("failed").and_then(Value::as_bool),
+        Some(false),
+        "a successful compaction carries no failure tone: {success}"
+    );
+
+    let failure = compactions[1]["activity"]["payload"].clone();
+    assert_eq!(failure["failed"], json!(true));
+    assert_eq!(failure["reason"], json!("summary model unavailable"));
+
+    let turns = rig.storage.list_turns(&rig.tid).await.expect("turns");
+    for turn in turns
+        .iter()
+        .filter(|turn| turn.turn_id == first_turn || turn.turn_id == second_turn)
+    {
+        assert!(
+            turn.tool_calls.is_empty(),
+            "a compaction divider must not count as tool work: {:?}",
+            turn.tool_calls
+        );
+    }
+    rig.handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Current-state thread fork (AC-028/AC-029). The new command is decoded through JSON so the
+// assertions observe the public wire contract rather than a compile-time private type.
+// ---------------------------------------------------------------------------
+
+fn thread_fork_command(thread_id: &str) -> Command {
+    serde_json::from_value(json!({
+        "method": "thread_fork",
+        "thread_id": thread_id
+    }))
+    .expect("thread_fork must decode")
+}
+
+fn fork_caps() -> ProviderCapabilities {
+    ProviderCapabilities {
+        supports_session_fork: true,
+        ..Default::default()
+    }
+}
+
+async fn thread_count(storage: &Storage, project_id: &str) -> i64 {
+    storage
+        .read_scalar_i64(&format!(
+            "SELECT COUNT(*) FROM proj_threads WHERE project_id = '{}'",
+            project_id.replace('\'', "''")
+        ))
+        .await
+        .expect("thread count")
+}
+
+async fn turn_count(storage: &Storage, thread_id: &str) -> i64 {
+    storage
+        .read_scalar_i64(&format!(
+            "SELECT COUNT(*) FROM proj_turns WHERE thread_id = '{}'",
+            thread_id.replace('\'', "''")
+        ))
+        .await
+        .expect("turn count")
+}
+
+async fn activity_count(storage: &Storage, thread_id: &str) -> i64 {
+    storage
+        .read_scalar_i64(&format!(
+            "SELECT COUNT(*) FROM events WHERE stream_id = 'thread:{}' AND event_type = 'activity'",
+            thread_id.replace('\'', "''")
+        ))
+        .await
+        .expect("activity count")
+}
+
+fn is_fork_refusal(response: &CommandResponse) -> bool {
+    response.status == CommandStatus::Rejected
+        && matches!(
+            response.error.as_ref().map(|error| &error.code),
+            Some(ErrorCode::InvalidState) | Some(ErrorCode::Unsupported)
+        )
+        && response
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.to_lowercase().contains("fork"))
+}
+
+#[tokio::test]
+async fn thread_fork_copies_completed_conversation_and_publishes_source_divider() {
+    let rig = Rig::new(fork_caps(), None).await;
+    let first = rig.send("fork-source-turn", "hello").await;
+    assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+    let first_turn = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+
+    let source = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("source thread")
+        .expect("source thread exists");
+    let source_session = source
+        .provider_session_id
+        .clone()
+        .expect("a completed turn records a provider session");
+
+    rig.storage
+        .insert_attachment(
+            "att-fork",
+            Some(&rig.tid),
+            &"a".repeat(64),
+            "notes.txt",
+            "text/plain",
+            12,
+            now_ms(),
+        )
+        .await
+        .expect("seed source attachment");
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_turns SET user_message_json = \
+             '{{\"text\":\"hello\",\"attachments\":[\"att-fork\"]}}' WHERE turn_id = '{}'",
+            first_turn.replace('\'', "''")
+        ))
+        .await
+        .expect("bind the attachment to the completed turn");
+
+    let threads_before = thread_count(&rig.storage, &rig.pid).await;
+    let response = rig.submit("fork-1", thread_fork_command(&rig.tid)).await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let new_thread_id = response.data["thread_id"]
+        .as_str()
+        .expect("the fork result carries the new thread id")
+        .to_owned();
+    assert_ne!(new_thread_id, rig.tid);
+    assert_eq!(
+        thread_count(&rig.storage, &rig.pid).await,
+        threads_before + 1,
+        "a successful fork commits exactly one new thread"
+    );
+
+    let new_thread = rig
+        .storage
+        .get_thread(&new_thread_id)
+        .await
+        .expect("forked thread")
+        .expect("forked thread exists");
+    assert_eq!(new_thread.project_id, rig.pid);
+    assert_eq!(new_thread.workspace_id, source.workspace_id);
+    let expected_forked_session = format!("{source_session}-fork");
+    assert_eq!(
+        new_thread.provider_session_id.as_deref(),
+        Some(expected_forked_session.as_str()),
+        "the adapter's forked session must be stored"
+    );
+    let new_value = serde_json::to_value(&new_thread).expect("forked thread serializes");
+    assert_eq!(
+        new_value["forked_from_thread_id"],
+        json!(rig.tid),
+        "the forked thread must record its source link: {new_value}"
+    );
+
+    let source_turns: Vec<_> = rig
+        .storage
+        .list_turns(&rig.tid)
+        .await
+        .expect("source turns")
+        .into_iter()
+        .filter(|turn| turn.status == TurnStatus::Completed)
+        .collect();
+    let copied_turns = rig
+        .storage
+        .list_turns(&new_thread_id)
+        .await
+        .expect("forked turns");
+    assert_eq!(copied_turns.len(), source_turns.len());
+    for (source_turn, copied) in source_turns.iter().zip(copied_turns.iter()) {
+        assert_eq!(copied.user_message, source_turn.user_message);
+        assert_eq!(copied.assistant_message, source_turn.assistant_message);
+        assert_eq!(copied.reasoning_summary, source_turn.reasoning_summary);
+        assert_eq!(copied.provider, source_turn.provider);
+        assert_eq!(copied.model, source_turn.model);
+        assert_eq!(copied.tool_calls, source_turn.tool_calls);
+    }
+
+    let copied_attachments = rig
+        .storage
+        .list_attachments(&new_thread_id)
+        .await
+        .expect("forked attachments");
+    assert_eq!(copied_attachments.len(), 1);
+    assert_eq!(copied_attachments[0].attachment_id, "att-fork");
+    assert_eq!(copied_attachments[0].sha256, "a".repeat(64));
+
+    let activities = committed_payloads(&rig.storage, &rig.tid, "activity").await;
+    let divider = activities
+        .iter()
+        .find(|event| event["activity"]["kind"] == json!("fork"))
+        .unwrap_or_else(|| panic!("source fork divider missing: {activities:?}"));
+    assert_eq!(
+        divider["activity"]["payload"]["target_thread_id"],
+        json!(new_thread_id),
+        "the source divider must open the fork"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_fork_without_a_provider_session_copies_the_conversation() {
+    let rig = Rig::new(fork_caps(), None).await;
+    let first = rig.send("fork-no-session-start", "hello").await;
+    assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+    let first_turn = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET provider_session_id = NULL WHERE thread_id = '{}'",
+            rig.tid.replace('\'', "''")
+        ))
+        .await
+        .expect("clear the provider session");
+
+    let response = rig
+        .submit("fork-no-session", thread_fork_command(&rig.tid))
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let new_thread_id = response.data["thread_id"]
+        .as_str()
+        .expect("fork result thread id")
+        .to_owned();
+    let new_thread = rig
+        .storage
+        .get_thread(&new_thread_id)
+        .await
+        .expect("forked thread")
+        .expect("forked thread exists");
+    assert_eq!(
+        new_thread.provider_session_id, None,
+        "without a source session no provider session can be forked"
+    );
+    assert_eq!(
+        rig.storage
+            .list_turns(&new_thread_id)
+            .await
+            .expect("forked turns")
+            .len(),
+        1,
+        "the conversation copy still succeeds"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_fork_refuses_worktree_and_non_forkable_sources_without_rows() {
+    let non_forkable = Rig::new(caps(true, true, true), None).await;
+    let before_threads = thread_count(&non_forkable.storage, &non_forkable.pid).await;
+    let before_turns = turn_count(&non_forkable.storage, &non_forkable.tid).await;
+    let before_activities = activity_count(&non_forkable.storage, &non_forkable.tid).await;
+    let response = non_forkable
+        .submit("fork-unsupported", thread_fork_command(&non_forkable.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&response),
+        "a provider without fork support must refuse: {response:?}"
+    );
+    assert_eq!(
+        thread_count(&non_forkable.storage, &non_forkable.pid).await,
+        before_threads
+    );
+    assert_eq!(
+        turn_count(&non_forkable.storage, &non_forkable.tid).await,
+        before_turns
+    );
+    assert_eq!(
+        activity_count(&non_forkable.storage, &non_forkable.tid).await,
+        before_activities
+    );
+    non_forkable.handle.shutdown().await;
+
+    let worktree = Rig::new(fork_caps(), None).await;
+    let thread = worktree
+        .storage
+        .get_thread(&worktree.tid)
+        .await
+        .expect("worktree thread")
+        .expect("thread exists");
+    worktree
+        .storage
+        .execute_write(&format!(
+            "UPDATE proj_workspaces SET kind = 'worktree' WHERE workspace_id = '{}'",
+            thread.workspace_id.replace('\'', "''")
+        ))
+        .await
+        .expect("mark the source workspace isolated");
+    let before_threads = thread_count(&worktree.storage, &worktree.pid).await;
+    let response = worktree
+        .submit("fork-worktree", thread_fork_command(&worktree.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&response),
+        "an isolated worktree source must refuse: {response:?}"
+    );
+    assert_eq!(
+        thread_count(&worktree.storage, &worktree.pid).await,
+        before_threads,
+        "a refused worktree fork writes no target thread"
+    );
+    worktree.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_fork_refuses_running_queued_and_approval_waiting_sources() {
+    let running = Rig::new(fork_caps(), Some(gated())).await;
+    let response = running.send("fork-running-start", "hold").await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let running_turn = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(running.started(&running_turn).await);
+    let before_threads = thread_count(&running.storage, &running.pid).await;
+    let refused = running
+        .submit("fork-running", thread_fork_command(&running.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&refused),
+        "a running source must refuse: {refused:?}"
+    );
+    assert_eq!(
+        thread_count(&running.storage, &running.pid).await,
+        before_threads
+    );
+    running.handle.shutdown().await;
+
+    let queued = Rig::new(fork_caps(), None).await;
+    sqlx::query(
+        "INSERT INTO proj_turns \
+         (turn_id, thread_id, ordinal, status, queue_position, provider, model, \
+          user_message_json, created_at) \
+         VALUES ('fork-queued-turn', ?, 1, 'queued', 0, 'codex', 'model-a', \
+          '{\"text\":\"queued\",\"attachments\":[]}', ?)",
+    )
+    .bind(&queued.tid)
+    .bind(now_ms())
+    .execute(queued.storage.write_pool())
+    .await
+    .expect("seed a queued turn");
+    let refused = queued
+        .submit("fork-queued", thread_fork_command(&queued.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&refused),
+        "a queued source must refuse: {refused:?}"
+    );
+    queued.handle.shutdown().await;
+
+    let waiting = Rig::new(
+        fork_caps(),
+        Some(MockTurnScript {
+            events: vec![NormalizedAgentEvent::ApprovalRequested {
+                request_id: "fork-approval".to_owned(),
+                kind: ApprovalKind::ToolApproval,
+                request: ApprovalRequest {
+                    tool_name: Some("shell".to_owned()),
+                    command: Some("ls".to_owned()),
+                    payload: json!({}),
+                },
+            }],
+            await_approval: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let response = waiting.send("fork-waiting-start", "approve").await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let waiting_turn = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let _approval = wait_for_pending(&waiting.storage, &waiting.tid).await;
+    assert!(waiting.started(&waiting_turn).await);
+    let before_threads = thread_count(&waiting.storage, &waiting.pid).await;
+    let refused = waiting
+        .submit("fork-waiting", thread_fork_command(&waiting.tid))
+        .await;
+    assert!(
+        is_fork_refusal(&refused),
+        "an approval-waiting source must refuse: {refused:?}"
+    );
+    assert_eq!(
+        thread_count(&waiting.storage, &waiting.pid).await,
+        before_threads
+    );
+    waiting.handle.shutdown().await;
 }
 
 // Portable Handoff, fast-model titles and commit-message generation (AC-016/AC-017).

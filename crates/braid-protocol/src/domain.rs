@@ -211,6 +211,9 @@ wire_enum! {
         Checkpoint => "checkpoint",
         CheckpointSkippedFilesWarning => "checkpoint_skipped_files_warning",
         Handoff => "handoff",
+        WorktreeSetup => "worktree_setup",
+        ContextCompaction => "context_compaction",
+        Fork => "fork",
         System => "system",
         Error => "error",
     }
@@ -332,6 +335,10 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub archived_at: Option<i64>,
+    /// Thread this conversation was forked from, when it was created by a fork.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub forked_from_thread_id: Option<String>,
 }
 
 /// One user-agent exchange, including first-class queued turns.
@@ -792,6 +799,50 @@ pub struct QuickActionCommand {
     pub env: BTreeMap<String, String>,
 }
 
+wire_enum! {
+    /// Lifecycle of one setup action on a newly created isolated worktree.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    WorktreeSetupStatus {
+        Running => "running",
+        PendingApproval => "pending_approval",
+        Failed => "failed",
+        Succeeded => "succeeded",
+    }
+}
+
+/// One setup action attached to a freshly created isolated worktree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorktreeSetupAction {
+    pub action_id: String,
+    pub commands: Vec<QuickActionCommand>,
+    pub status: WorktreeSetupStatus,
+    /// Terminal session running the action, when one was started.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pty_session_id: Option<String>,
+    /// Whether the action's terminal output is still retrievable.
+    pub output_available: bool,
+    /// Why the action failed or why its output is unavailable.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reason: Option<String>,
+}
+
+/// Timeline payload describing the checkout and ordered setup actions of a new worktree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorktreeSetupPayload {
+    pub branch: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub base_branch: Option<String>,
+    pub path: String,
+    pub setup_actions: Vec<WorktreeSetupAction>,
+}
+
 /// A repository Quick Action as declared by an untrusted workspace config file.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -940,6 +991,23 @@ pub struct WorkspaceMergeResult {
 pub struct WorkspaceCleanResult {
     pub workspace: Workspace,
     pub cancelled_approval_ids: Vec<String>,
+}
+
+/// Provider-reported context compaction, persisted as a divider rather than tool work.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ContextCompactionPayload {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub before_tokens: Option<u64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub after_tokens: Option<u64>,
+    pub failed: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reason: Option<String>,
 }
 
 /// A structured timeline entry derived from provider or orchestrator state.

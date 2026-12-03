@@ -970,6 +970,26 @@ async fn handle_frame(
             }
             false
         }
+        "thread/compacted" => {
+            runtime.monitor.touch();
+            send(
+                tx,
+                NormalizedAgentEvent::ContextCompacted {
+                    before_tokens: params.get("beforeTokens").and_then(Value::as_u64),
+                    after_tokens: params.get("afterTokens").and_then(Value::as_u64),
+                    failed: params
+                        .get("failed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    reason: params
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                },
+            )
+            .await;
+            false
+        }
         "turn/completed" => {
             runtime.monitor.finish();
             send(

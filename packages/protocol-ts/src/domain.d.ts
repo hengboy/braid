@@ -30,7 +30,12 @@ export type Activity = { activity_id: string, thread_id: string, turn_id: string
 /**
  * Structured activity categories surfaced in the conversation timeline.
  */
-export type ActivityKind = "tool_call" | "file_change" | "approval" | "user_question" | "auth_required" | "checkpoint" | "checkpoint_skipped_files_warning" | "handoff" | "system" | "error" | "unknown";
+export type ActivityKind = "tool_call" | "file_change" | "approval" | "user_question" | "auth_required" | "checkpoint" | "checkpoint_skipped_files_warning" | "handoff" | "worktree_setup" | "context_compaction" | "fork" | "system" | "error" | "unknown";
+
+/**
+ * Provider-reported context compaction, persisted as a divider rather than tool work.
+ */
+export type ContextCompactionPayload = { before_tokens?: number | null, after_tokens?: number | null, failed: boolean, reason?: string | null, };
 
 /**
  * A pending or resolved human-in-the-loop request.
@@ -209,7 +214,11 @@ export type SubagentSummary = { subagent_id: string, thread_id: string, parent_t
 /**
  * A durable conversation that outlives any single agent subprocess.
  */
-export type Thread = { thread_id: string, project_id: string, workspace_id: string, title: string, status: ThreadStatus, provider: string, provider_session_id: string | null, model: string, reasoning_effort: string | null, permission_mode: PermissionMode, interaction_mode: InteractionMode, queue_held: boolean, last_event_seq: number, updated_at: number, archived_at?: number | null, };
+export type Thread = { thread_id: string, project_id: string, workspace_id: string, title: string, status: ThreadStatus, provider: string, provider_session_id: string | null, model: string, reasoning_effort: string | null, permission_mode: PermissionMode, interaction_mode: InteractionMode, queue_held: boolean, last_event_seq: number, updated_at: number, archived_at?: number | null, 
+/**
+ * Thread this conversation was forked from, when it was created by a fork.
+ */
+forked_from_thread_id?: string | null, };
 
 /**
  * Persisted conversation lifecycle state.
@@ -330,3 +339,30 @@ export type WorkspaceMode = "auto" | "main" | "worktree" | "unknown";
  * Lifecycle of a workspace checkout.
  */
 export type WorkspaceStatus = "active" | "archived" | "cleaned" | "unknown";
+
+/**
+ * One setup action attached to a freshly created isolated worktree.
+ */
+export type WorktreeSetupAction = { action_id: string, commands: Array<QuickActionCommand>, status: WorktreeSetupStatus, 
+/**
+ * Terminal session running the action, when one was started.
+ */
+pty_session_id?: string | null, 
+/**
+ * Whether the action's terminal output is still retrievable.
+ */
+output_available: boolean, 
+/**
+ * Why the action failed or why its output is unavailable.
+ */
+reason?: string | null, };
+
+/**
+ * Timeline payload describing the checkout and ordered setup actions of a new worktree.
+ */
+export type WorktreeSetupPayload = { branch: string, base_branch?: string | null, path: string, setup_actions: Array<WorktreeSetupAction>, };
+
+/**
+ * Lifecycle of one setup action on a newly created isolated worktree.
+ */
+export type WorktreeSetupStatus = "running" | "pending_approval" | "failed" | "succeeded" | "unknown";

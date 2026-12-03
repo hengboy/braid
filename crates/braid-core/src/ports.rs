@@ -102,6 +102,17 @@ pub enum NormalizedAgentEvent {
     },
     /// The provider's local credentials are missing, expired or rejected.
     AuthRequired { message: String },
+    /// The provider compacted its context, reporting token counts when it publishes them.
+    ContextCompacted {
+        #[serde(default)]
+        before_tokens: Option<u64>,
+        #[serde(default)]
+        after_tokens: Option<u64>,
+        #[serde(default)]
+        failed: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// The turn finished successfully, optionally reporting token usage.
     TurnCompleted { usage: Option<TurnUsage> },
     /// The turn stopped because of a provider or protocol error.
