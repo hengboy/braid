@@ -19,6 +19,11 @@ import type {
   QueueReorderResult,
   QuickActionRunResult,
   QuickActionsResponse,
+  SubagentCapabilities,
+  SubagentHistoryResult,
+  SubagentItem,
+  SubagentRun,
+  SubagentSummary,
   Thread,
   ThreadSubscribeResult,
   ToolCallProgress,
@@ -38,7 +43,15 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { type ReactNode, useEffect, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type Mock,
+  vi,
+} from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 
@@ -383,7 +396,7 @@ type SubmitImplementation = (command: unknown) => Promise<unknown>;
 type FakeClient = {
   hostId: string;
   store: BraidStoreApi;
-  submit: ReturnType<typeof vi.fn>;
+  submit: Mock<SubmitImplementation>;
   subscribeThread: ReturnType<typeof vi.fn>;
   reconnect: ReturnType<typeof vi.fn>;
   emit: (envelope: EventEnvelope) => void;
@@ -391,6 +404,9 @@ type FakeClient = {
   /** Set to reject one RPC method so app-side error banners can be exercised. */
   failMethod: string | null;
   failMessage: string;
+  /** Per-subagent history the fake host answers for a child-view read. */
+  subagentHistories: Record<string, SubagentHistoryResult>;
+  subagentHistory: ReturnType<typeof vi.fn>;
   http: {
     health: ReturnType<typeof vi.fn>;
     listProjects: ReturnType<typeof vi.fn>;
@@ -425,12 +441,30 @@ function createFakeClient(): FakeClient {
     failMessage: "RPC command failed",
   };
   let seq = 10;
+  const subagentHistories: Record<string, SubagentHistoryResult> = {};
+  const historyFor = (
+    threadId: string,
+    subagentId: string,
+  ): SubagentHistoryResult =>
+    subagentHistories[subagentId] ?? {
+      run: subagentRun({ subagent_id: subagentId, thread_id: threadId }),
+      items: [],
+    };
+  const subagentHistory = vi.fn(async (threadId: string, subagentId: string) =>
+    historyFor(threadId, subagentId),
+  );
 
   const submit = vi.fn(async (command: unknown) => {
     const record = asRecord(command);
     const method = String(record?.method ?? "");
     if (config.failMethod === method) {
       throw new Error(config.failMessage);
+    }
+    if (method === "subagent_history") {
+      return historyFor(
+        String(record?.thread_id ?? "thread-1"),
+        String(record?.subagent_id ?? ""),
+      );
     }
     if (method === "thread_create") {
       const created = thread({
@@ -472,12 +506,20 @@ function createFakeClient(): FakeClient {
         requested === "cancelled"
           ? requested
           : "approved";
+      const threadId = String(record?.thread_id ?? "thread-1");
+      const approvalId = String(record?.approval_id ?? "approval-1");
+      const existing = (
+        store.getState().hosts[HOST_ID]?.approvalsByThread[threadId] ?? []
+      ).find((item) => item.approval_id === approvalId);
       store.applyEvent(HOST_ID, {
         seq: seq++,
         stream_id: HOST_ID,
         event: {
           type: "approval_resolved",
           approval: approval({
+            ...existing,
+            approval_id: approvalId,
+            thread_id: threadId,
             status: outcome,
             decision: {
               outcome,
@@ -518,6 +560,8 @@ function createFakeClient(): FakeClient {
     hostId: HOST_ID,
     store,
     submit,
+    subagentHistories,
+    subagentHistory,
     subscribeThread: vi.fn(async () => undefined),
     reconnect: vi.fn(async () => undefined),
     get failMethod() {
@@ -627,6 +671,7 @@ function seedThread(
     approvals?: Approval[];
     hot?: TurnHotSnapshot | null;
     attachments?: AttachmentInfo[];
+    subagents?: SubagentSummary[];
   } = {},
 ): Thread {
   const seeded = thread(overrides);
@@ -639,7 +684,7 @@ function seedThread(
     attachments: extra.attachments ?? [],
     committed_seq: 1,
     hot: extra.hot ?? null,
-    subagents: [],
+    subagents: extra.subagents ?? [],
   });
   return seeded;
 }
@@ -671,6 +716,76 @@ function persistedTurn(overrides: Partial<Turn> = {}): Turn {
     assistant_blob_sha256: null,
     ...overrides,
   };
+}
+
+function subagentCapabilities(
+  overrides: Partial<SubagentCapabilities> = {},
+): SubagentCapabilities {
+  return {
+    native_child_events: true,
+    steer: false,
+    cancel: false,
+    child_approval: false,
+    session_fork: false,
+    ...overrides,
+  };
+}
+
+function subagentRun(overrides: Partial<SubagentRun> = {}): SubagentRun {
+  return {
+    subagent_id: "sa-1",
+    thread_id: "thread-1",
+    parent_turn_id: "turn-1",
+    parent_tool_call_id: "tool-1",
+    provider: "codex",
+    model: "codex-model-1",
+    title: "Auth audit",
+    prompt: "audit the auth module",
+    status: "running",
+    progress: "Reading the auth module",
+    result_preview: null,
+    error_code: null,
+    started_at: 1_000,
+    finished_at: null,
+    capabilities: subagentCapabilities(),
+    item_count: 0,
+    last_sequence: 0,
+    ...overrides,
+  };
+}
+
+function subagentSummary(
+  overrides: Partial<SubagentSummary> = {},
+): SubagentSummary {
+  const summary: SubagentSummary & { prompt?: string } = {
+    ...subagentRun(overrides),
+  };
+  delete summary.prompt;
+  return summary;
+}
+
+function subagentItem(
+  sequence: number,
+  overrides: Partial<SubagentItem> = {},
+): SubagentItem {
+  return {
+    item_id: `item-${sequence}`,
+    ordinal: sequence,
+    sequence,
+    kind: "message",
+    text: `Child item ${String(sequence).padStart(3, "0")}`,
+    text_truncated: false,
+    blob_sha256: null,
+    created_at: 1_000 + sequence,
+    ...overrides,
+  };
+}
+
+function subagentHistoryResult(
+  run: SubagentRun,
+  items: SubagentItem[],
+): SubagentHistoryResult {
+  return { run, items };
 }
 
 function hotSnapshot(
@@ -7335,5 +7450,838 @@ describe("session detail live state and assistant output", () => {
     expect(
       within(root).getByRole("button", { name: "Preview note.txt" }),
     ).toBeInTheDocument();
+  });
+});
+
+// Subagent rows, the child pane and child approvals. The expected markup
+// contract reuses the existing `data-agent-logo` marks and adds:
+// `[data-subagent-id]` rows, `[data-subagent-status]`/`[data-subagent-elapsed]`
+// inside a row or group, `[data-subagent-group]` for a stacked group,
+// `[data-subagent-completion]` for a finished-run activity,
+// `[data-subagent-view="<id>"]` for the child pane and `[data-subagent-item]`
+// for each rendered child evidence item.
+describe("subagent rows and child view", () => {
+  afterEach(() => {
+    platformHarness.mode = "web";
+  });
+
+  type DesktopManager = {
+    hosts: () => AnyRecord[];
+    totalPendingApprovals: () => number;
+    onUpdate: (listener: () => void) => () => void;
+    activeHostId: () => string;
+    selectHost: (hostId: string) => void;
+    pendingApprovals: () => Array<{
+      hostId: string;
+      hostName?: string;
+      approval: Approval;
+    }>;
+    pendingActionApprovals: () => unknown[];
+    authRequiredThreads: () => unknown[];
+    respondApproval: (
+      hostId: string,
+      threadId: string,
+      approvalId: string,
+      decision: unknown,
+    ) => Promise<unknown>;
+    notify: () => void;
+  };
+
+  function createDesktopManager(client: FakeClient): DesktopManager {
+    const listeners = new Set<() => void>();
+    const pendingApprovals = () =>
+      Object.values(
+        client.store.getState().hosts[client.hostId]?.approvalsByThread ?? {},
+      )
+        .flat()
+        .filter((item) => item.status === "pending")
+        .map((item) => ({
+          hostId: client.hostId,
+          hostName: "Local Host",
+          approval: item,
+        }));
+    return {
+      hosts: () => [
+        {
+          hostId: client.hostId,
+          displayName: "Local Host",
+          kind: "local_embedded",
+          status: "connected",
+          pendingApprovals: pendingApprovals().length,
+          enabled: true,
+        },
+      ],
+      totalPendingApprovals: () => pendingApprovals().length,
+      onUpdate: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      activeHostId: () => client.hostId,
+      selectHost: () => undefined,
+      pendingApprovals,
+      pendingActionApprovals: () => [],
+      authRequiredThreads: () => [],
+      respondApproval: (_hostId, threadId, approvalId, decision) =>
+        client.submit({
+          method: "approval_respond",
+          thread_id: threadId,
+          approval_id: approvalId,
+          decision,
+          command_id: "cmd-approval",
+        }),
+      notify: () => {
+        for (const listener of listeners) listener();
+      },
+    };
+  }
+
+  function renderDesktop(client: FakeClient, manager: DesktopManager) {
+    return render(
+      <AppProviders>
+        <App
+          client={client as unknown as AppClient}
+          manager={
+            manager as unknown as NonNullable<
+              Parameters<typeof App>[0]["manager"]
+            >
+          }
+        />
+      </AppProviders>,
+    );
+  }
+
+  async function findRow(subagentId: string): Promise<HTMLElement> {
+    return waitFor(() => {
+      const row = document.querySelector(`[data-subagent-id="${subagentId}"]`);
+      expect(row, `subagent row ${subagentId}`).not.toBeNull();
+      return row as HTMLElement;
+    });
+  }
+
+  function rowAction(row: HTMLElement): HTMLElement {
+    const action = within(row)
+      .getAllByRole("button")
+      .find((button) =>
+        /open|view/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    if (!action) throw new Error("subagent row open action is missing");
+    return action;
+  }
+
+  async function openChildView(
+    user: ReturnType<typeof userEvent.setup>,
+    subagentId: string,
+  ): Promise<HTMLElement> {
+    const row = await findRow(subagentId);
+    await user.click(rowAction(row));
+    return waitFor(() => {
+      const view = document.querySelector(
+        `[data-subagent-view="${subagentId}"]`,
+      );
+      expect(view, `child view ${subagentId}`).not.toBeNull();
+      return view as HTMLElement;
+    });
+  }
+
+  async function openApprovals(
+    user: ReturnType<typeof userEvent.setup>,
+  ): Promise<HTMLElement> {
+    await user.click(
+      await screen.findByRole("button", { name: /Switch host: Local Host/i }),
+    );
+    await user.click(await screen.findByRole("button", { name: /^Approvals/ }));
+    return waitFor(() => {
+      const inbox = document.querySelector(
+        'section[aria-label="Approval inbox"]',
+      );
+      expect(inbox).not.toBeNull();
+      return inbox as HTMLElement;
+    });
+  }
+
+  it("AC-024 renders one subagent row and a stacked group that expands", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const progressTail = "and never repeating the trailing fragment";
+    const longProgress = `Reading every auth call site ${progressTail} ${"detail ".repeat(40)}`;
+    seedThread(
+      client,
+      { title: "Subagent turns" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-1",
+            ordinal: 1,
+            assistant_message: "Parent one done",
+          }),
+          persistedTurn({
+            turn_id: "turn-2",
+            ordinal: 2,
+            assistant_message: "Parent two done",
+          }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-1",
+            parent_turn_id: "turn-1",
+            status: "running",
+            progress: longProgress,
+          }),
+          subagentSummary({
+            subagent_id: "sa-2",
+            parent_turn_id: "turn-2",
+            provider: "codex",
+            status: "running",
+          }),
+          subagentSummary({
+            subagent_id: "sa-3",
+            parent_turn_id: "turn-2",
+            provider: "claude",
+            status: "completed",
+            finished_at: 61_000,
+          }),
+          subagentSummary({
+            subagent_id: "sa-4",
+            parent_turn_id: "turn-2",
+            provider: "opencode",
+            status: "running",
+          }),
+          subagentSummary({
+            subagent_id: "sa-5",
+            parent_turn_id: "turn-2",
+            provider: "acp-custom",
+            status: "failed",
+            error_code: "child_failed",
+          }),
+        ],
+      },
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent one done")).toBeInTheDocument();
+
+    const single = await findRow("sa-1");
+    expect(single.closest('[data-turn-id="turn-1"]')).not.toBeNull();
+    expect(single.querySelectorAll("[data-agent-logo]")).toHaveLength(1);
+    expect(single.querySelector("[data-subagent-status]")).not.toBeNull();
+    expect(single).toHaveTextContent("Auth audit");
+    expect(
+      single.querySelector("[data-subagent-elapsed]")?.textContent ?? "",
+    ).toMatch(/\d/);
+    const visible = single.textContent ?? "";
+    const titled = Array.from(single.querySelectorAll("[title]")).some(
+      (element) => (element.getAttribute("title") ?? "").includes(progressTail),
+    );
+    expect(
+      !visible.includes(progressTail) || titled,
+      "progress stays truncated with the full text addressable",
+    ).toBe(true);
+    expect(within(single).getAllByRole("button").length).toBeGreaterThan(0);
+
+    const group = await waitFor(() => {
+      const element = document.querySelector("[data-subagent-group]");
+      expect(element, "subagent group").not.toBeNull();
+      return element as HTMLElement;
+    });
+    expect(group.closest('[data-turn-id="turn-2"]')).not.toBeNull();
+    expect(group.querySelectorAll("[data-agent-logo]")).toHaveLength(3);
+    expect(group.textContent ?? "").toContain("+1");
+    expect(group.querySelector("[data-subagent-status]")).not.toBeNull();
+    expect(
+      group.querySelector("[data-subagent-elapsed]")?.textContent ?? "",
+    ).toMatch(/\d/);
+    expect(document.querySelectorAll("[data-subagent-id]")).toHaveLength(1);
+
+    const expand = within(group)
+      .getAllByRole("button")
+      .find((button) =>
+        /expand|show|subagents?/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    expect(expand, "group expand action").toBeDefined();
+    await user.click(expand as HTMLElement);
+    await waitFor(() =>
+      expect(document.querySelectorAll("[data-subagent-id]")).toHaveLength(5),
+    );
+
+    const card = await findRow("sa-2");
+    await user.click(rowAction(card));
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-subagent-view="sa-2"]'),
+      ).not.toBeNull(),
+    );
+  });
+
+  it("AC-024 opens a child view with a back action and its own timeline", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Child views" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-1",
+            ordinal: 1,
+            assistant_message: "Parent one",
+          }),
+          persistedTurn({
+            turn_id: "turn-2",
+            ordinal: 2,
+            assistant_message: "Parent two",
+          }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-steer",
+            parent_turn_id: "turn-1",
+            title: "Steerable child",
+            status: "running",
+            capabilities: subagentCapabilities({
+              steer: true,
+              cancel: true,
+              child_approval: false,
+            }),
+          }),
+          subagentSummary({
+            subagent_id: "sa-readonly",
+            parent_turn_id: "turn-2",
+            title: "Read only child",
+            status: "completed",
+            finished_at: 61_000,
+            capabilities: subagentCapabilities({ native_child_events: false }),
+          }),
+        ],
+      },
+    );
+    client.subagentHistories["sa-steer"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-steer",
+        title: "Steerable child",
+        capabilities: subagentCapabilities({ steer: true, cancel: true }),
+      }),
+      [
+        subagentItem(1, { kind: "reasoning", text: "Child reasoning summary" }),
+        subagentItem(2, { kind: "tool", text: "Ran cargo test" }),
+      ],
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent one")).toBeInTheDocument();
+
+    const view = await openChildView(user, "sa-steer");
+    expect(within(view).getByRole("button", { name: /back/i })).toBeVisible();
+    expect(
+      within(view).getByText("Child reasoning summary"),
+    ).toBeInTheDocument();
+    expect(within(view).getByText("Ran cargo test")).toBeInTheDocument();
+    const steer =
+      within(view).queryByRole("textbox", { name: /steer/i }) ??
+      within(view).queryByPlaceholderText(/steer/i);
+    expect(steer, "steer composer").not.toBeNull();
+    expect(
+      within(view).getByRole("button", { name: /cancel/i }),
+    ).toBeInTheDocument();
+    expect(within(view).queryByRole("button", { name: /approve/i })).toBeNull();
+    expect(
+      within(view).getByText(
+        /no child approval|approvals? (are )?(not )?(available|supported)|child approval.*(disabled|unavailable)/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(view).getByRole("button", { name: /back/i }));
+    await waitFor(() =>
+      expect(document.querySelector("[data-subagent-view]")).toBeNull(),
+    );
+    expect(screen.getByText("Parent one")).toBeInTheDocument();
+
+    const readonly = await openChildView(user, "sa-readonly");
+    expect(within(readonly).getByText(/read-only/i)).toBeInTheDocument();
+    expect(within(readonly).queryByRole("textbox")).toBeNull();
+    expect(
+      within(readonly).queryByRole("button", { name: /cancel/i }),
+    ).toBeNull();
+    expect(
+      within(readonly).queryByRole("button", { name: /approve/i }),
+    ).toBeNull();
+  });
+
+  it("AC-023 unsupported steer and cancel leave the read-only run unchanged", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Read only run" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-readonly",
+            title: "Read only child",
+            status: "completed",
+            finished_at: 61_000,
+            capabilities: subagentCapabilities({ native_child_events: false }),
+          }),
+        ],
+      },
+    );
+    client.subagentHistories["sa-readonly"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-readonly",
+        title: "Read only child",
+        status: "completed",
+        finished_at: 61_000,
+        capabilities: subagentCapabilities({ native_child_events: false }),
+        item_count: 1,
+        last_sequence: 1,
+      }),
+      [subagentItem(1, { text: "Final child result" })],
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    const before = JSON.stringify(
+      client.store.getState().hosts[client.hostId]?.subagentRunsByThread?.[
+        "thread-1"
+      ],
+    );
+
+    const view = await openChildView(user, "sa-readonly");
+    expect(within(view).getByText(/read-only/i)).toBeInTheDocument();
+    expect(within(view).getByText("Final child result")).toBeInTheDocument();
+    expect(within(view).queryByRole("textbox")).toBeNull();
+    expect(
+      within(view).queryByRole("button", { name: /cancel|steer|approve/i }),
+    ).toBeNull();
+
+    const host = client.store.getState().hosts[client.hostId];
+    expect(
+      host?.subagentRunsByThread?.["thread-1"]?.find(
+        (run) => run.subagent_id === "sa-readonly",
+      )?.status,
+    ).toBe("completed");
+    expect(JSON.stringify(host?.subagentRunsByThread?.["thread-1"])).toBe(
+      before,
+    );
+    const controlMethods = client.submit.mock.calls
+      .map(([command]) => String(asRecord(command)?.method ?? ""))
+      .filter(
+        (method) =>
+          method.startsWith("subagent_steer") ||
+          method.startsWith("subagent_cancel"),
+      );
+    expect(controlMethods).toHaveLength(0);
+  });
+
+  it("AC-023 a capable child dispatches steer with trimmed text and cancel without fabricating unsupported controls", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Steerable child" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-steer",
+            title: "Steerable child",
+            status: "running",
+            capabilities: subagentCapabilities({ steer: true, cancel: true }),
+          }),
+        ],
+      },
+    );
+    client.subagentHistories["sa-steer"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-steer",
+        title: "Steerable child",
+        capabilities: subagentCapabilities({ steer: true, cancel: true }),
+      }),
+      [subagentItem(1, { text: "Child is running the tests" })],
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+
+    const view = await openChildView(user, "sa-steer");
+    const steerBox =
+      within(view).queryByRole("textbox", { name: /steer/i }) ??
+      within(view).queryByPlaceholderText(/steer/i);
+    expect(steerBox, "steer composer").not.toBeNull();
+    await user.type(
+      steerBox as HTMLElement,
+      "   focus on the parser boundary  ",
+    );
+
+    const send = within(view)
+      .getAllByRole("button")
+      .find((button) =>
+        /send|steer/i.test(
+          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
+        ),
+      );
+    if (send) {
+      await user.click(send);
+    } else {
+      await user.keyboard("{Enter}");
+    }
+
+    await waitFor(() => {
+      const steer = client.submit.mock.calls
+        .map(([command]) => asRecord(command))
+        .find((command) => command?.method === "subagent_steer");
+      expect(steer, "subagent_steer dispatch").toMatchObject({
+        thread_id: "thread-1",
+        subagent_id: "sa-steer",
+        text: "focus on the parser boundary",
+      });
+    });
+
+    await user.click(within(view).getByRole("button", { name: /cancel/i }));
+    await waitFor(() => {
+      const cancel = client.submit.mock.calls
+        .map(([command]) => asRecord(command))
+        .find((command) => command?.method === "subagent_cancel");
+      expect(cancel, "subagent_cancel dispatch").toMatchObject({
+        thread_id: "thread-1",
+        subagent_id: "sa-steer",
+      });
+    });
+  });
+
+  it("AC-024 completion notifications name Finished, Failed and Stopped and open the child view", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Completions" },
+      {
+        turns: [
+          persistedTurn({
+            turn_id: "turn-1",
+            ordinal: 1,
+            assistant_message: "One",
+          }),
+          persistedTurn({
+            turn_id: "turn-2",
+            ordinal: 2,
+            assistant_message: "Two",
+          }),
+          persistedTurn({
+            turn_id: "turn-3",
+            ordinal: 3,
+            assistant_message: "Three",
+          }),
+        ],
+        subagents: [
+          subagentSummary({ subagent_id: "sa-done", parent_turn_id: "turn-1" }),
+          subagentSummary({
+            subagent_id: "sa-failed",
+            parent_turn_id: "turn-2",
+          }),
+          subagentSummary({
+            subagent_id: "sa-stopped",
+            parent_turn_id: "turn-3",
+          }),
+        ],
+      },
+    );
+    renderApp(client);
+    expect(await screen.findByText("One")).toBeInTheDocument();
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "subagent_completed",
+          thread_id: "thread-1",
+          run: subagentRun({
+            subagent_id: "sa-done",
+            status: "completed",
+            finished_at: 2_000,
+            result_preview: "done",
+            item_count: 1,
+            last_sequence: 1,
+          }),
+        },
+      });
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "subagent_completed",
+          thread_id: "thread-1",
+          run: subagentRun({
+            subagent_id: "sa-failed",
+            status: "failed",
+            finished_at: 2_000,
+            error_code: "provider_failed",
+          }),
+        },
+      });
+      client.emit({
+        seq: 22,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "subagent_completed",
+          thread_id: "thread-1",
+          run: subagentRun({
+            subagent_id: "sa-stopped",
+            status: "cancelled",
+            finished_at: 2_000,
+          }),
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        document.querySelectorAll("[data-subagent-completion]"),
+      ).toHaveLength(3),
+    );
+    const completions = Array.from(
+      document.querySelectorAll("[data-subagent-completion]"),
+    ) as HTMLElement[];
+    const text = completions.map((row) => row.textContent ?? "").join(" ");
+    expect(text).toMatch(/Finished/);
+    expect(text).toMatch(/Failed/);
+    expect(text).toMatch(/Stopped/);
+
+    const finished = completions.find((row) =>
+      (row.textContent ?? "").includes("Finished"),
+    );
+    expect(finished).toBeDefined();
+    await user.click(within(finished as HTMLElement).getAllByRole("button")[0]);
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-subagent-view="sa-done"]'),
+      ).not.toBeNull(),
+    );
+  });
+
+  it("AC-033 a child approval appears once in the inbox and the child view and resolves in both", async () => {
+    platformHarness.mode = "tauri";
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Child approval" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        approvals: [
+          approval({
+            approval_id: "child-approval-1",
+            subagent_id: "sa-1",
+            status: "pending",
+          }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-1",
+            status: "running",
+            capabilities: subagentCapabilities({ child_approval: true }),
+          }),
+        ],
+      },
+    );
+    client.subagentHistories["sa-1"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-1",
+        capabilities: subagentCapabilities({ child_approval: true }),
+      }),
+      [subagentItem(1, { text: "Child asks to run the migration" })],
+    );
+    const manager = createDesktopManager(client);
+    renderDesktop(client, manager);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Approve child-approval-1/i }),
+      "a child approval stays out of the parent inline path",
+    ).toBeNull();
+
+    const inbox = await openApprovals(user);
+    expect(within(inbox).getAllByText(/child-approval-1/)).toHaveLength(1);
+    expect(inbox.textContent ?? "").toContain("sa-1");
+    await user.click(screen.getByRole("button", { name: "Close approvals" }));
+
+    const view = await openChildView(user, "sa-1");
+    expect(
+      within(view).getByText("Child asks to run the migration"),
+    ).toBeInTheDocument();
+    const approve = within(view).getAllByRole("button", {
+      name: /Approve child-approval-1/i,
+    });
+    expect(approve).toHaveLength(1);
+    await user.click(approve[0] as HTMLElement);
+
+    await waitFor(() =>
+      expect(dispatched(client, "approval_respond")).toHaveLength(1),
+    );
+    expect(dispatched(client, "approval_respond")[0]).toMatchObject({
+      thread_id: "thread-1",
+      approval_id: "child-approval-1",
+      decision: { outcome: "approved" },
+    });
+    await waitFor(() =>
+      expect(
+        within(view).queryAllByRole("button", {
+          name: /Approve child-approval-1/i,
+        }),
+      ).toHaveLength(0),
+    );
+    expect(view.textContent ?? "").toMatch(/approved/i);
+
+    act(() => manager.notify());
+    const resolvedInbox = await openApprovals(user);
+    expect(within(resolvedInbox).queryByText(/child-approval-1/)).toBeNull();
+  });
+
+  it("AC-033 a late child approval is no longer actionable without changing the run", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Late child approval" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [
+          subagentSummary({
+            subagent_id: "sa-1",
+            status: "running",
+            capabilities: subagentCapabilities({ child_approval: true }),
+          }),
+        ],
+      },
+    );
+    const items = [
+      subagentItem(1, { text: "Child started the migration" }),
+      subagentItem(2, { text: "Child stopped before the commit" }),
+    ];
+    client.subagentHistories["sa-1"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-1",
+        capabilities: subagentCapabilities({ child_approval: true }),
+        item_count: items.length,
+        last_sequence: items.length,
+      }),
+      items,
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    const view = await openChildView(user, "sa-1");
+    const itemsBefore = JSON.stringify(
+      client.store.getState().hosts[client.hostId]?.subagentItemsByRun?.[
+        "sa-1"
+      ],
+    );
+
+    act(() => {
+      client.emit({
+        seq: 20,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "subagent_completed",
+          thread_id: "thread-1",
+          run: subagentRun({
+            subagent_id: "sa-1",
+            status: "cancelled",
+            finished_at: 5_000,
+            capabilities: subagentCapabilities({ child_approval: true }),
+            item_count: items.length,
+            last_sequence: items.length,
+          }),
+        },
+      });
+      client.emit({
+        seq: 21,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "approval_requested",
+          approval: approval({
+            approval_id: "child-late",
+            subagent_id: "sa-1",
+            status: "pending",
+          }),
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        within(view).getByText(
+          /no longer actionable|run (has )?(already )?ended|no longer pending/i,
+        ),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      within(view).queryByRole("button", { name: /Approve child-late/i }),
+    ).toBeNull();
+    const host = client.store.getState().hosts[client.hostId];
+    expect(
+      host?.subagentRunsByThread?.["thread-1"]?.find(
+        (run) => run.subagent_id === "sa-1",
+      )?.status,
+    ).toBe("cancelled");
+    expect(JSON.stringify(host?.subagentItemsByRun?.["sa-1"])).toBe(
+      itemsBefore,
+    );
+  });
+
+  it("AC-024 the child view keeps one primary scroller and a bounded item window", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { title: "Long child history" },
+      {
+        turns: [
+          persistedTurn({ turn_id: "turn-1", assistant_message: "Parent" }),
+        ],
+        subagents: [subagentSummary({ subagent_id: "sa-long" })],
+      },
+    );
+    const items = Array.from({ length: 200 }, (_, index) =>
+      subagentItem(index + 1),
+    );
+    client.subagentHistories["sa-long"] = subagentHistoryResult(
+      subagentRun({
+        subagent_id: "sa-long",
+        item_count: items.length,
+        last_sequence: items.length,
+      }),
+      items,
+    );
+    renderApp(client);
+    expect(await screen.findByText("Parent")).toBeInTheDocument();
+    await openChildView(user, "sa-long");
+
+    await waitFor(() =>
+      expect(
+        document.querySelectorAll("[data-subagent-item]").length,
+      ).toBeGreaterThan(0),
+    );
+    const mounted = document.querySelectorAll("[data-subagent-item]").length;
+    expect(mounted, "virtualized or bounded child items").toBeLessThan(200);
+    const scrollers = document.querySelectorAll(
+      '[data-primary-scroll="true"], [data-testid="virtual-timeline-scroll"]',
+    );
+    expect(scrollers, "exactly one primary scroll container").toHaveLength(1);
   });
 });

@@ -2,9 +2,9 @@ use serde_json::{Value, json};
 
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalStatus, InteractionMode, PermissionMode, ServerEvent,
-    Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata, ToolCallProgress, ToolCallStatus,
-    ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem,
-    ToolTodoStatus, ToolWebMetadata, ToolWebResult, Turn, TurnStatus,
+    SubagentRun, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata, ToolCallProgress,
+    ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata, ToolSkillMetadata,
+    ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, Turn, TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -2684,6 +2684,80 @@ fn subagent_history_command_round_trips_thread_and_after_sequence() {
     assert!(
         value.get("after_sequence").is_none_or(Value::is_null),
         "an omitted selector resolves to the full ordered history: {value}"
+    );
+}
+
+/// REQ-017 / AC-023: child steer and cancel are additive commands that older builds keep
+/// rejecting as unrecognized methods, and each bare result is the updated run document.
+#[test]
+fn subagent_control_commands_round_trip_and_older_methods_stay_unknown() {
+    for method in ["subagent_steer", "subagent_cancel"] {
+        assert!(
+            command_method_is_known(method),
+            "{method} must be a known additive command"
+        );
+    }
+
+    let steer: Command = serde_json::from_value(json!({
+        "method": "subagent_steer",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1",
+        "text": "Focus on the parser boundary"
+    }))
+    .unwrap();
+    assert!(
+        matches!(
+            &steer,
+            Command::SubagentSteer { thread_id, subagent_id, text }
+                if thread_id == "t-1"
+                    && subagent_id == "sa-1"
+                    && text == "Focus on the parser boundary"
+        ),
+        "steer must decode into its additive variant: {steer:?}"
+    );
+    let value = serde_json::to_value(&steer).unwrap();
+    assert_eq!(value["method"], json!("subagent_steer"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["subagent_id"], json!("sa-1"));
+    assert_eq!(value["text"], json!("Focus on the parser boundary"));
+
+    let cancel: Command = serde_json::from_value(json!({
+        "method": "subagent_cancel",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1"
+    }))
+    .unwrap();
+    assert!(
+        matches!(
+            &cancel,
+            Command::SubagentCancel { thread_id, subagent_id }
+                if thread_id == "t-1" && subagent_id == "sa-1"
+        ),
+        "cancel must decode into its additive variant: {cancel:?}"
+    );
+    let value = serde_json::to_value(&cancel).unwrap();
+    assert_eq!(value["method"], json!("subagent_cancel"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["subagent_id"], json!("sa-1"));
+
+    for method in ["subagent_pause", "subagent_resume", "subagent_close"] {
+        let command: Command =
+            serde_json::from_value(json!({ "method": method, "thread_id": "t-1" })).unwrap();
+        assert!(
+            matches!(command, Command::Unknown),
+            "an unrecognized child command stays unknown: {method}"
+        );
+    }
+
+    // Both commands answer with the bare updated run DTO, so that document must round-trip.
+    let run: SubagentRun = serde_json::from_value(subagent_run_payload("running")).unwrap();
+    assert_eq!(run.subagent_id, "sa-1");
+    assert!(run.capabilities.steer && run.capabilities.cancel);
+    let round_trip = serde_json::to_value(&run).unwrap();
+    assert_eq!(
+        round_trip,
+        subagent_run_payload("running"),
+        "the updated run result keeps every additive field"
     );
 }
 

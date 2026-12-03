@@ -12,6 +12,8 @@ import type {
   Project,
   PullRequestRecord,
   PullRequestState,
+  SubagentItem,
+  SubagentSummary,
   Thread,
   ThreadStatus,
   Turn,
@@ -27,6 +29,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Composer, type ComposerDraft, type ContextChip } from "./Composer";
 import { QueueBar } from "./QueueBar";
+import { SubagentPanel } from "./SubagentPanel";
 import { ThreadNow } from "./ThreadNow";
 import { VirtualTimeline } from "./VirtualTimeline";
 
@@ -51,6 +54,17 @@ export type ThreadWorkspaceProps = {
   workspaceExclusive?: boolean;
   /** Committed warning activities of the selected thread. */
   activities?: Activity[];
+  /** Child runs the selected thread launched. */
+  subagents?: SubagentSummary[];
+  /** Ordered child evidence already read for each run. */
+  subagentItemsByRun?: Record<string, SubagentItem[]>;
+  /** Runs completed while the parent timeline was visible. */
+  subagentCompletions?: SubagentSummary[];
+  /** Reads one child run's ordered history and applies it to the store. */
+  onLoadSubagentHistory?: (
+    threadId: string,
+    subagentId: string,
+  ) => Promise<unknown>;
   attachments?: AttachmentInfo[];
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
@@ -216,6 +230,10 @@ export function ThreadWorkspace({
   workspace,
   workspaceExclusive,
   activities,
+  subagents = [],
+  subagentItemsByRun = {},
+  subagentCompletions = [],
+  onLoadSubagentHistory,
   attachments,
   onUploadAttachment,
   onGetAttachment,
@@ -245,6 +263,8 @@ export function ThreadWorkspace({
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
   /** In-progress inline title edit; `null` keeps the title as a heading. */
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
+  /** Child run whose pane replaces the parent timeline. */
+  const [openSubagentId, setOpenSubagentId] = useState<string | null>(null);
   /**
    * Resolutions already seen for this thread. A later snapshot that carries
    * only pending approvals must not erase an outcome the reader already saw.
@@ -262,6 +282,7 @@ export function ThreadWorkspace({
   useEffect(() => {
     setStoppingTurnId(null);
     setTitleDraft(null);
+    setOpenSubagentId(null);
     setResolvedApprovals([]);
     setQuestionErrors({});
   }, [threadId]);
@@ -292,8 +313,15 @@ export function ThreadWorkspace({
     return cached.length > 0 ? [...approvals, ...cached] : approvals;
   }, [approvals, resolvedApprovals]);
 
+  // A child-run approval belongs to its run's pane and the global inbox, never
+  // to the parent thread's inline path or sticky question panel.
+  const parentApprovals = useMemo(
+    () => timelineApprovals.filter((approval) => !approval.subagent_id),
+    [timelineApprovals],
+  );
+
   /** Pending questions answer from the panel above the composer only. */
-  const pendingQuestions = approvals.filter(
+  const pendingQuestions = parentApprovals.filter(
     (approval) =>
       approval.kind === "user_input_question" && approval.status === "pending",
   );
@@ -450,6 +478,12 @@ export function ThreadWorkspace({
   );
   const cleaned = workspace?.status === "cleaned";
   const hiddenSpace = thread.project_id === NO_PROJECT_ID;
+  const selectedSubagent = openSubagentId
+    ? subagents.find((run) => run.subagent_id === openSubagentId)
+    : undefined;
+  const selectedItems = openSubagentId
+    ? (subagentItemsByRun[openSubagentId] ?? [])
+    : [];
 
   const cancelCommand = (holdQueue: boolean) => {
     if (!activeTurn) {
@@ -634,10 +668,21 @@ export function ThreadWorkspace({
           </p>
         ) : null}
 
-        {turns.length === 0 &&
-        !hot &&
-        approvals.length === 0 &&
-        (activities ?? []).length === 0 ? (
+        {openSubagentId ? (
+          <SubagentPanel
+            threadId={thread.thread_id}
+            subagentId={openSubagentId}
+            run={selectedSubagent}
+            items={selectedItems}
+            approvals={timelineApprovals}
+            onClose={() => setOpenSubagentId(null)}
+            onCommand={onCommand}
+            onLoadHistory={onLoadSubagentHistory}
+          />
+        ) : turns.length === 0 &&
+          !hot &&
+          approvals.length === 0 &&
+          (activities ?? []).length === 0 ? (
           <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
             <img
               src="/favicon.svg"
@@ -654,7 +699,7 @@ export function ThreadWorkspace({
         ) : (
           <VirtualTimeline
             turns={turns}
-            approvals={timelineApprovals}
+            approvals={parentApprovals}
             hot={hot}
             onCommand={onCommand}
             onGetBlob={onGetBlob}
@@ -664,71 +709,77 @@ export function ThreadWorkspace({
             workspace={workspace}
             workspaceExclusive={workspaceExclusive}
             activities={activities}
+            subagents={subagents}
+            subagentCompletions={subagentCompletions}
+            onOpenSubagent={setOpenSubagentId}
             onOpenDiff={onOpenDiff}
           />
         )}
       </section>
 
-      <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
-        {running ? (
-          <ThreadNow
-            thread={thread}
-            activeTurn={activeTurn}
-            hot={hot}
-            queuedCount={queuedTurns.length}
-            pendingApprovals={
-              approvals.filter((approval) => approval.status === "pending")
-                .length
-            }
-            onCancel={cancelCommand}
-          />
-        ) : null}
-        {pendingQuestions.map((approval) => (
-          <PendingQuestionPanel
-            key={approval.approval_id}
-            approval={approval}
-            error={questionErrors[approval.approval_id] ?? null}
-            onRespond={(decision) => respondToQuestion(approval, decision)}
-          />
-        ))}
-        {/* A queue only exists behind a running turn or a held queue; once the
+      {openSubagentId ? null : (
+        <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+          {running ? (
+            <ThreadNow
+              thread={thread}
+              activeTurn={activeTurn}
+              hot={hot}
+              queuedCount={queuedTurns.length}
+              pendingApprovals={
+                parentApprovals.filter(
+                  (approval) => approval.status === "pending",
+                ).length
+              }
+              onCancel={cancelCommand}
+            />
+          ) : null}
+          {pendingQuestions.map((approval) => (
+            <PendingQuestionPanel
+              key={approval.approval_id}
+              approval={approval}
+              error={questionErrors[approval.approval_id] ?? null}
+              onRespond={(decision) => respondToQuestion(approval, decision)}
+            />
+          ))}
+          {/* A queue only exists behind a running turn or a held queue; once the
             thread is idle and unheld the host dispatches queued rows at once. */}
-        {queuedTurns.length > 0 && (thread.queue_held || running) ? (
-          <QueueBar
+          {queuedTurns.length > 0 && (thread.queue_held || running) ? (
+            <QueueBar
+              thread={thread}
+              queuedTurns={queuedTurns}
+              onCommand={onCommand}
+              onUploadAttachment={onUploadAttachment}
+              onGetAttachment={onGetAttachment}
+              attachments={attachments}
+            />
+          ) : null}
+          <Composer
+            key={thread.thread_id}
             thread={thread}
-            queuedTurns={queuedTurns}
-            onCommand={onCommand}
+            descriptor={descriptor}
+            running={running}
+            followUpBehavior={followUpBehavior}
+            onFollowUpChange={onFollowUpChange}
+            onSubmit={onComposerSubmit}
+            workspace={workspace}
             onUploadAttachment={onUploadAttachment}
             onGetAttachment={onGetAttachment}
-            attachments={attachments}
+            contextChips={contextChips}
+            hosts={hosts}
+            activeHostId={activeHostId}
+            onSelectHost={onSelectHost}
+            projects={projects}
+            selectedProjectId={selectedProjectId}
+            onSelectProject={onSelectProject}
+            onSelectNoProject={onSelectNoProject}
+            onNewProject={onNewProject}
+            onStartThread={onStartThread}
+            favoriteModels={favoriteModels}
+            onToggleFavoriteModel={onToggleFavoriteModel}
+            onRefreshProviders={onRefreshProviders}
           />
-        ) : null}
-        <Composer
-          key={thread.thread_id}
-          thread={thread}
-          descriptor={descriptor}
-          running={running}
-          followUpBehavior={followUpBehavior}
-          onFollowUpChange={onFollowUpChange}
-          onSubmit={onComposerSubmit}
-          workspace={workspace}
-          onUploadAttachment={onUploadAttachment}
-          onGetAttachment={onGetAttachment}
-          contextChips={contextChips}
-          hosts={hosts}
-          activeHostId={activeHostId}
-          onSelectHost={onSelectHost}
-          projects={projects}
-          selectedProjectId={selectedProjectId}
-          onSelectProject={onSelectProject}
-          onSelectNoProject={onSelectNoProject}
-          onNewProject={onNewProject}
-          onStartThread={onStartThread}
-          favoriteModels={favoriteModels}
-          onToggleFavoriteModel={onToggleFavoriteModel}
-          onRefreshProviders={onRefreshProviders}
-        />
-      </div>
+        </div>
+      )}
     </div>
   );
 }

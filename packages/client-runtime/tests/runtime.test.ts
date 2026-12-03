@@ -7,6 +7,11 @@ import type {
   HostDescriptor,
   Project,
   ServerEvent,
+  SubagentCapabilities,
+  SubagentHistoryResult,
+  SubagentItem,
+  SubagentRun,
+  SubagentSummary,
   Thread,
   ThreadStatus,
   ThreadSubscribeResult,
@@ -3436,5 +3441,402 @@ describe("no project registration", () => {
     expect(definition.queryKey).toEqual(["hostA", "thread", "archived"]);
     await expect(definition.queryFn()).resolves.toEqual(threads);
     expect(pathOf(archive.calls[1]?.url)).toBe("/api/archived-threads");
+  });
+});
+
+// --- subagent projection and history --------------------------------------
+//
+// Expected store surface: summaries live in `subagentRunsByThread[threadId]`,
+// history items in `subagentItemsByRun[subagentId]`, and the reconnect history
+// read is applied through `applySubagentHistory(hostId, threadId, result)`.
+// Items are deduplicated by `sequence` and rendered in `ordinal` order.
+
+function subagentCapabilities(
+  overrides: Partial<SubagentCapabilities> = {},
+): SubagentCapabilities {
+  return {
+    native_child_events: true,
+    steer: false,
+    cancel: false,
+    child_approval: false,
+    session_fork: false,
+    ...overrides,
+  };
+}
+
+function subagentRun(overrides: Partial<SubagentRun> = {}): SubagentRun {
+  return {
+    subagent_id: "sa-1",
+    thread_id: "thread-1",
+    parent_turn_id: "turn-1",
+    parent_tool_call_id: "tool-1",
+    provider: "opencode",
+    model: "opencode-model-1",
+    title: "Auth audit",
+    prompt: "audit the auth flow",
+    status: "running",
+    progress: "Reading auth module",
+    result_preview: null,
+    error_code: null,
+    started_at: 1_000,
+    finished_at: null,
+    capabilities: subagentCapabilities(),
+    item_count: 0,
+    last_sequence: 0,
+    ...overrides,
+  };
+}
+
+function subagentSummary(
+  overrides: Partial<SubagentSummary> = {},
+): SubagentSummary {
+  const summary: SubagentSummary & { prompt?: string } = {
+    ...subagentRun(overrides),
+  };
+  delete summary.prompt;
+  return summary;
+}
+
+function subagentItem(
+  sequence: number,
+  overrides: Partial<SubagentItem> = {},
+): SubagentItem {
+  return {
+    item_id: `item-${sequence}`,
+    ordinal: sequence,
+    sequence,
+    kind: "message",
+    text: `child text ${sequence}`,
+    text_truncated: false,
+    blob_sha256: null,
+    created_at: sequence,
+    ...overrides,
+  };
+}
+
+type SubagentStoreApi = BraidStoreApi & {
+  applySubagentHistory?: (
+    hostId: string,
+    threadId: string,
+    result: SubagentHistoryResult,
+  ) => void;
+};
+
+type SubagentHostState = {
+  subagentRunsByThread?: Record<string, SubagentSummary[]>;
+  subagentItemsByRun?: Record<string, SubagentItem[]>;
+  turnsByThread: Record<string, Turn[]>;
+  queuedTurns: Record<string, Turn[]>;
+  approvalsByThread: Record<string, Approval[]>;
+  hotByThread: Record<string, TurnHotSnapshot>;
+  lastSeqByThread: Record<string, number>;
+};
+
+function asSubagentHost(
+  store: BraidStoreApi,
+  hostId: string,
+): SubagentHostState {
+  return hostState(store, hostId) as unknown as SubagentHostState;
+}
+
+function applySubagentHistory(
+  store: BraidStoreApi,
+  hostId: string,
+  threadId: string,
+  result: SubagentHistoryResult,
+): void {
+  const extended = store as SubagentStoreApi;
+  expect(
+    typeof extended.applySubagentHistory,
+    "store.applySubagentHistory",
+  ).toBe("function");
+  extended.applySubagentHistory?.(hostId, threadId, result);
+}
+
+/** Parent slices a child history read must never disturb. */
+function parentSlices(store: BraidStoreApi, hostId: string): string {
+  const host = asSubagentHost(store, hostId);
+  return JSON.stringify({
+    turnsByThread: host.turnsByThread,
+    queuedTurns: host.queuedTurns,
+    approvalsByThread: host.approvalsByThread,
+    hotByThread: host.hotByThread,
+    lastSeqByThread: host.lastSeqByThread,
+  });
+}
+
+function subagentEvent(
+  seq: number,
+  threadId: string,
+  event: ServerEvent,
+): EventEnvelope {
+  return { seq, stream_id: `thread:${threadId}`, event };
+}
+
+describe("subagent projection and history", () => {
+  it("subagent_snapshot_started_delta_and_completed_project_per_thread_and_host", () => {
+    const store = createBraidStore();
+    store.applySnapshot("hostA", "thread-1", {
+      thread: thread("thread-1"),
+      turns: [turn("turn-1", "thread-1")],
+      queued_turns: [],
+      approvals: [],
+      action_approvals: [],
+      attachments: [],
+      committed_seq: 1,
+      hot: null,
+      subagents: [
+        subagentSummary({ subagent_id: "sa-1" }),
+        subagentSummary({ subagent_id: "sa-2", parent_turn_id: "turn-2" }),
+      ],
+    });
+
+    const host = asSubagentHost(store, "hostA");
+    expect(
+      host.subagentRunsByThread?.["thread-1"]?.map((run) => run.subagent_id),
+    ).toEqual(["sa-1", "sa-2"]);
+    expect(host.subagentRunsByThread?.["thread-1"]?.[1]?.parent_turn_id).toBe(
+      "turn-2",
+    );
+
+    store.applyEvent(
+      "hostA",
+      subagentEvent(5, "thread-1", {
+        type: "subagent_started",
+        run: subagentRun({ subagent_id: "sa-3" }),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      subagentEvent(6, "thread-1", {
+        type: "subagent_delta",
+        thread_id: "thread-1",
+        subagent_id: "sa-3",
+        item: subagentItem(1, { kind: "tool", text: "Ran cargo test" }),
+      }),
+    );
+    store.applyEvent(
+      "hostA",
+      subagentEvent(7, "thread-1", {
+        type: "subagent_completed",
+        thread_id: "thread-1",
+        run: subagentRun({
+          subagent_id: "sa-3",
+          status: "completed",
+          finished_at: 9_000,
+          progress: null,
+          result_preview: "audit done",
+          item_count: 1,
+          last_sequence: 1,
+        }),
+      }),
+    );
+
+    const projected = asSubagentHost(store, "hostA");
+    expect(
+      projected.subagentRunsByThread?.["thread-1"]?.map(
+        (run) => run.subagent_id,
+      ),
+    ).toEqual(["sa-1", "sa-2", "sa-3"]);
+    const completed = projected.subagentRunsByThread?.["thread-1"]?.find(
+      (run) => run.subagent_id === "sa-3",
+    );
+    expect(completed).toMatchObject({
+      status: "completed",
+      result_preview: "audit done",
+      parent_turn_id: "turn-1",
+      finished_at: 9_000,
+    });
+    expect(
+      projected.subagentItemsByRun?.["sa-3"]?.map((item) => item.text),
+    ).toEqual(["Ran cargo test"]);
+    expect(asSubagentHost(store, "hostB").subagentRunsByThread).toBeUndefined();
+  });
+
+  it("subagent_history_orders_by_ordinal_and_applies_a_snapshot_item_once", () => {
+    const store = createBraidStore();
+    applySubagentHistory(store, "hostA", "thread-1", {
+      run: subagentRun({ item_count: 3, last_sequence: 3 }),
+      items: [
+        subagentItem(2),
+        subagentItem(1),
+        subagentItem(3, { kind: "tool", text: "tool item 3" }),
+      ],
+    });
+
+    const projected = asSubagentHost(store, "hostA");
+    expect(
+      projected.subagentItemsByRun?.["sa-1"]?.map((item) => item.ordinal),
+    ).toEqual([1, 2, 3]);
+
+    // The reconnect snapshot already carried sequence 2; its replay must not
+    // append a second copy of the same text item.
+    store.applyEvent(
+      "hostA",
+      subagentEvent(5, "thread-1", {
+        type: "subagent_delta",
+        thread_id: "thread-1",
+        subagent_id: "sa-1",
+        item: subagentItem(2, { text: "child text 2" }),
+      }),
+    );
+    expect(projected.subagentItemsByRun?.["sa-1"]).toHaveLength(3);
+
+    // A tool item already present in the snapshot is dropped the same way.
+    store.applyEvent(
+      "hostA",
+      subagentEvent(6, "thread-1", {
+        type: "subagent_delta",
+        thread_id: "thread-1",
+        subagent_id: "sa-1",
+        item: subagentItem(3, { kind: "tool", text: "tool item 3" }),
+      }),
+    );
+    expect(projected.subagentItemsByRun?.["sa-1"]).toHaveLength(3);
+
+    store.applyEvent(
+      "hostA",
+      subagentEvent(7, "thread-1", {
+        type: "subagent_delta",
+        thread_id: "thread-1",
+        subagent_id: "sa-1",
+        item: subagentItem(4),
+      }),
+    );
+    expect(
+      asSubagentHost(store, "hostA").subagentItemsByRun?.["sa-1"]?.map(
+        (item) => item.sequence,
+      ),
+    ).toEqual([1, 2, 3, 4]);
+  });
+
+  it("subagent_reconnect_with_a_bounded_snapshot_and_replay_converges", () => {
+    const snapshot = (store: BraidStoreApi) =>
+      store.applySnapshot("hostA", "thread-1", {
+        thread: thread("thread-1"),
+        turns: [turn("turn-1", "thread-1")],
+        queued_turns: [],
+        approvals: [approval("ap-1", "thread-1", "turn-1")],
+        action_approvals: [],
+        attachments: [],
+        committed_seq: 1,
+        hot: hotSnapshot("turn-1", 2, "parent answer"),
+        subagents: [subagentSummary({ item_count: 5, last_sequence: 5 })],
+      });
+
+    const reconnecting = createBraidStore();
+    snapshot(reconnecting);
+    const parentBefore = parentSlices(reconnecting, "hostA");
+    applySubagentHistory(reconnecting, "hostA", "thread-1", {
+      run: subagentRun({ item_count: 4, last_sequence: 4 }),
+      items: [
+        subagentItem(1),
+        subagentItem(2),
+        subagentItem(3),
+        subagentItem(4),
+      ],
+    });
+    for (const sequence of [3, 4, 5]) {
+      reconnecting.applyEvent(
+        "hostA",
+        subagentEvent(10 + sequence, "thread-1", {
+          type: "subagent_delta",
+          thread_id: "thread-1",
+          subagent_id: "sa-1",
+          item: subagentItem(sequence),
+        }),
+      );
+    }
+    expect(parentSlices(reconnecting, "hostA")).toBe(parentBefore);
+
+    const reference = createBraidStore();
+    snapshot(reference);
+    applySubagentHistory(reference, "hostA", "thread-1", {
+      run: subagentRun({ item_count: 5, last_sequence: 5 }),
+      items: [
+        subagentItem(1),
+        subagentItem(2),
+        subagentItem(3),
+        subagentItem(4),
+        subagentItem(5),
+      ],
+    });
+
+    expect(
+      asSubagentHost(reconnecting, "hostA").subagentItemsByRun?.["sa-1"],
+    ).toEqual(asSubagentHost(reference, "hostA").subagentItemsByRun?.["sa-1"]);
+    expect(
+      asSubagentHost(reference, "hostA").subagentItemsByRun?.["sa-1"],
+    ).toHaveLength(5);
+  });
+
+  it("rpc_client_subagent_history_forwards_the_cursor_and_returns_ordered_items", async () => {
+    type HistoryClient = {
+      subagentHistory?: (
+        threadId: string,
+        subagentId: string,
+        afterSequence?: number,
+      ) => Promise<SubagentHistoryResult>;
+    };
+
+    const sockets: FakeWebSocket[] = [];
+    const client = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket: (url, protocols) => {
+        const socket = new FakeWebSocket(url, protocols);
+        socket.reply = (frame) =>
+          socket.deliver({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { host: hostDescriptor("hostA"), session_id: "s1" },
+          });
+        sockets.push(socket);
+        queueMicrotask(() => socket.open());
+        return socket;
+      },
+    });
+    await expect(client.connect()).resolves.toMatchObject({ host_id: "hostA" });
+
+    const history = client as unknown as HistoryClient;
+    expect(typeof history.subagentHistory, "RpcClient.subagentHistory").toBe(
+      "function",
+    );
+
+    const result: SubagentHistoryResult = {
+      run: subagentRun({ item_count: 2, last_sequence: 2 }),
+      items: [subagentItem(1), subagentItem(2)],
+    };
+    const first = history.subagentHistory?.("thread-1", "sa-1");
+    await flush();
+    const socket = sockets[0];
+    if (!socket) throw new Error("socket missing");
+    const firstFrame = socket.sent.find(
+      (frame) => frame.method === "subagent_history",
+    );
+    expect(firstFrame?.params).toEqual({
+      thread_id: "thread-1",
+      subagent_id: "sa-1",
+      after_sequence: null,
+    });
+    socket.deliver({ jsonrpc: "2.0", id: firstFrame?.id, result });
+    await expect(first).resolves.toEqual(result);
+
+    const second = history.subagentHistory?.("thread-1", "sa-1", 2);
+    await flush();
+    const secondFrame = socket.sent
+      .filter((frame) => frame.method === "subagent_history")
+      .at(-1);
+    expect(secondFrame?.params).toEqual({
+      thread_id: "thread-1",
+      subagent_id: "sa-1",
+      after_sequence: 2,
+    });
+    socket.deliver({
+      jsonrpc: "2.0",
+      id: secondFrame?.id,
+      result: { run: result.run, items: [] },
+    });
+    await expect(second).resolves.toEqual({ run: result.run, items: [] });
   });
 });

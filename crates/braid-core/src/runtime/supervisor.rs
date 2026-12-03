@@ -23,8 +23,8 @@ use tokio::task::JoinHandle;
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
-    NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput, TurnContext,
-    UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
+    TurnContext, UserInputAnswers,
 };
 use crate::runtime::RuntimeSink;
 use crate::runtime::approval_router::ApprovalRouter;
@@ -385,6 +385,51 @@ impl ActiveRunSupervisor {
             .map_err(|error| CoreError::Provider(error.to_string()))
     }
 
+    /// Send operator text to a live provider-native subagent of a supervised turn.
+    ///
+    /// Only an adapter that advertises the child steering capability is called; every other case
+    /// reports the command as rejected before any provider transport is touched.
+    pub async fn steer_subagent(
+        &self,
+        turn_id: &str,
+        subagent_id: &str,
+        text: &str,
+    ) -> Result<(), CoreError> {
+        let (handle, adapter) = self.run(turn_id).ok_or_else(|| {
+            CoreError::InvalidState(format!("turn `{turn_id}` is no longer actionable"))
+        })?;
+        if !adapter.capabilities().supports_subagent_steer {
+            return Err(CoreError::InvalidState(format!(
+                "subagent steer is unsupported for provider `{}`",
+                adapter.provider_id()
+            )));
+        }
+        adapter
+            .steer_subagent(&handle, subagent_id, text)
+            .await
+            .map_err(subagent_control_error)
+    }
+
+    /// Cancel a live provider-native subagent of a supervised turn.
+    ///
+    /// Only an adapter that advertises the child cancel capability is called; every other case
+    /// reports the command as rejected before any provider transport is touched.
+    pub async fn cancel_subagent(&self, turn_id: &str, subagent_id: &str) -> Result<(), CoreError> {
+        let (handle, adapter) = self.run(turn_id).ok_or_else(|| {
+            CoreError::InvalidState(format!("turn `{turn_id}` is no longer actionable"))
+        })?;
+        if !adapter.capabilities().supports_subagent_cancel {
+            return Err(CoreError::InvalidState(format!(
+                "subagent cancel is unsupported for provider `{}`",
+                adapter.provider_id()
+            )));
+        }
+        adapter
+            .cancel_subagent(&handle, subagent_id)
+            .await
+            .map_err(subagent_control_error)
+    }
+
     /// Whether a turn is currently supervised.
     pub fn is_active(&self, turn_id: &str) -> bool {
         lock(&self.runs).contains_key(turn_id)
@@ -641,6 +686,19 @@ async fn mark_thread_interrupted(
 
 fn decode_wire<T: serde::de::DeserializeOwned>(raw: String) -> Result<T, CoreError> {
     Ok(serde_json::from_value(serde_json::Value::String(raw))?)
+}
+
+/// Maps a failed child control onto the wire code that describes why it was rejected.
+///
+/// An adapter that reports the capability as unavailable is an invalid state for the addressed run
+/// rather than a provider failure, so a client can render it beside the disable reason.
+fn subagent_control_error(error: AdapterError) -> CoreError {
+    match error {
+        AdapterError::Unsupported(message) => {
+            CoreError::InvalidState(format!("subagent control is unsupported: {message}"))
+        }
+        other => CoreError::Provider(other.to_string()),
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

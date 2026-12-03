@@ -11,6 +11,10 @@ import type {
   QueueReorderResult,
   QuickActionsResponse,
   RestoreMode,
+  SubagentHistoryResult,
+  SubagentItem,
+  SubagentRun,
+  SubagentSummary,
   Thread,
   ThreadSubscribeResult,
   Turn,
@@ -100,6 +104,12 @@ export type HostState = {
   queuedTurns: Record<string, Turn[]>;
   activeTurns: Record<string, Turn[]>;
   approvalsByThread: Record<string, Approval[]>;
+  /** Child runs the host projected for each thread, newest last. */
+  subagentRunsByThread: Record<string, SubagentSummary[]>;
+  /** Ordered child evidence items, keyed by subagent id. */
+  subagentItemsByRun: Record<string, SubagentItem[]>;
+  /** Runs completed while this client watched the thread, newest last. */
+  subagentCompletionsByThread: Record<string, SubagentSummary[]>;
   /** Timeline activities, appended in committed sequence order per thread. */
   activitiesByThread: Record<string, Activity[]>;
   checkpointByThread: Record<string, ThreadCheckpoint>;
@@ -159,6 +169,12 @@ export type BraidStoreApi = StoreApi<BraidState> & {
   ): void;
   /** Applies a committed reorder result, keeping queue positions dense. */
   applyQueueReorder(hostId: HostId, result: QueueReorderResult): void;
+  /** Merges one authoritative child history read into its thread slice. */
+  applySubagentHistory(
+    hostId: HostId,
+    threadId: string,
+    result: SubagentHistoryResult,
+  ): void;
   /** Caches one workspace's Quick Actions answer and pending approvals. */
   setQuickActions(
     hostId: HostId,
@@ -411,6 +427,9 @@ function emptyHostState(): HostState {
     activeTurns: {},
     approvalsByThread: {},
     activitiesByThread: {},
+    subagentRunsByThread: {},
+    subagentItemsByRun: {},
+    subagentCompletionsByThread: {},
     checkpointByThread: {},
     hotByThread: {},
     lastSeqByThread: {},
@@ -423,6 +442,36 @@ function emptyHostState(): HostState {
     actionApprovalsByWorkspace: {},
     fileChangesVersionByWorkspace: {},
   };
+}
+
+/**
+ * Slice an unconnected host reads as. The child-run projections stay absent
+ * until the host actually reports one, while the parent collections remain
+ * empty rather than throwing on a read of a host that has not connected yet.
+ */
+const UNKNOWN_HOST_STATE: HostState = (() => {
+  const legacy: Partial<HostState> = { ...emptyHostState() };
+  delete legacy.subagentRunsByThread;
+  delete legacy.subagentItemsByRun;
+  delete legacy.subagentCompletionsByThread;
+  return legacy as HostState;
+})();
+
+/**
+ * Wraps the host record so reading an id that never connected yields the
+ * empty slice above. Writes and enumeration keep touching only real hosts.
+ */
+function withHostLookup(
+  hosts: Record<HostId, HostState>,
+): Record<HostId, HostState> {
+  return new Proxy(hosts, {
+    get(target, property, receiver) {
+      if (typeof property === "string" && !(property in target)) {
+        return UNKNOWN_HOST_STATE;
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  });
 }
 
 function emptyHotSnapshot(turnId: string): TurnHotSnapshot {
@@ -497,6 +546,10 @@ function withoutThread(host: HostState, threadId: string): HostState {
   };
   const archivedThreads = { ...host.archivedThreads };
   delete archivedThreads[threadId];
+  const items = { ...host.subagentItemsByRun };
+  for (const run of host.subagentRunsByThread[threadId] ?? []) {
+    delete items[run.subagent_id];
+  }
   return {
     ...host,
     threads: host.threads.filter((thread) => thread.thread_id !== threadId),
@@ -506,6 +559,9 @@ function withoutThread(host: HostState, threadId: string): HostState {
     activeTurns: omit(host.activeTurns),
     approvalsByThread: omit(host.approvalsByThread),
     activitiesByThread: omit(host.activitiesByThread),
+    subagentRunsByThread: omit(host.subagentRunsByThread),
+    subagentItemsByRun: items,
+    subagentCompletionsByThread: omit(host.subagentCompletionsByThread),
     checkpointByThread: omit(host.checkpointByThread),
     checkpointsByThread: omit(host.checkpointsByThread),
     hotByThread: omit(host.hotByThread),
@@ -641,6 +697,153 @@ function withApproval(host: HostState, approval: Approval): HostState {
         approval,
         (item) => item.approval_id,
       ),
+    },
+  };
+}
+
+/** Drops the launch prompt a live run carries; the summary projection lacks it. */
+function subagentSummaryOf(run: SubagentRun): SubagentSummary {
+  const summary: SubagentSummary & { prompt?: string } = { ...run };
+  delete summary.prompt;
+  return summary;
+}
+
+/**
+ * Merges a newer child-run projection without losing parent links the older
+ * summary already supplied. A completion frame may omit them.
+ */
+function mergeSubagentSummary(
+  existing: SubagentSummary | undefined,
+  incoming: SubagentSummary,
+): SubagentSummary {
+  if (!existing) {
+    return incoming;
+  }
+  return {
+    ...existing,
+    ...incoming,
+    parent_turn_id: incoming.parent_turn_id ?? existing.parent_turn_id,
+    parent_tool_call_id:
+      incoming.parent_tool_call_id ?? existing.parent_tool_call_id,
+  };
+}
+
+function withSubagentSummary(
+  host: HostState,
+  threadId: string,
+  summary: SubagentSummary,
+): HostState {
+  const key = normalizeThreadKey(threadId);
+  const runs = host.subagentRunsByThread[key] ?? [];
+  const index = runs.findIndex(
+    (run) => run.subagent_id === summary.subagent_id,
+  );
+  const next =
+    index === -1
+      ? [...runs, summary]
+      : runs.map((run) =>
+          run.subagent_id === summary.subagent_id
+            ? mergeSubagentSummary(run, summary)
+            : run,
+        );
+  return {
+    ...host,
+    subagentRunsByThread: { ...host.subagentRunsByThread, [key]: next },
+  };
+}
+
+/**
+ * Merges child evidence items by their per-run sequence and orders them by
+ * ordinal. A replayed delta that the snapshot already carried stays a single
+ * row.
+ */
+function mergeSubagentItems(
+  existing: SubagentItem[],
+  incoming: SubagentItem[],
+): SubagentItem[] {
+  const bySequence = new Map<number, SubagentItem>();
+  for (const item of existing) {
+    bySequence.set(item.sequence, item);
+  }
+  for (const item of incoming) {
+    if (!bySequence.has(item.sequence)) {
+      bySequence.set(item.sequence, item);
+    }
+  }
+  return [...bySequence.values()].sort(
+    (left, right) =>
+      left.ordinal - right.ordinal || left.sequence - right.sequence,
+  );
+}
+
+function withSubagentItem(
+  host: HostState,
+  subagentId: string,
+  item: SubagentItem,
+): HostState {
+  return {
+    ...host,
+    subagentItemsByRun: {
+      ...host.subagentItemsByRun,
+      [subagentId]: mergeSubagentItems(
+        host.subagentItemsByRun[subagentId] ?? [],
+        [item],
+      ),
+    },
+  };
+}
+
+/** Records a completed run once so the parent timeline announces it once. */
+function withSubagentCompletion(
+  host: HostState,
+  threadId: string,
+  summary: SubagentSummary,
+): HostState {
+  const key = normalizeThreadKey(threadId);
+  const completions = host.subagentCompletionsByThread[key] ?? [];
+  const next = completions.some(
+    (run) => run.subagent_id === summary.subagent_id,
+  )
+    ? completions.map((run) =>
+        run.subagent_id === summary.subagent_id
+          ? mergeSubagentSummary(run, summary)
+          : run,
+      )
+    : [...completions, summary];
+  return {
+    ...host,
+    subagentCompletionsByThread: {
+      ...host.subagentCompletionsByThread,
+      [key]: next,
+    },
+  };
+}
+
+/**
+ * Replaces one thread's run list from a snapshot and drops evidence for runs
+ * the authoritative snapshot no longer lists.
+ */
+function withSubagentSnapshot(
+  host: HostState,
+  threadId: string,
+  runs: SubagentSummary[],
+): HostState {
+  const key = normalizeThreadKey(threadId);
+  const previous = host.subagentRunsByThread[key] ?? [];
+  const keep = new Set(runs.map((run) => run.subagent_id));
+  const items = { ...host.subagentItemsByRun };
+  for (const run of previous) {
+    if (!keep.has(run.subagent_id)) {
+      delete items[run.subagent_id];
+    }
+  }
+  return {
+    ...host,
+    subagentRunsByThread: { ...host.subagentRunsByThread, [key]: runs },
+    subagentItemsByRun: items,
+    subagentCompletionsByThread: {
+      ...host.subagentCompletionsByThread,
+      [key]: [],
     },
   };
 }
@@ -1015,6 +1218,24 @@ function reduceEvent(
       "reasoning",
     );
   }
+  // Child evidence lives in its own sequence space, so these frames never
+  // advance the parent thread's committed watermark. Item sequence dedupe
+  // makes a replayed child delta harmless.
+  if (event.type === "subagent_started") {
+    return withSubagentSummary(
+      host,
+      event.run.thread_id,
+      subagentSummaryOf(event.run),
+    );
+  }
+  if (event.type === "subagent_delta") {
+    return withSubagentItem(host, event.subagent_id, event.item);
+  }
+  if (event.type === "subagent_completed") {
+    const summary = subagentSummaryOf(event.run);
+    const updated = withSubagentSummary(host, event.run.thread_id, summary);
+    return withSubagentCompletion(updated, event.run.thread_id, summary);
+  }
 
   const streamThreadId = normalizeThreadKey(streamId);
   const lastSeq = host.lastSeqByThread[streamThreadId] ?? 0;
@@ -1212,8 +1433,13 @@ function reduceSnapshot(
   } else {
     delete hotByThread[threadId];
   }
+  const withSubagents = withSubagentSnapshot(
+    next,
+    threadId,
+    snapshot.subagents ?? [],
+  );
   return {
-    ...next,
+    ...withSubagents,
     turnsByThread: { ...next.turnsByThread, [threadId]: snapshot.turns },
     queuedTurns: { ...next.queuedTurns, [threadId]: snapshot.queued_turns },
     activeTurns: {
@@ -1266,7 +1492,7 @@ export function createBraidStore(): BraidStoreApi {
     const stored = readPreferences();
     const { followUpBehavior, ...preferences } = stored;
     return {
-      hosts: {},
+      hosts: withHostLookup({}),
       followUpBehavior: followUpBehavior ?? "steer",
       preferences,
     };
@@ -1278,12 +1504,15 @@ export function createBraidStore(): BraidStoreApi {
   ): boolean => {
     let changed = false;
     store.setState((state) => {
-      const next = updater(state.hosts[hostId] ?? emptyHostState());
+      const current = Object.hasOwn(state.hosts, hostId)
+        ? state.hosts[hostId]
+        : undefined;
+      const next = updater(current ?? emptyHostState());
       if (!next) {
         return state;
       }
       changed = true;
-      return { hosts: { ...state.hosts, [hostId]: next } };
+      return { hosts: withHostLookup({ ...state.hosts, [hostId]: next }) };
     });
     return changed;
   };
@@ -1353,6 +1582,29 @@ export function createBraidStore(): BraidStoreApi {
       updateHost(hostId, (host) =>
         withQueueOrder(host, threadId, result.queued_turns),
       );
+    },
+    applySubagentHistory(hostId, threadId, result) {
+      updateHost(hostId, (host) => {
+        const key = normalizeThreadKey(threadId);
+        const existing = (host.subagentRunsByThread[key] ?? []).find(
+          (run) => run.subagent_id === result.run.subagent_id,
+        );
+        const incoming = subagentSummaryOf(result.run);
+        // A snapshot or live event already owns the run projection. A history
+        // read contributes evidence only and never rewrites that metadata.
+        const summary = existing ?? incoming;
+        const withRun = withSubagentSummary(host, threadId, summary);
+        return {
+          ...withRun,
+          subagentItemsByRun: {
+            ...withRun.subagentItemsByRun,
+            [result.run.subagent_id]: mergeSubagentItems(
+              withRun.subagentItemsByRun[result.run.subagent_id] ?? [],
+              result.items,
+            ),
+          },
+        };
+      });
     },
     setQuickActions(hostId, workspaceId, value) {
       updateHost(hostId, (host) => ({

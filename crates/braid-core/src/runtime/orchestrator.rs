@@ -727,6 +727,63 @@ impl Actor {
         }
 
         let now = crate::now_ms();
+        // Child controls are live transport actions: the persisted run decides whether the command
+        // is actionable and the bound adapter decides whether it may reach the provider at all.
+        let control = match &envelope.command {
+            Command::SubagentSteer {
+                thread_id,
+                subagent_id,
+                text,
+            } => Some((
+                thread_id.clone(),
+                subagent_id.clone(),
+                self.subagent_steer_result(thread_id, subagent_id, text)
+                    .await,
+            )),
+            Command::SubagentCancel {
+                thread_id,
+                subagent_id,
+            } => Some((
+                thread_id.clone(),
+                subagent_id.clone(),
+                self.subagent_cancel_result(thread_id, subagent_id).await,
+            )),
+            _ => None,
+        };
+        if let Some((thread_id, subagent_id, result)) = control {
+            let outcome = match result {
+                Ok(run) => {
+                    let mut outcome = Outcome::accepted(thread_id);
+                    outcome.data = serde_json::to_value(run)?;
+                    outcome
+                }
+                Err(CoreError::NotFound) => Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::NotFound,
+                    format!("subagent run `{subagent_id}` not found"),
+                ),
+                Err(CoreError::InvalidState(message)) => {
+                    Outcome::rejected_with(thread_id, ErrorCode::InvalidState, message)
+                }
+                Err(error) => return Err(error),
+            };
+            let receipt = serde_json::to_string(&outcome.data)?;
+            let transaction = self.storage.write_pool().begin().await?;
+            self.finalize(
+                transaction,
+                &outcome.thread_id,
+                &[],
+                Some((&command_id, &receipt)),
+                now,
+            )
+            .await?;
+            return Ok(CommandResponse {
+                command_id,
+                status: outcome.status,
+                data: outcome.data,
+                error: outcome.error,
+            });
+        }
         // A cross-provider handoff is generated before the write transaction opens: the fast model
         // reads persisted state only, and a slow model must never hold the single writer open.
         let prepared_handoff = match &envelope.command {
@@ -792,10 +849,13 @@ impl Actor {
                 }
                 resolved
             }
-            // These commands are served by the transport that owns the connection.
+            // These commands are answered by an earlier branch or by the transport that owns the
+            // connection.
             Command::SessionHello(_)
             | Command::ThreadSubscribe(_)
             | Command::SubagentHistory { .. }
+            | Command::SubagentSteer { .. }
+            | Command::SubagentCancel { .. }
             | Command::GlobalSubscribe
             | Command::SessionPing
             | Command::Unknown => not_handled_by_runtime(),
@@ -1060,6 +1120,74 @@ impl Actor {
             .list_subagent_items(subagent_id, after_sequence)
             .await?;
         Ok(SubagentHistoryResult { run, items })
+    }
+
+    /// Load a run that a child control may act on: it must belong to the thread, still be running
+    /// and have a live parent turn this host supervises.
+    async fn live_subagent_run(
+        &self,
+        thread_id: &str,
+        subagent_id: &str,
+    ) -> Result<(SubagentRun, String), CoreError> {
+        let run = self
+            .storage
+            .get_subagent(subagent_id)
+            .await?
+            .filter(|run| run.thread_id == thread_id)
+            .ok_or(CoreError::NotFound)?;
+        let turn_id = run
+            .parent_turn_id
+            .clone()
+            .filter(|turn_id| self.supervisor.is_active(turn_id));
+        match turn_id {
+            Some(turn_id) if !subagents::run_is_terminal(run.status) => Ok((run, turn_id)),
+            _ => Err(CoreError::InvalidState(format!(
+                "subagent run `{subagent_id}` is no longer actionable"
+            ))),
+        }
+    }
+
+    /// Forward one steer prompt and answer with the run's current projection.
+    async fn subagent_steer_result(
+        &self,
+        thread_id: &str,
+        subagent_id: &str,
+        text: &str,
+    ) -> Result<SubagentRun, CoreError> {
+        let (run, turn_id) = self.live_subagent_run(thread_id, subagent_id).await?;
+        if !run.capabilities.steer {
+            return Err(CoreError::InvalidState(format!(
+                "subagent steer is unsupported for run `{subagent_id}`"
+            )));
+        }
+        self.supervisor
+            .steer_subagent(&turn_id, subagent_id, text)
+            .await?;
+        self.storage
+            .get_subagent(subagent_id)
+            .await?
+            .ok_or(CoreError::NotFound)
+    }
+
+    /// Cancel one child run and answer with its current projection.
+    async fn subagent_cancel_result(
+        &self,
+        thread_id: &str,
+        subagent_id: &str,
+    ) -> Result<SubagentRun, CoreError> {
+        let (run, turn_id) = self.live_subagent_run(thread_id, subagent_id).await?;
+        if !run.capabilities.cancel {
+            return Err(CoreError::InvalidState(format!(
+                "subagent cancel is unsupported for run `{subagent_id}`"
+            )));
+        }
+        self.supervisor
+            .cancel_subagent(&turn_id, subagent_id)
+            .await?;
+        self.storage
+            .get_subagent(subagent_id)
+            .await?
+            .ok_or(CoreError::NotFound)
     }
 
     /// Publish committed workspace-scoped changes to the threads that live in each workspace.

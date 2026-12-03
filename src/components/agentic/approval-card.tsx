@@ -5,6 +5,7 @@ import type {
   ApprovalOutcome,
   TrustWarning,
 } from "@braid/protocol-ts";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 
@@ -91,12 +92,14 @@ export function ApprovalCard({
   const resolved = approval.status !== "pending";
   const reason = payloadReason(payload);
   const serialized = payloadText(payload);
+  const subagentId = approval.subagent_id;
   return (
     <Card className="border-warning/60 bg-warning-surface">
       <CardHeader>
         <CardTitle>Approval required</CardTitle>
-        <span className="flex items-center gap-1 text-xs text-muted-foreground">
+        <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
           <span>{approval.kind}</span>
+          {subagentId ? <Badge tone="info">Subagent {subagentId}</Badge> : null}
           <span aria-live="polite">{STATUS_LABEL[approval.status]}</span>
         </span>
       </CardHeader>
@@ -137,6 +140,9 @@ export function ApprovalCard({
           <Button
             size="sm"
             disabled={resolved}
+            aria-label={
+              subagentId ? `Approve ${approval.approval_id}` : undefined
+            }
             onClick={() => onRespond("approved")}
           >
             Approve

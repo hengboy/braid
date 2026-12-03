@@ -299,6 +299,37 @@ pub trait ProviderAdapter: Send + Sync {
     /// Cancel a running turn and release its resources.
     async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError>;
 
+    /// Send operator text to a live provider-native subagent owned by this turn.
+    ///
+    /// Adapters without native child sessions report unavailability, so the runtime rejects the
+    /// command instead of leaving a silent no-op.
+    async fn steer_subagent(
+        &self,
+        _handle: &TurnHandle,
+        _subagent_id: &str,
+        _text: &str,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support subagent steering",
+            self.provider_id()
+        )))
+    }
+
+    /// Cancel a live provider-native subagent owned by this turn.
+    ///
+    /// Adapters without native child sessions report unavailability, so the runtime rejects the
+    /// command instead of leaving a silent no-op.
+    async fn cancel_subagent(
+        &self,
+        _handle: &TurnHandle,
+        _subagent_id: &str,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support subagent cancellation",
+            self.provider_id()
+        )))
+    }
+
     /// Answer a pending approval request raised by the provider.
     async fn respond_approval(
         &self,

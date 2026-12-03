@@ -5,6 +5,7 @@ import type {
   AttachmentInfo,
   CheckpointRestoreResult,
   RestoreMode,
+  SubagentSummary,
   Turn,
   TurnHotSnapshot,
   Workspace,
@@ -19,6 +20,11 @@ import { BlobOutput } from "@/components/agentic/blob-output";
 import { FilePreviewProvider } from "@/components/agentic/file-preview";
 import { MarkdownText } from "@/components/agentic/markdown-text";
 import { MessageBubble } from "@/components/agentic/message-bubble";
+import {
+  SubagentCompletionRow,
+  SubagentGroup,
+  SubagentRow,
+} from "@/components/agentic/subagent-row";
 import { WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -42,6 +48,12 @@ export type VirtualTimelineProps = {
   workspaceExclusive?: boolean;
   /** Committed warning activities surfaced beside the turns. */
   activities?: Activity[];
+  /** Child runs projected for this thread, linked to their parent turn. */
+  subagents?: SubagentSummary[];
+  /** Runs completed while the parent timeline was visible. */
+  subagentCompletions?: SubagentSummary[];
+  /** Switches the thread pane to the selected child run. */
+  onOpenSubagent?: (subagentId: string) => void;
   /** Opens the review drawer focused on one changed path. */
   onOpenDiff?: (path: string) => void;
 };
@@ -59,11 +71,14 @@ type TurnRow = {
   activities: Activity[];
   /** Approvals linked to this turn by `turn_id`. */
   approvals: Approval[];
+  /** Child runs this turn launched. */
+  subagents: SubagentSummary[];
 };
 type TimelineRow =
   | TurnRow
   | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
+  | { type: "subagent"; run: SubagentSummary; completion: boolean }
   | { type: "hot" }
   | RolledBackGroup;
 
@@ -76,6 +91,9 @@ function turnKey(row: TimelineRow): string {
   }
   if (row.type === "approval") {
     return `approval-${row.approval.approval_id}`;
+  }
+  if (row.type === "subagent") {
+    return `${row.completion ? "completion" : "subagent"}-${row.run.subagent_id}`;
   }
   if (row.type === "hot") {
     return "hot";
@@ -184,12 +202,24 @@ function buildRows(
   approvals: Approval[],
   hot: TurnHotSnapshot | null | undefined,
   activities: Activity[],
+  subagents: SubagentSummary[],
+  subagentCompletions: SubagentSummary[],
 ): TimelineRow[] {
   type PendingRow = { createdAt: number; row: TimelineRow };
   const pending: PendingRow[] = [];
   const byTurn = new Map<string, TurnRow>();
   /** Activities are upserted by id, but a repeated row must never double up. */
   const seenActivityIds = new Set<string>();
+  const runsByTurn = new Map<string, SubagentSummary[]>();
+  const linkedRuns = new Set<string>();
+  for (const run of subagents) {
+    if (!run.parent_turn_id) {
+      continue;
+    }
+    const runs = runsByTurn.get(run.parent_turn_id) ?? [];
+    runs.push(run);
+    runsByTurn.set(run.parent_turn_id, runs);
+  }
   let rolled: Turn[] = [];
   const flush = () => {
     if (rolled.length > 0) {
@@ -216,7 +246,11 @@ function buildRows(
       turn,
       activities: [],
       approvals: [],
+      subagents: runsByTurn.get(turn.turn_id) ?? [],
     };
+    for (const run of row.subagents) {
+      linkedRuns.add(run.subagent_id);
+    }
     byTurn.set(turn.turn_id, row);
     pending.push({ createdAt: turn.created_at, row });
   }
@@ -256,8 +290,20 @@ function buildRows(
       row: { type: "approval", approval },
     });
   }
+  for (const run of subagents) {
+    if (linkedRuns.has(run.subagent_id)) {
+      continue;
+    }
+    pending.push({
+      createdAt: run.started_at,
+      row: { type: "subagent", run, completion: false },
+    });
+  }
   pending.sort((left, right) => left.createdAt - right.createdAt);
   const rows = pending.map((entry) => entry.row);
+  for (const run of subagentCompletions) {
+    rows.push({ type: "subagent", run, completion: true });
+  }
   if (hot) {
     rows.push({ type: "hot" });
   }
@@ -502,6 +548,9 @@ export function VirtualTimeline({
   workspace,
   workspaceExclusive = false,
   activities = [],
+  subagents = [],
+  subagentCompletions = [],
+  onOpenSubagent,
   onOpenDiff,
 }: VirtualTimelineProps) {
   "use no memo";
@@ -511,6 +560,10 @@ export function VirtualTimeline({
   );
   /** Handoff cards whose payload summary the reader opened. */
   const [expandedHandoffs, setExpandedHandoffs] = useState<
+    Record<string, boolean>
+  >({});
+  /** Parent turns whose child-run group the reader expanded. */
+  const [expandedSubagentGroups, setExpandedSubagentGroups] = useState<
     Record<string, boolean>
   >({});
   const [pendingRestore, setPendingRestore] = useState<{
@@ -534,7 +587,14 @@ export function VirtualTimeline({
     workspace?.kind === "worktree" &&
     workspaceStatus === "active";
 
-  const rows = buildRows(turns, approvals, hot, activities);
+  const rows = buildRows(
+    turns,
+    approvals,
+    hot,
+    activities,
+    subagents,
+    subagentCompletions,
+  );
   const watchedAttachmentIds = new Set(
     turns.flatMap((turn) => turn.user_message.attachments),
   );
@@ -761,6 +821,33 @@ export function VirtualTimeline({
             onOpenDiff={onOpenDiff}
           />
         ) : null}
+        {row.subagents.length > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            {row.subagents.length === 1 ? (
+              <SubagentRow
+                run={row.subagents[0] as SubagentSummary}
+                onOpen={() => {
+                  const run = row.subagents[0];
+                  if (run) {
+                    onOpenSubagent?.(run.subagent_id);
+                  }
+                }}
+              />
+            ) : (
+              <SubagentGroup
+                runs={row.subagents}
+                expanded={expandedSubagentGroups[turn.turn_id] ?? false}
+                onToggle={() =>
+                  setExpandedSubagentGroups((current) => ({
+                    ...current,
+                    [turn.turn_id]: !(current[turn.turn_id] ?? false),
+                  }))
+                }
+                onOpen={(subagentId) => onOpenSubagent?.(subagentId)}
+              />
+            )}
+          </div>
+        ) : null}
         {row.activities.length > 0 ? (
           <div className="flex flex-col gap-1.5">
             {row.activities.map((activity) => (
@@ -801,6 +888,23 @@ export function VirtualTimeline({
     }
     if (row.type === "approval") {
       return <div className="py-1">{renderApproval(row.approval)}</div>;
+    }
+    if (row.type === "subagent") {
+      return (
+        <div className="py-1">
+          {row.completion ? (
+            <SubagentCompletionRow
+              run={row.run}
+              onOpen={() => onOpenSubagent?.(row.run.subagent_id)}
+            />
+          ) : (
+            <SubagentRow
+              run={row.run}
+              onOpen={() => onOpenSubagent?.(row.run.subagent_id)}
+            />
+          )}
+        </div>
+      );
     }
     if (row.type === "hot") {
       if (!hot) {
@@ -853,6 +957,7 @@ export function VirtualTimeline({
                   turn,
                   activities: [],
                   approvals: [],
+                  subagents: [],
                 })}
               </div>
             ))

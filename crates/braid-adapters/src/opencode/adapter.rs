@@ -178,6 +178,13 @@ impl SubagentTracker {
             .is_some_and(|run| !run.completed)
     }
 
+    /// Whether a child session still accepts a steer prompt or cancel interrupt.
+    fn accepts_control(&self, session_id: &str) -> bool {
+        self.children
+            .get(session_id)
+            .is_some_and(|run| !run.ended && !run.completed)
+    }
+
     fn mark_ended(&mut self, session_id: &str) {
         if let Some(run) = self.children.get_mut(session_id) {
             run.ended = true;
@@ -987,6 +994,59 @@ impl ProviderAdapter for OpenCodeAdapter {
             return Ok(());
         };
         let path = format!("/api/session/{session}/interrupt");
+        self.call(
+            &runtime.endpoint,
+            reqwest::Method::POST,
+            &path,
+            None,
+            "interrupt",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn steer_subagent(
+        &self,
+        handle: &TurnHandle,
+        subagent_id: &str,
+        text: &str,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        if !runtime.subagents(|tracker| tracker.accepts_control(subagent_id)) {
+            return Err(AdapterError::Protocol(format!(
+                "subagent run {subagent_id} is no longer actionable"
+            )));
+        }
+        let path = format!("/api/session/{subagent_id}/prompt");
+        self.call(
+            &runtime.endpoint,
+            reqwest::Method::POST,
+            &path,
+            Some(&json!({ "text": text })),
+            "prompt",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn cancel_subagent(
+        &self,
+        handle: &TurnHandle,
+        subagent_id: &str,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        if !runtime.subagents(|tracker| tracker.accepts_control(subagent_id)) {
+            return Err(AdapterError::Protocol(format!(
+                "subagent run {subagent_id} is no longer actionable"
+            )));
+        }
+        let path = format!("/api/session/{subagent_id}/interrupt");
         self.call(
             &runtime.endpoint,
             reqwest::Method::POST,

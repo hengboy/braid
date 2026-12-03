@@ -56,6 +56,8 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "quick_action_run",
     "action_approval_respond",
     "subagent_history",
+    "subagent_steer",
+    "subagent_cancel",
 ];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.

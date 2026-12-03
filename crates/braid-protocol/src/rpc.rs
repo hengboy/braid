@@ -253,6 +253,17 @@ pub enum Command {
         #[ts(optional = nullable)]
         after_sequence: Option<i64>,
     },
+    /// Send operator text to a live provider-native subagent, answering with its updated run.
+    SubagentSteer {
+        thread_id: String,
+        subagent_id: String,
+        text: String,
+    },
+    /// Cancel a live provider-native subagent, answering with its updated run.
+    SubagentCancel {
+        thread_id: String,
+        subagent_id: String,
+    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -285,6 +296,8 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "thread_delete",
     "project_delete",
     "subagent_history",
+    "subagent_steer",
+    "subagent_cancel",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -383,6 +396,15 @@ enum KnownCommand {
         subagent_id: String,
         #[serde(default)]
         after_sequence: Option<i64>,
+    },
+    SubagentSteer {
+        thread_id: String,
+        subagent_id: String,
+        text: String,
+    },
+    SubagentCancel {
+        thread_id: String,
+        subagent_id: String,
     },
 }
 
@@ -505,6 +527,22 @@ impl From<KnownCommand> for Command {
                 thread_id,
                 subagent_id,
                 after_sequence,
+            },
+            KnownCommand::SubagentSteer {
+                thread_id,
+                subagent_id,
+                text,
+            } => Self::SubagentSteer {
+                thread_id,
+                subagent_id,
+                text,
+            },
+            KnownCommand::SubagentCancel {
+                thread_id,
+                subagent_id,
+            } => Self::SubagentCancel {
+                thread_id,
+                subagent_id,
             },
         }
     }

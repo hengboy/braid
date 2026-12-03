@@ -35,6 +35,9 @@ import type {
   PtySessionInfo,
   PullRequestRecord,
   QuickActionsResponse,
+  SubagentHistoryResult,
+  SubagentItem,
+  SubagentSummary,
   Thread,
   ThreadSubscribeResult,
   Turn,
@@ -46,6 +49,7 @@ import type {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { PanelLeft, Plus, Settings } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useReducer,
@@ -152,6 +156,12 @@ export type BraidClient = {
   store: BraidStoreApi;
   submit: (command: Record<string, unknown>) => Promise<unknown>;
   subscribeThread: (threadId: string) => Promise<unknown>;
+  /** Reads one child run's history without replacing the parent subscription. */
+  subagentHistory?: (
+    threadId: string,
+    subagentId: string,
+    afterSequence?: number,
+  ) => Promise<SubagentHistoryResult>;
   /** Re-establishes the RPC session, honouring a freshly set session cookie. */
   reconnect?: () => Promise<unknown>;
   /** Websocket origin of the host; the PTY channel is derived from it. */
@@ -237,6 +247,31 @@ function readHostSnapshot(
     pending: manager.pendingApprovals?.() ?? [],
     pendingActions: manager.pendingActionApprovals?.() ?? [],
     authRequired: manager.authRequiredThreads?.() ?? [],
+  };
+}
+
+/**
+ * Names the child run that raised an approval in the shared inbox row. The
+ * decision still routes by the approval id and thread, so this is display text
+ * only.
+ */
+function withSubagentApprovalContext(item: HostApprovalItem): HostApprovalItem {
+  const subagentId = item.approval.subagent_id;
+  if (!subagentId) {
+    return item;
+  }
+  const toolName = item.approval.request.tool_name?.trim();
+  return {
+    ...item,
+    approval: {
+      ...item.approval,
+      request: {
+        ...item.approval.request,
+        tool_name: toolName
+          ? `${toolName} · subagent ${subagentId}`
+          : `subagent ${subagentId}`,
+      },
+    },
   };
 }
 
@@ -428,7 +463,9 @@ export function App({ client, manager }: AppProps) {
     ...item,
     hostName: item.hostName ?? hostNames.get(item.hostId) ?? item.hostId,
   });
-  const pendingApprovals = hostSnapshot.pending.map(named);
+  const pendingApprovals = hostSnapshot.pending
+    .map(named)
+    .map(withSubagentApprovalContext);
   const pendingActionApprovals = hostSnapshot.pendingActions.map(named);
   const authRequiredThreads = hostSnapshot.authRequired.map(named);
 
@@ -684,6 +721,14 @@ export function App({ client, manager }: AppProps) {
     : [];
   const activities: Activity[] = selectedThreadId
     ? (host?.activitiesByThread[selectedThreadId] ?? [])
+    : [];
+  const subagents: SubagentSummary[] = selectedThreadId
+    ? (host?.subagentRunsByThread?.[selectedThreadId] ?? [])
+    : [];
+  const subagentItemsByRun: Record<string, SubagentItem[]> =
+    host?.subagentItemsByRun ?? {};
+  const subagentCompletions: SubagentSummary[] = selectedThreadId
+    ? (host?.subagentCompletionsByThread?.[selectedThreadId] ?? [])
     : [];
   const pullRequestsByThread = host?.pullRequestsByThread ?? {};
   const activeTurn =
@@ -1054,6 +1099,23 @@ export function App({ client, manager }: AppProps) {
       return { ok: false, error };
     }
   };
+
+  const loadSubagentHistory = useCallback(
+    async (threadId: string, subagentId: string): Promise<unknown> => {
+      const result = client.subagentHistory
+        ? await client.subagentHistory(threadId, subagentId)
+        : ((await client.submit({
+            method: "subagent_history",
+            thread_id: threadId,
+            subagent_id: subagentId,
+            after_sequence: null,
+            command_id: nextCommandId(),
+          })) as SubagentHistoryResult);
+      client.store.applySubagentHistory(client.hostId, threadId, result);
+      return result;
+    },
+    [client],
+  );
 
   const createProject = async (request: CreateProjectRequest) => {
     const created = await client.http.createProject(request);
@@ -1871,6 +1933,10 @@ export function App({ client, manager }: AppProps) {
         activities={activities}
         workspaceExclusive={workspaceExclusive}
         contextChips={contextChips}
+        subagents={subagents}
+        subagentItemsByRun={subagentItemsByRun}
+        subagentCompletions={subagentCompletions}
+        onLoadSubagentHistory={loadSubagentHistory}
         onUploadAttachment={uploadAttachment}
         onGetAttachment={getAttachment}
         pullRequestsByThread={pullRequestsByThread}

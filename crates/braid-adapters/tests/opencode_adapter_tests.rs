@@ -2678,6 +2678,77 @@ async fn ac033_late_child_approval_is_not_routed_to_the_live_transport() {
     );
 }
 
+#[tokio::test]
+async fn ac023_child_steer_and_cancel_post_to_the_child_session_endpoints() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "tool-task-1",
+                "task",
+                json!({ "prompt": "Inspect the repo" }),
+            ),
+            child_session_created(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start attached turn");
+    let subagent_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::SubagentStarted { subagent_id, .. }) => {
+                    return subagent_id;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the child started"),
+            }
+        }
+    })
+    .await
+    .expect("the child session should announce its run");
+    assert_eq!(subagent_id, "session-child");
+
+    adapter
+        .steer_subagent(&handle, &subagent_id, "focus on the parser")
+        .await
+        .expect("a live child accepts a steer prompt");
+    adapter
+        .cancel_subagent(&handle, &subagent_id)
+        .await
+        .expect("a live child accepts a cancel interrupt");
+
+    let requests = server.state.requests.lock().await;
+    let prompt = requests
+        .iter()
+        .find(|request| request.path == "/api/session/session-child/prompt")
+        .unwrap_or_else(|| panic!("the steer must prompt the child session: {requests:?}"));
+    let body: Value = serde_json::from_str(&prompt.body).expect("steer body is JSON");
+    assert_eq!(
+        body,
+        json!({ "text": "focus on the parser" }),
+        "the steer text travels to the child session prompt"
+    );
+    let interrupt = requests
+        .iter()
+        .find(|request| request.path == "/api/session/session-child/interrupt")
+        .unwrap_or_else(|| panic!("the cancel must interrupt the child session: {requests:?}"));
+    assert!(
+        interrupt.body.is_empty(),
+        "an interrupt carries no body: {}",
+        interrupt.body
+    );
+}
+
 #[test]
 fn ac023_opencode_capabilities_report_native_child_events_and_controls() {
     let capabilities = OpenCodeAdapter::new().capabilities();

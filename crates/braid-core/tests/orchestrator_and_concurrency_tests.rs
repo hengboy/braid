@@ -18,10 +18,11 @@ use braid_core::storage::{NO_PROJECT_ID, Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, ThreadStatus,
-    ToolCallCategory, ToolCallMetadata, ToolCallStatus, ToolFileChange, TurnStatus, UserMessage,
-    WorkspaceMode,
+    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent,
+    SubagentCapabilities, SubagentRun, SubagentStatus, ThreadStatus, ToolCallCategory,
+    ToolCallMetadata, ToolCallStatus, ToolFileChange, TurnStatus, UserMessage, WorkspaceMode,
 };
+use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
 };
@@ -1981,6 +1982,8 @@ async fn demoted_second_staged_message_starts_after_target_completes() {
 struct RecordedResponses {
     user_inputs: Vec<(String, UserInputAnswers)>,
     tool_decisions: Vec<(String, ApprovalDecision)>,
+    subagent_steers: Vec<(String, String)>,
+    subagent_cancels: Vec<String>,
 }
 
 struct RecordingProvider {
@@ -2013,6 +2016,22 @@ impl RecordingProvider {
             .lock()
             .expect("recording lock")
             .tool_decisions
+            .clone()
+    }
+
+    fn subagent_steers(&self) -> Vec<(String, String)> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .subagent_steers
+            .clone()
+    }
+
+    fn subagent_cancels(&self) -> Vec<String> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .subagent_cancels
             .clone()
     }
 }
@@ -2053,6 +2072,33 @@ impl ProviderAdapter for RecordingProvider {
 
     async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
         self.inner.cancel(handle).await
+    }
+
+    async fn steer_subagent(
+        &self,
+        _handle: &TurnHandle,
+        subagent_id: &str,
+        text: &str,
+    ) -> Result<(), AdapterError> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .subagent_steers
+            .push((subagent_id.to_owned(), text.to_owned()));
+        Ok(())
+    }
+
+    async fn cancel_subagent(
+        &self,
+        _handle: &TurnHandle,
+        subagent_id: &str,
+    ) -> Result<(), AdapterError> {
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .subagent_cancels
+            .push(subagent_id.to_owned());
+        Ok(())
     }
 
     async fn respond_approval(
@@ -11097,4 +11143,306 @@ async fn turn_persists_enriched_tool_evidence_and_bounds_large_input() {
     assert_eq!(files[0].path, "src/app.ts");
 
     rig.handle.shutdown().await;
+}
+
+// --- Subagent child controls (Step 10 material amendment) ---
+
+const CHILD_ID: &str = "sa-child";
+
+fn child_capabilities(steer: bool, cancel: bool) -> SubagentCapabilities {
+    SubagentCapabilities {
+        native_child_events: true,
+        steer,
+        cancel,
+        child_approval: false,
+        session_fork: false,
+    }
+}
+
+fn child_provider_capabilities() -> ProviderCapabilities {
+    ProviderCapabilities {
+        supports_active_steering: true,
+        supports_queued_messages: true,
+        supports_subagent_events: true,
+        supports_subagent_steer: true,
+        supports_subagent_cancel: true,
+        ..Default::default()
+    }
+}
+
+/// A script that announces one live child. When `ended` the child and parent both finish, so the
+/// run is no longer actionable; otherwise the parent turn stays live until cancellation.
+fn child_script(capabilities: SubagentCapabilities, ended: bool) -> MockTurnScript {
+    let mut events = vec![NormalizedAgentEvent::SubagentStarted {
+        subagent_id: CHILD_ID.to_owned(),
+        parent_tool_call_id: Some("call-child".to_owned()),
+        title: "Explore the module".to_owned(),
+        prompt: "Inspect the parser".to_owned(),
+        capabilities,
+    }];
+    if ended {
+        events.push(NormalizedAgentEvent::SubagentCompleted {
+            subagent_id: CHILD_ID.to_owned(),
+            status: SubagentStatus::Completed,
+            result_preview: Some("done".to_owned()),
+            error_code: None,
+        });
+    }
+    MockTurnScript {
+        events,
+        hold_until_cancel: !ended,
+        ..Default::default()
+    }
+}
+
+struct ChildControlRig {
+    _dir: tempfile::TempDir,
+    storage: Storage,
+    handle: RuntimeHandle,
+    provider: Arc<RecordingProvider>,
+    thread_id: String,
+}
+
+impl ChildControlRig {
+    async fn new(capabilities: SubagentCapabilities, ended: bool) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let provider = RecordingProvider::new(child_provider_capabilities());
+        provider
+            .inner()
+            .queue_turn(child_script(capabilities, ended));
+        let storage = open_storage(dir.path()).await;
+        let blobs = BlobStore::new(dir.path().join("blobs"));
+        let registry: Arc<dyn ProviderRegistry> = Arc::new(RecordingRegistry {
+            provider: provider.clone(),
+        });
+        let handle = Runtime::spawn(storage.clone(), registry, blobs, fast_runtime_config())
+            .await
+            .expect("runtime should spawn");
+        let project_id = project(&storage).await;
+        let thread_id = create_thread(
+            &handle,
+            "thread-create",
+            &project_id,
+            "codex",
+            PermissionMode::Supervised,
+            InteractionMode::Normal,
+        )
+        .await;
+        Self {
+            _dir: dir,
+            storage,
+            handle,
+            provider,
+            thread_id,
+        }
+    }
+
+    async fn start_parent_turn(&self) -> String {
+        let response = self
+            .handle
+            .submit(envelope(
+                "parent-turn",
+                message(
+                    &self.thread_id,
+                    "launch a child",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .await
+            .expect("parent turn submit");
+        assert_eq!(response.status, CommandStatus::Accepted);
+        response.data["turn_id"]
+            .as_str()
+            .expect("turn id")
+            .to_owned()
+    }
+
+    async fn wait_for_run(&self, expected: SubagentStatus) -> SubagentRun {
+        let storage = self.storage.clone();
+        let found = wait_until(move || {
+            let storage = storage.clone();
+            async move {
+                storage
+                    .get_subagent(CHILD_ID)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|run| run.status == expected)
+            }
+        })
+        .await;
+        assert!(found, "child run never reached {expected:?}");
+        self.storage
+            .get_subagent(CHILD_ID)
+            .await
+            .expect("run lookup")
+            .expect("run exists")
+    }
+
+    async fn control(&self, id: &str, command: Command) -> CommandResponse {
+        self.handle
+            .submit(envelope(id, command))
+            .await
+            .expect("control submit")
+    }
+
+    async fn status(&self, turn_id: &str, expected: TurnStatus) -> bool {
+        let storage = self.storage.clone();
+        let turn_id = turn_id.to_owned();
+        wait_until(move || {
+            let storage = storage.clone();
+            let turn_id = turn_id.clone();
+            async move { turn_status(&storage, &turn_id).await == Some(expected) }
+        })
+        .await
+    }
+}
+
+fn steer_command(thread_id: &str, text: &str) -> Command {
+    Command::SubagentSteer {
+        thread_id: thread_id.to_owned(),
+        subagent_id: CHILD_ID.to_owned(),
+        text: text.to_owned(),
+    }
+}
+
+fn cancel_command(thread_id: &str) -> Command {
+    Command::SubagentCancel {
+        thread_id: thread_id.to_owned(),
+        subagent_id: CHILD_ID.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn ac023_steer_and_cancel_forward_to_a_live_child_and_answer_its_run() {
+    let rig = ChildControlRig::new(child_capabilities(true, true), false).await;
+    let turn_id = rig.start_parent_turn().await;
+    let run = rig.wait_for_run(SubagentStatus::Running).await;
+    assert!(
+        rig.status(&turn_id, TurnStatus::Running).await,
+        "the parent turn stays live"
+    );
+
+    let steered = rig
+        .control(
+            "steer-live",
+            steer_command(&rig.thread_id, "focus on tests"),
+        )
+        .await;
+    assert_eq!(steered.status, CommandStatus::Accepted);
+    assert_eq!(steered.data["subagent_id"], json!(CHILD_ID));
+    assert_eq!(
+        rig.provider.subagent_steers(),
+        vec![(CHILD_ID.to_owned(), "focus on tests".to_owned())],
+        "the child text must reach the adapter bound to the live run"
+    );
+
+    let cancelled = rig
+        .control("cancel-live", cancel_command(&rig.thread_id))
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+    assert_eq!(cancelled.data["subagent_id"], json!(CHILD_ID));
+    assert_eq!(
+        rig.provider.subagent_cancels(),
+        vec![CHILD_ID.to_owned()],
+        "the cancel must reach the child session"
+    );
+
+    let after = rig.storage.get_subagent(CHILD_ID).await.unwrap().unwrap();
+    assert_eq!(after.thread_id, run.thread_id);
+    assert_eq!(after.parent_turn_id, Some(turn_id));
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ac023_unsupported_and_ended_child_controls_are_rejected_without_side_effects() {
+    let unsupported = ChildControlRig::new(child_capabilities(false, false), false).await;
+    let _unsupported_turn = unsupported.start_parent_turn().await;
+    let before = unsupported.wait_for_run(SubagentStatus::Running).await;
+
+    let steer = unsupported
+        .control(
+            "steer-unsupported",
+            steer_command(&unsupported.thread_id, "too late"),
+        )
+        .await;
+    assert_eq!(steer.status, CommandStatus::Rejected);
+    let error = steer.error.expect("steer rejection body");
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    assert!(
+        error.message.to_lowercase().contains("unsupported"),
+        "an unsupported control names the missing capability: {}",
+        error.message
+    );
+    assert!(
+        unsupported.provider.subagent_steers().is_empty(),
+        "an unsupported steer must not call the adapter"
+    );
+
+    let cancel = unsupported
+        .control("cancel-unsupported", cancel_command(&unsupported.thread_id))
+        .await;
+    assert_eq!(cancel.status, CommandStatus::Rejected);
+    assert_eq!(
+        cancel.error.expect("cancel rejection body").code,
+        ErrorCode::InvalidState
+    );
+    assert!(
+        unsupported.provider.subagent_cancels().is_empty(),
+        "an unsupported cancel must not call the adapter"
+    );
+    assert_eq!(
+        unsupported
+            .storage
+            .get_subagent(CHILD_ID)
+            .await
+            .unwrap()
+            .unwrap(),
+        before,
+        "a rejected control must not change the run"
+    );
+    unsupported.handle.shutdown().await;
+
+    let ended = ChildControlRig::new(child_capabilities(true, true), true).await;
+    let ended_turn = ended.start_parent_turn().await;
+    ended.wait_for_run(SubagentStatus::Completed).await;
+    assert!(ended.status(&ended_turn, TurnStatus::Completed).await);
+
+    let steer = ended
+        .control(
+            "steer-ended",
+            steer_command(&ended.thread_id, "still there?"),
+        )
+        .await;
+    assert_eq!(steer.status, CommandStatus::Rejected);
+    let error = steer.error.expect("ended steer rejection body");
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    assert!(
+        error
+            .message
+            .to_lowercase()
+            .contains("no longer actionable"),
+        "an ended run reports that it is no longer actionable: {}",
+        error.message
+    );
+    assert!(
+        ended.provider.subagent_steers().is_empty(),
+        "an ended run accepts no steer"
+    );
+    assert_eq!(
+        ended
+            .storage
+            .get_subagent(CHILD_ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SubagentStatus::Completed,
+        "a rejected control must not reopen an ended run"
+    );
+    ended.handle.shutdown().await;
 }
