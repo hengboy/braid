@@ -636,6 +636,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             supports_reasoning_effort: true,
             supports_plan_mode: true,
             supports_session_resume: true,
+            ..ProviderCapabilities::default()
         }
     }
 

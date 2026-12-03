@@ -13,7 +13,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, CheckpointKind, InteractionMode,
-    PermissionMode, QuickActionCommand, ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
+    PermissionMode, QuickActionCommand, SubagentCapabilities, SubagentItemKind, SubagentStatus,
+    ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -61,6 +62,40 @@ pub enum NormalizedAgentEvent {
     },
     /// The provider needs a human decision before it may continue.
     ApprovalRequested {
+        request_id: String,
+        kind: ApprovalKind,
+        request: ApprovalRequest,
+    },
+    /// A provider-native child run started under the parent turn.
+    SubagentStarted {
+        subagent_id: String,
+        parent_tool_call_id: Option<String>,
+        title: String,
+        prompt: String,
+        capabilities: SubagentCapabilities,
+    },
+    /// A child run reported newer short progress.
+    SubagentProgress {
+        subagent_id: String,
+        progress: String,
+    },
+    /// A child run streamed one bounded evidence item.
+    SubagentItem {
+        subagent_id: String,
+        kind: SubagentItemKind,
+        text: String,
+        blob_sha256: Option<String>,
+    },
+    /// A child run reached a terminal state.
+    SubagentCompleted {
+        subagent_id: String,
+        status: SubagentStatus,
+        result_preview: Option<String>,
+        error_code: Option<String>,
+    },
+    /// A child run needs a human decision, delivered through the parent transport.
+    ChildApprovalRequested {
+        subagent_id: String,
         request_id: String,
         kind: ApprovalKind,
         request: ApprovalRequest,

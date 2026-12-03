@@ -605,6 +605,8 @@ impl ProviderAdapter for OpenCodeAdapter {
             supports_reasoning_effort: true,
             supports_plan_mode: false,
             supports_session_resume: true,
+            supports_session_fork: true,
+            ..ProviderCapabilities::default()
         }
     }
 

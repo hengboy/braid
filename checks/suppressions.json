@@ -31,9 +31,9 @@
     {
       "path": "crates/braid-core/src/runtime/orchestrator.rs",
       "kind": "rust-allow",
-      "max_count": 3,
+      "max_count": 5,
       "owner": "backend",
-      "reason": "Restore planning threads explicit persistence and rollback handles, turn construction binds every persisted field, and the serial actor consumes each RuntimeRequest immediately so the heterogeneous variants stay inline; structs or boxing would hide those call sites.",
+      "reason": "Restore planning threads explicit persistence and rollback handles, turn construction binds every persisted field, the serial actor consumes each RuntimeRequest immediately so the heterogeneous variants stay inline, and the subagent projection and persistence call sites bind explicit transaction, run and item handles; structs or boxing would hide those call sites.",
       "expires_on": "2027-05-26"
     },
     {
@@ -50,6 +50,14 @@
       "max_count": 2,
       "owner": "backend",
       "reason": "Behavior-test rig helpers take explicit fixtures and handles so each seeded row is legible; grouping them into structs would obscure the tests.",
+      "expires_on": "2027-05-26"
+    },
+    {
+      "path": "crates/braid-core/tests/subagent_and_session_detail_tests.rs",
+      "kind": "rust-allow",
+      "max_count": 2,
+      "owner": "backend",
+      "reason": "Behavior-test rigs take explicit fixtures and handles so each seeded run, item and approval is legible; grouping them into structs would obscure the tests.",
       "expires_on": "2027-05-26"
     },
     {

@@ -826,6 +826,11 @@ function limitedDescriptor(): HostDescriptor {
           supports_reasoning_effort: false,
           supports_plan_mode: false,
           supports_session_resume: false,
+          supports_subagent_events: false,
+          supports_subagent_steer: false,
+          supports_subagent_cancel: false,
+          supports_child_approval: false,
+          supports_session_fork: false,
         },
         models: [
           {
@@ -3475,6 +3480,11 @@ describe("provider refresh across hosts", () => {
         supports_reasoning_effort: true,
         supports_plan_mode: true,
         supports_session_resume: true,
+        supports_subagent_events: false,
+        supports_subagent_steer: false,
+        supports_subagent_cancel: false,
+        supports_child_approval: false,
+        supports_session_fork: false,
       },
       models: [
         {

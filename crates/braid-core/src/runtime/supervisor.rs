@@ -273,6 +273,12 @@ impl ActiveRunSupervisor {
                         kind,
                         request,
                     } => Some((request_id.clone(), *kind, request.clone())),
+                    NormalizedAgentEvent::ChildApprovalRequested {
+                        request_id,
+                        kind,
+                        request,
+                        ..
+                    } => Some((request_id.clone(), *kind, request.clone())),
                     _ => None,
                 };
                 if let Some((request_id, kind, request)) = approval_request {
@@ -500,6 +506,7 @@ impl ActiveRunSupervisor {
                     approval_id,
                     thread_id: thread_id.clone(),
                     turn_id,
+                    subagent_id: None,
                     kind: decode_wire(kind_raw)?,
                     status: ApprovalStatus::Cancelled,
                     request: serde_json::from_str::<ApprovalRequest>(&request_json)?,

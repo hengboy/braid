@@ -192,6 +192,7 @@ impl ProviderAdapter for AcpAdapter {
             supports_reasoning_effort: false,
             supports_plan_mode: false,
             supports_session_resume: true,
+            ..ProviderCapabilities::default()
         }
     }
 

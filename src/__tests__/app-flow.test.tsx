@@ -106,6 +106,11 @@ function providerSummary(providerId: string): ProviderSummary {
       supports_reasoning_effort: true,
       supports_plan_mode: true,
       supports_session_resume: true,
+      supports_subagent_events: false,
+      supports_subagent_steer: false,
+      supports_subagent_cancel: false,
+      supports_child_approval: false,
+      supports_session_fork: false,
     },
     models: [
       {
@@ -634,6 +639,7 @@ function seedThread(
     attachments: extra.attachments ?? [],
     committed_seq: 1,
     hot: extra.hot ?? null,
+    subagents: [],
   });
   return seeded;
 }
@@ -701,6 +707,7 @@ function snapshotFor(
     attachments: [],
     committed_seq: extra.committedSeq ?? 2,
     hot: extra.hot ?? null,
+    subagents: [],
   };
 }
 

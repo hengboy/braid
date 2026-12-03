@@ -6,8 +6,8 @@ use ts_rs::TS;
 
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Approval, ApprovalDecision, DeliveryIntent,
-    DispatchMode, InteractionMode, PermissionMode, RestoreMode, ServerEvent, Thread,
-    ToolCallProgress, Turn, UserMessage, WorkspaceMode,
+    DispatchMode, InteractionMode, PermissionMode, RestoreMode, ServerEvent, SubagentItem,
+    SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -245,6 +245,14 @@ pub enum Command {
     ProjectDelete {
         project_id: String,
     },
+    /// Read one subagent run with only the items after `after_sequence`, when supplied.
+    SubagentHistory {
+        thread_id: String,
+        subagent_id: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        after_sequence: Option<i64>,
+    },
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -276,6 +284,7 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "thread_unarchive",
     "thread_delete",
     "project_delete",
+    "subagent_history",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -368,6 +377,12 @@ enum KnownCommand {
     },
     ProjectDelete {
         project_id: String,
+    },
+    SubagentHistory {
+        thread_id: String,
+        subagent_id: String,
+        #[serde(default)]
+        after_sequence: Option<i64>,
     },
 }
 
@@ -482,6 +497,15 @@ impl From<KnownCommand> for Command {
             KnownCommand::ThreadUnarchive { thread_id } => Self::ThreadUnarchive { thread_id },
             KnownCommand::ThreadDelete { thread_id } => Self::ThreadDelete { thread_id },
             KnownCommand::ProjectDelete { project_id } => Self::ProjectDelete { project_id },
+            KnownCommand::SubagentHistory {
+                thread_id,
+                subagent_id,
+                after_sequence,
+            } => Self::SubagentHistory {
+                thread_id,
+                subagent_id,
+                after_sequence,
+            },
         }
     }
 }
@@ -606,6 +630,20 @@ pub struct ThreadSubscribeResult {
     pub action_approvals: Vec<ActionApproval>,
     #[serde(default)]
     pub attachments: Vec<AttachmentInfo>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentSummary>,
+}
+
+/// The authoritative run and the ordered items of one subagent.
+///
+/// `items` carries only the items a client is missing when the command supplied
+/// `after_sequence`; the run summary stays complete so the client keeps the monotonic cursor.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct SubagentHistoryResult {
+    pub run: SubagentRun,
+    pub items: Vec<SubagentItem>,
 }
 
 /// The host-wide snapshot returned by `global_subscribe`.

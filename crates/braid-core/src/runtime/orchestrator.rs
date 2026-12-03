@@ -18,7 +18,8 @@ use braid_protocol::domain::{
     ApprovalStatus, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
     CheckpointUndoResult, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
     QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus, RestoreMode, ServerEvent,
-    Thread, ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning, Turn,
+    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus, Thread,
+    ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning, Turn,
     TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
     WorkspaceMode, WorkspaceStatus,
 };
@@ -26,7 +27,7 @@ use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, MessageSubmitParams,
-    ThreadCreateParams, ThreadSubscribeResult,
+    SubagentHistoryResult, ThreadCreateParams, ThreadSubscribeResult,
 };
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Row, Sqlite, SqlitePool, Transaction};
@@ -43,6 +44,7 @@ use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
+use crate::runtime::subagents::{self, SubagentCursor};
 use crate::runtime::supervisor::{ActiveRunSupervisor, QuestionSubmission, question_submission};
 use crate::runtime::tool_activity::classify;
 use crate::runtime::worker::{EffectHandler, Heartbeat, OutboxWorker};
@@ -354,15 +356,26 @@ impl RuntimeHandle {
             .iter()
             .map(|record| crate::storage::attachment_to_wire(record, thread_id))
             .collect();
+        let subagents = self.storage.list_subagent_summaries(thread_id).await?;
+        let mut approvals = subscription.approvals;
+        for approval in self.storage.list_pending_approvals(thread_id).await? {
+            if !approvals
+                .iter()
+                .any(|known| known.approval_id == approval.approval_id)
+            {
+                approvals.push(approval);
+            }
+        }
         Ok(ThreadSubscribeResult {
             thread,
             turns,
             queued_turns,
-            approvals: subscription.approvals,
+            approvals,
             committed_seq: subscription.committed_seq,
             hot: subscription.hot,
             action_approvals,
             attachments,
+            subagents,
         })
     }
 
@@ -673,6 +686,37 @@ impl Actor {
                 error: None,
             });
         }
+        // A subagent history read returns its own result document and reports an unknown run as the
+        // canonical `not_found` error instead of the transport's generic internal failure.
+        if let Command::SubagentHistory {
+            thread_id,
+            subagent_id,
+            after_sequence,
+        } = &envelope.command
+        {
+            return match self
+                .subagent_history_result(thread_id, subagent_id, *after_sequence)
+                .await
+            {
+                Ok(result) => Ok(CommandResponse {
+                    command_id,
+                    status: CommandStatus::Accepted,
+                    data: serde_json::to_value(result)?,
+                    error: None,
+                }),
+                Err(CoreError::NotFound) => Ok(CommandResponse {
+                    command_id,
+                    status: CommandStatus::Rejected,
+                    data: Value::Null,
+                    error: Some(ErrorBody {
+                        code: ErrorCode::NotFound,
+                        message: format!("subagent run `{subagent_id}` not found"),
+                        detail: None,
+                    }),
+                }),
+                Err(error) => Err(error),
+            };
+        }
         if let Some(data) = self.storage.command_receipt(&command_id).await? {
             return Ok(CommandResponse {
                 command_id,
@@ -751,6 +795,7 @@ impl Actor {
             // These commands are served by the transport that owns the connection.
             Command::SessionHello(_)
             | Command::ThreadSubscribe(_)
+            | Command::SubagentHistory { .. }
             | Command::GlobalSubscribe
             | Command::SessionPing
             | Command::Unknown => not_handled_by_runtime(),
@@ -974,16 +1019,47 @@ impl Actor {
             .iter()
             .map(|record| crate::storage::attachment_to_wire(record, thread_id))
             .collect();
+        let subagents = self.storage.list_subagent_summaries(thread_id).await?;
+        let mut approvals = subscription.approvals;
+        for approval in self.storage.list_pending_approvals(thread_id).await? {
+            if !approvals
+                .iter()
+                .any(|known| known.approval_id == approval.approval_id)
+            {
+                approvals.push(approval);
+            }
+        }
         Ok(ThreadSubscribeResult {
             thread,
             turns,
             queued_turns,
-            approvals: subscription.approvals,
+            approvals,
             committed_seq: subscription.committed_seq,
             hot: subscription.hot,
             action_approvals,
             attachments,
+            subagents,
         })
+    }
+
+    /// Read one run and the items a client is missing, keyed by the run's monotonic cursor.
+    async fn subagent_history_result(
+        &self,
+        thread_id: &str,
+        subagent_id: &str,
+        after_sequence: Option<i64>,
+    ) -> Result<SubagentHistoryResult, CoreError> {
+        let run = self
+            .storage
+            .get_subagent(subagent_id)
+            .await?
+            .filter(|run| run.thread_id == thread_id)
+            .ok_or(CoreError::NotFound)?;
+        let items = self
+            .storage
+            .list_subagent_items(subagent_id, after_sequence)
+            .await?;
+        Ok(SubagentHistoryResult { run, items })
     }
 
     /// Publish committed workspace-scoped changes to the threads that live in each workspace.
@@ -2802,6 +2878,41 @@ impl Actor {
             return Ok(outcome);
         }
 
+        // A child approval that arrives after its run already ended can never reach a live provider
+        // transport, so it is recorded as cancelled and the finished run keeps its state and items.
+        if let Some(subagent_id) = approval.subagent_id.clone()
+            && let Some(run) = Storage::get_subagent_in_tx(transaction, &subagent_id).await?
+            && subagents::run_is_terminal(run.status)
+        {
+            let mut late = decision.clone();
+            late.outcome = ApprovalOutcome::Cancelled;
+            sqlx::query(
+                "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, \
+                 resolved_by_client = ?, resolved_at = ? WHERE approval_id = ?",
+            )
+            .bind(serde_json::to_string(&late)?)
+            .bind(client_id.as_deref())
+            .bind(now)
+            .bind(approval_id)
+            .execute(&mut **transaction)
+            .await?;
+            approval.status = ApprovalStatus::Cancelled;
+            approval.decision = Some(late);
+            approval.resolved_by_client = client_id;
+            approval.resolved_at = Some(now);
+            let mut outcome = Outcome::accepted(approval.thread_id.clone());
+            outcome.data = json!({
+                "status": "cancelled",
+                "no_longer_actionable": true,
+                "subagent_id": subagent_id,
+            });
+            outcome.events.push((
+                "approval_resolved",
+                ServerEvent::ApprovalResolved { approval },
+            ));
+            return Ok(outcome);
+        }
+
         let kind = approval.kind;
         let submission = if kind == ApprovalKind::UserInputQuestion {
             match question_submission(&approval.request.payload, &decision) {
@@ -4602,6 +4713,66 @@ impl Actor {
                 self.agent_approval_requested(&thread_id, &turn_id, request_id, kind, request, now)
                     .await
             }
+            NormalizedAgentEvent::SubagentStarted {
+                subagent_id,
+                parent_tool_call_id,
+                title,
+                prompt,
+                capabilities,
+            } => {
+                self.agent_subagent_started(
+                    &turn,
+                    subagent_id,
+                    parent_tool_call_id,
+                    title,
+                    prompt,
+                    capabilities,
+                    now,
+                )
+                .await
+            }
+            NormalizedAgentEvent::SubagentProgress {
+                subagent_id,
+                progress,
+            } => {
+                self.agent_subagent_progress(&subagent_id, progress, now)
+                    .await
+            }
+            NormalizedAgentEvent::SubagentItem {
+                subagent_id,
+                kind,
+                text,
+                blob_sha256,
+            } => {
+                self.agent_subagent_item(&thread_id, &subagent_id, kind, text, blob_sha256, now)
+                    .await
+            }
+            NormalizedAgentEvent::SubagentCompleted {
+                subagent_id,
+                status,
+                result_preview,
+                error_code,
+            } => {
+                self.agent_subagent_completed(&subagent_id, status, result_preview, error_code, now)
+                    .await
+            }
+            NormalizedAgentEvent::ChildApprovalRequested {
+                subagent_id,
+                request_id,
+                kind,
+                request,
+            } => {
+                self.agent_child_approval_requested(
+                    &thread_id,
+                    &turn_id,
+                    subagent_id,
+                    request_id,
+                    kind,
+                    request,
+                    now,
+                )
+                .await
+            }
             NormalizedAgentEvent::TurnCompleted { usage } => {
                 self.agent_turn_completed(turn, usage, now).await
             }
@@ -4921,6 +5092,7 @@ impl Actor {
             approval_id: approval_id.clone(),
             thread_id: thread_id.to_owned(),
             turn_id: turn_id.to_owned(),
+            subagent_id: None,
             kind,
             status: ApprovalStatus::Pending,
             request: request.clone(),
@@ -4975,6 +5147,226 @@ impl Actor {
                     },
                 ),
             ],
+            None,
+            now,
+        )
+        .await?;
+        self.bus.insert_pending_approval(&approval);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn agent_subagent_started(
+        &self,
+        turn: &Turn,
+        subagent_id: String,
+        parent_tool_call_id: Option<String>,
+        title: String,
+        prompt: String,
+        capabilities: SubagentCapabilities,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let run = SubagentRun {
+            subagent_id,
+            thread_id: turn.thread_id.clone(),
+            parent_turn_id: Some(turn.turn_id.clone()),
+            parent_tool_call_id,
+            provider: turn.provider.clone(),
+            model: turn.model.clone(),
+            title,
+            prompt,
+            status: SubagentStatus::Running,
+            progress: None,
+            result_preview: None,
+            error_code: None,
+            started_at: now,
+            finished_at: None,
+            capabilities,
+            item_count: 0,
+            last_sequence: 0,
+        };
+        let mut transaction = self.storage.write_pool().begin().await?;
+        Storage::insert_subagent_run_in_tx(&mut transaction, &run).await?;
+        self.finalize(
+            transaction,
+            &run.thread_id,
+            &[(
+                "subagent_started",
+                ServerEvent::SubagentStarted { run: run.clone() },
+            )],
+            None,
+            now,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn agent_subagent_progress(
+        &self,
+        subagent_id: &str,
+        progress: String,
+        _now: i64,
+    ) -> Result<(), CoreError> {
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let Some(mut run) = Storage::get_subagent_in_tx(&mut transaction, subagent_id).await?
+        else {
+            return Ok(());
+        };
+        if subagents::run_is_terminal(run.status) {
+            return Ok(());
+        }
+        run.progress = Some(progress);
+        Storage::update_subagent_run_in_tx(&mut transaction, &run).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn agent_subagent_item(
+        &self,
+        thread_id: &str,
+        subagent_id: &str,
+        kind: SubagentItemKind,
+        text: String,
+        blob_sha256: Option<String>,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let Some(mut run) = Storage::get_subagent_in_tx(&mut transaction, subagent_id).await?
+        else {
+            return Ok(());
+        };
+        if subagents::run_is_terminal(run.status) {
+            return Ok(());
+        }
+        let mut cursor = SubagentCursor::resume(run.item_count, run.last_sequence);
+        let (ordinal, sequence) = cursor.advance();
+        let (bounded, cut_now) = subagents::bounded_item_text(&text);
+        let blob_sha256 = match blob_sha256 {
+            Some(digest) => Some(digest),
+            None if cut_now => Some(self.blobs.put(text.as_bytes()).await?),
+            None => None,
+        };
+        let item = SubagentItem {
+            item_id: uuid::Uuid::now_v7().to_string(),
+            ordinal,
+            sequence,
+            kind,
+            text: bounded,
+            text_truncated: cut_now,
+            blob_sha256,
+            created_at: now,
+        };
+        Storage::insert_subagent_item_in_tx(&mut transaction, subagent_id, &item).await?;
+        run.item_count = cursor.item_count();
+        run.last_sequence = cursor.last_sequence();
+        Storage::update_subagent_run_in_tx(&mut transaction, &run).await?;
+        self.finalize(
+            transaction,
+            thread_id,
+            &[(
+                "subagent_delta",
+                ServerEvent::SubagentDelta {
+                    thread_id: thread_id.to_owned(),
+                    subagent_id: subagent_id.to_owned(),
+                    item: item.clone(),
+                },
+            )],
+            None,
+            now,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn agent_subagent_completed(
+        &self,
+        subagent_id: &str,
+        status: SubagentStatus,
+        result_preview: Option<String>,
+        error_code: Option<String>,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let mut transaction = self.storage.write_pool().begin().await?;
+        let Some(mut run) = Storage::get_subagent_in_tx(&mut transaction, subagent_id).await?
+        else {
+            return Ok(());
+        };
+        if subagents::run_is_terminal(run.status) {
+            return Ok(());
+        }
+        run.status = status;
+        run.progress = None;
+        run.result_preview = result_preview;
+        run.error_code = error_code;
+        run.finished_at = Some(now);
+        Storage::update_subagent_run_in_tx(&mut transaction, &run).await?;
+        let thread_id = run.thread_id.clone();
+        self.finalize(
+            transaction,
+            &thread_id,
+            &[(
+                "subagent_completed",
+                ServerEvent::SubagentCompleted {
+                    thread_id: thread_id.clone(),
+                    run: run.clone(),
+                },
+            )],
+            None,
+            now,
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn agent_child_approval_requested(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        subagent_id: String,
+        request_id: String,
+        kind: ApprovalKind,
+        request: ApprovalRequest,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let approval_id = format!("{turn_id}:{request_id}");
+        let approval = Approval {
+            approval_id: approval_id.clone(),
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            subagent_id: Some(subagent_id),
+            kind,
+            status: ApprovalStatus::Pending,
+            request: request.clone(),
+            decision: None,
+            resolved_by_client: None,
+            created_at: now,
+            resolved_at: None,
+        };
+        let mut transaction = self.storage.write_pool().begin().await?;
+        sqlx::query(
+            "INSERT INTO proj_approvals \
+             (approval_id, thread_id, turn_id, subagent_id, kind, status, request_json, created_at) \
+             VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+        )
+        .bind(&approval_id)
+        .bind(thread_id)
+        .bind(turn_id)
+        .bind(approval.subagent_id.as_deref())
+        .bind(kind.as_str())
+        .bind(serde_json::to_string(&request)?)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
+        self.finalize(
+            transaction,
+            thread_id,
+            &[(
+                "approval_requested",
+                ServerEvent::ApprovalRequested {
+                    approval: approval.clone(),
+                },
+            )],
             None,
             now,
         )

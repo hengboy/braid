@@ -1091,8 +1091,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 5,
-        "all five additive migrations must be recorded once"
+        applied, 6,
+        "all six additive migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1105,9 +1105,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "2".to_string(),
             "3".to_string(),
             "4".to_string(),
-            "5".to_string()
+            "5".to_string(),
+            "6".to_string()
         ],
-        "all five additive migrations must be recorded once"
+        "all six additive migrations must be recorded once"
     );
 
     let decoded = second
@@ -1538,8 +1539,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        5,
-        "all five additive migrations must be recorded"
+        6,
+        "all six additive migrations must be recorded"
     );
 }
 
@@ -3570,5 +3571,84 @@ async fn enriched_tool_calls_persist_with_metadata_and_exit_code() {
     assert_eq!(
         metadata.web.as_ref().expect("web").results[0].url,
         "https://example.test"
+    );
+}
+
+// REQ-015 / REQ-024: the child-approval link is nullable, and a row written before the migration
+// keeps decoding with that link unset.
+#[tokio::test]
+async fn migration_adds_nullable_child_approval_link_and_legacy_row_stays_readable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+
+    let approval_columns = columns_of(&storage, "proj_approvals").await;
+    assert!(
+        approval_columns.iter().any(|name| name == "subagent_id"),
+        "proj_approvals must carry a nullable subagent link: {approval_columns:?}"
+    );
+
+    let created = now_ms();
+    insert_project_row(&storage, "project-subagent-link", "Subagent link", created).await;
+    insert_workspace_row(
+        &storage,
+        "ws-subagent-link",
+        "project-subagent-link",
+        created,
+    )
+    .await;
+    insert_thread_row(
+        &storage,
+        "thread-subagent-link",
+        "project-subagent-link",
+        "ws-subagent-link",
+        "Legacy approval",
+        "idle",
+        created,
+    )
+    .await;
+    insert_turn_row(
+        &storage,
+        "turn-subagent-link",
+        "thread-subagent-link",
+        0,
+        "completed",
+        created,
+        None,
+    )
+    .await;
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals \
+             (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+             VALUES ('ap-legacy-link', 'thread-subagent-link', 'turn-subagent-link', \
+             'tool', 'pending', '{{}}', {created})"
+        ))
+        .await
+        .expect("a pre-change approval row must stay insertable");
+
+    let fetched = storage
+        .get_approval("ap-legacy-link")
+        .await
+        .expect("get legacy approval")
+        .expect("legacy approval must survive the migration");
+    assert_eq!(fetched.approval_id, "ap-legacy-link");
+    assert_eq!(fetched.thread_id, "thread-subagent-link");
+    let value = serde_json::to_value(&fetched).expect("legacy approval serializes");
+    assert!(
+        value
+            .get("subagent_id")
+            .is_none_or(serde_json::Value::is_null),
+        "an unlinked approval must not invent a child: {value}"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM proj_approvals WHERE approval_id = 'ap-legacy-link' \
+                 AND subagent_id IS NULL"
+            )
+            .await
+            .expect("nullable link count"),
+        1,
+        "a legacy approval must read as unlinked"
     );
 }

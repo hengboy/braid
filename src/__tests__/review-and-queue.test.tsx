@@ -455,6 +455,7 @@ function seed(
     hot: null,
     action_approvals: [],
     attachments: [],
+    subagents: [],
   });
 }
 

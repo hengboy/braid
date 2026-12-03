@@ -65,6 +65,21 @@ pub struct ProviderCapabilities {
     pub supports_reasoning_effort: bool,
     pub supports_plan_mode: bool,
     pub supports_session_resume: bool,
+    /// Whether the adapter streams provider-native subagent child events.
+    #[serde(default)]
+    pub supports_subagent_events: bool,
+    /// Whether a live child run can be steered.
+    #[serde(default)]
+    pub supports_subagent_steer: bool,
+    /// Whether a live child run can be cancelled.
+    #[serde(default)]
+    pub supports_subagent_cancel: bool,
+    /// Whether a child run can raise an approval through the parent transport.
+    #[serde(default)]
+    pub supports_child_approval: bool,
+    /// Whether a provider session can be forked.
+    #[serde(default)]
+    pub supports_session_fork: bool,
 }
 
 /// Host-wide capabilities advertised to clients.

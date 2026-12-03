@@ -255,6 +255,27 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// Lifecycle of one provider-native subagent run.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    SubagentStatus {
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
+wire_enum! {
+    /// Kind of evidence one subagent item carries.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    SubagentItemKind {
+        Message => "message",
+        Reasoning => "reasoning",
+        Tool => "tool",
+    }
+}
+
 /// A local repository registered on a host.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -383,6 +404,10 @@ pub struct Approval {
     pub approval_id: String,
     pub thread_id: String,
     pub turn_id: String,
+    /// Child run the approval belongs to, when a subagent raised it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub subagent_id: Option<String>,
     pub kind: ApprovalKind,
     pub status: ApprovalStatus,
     pub request: ApprovalRequest,
@@ -565,6 +590,136 @@ pub struct ToolCallMetadata {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub skill: Option<ToolSkillMetadata>,
+}
+
+/// Interaction capabilities one adapter reports for a native subagent run.
+///
+/// Every bit is opt-in: an adapter that does not implement the capability reports `false`, so a
+/// client hides or disables the corresponding control instead of offering a no-op action.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SubagentCapabilities {
+    pub native_child_events: bool,
+    pub steer: bool,
+    pub cancel: bool,
+    pub child_approval: bool,
+    pub session_fork: bool,
+}
+
+/// One provider-native subagent run attached to a parent thread and turn.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SubagentRun {
+    pub subagent_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_turn_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_tool_call_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub title: String,
+    pub prompt: String,
+    pub status: SubagentStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub progress: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub result_preview: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error_code: Option<String>,
+    pub started_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+    pub capabilities: SubagentCapabilities,
+    pub item_count: i64,
+    pub last_sequence: i64,
+}
+
+/// The bounded run summary carried by a parent thread snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SubagentSummary {
+    pub subagent_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_turn_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_tool_call_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub title: String,
+    pub status: SubagentStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub progress: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub result_preview: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error_code: Option<String>,
+    pub started_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub finished_at: Option<i64>,
+    pub capabilities: SubagentCapabilities,
+    pub item_count: i64,
+    pub last_sequence: i64,
+}
+
+impl From<SubagentRun> for SubagentSummary {
+    fn from(run: SubagentRun) -> Self {
+        Self {
+            subagent_id: run.subagent_id,
+            thread_id: run.thread_id,
+            parent_turn_id: run.parent_turn_id,
+            parent_tool_call_id: run.parent_tool_call_id,
+            provider: run.provider,
+            model: run.model,
+            title: run.title,
+            status: run.status,
+            progress: run.progress,
+            result_preview: run.result_preview,
+            error_code: run.error_code,
+            started_at: run.started_at,
+            finished_at: run.finished_at,
+            capabilities: run.capabilities,
+            item_count: run.item_count,
+            last_sequence: run.last_sequence,
+        }
+    }
+}
+
+/// One ordered evidence item streamed by a native subagent.
+///
+/// `ordinal` fixes render order while `sequence` is the per-run monotonic cursor a reconnecting
+/// client uses to replay only items it has not seen. Text is bounded on both the write and read
+/// paths; a truncated item keeps its `blob_sha256` so the complete text stays addressable.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct SubagentItem {
+    pub item_id: String,
+    pub ordinal: i64,
+    pub sequence: i64,
+    pub kind: SubagentItemKind,
+    pub text: String,
+    pub text_truncated: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub blob_sha256: Option<String>,
+    pub created_at: i64,
 }
 
 /// A snapshot a turn or a rollback captured for later restoration.
@@ -853,6 +1008,18 @@ pub enum ServerEvent {
         turn_id: String,
         progress: ToolCallProgress,
     },
+    SubagentStarted {
+        run: SubagentRun,
+    },
+    SubagentDelta {
+        thread_id: String,
+        subagent_id: String,
+        item: SubagentItem,
+    },
+    SubagentCompleted {
+        thread_id: String,
+        run: SubagentRun,
+    },
     Activity {
         activity: Activity,
     },
@@ -951,6 +1118,9 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "reasoning_delta",
     "turn_hot_snapshot",
     "tool_progress",
+    "subagent_started",
+    "subagent_delta",
+    "subagent_completed",
     "activity",
     "approval_requested",
     "approval_resolved",
@@ -1018,6 +1188,18 @@ enum KnownServerEvent {
         thread_id: String,
         turn_id: String,
         progress: ToolCallProgress,
+    },
+    SubagentStarted {
+        run: SubagentRun,
+    },
+    SubagentDelta {
+        thread_id: String,
+        subagent_id: String,
+        item: SubagentItem,
+    },
+    SubagentCompleted {
+        thread_id: String,
+        run: SubagentRun,
     },
     Activity {
         activity: Activity,
@@ -1148,6 +1330,19 @@ impl From<KnownServerEvent> for ServerEvent {
                 turn_id,
                 progress,
             },
+            KnownServerEvent::SubagentStarted { run } => Self::SubagentStarted { run },
+            KnownServerEvent::SubagentDelta {
+                thread_id,
+                subagent_id,
+                item,
+            } => Self::SubagentDelta {
+                thread_id,
+                subagent_id,
+                item,
+            },
+            KnownServerEvent::SubagentCompleted { thread_id, run } => {
+                Self::SubagentCompleted { thread_id, run }
+            }
             KnownServerEvent::Activity { activity } => Self::Activity { activity },
             KnownServerEvent::ApprovalRequested { approval } => {
                 Self::ApprovalRequested { approval }

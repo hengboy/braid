@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Approval, ApprovalDecision,
     ApprovalKind, ApprovalRequest, ApprovalStatus, CheckpointKind, InteractionMode, PermissionMode,
-    Project, QuickActionCommand, ServerEvent, Thread, ThreadStatus, ToolCallProgress, Turn,
+    Project, QuickActionCommand, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind,
+    SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn,
     TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::AttachmentInfo;
@@ -48,7 +49,17 @@ pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queu
 
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
 pub(crate) const APPROVAL_COLUMNS: &str = "approval_id, thread_id, turn_id, kind, status, \
-     request_json, decision_json, resolved_by_client, created_at, resolved_at";
+     request_json, decision_json, resolved_by_client, created_at, resolved_at, subagent_id";
+
+/// Selected columns of a persisted subagent run, in the order [`subagent_from_row`] reads them.
+pub(crate) const SUBAGENT_COLUMNS: &str = "subagent_id, thread_id, parent_turn_id, \
+     parent_tool_call_id, provider, model, title, prompt, status, progress, result_preview, \
+     error_code, started_at, finished_at, capabilities_json, item_count, last_sequence";
+
+/// Selected columns of a persisted subagent item, in the order [`subagent_item_from_row`] reads
+/// them.
+pub(crate) const SUBAGENT_ITEM_COLUMNS: &str = "item_id, ordinal, sequence, kind, text, \
+     text_truncated, blob_sha256, created_at";
 
 /// Selected columns of a persisted checkpoint, in the order [`checkpoint_from_row`] reads them.
 pub(crate) const CHECKPOINT_COLUMNS: &str = "checkpoint_id, thread_id, turn_id, kind, git_ref, \
@@ -883,6 +894,9 @@ impl Storage {
         let mut transaction = self.write_pool.begin().await?;
         for statement in [
             "DELETE FROM proj_approvals WHERE thread_id = ?",
+            "DELETE FROM proj_subagent_items WHERE subagent_id IN \
+             (SELECT subagent_id FROM proj_subagents WHERE thread_id = ?)",
+            "DELETE FROM proj_subagents WHERE thread_id = ?",
             "DELETE FROM proj_turns WHERE thread_id = ?",
             "DELETE FROM checkpoints WHERE thread_id = ?",
             "DELETE FROM proj_pull_requests WHERE thread_id = ?",
@@ -915,6 +929,11 @@ impl Storage {
         let mut transaction = self.write_pool.begin().await?;
         for statement in [
             "DELETE FROM proj_approvals WHERE thread_id IN \
+             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
+            "DELETE FROM proj_subagent_items WHERE subagent_id IN \
+             (SELECT subagent_id FROM proj_subagents WHERE thread_id IN \
+              (SELECT thread_id FROM proj_threads WHERE project_id = ?))",
+            "DELETE FROM proj_subagents WHERE thread_id IN \
              (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
             "DELETE FROM checkpoints WHERE thread_id IN \
              (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
@@ -1590,6 +1609,161 @@ impl Storage {
         Ok(cancelled)
     }
 
+    /// Insert one subagent run inside a command transaction.
+    pub async fn insert_subagent_run_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        run: &SubagentRun,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO proj_subagents \
+             (subagent_id, thread_id, parent_turn_id, parent_tool_call_id, provider, model, title, \
+              prompt, status, progress, result_preview, error_code, started_at, finished_at, \
+              capabilities_json, item_count, last_sequence) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&run.subagent_id)
+        .bind(&run.thread_id)
+        .bind(&run.parent_turn_id)
+        .bind(&run.parent_tool_call_id)
+        .bind(&run.provider)
+        .bind(&run.model)
+        .bind(&run.title)
+        .bind(&run.prompt)
+        .bind(run.status.as_str())
+        .bind(&run.progress)
+        .bind(&run.result_preview)
+        .bind(&run.error_code)
+        .bind(run.started_at)
+        .bind(run.finished_at)
+        .bind(serde_json::to_string(&run.capabilities)?)
+        .bind(run.item_count)
+        .bind(run.last_sequence)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+
+    /// Replace the mutable projection of one subagent run inside a command transaction.
+    pub async fn update_subagent_run_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        run: &SubagentRun,
+    ) -> Result<(), CoreError> {
+        let affected = sqlx::query(
+            "UPDATE proj_subagents SET status = ?, progress = ?, result_preview = ?, \
+             error_code = ?, finished_at = ?, item_count = ?, last_sequence = ? \
+             WHERE subagent_id = ?",
+        )
+        .bind(run.status.as_str())
+        .bind(&run.progress)
+        .bind(&run.result_preview)
+        .bind(&run.error_code)
+        .bind(run.finished_at)
+        .bind(run.item_count)
+        .bind(run.last_sequence)
+        .bind(&run.subagent_id)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Insert one bounded subagent item inside a command transaction.
+    pub async fn insert_subagent_item_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        subagent_id: &str,
+        item: &SubagentItem,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO proj_subagent_items \
+             (item_id, subagent_id, ordinal, sequence, kind, text, text_truncated, blob_sha256, \
+              created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&item.item_id)
+        .bind(subagent_id)
+        .bind(item.ordinal)
+        .bind(item.sequence)
+        .bind(item.kind.as_str())
+        .bind(&item.text)
+        .bind(i64::from(item.text_truncated))
+        .bind(&item.blob_sha256)
+        .bind(item.created_at)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+
+    /// Look up one subagent run inside a command transaction.
+    pub(crate) async fn get_subagent_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        subagent_id: &str,
+    ) -> Result<Option<SubagentRun>, CoreError> {
+        let sql = format!("SELECT {SUBAGENT_COLUMNS} FROM proj_subagents WHERE subagent_id = ?");
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(subagent_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+        row.as_ref().map(subagent_from_row).transpose()
+    }
+
+    /// Look up one subagent run by identifier.
+    pub async fn get_subagent(&self, subagent_id: &str) -> Result<Option<SubagentRun>, CoreError> {
+        let sql = format!("SELECT {SUBAGENT_COLUMNS} FROM proj_subagents WHERE subagent_id = ?");
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(subagent_id))
+            .await?;
+        rows.first().map(subagent_from_row).transpose()
+    }
+
+    /// The bounded run summaries of a thread, oldest first.
+    pub async fn list_subagent_summaries(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<SubagentSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {SUBAGENT_COLUMNS} FROM proj_subagents WHERE thread_id = ? \
+             ORDER BY started_at, subagent_id"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(thread_id))
+            .await?;
+        rows.iter()
+            .map(|row| subagent_from_row(row).map(SubagentSummary::from))
+            .collect()
+    }
+
+    /// Ordered items of one subagent, optionally only those past `after_sequence`.
+    ///
+    /// Items are ordered by their render ordinal; the optional selector keeps a reconnecting client
+    /// from replaying a delta its snapshot already contained, while the row keeps the complete
+    /// `last_sequence` as the authoritative cursor.
+    pub async fn list_subagent_items(
+        &self,
+        subagent_id: &str,
+        after_sequence: Option<i64>,
+    ) -> Result<Vec<SubagentItem>, CoreError> {
+        let sql = match after_sequence {
+            Some(_) => format!(
+                "SELECT {SUBAGENT_ITEM_COLUMNS} FROM proj_subagent_items \
+                 WHERE subagent_id = ? AND sequence > ? ORDER BY ordinal, sequence"
+            ),
+            None => format!(
+                "SELECT {SUBAGENT_ITEM_COLUMNS} FROM proj_subagent_items \
+                 WHERE subagent_id = ? ORDER BY ordinal, sequence"
+            ),
+        };
+        let query = sqlx::query(AssertSqlSafe(sql)).bind(subagent_id);
+        let query = match after_sequence {
+            Some(sequence) => query.bind(sequence),
+            None => query,
+        };
+        let rows = self.fetch_all_read(query).await?;
+        rows.iter().map(subagent_item_from_row).collect()
+    }
+
     async fn require_project(&self, project_id: &str) -> Result<Project, CoreError> {
         let sql = format!("SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE project_id = ?");
         let rows = self
@@ -2042,6 +2216,56 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
     })
 }
 
+/// Decode a subagent run row selected with [`SUBAGENT_COLUMNS`].
+pub(crate) fn subagent_from_row(row: &SqliteRow) -> Result<SubagentRun, CoreError> {
+    let capabilities_json: String = row.try_get("capabilities_json")?;
+    let capabilities = if capabilities_json.trim().is_empty() {
+        SubagentCapabilities::default()
+    } else {
+        serde_json::from_str::<SubagentCapabilities>(&capabilities_json)
+            .unwrap_or_else(|_| SubagentCapabilities::default())
+    };
+    Ok(SubagentRun {
+        subagent_id: row.try_get("subagent_id")?,
+        thread_id: row.try_get("thread_id")?,
+        parent_turn_id: row.try_get("parent_turn_id")?,
+        parent_tool_call_id: row.try_get("parent_tool_call_id")?,
+        provider: row.try_get("provider")?,
+        model: row.try_get("model")?,
+        title: row.try_get("title")?,
+        prompt: row.try_get("prompt")?,
+        status: decode_wire_enum::<SubagentStatus>(&row.try_get::<String, _>("status")?)?,
+        progress: row.try_get("progress")?,
+        result_preview: row.try_get("result_preview")?,
+        error_code: row.try_get("error_code")?,
+        started_at: row.try_get("started_at")?,
+        finished_at: row.try_get("finished_at")?,
+        capabilities,
+        item_count: row.try_get("item_count")?,
+        last_sequence: row.try_get("last_sequence")?,
+    })
+}
+
+/// Decode a subagent item row selected with [`SUBAGENT_ITEM_COLUMNS`].
+///
+/// The stored text is bounded again on read, so a row written by a newer build with a larger cap
+/// still produces a bounded snapshot while keeping its truncation and blob markers.
+pub(crate) fn subagent_item_from_row(row: &SqliteRow) -> Result<SubagentItem, CoreError> {
+    let stored: String = row.try_get("text")?;
+    let stored_truncated = row.try_get::<i64, _>("text_truncated")? != 0;
+    let (text, cut_now) = crate::runtime::subagents::bounded_item_text(&stored);
+    Ok(SubagentItem {
+        item_id: row.try_get("item_id")?,
+        ordinal: row.try_get("ordinal")?,
+        sequence: row.try_get("sequence")?,
+        kind: decode_wire_enum::<SubagentItemKind>(&row.try_get::<String, _>("kind")?)?,
+        text,
+        text_truncated: stored_truncated || cut_now,
+        blob_sha256: row.try_get("blob_sha256")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
 /// Decode an approval projection row selected with [`APPROVAL_COLUMNS`].
 pub(crate) fn approval_from_row(row: &SqliteRow) -> Result<Approval, CoreError> {
     let decision = match row.try_get::<Option<String>, _>("decision_json")? {
@@ -2052,6 +2276,7 @@ pub(crate) fn approval_from_row(row: &SqliteRow) -> Result<Approval, CoreError> 
         approval_id: row.try_get("approval_id")?,
         thread_id: row.try_get("thread_id")?,
         turn_id: row.try_get("turn_id")?,
+        subagent_id: row.try_get("subagent_id")?,
         kind: decode_wire_enum::<ApprovalKind>(&row.try_get::<String, _>("kind")?)?,
         status: decode_wire_enum::<ApprovalStatus>(&row.try_get::<String, _>("status")?)?,
         request: serde_json::from_str::<ApprovalRequest>(

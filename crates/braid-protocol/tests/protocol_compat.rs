@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalStatus, InteractionMode, PermissionMode, ServerEvent,
@@ -7,7 +7,9 @@ use braid_protocol::domain::{
     ToolTodoStatus, ToolWebMetadata, ToolWebResult, Turn, TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
-use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind, ProviderHealthStatus};
+use braid_protocol::host::{
+    HostCapabilities, HostDescriptor, HostKind, ProviderCapabilities, ProviderHealthStatus,
+};
 use braid_protocol::http::ErrorBody;
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams,
@@ -1231,6 +1233,7 @@ fn additive_commands_are_recognized_instead_of_falling_back_to_unknown() {
         "thread_archive",
         "thread_unarchive",
         "thread_delete",
+        "subagent_history",
     ] {
         assert!(command_method_is_known(method), "{method} must be known");
     }
@@ -1246,6 +1249,9 @@ fn additive_event_types_are_recognized_instead_of_falling_back_to_unknown() {
         "action_approval_requested",
         "action_approval_resolved",
         "quick_actions_updated",
+        "subagent_started",
+        "subagent_delta",
+        "subagent_completed",
     ] {
         assert!(
             event_type_is_known(event_type),
@@ -2385,4 +2391,369 @@ fn approval_decision_tolerates_unknown_extras_without_losing_answers() {
         value.get("future_field").is_none(),
         "an unknown extra must not be written back onto the wire"
     );
+}
+
+// --- Subagent domain, additive snapshot fields and parent-stream events (Step 8) ---
+
+/// A complete run payload as the wire must carry it. Optional fields stay null so the test pins
+/// presence rather than a particular omission convention.
+fn subagent_run_payload(status: &str) -> serde_json::Value {
+    json!({
+        "subagent_id": "sa-1",
+        "thread_id": "t-1",
+        "parent_turn_id": "turn-1",
+        "parent_tool_call_id": "call-1",
+        "provider": "opencode",
+        "model": "gpt-5",
+        "title": "Explore the module",
+        "prompt": "Inspect the parser and report the boundary.",
+        "status": status,
+        "progress": "reading files",
+        "result_preview": "parser boundary found",
+        "error_code": null,
+        "started_at": 1000,
+        "finished_at": null,
+        "capabilities": {
+            "native_child_events": true,
+            "steer": true,
+            "cancel": true,
+            "child_approval": true,
+            "session_fork": false
+        },
+        "item_count": 2,
+        "last_sequence": 2
+    })
+}
+
+fn subagent_summary_payload() -> serde_json::Value {
+    json!({
+        "subagent_id": "sa-1",
+        "thread_id": "t-1",
+        "parent_turn_id": "turn-1",
+        "parent_tool_call_id": "call-1",
+        "provider": "opencode",
+        "model": "gpt-5",
+        "title": "Explore the module",
+        "status": "running",
+        "progress": "reading files",
+        "result_preview": null,
+        "error_code": null,
+        "started_at": 1000,
+        "finished_at": null,
+        "capabilities": {
+            "native_child_events": true,
+            "steer": true,
+            "cancel": true,
+            "child_approval": true,
+            "session_fork": false
+        },
+        "item_count": 2,
+        "last_sequence": 2
+    })
+}
+
+fn subagent_item_payload(kind: &str, ordinal: u64, sequence: u64) -> serde_json::Value {
+    json!({
+        "item_id": format!("it-{sequence}"),
+        "ordinal": ordinal,
+        "sequence": sequence,
+        "kind": kind,
+        "text": format!("item {sequence}"),
+        "text_truncated": false,
+        "blob_sha256": null,
+        "created_at": 1000 + sequence as i64
+    })
+}
+
+/// REQ-015 / AC-021: a started run round-trips every parent link, identity, state, timing and
+/// capability field the snapshot and history consumers rely on.
+#[test]
+fn subagent_run_event_round_trips_parent_links_and_capabilities() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "subagent_started",
+        "run": subagent_run_payload("running")
+    }))
+    .unwrap();
+
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], json!("subagent_started"));
+
+    let run = &value["run"];
+    for field in [
+        "subagent_id",
+        "thread_id",
+        "parent_turn_id",
+        "parent_tool_call_id",
+        "provider",
+        "model",
+        "title",
+        "prompt",
+        "status",
+        "progress",
+        "result_preview",
+        "error_code",
+        "started_at",
+        "finished_at",
+        "capabilities",
+        "item_count",
+        "last_sequence",
+    ] {
+        assert!(
+            run.get(field).is_some(),
+            "a subagent run must expose {field}: {value}"
+        );
+    }
+    assert_eq!(run["subagent_id"], json!("sa-1"));
+    assert_eq!(run["parent_turn_id"], json!("turn-1"));
+    assert_eq!(run["parent_tool_call_id"], json!("call-1"));
+    assert_eq!(run["capabilities"]["native_child_events"], json!(true));
+    assert_eq!(run["capabilities"]["steer"], json!(true));
+    assert_eq!(run["capabilities"]["cancel"], json!(true));
+    assert_eq!(run["capabilities"]["child_approval"], json!(true));
+    assert_eq!(run["capabilities"]["session_fork"], json!(false));
+}
+
+/// REQ-024: a status outside the known set degrades to `Unknown` instead of failing the event.
+#[test]
+fn subagent_status_falls_back_to_unknown() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "subagent_started",
+        "run": subagent_run_payload("hibernating")
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&event).unwrap();
+
+    assert_eq!(value["type"], json!("subagent_started"));
+    assert_eq!(value["run"]["status"], json!("unknown"));
+}
+
+/// REQ-015: a parent-stream delta carries the item and a sequence that increases with ordinals.
+#[test]
+fn subagent_delta_items_carry_monotonic_sequences() {
+    let mut sequences = Vec::new();
+    for (ordinal, sequence) in [(0_u64, 1_u64), (1, 2), (2, 3)] {
+        let event: ServerEvent = serde_json::from_value(json!({
+            "type": "subagent_delta",
+            "thread_id": "t-1",
+            "subagent_id": "sa-1",
+            "item": subagent_item_payload("message", ordinal, sequence)
+        }))
+        .unwrap();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], json!("subagent_delta"));
+        assert_eq!(value["subagent_id"], json!("sa-1"));
+        assert_eq!(value["item"]["ordinal"], json!(ordinal));
+        sequences.push(
+            value["item"]["sequence"]
+                .as_u64()
+                .expect("the delta must carry a numeric item sequence"),
+        );
+    }
+    assert!(
+        sequences.windows(2).all(|pair| pair[0] < pair[1]),
+        "delta sequences must be strictly monotonic: {sequences:?}"
+    );
+}
+
+/// REQ-024: an item kind outside the known set degrades to `Unknown`.
+#[test]
+fn subagent_item_kind_falls_back_to_unknown() {
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "subagent_delta",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1",
+        "item": subagent_item_payload("telepathy", 0, 1)
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&event).unwrap();
+
+    assert_eq!(value["type"], json!("subagent_delta"));
+    assert_eq!(value["item"]["kind"], json!("unknown"));
+}
+
+/// REQ-015: the completion event carries the terminal run state and its result preview.
+#[test]
+fn subagent_completed_event_carries_terminal_run() {
+    let mut run = subagent_run_payload("completed");
+    run["result_preview"] = json!("all checks passed");
+    run["finished_at"] = json!(2000);
+
+    let event: ServerEvent = serde_json::from_value(json!({
+        "type": "subagent_completed",
+        "thread_id": "t-1",
+        "run": run
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&event).unwrap();
+
+    assert_eq!(value["type"], json!("subagent_completed"));
+    assert_eq!(value["run"]["status"], json!("completed"));
+    assert_eq!(value["run"]["result_preview"], json!("all checks passed"));
+    assert_eq!(value["run"]["finished_at"], json!(2000));
+}
+
+/// REQ-017 / AC-033: an approval optionally names the child run it belongs to, while legacy
+/// approvals without the field keep decoding.
+#[test]
+fn approval_carries_optional_subagent_id() {
+    let child: Approval = serde_json::from_value(json!({
+        "approval_id": "ap-child",
+        "thread_id": "t-1",
+        "turn_id": "turn-1",
+        "subagent_id": "sa-1",
+        "status": "pending"
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&child).unwrap();
+    assert_eq!(value["subagent_id"], json!("sa-1"));
+
+    let legacy: Approval = serde_json::from_value(json!({
+        "approval_id": "ap-legacy",
+        "thread_id": "t-1",
+        "turn_id": "turn-1",
+        "status": "pending"
+    }))
+    .unwrap();
+    assert_eq!(legacy.thread_id, "t-1");
+    let legacy_value = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        legacy_value.get("subagent_id").is_none_or(Value::is_null),
+        "an approval without a child must not gain a subagent id: {legacy_value}"
+    );
+}
+
+/// REQ-015 / AC-021: a thread snapshot carries the additive subagent summary list and still
+/// decodes a legacy payload that has none.
+#[test]
+fn thread_subscribe_result_carries_additive_subagent_summaries() {
+    let result: ThreadSubscribeResult = serde_json::from_value(json!({
+        "thread": { "thread_id": "t-1" },
+        "committed_seq": 4,
+        "subagents": [subagent_summary_payload()]
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["subagents"][0]["subagent_id"], json!("sa-1"));
+    assert_eq!(value["subagents"][0]["parent_turn_id"], json!("turn-1"));
+    assert_eq!(value["subagents"][0]["last_sequence"], json!(2));
+    assert_eq!(
+        value["subagents"][0]["capabilities"]["child_approval"],
+        json!(true)
+    );
+
+    let legacy: ThreadSubscribeResult = serde_json::from_value(json!({
+        "thread": { "thread_id": "t-legacy" },
+        "committed_seq": 9
+    }))
+    .unwrap();
+    assert_eq!(legacy.thread.thread_id, "t-legacy");
+    let legacy_value = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        legacy_value["subagents"].is_array(),
+        "a snapshot without any run must still expose an empty subagent list: {legacy_value}"
+    );
+    assert_eq!(legacy_value["subagents"], json!([]));
+}
+
+/// REQ-015 / REQ-024: the history command decodes with its ordered-item selector while an older
+/// build maps it to `Unknown` only because the type is unrecognized, not because it is malformed.
+#[test]
+fn subagent_history_command_round_trips_thread_and_after_sequence() {
+    let command: Command = serde_json::from_value(json!({
+        "method": "subagent_history",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1",
+        "after_sequence": 2
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&command).unwrap();
+
+    assert_eq!(value["method"], json!("subagent_history"));
+    assert_eq!(value["thread_id"], json!("t-1"));
+    assert_eq!(value["subagent_id"], json!("sa-1"));
+    assert_eq!(value["after_sequence"], json!(2));
+
+    let without_selector: Command = serde_json::from_value(json!({
+        "method": "subagent_history",
+        "thread_id": "t-1",
+        "subagent_id": "sa-1"
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&without_selector).unwrap();
+    assert_eq!(value["method"], json!("subagent_history"));
+    assert!(
+        value.get("after_sequence").is_none_or(Value::is_null),
+        "an omitted selector resolves to the full ordered history: {value}"
+    );
+}
+
+/// REQ-017 / AC-023: provider capability bits stay optional and defaulted for older adapters.
+#[test]
+fn provider_capabilities_expose_subagent_and_fork_bits() {
+    let legacy: ProviderCapabilities = serde_json::from_value(json!({})).unwrap();
+    let value = serde_json::to_value(&legacy).unwrap();
+    for flag in [
+        "supports_subagent_events",
+        "supports_subagent_steer",
+        "supports_subagent_cancel",
+        "supports_child_approval",
+        "supports_session_fork",
+    ] {
+        assert_eq!(value[flag], json!(false), "{flag} must default to false");
+    }
+
+    let enabled: ProviderCapabilities = serde_json::from_value(json!({
+        "supports_subagent_events": true,
+        "supports_subagent_steer": true,
+        "supports_subagent_cancel": true,
+        "supports_child_approval": true,
+        "supports_session_fork": true,
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&enabled).unwrap();
+    for flag in [
+        "supports_subagent_events",
+        "supports_subagent_steer",
+        "supports_subagent_cancel",
+        "supports_child_approval",
+        "supports_session_fork",
+    ] {
+        assert_eq!(value[flag], json!(true), "{flag} must round-trip");
+    }
+    assert!(
+        value.get("future").is_none(),
+        "an unknown capability must stay ignored: {value}"
+    );
+}
+
+/// REQ-024 / AC-031: payloads written and served before this change keep decoding through the
+/// unchanged types, so a legacy client never meets a protocol error.
+#[test]
+fn legacy_thread_and_approval_payloads_still_decode() {
+    let result: ThreadSubscribeResult = serde_json::from_value(json!({
+        "thread": { "thread_id": "t-legacy", "title": "Old thread" },
+        "turns": [],
+        "queued_turns": [],
+        "approvals": [{ "approval_id": "ap-legacy", "status": "pending" }],
+        "committed_seq": 12,
+        "hot": null
+    }))
+    .expect("a snapshot with no subagent fields must decode");
+    assert_eq!(result.thread.thread_id, "t-legacy");
+    assert_eq!(result.approvals[0].approval_id, "ap-legacy");
+
+    let approval: Approval = serde_json::from_value(json!({
+        "approval_id": "ap-legacy",
+        "thread_id": "t-legacy",
+        "turn_id": "turn-legacy",
+        "kind": "tool",
+        "status": "approved",
+        "request": { "tool_name": "shell" },
+        "created_at": 1000,
+        "resolved_at": 2000
+    }))
+    .expect("an approval without a subagent id must decode");
+    assert_eq!(approval.status, ApprovalStatus::Approved);
+    assert_eq!(approval.created_at, 1000);
 }

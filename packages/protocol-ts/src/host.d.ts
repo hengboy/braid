@@ -23,7 +23,27 @@ export type ModelDescriptor = { model_id: string, display_name: string, reasonin
 /**
  * Capability bits that decide how concurrently submitted messages are dispatched.
  */
-export type ProviderCapabilities = { supports_active_steering: boolean, supports_queued_messages: boolean, supports_interrupt_restart: boolean, supports_active_approval: boolean, supports_reasoning_effort: boolean, supports_plan_mode: boolean, supports_session_resume: boolean, };
+export type ProviderCapabilities = { supports_active_steering: boolean, supports_queued_messages: boolean, supports_interrupt_restart: boolean, supports_active_approval: boolean, supports_reasoning_effort: boolean, supports_plan_mode: boolean, supports_session_resume: boolean, 
+/**
+ * Whether the adapter streams provider-native subagent child events.
+ */
+supports_subagent_events: boolean, 
+/**
+ * Whether a live child run can be steered.
+ */
+supports_subagent_steer: boolean, 
+/**
+ * Whether a live child run can be cancelled.
+ */
+supports_subagent_cancel: boolean, 
+/**
+ * Whether a child run can raise an approval through the parent transport.
+ */
+supports_child_approval: boolean, 
+/**
+ * Whether a provider session can be forked.
+ */
+supports_session_fork: boolean, };
 
 /**
  * Current health of one provider probe.

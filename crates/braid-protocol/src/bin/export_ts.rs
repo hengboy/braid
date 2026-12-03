@@ -16,10 +16,11 @@ use braid_protocol::domain::{
     CheckpointUndoResult, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, Project,
     PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult, QuickActionCommand,
     QuickActionRunResult, QuickActionSummary, QuickActionTrustStatus, RestoreMode, ServerEvent,
-    Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata, ToolCallProgress, ToolCallStatus,
-    ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem,
-    ToolTodoStatus, ToolWebMetadata, ToolWebResult, TrustWarning, Turn, TurnStatus, TurnUsage,
-    UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
+    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
+    SubagentSummary, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata, ToolCallProgress,
+    ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata, ToolSkillMetadata,
+    ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, TrustWarning, Turn, TurnStatus,
+    TurnUsage, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceKind, WorkspaceMergeResult,
     WorkspaceMode, WorkspaceStatus,
 };
 use braid_protocol::error::ErrorCode;
@@ -42,8 +43,8 @@ use braid_protocol::http::{
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, GlobalSubscribeResult,
     HelloParams, HelloResult, MessageSubmitParams, PongResult, ProviderRefreshResult,
-    RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, ThreadCreateParams,
-    ThreadSubscribeParams, ThreadSubscribeResult, TurnHotSnapshot,
+    RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess, SubagentHistoryResult,
+    ThreadCreateParams, ThreadSubscribeParams, ThreadSubscribeResult, TurnHotSnapshot,
 };
 
 /// Header written at the top of every generated file.
@@ -146,6 +147,12 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<QueueReorderResult>(cfg),
         chunk::<RestoreMode>(cfg),
         chunk::<ServerEvent>(cfg),
+        chunk::<SubagentCapabilities>(cfg),
+        chunk::<SubagentItem>(cfg),
+        chunk::<SubagentItemKind>(cfg),
+        chunk::<SubagentRun>(cfg),
+        chunk::<SubagentStatus>(cfg),
+        chunk::<SubagentSummary>(cfg),
         chunk::<Thread>(cfg),
         chunk::<ThreadStatus>(cfg),
         chunk::<ToolCallCategory>(cfg),
@@ -192,6 +199,7 @@ fn rpc_module(cfg: &Config) -> String {
         chunk::<RpcId>(cfg),
         chunk::<RpcRequest>(cfg),
         chunk::<RpcSuccess>(cfg),
+        chunk::<SubagentHistoryResult>(cfg),
         chunk::<ThreadCreateParams>(cfg),
         chunk::<ThreadSubscribeParams>(cfg),
         chunk::<ThreadSubscribeResult>(cfg),
