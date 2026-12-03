@@ -670,10 +670,11 @@ export function App({ client, manager }: AppProps) {
   const queuedTurns = selectedThreadId
     ? (host?.queuedTurns[selectedThreadId] ?? [])
     : [];
+  // Every recorded approval reaches the timeline so a resolved tool request
+  // keeps its outcome visible for the turn it belongs to; the pending-only
+  // surfaces filter for themselves.
   const approvals = selectedThreadId
-    ? (host?.approvalsByThread[selectedThreadId] ?? []).filter(
-        (approval) => approval.status === "pending",
-      )
+    ? (host?.approvalsByThread[selectedThreadId] ?? [])
     : [];
   const hot: TurnHotSnapshot | undefined = selectedThreadId
     ? host?.hotByThread[selectedThreadId]
@@ -1045,7 +1046,11 @@ export function App({ client, manager }: AppProps) {
       refreshWorkspaceProjection(command);
       return result;
     } catch (error) {
-      setCommandError(describeError(error));
+      // An approval decision reports its failure on the surface that owns the
+      // request, so the workbench banner does not repeat the same message.
+      if (command.method !== "approval_respond") {
+        setCommandError(describeError(error));
+      }
       return { ok: false, error };
     }
   };

@@ -3,6 +3,7 @@ import type {
   ActionApprovalRespondResult,
   Activity,
   Approval,
+  ApprovalOutcome,
   AttachmentInfo,
   CheckpointRecord,
   CheckpointRestoreResult,
@@ -456,18 +457,33 @@ function createFakeClient(): FakeClient {
       });
     }
     if (method === "approval_respond") {
+      // The host commits the decision the client sent, so a denial must not
+      // surface as an approval in the workbench.
+      const decision = asRecord(record?.decision) ?? {};
+      const requested = String(decision.outcome ?? "approved");
+      const outcome: ApprovalOutcome =
+        requested === "denied" ||
+        requested === "answered" ||
+        requested === "cancelled"
+          ? requested
+          : "approved";
       store.applyEvent(HOST_ID, {
         seq: seq++,
         stream_id: HOST_ID,
         event: {
           type: "approval_resolved",
           approval: approval({
-            status: "approved",
+            status: outcome,
             decision: {
-              outcome: "approved",
+              outcome,
               modified_input: null,
-              answer: null,
+              answer:
+                typeof decision.answer === "string" ? decision.answer : null,
+              answers: Array.isArray(decision.answers)
+                ? (decision.answers as string[])
+                : null,
             },
+            resolved_at: 2,
           }),
         },
       });
@@ -824,6 +840,116 @@ describe("relative activity labels", () => {
     );
   });
 });
+
+/** Nearest element that contains every given node, such as one question panel. */
+function enclosingElement(nodes: Array<Element | null>): HTMLElement {
+  let candidate = nodes[0] as HTMLElement | null;
+  while (candidate) {
+    const current: HTMLElement = candidate;
+    if (nodes.every((node) => node !== null && current.contains(node))) {
+      return current;
+    }
+    candidate = current.parentElement;
+  }
+  throw new Error("no element contains the requested nodes");
+}
+
+/** The pending tool approval surface, located by its heading. */
+function approvalCard(): HTMLElement {
+  const heading = screen.getByRole("heading", { name: /approval/i });
+  const card = heading.parentElement?.parentElement;
+  if (!card) {
+    throw new Error("approval card container is missing");
+  }
+  return card as HTMLElement;
+}
+
+/** Visible "N of 2" progress for a two-field question panel. */
+const FIELD_PROGRESS = /\d+\s*(?:of|\/)\s*2/i;
+
+/** Text of the first visible field progress, when the panel is mounted. */
+function fieldProgressText(): string | null {
+  return screen.queryAllByText(FIELD_PROGRESS)[0]?.textContent ?? null;
+}
+
+/**
+ * Selects one offered option with the keyboard only. The panel may render its
+ * choices as buttons or radio inputs, so the helper activates whichever control
+ * is actually present and verifies the field progress advanced.
+ */
+async function selectOptionWithKeyboard(
+  user: ReturnType<typeof userEvent.setup>,
+  container: HTMLElement,
+  label: string,
+  progressBefore: string,
+): Promise<void> {
+  const radio = within(container).queryByRole("radio", { name: label });
+  const target =
+    radio ??
+    within(container)
+      .getByText(label)
+      .closest<HTMLElement>("button,[role='option'],[role='radio'],label") ??
+    within(container).getByText(label);
+  target.focus();
+  await user.keyboard("{ }");
+  if (fieldProgressText() === progressBefore) {
+    target.focus();
+    await user.keyboard("{Enter}");
+  }
+}
+
+/** A two-field structured question: one choice field and one free-text field. */
+function twoFieldQuestionApproval(): Approval {
+  return approval({
+    kind: "user_input_question",
+    request: {
+      tool_name: null,
+      command: null,
+      payload: {
+        questions: [
+          {
+            id: "env",
+            text: "Which environment should deploy?",
+            required: true,
+            options: [{ id: "prod", label: "Production", value: "prod" }, "QA"],
+          },
+          {
+            id: "why",
+            text: "Explain the rollout rationale",
+            required: true,
+          },
+        ],
+      },
+    },
+  });
+}
+
+/** The resolved history activity the host commits with an answered question. */
+function questionHistoryActivity(): Activity {
+  return {
+    activity_id: "act-question",
+    thread_id: "thread-1",
+    turn_id: "turn-1",
+    kind: "user_question",
+    summary: "Answered 2 questions",
+    payload: {
+      questions: [
+        {
+          id: "env",
+          text: "Which environment should deploy?",
+          answer: "prod",
+        },
+        {
+          id: "why",
+          text: "Explain the rollout rationale",
+          answer: "because it is safe",
+        },
+      ],
+      answers: ["prod", "because it is safe"],
+    },
+    created_at: 4,
+  };
+}
 
 describe("Braid workbench app flow", () => {
   beforeEach(() => {
@@ -2020,9 +2146,264 @@ describe("Braid workbench app flow", () => {
         decision: expect.objectContaining({ outcome: "approved" }),
       }),
     );
-    await waitFor(() =>
-      expect(screen.queryByText("rm -rf /tmp/demo")).not.toBeInTheDocument(),
+    await waitFor(() => expect(document.body.textContent).toMatch(/approved/i));
+  });
+
+  it("AC-018 tool approval shows full evidence and round-trips a denial", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { status: "waiting_approval" },
+      {
+        turns: [turn({ status: "completed", finished_at: 2 })],
+        approvals: [
+          approval({
+            request: {
+              tool_name: "shell",
+              command: "rm -rf /tmp/demo\nmkdir -p /tmp/archive",
+              payload: {
+                reason: "The agent needs to rebuild the scratch workspace",
+                argv: ["rm", "-rf", "/tmp/demo"],
+              },
+            },
+          }),
+        ],
+      },
     );
+
+    renderApp(client);
+
+    const card = await waitFor(() => approvalCard());
+    // The reader must see the whole request before deciding: the tool, every
+    // command line, the payload reason and the pending status.
+    expect(card.textContent).toContain("shell");
+    expect(card.textContent).toContain("rm -rf /tmp/demo");
+    expect(card.textContent).toContain("mkdir -p /tmp/archive");
+    expect(card.textContent).toContain(
+      "The agent needs to rebuild the scratch workspace",
+    );
+    expect(card.textContent).toMatch(/pending/i);
+
+    await user.click(within(card).getByRole("button", { name: /deny/i }));
+    await waitFor(() =>
+      expect(dispatched(client, "approval_respond")).toHaveLength(1),
+    );
+    expect(dispatched(client, "approval_respond")[0]).toEqual(
+      expect.objectContaining({
+        approval_id: "approval-1",
+        decision: expect.objectContaining({ outcome: "denied" }),
+      }),
+    );
+    await waitFor(() => expect(document.body.textContent).toMatch(/denied/i));
+  });
+
+  it("AC-018 rejected approval RPC keeps the card pending with an error", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.failMethod = "approval_respond";
+    client.failMessage = "Approval channel unavailable";
+    seedThread(
+      client,
+      { status: "waiting_approval" },
+      { approvals: [approval()] },
+    );
+
+    renderApp(client);
+
+    const card = await waitFor(() => approvalCard());
+    await user.click(within(card).getByRole("button", { name: /deny/i }));
+    await screen.findByText("Approval channel unavailable");
+
+    // A rejected decision must keep the request actionable and must never show
+    // a resolved or successful state as if the host had accepted it.
+    const stillPending = await waitFor(() => approvalCard());
+    expect(stillPending.textContent).toMatch(/pending/i);
+    expect(
+      within(stillPending).getByRole("button", { name: /deny/i }),
+    ).toBeEnabled();
+    expect(document.body.textContent).not.toMatch(/\bapproved\b/i);
+    expect(document.body.textContent).not.toMatch(/\bsuccess/i);
+  });
+
+  it("AC-019 multi-question panel blocks blanks and submits ordered answers", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { status: "waiting_approval" },
+      {
+        turns: [turn({ status: "completed", finished_at: 2 })],
+        approvals: [twoFieldQuestionApproval()],
+      },
+    );
+
+    renderApp(client);
+
+    const first = await screen.findByText("Which environment should deploy?");
+    const second = screen.getByText("Explain the rollout rationale");
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    // A pending question belongs in the sticky panel above the composer, not
+    // in the inline timeline, and it must appear exactly once.
+    expect(timeline.textContent).not.toContain(
+      "Which environment should deploy?",
+    );
+    expect(timeline.textContent).not.toContain("Explain the rollout rationale");
+    expect(
+      screen.getAllByText("Which environment should deploy?"),
+    ).toHaveLength(1);
+
+    const progress = screen.getAllByText(FIELD_PROGRESS)[0] as HTMLElement;
+    const progressBefore = progress.textContent ?? "";
+    const panel = enclosingElement([progress, first, second]);
+    expect(panel.textContent).toContain("Production");
+    expect(panel.textContent).toContain("QA");
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    expect(
+      panel.compareDocumentPosition(composer) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const freeText = within(panel)
+      .getAllByRole("textbox")
+      .at(-1) as HTMLElement;
+    // The second required field counts as blank when it only holds whitespace.
+    await user.type(freeText, "   ");
+    await user.click(
+      within(panel).getByRole("button", { name: /submit|answer|send/i }),
+    );
+    expect(dispatched(client, "approval_respond")).toHaveLength(0);
+
+    await selectOptionWithKeyboard(user, panel, "Production", progressBefore);
+    await waitFor(() => expect(fieldProgressText()).not.toBe(progressBefore));
+    // Answering the first field must not resolve the question before the
+    // second required answer exists.
+    expect(dispatched(client, "approval_respond")).toHaveLength(0);
+
+    const rationale = within(panel)
+      .getAllByRole("textbox")
+      .at(-1) as HTMLElement;
+    await user.clear(rationale);
+    await user.type(rationale, "because it is safe  ");
+    await user.click(
+      within(panel).getByRole("button", { name: /submit|answer|send/i }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "approval_respond")).toHaveLength(1),
+    );
+    expect(dispatched(client, "approval_respond")[0]).toEqual(
+      expect.objectContaining({
+        approval_id: "approval-1",
+        decision: expect.objectContaining({
+          outcome: "answered",
+          answers: ["prod", "because it is safe"],
+        }),
+      }),
+    );
+  });
+
+  it("AC-020 answered questions leave one compact, expandable history row", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      {},
+      {
+        turns: [
+          turn({
+            status: "completed",
+            assistant_message: "deployed",
+            finished_at: 2,
+          }),
+        ],
+      },
+    );
+
+    renderApp(client);
+    await screen.findByText("hello");
+    act(() => {
+      client.emit({
+        seq: 40,
+        stream_id: "thread:thread-1",
+        event: { type: "activity", activity: questionHistoryActivity() },
+      });
+    });
+
+    const summary = await screen.findByText("Answered 2 questions");
+    expect(screen.getAllByText("Answered 2 questions")).toHaveLength(1);
+    expect(document.body.textContent).toMatch(
+      /2\s*(?:answers?|answered|of\s*2)/i,
+    );
+    // Compact: the per-question detail stays collapsed until the reader opens it.
+    expect(screen.queryByText("Which environment should deploy?")).toBeNull();
+    expect(screen.queryByText("because it is safe")).toBeNull();
+
+    fireEvent.click(summary);
+    expect(
+      await screen.findByText("Which environment should deploy?"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Explain the rollout rationale"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("prod")).toBeInTheDocument();
+    expect(screen.getByText("because it is safe")).toBeInTheDocument();
+    // Only submitted answers are shown; an unresolved draft never survives.
+    expect(document.body.textContent).not.toContain("draft");
+  });
+
+  it("AC-020 external resolution closes the panel and adds one history row", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const pending = twoFieldQuestionApproval();
+    seedThread(
+      client,
+      { status: "waiting_approval" },
+      {
+        turns: [turn({ status: "completed", finished_at: 2 })],
+        approvals: [pending],
+      },
+    );
+
+    renderApp(client);
+    await screen.findByText("Which environment should deploy?");
+    expect(fieldProgressText()).not.toBeNull();
+
+    act(() => {
+      client.emit({
+        seq: 50,
+        stream_id: "thread:thread-1",
+        event: {
+          type: "approval_resolved",
+          approval: {
+            ...pending,
+            status: "answered",
+            decision: {
+              outcome: "answered",
+              modified_input: null,
+              answer: null,
+              answers: ["prod", "because it is safe"],
+            },
+            resolved_at: 4,
+          },
+        },
+      });
+      client.emit({
+        seq: 51,
+        stream_id: "thread:thread-1",
+        event: { type: "activity", activity: questionHistoryActivity() },
+      });
+    });
+
+    await waitFor(() => expect(fieldProgressText()).toBeNull());
+    expect(screen.getAllByText("Answered 2 questions")).toHaveLength(1);
+    // The panel's draft was never submitted: another client resolved it first.
+    expect(dispatched(client, "approval_respond")).toHaveLength(0);
   });
 
   it("queue_held_and_interrupted_and_auth_alerts_render", async () => {

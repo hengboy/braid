@@ -11,12 +11,14 @@ import type {
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useRef, useState } from "react";
-import { ApprovalCard } from "@/components/agentic/approval-card";
+import {
+  ApprovalCard,
+  approvalFailureMessage,
+} from "@/components/agentic/approval-card";
 import { BlobOutput } from "@/components/agentic/blob-output";
 import { FilePreviewProvider } from "@/components/agentic/file-preview";
 import { MarkdownText } from "@/components/agentic/markdown-text";
 import { MessageBubble } from "@/components/agentic/message-bubble";
-import { QuestionnaireCard } from "@/components/agentic/questionnaire-card";
 import { WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -101,11 +103,16 @@ function isWarningActivity(activity: Activity): boolean {
 }
 
 /**
- * Activity kinds the timeline renders as their own row: the warning notices
- * and the provider handoff card. Every other kind stays out of the timeline.
+ * Activity kinds the timeline renders as their own row: the warning notices,
+ * the provider handoff card and the resolved question history. Every other
+ * kind stays out of the timeline.
  */
 function surfacesActivity(activity: Activity): boolean {
-  return activity.kind === "handoff" || isWarningActivity(activity);
+  return (
+    activity.kind === "handoff" ||
+    activity.kind === "user_question" ||
+    isWarningActivity(activity)
+  );
 }
 
 /** Structured fields of a handoff activity payload. */
@@ -181,6 +188,8 @@ function buildRows(
   type PendingRow = { createdAt: number; row: TimelineRow };
   const pending: PendingRow[] = [];
   const byTurn = new Map<string, TurnRow>();
+  /** Activities are upserted by id, but a repeated row must never double up. */
+  const seenActivityIds = new Set<string>();
   let rolled: Turn[] = [];
   const flush = () => {
     if (rolled.length > 0) {
@@ -213,9 +222,13 @@ function buildRows(
   }
   flush();
   for (const activity of activities) {
-    if (!surfacesActivity(activity)) {
+    if (
+      !surfacesActivity(activity) ||
+      seenActivityIds.has(activity.activity_id)
+    ) {
       continue;
     }
+    seenActivityIds.add(activity.activity_id);
     const target = activity.turn_id ? byTurn.get(activity.turn_id) : undefined;
     if (target) {
       target.activities.push(activity);
@@ -227,6 +240,12 @@ function buildRows(
     });
   }
   for (const approval of approvals) {
+    // A user-input question is answered from the sticky panel above the
+    // composer and leaves a question-history activity; only tool approvals
+    // belong to the inline timeline.
+    if (approval.kind === "user_input_question") {
+      continue;
+    }
     const target = byTurn.get(approval.turn_id);
     if (target) {
       target.approvals.push(approval);
@@ -296,6 +315,89 @@ function HandoffCard({
       <p className="mt-1 text-muted-foreground">{activity.summary}</p>
       {expanded && details ? (
         <p className="mt-1 whitespace-pre-wrap text-foreground">{details}</p>
+      ) : null}
+    </div>
+  );
+}
+
+/** One resolved question and the answer the reader submitted for it. */
+type QuestionAnswer = { text: string; answer: string | null };
+
+/**
+ * Reads a resolved question payload. The host persists the question list with
+ * each submitted answer, plus the ordered answer list; an entry's own answer
+ * wins and a positional fallback covers a host that only wrote the flat list.
+ */
+function asQuestionHistory(payload: unknown): QuestionAnswer[] {
+  if (typeof payload !== "object" || payload === null) {
+    return [];
+  }
+  const record = payload as Record<string, unknown>;
+  const listed = Array.isArray(record.answers) ? record.answers : [];
+  const entries = Array.isArray(record.questions) ? record.questions : [];
+  const rows: QuestionAnswer[] = [];
+  entries.forEach((entry, index) => {
+    const item =
+      typeof entry === "object" && entry !== null
+        ? (entry as Record<string, unknown>)
+        : null;
+    const questionText =
+      item && typeof item.text === "string" && item.text.trim()
+        ? item.text
+        : item && typeof item.question === "string" && item.question.trim()
+          ? item.question
+          : null;
+    const inlineAnswer =
+      item && typeof item.answer === "string" && item.answer.trim()
+        ? item.answer
+        : null;
+    const fallback = listed[index];
+    const answer =
+      inlineAnswer ??
+      (typeof fallback === "string" && fallback.trim() ? fallback : null);
+    if (!questionText && !answer) {
+      return;
+    }
+    rows.push({ text: questionText ?? `Question ${index + 1}`, answer });
+  });
+  return rows;
+}
+
+/**
+ * Compact history of one answered question, linked to the turn it resolved.
+ * The row stays one line with the question summary and answer count until the
+ * reader expands it into each question and the submitted answer.
+ */
+function QuestionHistory({ activity }: { activity: Activity }) {
+  const [expanded, setExpanded] = useState(false);
+  const rows = asQuestionHistory(activity.payload);
+  const answered = rows.filter((row) => row.answer !== null).length;
+  return (
+    <div className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          className="font-semibold text-foreground"
+          onClick={() => setExpanded((current) => !current)}
+        >
+          {activity.summary}
+        </button>
+        <Badge tone="neutral">
+          {answered} {answered === 1 ? "answer" : "answers"}
+        </Badge>
+      </div>
+      {expanded && rows.length > 0 ? (
+        <ul className="mt-1 flex flex-col gap-1">
+          {rows.map((row, index) => (
+            <li key={`${row.text}:${index}`} className="flex flex-col gap-0.5">
+              <span className="text-muted-foreground">{row.text}</span>
+              <span className="font-mono break-words text-foreground">
+                {row.answer ?? "No answer"}
+              </span>
+            </li>
+          ))}
+        </ul>
       ) : null}
     </div>
   );
@@ -418,6 +520,10 @@ export function VirtualTimeline({
     checkpointId: string | null;
     skippedFiles: string[];
   } | null>(null);
+  /** Host error reported for a tool approval whose decision was rejected. */
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
+    {},
+  );
 
   const workspaceStatus = workspace?.status ?? "active";
   // Restoring files rewrites the checkout, so it needs an exclusive active
@@ -526,6 +632,9 @@ export function VirtualTimeline({
         />
       );
     }
+    if (activity.kind === "user_question") {
+      return <QuestionHistory activity={activity} />;
+    }
     return activity.kind === "checkpoint_skipped_files_warning" ? (
       <CheckpointSkippedFilesWarning summary={activity.summary} />
     ) : (
@@ -536,28 +645,66 @@ export function VirtualTimeline({
     );
   };
 
-  /** One approval card on the same command channel as its thread. */
-  const renderApproval = (approval: Approval) => {
-    // A question needs a typed or picked answer rather than a plain approve,
-    // so it renders its own card.
-    const respond = (decision: ApprovalDecision) =>
-      void onCommand?.({
-        method: "approval_respond",
-        thread_id: approval.thread_id,
-        approval_id: approval.approval_id,
-        decision,
-      });
-    return approval.kind === "user_input_question" ? (
-      <QuestionnaireCard approval={approval} onRespond={respond} />
-    ) : (
-      <ApprovalCard
-        approval={approval}
-        onRespond={(outcome) =>
-          respond({ outcome, modified_input: null, answer: null })
+  /**
+   * Sends one approval decision on the thread's command channel. A rejected
+   * answer keeps the request actionable and is reported on its own card, so a
+   * failed send can never read as a resolution.
+   */
+  const respondToApproval = (
+    approval: Approval,
+    decision: ApprovalDecision,
+  ) => {
+    void (async () => {
+      try {
+        const result = await onCommand?.({
+          method: "approval_respond",
+          thread_id: approval.thread_id,
+          approval_id: approval.approval_id,
+          decision,
+        });
+        const message = approvalFailureMessage(result);
+        if (message !== null) {
+          setApprovalErrors((current) => ({
+            ...current,
+            [approval.approval_id]: message,
+          }));
+          return;
         }
-      />
-    );
+        setApprovalErrors((current) => {
+          if (!(approval.approval_id in current)) {
+            return current;
+          }
+          const next = { ...current };
+          delete next[approval.approval_id];
+          return next;
+        });
+      } catch (error) {
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : "The decision could not be sent.";
+        setApprovalErrors((current) => ({
+          ...current,
+          [approval.approval_id]: message,
+        }));
+      }
+    })();
   };
+
+  /** One tool approval card on the same command channel as its thread. */
+  const renderApproval = (approval: Approval) => (
+    <ApprovalCard
+      approval={approval}
+      error={approvalErrors[approval.approval_id] ?? null}
+      onRespond={(outcome) =>
+        respondToApproval(approval, {
+          outcome,
+          modified_input: null,
+          answer: null,
+        })
+      }
+    />
+  );
 
   const renderTurn = (row: TurnRow) => {
     const turn = row.turn;

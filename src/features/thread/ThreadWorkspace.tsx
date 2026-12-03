@@ -6,6 +6,7 @@ import {
 import type {
   Activity,
   Approval,
+  ApprovalDecision,
   AttachmentInfo,
   HostDescriptor,
   Project,
@@ -18,7 +19,9 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { Folder, PanelRight, Pencil } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { approvalFailureMessage } from "@/components/agentic/approval-card";
+import { PendingQuestionPanel } from "@/components/agentic/pending-question-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -242,14 +245,99 @@ export function ThreadWorkspace({
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
   /** In-progress inline title edit; `null` keeps the title as a heading. */
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
+  /**
+   * Resolutions already seen for this thread. A later snapshot that carries
+   * only pending approvals must not erase an outcome the reader already saw.
+   */
+  const [resolvedApprovals, setResolvedApprovals] = useState<Approval[]>([]);
+  /** Host error reported for a question answer that was rejected. */
+  const [questionErrors, setQuestionErrors] = useState<Record<string, string>>(
+    {},
+  );
 
   const threadId = thread?.thread_id ?? null;
   // The workspace stays mounted across a host's thread switch, so the inline
-  // title edit and the in-flight stop reset with the selected thread.
+  // title edit, the in-flight stop and the resolution history reset with the
+  // selected thread.
   useEffect(() => {
     setStoppingTurnId(null);
     setTitleDraft(null);
+    setResolvedApprovals([]);
+    setQuestionErrors({});
   }, [threadId]);
+
+  useEffect(() => {
+    const resolutions = approvals.filter(
+      (approval) => approval.status !== "pending",
+    );
+    if (resolutions.length === 0) {
+      return;
+    }
+    setResolvedApprovals((current) => {
+      const byId = new Map(
+        current.map((approval) => [approval.approval_id, approval] as const),
+      );
+      for (const approval of resolutions) {
+        byId.set(approval.approval_id, approval);
+      }
+      return [...byId.values()];
+    });
+  }, [approvals]);
+
+  const timelineApprovals = useMemo(() => {
+    const liveIds = new Set(approvals.map((approval) => approval.approval_id));
+    const cached = resolvedApprovals.filter(
+      (approval) => !liveIds.has(approval.approval_id),
+    );
+    return cached.length > 0 ? [...approvals, ...cached] : approvals;
+  }, [approvals, resolvedApprovals]);
+
+  /** Pending questions answer from the panel above the composer only. */
+  const pendingQuestions = approvals.filter(
+    (approval) =>
+      approval.kind === "user_input_question" && approval.status === "pending",
+  );
+
+  /**
+   * Sends one answer on the thread's command channel. A rejected answer stays
+   * on the panel with the host's message instead of clearing the question.
+   */
+  const respondToQuestion = (
+    approval: Approval,
+    decision: ApprovalDecision,
+  ) => {
+    void (async () => {
+      try {
+        const result = await onCommand?.({
+          method: "approval_respond",
+          thread_id: approval.thread_id,
+          approval_id: approval.approval_id,
+          decision,
+        });
+        const message = approvalFailureMessage(result);
+        setQuestionErrors((current) => {
+          if (message === null) {
+            if (!(approval.approval_id in current)) {
+              return current;
+            }
+            const next = { ...current };
+            delete next[approval.approval_id];
+            return next;
+          }
+          return { ...current, [approval.approval_id]: message };
+        });
+      } catch (error) {
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : "The answer could not be sent.";
+        setQuestionErrors((current) => ({
+          ...current,
+          [approval.approval_id]: message,
+        }));
+      }
+    })();
+  };
 
   // The hidden "No Project" space may hold no thread yet, but its composer
   // project control must stay reachable so the operator can pick a project or
@@ -566,7 +654,7 @@ export function ThreadWorkspace({
         ) : (
           <VirtualTimeline
             turns={turns}
-            approvals={approvals}
+            approvals={timelineApprovals}
             hot={hot}
             onCommand={onCommand}
             onGetBlob={onGetBlob}
@@ -595,6 +683,14 @@ export function ThreadWorkspace({
             onCancel={cancelCommand}
           />
         ) : null}
+        {pendingQuestions.map((approval) => (
+          <PendingQuestionPanel
+            key={approval.approval_id}
+            approval={approval}
+            error={questionErrors[approval.approval_id] ?? null}
+            onRespond={(decision) => respondToQuestion(approval, decision)}
+          />
+        ))}
         {/* A queue only exists behind a running turn or a held queue; once the
             thread is idle and unheld the host dispatches queued rows at once. */}
         {queuedTurns.length > 0 && (thread.queue_held || running) ? (

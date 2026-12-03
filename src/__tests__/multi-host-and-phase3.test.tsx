@@ -2483,16 +2483,51 @@ const QUESTION_A = {
 };
 const QUESTION_B = { prompt: "Explain rationale" };
 
-function cardFor(text: string): HTMLElement {
+/** Placeholder of the thread composer input, used to locate its position. */
+const COMPOSER_PLACEHOLDER = "Ask anything, @ to mention, / for actions";
+
+/**
+ * The pending-question surface above the composer. It is located from the
+ * question text, which must not live inside the timeline scroll container, and
+ * must carry its own submit control. A question still rendered inline has no
+ * panel outside the timeline, so the lookup throws with that observation.
+ */
+function pendingQuestionPanel(text: string): HTMLElement {
   const label = screen.getByText(text);
+  const timeline = screen.getByTestId("virtual-timeline-scroll");
   let node: HTMLElement | null = label as HTMLElement;
   while (node && node !== document.body) {
-    if (node.querySelector("input, textarea, button, select")) {
-      return node;
+    if (node.contains(timeline)) {
+      break;
+    }
+    if (!timeline.contains(node)) {
+      const submits = within(node)
+        .queryAllByRole("button")
+        .some((candidate) =>
+          /^(send|submit|answer|respond|confirm)$/i.test(
+            candidate.textContent?.trim() ?? "",
+          ),
+        );
+      if (submits) {
+        return node;
+      }
     }
     node = node.parentElement;
   }
-  return label as HTMLElement;
+  throw new Error(
+    `pending question "${text}" has no panel outside the timeline`,
+  );
+}
+
+/** A pending question panel that sits above, and outside, the composer. */
+function panelAboveComposer(text: string): HTMLElement {
+  const panel = pendingQuestionPanel(text);
+  const composer = screen.getByPlaceholderText(COMPOSER_PLACEHOLDER);
+  expect(panel.contains(composer)).toBe(false);
+  expect(
+    panel.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  return panel;
 }
 
 function submitButton(card: HTMLElement): HTMLElement {
@@ -2802,17 +2837,31 @@ describe("complete approval inbox and questionnaire answering", () => {
   it("ac013_timeline_questionnaire_blocks_blank_answers_and_submits_object_options", async () => {
     const submit = vi.fn(async () => undefined);
     render(
-      <VirtualTimeline
+      <ThreadWorkspace
+        thread={phase3Thread({ thread_id: "thread-approval-question-a" })}
         turns={[]}
+        queuedTurns={[]}
         approvals={[
           questionApproval("approval-question-a", QUESTION_A),
           questionApproval("approval-question-b", QUESTION_B),
         ]}
+        followUpBehavior="steer"
+        onFollowUpChange={vi.fn()}
+        onComposerSubmit={vi.fn()}
         onCommand={submit}
+        onGetBlob={vi.fn(async () => new Blob())}
+        reviewOpen={false}
+        onToggleReview={vi.fn()}
       />,
     );
 
-    const card = cardFor("Pick target");
+    // The pending question belongs to the sticky panel above the composer, not
+    // to the inline timeline, and it must appear exactly once.
+    const timeline = screen.getByTestId("virtual-timeline-scroll");
+    expect(timeline).not.toHaveTextContent("Pick target");
+    expect(screen.getAllByText("Pick target")).toHaveLength(1);
+    const card = panelAboveComposer("Pick target");
+    expect(timeline.contains(card)).toBe(false);
     expect(card.textContent).toContain("Production");
     expect(card.textContent).toContain("QA");
     expect(card.textContent).toContain("staging");
@@ -2845,13 +2894,26 @@ describe("complete approval inbox and questionnaire answering", () => {
   it("ac013_timeline_and_inbox_submit_trimmed_free_text", async () => {
     const submit = vi.fn(async () => undefined);
     const timeline = render(
-      <VirtualTimeline
+      <ThreadWorkspace
+        thread={phase3Thread({ thread_id: "thread-approval-question-b" })}
         turns={[]}
+        queuedTurns={[]}
         approvals={[questionApproval("approval-question-b", QUESTION_B)]}
+        followUpBehavior="steer"
+        onFollowUpChange={vi.fn()}
+        onComposerSubmit={vi.fn()}
         onCommand={submit}
+        onGetBlob={vi.fn(async () => new Blob())}
+        reviewOpen={false}
+        onToggleReview={vi.fn()}
       />,
     );
-    const card = cardFor("Explain rationale");
+    // The pending question lives only in the sticky panel above the composer.
+    expect(screen.getByTestId("virtual-timeline-scroll")).not.toHaveTextContent(
+      "Explain rationale",
+    );
+    expect(screen.getAllByText("Explain rationale")).toHaveLength(1);
+    const card = panelAboveComposer("Explain rationale");
     fireEvent.change(within(card).getByRole("textbox"), {
       target: { value: "  because it is safe  " },
     });
