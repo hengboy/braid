@@ -19,6 +19,10 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
+import {
+  ARCHIVED_INITIAL_COUNT,
+  ARCHIVED_PAGE_SIZE,
+} from "../features/thread/thread-sections";
 
 const platformHarness = vi.hoisted(() => ({ mode: "web" as "tauri" | "web" }));
 
@@ -330,14 +334,19 @@ function listScroller(): HTMLElement {
   return screen.getByTestId("thread-list-scroll");
 }
 
+function archivedRegion(): HTMLElement {
+  return screen.getByRole("region", { name: "Archived" });
+}
+
+function card(id: string): HTMLElement {
+  return document.querySelector(
+    `[data-thread-card][data-thread-id="${id}"]`,
+  ) as HTMLElement;
+}
+
 async function openFilter(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "Project filter" }));
   return screen.findByRole("dialog", { name: "Project filter" });
-}
-
-async function openViewMenu(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByRole("button", { name: "View options" }));
-  return screen.findByRole("menu", { name: "View options" });
 }
 
 function visibleThreadTitles(root: HTMLElement): string[] {
@@ -365,7 +374,12 @@ async function lastSearchCall(client: FakeClient): Promise<unknown[]> {
   return client.http.searchThreads.mock.calls.at(-1) ?? [];
 }
 
-describe("Step 7 sidebar inbox search, filter and toolbar", () => {
+/**
+ * The project-grouped contract uses `data-folder-header` buttons named by the
+ * project, `data-inbox-section` regions for Snoozed/Archived, and rows carrying
+ * `[data-thread-card][data-thread-id]`. Archived sits outside the scroll area.
+ */
+describe("project-grouped sidebar search and filter", () => {
   beforeEach(() => {
     localStorage.clear();
     platformHarness.mode = "web";
@@ -384,6 +398,11 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
 
     renderApp(client);
     const root = await sidebar();
+    await waitFor(() =>
+      expect(
+        within(root).getByRole("button", { name: /^Alpha$/ }),
+      ).toBeInTheDocument(),
+    );
     const input = searchbox();
     fireEvent.change(input, { target: { value: "q" } });
     fireEvent.change(input, { target: { value: "qu" } });
@@ -400,7 +419,8 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
         within(list).getByText("No matching threads."),
       ).toBeInTheDocument();
     });
-    expect(within(root).queryByText("Alpha thread")).toBeNull();
+    expect(within(listScroller()).queryByText("Alpha thread")).toBeNull();
+    expect(archivedRegion()).toBeInTheDocument();
   });
 
   it("ignores whitespace-only queries without requesting or replacing the list", async () => {
@@ -410,12 +430,13 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     projectsByThread.set("proj-a", ["thread-a"]);
 
     renderApp(client);
-    const root = await sidebar();
+    const list = listScroller();
+    await within(list).findByRole("button", { name: /^Alpha$/ });
     fireEvent.change(searchbox(), { target: { value: "   " } });
     await new Promise((resolve) => setTimeout(resolve, 400));
 
     expect(client.http.searchThreads).not.toHaveBeenCalled();
-    expect(within(root).getByText("Alpha thread")).toBeInTheDocument();
+    expect(within(list).getByText("Alpha thread")).toBeInTheDocument();
     expect(
       screen.queryByRole("listbox", { name: "Search results" }),
     ).toBeNull();
@@ -476,7 +497,7 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       expect(rows[0]).toHaveAttribute("aria-selected", "true"),
     );
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(within(await sidebar()).getByText("First hit")).toBeInTheDocument();
+    expect(within(listScroller()).getByText("First hit")).toBeInTheDocument();
 
     fireEvent.keyDown(input, { key: "Escape" });
     await waitFor(() =>
@@ -545,9 +566,9 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     delete (client.http as Partial<typeof client.http>).searchThreads;
 
     renderApp(client);
-    const root = await sidebar();
+    const list = listScroller();
     await waitFor(() =>
-      expect(within(root).getByText("Quasar beta thread")).toBeInTheDocument(),
+      expect(within(list).getByText("Quasar beta thread")).toBeInTheDocument(),
     );
     fireEvent.change(searchbox(), { target: { value: "quasar" } });
     const rows = await searchRows();
@@ -564,7 +585,8 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     client.http.searchThreads.mockRejectedValue(new Error("404"));
 
     renderApp(client);
-    const root = await sidebar();
+    const list = listScroller();
+    await within(list).findByRole("button", { name: /^Alpha$/ });
     fireEvent.change(searchbox(), { target: { value: "boom" } });
     await waitFor(() => expect(client.http.searchThreads).toHaveBeenCalled());
     await waitFor(() =>
@@ -573,7 +595,7 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       ).toBeNull(),
     );
     expect(searchbox()).toBeEnabled();
-    expect(within(root).getByText("Alpha thread")).toBeInTheDocument();
+    expect(within(list).getByText("Alpha thread")).toBeInTheDocument();
   });
 
   it("opens an archived search result's stored turns without unarchiving it", async () => {
@@ -598,7 +620,11 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     await sidebar();
     fireEvent.change(searchbox(), { target: { value: "quasar" } });
     const rows = await searchRows();
-    await user.click(rows[0]!);
+    const firstRow = rows[0];
+    expect(firstRow).toBeTruthy();
+    if (firstRow) {
+      await user.click(firstRow);
+    }
 
     expect(
       await screen.findByText("Persisted archived answer"),
@@ -606,7 +632,7 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     expect(dispatched(client, "thread_unarchive")).toEqual([]);
   });
 
-  it("filters inbox and folder views by one or several projects", async () => {
+  it("filters project groups by one or several projects", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -620,10 +646,26 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     projectsByThread.set("proj-c", ["thread-c"]);
 
     renderApp(client);
-    const root = await sidebar();
-    expect(visibleThreadTitles(root)).toEqual(
+    const list = listScroller();
+    await waitFor(() => {
+      expect(
+        within(list).getByRole("button", { name: /^Alpha$/ }),
+      ).toBeInTheDocument();
+      expect(
+        within(list).getByRole("button", { name: /^Beta$/ }),
+      ).toBeInTheDocument();
+      expect(
+        within(list).getByRole("button", { name: /^Gamma$/ }),
+      ).toBeInTheDocument();
+    });
+    expect(visibleThreadTitles(list)).toEqual(
       expect.arrayContaining(["Alpha thread", "Beta thread", "Gamma thread"]),
     );
+    // No legacy arrangement controls remain.
+    expect(screen.queryByRole("button", { name: "View options" })).toBeNull();
+    expect(screen.queryByRole("menuitemradio", { name: "Folders" })).toBeNull();
+    expect(screen.queryByText("Working shelf")).toBeNull();
+
     const filter = await openFilter(user);
     expect(
       within(filter).getByRole("searchbox", { name: "Search projects" }),
@@ -643,20 +685,16 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       within(filter).getByRole("option", { name: "Gamma" }),
     ).toHaveAttribute("aria-selected", "true");
     await waitFor(() => {
-      expect(within(root).queryByText("Beta thread")).toBeNull();
-      expect(within(root).getByText("Alpha thread")).toBeInTheDocument();
-      expect(within(root).getByText("Gamma thread")).toBeInTheDocument();
+      expect(within(list).queryByText("Beta thread")).toBeNull();
+      expect(within(list).getByText("Alpha thread")).toBeInTheDocument();
+      expect(within(list).getByText("Gamma thread")).toBeInTheDocument();
+      expect(within(list).queryByRole("button", { name: /^Beta$/ })).toBeNull();
     });
-
-    const menu = await openViewMenu(user);
-    await user.click(
-      within(menu).getByRole("menuitemradio", { name: "Folders" }),
-    );
-    expect(within(root).queryByText("Beta thread")).toBeNull();
-    expect(within(root).getByText("Alpha thread")).toBeInTheDocument();
+    // Archived stays fixed while filtering.
+    expect(archivedRegion()).toBeInTheDocument();
   });
 
-  it("narrows Archived to the filtered projects and restores it when cleared", async () => {
+  it("narrows the live Archived projection to filtered projects and restores it", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -711,16 +749,16 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     client.http.listArchivedThreads.mockResolvedValue(archived);
 
     renderApp(client);
-    const root = await sidebar();
-    const activeSection = await screen.findByRole("region", { name: "Active" });
-    await waitFor(() =>
-      expect(within(activeSection).getAllByRole("article")).toHaveLength(3),
-    );
-    expect(
-      within(screen.getByRole("region", { name: "Archived" })).getAllByRole(
-        "article",
-      ),
-    ).toHaveLength(3);
+    const list = listScroller();
+    await within(list).findByRole("button", { name: /^Alpha$/ });
+    await waitFor(() => {
+      expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(3);
+    });
+    const archivedRows = () =>
+      [...archivedRegion().querySelectorAll("[data-thread-card]")].map((row) =>
+        row.getAttribute("data-thread-id"),
+      );
+    await waitFor(() => expect(archivedRows()).toHaveLength(3));
 
     let filter = await openFilter(user);
     await user.click(within(filter).getByRole("option", { name: "Alpha" }));
@@ -734,46 +772,38 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       ).toBeNull(),
     );
 
-    await waitFor(() =>
-      expect(within(activeSection).getAllByRole("article")).toHaveLength(2),
-    );
-    expect(within(activeSection).getByText("Alpha active")).toBeInTheDocument();
-    expect(within(activeSection).getByText("Gamma active")).toBeInTheDocument();
-    expect(within(activeSection).queryByText("Beta active")).toBeNull();
+    await waitFor(() => {
+      expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(2);
+    });
+    expect(within(list).getByText("Alpha active")).toBeInTheDocument();
+    expect(within(list).getByText("Gamma active")).toBeInTheDocument();
+    expect(within(list).queryByText("Beta active")).toBeNull();
 
-    const filteredArchived = screen.getByRole("region", { name: "Archived" });
-    const filteredArchivedIds = [
-      ...filteredArchived.querySelectorAll("[data-thread-card]"),
-    ].map((row) => row.getAttribute("data-thread-id"));
-    expect(filteredArchivedIds).toEqual(
-      expect.arrayContaining(["archived-a", "archived-c"]),
+    await waitFor(() =>
+      expect(archivedRows()).toEqual(
+        expect.arrayContaining(["archived-a", "archived-c"]),
+      ),
     );
-    expect(filteredArchivedIds).not.toContain("archived-b");
-    const filteredArchivedRow = filteredArchived.querySelector(
+    expect(archivedRows()).not.toContain("archived-b");
+    const filteredArchivedRow = archivedRegion().querySelector(
       '[data-thread-id="archived-a"]',
     );
     expect(filteredArchivedRow?.textContent ?? "").toContain("Alpha archived");
     expect(filteredArchivedRow?.textContent ?? "").not.toContain(
       "Archived thread",
     );
-    expect(within(root).queryByText("Beta archived")).toBeNull();
 
     filter = await openFilter(user);
     await user.click(
       within(filter).getByRole("option", { name: "All projects" }),
     );
     await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(3);
+    });
+    expect(within(list).getByText("Beta active")).toBeInTheDocument();
     await waitFor(() =>
-      expect(within(activeSection).getAllByRole("article")).toHaveLength(3),
-    );
-    expect(within(activeSection).getByText("Beta active")).toBeInTheDocument();
-    const restoredArchived = screen.getByRole("region", { name: "Archived" });
-    await waitFor(() =>
-      expect(
-        [...restoredArchived.querySelectorAll("[data-thread-card]")].map(
-          (row) => row.getAttribute("data-thread-id"),
-        ),
-      ).toEqual(expect.arrayContaining(["archived-b"])),
+      expect(archivedRows()).toEqual(expect.arrayContaining(["archived-b"])),
     );
   });
 
@@ -813,13 +843,10 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     client.http.listArchivedThreads.mockResolvedValue(archived);
 
     renderApp(client);
-    await sidebar();
-    const archivedRegion = await screen.findByRole("region", {
-      name: "Archived",
-    });
+    const region = archivedRegion();
     await waitFor(() =>
       expect(
-        archivedRegion.querySelector('[data-thread-id="archived-a"]'),
+        region.querySelector('[data-thread-id="archived-a"]'),
       ).not.toBeNull(),
     );
 
@@ -832,24 +859,21 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       ).toBeNull(),
     );
     expect(
-      archivedRegion.querySelector('[data-thread-id="archived-a"]')
-        ?.textContent ?? "",
+      region.querySelector('[data-thread-id="archived-a"]')?.textContent ?? "",
     ).toContain("Alpha archived");
-    expect(
-      archivedRegion.querySelector('[data-thread-id="archived-b"]'),
-    ).toBeNull();
+    expect(region.querySelector('[data-thread-id="archived-b"]')).toBeNull();
 
     archiveViaEvent(client, live);
 
     await waitFor(() => {
-      const row = archivedRegion.querySelector('[data-thread-id="live-alpha"]');
+      const row = region.querySelector('[data-thread-id="live-alpha"]');
       expect(row).not.toBeNull();
       expect(row?.textContent ?? "").toContain("Live alpha work");
     });
     expect(client.http.listArchivedThreads).toHaveBeenCalledTimes(1);
   });
 
-  it("offers No Project only while that space has active threads", async () => {
+  it("offers No Project only while that space owns a listed thread", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -859,20 +883,20 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     projectsByThread.set(NO_PROJECT_ID, ["scratch-thread"]);
 
     renderApp(client);
-    const root = await sidebar();
+    const list = listScroller();
     await waitFor(() =>
-      expect(within(root).getByText("Scratch thread")).toBeInTheDocument(),
+      expect(within(list).getByText("Scratch thread")).toBeInTheDocument(),
     );
     let filter = await openFilter(user);
     expect(
       within(filter).getByRole("option", { name: "No Project" }),
     ).toBeInTheDocument();
     await user.click(within(filter).getByRole("option", { name: "Alpha" }));
-    expect(within(root).queryByText("Scratch thread")).toBeNull();
+    expect(within(list).queryByText("Scratch thread")).toBeNull();
     await user.click(
       within(filter).getByRole("option", { name: "No Project" }),
     );
-    expect(within(root).getByText("Scratch thread")).toBeInTheDocument();
+    expect(within(list).getByText("Scratch thread")).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
     filter = await openFilter(user);
@@ -890,16 +914,13 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
       }),
     );
     projectsByThread.set(NO_PROJECT_ID, []);
-    // The committed archive moves the row into the live Archived projection, so
-    // it leaves the Active list instead of disappearing from the sidebar.
-    const activeRegion = screen.getByRole("region", { name: "Active" });
+    // The committed archive moves the row into the fixed Archived section, so
+    // it leaves the project area rather than disappearing from the sidebar.
     await waitFor(() =>
-      expect(within(activeRegion).queryByText("Scratch thread")).toBeNull(),
+      expect(within(list).queryByText("Scratch thread")).toBeNull(),
     );
     expect(
-      within(screen.getByRole("region", { name: "Archived" })).getByText(
-        "Scratch thread",
-      ),
+      within(archivedRegion()).getByText("Scratch thread"),
     ).toBeInTheDocument();
     filter = await openFilter(user);
     expect(
@@ -984,43 +1005,48 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     );
   });
 
-  it("persists the view and Working shelf choices and restores them on a fresh render", async () => {
-    const user = userEvent.setup();
-    const { client } = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-
-    const mounted = renderApp(client);
-    await sidebar();
-    let menu = await openViewMenu(user);
-    await user.click(
-      within(menu).getByRole("menuitemradio", { name: "Folders" }),
-    );
-    menu = await openViewMenu(user);
-    await user.click(
-      within(menu).getByRole("menuitemcheckbox", { name: "Working shelf" }),
-    );
-
-    expect(
-      JSON.parse(localStorage.getItem("braid.preferences") ?? "{}"),
-    ).toEqual(
-      expect.objectContaining({
-        sidebar: { mode: "folders", workingShelf: false },
+  it("ignores a stored sidebar preference and drops it on the next write", async () => {
+    localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({
+        sidebar: { mode: "inbox", workingShelf: false },
+        drawer: { open: true, tab: "diff" },
+        followUpBehavior: "queue",
       }),
     );
-    mounted.unmount();
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    projectsByThread.set("proj-a", ["thread-a"]);
+
     renderApp(client);
-    await sidebar();
-    menu = await openViewMenu(user);
-    expect(
-      within(menu).getByRole("menuitemradio", { name: "Folders" }),
-    ).toHaveAttribute("aria-checked", "true");
-    expect(
-      within(menu).getByRole("menuitemcheckbox", { name: "Working shelf" }),
-    ).toHaveAttribute("aria-checked", "false");
+    const list = listScroller();
+    await within(list).findByRole("button", { name: /^Alpha$/ });
+    expect(within(list).getByText("Alpha thread")).toBeInTheDocument();
+    // The stored view mode never restores the flat inbox or its controls.
+    expect(screen.queryByRole("button", { name: "View options" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: /inbox/i })).toBeNull();
+    expect(screen.queryByRole("radio", { name: /folders/i })).toBeNull();
+
+    // A later preference write drops the obsolete sidebar key but keeps the
+    // other groups and never stores credentials.
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: "Hide sidebar" }));
+    await waitFor(() => {
+      const stored = JSON.parse(
+        localStorage.getItem("braid.preferences") ?? "{}",
+      );
+      expect(stored).not.toHaveProperty("sidebar");
+      expect(stored.followUpBehavior).toBe("queue");
+      expect(stored.drawer).toMatchObject({ open: true, tab: "diff" });
+    });
+    expect(localStorage.getItem("braid.preferences") ?? "").not.toMatch(
+      /token|secret/i,
+    );
   });
 
-  it("keeps search, filter and view controls fixed outside the scrolling thread list", async () => {
+  it("keeps the search and filter controls fixed outside the scrolling thread list", async () => {
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -1038,14 +1064,13 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     expect(
       within(fixed).getByRole("button", { name: "Project filter" }),
     ).toBeInTheDocument();
-    expect(
-      within(fixed).getByRole("button", { name: "View options" }),
-    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "View options" })).toBeNull();
     expect(scroller.querySelector("[data-thread-card]")).not.toBeNull();
     expect(fixed.contains(scroller)).toBe(false);
+    expect(scroller.contains(archivedRegion())).toBe(false);
   });
 
-  it("loads every project's active threads and searches that full set", async () => {
+  it("loads every project's threads and searches that full set", async () => {
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -1061,9 +1086,9 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
     });
 
     renderApp(client);
-    const root = await sidebar();
+    const list = listScroller();
     await waitFor(() => {
-      expect(visibleThreadTitles(root)).toEqual(
+      expect(visibleThreadTitles(list)).toEqual(
         expect.arrayContaining(["Alpha thread", "Beta thread", "Gamma thread"]),
       );
     });
@@ -1078,14 +1103,8 @@ describe("Step 7 sidebar inbox search, filter and toolbar", () => {
   });
 });
 
-/**
- * Step 8 observable contracts. The section containers use role `region` with
- * labels Pinned/Active/Working/Snoozed/Archived and `data-inbox-section`;
- * folder headers are buttons named `<project> folder` with `data-folder-header`
- * and `data-status-dot`; rows keep `[data-thread-card][data-thread-id]` and add
- * `data-status-dot`, `data-archived`, `data-snoozed` and `data-selected`.
- */
-describe("Step 8 inbox sections, row interactions and snooze", () => {
+/** Newly grouped sidebar contract plus preserved row/section interactions. */
+describe("project groups, sections and row interactions", () => {
   const BASE = 1_000_000;
 
   beforeEach(() => {
@@ -1173,13 +1192,7 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     return screen.getByRole("region", { name });
   }
 
-  function card(id: string): HTMLElement {
-    return document.querySelector(
-      `[data-thread-card][data-thread-id="${id}"]`,
-    ) as HTMLElement;
-  }
-
-  function inSection(name: string, id: string): boolean {
+  function inRegion(name: string, id: string): boolean {
     return section(name).contains(card(id));
   }
 
@@ -1189,15 +1202,49 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     return screen.findByRole("dialog", { name: "Snooze thread" });
   }
 
-  it("renders named sections with counts and dots, and Archived reveals 10 then 25", async () => {
+  function transferred(ids: string[]): DataTransfer {
+    return {
+      setData: vi.fn(),
+      getData: vi.fn((type: string) =>
+        type === "application/x-braid-threads" ? JSON.stringify(ids) : "",
+      ),
+      clearData: vi.fn(),
+      effectAllowed: "move",
+      dropEffect: "move",
+      types: ["application/x-braid-threads"],
+      files: [],
+      items: [],
+    } as unknown as DataTransfer;
+  }
+
+  it("renders project groups in display order with No Project last and one disclosure chevron", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
-    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    const rows = [
-      arranged({ thread_id: "pinned", pinned_at: BASE }),
-      arranged({ thread_id: "active" }),
-      arranged({ thread_id: "working", status: "auth_required" }),
-      arranged({ thread_id: "snoozed", snoozed_until: BASE + 60_000 }),
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    seedRows(client, [
+      arranged({
+        thread_id: "a1",
+        project_id: "proj-a",
+        status: "working",
+        updated_at: BASE + 200,
+      }),
+      arranged({
+        thread_id: "a2",
+        project_id: "proj-a",
+        status: "auth_required",
+        updated_at: BASE + 100,
+      }),
+      arranged({ thread_id: "b1", project_id: "proj-b" }),
+      arranged({ thread_id: "s1", project_id: NO_PROJECT_ID }),
+      arranged({
+        thread_id: "sz",
+        project_id: "proj-a",
+        snoozed_until: BASE + 60_000,
+      }),
       ...Array.from({ length: 40 }, (_, index) =>
         arranged({
           thread_id: `archived-${index}`,
@@ -1205,37 +1252,148 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
           updated_at: index,
         }),
       ),
-    ];
-    seedRows(client, rows);
+    ]);
     renderApp(client);
-    await sidebar();
+    const list = listScroller();
+    // Wait for every header before the synchronous order assertions: a partial
+    // render can otherwise resolve the query with only the last group present.
+    await waitFor(() => {
+      expect(
+        within(list).getByRole("button", { name: /^Alpha$/ }),
+      ).toBeInTheDocument();
+      expect(
+        within(list).getByRole("button", { name: /^Beta$/ }),
+      ).toBeInTheDocument();
+      expect(
+        within(list).getByRole("button", { name: /^No Project$/ }),
+      ).toBeInTheDocument();
+    });
+    const headers = within(list).getAllByRole("button", {
+      name: /^(Alpha|Beta|No Project)$/,
+    });
 
-    expect(section("Pinned")).toHaveAttribute("data-inbox-section", "pinned");
-    expect(inSection("Pinned", "pinned")).toBe(true);
-    expect(inSection("Active", "active")).toBe(true);
-    expect(inSection("Working", "working")).toBe(true);
-    expect(inSection("Snoozed", "snoozed")).toBe(true);
-    expect(within(section("Working")).getByText(/1/)).toBeInTheDocument();
-    expect(within(section("Archived")).getAllByRole("article")).toHaveLength(
-      10,
+    // No Project is last and owned by a listed row; every group keeps its count
+    // and highest-priority dot.
+    expect(headers.map((header) => header.getAttribute("aria-label"))).toEqual([
+      "Alpha",
+      "Beta",
+      "No Project",
+    ]);
+    expect(headers.at(-1)).toHaveAttribute("aria-label", "No Project");
+    const alpha = within(list).getByRole("button", { name: /^Alpha$/ });
+    expect(alpha).toHaveAttribute("data-status-dot", "danger");
+    expect(alpha).toHaveTextContent("2");
+    expect(alpha.querySelectorAll("svg")).toHaveLength(0);
+    expect(
+      within(list).getByRole("button", { name: /^Beta$/ }),
+    ).toHaveAttribute("data-status-dot", "none");
+    expect(
+      [
+        ...(alpha.parentElement?.querySelectorAll("[data-thread-card]") ?? []),
+      ].map((row) => row.getAttribute("data-thread-id")),
+    ).toEqual(["a1", "a2"]);
+
+    // Old arrangement headings and controls are gone.
+    for (const old of ["Pinned", "Active", "Working"]) {
+      expect(screen.queryByRole("region", { name: old })).toBeNull();
+    }
+    expect(screen.queryByRole("button", { name: "View options" })).toBeNull();
+    expect(screen.queryByText("Working shelf")).toBeNull();
+
+    // Snoozed is one global section inside the scroll area, with no header
+    // control or icon; its row is not in a project group.
+    expect(inRegion("Snoozed", "sz")).toBe(true);
+    expect(
+      alpha.parentElement?.querySelector('[data-thread-id="sz"]'),
+    ).toBeNull();
+    const snoozedTitle = section("Snoozed").querySelector(
+      "[data-section-title]",
     );
     expect(
-      within(section("Archived")).getByRole("button", { name: "Archived" }),
-    ).toHaveTextContent(/40/);
-    expect(card("working")).toHaveAttribute("data-status-dot", "danger");
+      snoozedTitle?.parentElement?.querySelectorAll("button"),
+    ).toHaveLength(0);
+    expect(snoozedTitle?.parentElement?.querySelectorAll("svg")).toHaveLength(
+      0,
+    );
 
+    // Archived is fixed outside the scroll area, with the disclosure chevron.
+    expect(scrollerContains("Archived")).toBe(false);
+    expect(
+      within(archivedRegion()).getByRole("button", { name: /^Archived\b/ }),
+    ).toHaveTextContent(/40/);
+    expect(
+      list.querySelectorAll(".lucide-chevron-down, .lucide-chevron-right"),
+    ).toHaveLength(0);
+    expect(
+      archivedRegion().querySelectorAll(
+        ".lucide-chevron-down, .lucide-chevron-right",
+      ),
+    ).toHaveLength(1);
+
+    expect(
+      await within(archivedRegion()).findAllByRole("article"),
+    ).toHaveLength(ARCHIVED_INITIAL_COUNT);
     await userEvent
       .setup()
       .click(
-        within(section("Archived")).getByRole("button", { name: "Show more" }),
+        within(archivedRegion()).getByRole("button", { name: "Show more" }),
       );
-    expect(within(section("Archived")).getAllByRole("article")).toHaveLength(
-      35,
+    expect(within(archivedRegion()).getAllByRole("article")).toHaveLength(
+      ARCHIVED_INITIAL_COUNT + ARCHIVED_PAGE_SIZE,
+    );
+    expect(card("a2")).toHaveAttribute("data-status-dot", "danger");
+
+    function scrollerContains(label: string): boolean {
+      return Boolean(
+        listScroller().querySelector(
+          `[data-inbox-section="${label.toLowerCase()}"]`,
+        ),
+      );
+    }
+  });
+
+  it("preserves the revealed Archived count across a collapse and expand cycle", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    const archived = Array.from({ length: 40 }, (_, index) =>
+      arranged({
+        thread_id: `archived-${index}`,
+        title: `Row ${index}`,
+        archived_at: BASE,
+        updated_at: BASE + index,
+      }),
+    );
+    for (const row of archived) {
+      seedThread(client, row);
+    }
+    client.http.listArchivedThreads.mockResolvedValue(archived);
+
+    renderApp(client);
+    const region = archivedRegion();
+    await waitFor(() =>
+      expect(within(region).getAllByRole("article")).toHaveLength(
+        ARCHIVED_INITIAL_COUNT,
+      ),
+    );
+    await user.click(within(region).getByRole("button", { name: "Show more" }));
+    expect(within(region).getAllByRole("article")).toHaveLength(
+      ARCHIVED_INITIAL_COUNT + ARCHIVED_PAGE_SIZE,
+    );
+
+    const header = within(region).getByRole("button", { name: /^Archived\b/ });
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(within(region).queryAllByRole("article")).toHaveLength(0);
+
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "true");
+    expect(within(region).getAllByRole("article")).toHaveLength(
+      ARCHIVED_INITIAL_COUNT + ARCHIVED_PAGE_SIZE,
     );
   });
 
-  it("renders the inbox as one flat newest-first list naming each row's project", async () => {
-    const user = userEvent.setup();
+  it("groups conversation rows newest-first under their project without project chips", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -1251,6 +1409,12 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
             project_id: "proj-a",
             title: "old-one",
             updated_at: BASE - 200,
+          }),
+          arranged({
+            thread_id: "a-new",
+            project_id: "proj-a",
+            title: "new-alpha",
+            updated_at: BASE + 200,
           }),
         ];
       }
@@ -1278,112 +1442,142 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     });
 
     renderApp(client);
-    const active = await screen.findByRole("region", { name: "Active" });
-    await waitFor(() =>
-      expect(within(active).getAllByRole("article")).toHaveLength(3),
-    );
-    expect(
-      within(active)
-        .getAllByRole("article")
-        .map((row) => row.getAttribute("data-thread-id")),
-    ).toEqual(["b-new", "c-mid", "a-old"]);
-    expect(card("b-new")).toHaveTextContent("Beta");
-    expect(card("c-mid")).toHaveTextContent("Gamma");
-    expect(card("a-old")).toHaveTextContent("Alpha");
-    expect(active.querySelectorAll("[data-folder-header]")).toHaveLength(0);
-    expect(
-      within(active).queryByRole("button", { name: / folder$/ }),
-    ).toBeNull();
+    const list = listScroller();
+    const alpha = await within(list).findByRole("button", { name: /^Alpha$/ });
+    await within(list).findByRole("button", { name: /^Beta$/ });
+    await within(list).findByRole("button", { name: /^Gamma$/ });
 
-    await user.click(screen.getByRole("button", { name: "View options" }));
-    await user.click(
-      within(
-        await screen.findByRole("menu", { name: "View options" }),
-      ).getByRole("menuitemradio", { name: "Folders" }),
-    );
+    // Each group holds its own rows in newest-first order; the project name is
+    // only on the header, never a chip on a row.
+    const groupRows = (header: HTMLElement) =>
+      [
+        ...(header.parentElement?.querySelectorAll("[data-thread-card]") ?? []),
+      ].map((row) => row.getAttribute("data-thread-id"));
     expect(
-      screen.getByRole("button", { name: "Alpha folder" }),
-    ).toBeInTheDocument();
+      groupRows(within(list).getByRole("button", { name: /^Beta$/ })),
+    ).toEqual(["b-new"]);
     expect(
-      screen.getByRole("button", { name: "Beta folder" }),
-    ).toBeInTheDocument();
+      groupRows(within(list).getByRole("button", { name: /^Gamma$/ })),
+    ).toEqual(["c-mid"]);
+    expect(groupRows(alpha)).toEqual(["a-new", "a-old"]);
+    for (const id of ["a-new", "a-old", "b-new", "c-mid"]) {
+      expect(card(id).textContent).not.toMatch(/Alpha|Beta|Gamma/);
+    }
+    expect(
+      alpha.parentElement?.parentElement?.querySelector("[data-folder-header]"),
+    ).not.toBeNull();
   });
 
-  it("folder headers report counts and the highest-priority dot with No Project last", async () => {
-    const user = userEvent.setup();
+  it("keeps a project header with an empty state when it owns no listed rows", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
       project("proj-a", "Alpha"),
       project("proj-b", "Beta"),
     ]);
-    client.http.getNoProject.mockResolvedValue({
-      ...project(NO_PROJECT_ID, "No Project"),
-    });
-    seedRows(client, [
-      arranged({
-        thread_id: "a1",
-        project_id: "proj-a",
-        status: "working",
-        updated_at: BASE + 200,
-      }),
-      arranged({
-        thread_id: "a2",
-        project_id: "proj-a",
-        status: "auth_required",
-        updated_at: BASE + 100,
-      }),
-      arranged({ thread_id: "b1", project_id: "proj-b" }),
-      arranged({ thread_id: "s1", project_id: NO_PROJECT_ID }),
-    ]);
+    client.http.listThreads.mockImplementation(async (projectId: string) =>
+      projectId === "proj-a"
+        ? [arranged({ thread_id: "a1", project_id: "proj-a" })]
+        : [],
+    );
     renderApp(client);
-    await sidebar();
-    await user.click(screen.getByRole("button", { name: "View options" }));
-    await user.click(
-      within(
-        await screen.findByRole("menu", { name: "View options" }),
-      ).getByRole("menuitemradio", { name: "Folders" }),
+    const root = await sidebar();
+    await waitFor(() =>
+      expect(
+        within(root).getByRole("button", { name: /^Beta$/ }),
+      ).toBeInTheDocument(),
     );
-
-    const alpha = screen.getByRole("button", { name: "Alpha folder" });
-    expect(alpha).toHaveAttribute("data-status-dot", "danger");
-    expect(alpha).toHaveTextContent("2");
-    await waitFor(() => {
-      const rows = [
-        ...(alpha.parentElement?.querySelectorAll("[data-thread-card]") ?? []),
-      ];
-      expect(rows.map((row) => row.getAttribute("data-thread-id"))).toEqual([
-        "a1",
-        "a2",
-      ]);
-    });
-    expect(screen.getByRole("button", { name: "Beta folder" })).toHaveAttribute(
-      "data-status-dot",
-      "none",
-    );
-    const headers = [...document.querySelectorAll("[data-folder-header]")];
-    expect(headers.at(-1)).toHaveAttribute("aria-label", "No Project folder");
-    expect(screen.queryByRole("region", { name: "Working" })).toBeNull();
+    const beta = within(root).getByRole("button", { name: /^Beta$/ });
+    expect(beta).toHaveAttribute("aria-expanded", "true");
+    expect(beta.parentElement?.textContent).toContain("No conversations yet.");
+    expect(screen.queryByRole("button", { name: /^No Project$/ })).toBeNull();
   });
 
-  it("shows project, status dot and markers without branch, PR or issue badges", async () => {
+  it("renders one empty-state line for a host with no projects", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    renderApp(client);
+    const list = listScroller();
+    await waitFor(() =>
+      expect(within(list).getByText("No projects yet.")).toBeInTheDocument(),
+    );
+    expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(0);
+    expect(archivedRegion()).toBeInTheDocument();
+  });
+
+  it("shows status dot and Snoozed marker but no project or archived badge", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
     seedRows(client, [
-      arranged({ thread_id: "ar", archived_at: BASE }),
-      arranged({ thread_id: "sz", snoozed_until: BASE + 60_000 }),
+      arranged({
+        thread_id: "ar",
+        project_id: "proj-a",
+        archived_at: BASE,
+        status: "working",
+      }),
+      arranged({
+        thread_id: "sz",
+        project_id: "proj-a",
+        snoozed_until: BASE + 60_000,
+      }),
     ]);
     renderApp(client);
-    const root = await sidebar();
     await waitFor(() => expect(card("ar")).not.toBeNull());
 
     expect(card("ar")).toHaveAttribute("data-archived", "true");
-    expect(card("ar")).toHaveTextContent("Archived");
+    expect(card("ar")).toHaveAttribute("data-status-dot", "accent");
+    expect(card("ar").getAttribute("aria-label")).toBe("ar");
+    expect(card("ar").textContent).not.toMatch(/Archived|Alpha/);
     expect(card("sz")).toHaveAttribute("data-snoozed", "true");
     expect(card("sz")).toHaveTextContent("Snoozed");
-    expect(within(root).getAllByText("Alpha").length).toBeGreaterThan(0);
-    expect(root.textContent).not.toMatch(/branch|pull request|issue/i);
+    expect(within(section("Archived")).getByText("ar")).toBeInTheDocument();
+    for (const row of document.querySelectorAll("[data-thread-card]")) {
+      expect(row.textContent ?? "").not.toMatch(/branch|pull request|issue/i);
+    }
+  });
+
+  it("collapses header rows only and makes a collapsed header the next New Thread target", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient().client;
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    client.http.listThreads.mockImplementation(async (projectId: string) =>
+      projectId === "proj-a"
+        ? [arranged({ thread_id: "a1", project_id: "proj-a" })]
+        : [],
+    );
+    renderApp(client);
+    const list = listScroller();
+    const alpha = await within(list).findByRole("button", { name: /^Alpha$/ });
+    const beta = within(list).getByRole("button", { name: /^Beta$/ });
+
+    // Collapse alpha (expanded -> collapsed); active target remains Alpha.
+    await user.click(alpha);
+    expect(alpha).toHaveAttribute("aria-expanded", "false");
+    expect(within(list).queryByText("a1")).toBeNull();
+
+    // Expand it again so we can also test "expanded header click leaves target unchanged":
+    // With alpha expanded and a1 visible in workspace, clicking alpha (expanded) collapses it
+    // but does not change target (target stays Alpha). Then collapse beta.
+    await user.click(alpha);
+    expect(alpha).toHaveAttribute("aria-expanded", "true");
+    await user.click(beta);
+    // Clicking an expanded header collapses it and leaves the active project target unchanged (Alpha).
+    expect(beta).toHaveAttribute("aria-expanded", "false");
+
+    // Clicking a collapsed header selects it as target and expands it.
+    await user.click(beta);
+    expect(beta).toHaveAttribute("aria-expanded", "true");
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({ project_id: "proj-b" }),
+      ]),
+    );
   });
 
   it("opens on click, toggles on Cmd/Ctrl click and extends a Shift range", async () => {
@@ -1391,10 +1585,10 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
     seedRows(client, [
-      arranged({ thread_id: "one" }),
-      arranged({ thread_id: "two" }),
-      arranged({ thread_id: "three" }),
-      arranged({ thread_id: "four" }),
+      arranged({ thread_id: "one", project_id: "proj-a" }),
+      arranged({ thread_id: "two", project_id: "proj-a" }),
+      arranged({ thread_id: "three", project_id: "proj-a" }),
+      arranged({ thread_id: "four", project_id: "proj-a" }),
     ]);
     renderApp(client);
     const root = await sidebar();
@@ -1417,12 +1611,29 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     expect(card("one")).not.toHaveAttribute("data-selected", "true");
   });
 
+  it("offers Copy as a menuitem in the row's actions menu", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [arranged({ thread_id: "row", project_id: "proj-a" })]);
+    renderApp(client);
+    await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Thread actions" }),
+    );
+    expect(screen.getByRole("menuitem", { name: "Copy" })).toBeInTheDocument();
+  });
+
   it("exposes pin, snooze and archive actions on hover/focus and saves inline rename on Enter", async () => {
     const user = userEvent.setup();
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [arranged({ thread_id: "row" })]);
+    seedRows(client, [arranged({ thread_id: "row", project_id: "proj-a" })]);
     renderApp(client);
     await sidebar();
     await waitFor(() => expect(card("row")).not.toBeNull());
@@ -1443,7 +1654,8 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     await waitFor(() =>
       expect(dispatched(client, "thread_pin")).toHaveLength(1),
     );
-    expect(inSection("Pinned", "row")).toBe(true);
+    // Pinned rows remain inside their project group.
+    expect(within(listScroller()).getByText("row")).toBeInTheDocument();
 
     fireEvent.mouseEnter(card("row"));
     await user.click(
@@ -1465,9 +1677,9 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
     seedRows(client, [
-      arranged({ thread_id: "one" }),
-      arranged({ thread_id: "two" }),
-      arranged({ thread_id: "three" }),
+      arranged({ thread_id: "one", project_id: "proj-a" }),
+      arranged({ thread_id: "two", project_id: "proj-a" }),
+      arranged({ thread_id: "three", project_id: "proj-a" }),
     ]);
     renderApp(client);
     await sidebar();
@@ -1497,12 +1709,61 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     expect(card("two")).not.toHaveAttribute("data-selected", "true");
   });
 
+  it("archived row context menu offers Rename and Unarchive targeting that thread", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const archived = arranged({
+      thread_id: "arch-row",
+      project_id: "proj-a",
+      title: "Archived row",
+      archived_at: BASE,
+    });
+    seedRows(client, [archived]);
+    client.http.listArchivedThreads.mockResolvedValue([archived]);
+    renderApp(client);
+    await waitFor(() => expect(inRegion("Archived", "arch-row")).toBe(true));
+
+    // Rename is exercised first while the row is still archived.
+    fireEvent.contextMenu(card("arch-row"));
+    const menu = await screen.findByRole("menu", { name: "Thread actions" });
+    await user.click(within(menu).getByRole("menuitem", { name: "Rename" }));
+    const input = screen.getByRole("textbox", { name: "Thread title" });
+    await user.clear(input);
+    await user.type(input, "Renamed archive{Enter}");
+    await waitFor(() =>
+      expect(dispatched(client, "thread_rename")[0]).toEqual(
+        expect.objectContaining({
+          thread_id: "arch-row",
+          title: "Renamed archive",
+        }),
+      ),
+    );
+
+    // The same live row then offers Unarchive for its own id.
+    await waitFor(() => expect(card("arch-row")).not.toBeNull());
+    fireEvent.contextMenu(card("arch-row"));
+    const menu2 = await screen.findByRole("menu", { name: "Thread actions" });
+    expect(
+      within(menu2).getByRole("menuitem", { name: "Unarchive" }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(menu2).getByRole("menuitem", { name: "Unarchive" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_unarchive")).toEqual([
+        expect.objectContaining({ thread_id: "arch-row" }),
+      ]),
+    );
+  });
+
   it("snooze accepts presets and future custom times, and rejects invalid times at the host", async () => {
     const user = userEvent.setup();
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [arranged({ thread_id: "snooze" })]);
+    seedRows(client, [arranged({ thread_id: "snooze", project_id: "proj-a" })]);
     renderApp(client);
     await sidebar();
     await waitFor(() => expect(card("snooze")).not.toBeNull());
@@ -1521,14 +1782,12 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     await waitFor(() =>
       expect(dispatched(client, "thread_snooze")).toHaveLength(1),
     );
-    expect(inSection("Snoozed", "snooze")).toBe(true);
+    expect(inRegion("Snoozed", "snooze")).toBe(true);
 
-    for (const timestamp of [
-      BASE,
-      BASE - 1,
-      BASE + 10 * 365 * 24 * 3600_000 + 1,
-    ]) {
-      client.submit.mockImplementationOnce(async (command: unknown) => {
+    // 11 years ahead is safely outside the ten-year bound; a 10-year+1ms value
+    // truncates to the minute and lands inside it.
+    for (const timestamp of [BASE, BASE - 1, BASE + 11 * 365 * 24 * 3600_000]) {
+      client.submit.mockImplementationOnce(async () => {
         throw new Error(
           "snooze time must be in the future and within ten years",
         );
@@ -1550,7 +1809,11 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
     seedRows(client, [
-      arranged({ thread_id: "expiring", snoozed_until: BASE + 60_000 }),
+      arranged({
+        thread_id: "expiring",
+        project_id: "proj-a",
+        snoozed_until: BASE + 60_000,
+      }),
     ]);
     const now = vi.spyOn(Date, "now").mockReturnValue(BASE);
     const realSetInterval = globalThis.setInterval;
@@ -1564,11 +1827,17 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     try {
       renderApp(client);
       await sidebar();
-      await waitFor(() => expect(inSection("Snoozed", "expiring")).toBe(true));
+      await waitFor(() => expect(inRegion("Snoozed", "expiring")).toBe(true));
 
       now.mockReturnValue(BASE + 60_000);
       act(() => tick?.());
-      expect(inSection("Active", "expiring")).toBe(true);
+      const alpha = within(listScroller()).getByRole("button", {
+        name: /^Alpha$/,
+      });
+      expect(
+        alpha.parentElement?.querySelector('[data-thread-id="expiring"]'),
+      ).not.toBeNull();
+      expect(screen.queryByRole("region", { name: "Snoozed" })).toBeNull();
       expect(dispatched(client, "thread_wake")).toEqual([]);
     } finally {
       intervals.mockRestore();
@@ -1576,13 +1845,13 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     }
   });
 
-  it("drag to Pinned pins and drag to Archived archives the selected set", async () => {
+  it("drag to Archived archives the selected set and inert drops do nothing", async () => {
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
     seedRows(client, [
-      arranged({ thread_id: "one" }),
-      arranged({ thread_id: "two" }),
+      arranged({ thread_id: "one", project_id: "proj-a" }),
+      arranged({ thread_id: "two", project_id: "proj-a" }),
     ]);
     renderApp(client);
     await sidebar();
@@ -1590,48 +1859,22 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     fireEvent.click(card("one"), { metaKey: true });
     fireEvent.click(card("two"), { metaKey: true });
 
-    const transfer = () =>
-      ({
-        setData: vi.fn(),
-        getData: vi.fn((type: string) =>
-          type === "application/x-braid-threads"
-            ? JSON.stringify(["one", "two"])
-            : "",
-        ),
-        clearData: vi.fn(),
-        effectAllowed: "move",
-        dropEffect: "move",
-        types: ["application/x-braid-threads"],
-        files: [],
-        items: [],
-      }) as unknown as DataTransfer;
-    const first = transfer();
-    fireEvent.dragStart(card("one"), { dataTransfer: first });
-    fireEvent.dragOver(section("Pinned"), { dataTransfer: first });
-    fireEvent.drop(section("Pinned"), { dataTransfer: first });
-    await waitFor(() =>
-      expect(dispatched(client, "thread_pin")).toHaveLength(2),
-    );
-    expect(inSection("Pinned", "one")).toBe(true);
-    expect(inSection("Pinned", "two")).toBe(true);
-
-    const second = transfer();
-    fireEvent.dragStart(card("one"), { dataTransfer: second });
-    fireEvent.dragOver(section("Archived"), { dataTransfer: second });
-    fireEvent.drop(section("Archived"), { dataTransfer: second });
+    const transfer = transferred(["one", "two"]);
+    fireEvent.dragStart(card("one"), { dataTransfer: transfer });
+    fireEvent.dragOver(section("Archived"), { dataTransfer: transfer });
+    fireEvent.drop(section("Archived"), { dataTransfer: transfer });
     await waitFor(() =>
       expect(dispatched(client, "thread_archive")).toHaveLength(2),
     );
-    expect(inSection("Archived", "one")).toBe(true);
-    expect(inSection("Archived", "two")).toBe(true);
+    expect(inRegion("Archived", "one")).toBe(true);
+    expect(inRegion("Archived", "two")).toBe(true);
 
     const beforeInert = dispatched(client, "thread_archive").length;
-    const inert = transfer();
+    const inert = transferred(["one"]);
     fireEvent.dragStart(card("one"), { dataTransfer: inert });
-    fireEvent.dragOver(section("Active"), { dataTransfer: inert });
-    fireEvent.drop(section("Active"), { dataTransfer: inert });
+    fireEvent.dragOver(listScroller(), { dataTransfer: inert });
+    fireEvent.drop(listScroller(), { dataTransfer: inert });
     expect(dispatched(client, "thread_archive")).toHaveLength(beforeInert);
-    expect(dispatched(client, "thread_pin")).toHaveLength(2);
   });
 
   it("shows an undo notice after a pin and undoes it with the footer action", async () => {
@@ -1639,7 +1882,7 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [arranged({ thread_id: "row" })]);
+    seedRows(client, [arranged({ thread_id: "row", project_id: "proj-a" })]);
     renderApp(client);
     const root = await sidebar();
     await waitFor(() => expect(card("row")).not.toBeNull());
@@ -1669,7 +1912,7 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [arranged({ thread_id: "row" })]);
+    seedRows(client, [arranged({ thread_id: "row", project_id: "proj-a" })]);
     renderApp(client);
     const root = await sidebar();
     await waitFor(() => expect(card("row")).not.toBeNull());
@@ -1691,7 +1934,12 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     expect(dispatched(client, "thread_unarchive")[0]).toEqual(
       expect.objectContaining({ thread_id: "row" }),
     );
-    expect(inSection("Active", "row")).toBe(true);
+    const alpha = within(listScroller()).getByRole("button", {
+      name: /^Alpha$/,
+    });
+    expect(
+      alpha.parentElement?.querySelector('[data-thread-id="row"]'),
+    ).not.toBeNull();
     await waitFor(() => expect(within(root).queryByRole("status")).toBeNull());
   });
 
@@ -1700,7 +1948,7 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [arranged({ thread_id: "row" })]);
+    seedRows(client, [arranged({ thread_id: "row", project_id: "proj-a" })]);
     renderApp(client);
     const root = await sidebar();
     await waitFor(() => expect(card("row")).not.toBeNull());
@@ -1727,7 +1975,7 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [arranged({ thread_id: "row" })]);
+    seedRows(client, [arranged({ thread_id: "row", project_id: "proj-a" })]);
     renderApp(client);
     const root = await sidebar();
     await waitFor(() => expect(card("row")).not.toBeNull());
@@ -1763,7 +2011,7 @@ describe("Step 8 inbox sections, row interactions and snooze", () => {
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    seedRows(client, [arranged({ thread_id: "row" })]);
+    seedRows(client, [arranged({ thread_id: "row", project_id: "proj-a" })]);
     renderApp(client);
     const root = await sidebar();
     await waitFor(() => expect(card("row")).not.toBeNull());

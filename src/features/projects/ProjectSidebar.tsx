@@ -67,10 +67,6 @@ export type ProjectSidebarProps = {
   onDeleteThread?: (threadId: string) => void;
   /** A settled search whose rows replace the grouped list. */
   search?: ThreadListSearch | null;
-  /** Sidebar arrangement: one inbox or project folders. */
-  sidebarMode?: "inbox" | "folders";
-  /** Whether the Working shelf is enabled in inbox mode. */
-  workingShelf?: boolean;
   onPinThread?: (threadId: string) => void;
   onUnpinThread?: (threadId: string) => void;
   onSnoozeThreads?: (threadIds: string[], snoozedUntil: number) => void;
@@ -123,8 +119,6 @@ export function ProjectSidebar({
   onRenameThread,
   onDeleteThread,
   search,
-  sidebarMode = "inbox",
-  workingShelf = true,
   onPinThread,
   onUnpinThread,
   onSnoozeThreads,
@@ -214,7 +208,7 @@ export function ProjectSidebar({
   return (
     <section
       aria-label="Projects"
-      className="flex h-full min-h-0 w-full flex-col gap-2 px-3 py-3"
+      className="flex h-full min-h-0 w-full flex-col gap-2 px-3 pt-3"
     >
       <div className="flex shrink-0 items-center justify-between gap-2 px-2">
         <h2 className="text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
@@ -294,48 +288,38 @@ export function ProjectSidebar({
         </form>
       ) : null}
 
-      <div
-        data-testid="thread-list-scroll"
-        data-scroll="true"
-        className="min-h-0 flex-1 overflow-y-auto pr-0.5"
-      >
-        <ThreadListColumn
-          projects={projects}
-          threadsByProject={threadsByProject}
-          threads={threads}
-          search={search}
-          selectedProjectId={selectedProjectId}
-          selectedThreadId={selectedThreadId}
-          onSelectProject={onSelectProject}
-          onSelectThread={onSelectThread}
-          onNewThread={onNewThread}
-          onCreateThread={onCreateThread}
-          onOpenProjectSettings={onOpenProjectSettings}
-          onDeleteProject={onDeleteProject}
-          onRevealProject={onRevealProject}
-          // A local desktop host owns the checkout on this machine; a browser
-          // session and a remote host have no file manager to open it in.
-          showRevealInFinder={
-            mode === "tauri" && hostKind !== "remote_headless"
-          }
-          collapsedProjectIds={collapsedProjectIds}
-          onToggleProjectCollapsed={onToggleProjectCollapsed}
-          noProjectThreads={noProjectThreads}
-          noProjectProject={noProjectProject}
-          archivedThreads={archivedThreads}
-          storedArchivedThreads={storedArchivedThreads}
-          onArchiveThread={onArchiveThread}
-          onUnarchiveThread={onUnarchiveThread}
-          onRenameThread={onRenameThread}
-          onDeleteThread={onDeleteThread}
-          mode={sidebarMode}
-          workingShelf={workingShelf}
-          onPinThread={onPinThread}
-          onUnpinThread={onUnpinThread}
-          onSnoozeThreads={onSnoozeThreads}
-          hideHeading
-        />
-      </div>
+      <ThreadListColumn
+        projects={projects}
+        threadsByProject={threadsByProject}
+        threads={threads}
+        search={search}
+        selectedProjectId={selectedProjectId}
+        selectedThreadId={selectedThreadId}
+        onSelectProject={onSelectProject}
+        onSelectThread={onSelectThread}
+        onNewThread={onNewThread}
+        onCreateThread={onCreateThread}
+        onOpenProjectSettings={onOpenProjectSettings}
+        onDeleteProject={onDeleteProject}
+        onRevealProject={onRevealProject}
+        // A local desktop host owns the checkout on this machine; a browser
+        // session and a remote host have no file manager to open it in.
+        showRevealInFinder={mode === "tauri" && hostKind !== "remote_headless"}
+        collapsedProjectIds={collapsedProjectIds}
+        onToggleProjectCollapsed={onToggleProjectCollapsed}
+        noProjectThreads={noProjectThreads}
+        noProjectProject={noProjectProject}
+        archivedThreads={archivedThreads}
+        storedArchivedThreads={storedArchivedThreads}
+        onArchiveThread={onArchiveThread}
+        onUnarchiveThread={onUnarchiveThread}
+        onRenameThread={onRenameThread}
+        onDeleteThread={onDeleteThread}
+        onPinThread={onPinThread}
+        onUnpinThread={onUnpinThread}
+        onSnoozeThreads={onSnoozeThreads}
+        hideHeading
+      />
     </section>
   );
 }

@@ -95,7 +95,6 @@ import {
 } from "../features/projects/SidebarFooter";
 import { SidebarNewThreadMenu } from "../features/projects/SidebarNewThreadMenu";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
-import { SidebarViewMenu } from "../features/projects/SidebarViewMenu";
 import { ReviewDrawer } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
@@ -537,15 +536,6 @@ export function App({ client, manager }: AppProps) {
   const openSearchResult = (result: ThreadSearchResult) => {
     selectThread(result.thread_id, result.project_id);
   };
-  const sidebarProjects = useMemo(
-    () =>
-      filterProjectIds.length > 0
-        ? projects.filter((project) =>
-            filterProjectIds.includes(project.project_id),
-          )
-        : projects,
-    [filterProjectIds, projects],
-  );
   const noProjectVisible =
     filterProjectIds.length === 0 || filterProjectIds.includes(NO_PROJECT_ID);
   const searchList = search.active
@@ -558,10 +548,6 @@ export function App({ client, manager }: AppProps) {
     : null;
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
-  const sidebarPreferences = preferences.sidebar ?? {
-    mode: "inbox" as const,
-    workingShelf: true,
-  };
 
   // The multi-host manager owns its rows outside the single-client store, so a
   // version counter re-reads them whenever the manager reports a change.
@@ -998,6 +984,15 @@ export function App({ client, manager }: AppProps) {
 
   const knownProjects =
     projects.length > 0 ? projects : (projectsQuery.data ?? []);
+  const sidebarProjects = useMemo(
+    () =>
+      filterProjectIds.length > 0
+        ? knownProjects.filter((project) =>
+            filterProjectIds.includes(project.project_id),
+          )
+        : knownProjects,
+    [filterProjectIds, knownProjects],
+  );
   const explicitThread = explicitThreadId
     ? knownThreadRows.find((thread) => thread.thread_id === explicitThreadId)
     : undefined;
@@ -2719,20 +2714,6 @@ export function App({ client, manager }: AppProps) {
           onSelectionChange={setFilterProjectIds}
           onAddProject={() => setNewProjectOpen(true)}
         />
-        <SidebarViewMenu
-          mode={sidebarPreferences.mode}
-          workingShelf={sidebarPreferences.workingShelf}
-          onModeChange={(mode) =>
-            client.store.setPreferences({
-              sidebar: { mode, workingShelf: sidebarPreferences.workingShelf },
-            })
-          }
-          onWorkingShelfChange={(workingShelf) =>
-            client.store.setPreferences({
-              sidebar: { mode: sidebarPreferences.mode, workingShelf },
-            })
-          }
-        />
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ProjectSidebar
@@ -2745,7 +2726,12 @@ export function App({ client, manager }: AppProps) {
           threadsByProject={sidebarThreadsByProject}
           onSelectProject={(projectId) => {
             setAtHome(false);
-            setExplicitProjectId(projectId);
+            // A header click never opens or replaces an explicitly selected
+            // conversation; with no explicit row the project's newest thread
+            // becomes the visible one.
+            if (explicitThreadId === null) {
+              setExplicitProjectId(projectId);
+            }
           }}
           onSelectThread={selectThread}
           onCreateThread={(projectId) =>
@@ -2777,8 +2763,6 @@ export function App({ client, manager }: AppProps) {
           onUnarchiveThread={unarchiveThread}
           onRenameThread={renameThread}
           onDeleteThread={deleteThread}
-          sidebarMode={sidebarPreferences.mode}
-          workingShelf={sidebarPreferences.workingShelf}
           onPinThread={pinThread}
           onUnpinThread={unpinThread}
           onSnoozeThreads={(threadIds, snoozedUntil) =>

@@ -62,12 +62,6 @@ export type LayoutPreferences = {
   sidebarCollapsed?: boolean;
 };
 
-/** Persisted sidebar view and its optional Working shelf. */
-export type SidebarPreferences = {
-  mode: "inbox" | "folders";
-  workingShelf: boolean;
-};
-
 /** Persisted state of the collapsible review drawer. */
 export type DrawerPreferences = {
   open?: boolean;
@@ -91,17 +85,10 @@ export type FavoriteModelPreference = {
  * store drops any field it does not recognize before persisting.
  */
 export type UiPreferences = {
-  sidebar?: SidebarPreferences;
   layout?: LayoutPreferences;
   drawer?: DrawerPreferences;
   diff?: DiffPreferences;
   favoriteModels?: FavoriteModelPreference[];
-};
-
-/** Sidebar defaults the workbench restores when nothing valid is stored. */
-const DEFAULT_SIDEBAR_PREFERENCES: SidebarPreferences = {
-  mode: "inbox",
-  workingShelf: true,
 };
 
 const DEFAULT_SIDEBAR_COLLAPSED = false;
@@ -266,24 +253,6 @@ function readLayout(value: unknown): LayoutPreferences | undefined {
   return Object.keys(layout).length > 0 ? layout : undefined;
 }
 
-/**
- * Reads a stored sidebar group. An unknown mode or a non-boolean shelf falls
- * back to its own default instead of leaving a partially valid group behind.
- */
-function readSidebar(value: unknown): SidebarPreferences {
-  const sidebar: SidebarPreferences = { ...DEFAULT_SIDEBAR_PREFERENCES };
-  if (!isRecord(value)) {
-    return sidebar;
-  }
-  if (value.mode === "inbox" || value.mode === "folders") {
-    sidebar.mode = value.mode;
-  }
-  if (typeof value.workingShelf === "boolean") {
-    sidebar.workingShelf = value.workingShelf;
-  }
-  return sidebar;
-}
-
 function readDrawer(value: unknown): DrawerPreferences | undefined {
   if (!isRecord(value)) {
     return undefined;
@@ -386,9 +355,7 @@ function readPreferences(): StoredPreferences {
   if (!isRecord(parsed)) {
     return {};
   }
-  const preferences: StoredPreferences = {
-    sidebar: readSidebar(parsed.sidebar),
-  };
+  const preferences: StoredPreferences = {};
   if (isFollowUpBehavior(parsed.followUpBehavior)) {
     preferences.followUpBehavior = parsed.followUpBehavior;
   }
@@ -417,14 +384,6 @@ function writePreferences(preferences: StoredPreferences): void {
     return;
   }
   const serialized: StoredPreferences = {};
-  const sidebar = readSidebar(preferences.sidebar);
-  // Only a non-default sidebar is persisted; defaults are restored on read.
-  if (
-    sidebar.mode !== DEFAULT_SIDEBAR_PREFERENCES.mode ||
-    sidebar.workingShelf !== DEFAULT_SIDEBAR_PREFERENCES.workingShelf
-  ) {
-    serialized.sidebar = sidebar;
-  }
   const layout = preferences.layout;
   if (
     layout &&
@@ -457,12 +416,6 @@ function mergePreferences(
   patch: UiPreferences,
 ): UiPreferences {
   return {
-    sidebar: patch.sidebar
-      ? {
-          ...(current.sidebar ?? DEFAULT_SIDEBAR_PREFERENCES),
-          ...patch.sidebar,
-        }
-      : (current.sidebar ?? DEFAULT_SIDEBAR_PREFERENCES),
     layout: patch.layout
       ? { ...current.layout, ...patch.layout }
       : current.layout,
@@ -1553,7 +1506,6 @@ export function createBraidStore(): BraidStoreApi {
     const { followUpBehavior, ...storedPreferences } = stored;
     const preferences: UiPreferences = {
       ...storedPreferences,
-      sidebar: storedPreferences.sidebar ?? DEFAULT_SIDEBAR_PREFERENCES,
       layout: {
         sidebarCollapsed: DEFAULT_SIDEBAR_COLLAPSED,
         ...storedPreferences.layout,
