@@ -318,7 +318,11 @@ function renderApp(client: FakeClient) {
   );
 }
 
-async function sidebar(): Promise<HTMLElement> {
+function homeButton(): HTMLElement {
+  return screen.getByRole("button", { name: "Braid home" });
+}
+
+function sidebar(): Promise<HTMLElement> {
   return screen.findByRole("complementary", { name: /projects/i });
 }
 
@@ -336,6 +340,10 @@ function listScroller(): HTMLElement {
 
 function archivedRegion(): HTMLElement {
   return screen.getByRole("region", { name: "Archived" });
+}
+
+function threadWorkspace(): HTMLElement {
+  return screen.getByRole("region", { name: "Thread workspace" });
 }
 
 function card(id: string): HTMLElement {
@@ -1352,6 +1360,41 @@ describe("project groups, sections and row interactions", () => {
     }
   });
 
+  it("renders the empty Archived section as usable and preserves collapse/expand", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({
+        thread_id: "a1",
+        project_id: "proj-a",
+        title: "Alpha active",
+      }),
+    ]);
+    client.http.listArchivedThreads.mockResolvedValue([]);
+
+    renderApp(client);
+    const region = archivedRegion();
+    const header = within(region).getByRole("button", { name: /^Archived\b/ });
+    expect(header).toBeEnabled();
+    expect(
+      within(region).getByText("No archived threads."),
+    ).toBeInTheDocument();
+
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(within(region).queryByText("No archived threads.")).toBeNull();
+    expect(header).toBeEnabled();
+
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(region).getByText("No archived threads."),
+    ).toBeInTheDocument();
+    expect(header).toBeEnabled();
+  });
+
   it("preserves the revealed Archived count across a collapse and expand cycle", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
@@ -1537,7 +1580,62 @@ describe("project groups, sections and row interactions", () => {
     }
   });
 
-  it("collapses header rows only and makes a collapsed header the next New Thread target", async () => {
+  it("keeps the home workspace when a collapsed header is re-clicked and targets that project", async () => {
+    const user = userEvent.setup();
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    projectsByThread.set("proj-a", ["alpha-row"]);
+    projectsByThread.set("proj-b", ["beta-row"]);
+    seedRows(client, [
+      arranged({
+        thread_id: "alpha-row",
+        project_id: "proj-a",
+        title: "Alpha thread",
+      }),
+      arranged({
+        thread_id: "beta-row",
+        project_id: "proj-b",
+        title: "Beta thread",
+      }),
+    ]);
+
+    renderApp(client);
+    await sidebar();
+    const list = listScroller();
+    const alpha = await within(list).findByRole("button", { name: /^Alpha$/ });
+    const home = homeButton();
+    await user.click(home);
+    expect(
+      within(threadWorkspace()).getByText("Hey, what should we build today?"),
+    ).toBeInTheDocument();
+
+    await user.click(alpha);
+    expect(alpha).toHaveAttribute("aria-expanded", "false");
+    await user.click(alpha);
+    expect(alpha).toHaveAttribute("aria-expanded", "true");
+
+    const workspace = threadWorkspace();
+    expect(
+      within(workspace).getByText("Hey, what should we build today?"),
+    ).toBeInTheDocument();
+    expect(
+      within(workspace).queryByRole("heading", { name: "Alpha thread" }),
+    ).toBeNull();
+    expect(within(workspace).getByText("New thread")).toBeInTheDocument();
+    expect(dispatched(client, "thread_create")).toEqual([]);
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")[0]?.project_id).toBe("proj-a");
+  });
+
+  it("keeps an explicit thread visible when a collapsed header is re-clicked but targets that project", async () => {
     const user = userEvent.setup();
     const client = createFakeClient().client;
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -1545,39 +1643,87 @@ describe("project groups, sections and row interactions", () => {
       project("proj-a", "Alpha"),
       project("proj-b", "Beta"),
     ]);
+    const beta = arranged({
+      thread_id: "beta-row",
+      project_id: "proj-b",
+      title: "Beta thread",
+    });
+    const alpha = arranged({
+      thread_id: "alpha-row",
+      project_id: "proj-a",
+      title: "Alpha thread",
+    });
     client.http.listThreads.mockImplementation(async (projectId: string) =>
-      projectId === "proj-a"
-        ? [arranged({ thread_id: "a1", project_id: "proj-a" })]
-        : [],
+      projectId === "proj-a" ? [alpha] : [beta],
     );
+    seedRows(client, [alpha]);
+    seedThread(client, beta, [persistedTurn(beta.thread_id)]);
+
+    renderApp(client);
+    const list = listScroller();
+    const alphaHeader = await within(list).findByRole("button", {
+      name: /^Alpha$/,
+    });
+    await waitFor(() => expect(card(beta.thread_id)).not.toBeNull());
+    fireEvent.click(
+      within(card(beta.thread_id)).getByRole("button", { name: "Beta thread" }),
+    );
+    const workspace = threadWorkspace();
+    expect(
+      await within(workspace).findByText("Persisted archived answer"),
+    ).toBeInTheDocument();
+
+    await user.click(alphaHeader);
+    expect(alphaHeader).toHaveAttribute("aria-expanded", "false");
+    await user.click(alphaHeader);
+    expect(alphaHeader).toHaveAttribute("aria-expanded", "true");
+
+    expect(
+      within(workspace).getByText("Persisted archived answer"),
+    ).toBeInTheDocument();
+    expect(
+      within(workspace).getByRole("heading", { name: "Beta thread" }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")[0]?.project_id).toBe("proj-a");
+  });
+
+  it("leaves the New Thread target unchanged when clicking an expanded header", async () => {
+    const user = userEvent.setup();
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    projectsByThread.set("proj-a", ["alpha-row"]);
+    projectsByThread.set("proj-b", ["beta-row"]);
+
     renderApp(client);
     const list = listScroller();
     const alpha = await within(list).findByRole("button", { name: /^Alpha$/ });
     const beta = within(list).getByRole("button", { name: /^Beta$/ });
-
-    // Collapse alpha (expanded -> collapsed); active target remains Alpha.
     await user.click(alpha);
     expect(alpha).toHaveAttribute("aria-expanded", "false");
-    expect(within(list).queryByText("a1")).toBeNull();
-
-    // Expand it again so we can also test "expanded header click leaves target unchanged":
-    // With alpha expanded and a1 visible in workspace, clicking alpha (expanded) collapses it
-    // but does not change target (target stays Alpha). Then collapse beta.
     await user.click(alpha);
     expect(alpha).toHaveAttribute("aria-expanded", "true");
-    await user.click(beta);
-    // Clicking an expanded header collapses it and leaves the active project target unchanged (Alpha).
-    expect(beta).toHaveAttribute("aria-expanded", "false");
 
-    // Clicking a collapsed header selects it as target and expands it.
     await user.click(beta);
-    expect(beta).toHaveAttribute("aria-expanded", "true");
+    expect(beta).toHaveAttribute("aria-expanded", "false");
+    expect(within(list).queryByText("Beta thread")).toBeNull();
+    expect(
+      within(threadWorkspace()).getByRole("heading", { name: "Alpha thread" }),
+    ).toBeInTheDocument();
+
     await user.click(screen.getByRole("button", { name: "New Thread" }));
     await waitFor(() =>
-      expect(dispatched(client, "thread_create")).toEqual([
-        expect.objectContaining({ project_id: "proj-b" }),
-      ]),
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
+    expect(dispatched(client, "thread_create")[0]?.project_id).toBe("proj-a");
   });
 
   it("opens on click, toggles on Cmd/Ctrl click and extends a Shift range", async () => {

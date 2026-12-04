@@ -108,6 +108,18 @@ function newestFirst(threads: Thread[]): Thread[] {
   return [...threads].sort((left, right) => right.updated_at - left.updated_at);
 }
 
+/** A display-only project row for a thread whose project row is not loaded. */
+function syntheticProject(projectId: string, name: string): Project {
+  return {
+    project_id: projectId,
+    name,
+    root_path: "",
+    default_branch: "main",
+    created_at: 0,
+    updated_at: 0,
+  };
+}
+
 function dotClass(dot: StatusDot): string {
   return dot === "none"
     ? ""
@@ -318,26 +330,11 @@ export function ThreadListColumn({
         (projectId) =>
           projectId !== NO_PROJECT_ID && (grouped[projectId]?.length ?? 0) > 0,
       )
-      .map((projectId) => ({
-        project_id: projectId,
-        name: projectId,
-        root_path: "",
-        default_branch: "main",
-        created_at: 0,
-        updated_at: 0,
-      }));
+      .map((projectId) => syntheticProject(projectId, projectId));
   }, [projects, grouped]);
 
   const noProjectPlaceholder: Project = useMemo(
-    () =>
-      noProjectProject ?? {
-        project_id: NO_PROJECT_ID,
-        name: "No Project",
-        root_path: "",
-        default_branch: "main",
-        created_at: 0,
-        updated_at: 0,
-      },
+    () => noProjectProject ?? syntheticProject(NO_PROJECT_ID, "No Project"),
     [noProjectProject],
   );
 
@@ -345,14 +342,7 @@ export function ThreadListColumn({
     projects.find((project) => project.project_id === thread.project_id) ??
     (thread.project_id === NO_PROJECT_ID
       ? noProjectPlaceholder
-      : {
-          project_id: thread.project_id,
-          name: thread.project_id,
-          root_path: "",
-          default_branch: "main",
-          created_at: 0,
-          updated_at: 0,
-        });
+      : syntheticProject(thread.project_id, thread.project_id));
 
   const projectNameForId = (projectId: string): string =>
     projectId === NO_PROJECT_ID
@@ -387,14 +377,7 @@ export function ThreadListColumn({
             ? noProjectPlaceholder
             : (displayProjects.find(
                 (project) => project.project_id === group.projectId,
-              ) ?? {
-                project_id: group.projectId,
-                name: group.name,
-                root_path: "",
-                default_branch: "main",
-                created_at: 0,
-                updated_at: 0,
-              }),
+              ) ?? syntheticProject(group.projectId, group.name)),
       })),
     [projectGroups.groups, displayProjects, noProjectPlaceholder],
   );
@@ -407,6 +390,9 @@ export function ThreadListColumn({
   );
   const visibleArchived = archivedList.slice(0, archivedShown);
 
+  // The rendered paint order across project groups: this flat array is what
+  // Shift-selection ranges read, so a per-group order change must keep it in
+  // sync.
   const visibleOrder = useMemo(
     () =>
       projectRows.flatMap((row) =>
@@ -538,18 +524,15 @@ export function ThreadListColumn({
     ? allRows.filter((thread) => context.threadIds.includes(thread.thread_id))
     : [];
 
-  const dropHandler = (action: "pin" | "archive") => (event: DragEvent) => {
+  // Archived is the only drop target, so one handler archives the dragged set
+  // and an inert drag from elsewhere is ignored without preventing its default.
+  const archiveDropHandler = (event: DragEvent) => {
     if (!hasThreadDrag(event.dataTransfer)) {
       return;
     }
     event.preventDefault();
-    const ids = readThreadDragIds(event.dataTransfer);
-    for (const id of ids) {
-      if (action === "pin") {
-        onPinThread?.(id);
-      } else {
-        onArchiveThread?.(id);
-      }
+    for (const id of readThreadDragIds(event.dataTransfer)) {
+      onArchiveThread?.(id);
     }
   };
 
@@ -690,7 +673,7 @@ export function ThreadListColumn({
             event.preventDefault();
           }
         }}
-        onDrop={dropHandler("archive")}
+        onDrop={archiveDropHandler}
         className="flex shrink-0 flex-col gap-0.5 border-t border-border pt-1"
       >
         {archivedCollapsed ? null : (

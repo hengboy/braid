@@ -1225,6 +1225,11 @@ describe("Braid workbench app flow", () => {
     expect(otherRow).toHaveAttribute("aria-expanded", "true");
     expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
     expect(within(sidebar).getByText("Alpha thread")).toBeInTheDocument();
+
+    const betaThreadButton = within(sidebar).getByRole("button", {
+      name: "Beta thread",
+    });
+    await user.click(betaThreadButton);
     expect(
       within(
         screen.getByRole("region", { name: /thread workspace/i }),
@@ -1360,8 +1365,14 @@ describe("Braid workbench app flow", () => {
     await user.click(otherRow);
     expect(otherRow).toHaveAttribute("aria-expanded", "true");
     expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    expect(pane().getByText("Alpha")).toBeInTheDocument();
+    expect(pane().queryByText("Beta")).not.toBeInTheDocument();
+
+    const betaThreadButton = within(sidebar).getByRole("button", {
+      name: "Beta",
+    });
+    await user.click(betaThreadButton);
     expect(pane().getByText("Beta")).toBeInTheDocument();
-    expect(within(sidebar).getByText("Beta")).toBeInTheDocument();
   });
 
   it("selects both project and conversation from a card in another project", async () => {

@@ -608,6 +608,13 @@ export function App({ client, manager }: AppProps) {
   );
   /** The Braid mark selected the empty thread workspace, hiding any thread. */
   const [atHome, setAtHome] = useState(false);
+  /**
+   * Project the New Thread action and composer target, kept independent of the
+   * conversation the workspace currently shows.
+   */
+  const [newThreadProjectId, setNewThreadProjectId] = useState<string | null>(
+    null,
+  );
   const [history, setHistory] = useState<NavigationHistory>(
     emptyNavigationHistory,
   );
@@ -643,10 +650,12 @@ export function App({ client, manager }: AppProps) {
   // of them dismisses the popover.
   const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
 
-  // A tool page and its transient notice belong to the host that opened them.
+  // A tool page and its transient notice belong to the host that opened them,
+  // and a pending New Thread target names the previous host's project ids.
   useEffect(() => {
     setToolPage(null);
     setUndoNotice(null);
+    setNewThreadProjectId(null);
   }, [client.hostId]);
 
   // A tool page owns the single workspace Back control, so the thread-history
@@ -691,6 +700,7 @@ export function App({ client, manager }: AppProps) {
     setAtHome(false);
     setToolPage(null);
     revealProject(projectId);
+    setNewThreadProjectId(projectId);
     setExplicitProjectId(projectId);
     setExplicitThreadId(threadId);
   };
@@ -711,6 +721,7 @@ export function App({ client, manager }: AppProps) {
   const applyHistoryEntry = (entry: HistoryEntry) => {
     if (entry.kind === "home") {
       setAtHome(true);
+      setNewThreadProjectId(null);
       return;
     }
     if (entry.hostId === client.hostId) {
@@ -720,6 +731,7 @@ export function App({ client, manager }: AppProps) {
     }
     // A peer's rows hydrate after the switch, so the jump waits for them.
     setAtHome(false);
+    setNewThreadProjectId(entry.projectId);
     setExplicitProjectId(entry.projectId);
     setExplicitThreadId(entry.threadId);
     manager?.selectHost?.(entry.hostId);
@@ -758,6 +770,7 @@ export function App({ client, manager }: AppProps) {
   /** Returns the Braid mark to the empty thread workspace. */
   const goToHome = () => {
     setAtHome(true);
+    setNewThreadProjectId(null);
     setHistory((current) => goHome(current));
   };
 
@@ -1019,6 +1032,17 @@ export function App({ client, manager }: AppProps) {
       null
     );
   })();
+  // A header click sets the next New Thread and composer target without moving
+  // the visible selection. A pending id that is not No Project and no longer a
+  // known project falls back to the project the workspace shows.
+  const newThreadProjectTarget =
+    newThreadProjectId === NO_PROJECT_ID ||
+    (newThreadProjectId !== null &&
+      knownProjects.some(
+        (project) => project.project_id === newThreadProjectId,
+      ))
+      ? newThreadProjectId
+      : selectedProjectId;
   const projectThreads = selectedProjectId
     ? (threadsByProject[selectedProjectId] ?? [])
     : [];
@@ -1725,6 +1749,7 @@ export function App({ client, manager }: AppProps) {
       client.store.setProjects(client.hostId, [...current, created]);
     }
     setExplicitProjectId(created.project_id);
+    setNewThreadProjectId(created.project_id);
     // The composite thread read now covers a project that did not exist when it
     // last ran, so refresh it and the new project's workspace projection.
     await Promise.all([
@@ -1752,6 +1777,7 @@ export function App({ client, manager }: AppProps) {
       }
       queryClient.setQueryData(noProjectKey, hidden);
       setAtHome(false);
+      setNewThreadProjectId(NO_PROJECT_ID);
       setExplicitProjectId(NO_PROJECT_ID);
     } catch (error) {
       setCommandError(describeError(error));
@@ -1831,6 +1857,7 @@ export function App({ client, manager }: AppProps) {
     workspaceMode: "auto" | "worktree" | "main",
   ) => {
     revealProject(projectId);
+    setNewThreadProjectId(projectId);
     setAtHome(false);
     const provider =
       descriptor?.available_providers.find(
@@ -1883,10 +1910,10 @@ export function App({ client, manager }: AppProps) {
   };
 
   const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
-    if (!selectedProjectId) {
+    if (!newThreadProjectTarget) {
       return;
     }
-    await newThreadForProject(selectedProjectId, workspaceMode);
+    await newThreadForProject(newThreadProjectTarget, workspaceMode);
   };
 
   /** Deletes a project; its committed event drops the rows and their threads. */
@@ -2199,6 +2226,7 @@ export function App({ client, manager }: AppProps) {
       ]);
     }
     revealProject(created.project_id || projectId);
+    setNewThreadProjectId(created.project_id || projectId);
     setExplicitProjectId(created.project_id || projectId);
     setExplicitThreadId(created.thread_id);
     // The fork commits a new thread row; a mutation refresh reconciles the
@@ -2223,6 +2251,7 @@ export function App({ client, manager }: AppProps) {
       return;
     }
     revealProject(target.project_id);
+    setNewThreadProjectId(target.project_id);
     setExplicitProjectId(target.project_id);
     setExplicitThreadId(threadId);
   };
@@ -2639,8 +2668,8 @@ export function App({ client, manager }: AppProps) {
         <SidebarNewThreadMenu
           projects={knownProjects}
           noProjectProject={noProjectProject}
-          currentProjectId={selectedProjectId}
-          noProjectCurrent={explicitProjectId === NO_PROJECT_ID}
+          currentProjectId={newThreadProjectTarget}
+          noProjectCurrent={newThreadProjectId === NO_PROJECT_ID}
           onCreateThread={(projectId) =>
             void newThreadForProject(projectId, "auto")
           }
@@ -2725,13 +2754,9 @@ export function App({ client, manager }: AppProps) {
           selectedThreadId={selectedThreadId}
           threadsByProject={sidebarThreadsByProject}
           onSelectProject={(projectId) => {
-            setAtHome(false);
-            // A header click never opens or replaces an explicitly selected
-            // conversation; with no explicit row the project's newest thread
-            // becomes the visible one.
-            if (explicitThreadId === null) {
-              setExplicitProjectId(projectId);
-            }
+            // A header click only names the next New Thread and composer
+            // target; it never opens, navigates or closes a conversation.
+            setNewThreadProjectId(projectId);
           }}
           onSelectThread={selectThread}
           onCreateThread={(projectId) =>
@@ -2892,8 +2917,13 @@ export function App({ client, manager }: AppProps) {
         activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
         onSelectHost={desktopHosts?.selectHost}
         projects={knownProjects}
-        selectedProjectId={selectedProjectId}
-        onSelectProject={setExplicitProjectId}
+        selectedProjectId={newThreadProjectTarget}
+        onSelectProject={(projectId) => {
+          // The composer's project choice moves the workspace too, so it keeps
+          // the pending target and the existing explicit selection in step.
+          setNewThreadProjectId(projectId);
+          setExplicitProjectId(projectId);
+        }}
         onSelectNoProject={() => void selectNoProject()}
         onNewProject={() => void openNewProject()}
         onStartThread={(mode) => void newThread(mode)}
@@ -2942,7 +2972,7 @@ export function App({ client, manager }: AppProps) {
             type="button"
             aria-label="New Thread"
             title="New Thread"
-            disabled={!selectedProjectId}
+            disabled={!newThreadProjectTarget}
             onClick={() => void newThread("auto")}
             className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:opacity-40"
           >
