@@ -1,39 +1,43 @@
-import type { Thread, ThreadStatus } from "@braid/protocol-ts";
+import type { Project, Thread, ThreadStatus } from "@braid/protocol-ts";
 import { describe, expect, it } from "vitest";
 import {
   ARCHIVED_INITIAL_COUNT,
   ARCHIVED_PAGE_SIZE,
-  buildInboxSections,
-  classifyThread,
+  buildProjectGroups,
   highestPriorityDot,
-  type InboxViewMode,
   nextArchivedCount,
-  type StatusDot,
   statusDot,
-  type ThreadSectionId,
 } from "../features/thread/thread-sections";
 
 /**
- * Public classification contract for the thread inbox. Implementation must
- * export exactly these names from `src/features/thread/thread-sections.ts`:
- * `classifyThread(thread, options)`, `buildInboxSections(threads, options)`,
- * `statusDot(thread)`, `highestPriorityDot(threads)`, `nextArchivedCount(shown)`,
- * `ARCHIVED_INITIAL_COUNT`, `ARCHIVED_PAGE_SIZE`, and the `InboxViewMode`,
- * `ThreadSectionId` and `StatusDot` types.
+ * Public classification contract for the project-grouped sidebar. The module
+ * must export `buildProjectGroups(projects, threads, { nowMs })`, returning one
+ * group per visible project plus global `snoozed` and `archived` lists, and keep
+ * the status-dot and Archived-pagination helpers.
  */
-const NOW = 1_000_000;
+const NOW = 2_000_000;
 
-type Options = { mode: InboxViewMode; workingShelf: boolean; nowMs: number };
+function project(projectId: string, name: string, updatedAt = 100): Project {
+  return {
+    project_id: projectId,
+    name,
+    root_path: `/workspaces/${projectId}`,
+    default_branch: "main",
+    created_at: 10,
+    updated_at: updatedAt,
+  };
+}
 
-const INBOX: Options = { mode: "inbox", workingShelf: true, nowMs: NOW };
-const FOLDERS: Options = { mode: "folders", workingShelf: true, nowMs: NOW };
-
-function row(threadId: string, overrides: Partial<Thread> = {}): Thread {
+function thread(
+  threadId: string,
+  projectId: string,
+  overrides: Partial<Thread> = {},
+): Thread {
   return {
     thread_id: threadId,
-    project_id: "proj-a",
-    workspace_id: "ws-a",
-    title: threadId,
+    project_id: projectId,
+    workspace_id: `ws-${projectId}`,
+    title: `${threadId} title`,
     status: "idle",
     provider: "codex",
     provider_session_id: null,
@@ -52,205 +56,204 @@ function row(threadId: string, overrides: Partial<Thread> = {}): Thread {
 }
 
 const ids = (threads: Thread[]): string[] =>
-  threads.map((thread) => thread.thread_id);
+  threads.map((entry) => entry.thread_id);
 
-describe("thread section classification", () => {
-  it("assigns each thread to exactly one section at the documented precedence", () => {
-    const everything = row("everything", {
-      status: "working" as ThreadStatus,
-      pinned_at: 50,
-      snoozed_until: NOW + 60_000,
-      archived_at: 90,
-    });
-    const pinned = row("pinned", { pinned_at: 50 });
-    const snoozed = row("snoozed", { snoozed_until: NOW + 60_000 });
-    const working = row("working", { status: "auth_required" });
-    const active = row("active");
+function at<T>(items: readonly T[], index: number): T {
+  const item = items[index];
+  if (item === undefined) {
+    throw new Error(`Missing item at index ${index}`);
+  }
+  return item;
+}
 
-    expect(classifyThread(everything, INBOX)).toBe("archived");
-    expect(classifyThread({ ...everything, archived_at: null }, INBOX)).toBe(
-      "snoozed",
-    );
-    expect(
-      classifyThread(
-        { ...everything, archived_at: null, snoozed_until: null },
-        INBOX,
-      ),
-    ).toBe("pinned");
-    expect(classifyThread(pinned, INBOX)).toBe("pinned");
-    expect(classifyThread(snoozed, INBOX)).toBe("snoozed");
-    expect(classifyThread(working, INBOX)).toBe("working");
-    expect(classifyThread(active, INBOX)).toBe("active");
-
-    const result = buildInboxSections(
-      [everything, pinned, snoozed, working, active],
-      INBOX,
-    );
-    const assigned = Object.values(result.bySection).flat();
-    expect(assigned).toHaveLength(5);
-    expect(new Set(assigned.map((thread) => thread.thread_id)).size).toBe(5);
-    expect(ids(result.bySection.archived)).toEqual(["everything"]);
-    expect(ids(result.bySection.snoozed)).toEqual(["snoozed"]);
-    expect(ids(result.bySection.pinned)).toEqual(["pinned"]);
-    expect(ids(result.bySection.working)).toEqual(["working"]);
-    expect(ids(result.bySection.active)).toEqual(["active"]);
-  });
-
-  it("renders sections in Pinned, Active, Working, Snoozed, Archived order", () => {
-    const result = buildInboxSections(
+describe("project-grouped thread sections", () => {
+  it("creates exactly one group per visible project in display order, including empty projects", () => {
+    const projects = [
+      project("proj-one", "One"),
+      project("proj-two", "Two"),
+      project("proj-three", "Three"),
+    ];
+    const result = buildProjectGroups(
+      projects,
       [
-        row("archived", { archived_at: 90 }),
-        row("snoozed", { snoozed_until: NOW + 60_000 }),
-        row("working", { status: "preparing" }),
-        row("active"),
-        row("pinned", { pinned_at: 50 }),
+        thread("t-one", "proj-one", { updated_at: 500 }),
+        thread("t-three", "proj-three", { updated_at: 300 }),
       ],
-      INBOX,
+      { nowMs: NOW },
     );
-    expect(result.sections.map((section) => section.id)).toEqual([
-      "pinned",
-      "active",
-      "working",
-      "snoozed",
-      "archived",
-    ] as ThreadSectionId[]);
-    expect(result.sections.map((section) => section.title)).toEqual([
-      "Pinned",
-      "Active",
-      "Working",
-      "Snoozed",
-      "Archived",
+
+    expect(result.groups.map((group) => group.projectId)).toEqual([
+      "proj-one",
+      "proj-two",
+      "proj-three",
     ]);
+    expect(result.groups.map((group) => group.name)).toEqual([
+      "One",
+      "Two",
+      "Three",
+    ]);
+    expect(result.groups).toHaveLength(3);
+
+    const empty = at(result.groups, 1);
+    expect(empty.threads).toEqual([]);
+    expect(empty.count).toBe(0);
+    expect(empty.statusDot).toBe("none");
+    expect(result.snoozed).toEqual([]);
+    expect(result.archived).toEqual([]);
   });
 
-  it("keeps Working inbox-only and enabled-only, with exactly the four statuses", () => {
-    for (const status of [
-      "preparing",
-      "working",
-      "waiting_approval",
-      "auth_required",
-    ] as ThreadStatus[]) {
-      expect(classifyThread(row(status, { status }), INBOX)).toBe("working");
-      expect(classifyThread(row(status, { status }), FOLDERS)).toBe("active");
-      expect(
-        classifyThread(row(status, { status }), {
-          ...INBOX,
-          workingShelf: false,
-        }),
-      ).toBe("active");
-    }
-    for (const status of [
-      "idle",
-      "interrupted",
-      "error",
-      "unknown",
-    ] as ThreadStatus[]) {
-      expect(classifyThread(row(status, { status }), INBOX)).toBe("active");
-    }
-    expect(
-      classifyThread(
-        row("pinned-working", { status: "working", pinned_at: 50 }),
-        INBOX,
-      ),
-    ).toBe("pinned");
-    expect(
-      classifyThread(
-        row("snoozed-working", {
-          status: "working",
-          snoozed_until: NOW + 60_000,
-        }),
-        INBOX,
-      ),
-    ).toBe("snoozed");
-    expect(
-      classifyThread(
-        row("archived-working", { status: "working", archived_at: 90 }),
-        INBOX,
-      ),
-    ).toBe("archived");
-  });
-
-  it("lists each project's pinned, active and working rows newest-first in folder mode", () => {
-    const result = buildInboxSections(
+  it("places every listed thread in its project group newest first, keeping pinned and working rows", () => {
+    const projects = [project("proj-a", "Alpha"), project("proj-b", "Beta")];
+    const result = buildProjectGroups(
+      projects,
       [
-        row("beta-active", { project_id: "proj-b", updated_at: 60 }),
-        row("alpha", { project_id: "proj-a", updated_at: 90 }),
-        row("newer-alpha", { project_id: "proj-a", updated_at: 200 }),
-        row("scratch", { project_id: "no-project", updated_at: 40 }),
-        row("working", {
-          project_id: "proj-a",
+        thread("older", "proj-a", { updated_at: 100 }),
+        thread("newest", "proj-a", { updated_at: 900 }),
+        thread("pinned", "proj-a", { pinned_at: 200, updated_at: 300 }),
+        thread("working", "proj-a", {
           status: "working",
-          updated_at: 50,
+          updated_at: 600,
         }),
-        row("pinned", {
-          project_id: "proj-b",
-          pinned_at: 50,
-          updated_at: 100,
-        }),
+        thread("beta", "proj-b", { updated_at: 400 }),
       ],
-      { ...FOLDERS, projectNames: { "proj-a": "Alpha", "proj-b": "Beta" } },
+      { nowMs: NOW },
     );
 
-    expect(result.sections.map((section) => section.id)).not.toContain(
-      "active",
-    );
-    expect(result.sections.map((section) => section.id)).not.toContain(
+    const alpha = at(result.groups, 0);
+    expect(ids(alpha.threads)).toEqual([
+      "newest",
       "working",
+      "pinned",
+      "older",
+    ]);
+    expect(alpha.count).toBe(4);
+    expect(alpha.statusDot).toBe("accent");
+    expect(ids(at(result.groups, 1).threads)).toEqual(["beta"]);
+    expect(at(result.groups, 1).count).toBe(1);
+  });
+
+  it("adds a No Project group only when it owns a listed thread and sorts it last", () => {
+    const projects = [project("proj-a", "Alpha")];
+    const withoutScratch = buildProjectGroups(
+      projects,
+      [thread("t", "proj-a", { updated_at: 100 })],
+      { nowMs: NOW },
     );
-    expect(result.folders.map((folder) => folder.projectId)).toEqual([
+    expect(withoutScratch.groups.map((group) => group.projectId)).toEqual([
       "proj-a",
-      "proj-b",
+    ]);
+
+    const withScratch = buildProjectGroups(
+      projects,
+      [
+        thread("t", "proj-a", { updated_at: 100 }),
+        thread("scratch", "no-project", { updated_at: 700 }),
+      ],
+      { nowMs: NOW },
+    );
+    expect(withScratch.groups.map((group) => group.projectId)).toEqual([
+      "proj-a",
       "no-project",
     ]);
-    expect(result.folders.map((folder) => folder.name)).toEqual([
-      "Alpha",
-      "Beta",
-      "No Project",
-    ]);
-
-    const alpha = result.folders[0]!;
-    expect(ids(alpha.threads)).toEqual(["newer-alpha", "alpha", "working"]);
-    expect(alpha.count).toBe(alpha.threads.length);
-    expect(alpha.statusDot).toBe("accent");
-
-    const beta = result.folders[1]!;
-    expect(ids(beta.threads)).toEqual(["pinned", "beta-active"]);
-    expect(beta.count).toBe(beta.threads.length);
-    expect(beta.statusDot).toBe("none");
-
-    expect(ids(result.folders[2]!.threads)).toEqual(["scratch"]);
-    expect(result.folders[2]!.statusDot).toBe("none");
+    expect(at(withScratch.groups, 1).name).toBe("No Project");
+    expect(ids(at(withScratch.groups, 1).threads)).toEqual(["scratch"]);
+    expect(at(withScratch.groups, 1).count).toBe(1);
   });
 
-  it("maps folder header dots by highest status priority", () => {
-    expect(statusDot(row("danger", { status: "auth_required" }))).toBe(
+  it("moves actively snoozed and archived threads into newest-first global lists", () => {
+    const projects = [project("proj-a", "Alpha")];
+    const result = buildProjectGroups(
+      projects,
+      [
+        thread("live", "proj-a", { updated_at: 200 }),
+        thread("snooze-old", "proj-a", {
+          snoozed_until: NOW + 10_000,
+          updated_at: 300,
+        }),
+        thread("snooze-new", "proj-a", {
+          snoozed_until: NOW + 20_000,
+          updated_at: 800,
+        }),
+        thread("archive-old", "proj-a", { archived_at: 50, updated_at: 400 }),
+        thread("archive-new", "proj-a", { archived_at: 60, updated_at: 700 }),
+      ],
+      { nowMs: NOW },
+    );
+
+    expect(ids(at(result.groups, 0).threads)).toEqual(["live"]);
+    expect(ids(result.snoozed)).toEqual(["snooze-new", "snooze-old"]);
+    expect(ids(result.archived)).toEqual(["archive-new", "archive-old"]);
+  });
+
+  it("returns an expired snooze to its project group", () => {
+    const projects = [project("proj-a", "Alpha")];
+    const result = buildProjectGroups(
+      projects,
+      [
+        thread("expired", "proj-a", {
+          snoozed_until: NOW - 1,
+          updated_at: 100,
+        }),
+        thread("boundary", "proj-a", { snoozed_until: NOW, updated_at: 90 }),
+        thread("future", "proj-a", {
+          snoozed_until: NOW + 1_000,
+          updated_at: 80,
+        }),
+      ],
+      { nowMs: NOW },
+    );
+
+    expect(ids(at(result.groups, 0).threads)).toEqual(["expired", "boundary"]);
+    expect(ids(result.snoozed)).toEqual(["future"]);
+    expect(result.archived).toEqual([]);
+  });
+
+  it("handles a host with no projects and no threads", () => {
+    const result = buildProjectGroups([], [], { nowMs: NOW });
+    expect(result.groups).toEqual([]);
+    expect(result.snoozed).toEqual([]);
+    expect(result.archived).toEqual([]);
+  });
+
+  it("maps thread and group dots by highest status priority", () => {
+    expect(
+      statusDot(thread("danger", "proj-a", { status: "auth_required" })),
+    ).toBe("danger");
+    expect(statusDot(thread("danger-2", "proj-a", { status: "error" }))).toBe(
       "danger",
     );
-    expect(statusDot(row("danger-2", { status: "error" }))).toBe("danger");
-    expect(statusDot(row("warning", { status: "waiting_approval" }))).toBe(
-      "warning",
+    expect(
+      statusDot(thread("warning", "proj-a", { status: "waiting_approval" })),
+    ).toBe("warning");
+    expect(
+      statusDot(thread("warning-2", "proj-a", { status: "interrupted" })),
+    ).toBe("warning");
+    expect(statusDot(thread("accent", "proj-a", { status: "preparing" }))).toBe(
+      "accent",
     );
-    expect(statusDot(row("warning-2", { status: "interrupted" }))).toBe(
-      "warning",
+    expect(statusDot(thread("accent-2", "proj-a", { status: "working" }))).toBe(
+      "accent",
     );
-    expect(statusDot(row("accent", { status: "preparing" }))).toBe("accent");
-    expect(statusDot(row("accent-2", { status: "working" }))).toBe("accent");
-    expect(statusDot(row("none", { status: "idle" }))).toBe("none");
+    expect(statusDot(thread("none", "proj-a", { status: "idle" }))).toBe(
+      "none",
+    );
 
     expect(
       highestPriorityDot([
-        row("a", { status: "working" }),
-        row("b", { status: "auth_required" }),
-        row("c", { status: "waiting_approval" }),
+        thread("a", "proj-a", { status: "working" }),
+        thread("b", "proj-a", { status: "auth_required" as ThreadStatus }),
+        thread("c", "proj-a", { status: "waiting_approval" }),
       ]),
-    ).toBe("danger" as StatusDot);
+    ).toBe("danger");
     expect(
       highestPriorityDot([
-        row("a", { status: "preparing" }),
-        row("b", { status: "interrupted" }),
+        thread("a", "proj-a", { status: "preparing" }),
+        thread("b", "proj-a", { status: "interrupted" }),
       ]),
     ).toBe("warning");
-    expect(highestPriorityDot([row("a", { status: "idle" })])).toBe("none");
+    expect(
+      highestPriorityDot([thread("a", "proj-a", { status: "idle" })]),
+    ).toBe("none");
   });
 
   it("paginates Archived ten initially and twenty-five per Show more", () => {
@@ -261,41 +264,20 @@ describe("thread section classification", () => {
     expect(nextArchivedCount(35)).toBe(60);
 
     const archived = Array.from({ length: 80 }, (_, index) =>
-      row(`archived-${index}`, { archived_at: 90, updated_at: index }),
+      thread(`archived-${index}`, "proj-a", {
+        archived_at: 90,
+        updated_at: 1_000 - index,
+      }),
     );
-    const result = buildInboxSections([...archived, row("active")], INBOX);
-    expect(result.bySection.archived).toHaveLength(80);
+    const result = buildProjectGroups([project("proj-a", "Alpha")], archived, {
+      nowMs: NOW,
+    });
+    expect(result.archived).toHaveLength(80);
+    expect(ids(result.archived.slice(0, ARCHIVED_INITIAL_COUNT))).toEqual(
+      ids(archived.slice(0, 10)),
+    );
     expect(
-      ids(result.bySection.archived.slice(0, ARCHIVED_INITIAL_COUNT)),
-    ).toEqual(ids(archived.slice(0, 10)));
-    expect(
-      ids(
-        result.bySection.archived.slice(
-          0,
-          nextArchivedCount(ARCHIVED_INITIAL_COUNT),
-        ),
-      ),
+      ids(result.archived.slice(0, nextArchivedCount(ARCHIVED_INITIAL_COUNT))),
     ).toEqual(ids(archived.slice(0, 35)));
-  });
-
-  it("returns an expired snooze to Pinned or Active from the minute tick alone", () => {
-    const expiredPinned = row("expired-pinned", {
-      pinned_at: 50,
-      snoozed_until: NOW - 1,
-    });
-    const expiredActive = row("expired-active", { snoozed_until: NOW });
-    const future = row("future", { snoozed_until: NOW + 120_000 });
-
-    expect(classifyThread(expiredPinned, INBOX)).toBe("pinned");
-    expect(classifyThread(expiredActive, INBOX)).toBe("active");
-    expect(classifyThread(future, INBOX)).toBe("snoozed");
-
-    const result = buildInboxSections([expiredPinned, expiredActive, future], {
-      ...INBOX,
-      nowMs: NOW + 60_000,
-    });
-    expect(ids(result.bySection.pinned)).toEqual(["expired-pinned"]);
-    expect(ids(result.bySection.active)).toEqual(["expired-active"]);
-    expect(ids(result.bySection.snoozed)).toEqual(["future"]);
   });
 });

@@ -1,5 +1,5 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
-import type { Thread, ThreadStatus } from "@braid/protocol-ts";
+import type { Project, Thread, ThreadStatus } from "@braid/protocol-ts";
 
 /** Sidebar arrangement: one merged inbox or project folders. */
 export type InboxViewMode = "inbox" | "folders";
@@ -67,6 +67,24 @@ export type InboxSections = {
   bySection: Record<ThreadSectionId, Thread[]>;
   sections: InboxSection[];
   folders: InboxFolder[];
+};
+
+/** One project header and the listed conversations beneath it. */
+export type ProjectGroup = {
+  projectId: string;
+  name: string;
+  /** Every non-archived, non-snoozed thread of the project, newest first. */
+  threads: Thread[];
+  /** Number of listed rows, matching `threads.length`. */
+  count: number;
+  statusDot: StatusDot;
+};
+
+/** Project groups plus the global snoozed and archived lists. */
+export type ProjectGroups = {
+  groups: ProjectGroup[];
+  snoozed: Thread[];
+  archived: Thread[];
 };
 
 function isSnoozed(thread: Thread, nowMs: number): boolean {
@@ -150,14 +168,24 @@ function newestFirst(threads: Thread[]): Thread[] {
   return [...threads].sort((left, right) => right.updated_at - left.updated_at);
 }
 
-function projectName(
-  projectId: string,
-  projectNames: Record<string, string> | undefined,
-): string {
+function projectName(projectId: string, explicitName?: string): string {
   return (
-    projectNames?.[projectId] ??
-    (projectId === NO_PROJECT_ID ? "No Project" : projectId)
+    explicitName ?? (projectId === NO_PROJECT_ID ? "No Project" : projectId)
   );
+}
+
+function projectGroup(
+  projectId: string,
+  name: string,
+  rows: Thread[],
+): ProjectGroup {
+  return {
+    projectId,
+    name,
+    threads: newestFirst(rows),
+    count: rows.length,
+    statusDot: highestPriorityDot(rows),
+  };
 }
 
 /**
@@ -224,18 +252,69 @@ export function buildInboxSections(
     orderedProjectIds.push(NO_PROJECT_ID);
   }
 
-  const folders: InboxFolder[] = orderedProjectIds.map((projectId) => {
-    // `byProject` already excludes archived and snoozed rows, and it keeps
-    // pinned and working rows alongside active ones, so a folder is complete.
-    const rows = byProject.get(projectId) ?? [];
-    return {
+  const folders: InboxFolder[] = orderedProjectIds.map((projectId) =>
+    projectGroup(
       projectId,
-      name: projectName(projectId, options.projectNames),
-      threads: newestFirst(rows),
-      count: rows.length,
-      statusDot: highestPriorityDot(rows),
-    };
-  });
+      projectName(projectId, options.projectNames?.[projectId]),
+      byProject.get(projectId) ?? [],
+    ),
+  );
 
   return { bySection, sections, folders };
+}
+
+/**
+ * Groups every visible project in display order, including projects with no
+ * listed conversations. Archived rows win over a snooze; snoozed rows leave
+ * their project and join one global list, and No Project sorts last.
+ */
+export function buildProjectGroups(
+  projects: Project[],
+  threads: Thread[],
+  options: { nowMs: number },
+): ProjectGroups {
+  const byProject = new Map<string, Thread[]>();
+  const snoozed: Thread[] = [];
+  const archived: Thread[] = [];
+
+  for (const thread of threads) {
+    if (thread.archived_at !== null && thread.archived_at !== undefined) {
+      archived.push(thread);
+      continue;
+    }
+    if (isSnoozed(thread, options.nowMs)) {
+      snoozed.push(thread);
+      continue;
+    }
+    const rows = byProject.get(thread.project_id) ?? [];
+    rows.push(thread);
+    byProject.set(thread.project_id, rows);
+  }
+
+  const groups: ProjectGroup[] = [];
+  for (const project of projects) {
+    if (project.project_id === NO_PROJECT_ID) {
+      continue;
+    }
+    groups.push(
+      projectGroup(
+        project.project_id,
+        projectName(project.project_id, project.name || undefined),
+        byProject.get(project.project_id) ?? [],
+      ),
+    );
+  }
+
+  const scratchRows = byProject.get(NO_PROJECT_ID);
+  if (scratchRows !== undefined && scratchRows.length > 0) {
+    groups.push(
+      projectGroup(NO_PROJECT_ID, projectName(NO_PROJECT_ID), scratchRows),
+    );
+  }
+
+  return {
+    groups,
+    snoozed: newestFirst(snoozed),
+    archived: newestFirst(archived),
+  };
 }
