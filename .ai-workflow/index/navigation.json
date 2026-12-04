@@ -1250,20 +1250,8 @@
           "visibility": "public"
         },
         {
-          "file": "src/features/thread/thread-sections.ts",
-          "name": "classifyThread",
-          "kind": "function",
-          "visibility": "public"
-        },
-        {
           "file": "src/components/agentic/work-log.tsx",
           "name": "WorkLog",
-          "kind": "function",
-          "visibility": "public"
-        },
-        {
-          "file": "src/features/thread/thread-sections.ts",
-          "name": "buildInboxSections",
           "kind": "function",
           "visibility": "public"
         },
