@@ -81,10 +81,6 @@ export type ThreadRowProps = {
   projectId: string;
   projectName: string;
   projectPath: string;
-  /** Names the project inline for rows outside a project header. */
-  showProjectName?: boolean;
-  /** Visible label when the title itself must stay unrendered. */
-  displayTitle?: string;
   /** Whether the workspace currently shows this thread. */
   selected: boolean;
   /** Whether the row belongs to the sidebar's multi-selection. */
@@ -114,16 +110,14 @@ export type ThreadRowProps = {
 /**
  * One sidebar conversation row. The title button selects the thread; hovering
  * or focusing the row reveals its sibling arrangement and actions controls,
- * and the title swaps for an inline editor while renaming. Project name, status
- * dot and snooze/archive markers are the only metadata the row carries.
+ * and the title swaps for an inline editor while renaming. The title, status
+ * dot, relative activity and snooze marker are the only visible metadata.
  */
 export function ThreadRow({
   thread,
   projectId,
   projectName,
   projectPath,
-  showProjectName = false,
-  displayTitle,
   selected,
   multiSelected = false,
   nowMs,
@@ -168,7 +162,6 @@ export function ThreadRow({
   }, [renameRequest, thread.title]);
 
   const title = thread.title.trim() || "New thread";
-  const visibleTitle = displayTitle ?? title;
   const archived =
     thread.archived_at !== null && thread.archived_at !== undefined;
   const snoozed =
@@ -272,7 +265,7 @@ export function ThreadRow({
       ) : (
         <button
           type="button"
-          aria-label={archived ? "Select thread" : title}
+          aria-label={title}
           onClick={() => onSelect?.(thread.thread_id, projectId)}
           className={cn(
             "flex w-full items-center gap-2 px-2 py-1.5 pr-12 text-left text-sm",
@@ -292,20 +285,7 @@ export function ThreadRow({
               )}
             />
           )}
-          <span className="min-w-0 flex-1 truncate">{visibleTitle}</span>
-          {showProjectName ? (
-            <span className="max-w-24 shrink-0 truncate text-[11px] text-muted-foreground">
-              {projectName}
-            </span>
-          ) : null}
-          {archived ? (
-            <span
-              data-thread-marker="archived"
-              className="shrink-0 rounded-sm bg-surface-raised px-1 text-[10px] text-muted-foreground"
-            >
-              Archived
-            </span>
-          ) : null}
+          <span className="min-w-0 flex-1 truncate">{title}</span>
           {snoozed ? (
             <span
               data-thread-marker="snoozed"

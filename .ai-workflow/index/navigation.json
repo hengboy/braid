@@ -1250,20 +1250,8 @@
           "visibility": "public"
         },
         {
-          "file": "src/features/thread/thread-sections.ts",
-          "name": "classifyThread",
-          "kind": "function",
-          "visibility": "public"
-        },
-        {
           "file": "src/components/agentic/work-log.tsx",
           "name": "WorkLog",
-          "kind": "function",
-          "visibility": "public"
-        },
-        {
-          "file": "src/features/thread/thread-sections.ts",
-          "name": "buildInboxSections",
           "kind": "function",
           "visibility": "public"
         },
@@ -1469,7 +1457,7 @@
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders projects, thread inbox and folder sidebar with durable arrangement, bounded navigation history, search and filter, row selection and drag, composer thread references, transient undo, the virtualized timeline, the categorised work log and tool inspectors, live work state, workspace-file and image previews, the queue bar, the multi-host switcher with remote-host administration, approval inbox with ordered question fields, questionnaire cards and the sticky question panel, subagent rows and child pane, worktree setup, compaction and model-switch dividers, the guarded fork action, settings dialog, remote directory browsing, pull-request badges and handoff cards, Usage, Pull requests and Issues tool pages, provider and desktop update surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and a collapsible Archived group, inline agent brand marks, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration, fork and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders one project-grouped sidebar body with project headers in display order, No Project last while it owns listed threads, a global Snoozed section inside the scroll area, a fixed Archived footer section above the action row with 10/25 pagination, simplified rows without project or Archived labels, bounded navigation history, search and filter, row selection and drag, composer thread references, transient undo, the virtualized timeline, the categorised work log and tool inspectors, live work state, workspace-file and image previews, the queue bar, the multi-host switcher with remote-host administration, approval inbox with ordered question fields, questionnaire cards and the sticky question panel, subagent rows and child pane, worktree setup, compaction and model-switch dividers, the guarded fork action, settings dialog, remote directory browsing, pull-request badges and handoff cards, Usage, Pull requests and Issues tool pages, provider and desktop update surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context without Inbox, Folders or Working-shelf controls and without a sidebar preference group, inline agent brand marks, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration, fork and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
@@ -1643,26 +1631,26 @@
     {
       "id": "sidebar-inbox",
       "name": "Thread inbox, arrangement and navigation",
-      "aliases": ["sidebar-inbox", "thread-inbox", "thread-sections", "folder-view", "thread-pin", "thread-snooze", "archived-pagination", "thread-drag", "composer-thread-reference", "navigation-history", "arrangement-undo"],
+      "aliases": ["sidebar-inbox", "thread-inbox", "thread-sections", "project-grouped-sidebar", "thread-pin", "thread-snooze", "archived-pagination", "thread-drag", "composer-thread-reference", "navigation-history", "arrangement-undo"],
       "module_root": "workbench-ui",
       "entries": ["src/features/thread/thread-sections.ts"],
       "symbols": [
         {
           "file": "src/features/thread/thread-sections.ts",
-          "name": "classifyThread",
+          "name": "buildProjectGroups",
           "kind": "function",
           "visibility": "public"
         },
         {
           "file": "src/features/thread/thread-sections.ts",
-          "name": "buildInboxSections",
-          "kind": "function",
+          "name": "ProjectGroup",
+          "kind": "type",
           "visibility": "public"
         },
         {
           "file": "src/features/thread/thread-sections.ts",
-          "name": "statusDot",
-          "kind": "function",
+          "name": "ProjectGroups",
+          "kind": "type",
           "visibility": "public"
         },
         {
@@ -1698,7 +1686,6 @@
         "src/features/projects/SidebarFooter.tsx",
         "src/features/projects/SidebarNewThreadMenu.tsx",
         "src/features/projects/SidebarProjectFilter.tsx",
-        "src/features/projects/SidebarViewMenu.tsx",
         "src/features/thread/Composer.tsx",
         "src/features/thread/SnoozeDialog.tsx",
         "src/features/thread/ThreadActionsMenu.tsx",
@@ -1720,7 +1707,7 @@
       "depends_on": ["protocol", "client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Classifies every thread into one Pinned/Active/Working/Snoozed/Archived section with the documented precedence, renders inbox and folder arrangements with No Project visibility and Archived pagination, aligns the inbox section titles with the PROJECTS heading, keeps the footer's Usage, Pull requests, Issues, Settings and Approvals controls in one icon-only row, persists sidebar mode and Working shelf, searches titles and turn text through the bounded read, records a 50-entry navigation history, and offers selection, drag, context menus, composer thread references and transient arrangement undo.",
+      "responsibility": "Groups every visible project into a name-only header toggle carrying its row count and highest-priority status dot, sorts No Project last and only while it owns a listed thread, adds one global Snoozed section, shows simplified title/status/activity/Snoozed rows without project or Archived labels, keeps Archived outside the scrollable list as a fixed footer section above the action row with 10/25 pagination and a preserved reveal count, renders search results in place of the grouped list while the Archived header stays fixed, keeps the footer's Usage, Pull requests, Issues, Settings and Approvals controls in one icon-only row, records a 50-entry navigation history, and offers selection, drag, context menus, composer thread references and transient arrangement undo.",
       "read_scope": [
         "src/__tests__/navigation-history.test.ts",
         "src/__tests__/sidebar-inbox.test.tsx",
@@ -1733,7 +1720,6 @@
         "src/features/projects/SidebarFooter.tsx",
         "src/features/projects/SidebarNewThreadMenu.tsx",
         "src/features/projects/SidebarProjectFilter.tsx",
-        "src/features/projects/SidebarViewMenu.tsx",
         "src/features/thread/Composer.tsx",
         "src/features/thread/SnoozeDialog.tsx",
         "src/features/thread/ThreadActionsMenu.tsx",

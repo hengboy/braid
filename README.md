@@ -47,11 +47,11 @@ isolated worktree, restore a checkpoint, run a Quick Action in a terminal, brows
 directories, read pull-request stacks, export redacted diagnostics and switch between federated
 hosts. The session view adds a categorised work log, live work state, workspace-file previews,
 multi-field questions, parent-stream subagents, worktree setup, compaction and model-switch
-dividers, and a guarded conversation fork. The sidebar works as a merged inbox or project
-folders, with durable pin and snooze, bounded title-and-message search, Usage, Pull requests and
-Issues tool pages, transient undo and composer references; supported provider CLIs and, where
-release infrastructure exists, the signed desktop app update from the same surface. The database
-schema stays additive, so an older build
+dividers, and a guarded conversation fork. The sidebar is one project-grouped list with a fixed
+Archived section above the footer, durable pin and snooze, bounded title-and-message search, Usage,
+Pull requests and Issues tool pages, transient undo and composer references; supported provider CLIs
+and, where release infrastructure exists, the signed desktop app update from the same surface. The
+database schema stays additive, so an older build
 keeps reading its own rows.
 
 ## Repository layout
@@ -520,35 +520,45 @@ either through the two-command tray IPC group (`update_tray_badge`, `update_tray
 `braid://tray-action` event. The native shell receives labels, ids and counts only — never an
 endpoint or a credential.
 
-## Sidebar inbox, tool pages and updates
+## Sidebar, tool pages and updates
 
-The sidebar is the primary navigation surface, and the same host algorithms drive both arrangements.
+The sidebar is the primary navigation surface: one project-grouped conversation list with a fixed
+Archived section above the footer.
 
-- **Inbox or folders.** `src/features/thread/thread-sections.ts` assigns every thread to exactly one
-  of Pinned, Active, Working, Snoozed or Archived, in that precedence; Archived is any archived row
-  under the section id `archived`, a future snooze wins over a pin, and Working is exactly preparing,
-  working, waiting-approval and auth-required while the Working shelf is enabled. The inbox sections
-  are host-wide status groups of that one list, not children of the PROJECTS heading; only folder
-  mode nests rows under project folders, folding pinned and active rows into them while Snoozed and
-  Archived stay global, merges the hidden No Project threads and sorts their folder last. Pinned,
-  Active, Working, Snoozed and Archived share one title left edge with the PROJECTS heading, and a
-  group's status dot trails the title instead of shifting it. Archived shows 10 rows first and 25
-  more per **Show more**. The choice and the Working shelf persist as `sidebar.mode` and
-  `sidebar.workingShelf` beside the existing preferences.
+- **Project-grouped list.** `src/features/thread/thread-sections.ts` exports `buildProjectGroups`,
+  which returns one `ProjectGroup` per visible project in the host's display order plus a global
+  snoozed list and an archived list. Every thread that is neither archived nor snoozed appears under
+  its project, newest first; archived wins over a future snooze; No Project appears last only while
+  it owns a listed conversation, and a project with no listed conversation keeps its header and an
+  empty-state line. Each header is a name-only toggle with its count and highest-priority status dot,
+  with no leading chevron or folder icon; clicking a collapsed name also makes that project the
+  target of the next New Thread, an expanded-header click only collapses it, and no header click
+  opens a conversation. The project, Snoozed and Archived titles share one left edge. Archived starts
+  with 10 rows and reveals 25 more per **Show more**, keeping the revealed count across a collapse.
+- **Fixed Archived and global Snoozed.** Snoozed threads leave their project for one host-wide
+  section inside the scroll area. The Archived section sits outside that scroll area, fixed
+  immediately above the footer action row, with its count on the left, its trailing chevron as the
+  sidebar's only disclosure control, and its rows opening above the header inside a bounded scroll.
+  Its rows keep unarchive, rename, copy, delete, selection, drag and single or batch context menus,
+  and the section still accepts archive drops.
 - **Durable arrangement.** `thread_pin`, `thread_unpin`, `thread_snooze` and `thread_wake` write the
   nullable `pinned_at` and `snoozed_until` columns from migration `0006_thread_arrangement.sql`.
   A snooze must end strictly in the future and within ten years; pin and snooze reject an archived
   thread, and archiving keeps the arrangement markers. Rows support Cmd/Ctrl and Shift selection,
-  batch context menus, pin/snooze/wake/archive actions, drag to Pinned or Archived, and a composer
+  batch context menus, pin/snooze/wake/archive actions, drag to Archived, and a composer
   drop that inserts one `braid-ctx://v1/thread/<id>` reference per row.
 - **Search, filter and history.** The fixed toolbar searches thread titles and persisted turn text
   through `GET /api/threads/search`, bounded to 50 rows, with title matches first, deduplicated
   threads and a local title fallback for a host that predates the route. Arrow keys move the
-  highlight and Enter opens a result. The project filter narrows the inbox and shows a No Project
-  choice only while that space has threads; header back/forward, `Alt+ArrowLeft`/`Alt+ArrowRight`
-  and the Braid mark step through a bounded 50-entry thread history. `Mod+B` and the desktop
-  collapse control persist `layout.sidebarCollapsed`, and an eight-second undo notice reverses the
-  latest accepted arrangement, also through `Mod+Z`.
+  highlight and Enter opens a result, and an active search replaces the scrollable list while the
+  fixed Archived header stays in place. The project filter narrows the project groups and the live
+  Archived projection and shows a No Project choice only while that space has threads; header
+  back/forward, `Alt+ArrowLeft`/`Alt+ArrowRight` and the Braid mark step through a bounded 50-entry
+  thread history. `Mod+B` and the desktop collapse control persist `layout.sidebarCollapsed`, and an
+  eight-second undo notice reverses the latest accepted arrangement, also through `Mod+Z`. The
+  sidebar has no view switch or Working-shelf preference: `sidebar.mode`, `sidebar.workingShelf` and
+  `SidebarPreferences` are removed, and an old stored `sidebar` group is ignored and dropped on the
+  next preference write while every other group survives.
 - **Tool pages.** Usage aggregates `proj_turns.usage_json` over a trailing period clamped to
   `1..=365` by provider, model and project, resolving project names and the No Project label.
   Pull requests and Issues read live forge data per project and gate on `supports_pr_sync` and

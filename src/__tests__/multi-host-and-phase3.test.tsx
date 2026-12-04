@@ -926,7 +926,6 @@ describe("remote filesystem browsing and capability degradation", () => {
       selectedProjectId: null,
       onSelectProject: vi.fn(),
       onCreateProject: vi.fn(async () => undefined),
-      onToggleAutoWorktree: vi.fn(),
       mode: "tauri" as const,
     };
 
@@ -993,7 +992,6 @@ describe("remote filesystem browsing and capability degradation", () => {
         projects={[trayProject("proj-1", "braid")]}
         threadsByProject={{ "proj-1": [phase3Thread()] }}
         selectedProjectId="proj-1"
-        sidebarMode="folders"
         hostKind="local_embedded"
       />,
     );
@@ -1145,7 +1143,6 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
       threads: Thread[];
       threadsByProject?: Record<string, Thread[]>;
       projects?: Project[];
-      mode?: "inbox" | "folders";
       selectedThreadId: string | null;
       selectedProjectId: string | null;
       onSelectThread: (id: string) => void;
@@ -1190,7 +1187,6 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
         projects={[project]}
         selectedThreadId="thread-1"
         selectedProjectId="proj-1"
-        mode="folders"
         onSelectThread={vi.fn()}
         onSelectProject={vi.fn()}
         onNewThread={vi.fn()}
@@ -1605,10 +1601,6 @@ describe("real App workbench wiring", () => {
   });
 
   it("approval_inbox_jump_expands_a_collapsed_target_project", async () => {
-    localStorage.setItem(
-      "braid.preferences",
-      JSON.stringify({ sidebar: { mode: "folders", workingShelf: true } }),
-    );
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
 
@@ -1616,7 +1608,7 @@ describe("real App workbench wiring", () => {
       name: /projects/i,
     });
     const braidRow = within(sidebar).getByRole("button", {
-      name: "braid folder",
+      name: "braid",
     });
     expect(braidRow).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(braidRow);
@@ -3389,11 +3381,7 @@ describe("project actions reveal visibility by host", () => {
     localStorage.clear();
     platformHarness.mode = "tauri";
     platformHarness.revealInFileManager.mockClear();
-    // Project rows live in the folder view; the default inbox is a flat list.
-    localStorage.setItem(
-      "braid.preferences",
-      JSON.stringify({ sidebar: { mode: "folders", workingShelf: true } }),
-    );
+    // Project headers are the only sidebar arrangement; groups render by default.
   });
 
   function menuEntry(name: RegExp): HTMLElement | null {
@@ -3411,7 +3399,7 @@ describe("project actions reveal visibility by host", () => {
 
   async function openActions(): Promise<void> {
     const header = document.querySelector('[data-project-id="proj-1"]');
-    expect(header, "project header in the folder view").not.toBeNull();
+    expect(header, "project header in the grouped list").not.toBeNull();
     const row = (header as HTMLElement).closest("div") as HTMLElement | null;
     expect(row, "project row").not.toBeNull();
     fireEvent.mouseEnter(row as HTMLElement);
@@ -3463,7 +3451,6 @@ describe("project actions reveal visibility by host", () => {
         threadsByProject={{ "proj-1": [] }}
         selectedProjectId="proj-1"
         mode="tauri"
-        sidebarMode="folders"
         hostKind="remote_headless"
         onCreateProject={vi.fn(async () => undefined)}
       />,
