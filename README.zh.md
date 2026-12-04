@@ -36,9 +36,10 @@ Braid 已跑通完整的本地闭环：注册项目、创建线程、提交消�
 轮次、断线重连并恢复、评审隔离 worktree、还原检查点、在终端中运行 Quick Action、浏览对等宿主的目录、
 读取 pull request 栈、导出脱敏诊断信息，并在联邦宿主之间切换。会话视图新增分类工作日志、实时工作
 状态、工作区文件预览、多字段问题、父流子代理、工作树初始化、压缩与模型切换分隔线，以及带守卫的
-对话分叉。侧边栏可作为合并收件箱或项目文件夹使用，支持持久置顶与稍后提醒、有界的标题与消息搜索、
-用量 / 拉取请求 / 议题工具页、临时撤销与撰写器引用，并可从同一界面更新受支持的 provider CLI，以及
-在具备发布基础设施时更新已签名的桌面应用。数据库 schema 保持追加式，因此旧构建仍能读取自己的行。
+对话分叉。侧边栏是一份按项目分组的列表，归档区固定在页脚上方，支持持久置顶与稍后提醒、有界的标题与
+消息搜索、用量 / 拉取请求 / 议题工具页、临时撤销与撰写器引用，并可从同一界面更新受支持的 provider
+CLI，以及在具备发布基础设施时更新已签名的桌面应用。数据库 schema 保持追加式，因此旧构建仍能读取自己
+的行。
 
 ## 仓库结构
 
@@ -448,29 +449,35 @@ cargo tauri build                                # 需要 Tauri CLI
 不会重建，并把选中的条目通过双命令托盘 IPC 组（`update_tray_badge`、`update_tray_menu`）或
 `braid://tray-action` 事件回传。原生外壳只接收标签、id 与计数，绝不接收端点或凭据。
 
-## 侧边栏收件箱、工具页与更新
+## 侧边栏、工具页与更新
 
-侧边栏是主要的导航界面，两种排列由同一套宿主算法驱动。
+侧边栏是主要的导航界面：一份按项目分组的会话列表，归档区固定在页脚上方。
 
-- **收件箱或文件夹。** `src/features/thread/thread-sections.ts` 把每个线程恰好归入 Pinned、Active、
-  Working、Snoozed 或 Archived 之一，优先级同上；Archived 是任何已归档行，其分组 id 为 `archived`，
-  未来的稍后提醒优先于置顶，Working 在启用 Working 层架时恰好是 preparing、working、waiting-approval
-  与 auth-required。收件箱分组是这同一份列表的宿主级状态分组，而不是 PROJECTS 标题的子级；只有文件夹
-  模式把行嵌套在项目文件夹下，将置顶与活跃行折入其中而 Snoozed 与 Archived 保持全局，合并隐藏的
-  No Project 线程并把其文件夹排在最后。Pinned、Active、Working、Snoozed 与 Archived 的标题与
-  PROJECTS 标题共享同一左边缘，分组的状态点跟在标题之后而不使标题位移。Archived 先显示 10 行，每次
-  **Show more** 再显示 25 行。该选择与 Working 层架以 `sidebar.mode` 和 `sidebar.workingShelf` 与
-  既有偏好一同持久化。
+- **按项目分组。** `src/features/thread/thread-sections.ts` 导出 `buildProjectGroups`，按宿主的项目
+  显示顺序为每个可见项目返回一个 `ProjectGroup`，并附带全局的稍后提醒列表与归档列表。每个既未归档
+  也未稍后提醒的线程按最新优先出现在其项目下；归档优先于未来的稍后提醒；No Project 仅在其拥有已
+  列出会话时排在最后，而没有已列出会话的项目仍保留标题与一行空状态。每个标题是仅以名称为开关的
+  按钮，保留计数与最高优先级状态点，且没有前置的折叠箭头或文件夹图标；点击已折叠的名称还会把该项目
+  设为下一次 New Thread 的目标，而点击已展开的标题只会收起它，任何标题点击都不会打开会话。项目、
+  Snoozed 与 Archived 标题共享同一左边缘。Archived 先显示 10 行，每次 **Show more** 再显示 25 行，
+  并在折叠后保留已展开的行数。
+- **固定归档区与全局稍后提醒。** 稍后提醒的线程离开其项目，进入滚动区内唯一的宿主级分组。Archived
+  分组位于该滚动区之外，固定在页脚操作行正上方，左侧为计数，右侧的尾部折叠箭头是侧边栏唯一的展开
+  控件，其行在标题上方、于有界滚动区内展开。其行保留取消归档、重命名、复制、删除、多选、拖拽与单个
+  或批量上下文菜单，该分组仍然接受归档拖放。
 - **持久排列。** `thread_pin`、`thread_unpin`、`thread_snooze` 与 `thread_wake` 写入迁移
   `0006_thread_arrangement.sql` 带来的可空 `pinned_at` 与 `snoozed_until` 列。稍后提醒必须严格在未来
   且不超过十年；置顶与稍后提醒拒绝已归档线程，归档会保留排列标记。行支持 Cmd/Ctrl 与 Shift 多选、
-  批量上下文菜单、置顶/稍后提醒/唤醒/归档操作、拖到 Pinned 或 Archived，以及向撰写器拖放时为每行插入
+  批量上下文菜单、置顶/稍后提醒/唤醒/归档操作、拖到 Archived，以及向撰写器拖放时为每行插入
   一个 `braid-ctx://v1/thread/<id>` 引用。
 - **搜索、筛选与历史。** 固定工具栏通过 `GET /api/threads/search` 搜索线程标题与已持久化的轮次文本，
   上限 50 行，标题匹配优先、线程去重，对早于该路由的宿主回退到本地标题搜索。方向键移动高亮，Enter
-  打开结果。项目筛选收窄收件箱，并仅在该空间有线程时显示 No Project 选项；标题栏后退/前进、
+  打开结果，激活的搜索会替换滚动列表，而固定的 Archived 标题保持原位。项目筛选收窄项目分组与实时的
+  归档投影，并仅在该空间有线程时显示 No Project 选项；标题栏后退/前进、
   `Alt+ArrowLeft`/`Alt+ArrowRight` 与 Braid 标记在至多 50 条的线程历史中移动。`Mod+B` 与桌面折叠控件
-  持久化 `layout.sidebarCollapsed`，八秒撤销提示可反向最近一次被接受的排列，也支持 `Mod+Z`。
+  持久化 `layout.sidebarCollapsed`，八秒撤销提示可反向最近一次被接受的排列，也支持 `Mod+Z`。侧边栏
+  没有视图切换或 Working 层架偏好：`sidebar.mode`、`sidebar.workingShelf` 与 `SidebarPreferences` 已
+  移除，旧的 `sidebar` 组会被忽略并在下一次偏好写入时丢弃，而其他分组全部保留。
 - **工具页。** Usage 按 provider、模型与项目聚合 `proj_turns.usage_json`，周期钳制在 `1..=365` 天，
   并解析项目名与 No Project 标签。Pull requests 与 Issues 按项目读取实时代码托管数据，分别以
   `supports_pr_sync` 与 `supports_issue_sync` 为门控；缺少对应能力位的旧对等宿主隐藏该入口，而缺失或
