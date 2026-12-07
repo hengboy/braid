@@ -431,6 +431,9 @@ describe("project-grouped sidebar search and filter", () => {
       ).toBeInTheDocument();
     });
     expect(within(listScroller()).queryByText("Alpha thread")).toBeNull();
+    expect(
+      within(listScroller()).queryByRole("button", { name: /^Alpha$/ }),
+    ).toBeNull();
     expect(archivedRegion()).toBeInTheDocument();
   });
 
@@ -884,6 +887,35 @@ describe("project-grouped sidebar search and filter", () => {
     expect(client.http.listArchivedThreads).toHaveBeenCalledTimes(1);
   });
 
+  it("hides the No Project group when its thread list settles empty", async () => {
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    projectsByThread.set("proj-a", ["thread-a"]);
+    projectsByThread.set(NO_PROJECT_ID, []);
+
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() =>
+      expect(
+        within(root).getByRole("button", { name: /^Alpha$/ }),
+      ).toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(client.http.listThreads).toHaveBeenCalledWith(NO_PROJECT_ID),
+    );
+
+    expect(
+      within(root).queryByRole("button", { name: /^No Project$/ }),
+    ).toBeNull();
+    expect(
+      within(root).queryByRole("button", {
+        name: "New thread in No Project",
+      }),
+    ).toBeNull();
+  });
+
   it("offers No Project only while that space owns a listed thread", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
@@ -1138,23 +1170,6 @@ const MENU_SOURCE = firstRawSource(
     eager: true,
   }) as Record<string, string>,
 );
-
-function modelCatalog() {
-  return [
-    {
-      provider_id: "codex",
-      name: "Codex",
-      models: [
-        {
-          id: "codex-model",
-          name: "Codex model",
-          default_reasoning_effort: "medium",
-          reasoning_efforts: ["low", "medium", "high"],
-        },
-      ],
-    },
-  ];
-}
 
 /** Newly grouped sidebar contract plus preserved row/section interactions. */
 describe("project groups, sections and row interactions", () => {
@@ -2309,10 +2324,11 @@ describe("sidebar project navigation polish", () => {
 
     await user.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await user.click(homeButton());
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
     expect(
-      within(listScroller()).getByRole("button", { name: "Alpha" }),
+      await within(listScroller()).findByRole("button", { name: "Alpha" }),
     ).toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
   });
 
   it("reveals a folder-add control on the PROJECTS header that still opens registration", async () => {
@@ -2359,7 +2375,9 @@ describe("sidebar project navigation polish", () => {
     renderApp(client);
     const root = await sidebar();
     const alpha = await within(root).findByRole("button", { name: "Alpha" });
-    const noProject = within(root).getByRole("button", { name: "No Project" });
+    const noProject = await within(root).findByRole("button", {
+      name: "No Project",
+    });
     const alphaGroup = alpha.parentElement as HTMLElement;
     const noProjectGroup = noProject.parentElement as HTMLElement;
     fireEvent.mouseEnter(alphaGroup);

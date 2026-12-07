@@ -371,43 +371,19 @@ export function ThreadListColumn({
       buildProjectGroups(displayProjects, flatThreads, { nowMs: snoozeNowMs }),
     [displayProjects, flatThreads, snoozeNowMs],
   );
-  const projectRows = useMemo(() => {
-    const rows = projectGroups.groups.map((group) => ({
-      group,
-      project:
-        group.projectId === NO_PROJECT_ID
-          ? noProjectPlaceholder
-          : (displayProjects.find(
-              (project) => project.project_id === group.projectId,
-            ) ?? syntheticProject(group.projectId, group.name)),
-    }));
-    // The hidden space keeps its header as soon as the host exposes it, so the
-    // group stays reachable while its first row read is still settling.
-    if (
-      noProjectProject !== null &&
-      noProjectProject !== undefined &&
-      noProjectThreads !== undefined &&
-      !rows.some((row) => row.group.projectId === NO_PROJECT_ID)
-    ) {
-      rows.push({
-        group: {
-          projectId: NO_PROJECT_ID,
-          name: noProjectPlaceholder.name,
-          threads: [],
-          count: 0,
-          statusDot: "none",
-        },
-        project: noProjectPlaceholder,
-      });
-    }
-    return rows;
-  }, [
-    projectGroups.groups,
-    displayProjects,
-    noProjectPlaceholder,
-    noProjectProject,
-    noProjectThreads,
-  ]);
+  const projectRows = useMemo(
+    () =>
+      projectGroups.groups.map((group) => ({
+        group,
+        project:
+          group.projectId === NO_PROJECT_ID
+            ? noProjectPlaceholder
+            : (displayProjects.find(
+                (project) => project.project_id === group.projectId,
+              ) ?? syntheticProject(group.projectId, group.name)),
+      })),
+    [projectGroups.groups, displayProjects, noProjectPlaceholder],
+  );
   const snoozedThreads = projectGroups.snoozed;
 
   // The archive route is the live host-wide projection; without it the locally
@@ -582,132 +558,139 @@ export function ThreadListColumn({
             onSelect={search.onSelect}
             onHighlight={search.onHighlight}
           />
-        ) : null}
-        {hideHeading ? null : (
-          <h2 className="px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-            Projects
-          </h2>
-        )}
-        {projectsCollapsed ? null : (
-          <div id="sidebar-projects-list" className="flex flex-col gap-1">
-            {projectRows.length === 0 ? (
-              <p className="px-2 text-xs text-muted-foreground">
-                No projects yet.
-              </p>
-            ) : (
-              <ul className="flex flex-col gap-1">
-                {projectRows.map(({ group, project }) => {
-                  const collapsed = collapsedMap[group.projectId] === true;
-                  const isNoProject = group.projectId === NO_PROJECT_ID;
-                  const controlsId = `project-threads-${group.projectId}`;
-                  return (
-                    <li key={group.projectId} className="flex flex-col">
-                      <div className="group relative flex flex-col">
-                        <ProjectHeader
-                          projectId={group.projectId}
-                          name={projectNameForId(group.projectId)}
-                          dot={group.statusDot}
-                          collapsed={collapsed}
-                          controlsId={controlsId}
-                          onToggle={(projectId) =>
-                            setCollapsed(
-                              projectId,
-                              collapsedMap[projectId] !== true,
-                            )
-                          }
-                          onSelectProject={onSelectProject}
-                        />
-                        {!isNoProject || onCreateThread ? (
-                          <div
-                            className={cn(
-                              "pointer-events-none absolute top-1 right-1 flex items-center gap-0.5 opacity-0 transition-opacity",
-                              "group-hover:pointer-events-auto group-hover:opacity-100",
-                              "group-focus-within:pointer-events-auto group-focus-within:opacity-100",
-                            )}
-                          >
-                            {onCreateThread ? (
-                              <button
-                                type="button"
-                                aria-label={`New thread in ${projectNameForId(group.projectId)}`}
-                                title="New Thread"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  onCreateThread(
-                                    isNoProject
-                                      ? NO_PROJECT_ID
-                                      : group.projectId,
-                                  );
-                                }}
-                                className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        ) : (
+          <>
+            {hideHeading ? null : (
+              <h2 className="px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+                Projects
+              </h2>
+            )}
+            {projectsCollapsed ? null : (
+              <div id="sidebar-projects-list" className="flex flex-col gap-1">
+                {projectRows.length === 0 ? (
+                  <p className="px-2 text-xs text-muted-foreground">
+                    No projects yet.
+                  </p>
+                ) : (
+                  <ul className="flex flex-col gap-1">
+                    {projectRows.map(({ group, project }) => {
+                      const collapsed = collapsedMap[group.projectId] === true;
+                      const isNoProject = group.projectId === NO_PROJECT_ID;
+                      const controlsId = `project-threads-${group.projectId}`;
+                      return (
+                        <li key={group.projectId} className="flex flex-col">
+                          <div className="group relative flex flex-col">
+                            <ProjectHeader
+                              projectId={group.projectId}
+                              name={projectNameForId(group.projectId)}
+                              dot={group.statusDot}
+                              collapsed={collapsed}
+                              controlsId={controlsId}
+                              onToggle={(projectId) =>
+                                setCollapsed(
+                                  projectId,
+                                  collapsedMap[projectId] !== true,
+                                )
+                              }
+                              onSelectProject={onSelectProject}
+                            />
+                            {!isNoProject || onCreateThread ? (
+                              <div
+                                className={cn(
+                                  "pointer-events-none absolute top-1 right-1 flex items-center gap-0.5 opacity-0 transition-opacity",
+                                  "group-hover:pointer-events-auto group-hover:opacity-100",
+                                  "group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+                                )}
                               >
-                                <SquarePen
-                                  aria-hidden="true"
-                                  className="size-3.5"
-                                />
-                              </button>
+                                {onCreateThread ? (
+                                  <button
+                                    type="button"
+                                    aria-label={`New thread in ${projectNameForId(group.projectId)}`}
+                                    title="New Thread"
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      onCreateThread(
+                                        isNoProject
+                                          ? NO_PROJECT_ID
+                                          : group.projectId,
+                                      );
+                                    }}
+                                    className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                                  >
+                                    <SquarePen
+                                      aria-hidden="true"
+                                      className="size-3.5"
+                                    />
+                                  </button>
+                                ) : null}
+                                {isNoProject ? null : (
+                                  <ProjectActionsMenu
+                                    showRevealInFinder={showRevealInFinder}
+                                    onCopyName={() => {
+                                      void copyProjectName(project.name);
+                                    }}
+                                    onOpenSettings={() =>
+                                      onOpenProjectSettings?.(group.projectId)
+                                    }
+                                    onRevealInFinder={() =>
+                                      onRevealProject?.(project)
+                                    }
+                                    onDelete={() => {
+                                      void removeProject(group.projectId);
+                                    }}
+                                  />
+                                )}
+                              </div>
                             ) : null}
-                            {isNoProject ? null : (
-                              <ProjectActionsMenu
-                                showRevealInFinder={showRevealInFinder}
-                                onCopyName={() => {
-                                  void copyProjectName(project.name);
-                                }}
-                                onOpenSettings={() =>
-                                  onOpenProjectSettings?.(group.projectId)
-                                }
-                                onRevealInFinder={() =>
-                                  onRevealProject?.(project)
-                                }
-                                onDelete={() => {
-                                  void removeProject(group.projectId);
-                                }}
-                              />
+                            {collapsed ? null : (
+                              <div
+                                id={controlsId}
+                                className="mt-1 mb-1 ml-4 flex flex-col gap-1 border-l border-border pl-2"
+                              >
+                                {group.threads.length === 0 ? (
+                                  <p className="px-1 text-xs text-muted-foreground">
+                                    No conversations yet.
+                                  </p>
+                                ) : (
+                                  group.threads.map((thread) =>
+                                    renderThreadRow(
+                                      thread,
+                                      project,
+                                      visibleOrder,
+                                    ),
+                                  )
+                                )}
+                              </div>
                             )}
                           </div>
-                        ) : null}
-                        {collapsed ? null : (
-                          <div
-                            id={controlsId}
-                            className={
-                              search
-                                ? "hidden"
-                                : "mt-1 mb-1 ml-4 flex flex-col gap-1 border-l border-border pl-2"
-                            }
-                          >
-                            {search ? null : group.threads.length === 0 ? (
-                              <p className="px-1 text-xs text-muted-foreground">
-                                No conversations yet.
-                              </p>
-                            ) : (
-                              group.threads.map((thread) =>
-                                renderThreadRow(thread, project, visibleOrder),
-                              )
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
             )}
-          </div>
-        )}
-        {search || snoozedThreads.length === 0 ? null : (
-          <section
-            aria-label="Snoozed"
-            data-inbox-section="snoozed"
-            className="flex flex-col gap-0.5"
-          >
-            <SectionHeader
-              title="Snoozed"
-              count={snoozedThreads.length}
-              dot={highestPriorityDot(snoozedThreads)}
-            />
-            {snoozedThreads.map((thread) =>
-              renderThreadRow(thread, projectForThread(thread), snoozedThreads),
+            {snoozedThreads.length === 0 ? null : (
+              <section
+                aria-label="Snoozed"
+                data-inbox-section="snoozed"
+                className="flex flex-col gap-0.5"
+              >
+                <SectionHeader
+                  title="Snoozed"
+                  count={snoozedThreads.length}
+                  dot={highestPriorityDot(snoozedThreads)}
+                />
+                {snoozedThreads.map((thread) =>
+                  renderThreadRow(
+                    thread,
+                    projectForThread(thread),
+                    snoozedThreads,
+                  ),
+                )}
+              </section>
             )}
-          </section>
+          </>
         )}
         {projectActionError ? (
           <p role="alert" className="px-2 text-[11px] text-danger">
