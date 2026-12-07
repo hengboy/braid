@@ -832,7 +832,7 @@ function limitedDescriptor(): HostDescriptor {
           supports_subagent_cancel: false,
           supports_child_approval: false,
           supports_session_fork: false,
-          permission_modes: [],
+          permission_modes: ["supervised", "full_access"],
         },
         models: [
           {
@@ -3492,7 +3492,12 @@ describe("provider refresh across hosts", () => {
         supports_subagent_cancel: false,
         supports_child_approval: false,
         supports_session_fork: false,
-        permission_modes: [],
+        permission_modes: [
+          "supervised",
+          "auto_accept_edits",
+          "auto",
+          "full_access",
+        ] as HostDescriptor["available_providers"][number]["capabilities"]["permission_modes"],
       },
       models: [
         {
@@ -3673,6 +3678,45 @@ describe("provider refresh across hosts", () => {
     expect(modelIds("host-b")).not.toContain("refreshed-model");
     expect(h.refreshCalls("host-b")).toBe(0);
   });
+
+  it("ac010_permission_modes_are_rederived_when_the_active_host_switches", async () => {
+    const h = makeHarness();
+    // Host A's provider advertises four modes; Host B's older provider only
+    // advertises Supervised and Full access.
+    const hostB = h.clients["host-b"]!;
+    const descriptorB = hostB.store.getState().hosts["host-b"]!.descriptor!;
+    const providerB = descriptorB.available_providers[0]!;
+    providerB.capabilities.permission_modes = ["supervised", "full_access"];
+    hostB.store.setHostDescriptor("host-b", { ...descriptorB });
+
+    render(<RefreshSwitchingApp harness={h} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Local Permissions" }),
+    );
+    expect(
+      within(
+        screen.getByRole("menu", { name: "Local Permissions" }),
+      ).getAllByRole("menuitemradio"),
+    ).toHaveLength(4);
+
+    act(() => {
+      h.manager.selectHost?.("host-b");
+    });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Local Permissions" }),
+    );
+    const radios = within(
+      screen.getByRole("menu", { name: "Local Permissions" }),
+    ).getAllByRole("menuitemradio");
+    expect(
+      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
+    ).toEqual([
+      "Supervised Ask before every tool action.",
+      "Full access Skip all permission checks.",
+    ]);
+  });
 });
 
 /** Step 8 arrangement commands target only the active host's rows. */
@@ -3791,7 +3835,24 @@ function updateProviderSummary(
       supports_subagent_cancel: false,
       supports_child_approval: false,
       supports_session_fork: false,
-      permission_modes: [],
+      permission_modes:
+        providerId === "codex" || providerId === "claude"
+          ? ([
+              "supervised",
+              "auto_accept_edits",
+              "auto",
+              "full_access",
+            ] as import("@braid/protocol-ts").ProviderSummary["capabilities"]["permission_modes"])
+          : providerId === "opencode"
+            ? ([
+                "supervised",
+                "auto_accept_edits",
+                "full_access",
+              ] as import("@braid/protocol-ts").ProviderSummary["capabilities"]["permission_modes"])
+            : ([
+                "supervised",
+                "full_access",
+              ] as import("@braid/protocol-ts").ProviderSummary["capabilities"]["permission_modes"]),
     },
     models: [],
   };

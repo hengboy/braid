@@ -109,6 +109,24 @@ function asRecord(value: unknown): AnyRecord | null {
 }
 
 function providerSummary(providerId: string): ProviderSummary {
+  const permission_modes =
+    providerId === "codex" || providerId === "claude"
+      ? ([
+          "supervised",
+          "auto_accept_edits",
+          "auto",
+          "full_access",
+        ] as ProviderSummary["capabilities"]["permission_modes"])
+      : providerId === "opencode"
+        ? ([
+            "supervised",
+            "auto_accept_edits",
+            "full_access",
+          ] as ProviderSummary["capabilities"]["permission_modes"])
+        : ([
+            "supervised",
+            "full_access",
+          ] as ProviderSummary["capabilities"]["permission_modes"]);
   return {
     provider_id: providerId,
     display_name: providerId,
@@ -127,7 +145,7 @@ function providerSummary(providerId: string): ProviderSummary {
       supports_subagent_cancel: false,
       supports_child_approval: false,
       supports_session_fork: false,
-      permission_modes: [],
+      permission_modes,
     },
     models: [
       {
@@ -919,14 +937,19 @@ async function choosePermissions(
   user: ReturnType<typeof userEvent.setup>,
   optionName: RegExp | string,
 ): Promise<void> {
-  const trigger =
-    screen.queryByRole("button", { name: /permissions/i }) ??
-    screen.queryByRole("combobox", { name: /permissions/i }) ??
-    screen.queryByLabelText(/permissions/i);
-  if (!trigger) {
-    throw new Error("composer Permissions trigger is missing");
+  const menuAlreadyOpen = screen.queryByRole("menu", {
+    name: "Local Permissions",
+  });
+  if (!menuAlreadyOpen) {
+    const trigger =
+      screen.queryByRole("button", { name: /permissions/i }) ??
+      screen.queryByRole("combobox", { name: /permissions/i }) ??
+      screen.queryByLabelText(/permissions/i);
+    if (!trigger) {
+      throw new Error("composer Permissions trigger is missing");
+    }
+    await user.click(trigger as HTMLElement);
   }
-  await user.click(trigger as HTMLElement);
   const entry =
     screen.queryByRole("menuitemcheckbox", { name: optionName }) ??
     screen.queryByRole("menuitemradio", { name: optionName }) ??
@@ -3237,6 +3260,220 @@ describe("Braid workbench app flow", () => {
       expect.objectContaining({
         interaction_mode: "normal",
         permission_mode: "full_access",
+      }),
+    );
+  });
+
+  it("shows provider permission modes with fixed copy and submits the selected mode", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { status: "idle" });
+
+    renderApp(client);
+
+    const trigger = screen.getByRole("button", { name: "Local Permissions" });
+    await user.click(trigger);
+
+    const menu = screen.getByRole("menu", { name: "Local Permissions" });
+    const radios = within(menu).getAllByRole("menuitemradio");
+    expect(
+      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
+    ).toEqual([
+      "Supervised Ask before every tool action.",
+      "Auto-accept edits Allow file edits without asking.",
+      "Auto Allow tool actions without asking, with workspace safeguards.",
+      "Full access Skip all permission checks.",
+    ]);
+
+    await user.click(
+      within(menu).getByRole("menuitemradio", { name: /Auto-accept edits/i }),
+    );
+    expect(trigger).toHaveTextContent("Auto-accept edits");
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "mode one",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({ permission_mode: "auto_accept_edits" }),
+    );
+
+    await choosePermissions(user, /^Auto\s+Allow tool actions/i);
+    expect(trigger).toHaveTextContent("Auto");
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "mode two",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(2),
+    );
+    expect(dispatched(client, "message_submit")[1]).toEqual(
+      expect.objectContaining({ permission_mode: "auto" }),
+    );
+  });
+
+  it("limits options to the provider capability subset and omits Auto for OpenCode", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    const opencode = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    if (!opencode) {
+      throw new Error("fixture opencode provider missing");
+    }
+    opencode.capabilities.permission_modes = [
+      "supervised",
+      "auto_accept_edits",
+      "full_access",
+    ];
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client, { provider: "opencode", model: "opencode-model-1" });
+
+    renderApp(client);
+    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
+    const menu = screen.getByRole("menu", { name: "Local Permissions" });
+    expect(within(menu).getAllByRole("menuitemradio")).toHaveLength(3);
+    expect(
+      within(menu).queryByRole("menuitemradio", { name: /^Auto$/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(menu).getByRole("menuitemradio", { name: /Auto-accept edits/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("falls back to two modes for older peers and filters unknown modes", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    const acp = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "acp-custom",
+    );
+    if (!acp) {
+      throw new Error("fixture acp provider missing");
+    }
+    acp.capabilities.permission_modes = [];
+    acp.capabilities.supports_plan_mode = false;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client, {
+      provider: "acp-custom",
+      model: "acp-custom-model-1",
+      permission_mode: "auto",
+    });
+
+    renderApp(client);
+    const trigger = screen.getByRole("button", { name: "Local Permissions" });
+    expect(trigger).toHaveTextContent("Supervised");
+    await user.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Local Permissions" });
+    const radios = within(menu).getAllByRole("menuitemradio");
+    expect(radios).toHaveLength(2);
+    expect(
+      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
+    ).toEqual([
+      "Supervised Ask before every tool action.",
+      "Full access Skip all permission checks.",
+    ]);
+    expect(
+      within(menu).queryByRole("menuitemradio", { name: /\bAuto\b/i }),
+    ).not.toBeInTheDocument();
+    expect(menu.textContent).toMatch(/does not support/i);
+    expect(menu.textContent).toMatch(/Supervised/);
+
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "fallback submit",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({ permission_mode: "supervised" }),
+    );
+  });
+
+  it("treats unknown permission modes as Supervised and falls back when filtering empties the list", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) {
+      throw new Error("fixture codex provider missing");
+    }
+    codex.capabilities.permission_modes = [
+      "supervised",
+      "future_mode",
+    ] as unknown as typeof codex.capabilities.permission_modes;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client, { provider: "codex", model: "codex-model-1" });
+
+    renderApp(client);
+    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
+    let menu = screen.getByRole("menu", { name: "Local Permissions" });
+    expect(within(menu).getAllByRole("menuitemradio")).toHaveLength(1);
+    expect(
+      within(menu).getByRole("menuitemradio", { name: /Supervised/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(menu).queryByRole("menuitemradio", { name: /future_mode/i }),
+    ).not.toBeInTheDocument();
+
+    // A filtered list that becomes empty falls back to Supervised + Full access.
+    codex.capabilities.permission_modes = [
+      "future_mode",
+    ] as unknown as typeof codex.capabilities.permission_modes;
+    client.store.setHostDescriptor(client.hostId, { ...descriptor });
+    // Re-open menu after re-render.
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
+    menu = screen.getByRole("menu", { name: "Local Permissions" });
+    const radios = within(menu).getAllByRole("menuitemradio");
+    expect(
+      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
+    ).toEqual([
+      "Supervised Ask before every tool action.",
+      "Full access Skip all permission checks.",
+    ]);
+  });
+
+  it("initializes a stored supported mode and keeps plan orthogonal across four modes", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, {
+      status: "idle",
+      permission_mode: "auto_accept_edits",
+    });
+
+    renderApp(client);
+    const trigger = screen.getByRole("button", { name: "Local Permissions" });
+    expect(trigger).toHaveTextContent("Auto-accept edits");
+    await user.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Local Permissions" });
+    expect(menu.textContent).not.toMatch(/does not support/i);
+
+    await choosePermissions(user, "Plan mode");
+    expect(trigger).toHaveTextContent("· Plan");
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "plan with auto edits",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        interaction_mode: "plan",
+        permission_mode: "auto_accept_edits",
       }),
     );
   });
