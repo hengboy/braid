@@ -447,6 +447,19 @@ export function ThreadWorkspace({
             <span className="min-w-0 truncate text-sm font-semibold">
               New thread
             </span>
+            {selectedProjectId !== null &&
+            selectedProjectId !== NO_PROJECT_ID ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label="Review"
+                aria-expanded={reviewOpen}
+                className="ml-auto shrink-0"
+                onClick={onToggleReview}
+              >
+                <PanelRight aria-hidden="true" className="size-3.5" />
+              </Button>
+            ) : null}
           </div>
         ) : null}
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">

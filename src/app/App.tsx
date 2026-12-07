@@ -95,7 +95,7 @@ import {
 } from "../features/projects/SidebarFooter";
 import { SidebarNewThreadMenu } from "../features/projects/SidebarNewThreadMenu";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
-import { ReviewDrawer } from "../features/review";
+import { WorkbenchPanel } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
@@ -165,6 +165,8 @@ export type AppHttp = {
   getBlob: (sha256: string) => Promise<Blob>;
   /** Reads one workspace file as raw bytes for the preview surfaces. */
   getWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
+  /** Reads one registered project file as raw bytes, confined to its root. */
+  getProjectFile?: (projectId: string, path: string) => Promise<Blob>;
   pair: (request: PairRequest) => Promise<PairResponse>;
   listWorkspaces?: (projectId: string) => Promise<Workspace[]>;
   getDiff?: (
@@ -2938,31 +2940,84 @@ export function App({ client, manager }: AppProps) {
       />
     ));
 
-  const drawerBody =
+  // The panel follows the selected thread when there is one and otherwise the
+  // selected project, so a draft can browse the project root before a thread
+  // exists. The hidden No Project space and a tool page keep it closed.
+  const drawerProjectId =
+    selectedThread?.project_id ?? selectedProjectId ?? null;
+  const drawerTargetVisible =
     toolPage === null &&
     drawerOpen &&
-    selectedThread &&
-    workspace &&
-    selectedThread.project_id !== NO_PROJECT_ID ? (
-      <ReviewDrawer
-        open
-        client={client}
-        projectId={selectedThread.project_id}
-        threadId={selectedThread.thread_id}
-        workspace={workspace}
-        tab={drawerTab}
-        focusPath={focusedDiffPath}
-        terminalSessionId={focusedPtySession}
-        onTerminalSessionApplied={() => setFocusedPtySession(null)}
-        workspaceExclusive={workspaceExclusive}
-        checkpoints={checkpointsQuery.data ?? []}
-        capabilities={descriptor?.capabilities}
-        onGenerateCommitMessage={generateCommitMessage}
-        onTabChange={changeDrawerTab}
-        onClose={toggleDrawer}
-        onCommand={runCommand}
-      />
-    ) : null;
+    drawerProjectId !== null &&
+    drawerProjectId !== NO_PROJECT_ID;
+  const drawerFilesRoot =
+    workspace?.worktree_path ||
+    knownProjects.find((project) => project.project_id === drawerProjectId)
+      ?.root_path ||
+    "";
+  const listFs = client.http.listFs;
+  const projectFileRead = client.http.getProjectFile;
+  const workspaceFileRead = client.http.getWorkspaceFile;
+  const drawerWorkspaceId =
+    workspace?.workspace_id && workspace.worktree_path
+      ? workspace.workspace_id
+      : "";
+  const drawerFiles = useMemo(() => {
+    if (!drawerTargetVisible || !drawerFilesRoot || !listFs) {
+      return undefined;
+    }
+    const root = drawerFilesRoot.replace(/\/+$/, "") || drawerFilesRoot;
+    const relativePath = (path: string) => {
+      if (path === root) {
+        return "";
+      }
+      return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
+    };
+    return {
+      root: drawerFilesRoot,
+      list: (path?: string) => listFs(path),
+      read: (path: string) => {
+        const target = relativePath(path);
+        if (drawerWorkspaceId && workspaceFileRead) {
+          return workspaceFileRead(drawerWorkspaceId, target);
+        }
+        if (projectFileRead && drawerProjectId) {
+          return projectFileRead(drawerProjectId, target);
+        }
+        return Promise.reject(new Error("file read is unavailable"));
+      },
+    };
+  }, [
+    drawerFilesRoot,
+    drawerProjectId,
+    drawerTargetVisible,
+    drawerWorkspaceId,
+    listFs,
+    projectFileRead,
+    workspaceFileRead,
+  ]);
+
+  const drawerBody = drawerTargetVisible ? (
+    <WorkbenchPanel
+      open
+      client={client}
+      projectId={drawerProjectId ?? undefined}
+      threadId={selectedThread?.thread_id}
+      workspace={workspace ?? undefined}
+      tab={drawerTab}
+      focusPath={focusedDiffPath}
+      terminalSessionId={focusedPtySession}
+      onTerminalSessionApplied={() => setFocusedPtySession(null)}
+      workspaceExclusive={workspaceExclusive}
+      checkpoints={checkpointsQuery.data ?? []}
+      capabilities={descriptor?.capabilities}
+      onGenerateCommitMessage={generateCommitMessage}
+      onTabChange={changeDrawerTab}
+      onClose={toggleDrawer}
+      onCommand={runCommand}
+      files={drawerFiles}
+    />
+  ) : null;
 
   return (
     <div className="relative flex h-screen flex-col bg-background text-foreground">

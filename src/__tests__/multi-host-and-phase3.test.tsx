@@ -30,7 +30,7 @@ import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 import type { HostApprovalItem, HostSwitcherHost } from "../features/hosts";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
-import { ReviewDrawer, TerminalPane } from "../features/review";
+import { TerminalPane, WorkbenchPanel } from "../features/review";
 import { Composer } from "../features/thread/Composer";
 import { ThreadListColumn } from "../features/thread/ThreadListColumn";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
@@ -1301,17 +1301,23 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
     type DrawerProps = {
       open: boolean;
       client: Phase3Client;
-      projectId: string;
-      threadId: string;
-      workspace: Workspace;
+      projectId?: string;
+      threadId?: string;
+      workspace?: Workspace;
       tab: string;
       capabilities?: HostCapabilities;
       onGenerateCommitMessage?: (
         workspaceId?: string,
         threadId?: string,
       ) => Promise<CommitMessageResponse | null>;
+      files?: {
+        root: string;
+        list: (path?: string) => Promise<FsListResponse>;
+        read: (path: string) => Promise<Blob>;
+      };
+      onClose?: () => void;
     };
-    const Drawer = ReviewDrawer as unknown as ComponentType<DrawerProps>;
+    const Drawer = WorkbenchPanel as unknown as ComponentType<DrawerProps>;
     const renderDrawer = (props: DrawerProps) =>
       render(
         <AppProviders>

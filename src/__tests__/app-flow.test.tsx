@@ -480,6 +480,8 @@ type FakeClient = {
     uploadAttachment: ReturnType<typeof vi.fn>;
     getAttachment: ReturnType<typeof vi.fn>;
     getWorkspaceFile: ReturnType<typeof vi.fn>;
+    getProjectFile: ReturnType<typeof vi.fn>;
+    listFs: ReturnType<typeof vi.fn>;
     getBlob: ReturnType<typeof vi.fn>;
     pair: ReturnType<typeof vi.fn>;
   };
@@ -705,6 +707,16 @@ function createFakeClient(): FakeClient {
         async (_workspaceId: string, _path: string) =>
           new Blob(["default preview"], { type: "text/plain; charset=utf-8" }),
       ),
+      getProjectFile: vi.fn(
+        async (_projectId: string, _path: string) =>
+          new Blob(["project preview"], { type: "text/plain; charset=utf-8" }),
+      ),
+      listFs: vi.fn(async (_path?: string) => ({
+        current_path: "/work/braid",
+        parent_path: null,
+        roots: ["/work/braid"],
+        entries: [],
+      })),
       getBlob: vi.fn(async () => new Blob(["spilled blob content here"])),
       pair: vi.fn(async () => ({
         token: "super-secret-token",
@@ -9553,6 +9565,169 @@ describe("subagent rows and child view", () => {
   });
 });
 
+describe("WorkbenchPanel App integration (Step 4)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("draft header (selected project, no thread) shows Review toggle and opens Files surface", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listFs = vi.fn(async (path?: string) => ({
+      current_path: path ?? "/work/braid",
+      parent_path: path ? "/work/braid" : null,
+      roots: ["/work/braid"],
+      entries:
+        path && path !== "/work/braid"
+          ? []
+          : [
+              {
+                name: "README.md",
+                path: "/work/braid/README.md",
+                kind: "file",
+              },
+              { name: "src", path: "/work/braid/src", kind: "directory" },
+            ],
+    }));
+    client.http.getProjectFile = vi.fn(
+      async () => new Blob(["# hello"], { type: "text/plain" }),
+    );
+
+    renderApp(client);
+
+    const toggle = await screen.findByRole("button", { name: "Review" });
+    expect(toggle).toBeInTheDocument();
+    await user.click(toggle);
+
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(await within(panel).findByText("README.md")).toBeInTheDocument();
+    expect(client.http.listFs).toHaveBeenCalled();
+  });
+
+  it("switching threads keeps panel open and keeps stored surface", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const p = project();
+    const t1 = thread({
+      thread_id: "thread-1",
+      title: "One",
+      project_id: p.project_id,
+    });
+    const t2 = thread({
+      thread_id: "thread-2",
+      title: "Two",
+      project_id: p.project_id,
+    });
+    client.http.listProjects.mockResolvedValue([p]);
+    client.http.listThreads.mockResolvedValue([t1, t2]);
+    seedThread(client, t1);
+    seedThread(client, t2);
+    client.http.listFs = vi.fn(async () => ({
+      current_path: "/work/braid",
+      parent_path: null,
+      roots: ["/work/braid"],
+      entries: [{ name: "a.txt", path: "/work/braid/a.txt", kind: "file" }],
+    }));
+
+    renderApp(client);
+    await screen.findByRole("button", { name: "One" });
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    // switch to Files surface explicitly
+    await user.click(within(panel).getByRole("tab", { name: "Files" }));
+    expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(client.store.getState().preferences.drawer?.tab).toBe("files");
+
+    await user.click(screen.getByRole("button", { name: "Two" }));
+    expect(
+      await screen.findByRole("region", { name: "Workbench panel" }),
+    ).toBeInTheDocument();
+    const panel2 = screen.getByRole("region", { name: "Workbench panel" });
+    expect(within(panel2).getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("draft uses getProjectFile and thread uses getWorkspaceFile for previews", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const p = project();
+    const t1 = thread({
+      thread_id: "thread-1",
+      title: "One",
+      project_id: p.project_id,
+    });
+    client.http.listProjects.mockResolvedValue([p]);
+    // start with no threads (draft)
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listFs = vi.fn(async () => ({
+      current_path: "/work/braid",
+      parent_path: null,
+      roots: ["/work/braid"],
+      entries: [
+        { name: "README.md", path: "/work/braid/README.md", kind: "file" },
+      ],
+    }));
+    client.http.getProjectFile = vi.fn(
+      async () => new Blob(["draft-preview"], { type: "text/plain" }),
+    );
+    client.http.getWorkspaceFile = vi.fn(
+      async () => new Blob(["thread-preview"], { type: "text/plain" }),
+    );
+
+    renderApp(client);
+    await user.click(await screen.findByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await user.click(await within(panel).findByText("README.md"));
+    expect(await within(panel).findByText("draft-preview")).toBeInTheDocument();
+    expect(client.http.getProjectFile).toHaveBeenCalled();
+    const projectCall = (client.http.getProjectFile as Mock).mock.calls[0];
+    expect(projectCall[0]).toBe(p.project_id);
+    expect(String(projectCall[1])).toContain("README.md");
+
+    // now switch to a thread context by hydrating the store, without a refetch
+    await act(async () => {
+      seedThread(client, t1);
+      client.store.setThreads(client.hostId, p.project_id, [t1]);
+    });
+    await user.click(await screen.findByRole("button", { name: "One" }));
+    const panel2 = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    // files tab should remain active
+    expect(within(panel2).getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // click file again in thread context
+    const fileBtn = await within(panel2).findByText("README.md");
+    await user.click(fileBtn);
+    expect(
+      await within(panel2).findByText("thread-preview"),
+    ).toBeInTheDocument();
+    expect(client.http.getWorkspaceFile).toHaveBeenCalled();
+  });
+});
+
 describe("session boundary worktree setup and fork", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -9780,7 +9955,7 @@ describe("session boundary worktree setup and fork", () => {
 
       await user.click(screen.getByRole("button", { name: /open terminal/i }));
       const drawer = await screen.findByRole("region", {
-        name: "Review drawer",
+        name: "Workbench panel",
       });
       expect(
         within(drawer).getByRole("tab", { name: /terminal/i }),
