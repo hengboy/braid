@@ -478,15 +478,23 @@ fn neutral_models() -> Vec<ModelDescriptor> {
 }
 
 fn thread_params(ctx: &TurnContext, session: Option<&str>) -> Value {
-    // Supervised turns must use `untrusted`: `on-request` lets the model run commands without
-    // ever raising an approval request, which silently bypasses human approval.
+    // Supervised and auto-accept-edit turns must use `untrusted`: `on-request` lets the model run
+    // commands without ever raising an approval request, which silently bypasses human approval.
+    // Only the auto mode deliberately accepts that policy while keeping the sandbox bounded.
     let approval_policy = match ctx.permission_mode {
+        PermissionMode::Auto => "on-request",
         PermissionMode::FullAccess => "never",
         _ => "untrusted",
     };
+    // Plan interaction never writes, whatever the permission mode; outside plan mode each mode maps
+    // to the sandbox that matches how much it may change without approval.
     let sandbox = match ctx.interaction_mode {
         InteractionMode::Plan => "read-only",
-        _ => "workspace-write",
+        _ => match ctx.permission_mode {
+            PermissionMode::AutoAcceptEdits | PermissionMode::Auto => "workspace-write",
+            PermissionMode::FullAccess => "danger-full-access",
+            _ => "read-only",
+        },
     };
     let mut params = json!({
         "cwd": ctx.cwd.to_string_lossy(),
@@ -522,6 +530,12 @@ impl ProviderAdapter for CodexAdapter {
             supports_session_resume: true,
             supports_session_fork: true,
             supports_subagent_events: true,
+            permission_modes: vec![
+                PermissionMode::Supervised,
+                PermissionMode::AutoAcceptEdits,
+                PermissionMode::Auto,
+                PermissionMode::FullAccess,
+            ],
             ..ProviderCapabilities::default()
         }
     }

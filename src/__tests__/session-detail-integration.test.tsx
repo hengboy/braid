@@ -90,6 +90,7 @@ function providerSummary(providerId: string): ProviderSummary {
       supports_subagent_cancel: true,
       supports_child_approval: true,
       supports_session_fork: true,
+      permission_modes: [],
     },
     models: [
       {

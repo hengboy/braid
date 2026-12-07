@@ -127,6 +127,7 @@ function providerSummary(providerId: string): ProviderSummary {
       supports_subagent_cancel: false,
       supports_child_approval: false,
       supports_session_fork: false,
+      permission_modes: [],
     },
     models: [
       {

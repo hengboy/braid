@@ -832,6 +832,7 @@ function limitedDescriptor(): HostDescriptor {
           supports_subagent_cancel: false,
           supports_child_approval: false,
           supports_session_fork: false,
+          permission_modes: [],
         },
         models: [
           {
@@ -3491,6 +3492,7 @@ describe("provider refresh across hosts", () => {
         supports_subagent_cancel: false,
         supports_child_approval: false,
         supports_session_fork: false,
+        permission_modes: [],
       },
       models: [
         {
@@ -3789,6 +3791,7 @@ function updateProviderSummary(
       supports_subagent_cancel: false,
       supports_child_approval: false,
       supports_session_fork: false,
+      permission_modes: [],
     },
     models: [],
   };

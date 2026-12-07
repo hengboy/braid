@@ -115,6 +115,50 @@ fn known_permission_mode_round_trips() {
 }
 
 #[test]
+fn permission_mode_round_trips_new_modes() {
+    for (wire, expected) in [
+        ("auto_accept_edits", PermissionMode::AutoAcceptEdits),
+        ("auto", PermissionMode::Auto),
+    ] {
+        let mode: PermissionMode = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(mode, expected, "wire value {wire} should deserialize");
+        assert_eq!(
+            serde_json::to_value(mode).unwrap(),
+            json!(wire),
+            "wire value {wire} should round-trip"
+        );
+    }
+}
+
+#[test]
+fn provider_capabilities_permission_modes_default_and_round_trip() {
+    let default_caps: ProviderCapabilities = serde_json::from_value(json!({})).unwrap();
+    assert!(
+        default_caps.permission_modes.is_empty(),
+        "older JSON without permission_modes must default to empty"
+    );
+
+    let caps: ProviderCapabilities = serde_json::from_value(json!({
+        "permission_modes": ["supervised", "auto_accept_edits", "auto", "full_access"]
+    }))
+    .unwrap();
+    assert_eq!(
+        caps.permission_modes,
+        vec![
+            PermissionMode::Supervised,
+            PermissionMode::AutoAcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ]
+    );
+    let back = serde_json::to_value(&caps).unwrap();
+    assert_eq!(
+        back["permission_modes"],
+        json!(["supervised", "auto_accept_edits", "auto", "full_access"])
+    );
+}
+
+#[test]
 fn unknown_server_event_maps_to_unknown() {
     let event: ServerEvent =
         serde_json::from_value(json!({ "type": "future_event", "anything": 1 })).unwrap();

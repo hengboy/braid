@@ -496,33 +496,51 @@ impl ClaudeCliAdapter {
 ///
 /// Supervised turns use `manual`, which turns every tool into a permission prompt, plus `host`
 /// prompts so each request arrives as a `control_request` on the `stdio` permission-prompt tool
-/// instead of being pre-approved by host settings. Plan mode keeps the plan-only gate and grants a
-/// bypass only through `--allow-dangerously-skip-permissions`, which still prompts before taking
-/// effect. An unrecognized permission value counts as supervised so a newer peer never silently
-/// bypasses approvals.
+/// instead of being pre-approved by host settings. Auto-accept-edit turns use `acceptEdits`, which
+/// admits edit tools while keeping every other tool behind the same host prompt. Auto turns use the
+/// CLI's own `auto` policy without host prompts or dangerous flags. Full access skips the
+/// permission system entirely. Plan mode keeps the plan-only gate and grants a bypass only through
+/// `--allow-dangerously-skip-permissions`, which still prompts before taking effect. An
+/// unrecognized permission value counts as supervised so a newer peer never silently bypasses
+/// approvals.
 fn push_permission_args(
     args: &mut Vec<String>,
     permission: PermissionMode,
     interaction: InteractionMode,
 ) {
-    let supervised = permission != PermissionMode::FullAccess;
     if interaction == InteractionMode::Plan {
         args.push("--permission-mode".to_owned());
         args.push("plan".to_owned());
-        if supervised {
-            args.push("--permission-prompts".to_owned());
-            args.push("host".to_owned());
+        if permission != PermissionMode::FullAccess {
+            push_host_prompts(args);
         } else {
             args.push("--allow-dangerously-skip-permissions".to_owned());
         }
-    } else if supervised {
-        args.push("--permission-mode".to_owned());
-        args.push("manual".to_owned());
-        args.push("--permission-prompts".to_owned());
-        args.push("host".to_owned());
-    } else {
-        args.push("--dangerously-skip-permissions".to_owned());
+        return;
     }
+    match permission {
+        PermissionMode::AutoAcceptEdits => {
+            args.push("--permission-mode".to_owned());
+            args.push("acceptEdits".to_owned());
+            push_host_prompts(args);
+        }
+        PermissionMode::Auto => {
+            args.push("--permission-mode".to_owned());
+            args.push("auto".to_owned());
+        }
+        PermissionMode::FullAccess => args.push("--dangerously-skip-permissions".to_owned()),
+        _ => {
+            args.push("--permission-mode".to_owned());
+            args.push("manual".to_owned());
+            push_host_prompts(args);
+        }
+    }
+}
+
+/// Routes provider permission requests to the host over the `stdio` prompt tool.
+fn push_host_prompts(args: &mut Vec<String>) {
+    args.push("--permission-prompts".to_owned());
+    args.push("host".to_owned());
 }
 
 /// One model row reported by `list_models`, before the effective settings are read.
@@ -745,6 +763,12 @@ impl ProviderAdapter for ClaudeCliAdapter {
             supports_plan_mode: true,
             supports_session_resume: true,
             supports_subagent_events: true,
+            permission_modes: vec![
+                PermissionMode::Supervised,
+                PermissionMode::AutoAcceptEdits,
+                PermissionMode::Auto,
+                PermissionMode::FullAccess,
+            ],
             ..ProviderCapabilities::default()
         }
     }

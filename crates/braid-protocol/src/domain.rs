@@ -14,6 +14,8 @@ wire_enum! {
     #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
     PermissionMode {
         Supervised => "supervised",
+        AutoAcceptEdits => "auto_accept_edits",
+        Auto => "auto",
         FullAccess => "full_access",
     }
 }

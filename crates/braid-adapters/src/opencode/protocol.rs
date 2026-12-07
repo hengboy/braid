@@ -204,14 +204,20 @@ fn descriptor_of(row: &Value, providers: Option<&EnabledProviders>) -> Option<Mo
 
 /// Builds the permission ruleset a session carries for one permission mode.
 ///
-/// The v2 server replaces the whole ruleset, so one catch-all rule expresses the two modes: a
-/// supervised session asks for every action and a full-access session allows every action.
+/// The v2 server applies rules in order and the last matching rule wins, so one catch-all rule
+/// expresses supervised (ask for every action), an ask catch-all followed by an `edit` allow
+/// expresses auto-accept edits, and one allow catch-all expresses full access.
 pub fn permission_rules(mode: PermissionMode) -> Value {
-    let effect = match mode {
-        PermissionMode::FullAccess => "allow",
-        _ => "ask",
-    };
-    json!([{ "action": "*", "resource": "*", "effect": effect }])
+    match mode {
+        PermissionMode::FullAccess => {
+            json!([{ "action": "*", "resource": "*", "effect": "allow" }])
+        }
+        PermissionMode::AutoAcceptEdits => json!([
+            { "action": "*", "resource": "*", "effect": "ask" },
+            { "action": "edit", "resource": "*", "effect": "allow" },
+        ]),
+        _ => json!([{ "action": "*", "resource": "*", "effect": "ask" }]),
+    }
 }
 
 /// Parses a provider-qualified model selection into the server's model reference.
