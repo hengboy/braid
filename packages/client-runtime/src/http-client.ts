@@ -521,6 +521,18 @@ export class HttpClient {
     );
   }
 
+  /**
+   * Reads one file of a registered project as raw bytes, confined to the
+   * project root. The host applies the same preview and attachment typing as a
+   * workspace file read, so the caller decides from the blob type whether a
+   * preview is safe.
+   */
+  getProjectFile(projectId: string, path: string): Promise<Blob> {
+    return this.download(
+      `/api/projects/${encodeURIComponent(projectId)}/file${queryString({ path })}`,
+    );
+  }
+
   private authHeaders(): Record<string, string> {
     const headers: Record<string, string> = { accept: "application/json" };
     if (this.token) {

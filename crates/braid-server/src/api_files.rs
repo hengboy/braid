@@ -1,10 +1,10 @@
-//! Confined, read-only preview of one workspace file.
+//! Confined, read-only preview of one workspace or project file.
 //!
-//! One authenticated request names a workspace and a path that is either relative to its recorded
-//! checkout or absolute. The path is canonicalized and must still resolve inside that checkout, so
-//! a relative `..` segment, a symbolic link that escapes, a directory, a device or a path inside the
-//! host data directory is refused before any byte is read. A regular file above a fixed preview
-//! ceiling is refused instead of being streamed or truncated.
+//! One authenticated request names either a workspace checkout or a registered project root and a
+//! path that is either relative to it or absolute. The path is canonicalized and must still resolve
+//! inside that root, so a relative `..` segment, a symbolic link that escapes, a directory, a device
+//! or a path inside the host data directory is refused before any byte is read. A regular file above
+//! a fixed preview ceiling is refused instead of being streamed or truncated.
 //!
 //! A previewable response carries exactly the stored bytes: a raster image keeps its `image/*`
 //! type and a valid UTF-8 file is announced as `text/plain` with an explicit charset. Active markup
@@ -40,17 +40,65 @@ const ACTIVE_EXTENSIONS: [&str; 9] = [
     "html", "htm", "xhtml", "xml", "svg", "js", "mjs", "cjs", "jsx",
 ];
 
+/// Which registered root bounds one preview request.
+///
+/// Only refusal text differs between the two boundaries; every confinement, typing, size and header
+/// rule is shared.
+#[derive(Clone, Copy)]
+enum PreviewBoundary {
+    Workspace,
+    Project,
+}
+
+impl PreviewBoundary {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Project => "project",
+        }
+    }
+
+    /// The recorded root could not be resolved or is no longer a directory.
+    fn unavailable(self) -> ApiError {
+        ApiError::not_found(format!("{} directory is unavailable", self.label()))
+    }
+
+    /// The requested path is the boundary root itself, which is never a previewable file.
+    fn root_is_not_a_file(self) -> ApiError {
+        forbidden(format!("the {} root is not a file", self.label()))
+    }
+
+    /// The requested path resolved outside the boundary root.
+    fn escaped(self) -> ApiError {
+        forbidden(format!("the requested path escapes the {}", self.label()))
+    }
+
+    /// Map a filesystem failure onto the canonical HTTP failures for this boundary.
+    fn io_error(self, error: io::Error) -> ApiError {
+        match error.kind() {
+            io::ErrorKind::NotFound => {
+                ApiError::not_found(format!("{} file not found", self.label()))
+            }
+            io::ErrorKind::PermissionDenied => {
+                forbidden(format!("{} file access is not permitted", self.label()))
+            }
+            _ => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("{} file could not be read", self.label()),
+            ),
+        }
+    }
+}
+
 /// Serve one workspace file as a safely typed preview or an opaque attachment.
 pub(crate) async fn preview(
     State(state): State<Arc<ServerState>>,
     UrlPath(workspace_id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let requested = query
-        .get(PATH_PARAM)
-        .map(String::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ApiError::bad_request(ErrorCode::ValidationFailed, "path is required"))?;
+    let requested = requested_path(&query)?;
+    let boundary = PreviewBoundary::Workspace;
 
     let workspace = state
         .storage
@@ -60,25 +108,65 @@ pub(crate) async fn preview(
 
     let root = tokio::fs::canonicalize(&workspace.worktree_path)
         .await
-        .map_err(file_io_error)?;
-    let root_is_directory = tokio::fs::metadata(&root)
+        .map_err(|error| boundary.io_error(error))?;
+    preview_in_root(&state, &root, boundary, requested).await
+}
+
+/// Serve one project file with the same confinement and typing as a workspace preview.
+pub(crate) async fn preview_project(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(project_id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let requested = requested_path(&query)?;
+    let boundary = PreviewBoundary::Project;
+
+    let project = state
+        .storage
+        .get_project(&project_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project not found"))?;
+
+    let root = tokio::fs::canonicalize(&project.root_path)
+        .await
+        .map_err(|_| boundary.unavailable())?;
+    preview_in_root(&state, &root, boundary, requested).await
+}
+
+/// Read the required `path` query parameter.
+fn requested_path<'a>(query: &'a HashMap<String, String>) -> Result<&'a str, ApiError> {
+    query
+        .get(PATH_PARAM)
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ApiError::bad_request(ErrorCode::ValidationFailed, "path is required"))
+}
+
+/// Serve one file confined to `root`, an already canonical directory that bounds the request.
+async fn preview_in_root(
+    state: &ServerState,
+    root: &Path,
+    boundary: PreviewBoundary,
+    requested: &str,
+) -> Result<Response, ApiError> {
+    let root_is_directory = tokio::fs::metadata(root)
         .await
         .is_ok_and(|metadata| metadata.is_dir());
     if !root_is_directory {
-        return Err(ApiError::not_found("workspace directory is unavailable"));
+        return Err(boundary.unavailable());
     }
 
-    let target = resolve_target(&root, requested)?;
+    let target = resolve_target(root, requested)?;
     let canonical = tokio::fs::canonicalize(&target)
         .await
-        .map_err(file_io_error)?;
+        .map_err(|error| boundary.io_error(error))?;
 
-    // The checkout itself is a boundary, not a previewable file.
+    // The boundary root itself is a directory, not a previewable file.
     if canonical == root {
-        return Err(forbidden("the workspace root is not a file"));
+        return Err(boundary.root_is_not_a_file());
     }
-    if !canonical.starts_with(&root) {
-        return Err(forbidden("the requested path escapes the workspace"));
+    if !canonical.starts_with(root) {
+        return Err(boundary.escaped());
     }
     let data_dir = tokio::fs::canonicalize(&state.data_dir)
         .await
@@ -90,10 +178,9 @@ pub(crate) async fn preview(
             )
         })?;
     // A managed isolated worktree checkout may itself live under the host data directory. When the
-    // recorded checkout root is inside `data_dir`, the workspace containment check above is the
-    // boundary and the file is a legitimate workspace file. Any path that is not inside the
-    // registered checkout was already refused above, so a non-workspace file under `data_dir` still
-    // never leaves this route.
+    // recorded root is inside `data_dir`, the containment check above is the boundary and the file
+    // is a legitimate workspace file. Any path that is not inside the registered root was already
+    // refused above, so a non-root file under `data_dir` still never leaves this route.
     if !root.starts_with(&data_dir) && canonical.starts_with(&data_dir) {
         return Err(forbidden(
             "the requested path is inside the host data directory",
@@ -102,14 +189,16 @@ pub(crate) async fn preview(
 
     let metadata = tokio::fs::metadata(&canonical)
         .await
-        .map_err(file_io_error)?;
+        .map_err(|error| boundary.io_error(error))?;
     if !metadata.is_file() {
         return Err(forbidden("only a regular file can be previewed"));
     }
     if metadata.len() > PREVIEW_CEILING_BYTES {
         return Err(preview_too_large());
     }
-    let bytes = tokio::fs::read(&canonical).await.map_err(file_io_error)?;
+    let bytes = tokio::fs::read(&canonical)
+        .await
+        .map_err(|error| boundary.io_error(error))?;
     // The length check above and the read are separate operations, so a file that grew in between
     // must not slip past the ceiling.
     if bytes.len() as u64 > PREVIEW_CEILING_BYTES {
@@ -121,7 +210,7 @@ pub(crate) async fn preview(
 
 /// Turn one requested path into the filesystem path to canonicalize.
 ///
-/// A relative request is joined to the canonical workspace root, while an absolute request is used
+/// A relative request is joined to the canonical boundary root, while an absolute request is used
 /// as written so the containment check can decide it. A NUL byte or a `..` component is refused
 /// before the filesystem sees it.
 fn resolve_target(root: &Path, requested: &str) -> Result<PathBuf, ApiError> {
@@ -257,19 +346,6 @@ fn rfc5987_encode(filename: &str) -> String {
         }
     }
     encoded
-}
-
-/// Map a filesystem failure onto the canonical HTTP failures.
-fn file_io_error(error: io::Error) -> ApiError {
-    match error.kind() {
-        io::ErrorKind::NotFound => ApiError::not_found("workspace file not found"),
-        io::ErrorKind::PermissionDenied => forbidden("workspace file access is not permitted"),
-        _ => ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Internal,
-            "workspace file could not be read",
-        ),
-    }
 }
 
 /// The explicit refusal for a file above the preview ceiling.
