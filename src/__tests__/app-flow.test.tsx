@@ -5490,9 +5490,16 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     renderSwitching(h);
 
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
-    await screen.findByRole("button", { name: /add project/i, hidden: true });
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+      hidden: true,
+    });
+    await within(sidebar).findByRole("button", {
+      name: /add project/i,
+      hidden: true,
+    });
     fireEvent.click(
-      await screen.findByRole("button", {
+      await within(sidebar).findByRole("button", {
         name: /add project/i,
         hidden: true,
       }),
@@ -5523,7 +5530,14 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     expect(
       within(currentDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();
-    await screen.findByRole("button", { name: /add project/i, hidden: true });
+    const currentSidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+      hidden: true,
+    });
+    await within(currentSidebar).findByRole("button", {
+      name: /add project/i,
+      hidden: true,
+    });
     expect(
       screen.getByRole("region", {
         name: /remote directories/i,
@@ -10399,4 +10413,118 @@ describe("session boundary worktree setup and fork", () => {
       ).toBeGreaterThan(0);
     },
   );
+});
+
+describe("home and thread shell", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("AC-013: home keeps the mark and copy and offers both entries with a project", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    expect(
+      await within(workspace).findByText("Hey, what should we build today?"),
+    ).toBeInTheDocument();
+    expect(within(workspace).getByAltText("Braid")).toBeInTheDocument();
+    expect(
+      within(workspace).getByText(
+        "Pick a project, describe the task, and let the agents work.",
+      ),
+    ).toBeInTheDocument();
+    const primary = within(workspace).getByRole("button", {
+      name: /new thread/i,
+    });
+    const secondary = within(workspace).getByRole("button", {
+      name: /^add project$/i,
+    });
+    expect(primary).toBeEnabled();
+    expect(secondary).toBeEnabled();
+
+    await user.click(primary);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+  });
+
+  it("AC-013: home without projects makes Add project primary and No Project secondary", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([]);
+    client.http.listThreads.mockResolvedValue([]);
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const primary = await within(workspace).findByRole("button", {
+      name: /^add project$/i,
+    });
+    const secondary = within(workspace).getByRole("button", {
+      name: /no project|start a no project/i,
+    });
+    expect(primary).toBeEnabled();
+    expect(secondary).toBeEnabled();
+
+    await user.click(secondary);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({ project_id: "no-project" }),
+      ]),
+    );
+  });
+
+  it("AC-014: one compact header carries context, actions, status and running controls", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(
+      client,
+      { title: "Auth refactor", status: "working" },
+      { turns: [turn({ turn_id: "turn-running", status: "running" })] },
+    );
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const projectName = await within(workspace).findByText("braid");
+    expect(
+      within(workspace).getByRole("heading", { name: "Auth refactor" }),
+    ).toBeInTheDocument();
+    expect(projectName.className).toMatch(
+      /min-\[\d+px\]|@min-\[[\d.]+px\]|container|sr-only/,
+    );
+    expect(within(workspace).getByTestId("thread-status-dot")).toBeVisible();
+
+    const reviews = within(workspace).getAllByRole("button", {
+      name: "Review",
+    });
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toHaveAttribute("aria-expanded");
+    expect(
+      within(workspace).getByRole("button", { name: "Rename thread" }),
+    ).toBeInTheDocument();
+    const fork = within(workspace).getByRole("button", {
+      name: "Fork conversation",
+    });
+    expect(
+      (fork as HTMLButtonElement).disabled ||
+        fork.getAttribute("aria-disabled") === "true",
+    ).toBe(true);
+    expect(
+      within(workspace).getByRole("button", { name: "Cancel" }),
+    ).toBeInTheDocument();
+  });
 });

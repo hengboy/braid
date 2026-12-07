@@ -11,6 +11,11 @@ import { cn } from "@/lib/utils";
 
 export type HostHeaderProps = {
   descriptor?: HostDescriptor;
+  /**
+   * Reserves the macOS overlay title bar row: the traffic-light inset padding
+   * and the taller drag region the window chrome needs.
+   */
+  macTitlebar?: boolean;
   /** Turns the capsule into the host-switch trigger in desktop multi-host mode. */
   interactive?: boolean;
   /** Whether the switcher panel is open, mirrored into `aria-expanded`. */
@@ -42,6 +47,7 @@ const iconControlClass =
  */
 export function HostHeader({
   descriptor,
+  macTitlebar = false,
   interactive = false,
   open = false,
   pendingApprovals = 0,
@@ -120,7 +126,15 @@ export function HostHeader({
     "flex min-w-0 items-center gap-1.5 rounded-full border border-border bg-surface-muted/60 px-2 py-1";
 
   return (
-    <header className="flex flex-wrap items-center gap-1.5 px-2 py-2">
+    <header
+      className={cn(
+        "flex flex-wrap items-center gap-1.5 px-2 py-2",
+        macTitlebar && "h-[52px] flex-nowrap py-0 pr-2 select-none",
+      )}
+      data-tauri-drag-region={macTitlebar ? "" : undefined}
+      data-traffic-light-inset={macTitlebar ? "" : undefined}
+      style={macTitlebar ? { paddingLeft: "88px" } : undefined}
+    >
       <button
         type="button"
         aria-label="Braid home"

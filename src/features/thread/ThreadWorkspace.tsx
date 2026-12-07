@@ -31,6 +31,7 @@ import { Composer, type ComposerDraft, type ContextChip } from "./Composer";
 import { QueueBar } from "./QueueBar";
 import { SubagentPanel } from "./SubagentPanel";
 import { ThreadNow } from "./ThreadNow";
+import { type StatusDot, statusDot } from "./thread-sections";
 import { VirtualTimeline } from "./VirtualTimeline";
 
 export type ThreadWorkspaceProps = {
@@ -87,7 +88,15 @@ export type ThreadWorkspaceProps = {
   onSelectNoProject?: () => void;
   /** Opens the project registration flow for the composer control. */
   onNewProject?: () => void;
-  onStartThread?: (mode: "auto" | "worktree" | "main") => void;
+  /**
+   * Starts a thread in the pending target. An explicit project id overrides the
+   * pending target so the hidden No Project start cannot race a selection
+   * update.
+   */
+  onStartThread?: (
+    mode: "auto" | "worktree" | "main",
+    projectId?: string,
+  ) => void;
   /** Persisted favorite model pairs forwarded to the composer cascade. */
   favoriteModels?: FavoriteModelPreference[];
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
@@ -114,6 +123,12 @@ export type ThreadWorkspaceProps = {
   onOpenFork?: (threadId: string) => void;
   /** Forks the current conversation into a new thread on the same workspace. */
   onForkThread?: () => void;
+};
+
+const STATUS_DOT_CLASS: Record<Exclude<StatusDot, "none">, string> = {
+  danger: "bg-danger",
+  warning: "bg-warning",
+  accent: "bg-accent",
 };
 
 const THREAD_STATUS: Record<
@@ -427,6 +442,14 @@ export function ThreadWorkspace({
 
   if (!thread) {
     const showDraftComposer = selectedProjectId !== null;
+    const hasProjects = (projects ?? []).length > 0;
+    // The hidden space must exist before a thread can bind it, and App owns
+    // that ensure; the start request follows it and queues behind the same
+    // creation when the selection has not settled yet.
+    const startInNoProject = () => {
+      onSelectNoProject?.();
+      onStartThread?.("auto", NO_PROJECT_ID);
+    };
     return (
       <section
         aria-label="Thread workspace"
@@ -474,15 +497,38 @@ export function ThreadWorkspace({
           <p className="text-sm text-muted-foreground">
             Pick a project, describe the task, and let the agents work.
           </p>
-          {onNewThread ? (
-            <Button
-              variant="secondary"
-              aria-label="Start a new thread"
-              onClick={() => onNewThread()}
-            >
-              New Thread
-            </Button>
-          ) : null}
+          {hasProjects ? (
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {onNewThread ? (
+                <Button
+                  aria-label="Start a new thread"
+                  onClick={() => onNewThread()}
+                >
+                  New Thread
+                </Button>
+              ) : null}
+              {onNewProject ? (
+                <Button variant="secondary" onClick={() => onNewProject()}>
+                  Add project
+                </Button>
+              ) : null}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {onNewProject ? (
+                <Button onClick={() => onNewProject()}>Add project</Button>
+              ) : null}
+              {onSelectNoProject ? (
+                <Button
+                  variant="secondary"
+                  aria-label="No Project"
+                  onClick={startInNoProject}
+                >
+                  No Project
+                </Button>
+              ) : null}
+            </div>
+          )}
         </div>
         {showDraftComposer ? (
           <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
@@ -524,6 +570,14 @@ export function ThreadWorkspace({
   );
   const cleaned = workspace?.status === "cleaned";
   const hiddenSpace = thread.project_id === NO_PROJECT_ID;
+  const dot = statusDot(thread);
+  // Only a provider that advertises session forking can fork this thread; an
+  // absent bit from an older host keeps the action disabled.
+  const forkSupported = Boolean(
+    descriptor?.available_providers.find(
+      (provider) => provider.provider_id === thread.provider,
+    )?.capabilities.supports_session_fork,
+  );
   const selectedSubagent = openSubagentId
     ? subagents.find((run) => run.subagent_id === openSubagentId)
     : undefined;
@@ -584,6 +638,19 @@ export function ThreadWorkspace({
                 <h1 className="min-w-0 truncate text-sm font-semibold">
                   {thread.title.trim() || "New thread"}
                 </h1>
+                {dot === "none" ? (
+                  <span
+                    aria-hidden="true"
+                    data-testid="thread-status-dot"
+                    className="size-1.5 shrink-0"
+                  />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    data-testid="thread-status-dot"
+                    className={`size-1.5 shrink-0 rounded-full ${STATUS_DOT_CLASS[dot]}`}
+                  />
+                )}
                 <span className="shrink-0 text-xs text-muted-foreground">
                   {THREAD_STATUS[thread.status]?.label ?? "Unknown"}
                 </span>
@@ -630,12 +697,23 @@ export function ThreadWorkspace({
                 size="sm"
                 variant="ghost"
                 aria-label="Fork conversation"
+                disabled={!forkSupported}
+                title={
+                  forkSupported
+                    ? undefined
+                    : `The ${thread.provider} provider does not support forking this conversation.`
+                }
                 onClick={onForkThread}
               >
                 <GitFork aria-hidden="true" className="size-3.5" />
                 <span className="hidden min-[1200px]:inline">
                   Fork conversation
                 </span>
+                {forkSupported ? null : (
+                  <span className="sr-only">
+                    unsupported: this provider does not support forking
+                  </span>
+                )}
               </Button>
             )}
             {hiddenSpace ? null : (

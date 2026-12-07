@@ -102,6 +102,7 @@ import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import type {
+  DesktopEnvironment,
   TrayAction,
   TrayHostEntry,
   TrayMenuModel,
@@ -581,6 +582,40 @@ export function App({ client, manager }: AppProps) {
     .map(withSubagentApprovalContext);
   const pendingActionApprovals = hostSnapshot.pendingActions.map(named);
   const authRequiredThreads = hostSnapshot.authRequired.map(named);
+
+  // The macOS overlay title bar lets page content extend under the traffic
+  // lights, so the shell reserves that row only in the desktop shell on
+  // darwin. A browser tab reports no titlebar state even when the host
+  // descriptor names darwin. A missing bridge method or a rejected read leaves
+  // the environment absent, and the shell renders with its native chrome.
+  const [environment, setEnvironment] = useState<DesktopEnvironment | null>(
+    null,
+  );
+  useEffect(() => {
+    if (platformMode !== "tauri") {
+      return;
+    }
+    let active = true;
+    void getPlatform()
+      .then((platform) => {
+        const read = platform.getDesktopEnvironment;
+        if (!active || !read) {
+          return;
+        }
+        return read.call(platform).then((value) => {
+          if (active) {
+            setEnvironment(value);
+          }
+        });
+      })
+      .catch(() => {
+        // An unavailable desktop bridge keeps the native window chrome.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const macTitlebar = platformMode === "tauri" && environment?.os === "darwin";
 
   // The tray badge mirrors the aggregated pending approval count and clears
   // when nothing waits. A browser build has no tray to update.
@@ -1943,6 +1978,22 @@ export function App({ client, manager }: AppProps) {
     await newThreadForProject(newThreadProjectTarget, workspaceMode);
   };
 
+  /**
+   * Starts a thread in an explicit project when one is supplied, so a caller
+   * that just changed the pending target does not depend on that state update
+   * having flushed before the command dispatches.
+   */
+  const newThreadInProject = async (
+    workspaceMode: "auto" | "worktree" | "main",
+    projectId?: string,
+  ) => {
+    const target = projectId ?? newThreadProjectTarget;
+    if (!target) {
+      return;
+    }
+    await newThreadForProject(target, workspaceMode);
+  };
+
   /** Deletes a project; its committed event drops the rows and their threads. */
   const deleteProject = async (projectId: string) => {
     await runCommand({ method: "project_delete", project_id: projectId });
@@ -2654,6 +2705,7 @@ export function App({ client, manager }: AppProps) {
       <div className="relative shrink-0" ref={hostSwitcherRef}>
         <HostHeader
           descriptor={descriptor}
+          macTitlebar={macTitlebar}
           interactive={desktopHosts !== null}
           open={hostsOpen}
           pendingApprovals={totalPendingApprovals}
@@ -2875,7 +2927,10 @@ export function App({ client, manager }: AppProps) {
     toolBody ??
     (knownProjects.length > 0 ||
     threads.length > 0 ||
-    archivedRows.length > 0 ? (
+    archivedRows.length > 0 ||
+    // The home draft owns the project/No Project entries, so a host that has
+    // finished loading with no project still gets it instead of a bare pane.
+    (!projectsQuery.isPending && knownProjects.length === 0) ? (
       <ThreadWorkspace
         // A host switch replaces the pane, while the workspace itself stays
         // mounted across thread switches so a timeline link can select a fork
@@ -2952,7 +3007,9 @@ export function App({ client, manager }: AppProps) {
         }}
         onSelectNoProject={() => void selectNoProject()}
         onNewProject={() => void openNewProject()}
-        onStartThread={(mode) => void newThread(mode)}
+        onStartThread={(mode, projectId) =>
+          void newThreadInProject(mode, projectId)
+        }
         favoriteModels={preferences.favoriteModels}
         onToggleFavoriteModel={toggleFavoriteModel}
         onRefreshProviders={() => void refreshProviders()}
@@ -3103,7 +3160,10 @@ export function App({ client, manager }: AppProps) {
   });
 
   return (
-    <div className="relative flex h-screen flex-col bg-background text-foreground">
+    <div
+      className="relative flex h-screen flex-col bg-background text-foreground"
+      data-titlebar={macTitlebar ? "macos" : undefined}
+    >
       {!sidebarVisible ? (
         <div className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1 py-2 text-muted-foreground shadow-lg">
           <button
