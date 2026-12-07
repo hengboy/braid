@@ -66,6 +66,7 @@ import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
+import { buildPaletteItems, CommandPalette } from "../features/command-palette";
 import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
 import { SidebarUpdatePill } from "../features/host-status/SidebarUpdatePill";
@@ -628,6 +629,8 @@ export function App({ client, manager }: AppProps) {
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Keyboard-invoked command palette visibility. */
+  const [paletteOpen, setPaletteOpen] = useState(false);
   /** Project card the settings dialog focuses when opened from its row. */
   const [focusedProjectId, setFocusedProjectId] = useState<string | null>(null);
   const [hostsOpen, setHostsOpen] = useState(false);
@@ -640,6 +643,7 @@ export function App({ client, manager }: AppProps) {
   );
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [updateEverythingOpen, setUpdateEverythingOpen] = useState(false);
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<
     Record<string, boolean>
@@ -823,21 +827,42 @@ export function App({ client, manager }: AppProps) {
     toggleSidebar: () => setSidebarCollapsed(sidebarVisible),
     back: navigateBack,
     forward: navigateForward,
+    togglePalette: () => setPaletteOpen((current) => !current),
+    paletteBlocked: false,
   });
   useEffect(() => {
     keyboardHandlers.current = {
       toggleSidebar: () => setSidebarCollapsed(sidebarVisible),
       back: navigateBack,
       forward: navigateForward,
+      togglePalette: () => setPaletteOpen((current) => !current),
+      // A blocking modal already owns the keyboard; Mod+K stays inert.
+      paletteBlocked:
+        settingsOpen ||
+        approvalsOpen ||
+        hostDialog !== null ||
+        newProjectOpen ||
+        updateEverythingOpen,
     };
   });
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const modifier = event.metaKey || event.ctrlKey;
-      if (modifier && !event.altKey && event.key.toLowerCase() === "b") {
-        event.preventDefault();
-        keyboardHandlers.current.toggleSidebar();
-        return;
+      if (modifier && !event.altKey && !event.shiftKey) {
+        const key = event.key.toLowerCase();
+        if (key === "b") {
+          event.preventDefault();
+          keyboardHandlers.current.toggleSidebar();
+          return;
+        }
+        if (key === "k") {
+          if (keyboardHandlers.current.paletteBlocked) {
+            return;
+          }
+          event.preventDefault();
+          keyboardHandlers.current.togglePalette();
+          return;
+        }
       }
       if (!event.altKey || event.metaKey || event.ctrlKey) {
         return;
@@ -2610,7 +2635,6 @@ export function App({ client, manager }: AppProps) {
   const desktopHosts = platformMode === "tauri" && manager ? manager : null;
 
   const updateCenter = useUpdateCenter(client, descriptor);
-  const [updateEverythingOpen, setUpdateEverythingOpen] = useState(false);
 
   const sidebarBody = (
     <aside
@@ -3019,6 +3043,65 @@ export function App({ client, manager }: AppProps) {
     />
   ) : null;
 
+  /** Opens one workbench surface through the stored drawer preference. */
+  const openSurface = (tab: string) => {
+    changeDrawerTab(tab);
+    client.store.setPreferences({ drawer: { open: true } });
+  };
+
+  // Palette entries derive from the same handlers the sidebar, header and
+  // drawers already use, so the palette adds no parallel source of truth.
+  const paletteItems = buildPaletteItems({
+    capabilities: descriptor?.capabilities,
+    projects: knownProjects.map((project) => ({
+      project_id: project.project_id,
+      name: project.name,
+    })),
+    threads: threads.map((thread) => ({
+      thread_id: thread.thread_id,
+      title: thread.title,
+    })),
+    hosts: managedHosts.map((row) => ({
+      hostId: row.hostId,
+      displayName: row.displayName,
+    })),
+    handlers: {
+      new_thread: () => void newThread("auto"),
+      add_project: () => void openNewProject(),
+      open_settings: openSettings,
+      open_approvals: () => setApprovalsOpen(true),
+      usage: () => setToolPage("usage"),
+      pull_requests: () => setToolPage("pull-requests"),
+      issues: () => setToolPage("issues"),
+      open_files: () => openSurface("files"),
+      open_diff: () => openSurface("diff"),
+      open_terminal: () => openSurface("terminal"),
+      open_quick_actions: () => openSurface("quick-actions"),
+      open_project: (projectId) => {
+        if (!projectId) {
+          return;
+        }
+        // Opening a project returns to the draft composer with that project as
+        // its target, so the next thread starts in the chosen project.
+        revealProject(projectId);
+        setAtHome(true);
+        setNewThreadProjectId(projectId);
+        setExplicitProjectId(projectId);
+      },
+      open_thread: (threadId) => {
+        const target = threads.find((thread) => thread.thread_id === threadId);
+        if (target) {
+          selectThread(target.thread_id, target.project_id);
+        }
+      },
+      switch_host: (hostId) => {
+        if (hostId) {
+          manager?.selectHost?.(hostId);
+        }
+      },
+    },
+  });
+
   return (
     <div className="relative flex h-screen flex-col bg-background text-foreground">
       {!sidebarVisible ? (
@@ -3232,6 +3315,11 @@ export function App({ client, manager }: AppProps) {
           </Button>
         </div>
       </Dialog>
+      <CommandPalette
+        open={paletteOpen}
+        items={paletteItems}
+        onOpenChange={setPaletteOpen}
+      />
       <HostSettingsDialog
         // Device rows and their pending request belong to one host at a time.
         key={client.hostId}
