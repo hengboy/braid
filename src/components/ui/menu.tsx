@@ -43,8 +43,8 @@ export function Menu({
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => setOpen(true)}
         className={cn(
-          "inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors",
-          "hover:bg-surface-raised hover:text-foreground",
+          "inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors",
+          "hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed",
           "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
           className,
         )}

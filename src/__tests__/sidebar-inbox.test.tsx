@@ -1,3 +1,6 @@
+/// <reference types="node" />
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createBraidStore } from "@braid/client-runtime";
 import type {
   EventEnvelope,
@@ -428,6 +431,9 @@ describe("project-grouped sidebar search and filter", () => {
       ).toBeInTheDocument();
     });
     expect(within(listScroller()).queryByText("Alpha thread")).toBeNull();
+    expect(
+      within(listScroller()).queryByRole("button", { name: /^Alpha$/ }),
+    ).toBeNull();
     expect(archivedRegion()).toBeInTheDocument();
   });
 
@@ -881,6 +887,35 @@ describe("project-grouped sidebar search and filter", () => {
     expect(client.http.listArchivedThreads).toHaveBeenCalledTimes(1);
   });
 
+  it("hides the No Project group when its thread list settles empty", async () => {
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    projectsByThread.set("proj-a", ["thread-a"]);
+    projectsByThread.set(NO_PROJECT_ID, []);
+
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() =>
+      expect(
+        within(root).getByRole("button", { name: /^Alpha$/ }),
+      ).toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(client.http.listThreads).toHaveBeenCalledWith(NO_PROJECT_ID),
+    );
+
+    expect(
+      within(root).queryByRole("button", { name: /^No Project$/ }),
+    ).toBeNull();
+    expect(
+      within(root).queryByRole("button", {
+        name: "New thread in No Project",
+      }),
+    ).toBeNull();
+  });
+
   it("offers No Project only while that space owns a listed thread", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
@@ -1111,6 +1146,31 @@ describe("project-grouped sidebar search and filter", () => {
   });
 });
 
+const FOLDER_ICON_CLASS = "size-3.5";
+
+function firstRawSource(sources: Record<string, string>): string {
+  return Object.values(sources)[0] ?? "";
+}
+
+const CSS_SOURCE = readFileSync(
+  resolve(process.cwd(), "src/__tests__", "../index.css"),
+  "utf8",
+);
+const BUTTON_SOURCE = firstRawSource(
+  import.meta.glob("../components/ui/button.tsx", {
+    query: "?raw",
+    import: "default",
+    eager: true,
+  }) as Record<string, string>,
+);
+const MENU_SOURCE = firstRawSource(
+  import.meta.glob("../components/ui/menu.tsx", {
+    query: "?raw",
+    import: "default",
+    eager: true,
+  }) as Record<string, string>,
+);
+
 /** Newly grouped sidebar contract plus preserved row/section interactions. */
 describe("project groups, sections and row interactions", () => {
   const BASE = 1_000_000;
@@ -1280,8 +1340,8 @@ describe("project groups, sections and row interactions", () => {
       name: /^(Alpha|Beta|No Project)$/,
     });
 
-    // No Project is last and owned by a listed row; every group keeps its count
-    // and highest-priority dot.
+    // No Project is last and owned by a listed row; every group keeps its
+    // highest-priority dot.
     expect(headers.map((header) => header.getAttribute("aria-label"))).toEqual([
       "Alpha",
       "Beta",
@@ -1290,8 +1350,6 @@ describe("project groups, sections and row interactions", () => {
     expect(headers.at(-1)).toHaveAttribute("aria-label", "No Project");
     const alpha = within(list).getByRole("button", { name: /^Alpha$/ });
     expect(alpha).toHaveAttribute("data-status-dot", "danger");
-    expect(alpha).toHaveTextContent("2");
-    expect(alpha.querySelectorAll("svg")).toHaveLength(0);
     expect(
       within(list).getByRole("button", { name: /^Beta$/ }),
     ).toHaveAttribute("data-status-dot", "none");
@@ -2181,5 +2239,191 @@ describe("project groups, sections and row interactions", () => {
     );
     expect(dispatched(client, "thread_unarchive")).toHaveLength(1);
     expect(within(root).queryByText(/unarchived/i)).toBeNull();
+  });
+});
+
+/** Step 1 sidebar behavior: compact project headers, section disclosure and quick creation. */
+describe("sidebar project navigation polish", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  it("renders each compact project header with a decorative folder icon and no thread count", async () => {
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-empty", "Gamma"),
+    ]);
+    projectsByThread.set("proj-a", ["thread-a"]);
+    projectsByThread.set("proj-empty", []);
+
+    renderApp(client);
+    const root = await sidebar();
+    const alpha = await within(root).findByRole("button", { name: "Alpha" });
+    const gamma = within(root).getByRole("button", { name: "Gamma" });
+
+    for (const [header, id, name] of [
+      [alpha, "proj-a", "Alpha"],
+      [gamma, "proj-empty", "Gamma"],
+    ] as const) {
+      expect(header).toHaveAttribute("data-folder-header");
+      expect(header).toHaveAttribute("data-project-id", id);
+      expect(header).toHaveAttribute("aria-label", name);
+      expect(header.className.split(/\s+/)).toContain("text-xs");
+      expect(header.textContent).not.toMatch(/\d/);
+      const icon = header.querySelector("[data-project-folder-icon]");
+      expect(icon?.getAttribute("aria-hidden")).toBe("true");
+      expect(icon?.getAttribute("class")?.split(/\s+/)).toContain(
+        FOLDER_ICON_CLASS,
+      );
+      expect(
+        (icon?.compareDocumentPosition(header.firstChild ?? header) ?? 0) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBe(0);
+    }
+    expect(alpha).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(alpha);
+    expect(alpha).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(alpha);
+    expect(alpha).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("collapses and expands the project list without hiding Archived or active search results", async () => {
+    const user = userEvent.setup();
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    projectsByThread.set("proj-a", ["thread-a"]);
+
+    renderApp(client);
+    const root = await sidebar();
+    const toggle = await within(root).findByRole("button", {
+      name: "PROJECTS",
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(listScroller()).getByRole("button", { name: "Alpha" }),
+    ).toBeInTheDocument();
+    expect(archivedRegion()).toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      within(listScroller()).queryByRole("button", { name: "Alpha" }),
+    ).toBeNull();
+    expect(archivedRegion()).toBeInTheDocument();
+
+    client.http.searchThreads.mockResolvedValue({
+      results: [searchResult("thread-q", "proj-a", "Quasar ledger", "title")],
+    });
+    fireEvent.change(searchbox(), { target: { value: "quasar" } });
+    expect(await searchRows()).toHaveLength(1);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(
+      await within(listScroller()).findByRole("button", { name: "Alpha" }),
+    ).toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("reveals a folder-add control on the PROJECTS header that still opens registration", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+
+    renderApp(client);
+    const root = await sidebar();
+    const add = await within(root).findByRole("button", {
+      name: "Add project",
+    });
+    const icon = add.querySelector("svg");
+    expect(icon?.classList.contains("lucide-folder-plus")).toBe(true);
+    for (const cls of [
+      "opacity-0",
+      "group-hover:opacity-100",
+      "group-focus-within:opacity-100",
+    ]) {
+      expect(
+        add.className.split(/\s+/).includes(cls) ||
+          add.parentElement?.className.split(/\s+/).includes(cls),
+      ).toBe(true);
+    }
+
+    await user.click(add);
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("dispatches thread_create from each hover-revealed row action without toggling its group", async () => {
+    const user = userEvent.setup();
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    projectsByThread.set("proj-a", ["a1"]);
+    projectsByThread.set("proj-b", ["b1"]);
+    projectsByThread.set(NO_PROJECT_ID, ["s1"]);
+
+    renderApp(client);
+    const root = await sidebar();
+    const alpha = await within(root).findByRole("button", { name: "Alpha" });
+    const noProject = await within(root).findByRole("button", {
+      name: "No Project",
+    });
+    const alphaGroup = alpha.parentElement as HTMLElement;
+    const noProjectGroup = noProject.parentElement as HTMLElement;
+    fireEvent.mouseEnter(alphaGroup);
+    fireEvent.mouseEnter(noProjectGroup);
+
+    expect(alpha).toHaveAttribute("aria-expanded", "true");
+    await user.click(
+      within(alphaGroup).getByRole("button", {
+        name: "New thread in Alpha",
+      }),
+    );
+    expect(alpha).toHaveAttribute("aria-expanded", "true");
+    expect(dispatched(client, "thread_create")[0]?.project_id).toBe("proj-a");
+
+    const scratch = within(noProjectGroup).getByRole("button", {
+      name: "New thread in No Project",
+    });
+    expect(scratch).toHaveAttribute("title", "New Thread");
+    await user.click(scratch);
+    expect(noProject).toHaveAttribute("aria-expanded", "true");
+    expect(
+      dispatched(client, "thread_create").map((entry) => entry.project_id),
+    ).toEqual(["proj-a", "no-project"]);
+  });
+});
+
+/** Step 1 shared cursor styling for interactive buttons and menu triggers. */
+describe("pointer cursor styling", () => {
+  it("declares scoped button cursor rules without a generic label rule", () => {
+    const css = CSS_SOURCE;
+    expect(css).toMatch(/button:not\(:disabled\)/);
+    expect(css).toMatch(/\[role="button"\]:not\(\[aria-disabled="true"\]\)/);
+    expect(css).toMatch(/cursor:\s*pointer/);
+    expect(css).toMatch(/button:disabled/);
+    expect(css).toMatch(/\[role="button"\]\[aria-disabled="true"\]/);
+    expect(css).toMatch(/cursor:\s*not-allowed/);
+    expect(css).not.toMatch(/label\[for[^\]]*\][^{]*\{[^}]*cursor:\s*pointer/);
+  });
+
+  it("styles Button and Menu triggers as pointers while disabled buttons stay visible", () => {
+    const button = BUTTON_SOURCE;
+    expect(button).toContain("cursor-pointer");
+    expect(button).toContain("disabled:cursor-not-allowed");
+    expect(button).not.toContain("disabled:pointer-events-none");
+    const menu = MENU_SOURCE;
+    expect(menu).toContain("cursor-pointer");
+    expect(menu).toContain("disabled:cursor-not-allowed");
   });
 });

@@ -40,6 +40,21 @@
     -webkit-font-smoothing: antialiased;
   }
 
+  /*
+   * Enabled buttons and button-role controls advertise clickability, while a
+   * disabled control keeps the native not-allowed cursor even when a primitive
+   * removes pointer events. Plain text form labels stay unaffected.
+   */
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [role="button"][aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
   /* Resizable separators stay visible between panes and react to focus. */
   [data-separator] {
     transition: background-color 120ms ease;

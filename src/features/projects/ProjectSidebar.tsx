@@ -5,7 +5,7 @@ import type {
   Project,
   Thread,
 } from "@braid/protocol-ts";
-import { Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, FolderPlus } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -128,6 +128,7 @@ export function ProjectSidebar({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
+  const [projectsCollapsed, setProjectsCollapsed] = useState(false);
   const hasProjects = projects.length > 0;
   const [formOpen, setFormOpen] = useState(!hasProjects);
   const [formTouched, setFormTouched] = useState(false);
@@ -210,14 +211,26 @@ export function ProjectSidebar({
       aria-label="Projects"
       className="flex h-full min-h-0 w-full flex-col gap-2 px-3 pt-3"
     >
-      <div className="flex shrink-0 items-center justify-between gap-2 px-2">
-        <h2 className="text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-          Projects
-        </h2>
+      <div className="group flex shrink-0 items-center justify-between gap-2 px-2">
+        <button
+          type="button"
+          aria-label="PROJECTS"
+          aria-expanded={!projectsCollapsed}
+          aria-controls="sidebar-projects-list"
+          onClick={() => setProjectsCollapsed((collapsed) => !collapsed)}
+          className="flex min-w-0 items-center gap-1 rounded-sm text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        >
+          {projectsCollapsed ? (
+            <ChevronRight aria-hidden="true" className="size-3.5 shrink-0" />
+          ) : (
+            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0" />
+          )}
+          <span className="truncate">Projects</span>
+        </button>
         <Button
           size="sm"
           variant="ghost"
-          className="size-6 shrink-0 p-0"
+          className="pointer-events-none size-6 shrink-0 p-0 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
           aria-label="Add project"
           title="Add project"
           aria-expanded={inlineForm ? formVisible : undefined}
@@ -231,7 +244,7 @@ export function ProjectSidebar({
             setFormTouched(true);
           }}
         >
-          <Plus aria-hidden="true" className="size-3.5" />
+          <FolderPlus aria-hidden="true" className="size-3.5" />
         </Button>
       </div>
 
@@ -318,6 +331,7 @@ export function ProjectSidebar({
         onPinThread={onPinThread}
         onUnpinThread={onUnpinThread}
         onSnoozeThreads={onSnoozeThreads}
+        projectsCollapsed={projectsCollapsed}
         hideHeading
       />
     </section>

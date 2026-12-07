@@ -90,6 +90,8 @@ export type ComposerProps = {
    * or closes the picker.
    */
   onRefreshProviders?: () => void;
+  /** Omits the top host, project and branch strip in a thread detail view. */
+  hideContextBar?: boolean;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -220,19 +222,11 @@ function agentGroups(
   });
 }
 
-function reasoningOptions(
-  thread: Thread,
-  descriptor: HostDescriptor | undefined,
-  providerId: string,
-  modelId: string,
-): string[] {
-  const model = descriptor?.available_providers
-    .find((provider) => provider.provider_id === providerId)
-    ?.models.find((candidate) => candidate.model_id === modelId);
-  if (model && model.reasoning_efforts.length > 0) {
-    return model.reasoning_efforts;
-  }
-  return thread.reasoning_effort ? [thread.reasoning_effort] : [];
+/** Capitalizes an effort label for display without changing its wire value. */
+function formatReasoningEffortLabel(value: string): string {
+  return value === ""
+    ? "Default"
+    : value.charAt(0).toUpperCase() + value.slice(1);
 }
 
 /** Whether the selected provider can accept a message into a running turn. */
@@ -338,6 +332,7 @@ export function Composer({
   favoriteModels = [],
   onToggleFavoriteModel,
   onRefreshProviders,
+  hideContextBar = false,
 }: ComposerProps) {
   const [providerId, setProviderId] = useState(thread.provider);
   const [modelId, setModelId] = useState(thread.model);
@@ -352,7 +347,6 @@ export function Composer({
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
   const [contextOpen, setContextOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
-  const [reasoningOpen, setReasoningOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
   const [pathInput, setPathInput] = useState("");
@@ -376,7 +370,6 @@ export function Composer({
   const branchMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
-  const reasoningMenuRef = useRef<HTMLDivElement | null>(null);
   const permissionsMenuRef = useRef<HTMLDivElement | null>(null);
   const agentsRef = useRef<HTMLDivElement | null>(null);
   const modelsRef = useRef<HTMLDivElement | null>(null);
@@ -404,9 +397,6 @@ export function Composer({
       }
       if (!contextMenuRef.current?.contains(target)) {
         setContextOpen(false);
-      }
-      if (!reasoningMenuRef.current?.contains(target)) {
-        setReasoningOpen(false);
       }
       if (!permissionsMenuRef.current?.contains(target)) {
         setPermissionsOpen(false);
@@ -483,10 +473,14 @@ export function Composer({
     (model) => model.id === hoveredModel?.modelId,
   );
   const hoveredEfforts = hoveredModelRow?.efforts ?? [];
-  const efforts = reasoningOptions(thread, descriptor, providerId, modelId);
+  const activeModel = agents
+    .find((agent) => agent.id === providerId)
+    ?.models.find((model) => model.id === modelId);
   const capabilities = providerCapabilities(descriptor, providerId);
   const steerable = canSteer(descriptor, providerId);
   const reasoningSupported = capabilities?.supports_reasoning_effort !== false;
+  const showEffort =
+    reasoningSupported && (activeModel?.efforts.length ?? 0) > 0;
   const planSupported = capabilities?.supports_plan_mode !== false;
   const plan = interactionMode === "plan";
   const fullAccess = permissionMode === "full_access";
@@ -585,10 +579,12 @@ export function Composer({
   const openModels = () => {
     const next = !modelOpen;
     setModelOpen(next);
-    setReasoningOpen(false);
     setPermissionsOpen(false);
     if (next) {
       selectModelGroup(providerId);
+      // The active model's efforts are already visible when the cascade opens,
+      // so choosing an effort never needs a preliminary model hover.
+      setHoveredModel({ providerId, modelId });
       // Opening requests one refresh; a failed request leaves the current
       // catalog in place, and closing never asks again.
       onRefreshProviders?.();
@@ -814,7 +810,7 @@ export function Composer({
                 ) : null}
               </span>
               <span className="truncate">
-                {value === "" ? "Default" : value}
+                {formatReasoningEffortLabel(value)}
               </span>
             </div>
           );
@@ -938,7 +934,6 @@ export function Composer({
             setModelOpen(false);
             setHoveredModel(null);
             setContextOpen(false);
-            setReasoningOpen(false);
             setPermissionsOpen(false);
           }
         }}
@@ -952,267 +947,269 @@ export function Composer({
           </p>
         ) : null}
 
-        <div className="flex flex-wrap items-center gap-0.5 text-xs text-muted-foreground">
-          <div className="relative" ref={hostMenuRef}>
-            {hostInteractive ? (
-              <button
-                type="button"
-                aria-label="Host"
-                aria-haspopup="listbox"
-                aria-expanded={menu === "host"}
-                className={CONTEXT_BUTTON}
-                onClick={() => toggleMenu("host")}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    toggleMenu("host");
-                  }
-                }}
-              >
-                <Monitor aria-hidden="true" className="size-3.5" />
-                <span className="max-w-40 truncate">{activeHostName}</span>
-                <ChevronDown aria-hidden="true" className="size-3" />
-              </button>
-            ) : (
-              <span className={cn(CONTEXT_BUTTON, "cursor-default")}>
-                <Monitor aria-hidden="true" className="size-3.5" />
-                <span className="max-w-40 truncate">{activeHostName}</span>
-              </span>
-            )}
-            {menu === "host" ? (
-              <div className={CONTEXT_POPUP}>
-                <div role="listbox" aria-label="Hosts">
-                  {hostRows.map((row) => (
-                    <div
-                      key={row.hostId}
-                      role="option"
-                      aria-selected={row.hostId === activeHostId}
-                      tabIndex={0}
-                      className={CONTEXT_OPTION}
-                      onClick={() => {
-                        setMenu(null);
-                        onSelectHost?.(row.hostId);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
+        {hideContextBar ? null : (
+          <div className="flex flex-wrap items-center gap-0.5 text-xs text-muted-foreground">
+            <div className="relative" ref={hostMenuRef}>
+              {hostInteractive ? (
+                <button
+                  type="button"
+                  aria-label="Host"
+                  aria-haspopup="listbox"
+                  aria-expanded={menu === "host"}
+                  className={CONTEXT_BUTTON}
+                  onClick={() => toggleMenu("host")}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      toggleMenu("host");
+                    }
+                  }}
+                >
+                  <Monitor aria-hidden="true" className="size-3.5" />
+                  <span className="max-w-40 truncate">{activeHostName}</span>
+                  <ChevronDown aria-hidden="true" className="size-3" />
+                </button>
+              ) : (
+                <span className={cn(CONTEXT_BUTTON, "cursor-default")}>
+                  <Monitor aria-hidden="true" className="size-3.5" />
+                  <span className="max-w-40 truncate">{activeHostName}</span>
+                </span>
+              )}
+              {menu === "host" ? (
+                <div className={CONTEXT_POPUP}>
+                  <div role="listbox" aria-label="Hosts">
+                    {hostRows.map((row) => (
+                      <div
+                        key={row.hostId}
+                        role="option"
+                        aria-selected={row.hostId === activeHostId}
+                        tabIndex={0}
+                        className={CONTEXT_OPTION}
+                        onClick={() => {
                           setMenu(null);
                           onSelectHost?.(row.hostId);
-                        }
-                      }}
-                    >
-                      <span className="truncate">{row.displayName}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-          </div>
-
-          <div className="relative" ref={projectMenuRef}>
-            <button
-              type="button"
-              aria-label="Project"
-              aria-haspopup={projectInteractive ? "listbox" : undefined}
-              aria-expanded={projectInteractive && menu === "project"}
-              className={CONTEXT_BUTTON}
-              disabled={!projectInteractive}
-              onClick={() => toggleMenu("project")}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && projectInteractive) {
-                  event.preventDefault();
-                  toggleMenu("project");
-                }
-              }}
-            >
-              <Folder aria-hidden="true" className="size-3.5" />
-              <span className="max-w-40 truncate">{selectedProjectName}</span>
-              {projectInteractive ? (
-                <ChevronDown aria-hidden="true" className="size-3" />
-              ) : null}
-            </button>
-            {projectInteractive && menu === "project" ? (
-              <div className={CONTEXT_POPUP}>
-                <div role="listbox" aria-label="Projects">
-                  {projectRows.map((row) => (
-                    <div
-                      key={row.project_id}
-                      role="option"
-                      aria-selected={row.project_id === selectedProjectId}
-                      tabIndex={0}
-                      className={CONTEXT_OPTION}
-                      onClick={() => {
-                        setMenu(null);
-                        onSelectProject?.(row.project_id);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          setMenu(null);
-                          onSelectProject?.(row.project_id);
-                        }
-                      }}
-                    >
-                      <Folder aria-hidden="true" className="size-3" />
-                      <span className="truncate">{row.name}</span>
-                    </div>
-                  ))}
-                  <div
-                    className="my-1 border-t border-border"
-                    aria-hidden="true"
-                  />
-                  <div
-                    role="option"
-                    aria-selected={false}
-                    tabIndex={0}
-                    className={CONTEXT_OPTION}
-                    onClick={() => {
-                      setMenu(null);
-                      onNewProject?.();
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        setMenu(null);
-                        onNewProject?.();
-                      }
-                    }}
-                  >
-                    <Plus aria-hidden="true" className="size-3" />
-                    <span className="truncate">New Project</span>
-                  </div>
-                  <div
-                    role="option"
-                    aria-selected={selectedProjectId === NO_PROJECT_ID}
-                    tabIndex={0}
-                    className={CONTEXT_OPTION}
-                    onClick={() => {
-                      setMenu(null);
-                      onSelectNoProject?.();
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        setMenu(null);
-                        onSelectNoProject?.();
-                      }
-                    }}
-                  >
-                    <Folder aria-hidden="true" className="size-3" />
-                    <span className="truncate">No Project</span>
-                  </div>
-                </div>
-              </div>
-            ) : null}
-          </div>
-
-          {hiddenSpace ? null : (
-            <div className="relative" ref={branchMenuRef}>
-              <button
-                type="button"
-                aria-label="Branch"
-                aria-haspopup="menu"
-                aria-expanded={menu === "branch"}
-                className={CONTEXT_BUTTON}
-                onClick={() => toggleMenu("branch")}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    toggleMenu("branch");
-                  }
-                }}
-              >
-                <GitBranch aria-hidden="true" className="size-3.5" />
-                <span className="max-w-48 truncate font-mono">
-                  {branchTriggerLabel}
-                </span>
-                <ChevronDown aria-hidden="true" className="size-3" />
-              </button>
-              {menu === "branch" ? (
-                <div className={CONTEXT_POPUP}>
-                  <div role="menu" aria-label="Branch actions">
-                    <div
-                      role="menuitemradio"
-                      aria-checked="true"
-                      tabIndex={0}
-                      className={CONTEXT_OPTION}
-                      onClick={() => setMenu(null)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          setMenu(null);
-                        }
-                      }}
-                    >
-                      <span className="flex-1 truncate">Current branch</span>
-                      <span className="font-mono text-[0.65rem] text-muted-foreground">
-                        {branchLabel}
-                      </span>
-                    </div>
-                    {onStartThread ? (
-                      <>
-                        <div
-                          role="menuitem"
-                          tabIndex={0}
-                          className={CONTEXT_OPTION}
-                          onClick={() => {
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
                             setMenu(null);
-                            onStartThread("auto");
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" || event.key === " ") {
-                              event.preventDefault();
-                              setMenu(null);
-                              onStartThread("auto");
-                            }
-                          }}
-                        >
-                          Start new thread in project default
-                        </div>
-                        <div
-                          role="menuitem"
-                          tabIndex={0}
-                          className={CONTEXT_OPTION}
-                          onClick={() => {
-                            setMenu(null);
-                            onStartThread("worktree");
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" || event.key === " ") {
-                              event.preventDefault();
-                              setMenu(null);
-                              onStartThread("worktree");
-                            }
-                          }}
-                        >
-                          Start new thread in isolated worktree
-                        </div>
-                        <div
-                          role="menuitem"
-                          tabIndex={0}
-                          className={CONTEXT_OPTION}
-                          onClick={() => {
-                            setMenu(null);
-                            onStartThread("main");
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" || event.key === " ") {
-                              event.preventDefault();
-                              setMenu(null);
-                              onStartThread("main");
-                            }
-                          }}
-                        >
-                          Start new thread in main checkout
-                        </div>
-                      </>
-                    ) : null}
+                            onSelectHost?.(row.hostId);
+                          }
+                        }}
+                      >
+                        <span className="truncate">{row.displayName}</span>
+                      </div>
+                    ))}
                   </div>
                 </div>
               ) : null}
             </div>
-          )}
-        </div>
+
+            <div className="relative" ref={projectMenuRef}>
+              <button
+                type="button"
+                aria-label="Project"
+                aria-haspopup={projectInteractive ? "listbox" : undefined}
+                aria-expanded={projectInteractive && menu === "project"}
+                className={CONTEXT_BUTTON}
+                disabled={!projectInteractive}
+                onClick={() => toggleMenu("project")}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && projectInteractive) {
+                    event.preventDefault();
+                    toggleMenu("project");
+                  }
+                }}
+              >
+                <Folder aria-hidden="true" className="size-3.5" />
+                <span className="max-w-40 truncate">{selectedProjectName}</span>
+                {projectInteractive ? (
+                  <ChevronDown aria-hidden="true" className="size-3" />
+                ) : null}
+              </button>
+              {projectInteractive && menu === "project" ? (
+                <div className={CONTEXT_POPUP}>
+                  <div role="listbox" aria-label="Projects">
+                    {projectRows.map((row) => (
+                      <div
+                        key={row.project_id}
+                        role="option"
+                        aria-selected={row.project_id === selectedProjectId}
+                        tabIndex={0}
+                        className={CONTEXT_OPTION}
+                        onClick={() => {
+                          setMenu(null);
+                          onSelectProject?.(row.project_id);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            setMenu(null);
+                            onSelectProject?.(row.project_id);
+                          }
+                        }}
+                      >
+                        <Folder aria-hidden="true" className="size-3" />
+                        <span className="truncate">{row.name}</span>
+                      </div>
+                    ))}
+                    <div
+                      className="my-1 border-t border-border"
+                      aria-hidden="true"
+                    />
+                    <div
+                      role="option"
+                      aria-selected={false}
+                      tabIndex={0}
+                      className={CONTEXT_OPTION}
+                      onClick={() => {
+                        setMenu(null);
+                        onNewProject?.();
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          setMenu(null);
+                          onNewProject?.();
+                        }
+                      }}
+                    >
+                      <Plus aria-hidden="true" className="size-3" />
+                      <span className="truncate">New Project</span>
+                    </div>
+                    <div
+                      role="option"
+                      aria-selected={selectedProjectId === NO_PROJECT_ID}
+                      tabIndex={0}
+                      className={CONTEXT_OPTION}
+                      onClick={() => {
+                        setMenu(null);
+                        onSelectNoProject?.();
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          setMenu(null);
+                          onSelectNoProject?.();
+                        }
+                      }}
+                    >
+                      <Folder aria-hidden="true" className="size-3" />
+                      <span className="truncate">No Project</span>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {hiddenSpace ? null : (
+              <div className="relative" ref={branchMenuRef}>
+                <button
+                  type="button"
+                  aria-label="Branch"
+                  aria-haspopup="menu"
+                  aria-expanded={menu === "branch"}
+                  className={CONTEXT_BUTTON}
+                  onClick={() => toggleMenu("branch")}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      toggleMenu("branch");
+                    }
+                  }}
+                >
+                  <GitBranch aria-hidden="true" className="size-3.5" />
+                  <span className="max-w-48 truncate font-mono">
+                    {branchTriggerLabel}
+                  </span>
+                  <ChevronDown aria-hidden="true" className="size-3" />
+                </button>
+                {menu === "branch" ? (
+                  <div className={CONTEXT_POPUP}>
+                    <div role="menu" aria-label="Branch actions">
+                      <div
+                        role="menuitemradio"
+                        aria-checked="true"
+                        tabIndex={0}
+                        className={CONTEXT_OPTION}
+                        onClick={() => setMenu(null)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            setMenu(null);
+                          }
+                        }}
+                      >
+                        <span className="flex-1 truncate">Current branch</span>
+                        <span className="font-mono text-[0.65rem] text-muted-foreground">
+                          {branchLabel}
+                        </span>
+                      </div>
+                      {onStartThread ? (
+                        <>
+                          <div
+                            role="menuitem"
+                            tabIndex={0}
+                            className={CONTEXT_OPTION}
+                            onClick={() => {
+                              setMenu(null);
+                              onStartThread("auto");
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                setMenu(null);
+                                onStartThread("auto");
+                              }
+                            }}
+                          >
+                            Start new thread in project default
+                          </div>
+                          <div
+                            role="menuitem"
+                            tabIndex={0}
+                            className={CONTEXT_OPTION}
+                            onClick={() => {
+                              setMenu(null);
+                              onStartThread("worktree");
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                setMenu(null);
+                                onStartThread("worktree");
+                              }
+                            }}
+                          >
+                            Start new thread in isolated worktree
+                          </div>
+                          <div
+                            role="menuitem"
+                            tabIndex={0}
+                            className={CONTEXT_OPTION}
+                            onClick={() => {
+                              setMenu(null);
+                              onStartThread("main");
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                setMenu(null);
+                                onStartThread("main");
+                              }
+                            }}
+                          >
+                            Start new thread in main checkout
+                          </div>
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </div>
+        )}
 
         {attachments.length > 0 ? (
           <div className="flex flex-wrap items-center gap-2">
@@ -1314,8 +1311,23 @@ export function Composer({
                   className={cn(
                     CONTEXT_BUTTON,
                     "w-6 justify-center px-0",
-                    readOnly && "pointer-events-none opacity-45",
+                    readOnly
+                      ? "cursor-not-allowed opacity-45"
+                      : "cursor-pointer",
                   )}
+                  onClick={(event) => {
+                    if (readOnly) {
+                      event.preventDefault();
+                    }
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      readOnly &&
+                      (event.key === "Enter" || event.key === " ")
+                    ) {
+                      event.preventDefault();
+                    }
+                  }}
                 >
                   <Paperclip aria-hidden="true" className="size-3.5" />
                   <span className="sr-only">Attach</span>
@@ -1414,7 +1426,7 @@ export function Composer({
               title="Models"
               aria-haspopup="listbox"
               aria-expanded={modelOpen}
-              className={cn(CONTEXT_BUTTON, "max-w-64 text-foreground")}
+              className={cn(CONTEXT_BUTTON, "max-w-80 text-foreground")}
               onClick={openModels}
               onKeyDown={(event) => {
                 if (event.key === "Enter" || event.key === " ") {
@@ -1429,6 +1441,14 @@ export function Composer({
                 className="size-4 shrink-0"
               />
               <span className="truncate">{selectedModelLabel}</span>
+              {showEffort ? (
+                <span
+                  data-composer-effort
+                  className="shrink-0 text-muted-foreground"
+                >
+                  · {formatReasoningEffortLabel(reasoning)}
+                </span>
+              ) : null}
               <ChevronDown aria-hidden="true" className="size-3" />
             </button>
             {modelOpen ? (
@@ -1510,81 +1530,6 @@ export function Composer({
             ) : null}
           </div>
 
-          {reasoningSupported ? (
-            <div className="relative" ref={reasoningMenuRef}>
-              <button
-                type="button"
-                id="composer-reasoning"
-                aria-label="Thinking effort"
-                title="Thinking effort"
-                aria-haspopup="listbox"
-                aria-expanded={reasoningOpen}
-                className={CONTEXT_BUTTON}
-                onClick={() => {
-                  const next = !reasoningOpen;
-                  setReasoningOpen(next);
-                  setModelOpen(false);
-                  setHoveredModel(null);
-                  setPermissionsOpen(false);
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    const next = !reasoningOpen;
-                    setReasoningOpen(next);
-                    setModelOpen(false);
-                    setHoveredModel(null);
-                    setPermissionsOpen(false);
-                  }
-                }}
-              >
-                <span>{reasoning || "Default"}</span>
-                <ChevronDown aria-hidden="true" className="size-3" />
-              </button>
-              {reasoningOpen ? (
-                <div className={CONTEXT_POPUP}>
-                  <div className={CASCADE_HEADING}>Thinking effort</div>
-                  <div role="listbox" aria-label="Thinking effort">
-                    {["", ...efforts.filter((effort) => effort !== "")].map(
-                      (value) => (
-                        <div
-                          key={value === "" ? "default" : value}
-                          role="option"
-                          aria-selected={reasoning === value}
-                          tabIndex={0}
-                          className={CASCADE_OPTION}
-                          onClick={() => {
-                            setReasoning(value);
-                            setReasoningOpen(false);
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" || event.key === " ") {
-                              event.preventDefault();
-                              setReasoning(value);
-                              setReasoningOpen(false);
-                            }
-                          }}
-                        >
-                          <span className="w-3 shrink-0">
-                            {reasoning === value ? (
-                              <Check
-                                aria-hidden="true"
-                                className="size-3 text-accent"
-                              />
-                            ) : null}
-                          </span>
-                          <span className="truncate">
-                            {value === "" ? "Default" : value}
-                          </span>
-                        </div>
-                      ),
-                    )}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
           <div className="relative" ref={permissionsMenuRef}>
             <button
               type="button"
@@ -1598,7 +1543,6 @@ export function Composer({
                 setPermissionsOpen(next);
                 setModelOpen(false);
                 setHoveredModel(null);
-                setReasoningOpen(false);
               }}
               onKeyDown={(event) => {
                 if (event.key === "Enter" || event.key === " ") {
@@ -1607,7 +1551,6 @@ export function Composer({
                   setPermissionsOpen(next);
                   setModelOpen(false);
                   setHoveredModel(null);
-                  setReasoningOpen(false);
                 }
               }}
             >
