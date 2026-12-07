@@ -815,6 +815,7 @@ export function ThreadWorkspace({
             onFollowUpChange={onFollowUpChange}
             onSubmit={onComposerSubmit}
             workspace={workspace}
+            hideContextBar
             onUploadAttachment={onUploadAttachment}
             onGetAttachment={onGetAttachment}
             contextChips={contextChips}

@@ -1599,6 +1599,69 @@ describe("review workbench, queue and attachments", () => {
     fireEvent.keyDown(composer, { key: "Enter" });
     expect(onSubmit).not.toHaveBeenCalled();
   });
+
+  it("AC-005/AC-007: standalone Composer keeps context bar and uses not-allowed (not pointer-events-none) attach label when read-only", async () => {
+    const mounted = render(
+      <ComposerWithContext
+        thread={threadFixture()}
+        descriptor={descriptor()}
+        running={false}
+        followUpBehavior="steer"
+        onFollowUpChange={() => {}}
+        onSubmit={vi.fn()}
+        onUploadAttachment={vi.fn(async () => attachmentFixture())}
+        workspace={workspaceFixture("worktree", "active")}
+        hosts={[{ hostId: "local-host", displayName: "Local host" }]}
+        activeHostId="local-host"
+        projects={[projectFixture()]}
+        selectedProjectId="proj-1"
+      />,
+    );
+
+    // Standalone Composer (no hideContextBar) keeps the top context controls.
+    // Host is non-interactive with one host (rendered as text, not aria-label).
+    expect(screen.getByText("Local host")).toBeInTheDocument();
+    expect(screen.getByLabelText("Project")).toBeInTheDocument();
+    expect(screen.getByLabelText("Branch")).toBeInTheDocument();
+
+    // Active attach label is clickable.
+    const label = document.querySelector(
+      'label[for="composer-attach"]',
+    ) as HTMLLabelElement | null;
+    expect(label).not.toBeNull();
+    expect(label?.className).toContain("cursor-pointer");
+
+    mounted.unmount();
+    const onUpload = vi.fn(async () => attachmentFixture());
+    render(
+      <ComposerWithContext
+        thread={threadFixture()}
+        descriptor={descriptor()}
+        running={false}
+        followUpBehavior="steer"
+        onFollowUpChange={() => {}}
+        onSubmit={vi.fn()}
+        onUploadAttachment={onUpload}
+        workspace={workspaceFixture("worktree", "cleaned")}
+        hosts={[{ hostId: "local-host", displayName: "Local host" }]}
+        activeHostId="local-host"
+        projects={[projectFixture()]}
+        selectedProjectId="proj-1"
+      />,
+    );
+
+    const readOnlyLabel = document.querySelector(
+      'label[for="composer-attach"]',
+    ) as HTMLLabelElement | null;
+    expect(readOnlyLabel).not.toBeNull();
+    expect(readOnlyLabel?.className).toContain("cursor-not-allowed");
+    expect(readOnlyLabel?.className).not.toContain("pointer-events-none");
+    // Read-only click must be prevented (no file activation).
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    readOnlyLabel?.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    expect(onUpload).not.toHaveBeenCalled();
+  });
 });
 
 type SocketRecord = { url: string; protocols: string[] };

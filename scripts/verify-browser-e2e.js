@@ -1179,6 +1179,16 @@ async function runPureBrowserProfile({
       ((await cascadeTrigger.textContent()) ?? "").includes(longModelLabel),
       "Selecting the long model did not reach the composer trigger.",
     );
+    // The merged trigger names the active effort and there is no standalone
+    // thinking-effort control left beside it.
+    check(
+      ((await cascadeTrigger.textContent()) ?? "").includes("Medium"),
+      "The merged model trigger does not show the active effort label.",
+    );
+    check(
+      (await page.locator("#composer-reasoning").count()) === 0,
+      "The standalone thinking-effort control is still rendered.",
+    );
     console.log("PASS pure-browser-model-cascade-stable-height-and-long-label");
 
     // ---------------------------------------------------------- markdown output
@@ -1246,9 +1256,16 @@ async function runPureBrowserProfile({
     // session whose thread hides the review and branch affordances.
     const composerProjectPath = path.join(home, "projects", "composer-project");
     mkdirSync(composerProjectPath, { recursive: true });
+    // The registration control lives in the home draft composer; a selected
+    // thread detail view hides the whole context strip.
+    await page.getByRole("button", { name: "Braid home", exact: true }).click();
     const composerProject = page.getByRole("button", {
       name: "Project",
       exact: true,
+    });
+    await composerProject.waitFor({
+      state: "visible",
+      timeout: DEFAULT_TIMEOUT,
     });
     await composerProject.click();
     await page
@@ -1598,7 +1615,17 @@ async function runPureBrowserProfile({
       const x = (element) =>
         element === null ? null : Math.round(element.getBoundingClientRect().x);
       return {
-        project: x(document.querySelector("[data-folder-header] > span")),
+        project: x(
+          document.querySelector(
+            "[data-folder-header] [data-project-folder-icon]",
+          ),
+        ),
+        projectName: document
+          .querySelector("[data-folder-header]")
+          ?.getAttribute("aria-label"),
+        projectLabel: document
+          .querySelector("[data-folder-header] > span")
+          ?.textContent?.trim(),
         snoozed: x(
           document.querySelector(
             'section[aria-label="Snoozed"] [data-section-title]',
@@ -1618,6 +1645,10 @@ async function runPureBrowserProfile({
     check(
       titleOrigins.project === titleOrigins.archived,
       `Project and Archived titles do not share one x origin: ${JSON.stringify(titleOrigins)}`,
+    );
+    check(
+      titleOrigins.projectName === titleOrigins.projectLabel,
+      `A project header must not carry a trailing thread count: ${JSON.stringify(titleOrigins)}`,
     );
     if (titleOrigins.snoozed !== null) {
       check(
@@ -1703,7 +1734,11 @@ async function runPureBrowserProfile({
       const x = (element) =>
         element === null ? null : Math.round(element.getBoundingClientRect().x);
       return {
-        project: x(document.querySelector("[data-folder-header] > span")),
+        project: x(
+          document.querySelector(
+            "[data-folder-header] [data-project-folder-icon]",
+          ),
+        ),
         snoozed: x(
           document.querySelector(
             'section[aria-label="Snoozed"] [data-section-title]',
@@ -3822,6 +3857,9 @@ async function createProjectThroughUi(page, name, rootPath) {
 
 /** Opens the shared project registration dialog. */
 async function openNewProjectDialog(page) {
+  // The add control stays visually hidden and non-interactive until its
+  // PROJECTS header row is hovered or holds focus.
+  await page.getByRole("button", { name: "PROJECTS", exact: true }).hover();
   await page.getByRole("button", { name: "Add project", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "New project" });
   await dialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
@@ -3836,6 +3874,11 @@ function projectFolder(page, name) {
 async function selectProject(page, name) {
   const row = projectFolder(page, name);
   await row.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  // A thread detail view hides the composer context strip, so the composer
+  // project control is only observable from the home draft view.
+  if ((await page.locator('button[aria-label="Project"]').count()) === 0) {
+    await page.getByRole("button", { name: "Braid home", exact: true }).click();
+  }
   const expanded = (await row.getAttribute("aria-expanded")) === "true";
   const selected = await page.evaluate((projectName) => {
     const trigger = document.querySelector('[aria-label="Project"]');

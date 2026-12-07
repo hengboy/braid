@@ -37,6 +37,7 @@ import type {
 } from "@braid/protocol-ts";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -200,6 +201,36 @@ function cascadeDescriptor(): HostDescriptor {
       default_reasoning_effort: "minimal",
     },
   ];
+  return descriptor;
+}
+
+/**
+ * Descriptor for effort display tests: one model exposes all four lowercase
+ * wire efforts and defaults to medium, so display and payload values differ.
+ */
+function effortDescriptor(): HostDescriptor {
+  const descriptor = hostDescriptor();
+  const codex = descriptor.available_providers.find(
+    (provider) => provider.provider_id === "codex",
+  );
+  if (!codex) {
+    throw new Error("fixture codex provider missing");
+  }
+  codex.models = [
+    {
+      model_id: "codex-model-1",
+      display_name: "Atlas",
+      reasoning_efforts: ["minimal", "low", "medium", "high"],
+      default_reasoning_effort: "medium",
+    },
+  ];
+  const claude = descriptor.available_providers.find(
+    (provider) => provider.provider_id === "claude",
+  );
+  if (!claude) {
+    throw new Error("fixture claude provider missing");
+  }
+  claude.display_name = "Claude Code";
   return descriptor;
 }
 
@@ -1278,8 +1309,8 @@ describe("Braid workbench app flow", () => {
     });
     expect(braidRow).toHaveAttribute("data-project-id", "proj-1");
     expect(otherRow).toHaveAttribute("data-project-id", "proj-2");
-    expect(braidRow).toHaveTextContent("2");
-    expect(otherRow).toHaveTextContent("1");
+    expect(within(braidRow).queryByText("2")).not.toBeInTheDocument();
+    expect(within(otherRow).queryByText("1")).not.toBeInTheDocument();
     expect(
       within(sidebar).queryByRole("checkbox", { name: /auto worktree/i }),
     ).not.toBeInTheDocument();
@@ -1415,10 +1446,14 @@ describe("Braid workbench app flow", () => {
 
     expect(otherRow).toHaveAttribute("aria-expanded", "true");
     expect(betaCard).toHaveAttribute("aria-current", "true");
-    const projectControl = screen.getByRole("button", { name: /^project$/i });
-    expect(projectControl.textContent).toContain("other");
+    // AC-006: no composer project context control in a thread detail view;
+    // the project breadcrumb carries the selected thread's project.
+    expect(
+      screen.queryByRole("button", { name: /^project$/i }),
+    ).not.toBeInTheDocument();
     const pane = screen.getByRole("region", { name: /thread workspace/i });
     expect(within(pane).getByText("Beta")).toBeInTheDocument();
+    expect(within(pane).getByText("other")).toBeInTheDocument();
   });
 
   it("renders only the title and activity time even on a decorated conversation", async () => {
@@ -1763,8 +1798,12 @@ describe("Braid workbench app flow", () => {
     const back = screen.getByRole("button", { name: "Back" });
     const forward = screen.getByRole("button", { name: "Forward" });
     const home = screen.getByRole("button", { name: "Braid home" });
-    const projectContext = () =>
-      screen.getByRole("button", { name: /^project$/i }).textContent ?? "";
+    const projectContext = async (name: string) => {
+      const pane = await screen.findByRole("region", {
+        name: /thread workspace/i,
+      });
+      expect(within(pane).getAllByText(name).length).toBeGreaterThan(0);
+    };
     expect(back).toBeDisabled();
     expect(forward).toBeDisabled();
     expect(home).toBeInTheDocument();
@@ -1780,14 +1819,14 @@ describe("Braid workbench app flow", () => {
     expect(
       await within(await threadPane()).findByText("Beta thread"),
     ).toBeInTheDocument();
-    expect(projectContext()).toContain("other");
+    await projectContext("other");
     expect(back).toBeEnabled();
 
     await user.click(back);
     expect(
       await within(await threadPane()).findByText("Alpha thread"),
     ).toBeInTheDocument();
-    expect(projectContext()).toContain("braid");
+    await projectContext("braid");
     expect(client.subscribeThread).toHaveBeenCalledWith("thread-a");
     expect(forward).toBeEnabled();
 
@@ -1795,7 +1834,7 @@ describe("Braid workbench app flow", () => {
     expect(
       await within(await threadPane()).findByText("Beta thread"),
     ).toBeInTheDocument();
-    expect(projectContext()).toContain("other");
+    await projectContext("other");
 
     await user.keyboard("{Alt>}{ArrowLeft}{/Alt}");
     expect(
@@ -1931,23 +1970,28 @@ describe("Braid workbench app flow", () => {
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
 
-    // Applying the model also applied its default effort in one step.
-    const reasoningTrigger = document.getElementById("composer-reasoning");
-    expect(reasoningTrigger).toHaveTextContent("minimal");
-    await user.click(reasoningTrigger as HTMLElement);
+    expect(modelTrigger).toHaveTextContent("Minimal");
+    expect(document.getElementById("composer-reasoning")).toBeNull();
+
+    // The merged trigger reopens the same picker, where the active model's
+    // effort list is already visible without hovering a model row.
+    await user.click(modelTrigger);
     const efforts = await screen.findByRole("listbox", {
       name: "Thinking effort",
     });
+    for (const label of ["Default", "Minimal", "High"]) {
+      expect(
+        within(efforts).getByRole("option", { name: label }),
+      ).toBeInTheDocument();
+    }
     expect(
-      within(efforts).getByRole("option", { name: "minimal" }),
-    ).toBeInTheDocument();
-    expect(
-      within(efforts).getByRole("option", { name: "high" }),
-    ).toBeInTheDocument();
-    expect(
-      within(efforts).queryByRole("option", { name: "medium" }),
+      within(efforts).queryByRole("option", { name: "Medium" }),
     ).not.toBeInTheDocument();
-    await user.click(within(efforts).getByRole("option", { name: "high" }));
+    await user.click(within(efforts).getByRole("option", { name: "High" }));
+    expect(modelTrigger).toHaveTextContent("High");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
 
     const permissionsTrigger = screen.getByRole("button", {
       name: "Local Permissions",
@@ -2333,6 +2377,8 @@ describe("Braid workbench app flow", () => {
         : (control.textContent ?? "");
     };
 
+    // The project control belongs to the home draft composer (AC-007).
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
     await chooseLabelledOption(user, /^project$/i, /other/i);
     expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
     expect(within(sidebar).getByText("Alpha thread")).toBeInTheDocument();
@@ -2372,20 +2418,142 @@ describe("Braid workbench app flow", () => {
     ).toBe("proj-2");
   });
 
-  it("branch action starts a new thread without mutating the current workspace", async () => {
+  it("AC-006: thread detail hides the composer top context bar for existing and zero-turn threads", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
-    client.http.listThreads.mockResolvedValue([thread()]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    const existing = thread({
+      thread_id: "thread-existing",
+      title: "Existing work",
+      updated_at: 2,
+    });
+    const fresh = thread({
+      thread_id: "thread-fresh",
+      title: "Fresh thread",
+      updated_at: 3,
+    });
+    client.http.listThreads.mockResolvedValue([existing, fresh]);
+    client.http.listTurns.mockImplementation(async (threadId: string) =>
+      threadId === "thread-existing"
+        ? [
+            {
+              ...turn(),
+              turn_id: "turn-existing",
+              thread_id: "thread-existing",
+              status: "completed",
+            },
+          ]
+        : [],
+    );
+
+    renderApp(client);
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await user.click(
+      await within(sidebar).findByRole("button", { name: "Existing work" }),
+    );
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(within(workspace).getByText("Existing work")).toBeInTheDocument(),
+    );
+    const composer = screen
+      .getByPlaceholderText("Ask anything, @ to mention, / for actions")
+      .closest("form") as HTMLElement;
+    expect(within(composer).queryByLabelText("Host")).not.toBeInTheDocument();
+    expect(within(composer).queryByText("Local Host")).not.toBeInTheDocument();
+    expect(
+      within(composer).queryByLabelText("Project"),
+    ).not.toBeInTheDocument();
+    expect(within(composer).queryByLabelText("Branch")).not.toBeInTheDocument();
+
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Fresh thread" }),
+    );
+    await waitFor(() =>
+      expect(
+        within(
+          screen.getByRole("region", { name: /thread workspace/i }),
+        ).getByText("Fresh thread"),
+      ).toBeInTheDocument(),
+    );
+    const freshComposer = screen
+      .getByPlaceholderText("Ask anything, @ to mention, / for actions")
+      .closest("form") as HTMLElement;
+    expect(
+      within(freshComposer).queryByLabelText("Host"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(freshComposer).queryByText("Local Host"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(freshComposer).queryByLabelText("Project"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(freshComposer).queryByLabelText("Branch"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("AC-007: home draft composer keeps Host/Project/Branch controls functional", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+
+    renderApp(client);
+
+    expect(
+      await screen.findByText("Hey, what should we build today?"),
+    ).toBeInTheDocument();
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    // Host is non-interactive with one host (rendered as text, not aria-label).
+    expect(within(workspace).getByText("Local Host")).toBeInTheDocument();
+    expect(within(workspace).getByLabelText("Project")).toBeInTheDocument();
+    expect(within(workspace).getByLabelText("Branch")).toBeInTheDocument();
+
+    const projectTrigger = await screen.findByLabelText("Project");
+    await user.click(projectTrigger);
+    const listbox = await screen.findByRole("listbox", { name: "Projects" });
+    expect(
+      within(listbox).getByRole("option", { name: /^No Project$/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(listbox).getByRole("option", { name: /^New Project$/i }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    const branch = screen.getByLabelText("Branch");
+    branch.focus();
+    await user.keyboard("{Enter}");
+    await clickActionEntry(user, /start new thread in isolated worktree/i);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_create")[0]).toEqual(
+      expect.objectContaining({ workspace_mode: "worktree" }),
+    );
+  });
+
+  it("branch action starts a new thread from home draft without mutating the current workspace", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
     client.http.listWorkspaces.mockResolvedValue([
       workspaceFixture({ branch_name: "braid/review" }),
     ]);
-    seedThread(client);
 
-    const mounted = renderApp(client);
+    renderApp(client);
+    await user.click(await screen.findByRole("button", { name: "Braid home" }));
     const branch = await screen.findByLabelText("Branch");
-    expect(screen.getAllByText(/braid\/review/).length).toBeGreaterThan(0);
     branch.focus();
     await user.keyboard("{Enter}");
     expect(checkedCurrentBranch()).not.toBeNull();
@@ -2402,22 +2570,6 @@ describe("Braid workbench app flow", () => {
         .map(([command]) => String(asRecord(command)?.method ?? ""))
         .filter((method) => method.startsWith("workspace_")),
     ).toHaveLength(0);
-
-    mounted.unmount();
-    const main = createFakeClient();
-    main.store.setHostDescriptor(main.hostId, hostDescriptor());
-    main.http.listProjects.mockResolvedValue([project()]);
-    main.http.listThreads.mockResolvedValue([thread()]);
-    main.http.listWorkspaces.mockResolvedValue([
-      workspaceFixture({ branch_name: "", kind: "main" }),
-    ]);
-    seedThread(main);
-    renderApp(main);
-    const mainBranch = await screen.findByLabelText("Branch");
-    expect(screen.getAllByText("main").length).toBeGreaterThan(0);
-    mainBranch.focus();
-    await user.keyboard("{Enter}");
-    expect(checkedCurrentBranch()).not.toBeNull();
   });
 
   it("running_turn_steers_by_default_and_queue_shortcut_inverts", async () => {
@@ -3280,13 +3432,11 @@ describe("Braid workbench app flow", () => {
     ]);
 
     // The project's workspace projection must refetch after creation, with no
-    // manual page reload, so the newly created branch appears in the composer.
+    // manual page reload; the detail composer context bar stays hidden.
     await waitFor(() =>
       expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(1),
     );
-    expect(await screen.findByLabelText("Branch")).toHaveTextContent(
-      "braid/fresh-thread",
-    );
+    expect(screen.queryByLabelText("Branch")).not.toBeInTheDocument();
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
     expect(
       within(sidebar).queryByText("braid/fresh-thread"),
@@ -3562,14 +3712,6 @@ describe("composer model cascade", () => {
     return screen.getByRole("button", { name: "Models" });
   }
 
-  function reasoningTrigger(): HTMLElement {
-    const element = document.getElementById("composer-reasoning");
-    if (!element) {
-      throw new Error("composer reasoning trigger is missing");
-    }
-    return element;
-  }
-
   function permissionsTrigger(): HTMLElement {
     return screen.getByRole("button", { name: "Local Permissions" });
   }
@@ -3618,7 +3760,7 @@ describe("composer model cascade", () => {
     ];
   }
 
-  it("shows compact trigger values and popover titles only while open", async () => {
+  it("shows one compact model trigger with the active effort and popover titles only while open", async () => {
     const user = userEvent.setup();
     renderCascade();
 
@@ -3626,12 +3768,9 @@ describe("composer model cascade", () => {
     expect(model?.tagName).toBe("BUTTON");
     expect(model).toHaveAttribute("aria-label", "Models");
     expect(model).toHaveAttribute("title", "Models");
-    expect(model?.textContent?.trim()).toBe("codex model");
-    const reasoning = document.getElementById("composer-reasoning");
-    expect(reasoning?.tagName).toBe("BUTTON");
-    expect(reasoning).toHaveAttribute("aria-label", "Thinking effort");
-    expect(reasoning).toHaveAttribute("title", "Thinking effort");
-    expect(reasoning?.textContent?.trim()).toBe("medium");
+    expect(document.getElementById("composer-reasoning")).toBeNull();
+    expect(model).toHaveTextContent("codex model");
+    expect(model).toHaveTextContent("Medium");
     expect(permissionsTrigger().textContent?.replace(/\s+/g, " ").trim()).toBe(
       "Supervised",
     );
@@ -3649,12 +3788,9 @@ describe("composer model cascade", () => {
     await user.click(modelTrigger());
     expect(screen.getByText("Agents")).toBeInTheDocument();
     expect(screen.getByText("Models")).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-    expect(screen.queryByText("Agents")).not.toBeInTheDocument();
-
-    await user.click(reasoningTrigger());
     expect(screen.getByText("Thinking effort")).toBeInTheDocument();
     await user.keyboard("{Escape}");
+    expect(screen.queryByText("Agents")).not.toBeInTheDocument();
 
     await user.click(permissionsTrigger());
     expect(screen.getByText("Local Permissions")).toBeInTheDocument();
@@ -3873,7 +4009,7 @@ describe("composer model cascade", () => {
     await user.click(within(models).getByRole("option", { name: "Sonnet" }));
 
     expect(modelTrigger()).toHaveTextContent("Sonnet");
-    expect(reasoningTrigger()).toHaveTextContent("minimal");
+    expect(modelTrigger()).toHaveTextContent("Minimal");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
@@ -3972,34 +4108,177 @@ describe("composer model cascade", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("opens a third effort column on hover and applies an effort in one step", async () => {
+  it("AC-008: merged model trigger shows brand mark, model name, and active effort only when eligible", async () => {
     const user = userEvent.setup();
-    renderCascade();
-    const { models } = await openModels(user);
-    await user.hover(
-      within(models).getByRole("option", { name: "codex model" }),
+    const descriptor = effortDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
     );
+    if (!codex) throw new Error("fixture codex provider missing");
+    codex.display_name = "Codex";
+    renderCascade({ descriptor });
 
+    const trigger = modelTrigger();
+    expect(document.getElementById("composer-reasoning")).toBeNull();
+    expect(trigger.querySelector("[data-agent-logo]")).toHaveAttribute(
+      "data-agent-logo",
+      "codex",
+    );
+    expect(trigger).toHaveTextContent("Atlas");
+    expect(trigger).toHaveTextContent("Medium");
+
+    // supports_reasoning_effort === false => no effort text, no reasoning button.
+    const noSupport = effortDescriptor();
+    const noSupportCodex = noSupport.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!noSupportCodex || noSupportCodex.models.length === 0) {
+      throw new Error("fixture codex model missing");
+    }
+    noSupportCodex.capabilities.supports_reasoning_effort = false;
+    noSupportCodex.models[0]!.reasoning_efforts = [];
+    noSupportCodex.models[0]!.default_reasoning_effort = null;
+    cleanup();
+    renderCascade({
+      descriptor: noSupport,
+      threadOverrides: { reasoning_effort: null },
+    });
+    const noSupportTrigger = modelTrigger();
+    expect(document.getElementById("composer-reasoning")).toBeNull();
+    expect(noSupportTrigger).toHaveTextContent("Atlas");
+    expect(noSupportTrigger).not.toHaveTextContent("Medium");
+    expect(noSupportTrigger).not.toHaveTextContent("Default");
+
+    // supports_reasoning_effort !== false but active model efforts empty => omit effort text.
+    const emptyEfforts = effortDescriptor();
+    const emptyCodex = emptyEfforts.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!emptyCodex || emptyCodex.models.length === 0) {
+      throw new Error("fixture codex model missing");
+    }
+    emptyCodex.capabilities.supports_reasoning_effort = true;
+    emptyCodex.models[0]!.reasoning_efforts = [];
+    emptyCodex.models[0]!.default_reasoning_effort = null;
+    cleanup();
+    renderCascade({
+      descriptor: emptyEfforts,
+      threadOverrides: { reasoning_effort: null },
+    });
+    const emptyTrigger = modelTrigger();
+    expect(document.getElementById("composer-reasoning")).toBeNull();
+    expect(emptyTrigger).toHaveTextContent("Atlas");
+    expect(emptyTrigger).not.toHaveTextContent("Medium");
+    expect(emptyTrigger).not.toHaveTextContent("Default");
+  });
+
+  it("AC-009: unified picker pre-displays current efforts and supports effort and model-row selection", async () => {
+    const user = userEvent.setup();
+    const descriptor = effortDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex || codex.models.length === 0)
+      throw new Error("fixture codex model missing");
+    codex.models[0]!.reasoning_efforts = ["low", "medium", "high"];
+    codex.models[0]!.default_reasoning_effort = "medium";
+    const claude = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!claude || claude.models.length === 0)
+      throw new Error("fixture claude model missing");
+    claude.models[0]!.display_name = "Sonnet";
+    claude.models[0]!.reasoning_efforts = ["minimal", "high"];
+    claude.models[0]!.default_reasoning_effort = "minimal";
+    renderCascade({ descriptor });
+
+    // Open picker: effort options for current model are already visible (no hover).
+    await openModels(user);
     const efforts = await screen.findByRole("listbox", {
       name: "Thinking effort",
     });
-    expect(
-      within(efforts).getByRole("option", { name: "Default" }),
-    ).toBeInTheDocument();
-    for (const effort of ["low", "medium", "high"]) {
+    for (const label of ["Default", "Low", "Medium", "High"]) {
       expect(
-        within(efforts).getByRole("option", { name: effort }),
+        within(efforts).getByRole("option", { name: label }),
       ).toBeInTheDocument();
     }
     expect(
-      within(efforts).getByRole("option", { name: "medium" }),
+      within(efforts).getByRole("option", { name: "Medium" }),
     ).toHaveAttribute("aria-selected", "true");
 
-    await user.click(within(efforts).getByRole("option", { name: "high" }));
-    expect(reasoningTrigger()).toHaveTextContent("high");
+    // Clicking an effort updates merged trigger and closes picker.
+    await user.click(within(efforts).getByRole("option", { name: "High" }));
+    expect(modelTrigger()).toHaveTextContent("High");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
+
+    // Reopen and click another agent's model row: applies that model's default effort and closes picker.
+    const second = await openModels(user);
+    await user.click(
+      within(second.agents).getByRole("option", { name: "Claude Code" }),
+    );
+    const claudeModels = screen.getByRole("listbox", { name: "Models" });
+    await user.click(
+      within(claudeModels).getByRole("option", { name: "Sonnet" }),
+    );
+    expect(modelTrigger()).toHaveTextContent("Sonnet");
+    expect(modelTrigger()).toHaveTextContent("Minimal");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("AC-010: effort labels are capitalized but message_submit carries raw lowercase/null values", async () => {
+    const user = userEvent.setup();
+    const client = renderCascade({ descriptor: effortDescriptor() });
+
+    const trigger = modelTrigger();
+    expect(trigger).toHaveTextContent("Medium");
+
+    await openModels(user);
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    for (const label of ["Default", "Minimal", "Low", "Medium", "High"]) {
+      expect(
+        within(efforts).getByRole("option", { name: label }),
+      ).toBeInTheDocument();
+    }
+
+    // Select High -> trigger shows High, submit sends raw "high".
+    await user.click(within(efforts).getByRole("option", { name: "High" }));
+    expect(modelTrigger()).toHaveTextContent("High");
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "first");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({ reasoning_effort: "high" }),
+    );
+    expect(dispatched(client, "message_submit")[0]?.reasoning_effort).not.toBe(
+      "High",
+    );
+
+    // Select Default -> trigger shows Default, submit sends null.
+    await openModels(user);
+    const efforts2 = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    await user.click(within(efforts2).getByRole("option", { name: "Default" }));
+    expect(modelTrigger()).toHaveTextContent("Default");
+    await user.type(composer, "second");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(2),
+    );
+    expect(dispatched(client, "message_submit")[1]).toEqual(
+      expect.objectContaining({ reasoning_effort: null }),
+    );
   });
 
   it("opens no effort column for a model without reasoning efforts", async () => {
@@ -4016,12 +4295,13 @@ describe("composer model cascade", () => {
     codex.models[0]!.default_reasoning_effort = null;
 
     renderCascade({ descriptor, threadOverrides: { reasoning_effort: null } });
+    const trigger = modelTrigger();
     expect(document.getElementById("composer-reasoning")).toBeNull();
+    expect(trigger).toHaveTextContent("codex model");
+    expect(trigger).not.toHaveTextContent("Default");
+    expect(trigger).not.toHaveTextContent("Medium");
 
-    const { models } = await openModels(user);
-    await user.hover(
-      within(models).getByRole("option", { name: "codex model" }),
-    );
+    await openModels(user);
     expect(
       screen.queryByRole("listbox", { name: "Thinking effort" }),
     ).not.toBeInTheDocument();
@@ -4049,9 +4329,9 @@ describe("composer model cascade", () => {
     expect(models.contains(document.activeElement)).toBe(true);
 
     await user.keyboard("{ArrowRight}");
-    within(efforts).getByRole("option", { name: "high" }).focus();
+    within(efforts).getByRole("option", { name: "High" }).focus();
     await user.keyboard("{Enter}");
-    expect(reasoningTrigger()).toHaveTextContent("high");
+    expect(modelTrigger()).toHaveTextContent("High");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
@@ -5151,6 +5431,7 @@ describe("composer project registration and No Project context", () => {
     });
     await useFolderView(user, sidebar);
 
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
     const listbox = await composerProjectOptions(user);
     const optionNames = within(listbox)
       .queryAllByRole("option")
@@ -5171,7 +5452,8 @@ describe("composer project registration and No Project context", () => {
       expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
     );
     expect(client.http.getNoProject).toHaveBeenCalled();
-    expect(projectTriggerText()).toContain("No Project");
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await waitFor(() => expect(projectTriggerText()).toContain("No Project"));
 
     await waitFor(() =>
       expect(
@@ -5187,6 +5469,7 @@ describe("composer project registration and No Project context", () => {
     const client = fixtureClient();
     renderApp(client);
 
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
     await selectNoProject(user);
     await waitFor(() =>
       expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
@@ -5229,6 +5512,7 @@ describe("composer project registration and No Project context", () => {
     });
     await useFolderView(user, sidebar);
 
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
     const listbox = await composerProjectOptions(user);
     await user.click(
       within(listbox).getByRole("option", { name: /^New Project$/i }),
@@ -5261,6 +5545,7 @@ describe("composer project registration and No Project context", () => {
       name: /projects/i,
     });
     await useFolderView(user, rejectedSidebar);
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
     const rejectedListbox = await composerProjectOptions(user);
     await user.click(
       within(rejectedListbox).getByRole("option", { name: /^New Project$/i }),
@@ -5302,6 +5587,7 @@ describe("composer project registration and No Project context", () => {
       name: /projects/i,
     });
     await useFolderView(user, sidebar);
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
     const listbox = await composerProjectOptions(user);
     await user.click(
       within(listbox).getByRole("option", { name: /^New Project$/i }),
@@ -5325,6 +5611,7 @@ describe("composer project registration and No Project context", () => {
     const cancelled = fixtureClient();
     platformHarness.pickDirectory.mockResolvedValueOnce(null);
     renderApp(cancelled);
+    await user.click(await screen.findByRole("button", { name: "Braid home" }));
     const cancelledListbox = await composerProjectOptions(user);
     await user.click(
       within(cancelledListbox).getByRole("option", { name: /^New Project$/i }),
