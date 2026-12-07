@@ -460,7 +460,7 @@ describe("sidebar tool pages", () => {
     renderApp(client);
     const rootSidebar = await sidebar();
     expect(
-      await screen.findByRole("region", { name: "Review drawer" }),
+      await screen.findByRole("region", { name: "Workbench panel" }),
     ).toBeInTheDocument();
     expect(screen.getByPlaceholderText(/Ask anything/)).toBeInTheDocument();
 
@@ -472,7 +472,9 @@ describe("sidebar tool pages", () => {
     expect(
       screen.getByRole("complementary", { name: /projects/i }),
     ).toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "Review drawer" })).toBeNull();
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
     expect(screen.queryByPlaceholderText(/Ask anything/)).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Back" }));
@@ -481,7 +483,7 @@ describe("sidebar tool pages", () => {
       await screen.findByPlaceholderText(/Ask anything/),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("region", { name: "Review drawer" }),
+      screen.getByRole("region", { name: "Workbench panel" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Review" })).toHaveAttribute(
       "aria-expanded",
@@ -720,6 +722,410 @@ describe("sidebar tool pages", () => {
     const issuePage = await screen.findByRole("region", { name: "Issues" });
     expect(issuePage).toHaveTextContent(/unavailable/i);
     expect(dispatched(client, "thread_create")).toHaveLength(0);
+  });
+
+  it("switches usage between Cost and Tokens views while keeping period controls", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    renderApp(client);
+    const rootSidebar = await sidebar();
+
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Usage" }),
+    );
+    const usage = await screen.findByRole("region", { name: "Usage" });
+    await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(30));
+
+    const viewTabs = within(usage).getByRole("tablist", { name: "Usage view" });
+    const costTab = within(viewTabs).getByRole("tab", { name: "Cost" });
+    const tokensTab = within(viewTabs).getByRole("tab", { name: "Tokens" });
+    expect(costTab).toBeInTheDocument();
+    expect(tokensTab).toBeInTheDocument();
+
+    // Period controls remain unchanged.
+    expect(
+      within(usage).getByRole("button", { name: "Last 7 days" }),
+    ).toBeInTheDocument();
+    expect(
+      within(usage).getByRole("button", { name: "Last 30 days" }),
+    ).toBeInTheDocument();
+    expect(
+      within(usage).getByRole("button", { name: "Last 90 days" }),
+    ).toBeInTheDocument();
+
+    // Cost view: totals show cost, hide token count.
+    await user.click(costTab);
+    expect(within(usage).getByText("$0.50")).toBeInTheDocument();
+    expect(within(usage).queryByText("200 tokens")).toBeNull();
+
+    const providers = within(usage).getByRole("list", { name: "Providers" });
+    const codexRow = within(providers).getByText("codex").closest("li");
+    expect(codexRow).not.toBeNull();
+    expect(codexRow).toHaveTextContent("Cost unavailable");
+    expect(codexRow).not.toHaveTextContent("160 tokens");
+    const claudeRow = within(providers).getByText("claude").closest("li");
+    expect(claudeRow).not.toBeNull();
+    expect(claudeRow).toHaveTextContent("$0.50");
+    expect(claudeRow).not.toHaveTextContent("40 tokens");
+
+    const projects = within(usage).getByRole("list", { name: "Projects" });
+    const alphaRow = within(projects).getByText("Alpha").closest("li");
+    expect(alphaRow).not.toBeNull();
+    expect(alphaRow).toHaveTextContent("$0.50");
+    expect(alphaRow).not.toHaveTextContent("200 tokens");
+    const noProjectRow = within(projects).getByText("No Project").closest("li");
+    expect(noProjectRow).not.toBeNull();
+    expect(noProjectRow).toHaveTextContent("Cost unavailable");
+    expect(noProjectRow).not.toHaveTextContent("0 tokens");
+
+    // Tokens view: rows show tokens, hide cost.
+    await user.click(tokensTab);
+    expect(within(usage).getByText("200 tokens")).toBeInTheDocument();
+    expect(within(usage).queryByText("$0.50")).toBeNull();
+
+    const providersTokens = within(usage).getByRole("list", {
+      name: "Providers",
+    });
+    const codexTokens = within(providersTokens)
+      .getByText("codex")
+      .closest("li");
+    expect(codexTokens).not.toBeNull();
+    expect(codexTokens).toHaveTextContent("160 tokens");
+    expect(codexTokens).not.toHaveTextContent("Cost unavailable");
+    const claudeTokens = within(providersTokens)
+      .getByText("claude")
+      .closest("li");
+    expect(claudeTokens).not.toBeNull();
+    expect(claudeTokens).toHaveTextContent("40 tokens");
+    expect(claudeTokens).not.toHaveTextContent("$0.50");
+
+    const projectsTokens = within(usage).getByRole("list", {
+      name: "Projects",
+    });
+    const alphaTokens = within(projectsTokens).getByText("Alpha").closest("li");
+    expect(alphaTokens).not.toBeNull();
+    expect(alphaTokens).toHaveTextContent("200 tokens");
+    expect(alphaTokens).not.toHaveTextContent("$0.50");
+
+    // Switching period still works (no new fetch contract change).
+    client.http.getUsage.mockResolvedValue(
+      usageFixture({
+        days: 7,
+        totals: {
+          input_tokens: 12,
+          output_tokens: 8,
+          total_tokens: 20,
+          cost_usd: 0.1,
+        },
+      }),
+    );
+    await user.click(
+      within(usage).getByRole("button", { name: "Last 7 days" }),
+    );
+    await waitFor(() => expect(client.http.getUsage).toHaveBeenCalledWith(7));
+    expect(await within(usage).findByText("20 tokens")).toBeInTheDocument();
+  });
+
+  it("filters, sorts and narrows pull requests client-side with toolbar controls", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_pr_sync: true }),
+    );
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    client.http.getProjectPullRequests.mockImplementation(
+      async (projectId: string) => {
+        if (projectId === "proj-a") {
+          return {
+            project_id: projectId,
+            unavailable: false,
+            pull_requests: [
+              {
+                number: 1,
+                title: "Zebra fix",
+                state: "open",
+                head_branch: "z",
+                base_branch: "main",
+                url: "https://github.com/acme/proj-a/pull/1",
+              },
+              {
+                number: 2,
+                title: "alpha feature",
+                state: "open",
+                head_branch: "a",
+                base_branch: "main",
+                url: "https://github.com/acme/proj-a/pull/2",
+              },
+            ],
+          };
+        }
+        return {
+          project_id: projectId,
+          unavailable: false,
+          pull_requests: [
+            {
+              number: 3,
+              title: "Beta only",
+              state: "open",
+              head_branch: "b",
+              base_branch: "main",
+              url: "https://github.com/acme/proj-b/pull/3",
+            },
+          ],
+        };
+      },
+    );
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Pull requests" }),
+    );
+    const page = await screen.findByRole("region", { name: "Pull requests" });
+    await waitFor(() =>
+      expect(client.http.getProjectPullRequests).toHaveBeenCalledWith("proj-a"),
+    );
+    await waitFor(() =>
+      expect(client.http.getProjectPullRequests).toHaveBeenCalledWith("proj-b"),
+    );
+
+    const search = within(page).getByRole("searchbox", {
+      name: "Search pull requests",
+    });
+    const sort = within(page).getByRole("combobox", {
+      name: "Sort pull requests",
+    });
+    const filter = within(page).getByRole("combobox", {
+      name: "Filter projects",
+    });
+    expect(search).toBeInTheDocument();
+    expect(
+      within(sort).getByRole("option", { name: "Recent" }),
+    ).toBeInTheDocument();
+    expect(
+      within(sort).getByRole("option", { name: "Title" }),
+    ).toBeInTheDocument();
+    expect(
+      within(filter).getByRole("option", { name: "All projects" }),
+    ).toBeInTheDocument();
+    expect(
+      within(filter).getByRole("option", { name: "Alpha" }),
+    ).toBeInTheDocument();
+    expect(
+      within(filter).getByRole("option", { name: "Beta" }),
+    ).toBeInTheDocument();
+
+    // Sort by Title (alphabetical within each project).
+    await user.selectOptions(sort, "Title");
+    const alpha = screen.getByRole("region", { name: "Alpha pull requests" });
+    const alphaTitles = within(alpha)
+      .getAllByRole("link")
+      .map((el) => el.textContent ?? "");
+    expect(alphaTitles[0]).toMatch(/alpha feature/i);
+    expect(alphaTitles[1]).toMatch(/Zebra fix/i);
+
+    // Case-insensitive title filter.
+    await user.type(search, "ALPHA");
+    expect(
+      screen.getByRole("region", { name: "Alpha pull requests" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Beta pull requests" }),
+    ).toBeNull();
+    expect(
+      within(
+        screen.getByRole("region", { name: "Alpha pull requests" }),
+      ).getByRole("link", { name: /alpha feature/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("region", { name: "Alpha pull requests" }),
+      ).queryByRole("link", { name: /Zebra fix/i }),
+    ).toBeNull();
+
+    // No matching pull requests (projects present but filters exclude everything).
+    await user.clear(search);
+    await user.type(search, "zzzz-no-match");
+    expect(screen.getByText("No matching pull requests.")).toBeInTheDocument();
+    expect(screen.queryByText("No projects to read.")).toBeNull();
+
+    // Project filter hides other project sections without new fetch.
+    await user.clear(search);
+    const callsBefore = client.http.getProjectPullRequests.mock.calls.length;
+    await user.selectOptions(filter, "Beta");
+    expect(
+      screen.queryByRole("region", { name: "Alpha pull requests" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("region", { name: "Beta pull requests" }),
+    ).toBeInTheDocument();
+    expect(client.http.getProjectPullRequests.mock.calls.length).toBe(
+      callsBefore,
+    );
+
+    // External link safety.
+    const link = within(
+      screen.getByRole("region", { name: "Beta pull requests" }),
+    ).getByRole("link", { name: /Beta only/i });
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("shows no-projects empty state for pull requests when there are no projects", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_pr_sync: true }),
+    );
+    client.http.listProjects.mockResolvedValue([]);
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Pull requests" }),
+    );
+    const page = await screen.findByRole("region", { name: "Pull requests" });
+    expect(
+      await within(page).findByText("No projects to read."),
+    ).toBeInTheDocument();
+    expect(within(page).queryByText("No matching pull requests.")).toBeNull();
+  });
+
+  it("filters, sorts and narrows issues client-side with toolbar controls", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_issue_sync: true }),
+    );
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    client.http.getProjectIssues.mockImplementation(
+      async (projectId: string) => {
+        if (projectId === "proj-a") {
+          return {
+            project_id: projectId,
+            unavailable: false,
+            issues: [
+              {
+                number: 1,
+                title: "Zebra bug",
+                labels: [],
+                url: "https://github.com/acme/proj-a/issues/1",
+              },
+              {
+                number: 2,
+                title: "alpha crash",
+                labels: [],
+                url: "https://github.com/acme/proj-a/issues/2",
+              },
+            ],
+          };
+        }
+        return {
+          project_id: projectId,
+          unavailable: false,
+          issues: [
+            {
+              number: 3,
+              title: "Beta only",
+              labels: [],
+              url: "https://github.com/acme/proj-b/issues/3",
+            },
+          ],
+        };
+      },
+    );
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Issues" }),
+    );
+    const page = await screen.findByRole("region", { name: "Issues" });
+    await waitFor(() =>
+      expect(client.http.getProjectIssues).toHaveBeenCalledWith("proj-a"),
+    );
+
+    const search = within(page).getByRole("searchbox", {
+      name: "Search issues",
+    });
+    const sort = within(page).getByRole("combobox", { name: "Sort issues" });
+    const filter = within(page).getByRole("combobox", {
+      name: "Filter projects",
+    });
+    expect(
+      within(sort).getByRole("option", { name: "Recent" }),
+    ).toBeInTheDocument();
+    expect(
+      within(sort).getByRole("option", { name: "Title" }),
+    ).toBeInTheDocument();
+    expect(
+      within(filter).getByRole("option", { name: "All projects" }),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(sort, "Title");
+    const alpha = screen.getByRole("region", { name: "Alpha issues" });
+    const alphaTitles = within(alpha)
+      .getAllByRole("link")
+      .map((el) => el.textContent ?? "");
+    expect(alphaTitles[0]).toMatch(/alpha crash/i);
+    expect(alphaTitles[1]).toMatch(/Zebra bug/i);
+
+    await user.type(search, "ALPHA");
+    expect(screen.queryByRole("region", { name: "Beta issues" })).toBeNull();
+    expect(
+      within(screen.getByRole("region", { name: "Alpha issues" })).queryByRole(
+        "link",
+        { name: /Zebra bug/i },
+      ),
+    ).toBeNull();
+
+    await user.clear(search);
+    await user.type(search, "zzzz-no-match");
+    expect(screen.getByText("No matching issues.")).toBeInTheDocument();
+    expect(screen.queryByText("No projects to read.")).toBeNull();
+
+    await user.clear(search);
+    const callsBefore = client.http.getProjectIssues.mock.calls.length;
+    await user.selectOptions(filter, "Beta");
+    expect(screen.queryByRole("region", { name: "Alpha issues" })).toBeNull();
+    expect(
+      screen.getByRole("region", { name: "Beta issues" }),
+    ).toBeInTheDocument();
+    expect(client.http.getProjectIssues.mock.calls.length).toBe(callsBefore);
+
+    const link = within(
+      screen.getByRole("region", { name: "Beta issues" }),
+    ).getByRole("link", { name: /Beta only/i });
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("shows no-projects empty state for issues when there are no projects", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_issue_sync: true }),
+    );
+    client.http.listProjects.mockResolvedValue([]);
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Issues" }),
+    );
+    const page = await screen.findByRole("region", { name: "Issues" });
+    expect(
+      await within(page).findByText("No projects to read."),
+    ).toBeInTheDocument();
+    expect(within(page).queryByText("No matching issues.")).toBeNull();
   });
 });
 
