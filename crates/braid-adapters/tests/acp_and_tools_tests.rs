@@ -266,6 +266,55 @@ async fn acp_denies_permission_with_reject_option() {
     assert_eq!(selected_option(&log), "reject_once");
 }
 
+#[tokio::test]
+async fn acp_advertises_only_supervised_and_full_access_permission_modes() {
+    let capabilities = adapter().capabilities();
+    assert_eq!(
+        capabilities.permission_modes,
+        vec![PermissionMode::Supervised, PermissionMode::FullAccess]
+    );
+}
+
+#[tokio::test]
+async fn acp_full_access_auto_allows_permission_without_user_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("full-auto.log");
+    let acp = adapter();
+    let mut turn = ctx(dir.path(), &log);
+    turn.permission_mode = PermissionMode::FullAccess;
+    let (_handle, events) = turn_with(&acp, turn, None).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::ApprovalRequested { .. })),
+        "full-access ACP turn must not emit ApprovalRequested: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "full-access turn should still complete: {events:?}"
+    );
+    assert_eq!(selected_option(&log), "allow_once");
+}
+
+#[tokio::test]
+async fn acp_supervised_turn_still_requests_approval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("supervised.log");
+    let acp = adapter();
+    let mut turn = ctx(dir.path(), &log);
+    turn.permission_mode = PermissionMode::Supervised;
+    let (_handle, events) = turn_with(&acp, turn, Some(approved())).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::ApprovalRequested { .. })),
+        "supervised ACP turn must emit ApprovalRequested: {events:?}"
+    );
+    assert_eq!(selected_option(&log), "allow_once");
+}
+
 #[cfg(unix)]
 fn process_alive(pid: &str) -> bool {
     Command::new("ps")

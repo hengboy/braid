@@ -2042,4 +2042,91 @@ fn ac023_claude_capabilities_advertise_child_events_without_fabricated_controls(
         !capabilities.supports_session_fork,
         "the adapter implements no session fork"
     );
+    assert_eq!(
+        capabilities.permission_modes,
+        vec![
+            PermissionMode::Supervised,
+            PermissionMode::AutoAcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn all_permission_modes_map_to_expected_claude_flags() {
+    let cases = [
+        (
+            PermissionMode::Supervised,
+            Some("manual"),
+            true,
+            false,
+            "supervised",
+        ),
+        (
+            PermissionMode::AutoAcceptEdits,
+            Some("acceptEdits"),
+            true,
+            false,
+            "auto-accept edits",
+        ),
+        (PermissionMode::Auto, Some("auto"), false, false, "auto"),
+        (PermissionMode::FullAccess, None, false, true, "full access"),
+        (
+            PermissionMode::Unknown,
+            Some("manual"),
+            true,
+            false,
+            "unknown fallback",
+        ),
+    ];
+    for (index, (permission, mode_value, host_prompts, dangerous, label)) in
+        cases.into_iter().enumerate()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(format!("mode-{index}.log"));
+        let mut turn_ctx = ctx(dir.path(), None);
+        turn_ctx.permission_mode = permission;
+        turn_ctx.interaction_mode = InteractionMode::Normal;
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter(&log)
+            .start_turn(turn_ctx, tx)
+            .await
+            .expect("start mode-mapping turn");
+        let _ = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+        let argv = argv_of(&log_lines(&log));
+        match mode_value {
+            Some(expected) => assert_eq!(
+                value_after(&argv, "--permission-mode").as_deref(),
+                Some(expected),
+                "{label} mode flag: {argv:?}"
+            ),
+            None => assert!(
+                !has_arg(&argv, "--permission-mode"),
+                "{label} must not send --permission-mode: {argv:?}"
+            ),
+        }
+        assert_eq!(
+            value_after(&argv, "--permission-prompts").as_deref(),
+            host_prompts.then_some("host"),
+            "{label} host prompts: {argv:?}"
+        );
+        assert_eq!(
+            has_arg(&argv, "--dangerously-skip-permissions"),
+            dangerous,
+            "{label} dangerous skip: {argv:?}"
+        );
+        if host_prompts {
+            assert!(
+                has_arg(&argv, "--permission-prompt-tool") && has_arg(&argv, "stdio"),
+                "{label} must keep stdio permission prompt tool: {argv:?}"
+            );
+        }
+        if dangerous {
+            assert!(
+                !has_arg(&argv, "--permission-prompts") && !has_arg(&argv, "manual"),
+                "{label} must not request host prompts: {argv:?}"
+            );
+        }
+    }
 }

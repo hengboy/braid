@@ -20,8 +20,8 @@ use braid_core::ports::{
     TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, SubagentCapabilities,
-    SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
+    SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -580,6 +580,7 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
             supports_active_approval: true,
             supports_queued_messages: true,
             supports_subagent_events: true,
+            permission_modes: vec![PermissionMode::Supervised, PermissionMode::FullAccess],
             ..ProviderCapabilities::default()
         }
     }

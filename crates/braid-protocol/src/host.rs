@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::domain::PermissionMode;
+
 wire_enum! {
     /// How a client reaches this host.
     #[ts(export_to = "../../packages/protocol-ts/src/host.d.ts")]
@@ -80,6 +82,12 @@ pub struct ProviderCapabilities {
     /// Whether a provider session can be forked.
     #[serde(default)]
     pub supports_session_fork: bool,
+    /// Permission modes the provider maps to native behavior.
+    ///
+    /// An empty list comes from a peer that predates the field and means only `supervised` and
+    /// `full_access` are supported.
+    #[serde(default)]
+    pub permission_modes: Vec<PermissionMode>,
 }
 
 /// Host-wide capabilities advertised to clients.

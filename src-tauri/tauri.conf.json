@@ -14,7 +14,13 @@
         "title": "Braid",
         "width": 1280,
         "height": 832,
-        "resizable": true
+        "resizable": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 12,
+          "y": 14
+        }
       }
     ],
     "security": {

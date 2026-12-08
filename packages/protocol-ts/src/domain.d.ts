@@ -116,7 +116,7 @@ export type InteractionMode = "normal" | "plan" | "unknown";
 /**
  * Whether tool execution always pauses for human approval.
  */
-export type PermissionMode = "supervised" | "full_access" | "unknown";
+export type PermissionMode = "supervised" | "auto_accept_edits" | "auto" | "full_access" | "unknown";
 
 /**
  * A local repository registered on a host.

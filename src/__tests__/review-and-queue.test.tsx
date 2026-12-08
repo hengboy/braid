@@ -12,7 +12,10 @@ import type {
   CheckpointRecord,
   CheckpointRestoreResult,
   CheckpointUndoResult,
+  CommitMessageResponse,
   EventEnvelope,
+  FsListResponse,
+  HostCapabilities,
   HostDescriptor,
   PaginatedDiffResponse,
   Project,
@@ -39,13 +42,17 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Terminal } from "@xterm/xterm";
-import { type ComponentType, useState } from "react";
+import { type ComponentType, useEffect, useState } from "react";
 import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 import { AttachmentChip } from "../components/agentic/attachment-chip";
 import { MessageBubble } from "../components/agentic/message-bubble";
-import { ReviewDrawer } from "../features/review";
+import {
+  WorkbenchPanel,
+  type WorkbenchPanelProps,
+  type WorkbenchSurface,
+} from "../features/review";
 import { Composer, type ComposerProps } from "../features/thread/Composer";
 import { QueueBar } from "../features/thread/QueueBar";
 import { PullRequestBadges } from "../features/thread/ThreadWorkspace";
@@ -82,6 +89,8 @@ type FakeClient = {
     >;
     getAttachment: MockCall<[string], Promise<Blob>>;
     getWorkspaceFile: MockCall<[string, string], Promise<Blob>>;
+    getProjectFile: MockCall<[string, string], Promise<Blob>>;
+    listFs: MockCall<[string?], Promise<FsListResponse>>;
     uploadAttachment: MockCall<[File], Promise<AttachmentInfo>>;
     listAttachments: MockCall<[string], Promise<AttachmentInfo[]>>;
     createPtySession: MockCall<[string], Promise<PtySessionInfo>>;
@@ -437,6 +446,18 @@ function createFakeClient(store = createBraidStore()): FakeClient {
             type: "text/plain; charset=utf-8",
           }),
       ),
+      getProjectFile: vi.fn(
+        async (_projectId: string, _path: string) =>
+          new Blob(["project preview body"], {
+            type: "text/plain; charset=utf-8",
+          }),
+      ),
+      listFs: vi.fn(async (_path?: string) => ({
+        current_path: "/work/braid",
+        parent_path: null,
+        roots: ["/work/braid"],
+        entries: [],
+      })),
       uploadAttachment: vi.fn(async (_file: File) => attachmentFixture()),
       listAttachments: vi.fn(async (_threadId: string) => [
         attachmentFixture(),
@@ -507,22 +528,36 @@ type AttachmentProps = {
 type DrawerProps = {
   open: boolean;
   client: FakeClient;
-  projectId: string;
-  threadId: string;
-  workspace: Workspace;
-  tab: "diff" | "terminal" | "quick-actions";
+  projectId?: string;
+  threadId?: string;
+  workspace?: Workspace;
+  tab: "diff" | "terminal" | "quick-actions" | "files";
   checkpointId?: string | null;
   workspaceExclusive?: boolean;
   checkpoints?: CheckpointRecord[];
   makeSocket?: (url: string, protocols: string[]) => PtySocket;
   onTabChange?: (tab: string) => void;
+  onClose?: () => void;
   onCommand?: (command: AnyRecord) => void;
+  capabilities?: HostCapabilities;
+  focusPath?: string | null;
+  terminalSessionId?: string | null;
+  onTerminalSessionApplied?: () => void;
+  onGenerateCommitMessage?: (
+    workspaceId: string,
+    threadId: string,
+  ) => Promise<CommitMessageResponse | null>;
+  files?: {
+    root: string;
+    list: (path?: string) => Promise<FsListResponse>;
+    read: (path: string) => Promise<Blob>;
+  };
 };
 
 const Timeline = VirtualTimeline as unknown as ComponentType<TimelineProps>;
 const Queue = QueueBar as unknown as ComponentType<QueueProps>;
 const Chip = AttachmentChip as unknown as ComponentType<AttachmentProps>;
-const Drawer = ReviewDrawer as unknown as ComponentType<DrawerProps>;
+const Drawer = WorkbenchPanel as unknown as ComponentType<DrawerProps>;
 const ComposerWithContext = Composer as unknown as ComponentType<
   ComposerProps & {
     contextChips?: { label: string; uri: string }[];
@@ -1704,6 +1739,11 @@ async function chooseDropdownValue(
 /** Keeps the controlled review tab in sync with drawer navigation callbacks. */
 function DrawerHarness(props: DrawerProps) {
   const [tab, setTab] = useState<string>(props.tab);
+  // The harness is controlled by its caller: a rerender with a new requested
+  // surface must reach the drawer, as the App does through stored preferences.
+  useEffect(() => {
+    setTab(props.tab);
+  }, [props.tab]);
   return (
     <Drawer
       {...props}
@@ -1763,6 +1803,386 @@ function checkpointList(): CheckpointRecord[] {
     },
   ];
 }
+
+describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function fsResponse(
+    current: string,
+    entries: Array<{ name: string; kind: "directory" | "file" }>,
+    parent: string | null = "/work/braid",
+  ) {
+    return {
+      current_path: current,
+      parent_path: parent,
+      roots: ["/work/braid"],
+      entries: entries.map((e) => ({
+        name: e.name,
+        path: `${current.replace(/\/$/, "")}/${e.name}`,
+        kind: e.kind,
+      })),
+    };
+  }
+
+  it("exports the WorkbenchPanel public surface types", () => {
+    const surface: WorkbenchSurface = "files";
+    const props: Partial<WorkbenchPanelProps> = { open: true, tab: surface };
+    expect(props.tab).toBe("files");
+  });
+
+  it("renders workbench labels, tab order, and close action", async () => {
+    const client = createFakeClient();
+    const onClose = vi.fn();
+    const { container } = renderHarness(client, {
+      tab: "diff",
+      onClose,
+      capabilities: descriptor().capabilities,
+    });
+
+    expect(
+      screen.getByRole("region", { name: "Workbench panel" }),
+    ).toBeInTheDocument();
+    const tablist = screen.getByRole("tablist", { name: "Workbench surfaces" });
+    const tabs = within(tablist)
+      .getAllByRole("tab")
+      .map((t) => t.textContent?.trim());
+    expect(tabs).toEqual(["Files", "Diff", "Terminal", "Quick actions"]);
+    await userEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // section landmark exists
+    expect(
+      container.querySelector('[aria-label="Workbench panel"]'),
+    ).not.toBeNull();
+  });
+
+  it("no thread: Files active, Diff/Quick actions disabled with explanation, Terminal disabled when PTY supported", async () => {
+    const client = createFakeClient();
+    render(
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          tab="diff"
+          capabilities={descriptor().capabilities}
+          files={{
+            root: "/work/braid",
+            list: vi.fn(async () => fsResponse("/work/braid", [])),
+            read: vi.fn(async () => new Blob(["x"], { type: "text/plain" })),
+          }}
+        />
+      </AppProviders>,
+    );
+
+    const files = screen.getByRole("tab", { name: "Files" });
+    const diff = screen.getByRole("tab", { name: "Diff" });
+    const quick = screen.getByRole("tab", { name: "Quick actions" });
+    const terminal = screen.getByRole("tab", { name: "Terminal" });
+    expect(files).toHaveAttribute("aria-selected", "true");
+    expect(diff).toHaveAttribute("aria-disabled", "true");
+    expect(quick).toHaveAttribute("aria-disabled", "true");
+    expect(terminal).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(diff);
+    expect(files).toHaveAttribute("aria-selected", "true");
+    expect(
+      screen.getByText("Diff and Quick actions need a thread."),
+    ).toBeInTheDocument();
+  });
+
+  it("no thread and no PTY: Terminal absent, thread-only tabs still present but disabled", async () => {
+    const client = createFakeClient();
+    render(
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          tab="files"
+          capabilities={{ ...descriptor().capabilities, supports_pty: false }}
+          files={{
+            root: "/work/braid",
+            list: vi.fn(async () => fsResponse("/work/braid", [])),
+            read: vi.fn(async () => new Blob(["x"], { type: "text/plain" })),
+          }}
+        />
+      </AppProviders>,
+    );
+    expect(screen.queryByRole("tab", { name: "Terminal" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByRole("tab", { name: "Quick actions" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("with thread: activates requested available tab else Diff; stored terminal without PTY falls back to Diff", async () => {
+    const client = createFakeClient();
+    const { rerender } = renderHarness(client, {
+      tab: "terminal",
+      capabilities: { ...descriptor().capabilities, supports_pty: false },
+    });
+    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.queryByRole("tab", { name: "Terminal" })).toBeNull();
+
+    rerender(
+      harnessElement(client, {
+        tab: "quick-actions",
+        capabilities: descriptor().capabilities,
+      }),
+    );
+    expect(screen.getByRole("tab", { name: "Quick actions" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("keyboard shortcuts D/T/Q/F switch only when available and focus not editable", async () => {
+    const client = createFakeClient();
+    renderHarness(client, {
+      tab: "diff",
+      capabilities: descriptor().capabilities,
+      files: {
+        root: "/work/braid",
+        list: vi.fn(async () => fsResponse("/work/braid", [])),
+        read: vi.fn(async () => new Blob(["x"], { type: "text/plain" })),
+      },
+    });
+
+    const q = fireEvent.keyDown(window, { key: "q", cancelable: true });
+    expect(q, "accepted shortcut prevents default").toBe(false);
+    expect(screen.getByRole("tab", { name: "Quick actions" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(fireEvent.keyDown(window, { key: "t", cancelable: true })).toBe(
+      false,
+    );
+    expect(screen.getByRole("tab", { name: "Terminal" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(fireEvent.keyDown(window, { key: "f", cancelable: true })).toBe(
+      false,
+    );
+    expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(fireEvent.keyDown(window, { key: "d", cancelable: true })).toBe(
+      false,
+    );
+    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    // modifier chord ignored and not prevented
+    expect(
+      fireEvent.keyDown(window, { key: "f", ctrlKey: true, cancelable: true }),
+    ).toBe(true);
+    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    // editable focus ignored and not prevented
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    input.focus();
+    expect(fireEvent.keyDown(input, { key: "f", cancelable: true })).toBe(true);
+    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    input.remove();
+  });
+
+  it("Files lists root lazily, sorts dirs before files case-insensitively, and handles empty/loading/error+retry", async () => {
+    const client = createFakeClient();
+    const list = vi.fn(async (path?: string) => {
+      if (!path || path === "/work/braid") {
+        return fsResponse("/work/braid", [
+          { name: "b.txt", kind: "file" },
+          { name: "Alpha", kind: "directory" },
+          { name: "a.txt", kind: "file" },
+        ]);
+      }
+      if (path.endsWith("/Alpha")) return fsResponse(path, []);
+      throw new Error("boom");
+    });
+
+    const { rerender } = render(
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          tab="files"
+          capabilities={{ ...descriptor().capabilities, supports_pty: false }}
+          files={{
+            root: "/work/braid",
+            list,
+            read: vi.fn(async () => new Blob(["hi"])),
+          }}
+        />
+      </AppProviders>,
+    );
+
+    expect(await screen.findByText("Alpha")).toBeInTheDocument();
+    const items = screen
+      .getAllByRole("button", { name: /Alpha|a\.txt|b\.txt/ })
+      .map((n) => n.textContent?.trim());
+    expect(items).toEqual(["Alpha", "a.txt", "b.txt"]);
+    expect(list).toHaveBeenCalledWith("/work/braid");
+    expect(list).toHaveBeenCalledTimes(1);
+
+    // expand empty dir lazily
+    await userEvent.click(screen.getByText("Alpha"));
+    expect(list).toHaveBeenCalledWith("/work/braid/Alpha");
+    expect(
+      await screen.findByText("This folder is empty."),
+    ).toBeInTheDocument();
+
+    // error + retry
+    const listErr = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("nope"))
+      .mockResolvedValueOnce(
+        fsResponse("/work/braid", [{ name: "ok.txt", kind: "file" }]),
+      );
+    rerender(
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          tab="files"
+          capabilities={{ ...descriptor().capabilities, supports_pty: false }}
+          files={{
+            root: "/work/braid",
+            list: listErr,
+            read: vi.fn(async () => new Blob(["hi"])),
+          }}
+        />
+      </AppProviders>,
+    );
+    expect(
+      await screen.findByText("Could not list this folder."),
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("ok.txt")).toBeInTheDocument();
+    expect(listErr).toHaveBeenCalledTimes(2);
+  });
+
+  it("Files shows a labelled loading state while the root listing is pending", async () => {
+    const client = createFakeClient();
+    let resolveListing!: (value: ReturnType<typeof fsResponse>) => void;
+    const list = vi.fn(
+      () =>
+        new Promise<ReturnType<typeof fsResponse>>((resolve) => {
+          resolveListing = resolve;
+        }),
+    );
+    render(
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          tab="files"
+          capabilities={{ ...descriptor().capabilities, supports_pty: false }}
+          files={{
+            root: "/work/braid",
+            list,
+            read: vi.fn(async () => new Blob(["x"])),
+          }}
+        />
+      </AppProviders>,
+    );
+    expect(await screen.findByText("Loading files…")).toBeInTheDocument();
+    act(() =>
+      resolveListing(
+        fsResponse("/work/braid", [{ name: "a.txt", kind: "file" }], null),
+      ),
+    );
+    expect(await screen.findByText("a.txt")).toBeInTheDocument();
+    expect(screen.queryByText("Loading files…")).toBeNull();
+  });
+
+  it("Files preview: text renders pre, image renders img, octet-stream download only, 413 shows size limit", async () => {
+    const client = createFakeClient();
+    const read = vi.fn(async (path: string) => {
+      if (path.endsWith("note.txt"))
+        return new Blob(["hello text"], { type: "text/plain" });
+      if (path.endsWith("pic.png"))
+        return new Blob(["img"], { type: "image/png" });
+      if (path.endsWith("bin.dat"))
+        return new Blob(["bin"], { type: "application/octet-stream" });
+      const err = new Error("payload_too_large");
+      (err as Error & { status?: number }).status = 413;
+      throw err;
+    });
+    const list = vi.fn(async () =>
+      fsResponse(
+        "/work/braid",
+        [
+          { name: "note.txt", kind: "file" },
+          { name: "pic.png", kind: "file" },
+          { name: "bin.dat", kind: "file" },
+          { name: "big.txt", kind: "file" },
+        ],
+        null,
+      ),
+    );
+
+    render(
+      <AppProviders>
+        <Drawer
+          open
+          client={client}
+          projectId="proj-1"
+          tab="files"
+          capabilities={{ ...descriptor().capabilities, supports_pty: false }}
+          files={{ root: "/work/braid", list, read }}
+        />
+      </AppProviders>,
+    );
+
+    await screen.findByText("note.txt");
+    await userEvent.click(screen.getByText("note.txt"));
+    expect(await screen.findByText("hello text")).toBeInTheDocument();
+    expect(document.querySelector("pre")?.textContent).toContain("hello text");
+
+    await userEvent.click(screen.getByText("pic.png"));
+    const img = await screen.findByRole("img", { name: "pic.png" });
+    expect(img).toBeInTheDocument();
+
+    await userEvent.click(screen.getByText("bin.dat"));
+    expect(
+      await screen.findByText("Preview not available for this file type."),
+    ).toBeInTheDocument();
+    const download =
+      screen.queryByRole("link", { name: "Download bin.dat" }) ??
+      screen.queryByRole("button", { name: "Download bin.dat" });
+    expect(download, "download control for opaque file").not.toBeNull();
+    // no pre/img for octet-stream preview
+    expect(screen.queryByRole("img", { name: "bin.dat" })).toBeNull();
+
+    await userEvent.click(screen.getByText("big.txt"));
+    expect(
+      await screen.findByText("File is too large to preview (limit 2 MiB)."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("bin")).toBeNull();
+  });
+});
 
 describe("review drawer terminal, quick action and diff behavior", () => {
   beforeEach(() => {
@@ -3145,7 +3565,9 @@ describe("session detail file-change evidence and Open diff", () => {
     expect(openDiff, "Open diff control").not.toBeNull();
     await user.click(openDiff as HTMLElement);
 
-    const drawer = await screen.findByRole("region", { name: "Review drawer" });
+    const drawer = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
     expect(
       within(drawer).getByRole("tab", { name: /diff/i }),
       "review drawer on the Diff tab",
@@ -3193,7 +3615,9 @@ describe("session detail file-change evidence and Open diff", () => {
     expect(openDiff, "Open diff control").not.toBeNull();
     await user.click(openDiff as HTMLElement);
 
-    const drawer = await screen.findByRole("region", { name: "Review drawer" });
+    const drawer = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
     expect(
       within(drawer).getByRole("tab", { name: /diff/i }),
       "review drawer on the Diff tab",
@@ -3318,7 +3742,9 @@ describe("session detail file-change evidence and Open diff", () => {
     expect(openDiff, "Open diff control").not.toBeNull();
     await user.click(openDiff as HTMLElement);
 
-    const drawer = await screen.findByRole("region", { name: "Review drawer" });
+    const drawer = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
     expect(
       focusedFileRow(drawer, "src/app.ts"),
       "focused workspace-relative file row",

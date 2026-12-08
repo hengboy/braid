@@ -109,6 +109,24 @@ function asRecord(value: unknown): AnyRecord | null {
 }
 
 function providerSummary(providerId: string): ProviderSummary {
+  const permission_modes =
+    providerId === "codex" || providerId === "claude"
+      ? ([
+          "supervised",
+          "auto_accept_edits",
+          "auto",
+          "full_access",
+        ] as ProviderSummary["capabilities"]["permission_modes"])
+      : providerId === "opencode"
+        ? ([
+            "supervised",
+            "auto_accept_edits",
+            "full_access",
+          ] as ProviderSummary["capabilities"]["permission_modes"])
+        : ([
+            "supervised",
+            "full_access",
+          ] as ProviderSummary["capabilities"]["permission_modes"]);
   return {
     provider_id: providerId,
     display_name: providerId,
@@ -127,6 +145,7 @@ function providerSummary(providerId: string): ProviderSummary {
       supports_subagent_cancel: false,
       supports_child_approval: false,
       supports_session_fork: false,
+      permission_modes,
     },
     models: [
       {
@@ -461,6 +480,8 @@ type FakeClient = {
     uploadAttachment: ReturnType<typeof vi.fn>;
     getAttachment: ReturnType<typeof vi.fn>;
     getWorkspaceFile: ReturnType<typeof vi.fn>;
+    getProjectFile: ReturnType<typeof vi.fn>;
+    listFs: ReturnType<typeof vi.fn>;
     getBlob: ReturnType<typeof vi.fn>;
     pair: ReturnType<typeof vi.fn>;
   };
@@ -686,6 +707,16 @@ function createFakeClient(): FakeClient {
         async (_workspaceId: string, _path: string) =>
           new Blob(["default preview"], { type: "text/plain; charset=utf-8" }),
       ),
+      getProjectFile: vi.fn(
+        async (_projectId: string, _path: string) =>
+          new Blob(["project preview"], { type: "text/plain; charset=utf-8" }),
+      ),
+      listFs: vi.fn(async (_path?: string) => ({
+        current_path: "/work/braid",
+        parent_path: null,
+        roots: ["/work/braid"],
+        entries: [],
+      })),
       getBlob: vi.fn(async () => new Blob(["spilled blob content here"])),
       pair: vi.fn(async () => ({
         token: "super-secret-token",
@@ -918,14 +949,19 @@ async function choosePermissions(
   user: ReturnType<typeof userEvent.setup>,
   optionName: RegExp | string,
 ): Promise<void> {
-  const trigger =
-    screen.queryByRole("button", { name: /permissions/i }) ??
-    screen.queryByRole("combobox", { name: /permissions/i }) ??
-    screen.queryByLabelText(/permissions/i);
-  if (!trigger) {
-    throw new Error("composer Permissions trigger is missing");
+  const menuAlreadyOpen = screen.queryByRole("menu", {
+    name: "Local Permissions",
+  });
+  if (!menuAlreadyOpen) {
+    const trigger =
+      screen.queryByRole("button", { name: /permissions/i }) ??
+      screen.queryByRole("combobox", { name: /permissions/i }) ??
+      screen.queryByLabelText(/permissions/i);
+    if (!trigger) {
+      throw new Error("composer Permissions trigger is missing");
+    }
+    await user.click(trigger as HTMLElement);
   }
-  await user.click(trigger as HTMLElement);
   const entry =
     screen.queryByRole("menuitemcheckbox", { name: optionName }) ??
     screen.queryByRole("menuitemradio", { name: optionName }) ??
@@ -3240,6 +3276,220 @@ describe("Braid workbench app flow", () => {
     );
   });
 
+  it("shows provider permission modes with fixed copy and submits the selected mode", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, { status: "idle" });
+
+    renderApp(client);
+
+    const trigger = screen.getByRole("button", { name: "Local Permissions" });
+    await user.click(trigger);
+
+    const menu = screen.getByRole("menu", { name: "Local Permissions" });
+    const radios = within(menu).getAllByRole("menuitemradio");
+    expect(
+      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
+    ).toEqual([
+      "Supervised Ask before every tool action.",
+      "Auto-accept edits Allow file edits without asking.",
+      "Auto Allow tool actions without asking, with workspace safeguards.",
+      "Full access Skip all permission checks.",
+    ]);
+
+    await user.click(
+      within(menu).getByRole("menuitemradio", { name: /Auto-accept edits/i }),
+    );
+    expect(trigger).toHaveTextContent("Auto-accept edits");
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "mode one",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({ permission_mode: "auto_accept_edits" }),
+    );
+
+    await choosePermissions(user, /^Auto\s+Allow tool actions/i);
+    expect(trigger).toHaveTextContent("Auto");
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "mode two",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(2),
+    );
+    expect(dispatched(client, "message_submit")[1]).toEqual(
+      expect.objectContaining({ permission_mode: "auto" }),
+    );
+  });
+
+  it("limits options to the provider capability subset and omits Auto for OpenCode", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    const opencode = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "opencode",
+    );
+    if (!opencode) {
+      throw new Error("fixture opencode provider missing");
+    }
+    opencode.capabilities.permission_modes = [
+      "supervised",
+      "auto_accept_edits",
+      "full_access",
+    ];
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client, { provider: "opencode", model: "opencode-model-1" });
+
+    renderApp(client);
+    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
+    const menu = screen.getByRole("menu", { name: "Local Permissions" });
+    expect(within(menu).getAllByRole("menuitemradio")).toHaveLength(3);
+    expect(
+      within(menu).queryByRole("menuitemradio", { name: /^Auto$/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(menu).getByRole("menuitemradio", { name: /Auto-accept edits/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("falls back to two modes for older peers and filters unknown modes", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    const acp = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "acp-custom",
+    );
+    if (!acp) {
+      throw new Error("fixture acp provider missing");
+    }
+    acp.capabilities.permission_modes = [];
+    acp.capabilities.supports_plan_mode = false;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client, {
+      provider: "acp-custom",
+      model: "acp-custom-model-1",
+      permission_mode: "auto",
+    });
+
+    renderApp(client);
+    const trigger = screen.getByRole("button", { name: "Local Permissions" });
+    expect(trigger).toHaveTextContent("Supervised");
+    await user.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Local Permissions" });
+    const radios = within(menu).getAllByRole("menuitemradio");
+    expect(radios).toHaveLength(2);
+    expect(
+      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
+    ).toEqual([
+      "Supervised Ask before every tool action.",
+      "Full access Skip all permission checks.",
+    ]);
+    expect(
+      within(menu).queryByRole("menuitemradio", { name: /\bAuto\b/i }),
+    ).not.toBeInTheDocument();
+    expect(menu.textContent).toMatch(/does not support/i);
+    expect(menu.textContent).toMatch(/Supervised/);
+
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "fallback submit",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({ permission_mode: "supervised" }),
+    );
+  });
+
+  it("treats unknown permission modes as Supervised and falls back when filtering empties the list", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) {
+      throw new Error("fixture codex provider missing");
+    }
+    codex.capabilities.permission_modes = [
+      "supervised",
+      "future_mode",
+    ] as unknown as typeof codex.capabilities.permission_modes;
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client, { provider: "codex", model: "codex-model-1" });
+
+    renderApp(client);
+    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
+    let menu = screen.getByRole("menu", { name: "Local Permissions" });
+    expect(within(menu).getAllByRole("menuitemradio")).toHaveLength(1);
+    expect(
+      within(menu).getByRole("menuitemradio", { name: /Supervised/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(menu).queryByRole("menuitemradio", { name: /future_mode/i }),
+    ).not.toBeInTheDocument();
+
+    // A filtered list that becomes empty falls back to Supervised + Full access.
+    codex.capabilities.permission_modes = [
+      "future_mode",
+    ] as unknown as typeof codex.capabilities.permission_modes;
+    client.store.setHostDescriptor(client.hostId, { ...descriptor });
+    // Re-open menu after re-render.
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
+    menu = screen.getByRole("menu", { name: "Local Permissions" });
+    const radios = within(menu).getAllByRole("menuitemradio");
+    expect(
+      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
+    ).toEqual([
+      "Supervised Ask before every tool action.",
+      "Full access Skip all permission checks.",
+    ]);
+  });
+
+  it("initializes a stored supported mode and keeps plan orthogonal across four modes", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(client, {
+      status: "idle",
+      permission_mode: "auto_accept_edits",
+    });
+
+    renderApp(client);
+    const trigger = screen.getByRole("button", { name: "Local Permissions" });
+    expect(trigger).toHaveTextContent("Auto-accept edits");
+    await user.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Local Permissions" });
+    expect(menu.textContent).not.toMatch(/does not support/i);
+
+    await choosePermissions(user, "Plan mode");
+    expect(trigger).toHaveTextContent("· Plan");
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "plan with auto edits",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        interaction_mode: "plan",
+        permission_mode: "auto_accept_edits",
+      }),
+    );
+  });
+
   it("defaults follow-up behavior to steer", () => {
     const client = createFakeClient();
     expect(client.store.getState().followUpBehavior).toBe("steer");
@@ -5240,9 +5490,16 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     renderSwitching(h);
 
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
-    await screen.findByRole("button", { name: /add project/i, hidden: true });
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+      hidden: true,
+    });
+    await within(sidebar).findByRole("button", {
+      name: /add project/i,
+      hidden: true,
+    });
     fireEvent.click(
-      await screen.findByRole("button", {
+      await within(sidebar).findByRole("button", {
         name: /add project/i,
         hidden: true,
       }),
@@ -5273,7 +5530,14 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     expect(
       within(currentDialog).getByRole("heading", { name: "Devices" }),
     ).toBeInTheDocument();
-    await screen.findByRole("button", { name: /add project/i, hidden: true });
+    const currentSidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+      hidden: true,
+    });
+    await within(currentSidebar).findByRole("button", {
+      name: /add project/i,
+      hidden: true,
+    });
     expect(
       screen.getByRole("region", {
         name: /remote directories/i,
@@ -9315,6 +9579,169 @@ describe("subagent rows and child view", () => {
   });
 });
 
+describe("WorkbenchPanel App integration (Step 4)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("draft header (selected project, no thread) shows Review toggle and opens Files surface", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listFs = vi.fn(async (path?: string) => ({
+      current_path: path ?? "/work/braid",
+      parent_path: path ? "/work/braid" : null,
+      roots: ["/work/braid"],
+      entries:
+        path && path !== "/work/braid"
+          ? []
+          : [
+              {
+                name: "README.md",
+                path: "/work/braid/README.md",
+                kind: "file",
+              },
+              { name: "src", path: "/work/braid/src", kind: "directory" },
+            ],
+    }));
+    client.http.getProjectFile = vi.fn(
+      async () => new Blob(["# hello"], { type: "text/plain" }),
+    );
+
+    renderApp(client);
+
+    const toggle = await screen.findByRole("button", { name: "Review" });
+    expect(toggle).toBeInTheDocument();
+    await user.click(toggle);
+
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(await within(panel).findByText("README.md")).toBeInTheDocument();
+    expect(client.http.listFs).toHaveBeenCalled();
+  });
+
+  it("switching threads keeps panel open and keeps stored surface", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const p = project();
+    const t1 = thread({
+      thread_id: "thread-1",
+      title: "One",
+      project_id: p.project_id,
+    });
+    const t2 = thread({
+      thread_id: "thread-2",
+      title: "Two",
+      project_id: p.project_id,
+    });
+    client.http.listProjects.mockResolvedValue([p]);
+    client.http.listThreads.mockResolvedValue([t1, t2]);
+    seedThread(client, t1);
+    seedThread(client, t2);
+    client.http.listFs = vi.fn(async () => ({
+      current_path: "/work/braid",
+      parent_path: null,
+      roots: ["/work/braid"],
+      entries: [{ name: "a.txt", path: "/work/braid/a.txt", kind: "file" }],
+    }));
+
+    renderApp(client);
+    await screen.findByRole("button", { name: "One" });
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    // switch to Files surface explicitly
+    await user.click(within(panel).getByRole("tab", { name: "Files" }));
+    expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(client.store.getState().preferences.drawer?.tab).toBe("files");
+
+    await user.click(screen.getByRole("button", { name: "Two" }));
+    expect(
+      await screen.findByRole("region", { name: "Workbench panel" }),
+    ).toBeInTheDocument();
+    const panel2 = screen.getByRole("region", { name: "Workbench panel" });
+    expect(within(panel2).getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("draft uses getProjectFile and thread uses getWorkspaceFile for previews", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const p = project();
+    const t1 = thread({
+      thread_id: "thread-1",
+      title: "One",
+      project_id: p.project_id,
+    });
+    client.http.listProjects.mockResolvedValue([p]);
+    // start with no threads (draft)
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listFs = vi.fn(async () => ({
+      current_path: "/work/braid",
+      parent_path: null,
+      roots: ["/work/braid"],
+      entries: [
+        { name: "README.md", path: "/work/braid/README.md", kind: "file" },
+      ],
+    }));
+    client.http.getProjectFile = vi.fn(
+      async () => new Blob(["draft-preview"], { type: "text/plain" }),
+    );
+    client.http.getWorkspaceFile = vi.fn(
+      async () => new Blob(["thread-preview"], { type: "text/plain" }),
+    );
+
+    renderApp(client);
+    await user.click(await screen.findByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await user.click(await within(panel).findByText("README.md"));
+    expect(await within(panel).findByText("draft-preview")).toBeInTheDocument();
+    expect(client.http.getProjectFile).toHaveBeenCalled();
+    const projectCall = (client.http.getProjectFile as Mock).mock.calls[0];
+    expect(projectCall[0]).toBe(p.project_id);
+    expect(String(projectCall[1])).toContain("README.md");
+
+    // now switch to a thread context by hydrating the store, without a refetch
+    await act(async () => {
+      seedThread(client, t1);
+      client.store.setThreads(client.hostId, p.project_id, [t1]);
+    });
+    await user.click(await screen.findByRole("button", { name: "One" }));
+    const panel2 = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    // files tab should remain active
+    expect(within(panel2).getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // click file again in thread context
+    const fileBtn = await within(panel2).findByText("README.md");
+    await user.click(fileBtn);
+    expect(
+      await within(panel2).findByText("thread-preview"),
+    ).toBeInTheDocument();
+    expect(client.http.getWorkspaceFile).toHaveBeenCalled();
+  });
+});
+
 describe("session boundary worktree setup and fork", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -9542,7 +9969,7 @@ describe("session boundary worktree setup and fork", () => {
 
       await user.click(screen.getByRole("button", { name: /open terminal/i }));
       const drawer = await screen.findByRole("region", {
-        name: "Review drawer",
+        name: "Workbench panel",
       });
       expect(
         within(drawer).getByRole("tab", { name: /terminal/i }),
@@ -9986,4 +10413,157 @@ describe("session boundary worktree setup and fork", () => {
       ).toBeGreaterThan(0);
     },
   );
+});
+
+describe("home and thread shell", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("AC-013: home keeps the mark and copy and offers both entries with a project", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    expect(
+      await within(workspace).findByText("Hey, what should we build today?"),
+    ).toBeInTheDocument();
+    expect(within(workspace).getByAltText("Braid")).toBeInTheDocument();
+    expect(
+      within(workspace).getByText(
+        "Pick a project, describe the task, and let the agents work.",
+      ),
+    ).toBeInTheDocument();
+    const primary = within(workspace).getByRole("button", {
+      name: /new thread/i,
+    });
+    const secondary = within(workspace).getByRole("button", {
+      name: /^add project$/i,
+    });
+    expect(primary).toBeEnabled();
+    expect(secondary).toBeEnabled();
+
+    await user.click(primary);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toHaveLength(1),
+    );
+  });
+
+  it("AC-013: home without projects makes Add project primary and No Project secondary", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([]);
+    client.http.listThreads.mockResolvedValue([]);
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const primary = await within(workspace).findByRole("button", {
+      name: /^add project$/i,
+    });
+    const secondary = within(workspace).getByRole("button", {
+      name: /no project|start a no project/i,
+    });
+    expect(primary).toBeEnabled();
+    expect(secondary).toBeEnabled();
+
+    await user.click(secondary);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({ project_id: "no-project" }),
+      ]),
+    );
+  });
+
+  it("AC-013: the No Project entry waits for the hidden space before starting a thread", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.getNoProject.mockResolvedValue(null);
+    let resolveEnsure: (project: Project) => void = () => undefined;
+    client.http.ensureNoProject.mockImplementation(
+      () =>
+        new Promise<Project>((resolve) => {
+          resolveEnsure = resolve;
+        }),
+    );
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await user.click(
+      await within(workspace).findByRole("button", { name: /no project/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
+    );
+    // The host rejects a create for a project row that does not exist yet, so
+    // nothing may be dispatched while the ensure is still in flight.
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+
+    await act(async () => {
+      resolveEnsure(noProjectProject());
+    });
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({ project_id: "no-project" }),
+      ]),
+    );
+  });
+
+  it("AC-014: one compact header carries context, actions, status and running controls", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(
+      client,
+      { title: "Auth refactor", status: "working" },
+      { turns: [turn({ turn_id: "turn-running", status: "running" })] },
+    );
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const projectName = await within(workspace).findByText("braid");
+    expect(
+      within(workspace).getByRole("heading", { name: "Auth refactor" }),
+    ).toBeInTheDocument();
+    expect(projectName.className).toMatch(
+      /min-\[\d+px\]|@min-\[[\d.]+px\]|container|sr-only/,
+    );
+    expect(within(workspace).getByTestId("thread-status-dot")).toBeVisible();
+
+    const reviews = within(workspace).getAllByRole("button", {
+      name: "Review",
+    });
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toHaveAttribute("aria-expanded");
+    expect(
+      within(workspace).getByRole("button", { name: "Rename thread" }),
+    ).toBeInTheDocument();
+    const fork = within(workspace).getByRole("button", {
+      name: "Fork conversation",
+    });
+    expect(
+      (fork as HTMLButtonElement).disabled ||
+        fork.getAttribute("aria-disabled") === "true",
+    ).toBe(true);
+    expect(
+      within(workspace).getByRole("button", { name: "Cancel" }),
+    ).toBeInTheDocument();
+  });
 });

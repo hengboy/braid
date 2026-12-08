@@ -26,11 +26,18 @@ import {
   Plus,
   Star,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import {
+  isSupportedPermissionMode,
+  normalizePermissionMode,
+  permissionModeOption,
+  type SupportedPermissionMode,
+  supportedPermissionModes,
+} from "./permissionModes";
 import {
   hasThreadDrag,
   readThreadDragIds,
@@ -341,7 +348,9 @@ export function Composer({
     thread.interaction_mode === "plan" ? "plan" : "normal",
   );
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
-    thread.permission_mode === "full_access" ? "full_access" : "supervised",
+    isSupportedPermissionMode(thread.permission_mode)
+      ? thread.permission_mode
+      : "supervised",
   );
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
@@ -483,8 +492,21 @@ export function Composer({
     reasoningSupported && (activeModel?.efforts.length ?? 0) > 0;
   const planSupported = capabilities?.supports_plan_mode !== false;
   const plan = interactionMode === "plan";
-  const fullAccess = permissionMode === "full_access";
-  const permissionLabel = fullAccess ? "Full access" : "Supervised";
+  // The provider re-derives its modes whenever the selected agent changes, so a
+  // stored mode that the new provider does not honour never reaches the draft.
+  const supportedModes = supportedPermissionModes(
+    capabilities?.permission_modes,
+  );
+  const effectivePermissionMode = normalizePermissionMode(
+    permissionMode,
+    supportedModes,
+  );
+  const permissionOption = permissionModeOption(effectivePermissionMode);
+  const requestedOption = isSupportedPermissionMode(permissionMode)
+    ? permissionModeOption(permissionMode)
+    : null;
+  const permissionFallback =
+    requestedOption !== null && permissionMode !== effectivePermissionMode;
   const readOnly =
     workspace !== undefined &&
     workspace !== null &&
@@ -682,7 +704,7 @@ export function Composer({
       reasoningEffort:
         reasoningSupported && reasoning !== "" ? reasoning : null,
       interactionMode: planSupported ? interactionMode : "normal",
-      permissionMode,
+      permissionMode: effectivePermissionMode,
       dispatchMode,
       deliveryIntent,
       attachments: attachments.map((attachment) => attachment.attachment_id),
@@ -701,7 +723,7 @@ export function Composer({
     setMenu((current) => (current === next ? null : next));
   };
 
-  const selectPermissions = (next: "supervised" | "full_access") => {
+  const selectPermissions = (next: SupportedPermissionMode) => {
     setPermissionMode(next);
     setPermissionsOpen(false);
   };
@@ -1539,16 +1561,14 @@ export function Composer({
               aria-expanded={permissionsOpen}
               className={CONTEXT_BUTTON}
               onClick={() => {
-                const next = !permissionsOpen;
-                setPermissionsOpen(next);
+                setPermissionsOpen((open) => !open);
                 setModelOpen(false);
                 setHoveredModel(null);
               }}
               onKeyDown={(event) => {
                 if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
-                  const next = !permissionsOpen;
-                  setPermissionsOpen(next);
+                  setPermissionsOpen((open) => !open);
                   setModelOpen(false);
                   setHoveredModel(null);
                 }
@@ -1558,10 +1578,12 @@ export function Composer({
                 aria-hidden="true"
                 className={cn(
                   "size-1.5 rounded-full",
-                  fullAccess ? "bg-success" : "bg-warning",
+                  effectivePermissionMode === "full_access"
+                    ? "bg-success"
+                    : "bg-warning",
                 )}
               />
-              <span>{permissionLabel}</span>
+              <span>{permissionOption.label}</span>
               {plan ? <span>· Plan</span> : null}
               <ChevronDown aria-hidden="true" className="size-3" />
             </button>
@@ -1569,36 +1591,52 @@ export function Composer({
               <div className={CONTEXT_POPUP}>
                 <div className={CASCADE_HEADING}>Local Permissions</div>
                 <div role="menu" aria-label="Local Permissions">
-                  <div
-                    role="menuitemradio"
-                    aria-checked={!fullAccess}
-                    tabIndex={0}
-                    className={CONTEXT_OPTION}
-                    onClick={() => selectPermissions("supervised")}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        selectPermissions("supervised");
-                      }
-                    }}
-                  >
-                    Supervised
-                  </div>
-                  <div
-                    role="menuitemradio"
-                    aria-checked={fullAccess}
-                    tabIndex={0}
-                    className={CONTEXT_OPTION}
-                    onClick={() => selectPermissions("full_access")}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        selectPermissions("full_access");
-                      }
-                    }}
-                  >
-                    Full access
-                  </div>
+                  {permissionFallback && requestedOption ? (
+                    <p className="px-2 py-1 text-[11px] leading-snug text-muted-foreground">
+                      This agent does not support {requestedOption.label}. Using
+                      Supervised instead.
+                    </p>
+                  ) : null}
+                  {supportedModes.map((mode) => {
+                    const option = permissionModeOption(mode);
+                    const descriptionId = `permission-mode-description-${mode}`;
+                    const selected = effectivePermissionMode === mode;
+                    return (
+                      <Fragment key={mode}>
+                        <div
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          aria-label={option.label}
+                          aria-describedby={descriptionId}
+                          tabIndex={0}
+                          className={CONTEXT_OPTION}
+                          onClick={() => selectPermissions(mode)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              selectPermissions(mode);
+                            }
+                          }}
+                        >
+                          <option.icon
+                            aria-hidden="true"
+                            className="size-3.5 shrink-0"
+                          />
+                          {/* The accessible name stays the label and the
+                          description is exposed through aria-describedby. */}
+                          <span
+                            aria-hidden="true"
+                            className="min-w-0 flex-1 truncate"
+                          >
+                            {option.label} {option.description}
+                          </span>
+                        </div>
+                        <span id={descriptionId} className="sr-only">
+                          {option.description}
+                        </span>
+                      </Fragment>
+                    );
+                  })}
                   {planSupported ? (
                     <div
                       role="menuitemcheckbox"

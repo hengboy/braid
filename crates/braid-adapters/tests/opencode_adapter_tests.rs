@@ -2772,6 +2772,14 @@ fn ac023_opencode_capabilities_report_native_child_events_and_controls() {
         capabilities.supports_session_fork,
         "the adapter implements session fork"
     );
+    assert_eq!(
+        capabilities.permission_modes,
+        vec![
+            PermissionMode::Supervised,
+            PermissionMode::AutoAcceptEdits,
+            PermissionMode::FullAccess,
+        ]
+    );
 }
 
 #[tokio::test]
@@ -2809,4 +2817,60 @@ async fn session_compacted_event_normalizes_to_shared_compaction_event() {
     assert_eq!(value["failed"], json!(false));
     assert!(value["before_tokens"].is_null(), "{value}");
     assert!(value["after_tokens"].is_null(), "{value}");
+}
+
+#[tokio::test]
+async fn session_creation_sends_permission_rules_per_mode() {
+    let cases = [
+        (
+            PermissionMode::Supervised,
+            json!([{ "action": "*", "resource": "*", "effect": "ask" }]),
+        ),
+        (
+            PermissionMode::AutoAcceptEdits,
+            json!([
+                { "action": "*", "resource": "*", "effect": "ask" },
+                { "action": "edit", "resource": "*", "effect": "allow" }
+            ]),
+        ),
+        (
+            PermissionMode::FullAccess,
+            json!([{ "action": "*", "resource": "*", "effect": "allow" }]),
+        ),
+        (
+            PermissionMode::Unknown,
+            json!([{ "action": "*", "resource": "*", "effect": "ask" }]),
+        ),
+    ];
+    for (index, (mode, expected_permissions)) in cases.into_iter().enumerate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_mock(
+            &format!("secret-{index}"),
+            vec![
+                json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}})
+                    .to_string(),
+            ],
+            "recovered final",
+        )
+        .await;
+        let adapter = OpenCodeAdapter::new()
+            .with_server_url(server.url.clone())
+            .with_password(format!("secret-{index}"));
+        let mut turn = ctx(dir.path(), None);
+        turn.permission_mode = mode;
+        let (tx, mut rx) = mpsc::channel(64);
+        adapter.start_turn(turn, tx).await.expect("start turn");
+        let _events = collect_to_completion(&mut rx).await;
+        let requests = server.state.requests.lock().await;
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/api/session")
+            .unwrap_or_else(|| panic!("session create not recorded for {mode:?}: {requests:?}"));
+        let body: Value = serde_json::from_str(&create.body).expect("create body json");
+        assert_eq!(
+            body.get("permissions"),
+            Some(&expected_permissions),
+            "permission rules sent for {mode:?}: {body}"
+        );
+    }
 }

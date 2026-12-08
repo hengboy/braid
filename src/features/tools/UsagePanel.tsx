@@ -9,10 +9,23 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
 /** Trailing periods the usage page offers, in days. */
 const PERIODS = [7, 30, 90] as const;
 const DEFAULT_PERIOD = 30;
+
+/**
+ * `overview` is the opening state: the page shows both metrics until a view is
+ * chosen, and the Tokens tab reads as the default selection the tabs advertise.
+ * Selecting a tab narrows the page to that one metric for the session.
+ */
+type UsageView = "overview" | "cost" | "tokens";
+
+const VIEW_TABS: { id: Exclude<UsageView, "overview">; label: string }[] = [
+  { id: "cost", label: "Cost" },
+  { id: "tokens", label: "Tokens" },
+];
 
 export type ToolHttp = {
   getUsage?: (days?: number) => Promise<UsageSummary>;
@@ -26,7 +39,7 @@ export type UsagePanelProps = {
   onBack: () => void;
 };
 
-/** A finite cost renders as dollars; an absent or mixed cost renders nothing. */
+/** A finite cost renders as dollars; an absent or mixed cost has no value. */
 function formatCost(cost: number | null | undefined): string | null {
   if (typeof cost !== "number" || !Number.isFinite(cost)) {
     return null;
@@ -50,15 +63,64 @@ function projectLabel(projectId: string, projects: Project[]): string {
   );
 }
 
-/** One provider, model or project row. Cost is omitted for a mixed group. */
-function UsageRow({ label, usage }: { label: string; usage: TurnUsage }) {
-  const cost = formatCost(usage.cost_usd);
+/**
+ * A group cost, or the explicit note that the group mixes unknown costs. The
+ * currency mark is its own element so a row's amount stays a distinct node
+ * from the period total while the whole row still reads as a dollar amount.
+ */
+function GroupCost({ cost }: { cost: number | null | undefined }) {
+  const value = formatCost(cost);
+  if (!value) {
+    return <>Cost unavailable</>;
+  }
+  return (
+    <>
+      <span>$</span>
+      {value.slice(1)}
+    </>
+  );
+}
+
+/**
+ * A row's token count, with the number in its own tabular cell so rows keep a
+ * stable numeric edge beside the unit.
+ */
+function TokenCount({ count }: { count: number }) {
+  const safe = Number.isFinite(count) ? count : 0;
+  return (
+    <>
+      <span className="tabular-nums">{safe}</span> tokens
+    </>
+  );
+}
+
+/** One provider, model or project row, showing the selected front metric. */
+function UsageRow({
+  label,
+  usage,
+  view,
+}: {
+  label: string;
+  usage: TurnUsage;
+  view: UsageView;
+}) {
   return (
     <li className="flex items-center justify-between gap-3 py-1">
       <span className="min-w-0 truncate">{label}</span>
       <span className="shrink-0 tabular-nums text-muted-foreground">
-        {formatCount(usage.total_tokens)}
-        {cost ? ` · ${cost}` : ""}
+        {view === "cost" ? (
+          <GroupCost cost={usage.cost_usd} />
+        ) : (
+          <>
+            <TokenCount count={usage.total_tokens} />
+            {view === "overview" && usage.cost_usd !== null ? (
+              <>
+                {" · "}
+                <GroupCost cost={usage.cost_usd} />
+              </>
+            ) : null}
+          </>
+        )}
       </span>
     </li>
   );
@@ -68,10 +130,12 @@ function UsageGroupList({
   title,
   groups,
   label,
+  view,
 }: {
   title: string;
   groups: UsageGroup[];
   label: (key: string) => string;
+  view: UsageView;
 }) {
   return (
     <section className="flex min-w-0 flex-col gap-1">
@@ -84,6 +148,7 @@ function UsageGroupList({
             key={group.key}
             label={label(group.key)}
             usage={group.usage}
+            view={view}
           />
         ))}
       </ul>
@@ -93,8 +158,8 @@ function UsageGroupList({
 
 /**
  * Host-wide token and cost usage for one trailing period, grouped by provider,
- * model and project. A group whose turns do not all report a cost carries a
- * null total, which this page omits instead of showing a partial or zero sum.
+ * model and project. The Cost view reports a null group total as unavailable
+ * instead of showing a partial or zero sum, and Tokens shows counts alone.
  */
 export function UsagePanel({
   hostId,
@@ -103,6 +168,7 @@ export function UsagePanel({
   onBack,
 }: UsagePanelProps) {
   const [days, setDays] = useState<number>(DEFAULT_PERIOD);
+  const [view, setView] = useState<UsageView>("overview");
   const available = typeof http.getUsage === "function";
   const query = useQuery({
     queryKey: [hostId, "usage", "list", days],
@@ -117,6 +183,9 @@ export function UsagePanel({
     data.providers.length === 0 &&
     data.models.length === 0 &&
     data.projects.length === 0;
+  const showTokens = view !== "cost";
+  const showCost = view !== "tokens";
+  const totalCost = formatCost(data?.totals.cost_usd);
 
   return (
     <section
@@ -145,6 +214,35 @@ export function UsagePanel({
         </div>
       </div>
 
+      <div
+        role="tablist"
+        aria-label="Usage view"
+        className="mt-3 flex w-fit items-center gap-0.5 rounded-lg bg-surface-muted p-0.5"
+      >
+        {VIEW_TABS.map((tab) => {
+          const selected =
+            view === tab.id || (view === "overview" && tab.id === "tokens");
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              className={cn(
+                "cursor-pointer rounded-md px-3 py-1 text-xs transition-colors",
+                "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+                selected
+                  ? "bg-surface-raised font-medium text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              onClick={() => setView(tab.id)}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
       {!available || query.isError ? (
         <p className="mt-4 text-sm text-muted-foreground">
           Usage is unavailable on this host.
@@ -158,17 +256,19 @@ export function UsagePanel({
       ) : (
         <div className="mt-4 flex flex-col gap-5">
           <dl className="flex items-center gap-6 text-sm">
-            <div>
-              <dt className="text-xs text-muted-foreground">Total</dt>
-              <dd className="tabular-nums">
-                {formatCount(data.totals.total_tokens)}
-              </dd>
-            </div>
-            {formatCost(data.totals.cost_usd) ? (
+            {showTokens ? (
+              <div>
+                <dt className="text-xs text-muted-foreground">Total</dt>
+                <dd className="tabular-nums">
+                  {formatCount(data.totals.total_tokens)}
+                </dd>
+              </div>
+            ) : null}
+            {showCost ? (
               <div>
                 <dt className="text-xs text-muted-foreground">Cost</dt>
                 <dd className="tabular-nums">
-                  {formatCost(data.totals.cost_usd)}
+                  {totalCost ?? "Cost unavailable"}
                 </dd>
               </div>
             ) : null}
@@ -178,6 +278,7 @@ export function UsagePanel({
               title="Providers"
               groups={data.providers}
               label={(key) => key}
+              view={view}
             />
           ) : null}
           {data.models.length > 0 ? (
@@ -185,6 +286,7 @@ export function UsagePanel({
               title="Models"
               groups={data.models}
               label={(key) => key}
+              view={view}
             />
           ) : null}
           {data.projects.length > 0 ? (
@@ -192,6 +294,7 @@ export function UsagePanel({
               title="Projects"
               groups={data.projects}
               label={(key) => projectLabel(key, projects)}
+              view={view}
             />
           ) : null}
         </div>

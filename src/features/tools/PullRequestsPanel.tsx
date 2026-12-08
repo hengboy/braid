@@ -1,7 +1,16 @@
 import type { Project, ProjectPullRequests } from "@braid/protocol-ts";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ExternalLink } from "lucide-react";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import {
+  ALL_PROJECTS,
+  buildToolListSections,
+  isExternalUrl,
+  SORT_RECENT,
+  type SortOrder,
+  ToolListToolbar,
+} from "./toolListToolbar";
 
 /** The page shows at most this many pull requests per project. */
 const PROJECT_PULL_REQUEST_LIMIT = 50;
@@ -17,16 +26,6 @@ export type PullRequestsPanelProps = {
   onBack: () => void;
 };
 
-/** Only a web address becomes a navigable external link. */
-function isExternalUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 function projectPullRequestKey(hostId: string, projectId: string) {
   return [hostId, "project_pull_request", "list", projectId] as const;
 }
@@ -34,7 +33,8 @@ function projectPullRequestKey(hostId: string, projectId: string) {
 /**
  * Live open pull requests per project of the active host. One project whose
  * forge read fails stays marked unavailable without hiding the others, and a
- * manual refresh re-reads every project.
+ * manual refresh re-reads every project. Search, sort and the project filter
+ * only rearrange the already-loaded per-project results.
  */
 export function PullRequestsPanel({
   hostId,
@@ -43,6 +43,9 @@ export function PullRequestsPanel({
   onBack,
 }: PullRequestsPanelProps) {
   const queryClient = useQueryClient();
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<SortOrder>(SORT_RECENT);
+  const [projectFilter, setProjectFilter] = useState<string>(ALL_PROJECTS);
   const available = typeof http.getProjectPullRequests === "function";
   const results = useQueries({
     queries: projects.map((project) => ({
@@ -62,6 +65,16 @@ export function PullRequestsPanel({
       });
     }
   };
+
+  const { rendered, noMatches } = buildToolListSections({
+    projects,
+    results,
+    projectFilter,
+    search,
+    sort,
+    limit: PROJECT_PULL_REQUEST_LIMIT,
+    items: (data) => data.pull_requests,
+  });
 
   return (
     <section
@@ -85,6 +98,18 @@ export function PullRequestsPanel({
         </Button>
       </div>
 
+      <ToolListToolbar
+        search={search}
+        onSearchChange={setSearch}
+        sort={sort}
+        onSortChange={setSort}
+        projectFilter={projectFilter}
+        onProjectFilterChange={setProjectFilter}
+        projects={projects}
+        searchLabel="Search pull requests"
+        sortLabel="Sort pull requests"
+      />
+
       {!available ? (
         <p className="mt-4 text-sm text-muted-foreground">
           Pull requests are unavailable on this host.
@@ -93,16 +118,13 @@ export function PullRequestsPanel({
         <p className="mt-4 text-sm text-muted-foreground">
           No projects to read.
         </p>
+      ) : noMatches ? (
+        <p className="mt-4 text-sm text-muted-foreground">
+          No matching pull requests.
+        </p>
       ) : (
         <div className="mt-4 flex flex-col gap-5">
-          {projects.map((project, index) => {
-            const result = results[index];
-            const data = result?.data;
-            const unavailable = result?.isError === true || data?.unavailable;
-            const rows = data?.pull_requests.slice(
-              0,
-              PROJECT_PULL_REQUEST_LIMIT,
-            );
+          {rendered.map(({ project, result, data, unavailable, rows }) => {
             return (
               <section
                 key={project.project_id}
@@ -116,9 +138,9 @@ export function PullRequestsPanel({
                   <p className="text-sm text-muted-foreground">
                     Pull requests are unavailable for this project.
                   </p>
-                ) : !data ? (
+                ) : !data || result?.isPending ? (
                   <p className="text-sm text-muted-foreground">Loading…</p>
-                ) : rows && rows.length > 0 ? (
+                ) : rows.length > 0 ? (
                   <ul className="flex flex-col gap-2">
                     {rows.map((pullRequest) => (
                       <li key={pullRequest.number}>

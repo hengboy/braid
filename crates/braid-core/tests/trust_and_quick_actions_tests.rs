@@ -76,6 +76,47 @@ RUSTFLAGS = "-D warnings"
     );
 }
 
+// REQ-004 / AC-012
+#[test]
+fn auto_and_auto_accept_edits_permission_modes_are_clamped_to_supervised() {
+    for declared in ["auto", "auto_accept_edits"] {
+        let dir = tempfile::tempdir().expect("temp workspace root");
+        let path = write_braid_config(
+            dir.path(),
+            &format!(
+                r#"
+permission_mode = "{declared}"
+
+[[quick_actions]]
+action_id = "build"
+command = "cargo"
+args = ["build"]
+cwd = "."
+"#
+            ),
+        );
+
+        let parsed = parse_workspace_config(&path);
+        assert_eq!(
+            parsed.permission_mode,
+            PermissionMode::Supervised,
+            "{declared} must be clamped to supervised"
+        );
+        assert_eq!(
+            parsed.actions.len(),
+            1,
+            "the declared action must still be read for {declared}"
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| !warning.message.is_empty()),
+            "a privilege clamp must surface a TrustWarning for {declared}"
+        );
+    }
+}
+
 // REQ-005 / AC-008
 #[test]
 fn malformed_or_wrong_typed_config_fails_safe_without_actions() {

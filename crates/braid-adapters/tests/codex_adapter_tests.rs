@@ -1862,4 +1862,96 @@ fn ac023_codex_capabilities_report_child_events_and_existing_session_fork() {
         capabilities.supports_session_fork,
         "the adapter implements thread/fork"
     );
+    assert_eq!(
+        capabilities.permission_modes,
+        vec![
+            PermissionMode::Supervised,
+            PermissionMode::AutoAcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn normal_interaction_permission_modes_map_to_codex_policy_and_sandbox() {
+    let cases = [
+        (PermissionMode::Supervised, "untrusted", "read-only"),
+        (
+            PermissionMode::AutoAcceptEdits,
+            "untrusted",
+            "workspace-write",
+        ),
+        (PermissionMode::Auto, "on-request", "workspace-write"),
+        (PermissionMode::FullAccess, "never", "danger-full-access"),
+        (PermissionMode::Unknown, "untrusted", "read-only"),
+    ];
+    for (index, (mode, approval_policy, sandbox)) in cases.into_iter().enumerate() {
+        let dir = temp_dir(&format!("mode-{index}"));
+        let log = dir.join("frames.log");
+        let adapter = adapter(&log);
+        let mut turn = ctx(&dir, None);
+        turn.permission_mode = mode;
+        turn.interaction_mode = InteractionMode::Normal;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let _handle = adapter.start_turn(turn, tx).await.expect("start_turn");
+        assert!(
+            next_until(&mut rx, Duration::from_secs(10), |event| {
+                matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+            })
+            .await
+            .is_some(),
+            "turn should complete for mode {mode:?}"
+        );
+        let frames = log_frames(&log);
+        let start = frame_for(&frames, "thread/start").expect("thread/start");
+        let params = start.get("params").unwrap_or(start);
+        assert_eq!(
+            params.get("approvalPolicy").and_then(Value::as_str),
+            Some(approval_policy),
+            "approvalPolicy for {mode:?}: {params}"
+        );
+        assert_eq!(
+            params.get("sandbox").and_then(Value::as_str),
+            Some(sandbox),
+            "sandbox for {mode:?}: {params}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_interaction_keeps_read_only_sandbox_for_all_permission_modes() {
+    let cases = [
+        PermissionMode::Supervised,
+        PermissionMode::AutoAcceptEdits,
+        PermissionMode::Auto,
+        PermissionMode::FullAccess,
+        PermissionMode::Unknown,
+    ];
+    for (index, mode) in cases.into_iter().enumerate() {
+        let dir = temp_dir(&format!("plan-{index}"));
+        let log = dir.join("frames.log");
+        let adapter = adapter(&log);
+        let mut turn = ctx(&dir, None);
+        turn.permission_mode = mode;
+        turn.interaction_mode = InteractionMode::Plan;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let _handle = adapter.start_turn(turn, tx).await.expect("start_turn");
+        assert!(
+            next_until(&mut rx, Duration::from_secs(10), |event| {
+                matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+            })
+            .await
+            .is_some(),
+            "turn should complete for plan mode {mode:?}"
+        );
+        let frames = log_frames(&log);
+        let start = frame_for(&frames, "thread/start").expect("thread/start");
+        let params = start.get("params").unwrap_or(start);
+        assert_eq!(
+            params.get("sandbox").and_then(Value::as_str),
+            Some("read-only"),
+            "plan sandbox must stay read-only for {mode:?}: {params}"
+        );
+    }
 }

@@ -2525,6 +2525,86 @@ describe("client runtime extension", () => {
     expect(failureUrl.pathname).toBe("/api/workspaces/ws-1/file");
     expect(failureUrl.searchParams.get("path")).toBe("missing.txt");
   });
+
+  // A project-root file is one authenticated, path-encoded GET whose blob keeps
+  // the host content type and whose refusals surface as HttpError.
+  it("http_client_gets_project_file_blob_with_content_type_and_errors", async () => {
+    type ProjectFileReader = {
+      getProjectFile(projectId: string, path: string): Promise<Blob>;
+    };
+
+    const pngType = "image/png";
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const calls: FetchCall[] = [];
+    const pngClient = new HttpClient({
+      baseUrl: "https://host.example",
+      token: "device-token",
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        calls.push({ url, init: (init ?? {}) as Record<string, unknown> });
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (name: string) =>
+              name.toLowerCase() === "content-type" ? pngType : null,
+          },
+          blob: async () => new Blob([pngBytes], { type: pngType }),
+        } as unknown as Response;
+      }) as typeof fetch,
+    });
+
+    const png = await (
+      pngClient as unknown as ProjectFileReader
+    ).getProjectFile("p-1", "src/assets/logo.png");
+    const url = new URL(String(calls[0]?.url));
+    expect(url.pathname, "project file route").toBe("/api/projects/p-1/file");
+    expect(url.searchParams.get("path"), "decoded path parameter").toBe(
+      "src/assets/logo.png",
+    );
+    expect(
+      String(calls[0]?.url),
+      "project id and path are url-encoded",
+    ).toContain("/api/projects/p-1/file?path=src%2Fassets%2Flogo.png");
+    expect(calls[0]?.init.method).toBe("GET");
+    expect(headerValue(calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+    expect(png.type, "blob keeps the response content type").toBe(pngType);
+    expect(png.size).toBe(pngBytes.length);
+
+    const failures: Array<{
+      status: number;
+      code: "forbidden" | "payload_too_large" | "not_found";
+      message: string;
+    }> = [
+      { status: 403, code: "forbidden", message: "Path escapes project root" },
+      {
+        status: 413,
+        code: "payload_too_large",
+        message: "Preview is limited to 2097152 bytes",
+      },
+      { status: 404, code: "not_found", message: "Project not found" },
+    ];
+    for (const failure of failures) {
+      const captured = captureHttpStatus(failure.status, {
+        code: failure.code,
+        message: failure.message,
+        detail: null,
+      });
+      const error = await (captured.client as unknown as ProjectFileReader)
+        .getProjectFile("p-1", "missing.txt")
+        .catch((cause: unknown) => cause);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({
+        code: failure.code,
+        message: failure.message,
+        status: failure.status,
+      });
+      const failureUrl = new URL(String(captured.calls[0]?.url));
+      expect(failureUrl.pathname).toBe("/api/projects/p-1/file");
+      expect(failureUrl.searchParams.get("path")).toBe("missing.txt");
+    }
+  });
 });
 
 // --- federation / ecosystem client bindings -------------------------------

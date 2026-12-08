@@ -817,6 +817,11 @@ impl ProviderAdapter for OpenCodeAdapter {
             supports_subagent_steer: true,
             supports_subagent_cancel: true,
             supports_child_approval: true,
+            permission_modes: vec![
+                PermissionMode::Supervised,
+                PermissionMode::AutoAcceptEdits,
+                PermissionMode::FullAccess,
+            ],
         }
     }
 

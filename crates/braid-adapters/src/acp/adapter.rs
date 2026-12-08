@@ -30,7 +30,8 @@ use braid_core::ports::{
     TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ToolCallStatus,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
+    ToolCallStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -61,6 +62,8 @@ struct TurnRuntime {
     /// [`NormalizedAgentEvent::ApprovalRequested`]; the reply must reuse the agent's own id.
     pending: Mutex<HashMap<String, Value>>,
     monitor: Arc<ActivityMonitor>,
+    /// Permission mode of the turn; full access answers permission requests without a user event.
+    permission_mode: PermissionMode,
 }
 
 impl TurnRuntime {
@@ -192,6 +195,7 @@ impl ProviderAdapter for AcpAdapter {
             supports_reasoning_effort: false,
             supports_plan_mode: false,
             supports_session_resume: true,
+            permission_modes: vec![PermissionMode::Supervised, PermissionMode::FullAccess],
             ..ProviderCapabilities::default()
         }
     }
@@ -291,6 +295,7 @@ impl ProviderAdapter for AcpAdapter {
             session: Mutex::new(Some(session.clone())),
             pending: Mutex::new(HashMap::new()),
             monitor: monitor.clone(),
+            permission_mode: ctx.permission_mode,
         });
 
         let reader_runtime = runtime.clone();
@@ -589,6 +594,19 @@ async fn request_permission(
         other => other.to_string(),
     };
     let params = frame.get("params").cloned().unwrap_or(Value::Null);
+    // Full access answers the agent itself: the allow option is written immediately and the
+    // monitor keeps running, so no approval event reaches the user and the turn continues.
+    if runtime.permission_mode == PermissionMode::FullAccess {
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": raw_id,
+            "result": { "optionId": "allow_once" },
+        });
+        if let Err(error) = runtime.write(&reply).await {
+            tracing::debug!(%error, "failed to auto-allow an ACP permission request");
+        }
+        return;
+    }
     let tool_name = params
         .pointer("/toolCall/title")
         .and_then(Value::as_str)

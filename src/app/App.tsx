@@ -66,6 +66,7 @@ import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
+import { buildPaletteItems, CommandPalette } from "../features/command-palette";
 import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
 import { SidebarUpdatePill } from "../features/host-status/SidebarUpdatePill";
@@ -95,12 +96,13 @@ import {
 } from "../features/projects/SidebarFooter";
 import { SidebarNewThreadMenu } from "../features/projects/SidebarNewThreadMenu";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
-import { ReviewDrawer } from "../features/review";
+import { WorkbenchPanel } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import type {
+  DesktopEnvironment,
   TrayAction,
   TrayHostEntry,
   TrayMenuModel,
@@ -165,6 +167,8 @@ export type AppHttp = {
   getBlob: (sha256: string) => Promise<Blob>;
   /** Reads one workspace file as raw bytes for the preview surfaces. */
   getWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
+  /** Reads one registered project file as raw bytes, confined to its root. */
+  getProjectFile?: (projectId: string, path: string) => Promise<Blob>;
   pair: (request: PairRequest) => Promise<PairResponse>;
   listWorkspaces?: (projectId: string) => Promise<Workspace[]>;
   getDiff?: (
@@ -579,6 +583,40 @@ export function App({ client, manager }: AppProps) {
   const pendingActionApprovals = hostSnapshot.pendingActions.map(named);
   const authRequiredThreads = hostSnapshot.authRequired.map(named);
 
+  // The macOS overlay title bar lets page content extend under the traffic
+  // lights, so the shell reserves that row only in the desktop shell on
+  // darwin. A browser tab reports no titlebar state even when the host
+  // descriptor names darwin. A missing bridge method or a rejected read leaves
+  // the environment absent, and the shell renders with its native chrome.
+  const [environment, setEnvironment] = useState<DesktopEnvironment | null>(
+    null,
+  );
+  useEffect(() => {
+    if (platformMode !== "tauri") {
+      return;
+    }
+    let active = true;
+    void getPlatform()
+      .then((platform) => {
+        const read = platform.getDesktopEnvironment;
+        if (!active || !read) {
+          return;
+        }
+        return read.call(platform).then((value) => {
+          if (active) {
+            setEnvironment(value);
+          }
+        });
+      })
+      .catch(() => {
+        // An unavailable desktop bridge keeps the native window chrome.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const macTitlebar = platformMode === "tauri" && environment?.os === "darwin";
+
   // The tray badge mirrors the aggregated pending approval count and clears
   // when nothing waits. A browser build has no tray to update.
   useEffect(() => {
@@ -626,6 +664,8 @@ export function App({ client, manager }: AppProps) {
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Keyboard-invoked command palette visibility. */
+  const [paletteOpen, setPaletteOpen] = useState(false);
   /** Project card the settings dialog focuses when opened from its row. */
   const [focusedProjectId, setFocusedProjectId] = useState<string | null>(null);
   const [hostsOpen, setHostsOpen] = useState(false);
@@ -638,6 +678,7 @@ export function App({ client, manager }: AppProps) {
   );
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [updateEverythingOpen, setUpdateEverythingOpen] = useState(false);
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<
     Record<string, boolean>
@@ -821,21 +862,42 @@ export function App({ client, manager }: AppProps) {
     toggleSidebar: () => setSidebarCollapsed(sidebarVisible),
     back: navigateBack,
     forward: navigateForward,
+    togglePalette: () => setPaletteOpen((current) => !current),
+    paletteBlocked: false,
   });
   useEffect(() => {
     keyboardHandlers.current = {
       toggleSidebar: () => setSidebarCollapsed(sidebarVisible),
       back: navigateBack,
       forward: navigateForward,
+      togglePalette: () => setPaletteOpen((current) => !current),
+      // A blocking modal already owns the keyboard; Mod+K stays inert.
+      paletteBlocked:
+        settingsOpen ||
+        approvalsOpen ||
+        hostDialog !== null ||
+        newProjectOpen ||
+        updateEverythingOpen,
     };
   });
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const modifier = event.metaKey || event.ctrlKey;
-      if (modifier && !event.altKey && event.key.toLowerCase() === "b") {
-        event.preventDefault();
-        keyboardHandlers.current.toggleSidebar();
-        return;
+      if (modifier && !event.altKey && !event.shiftKey) {
+        const key = event.key.toLowerCase();
+        if (key === "b") {
+          event.preventDefault();
+          keyboardHandlers.current.toggleSidebar();
+          return;
+        }
+        if (key === "k") {
+          if (keyboardHandlers.current.paletteBlocked) {
+            return;
+          }
+          event.preventDefault();
+          keyboardHandlers.current.togglePalette();
+          return;
+        }
       }
       if (!event.altKey || event.metaKey || event.ctrlKey) {
         return;
@@ -1765,22 +1827,26 @@ export function App({ client, manager }: AppProps) {
 
   /**
    * Selects the hidden "No Project" scratch space, ensuring it exists on a host
-   * that has not created it yet. It never joins the visible project list.
+   * that has not created it yet. It never joins the visible project list. It
+   * resolves after the hidden space exists and answers `false` when the ensure
+   * failed, so a caller that starts a thread there waits for the row.
    */
-  const selectNoProject = async () => {
+  const selectNoProject = async (): Promise<boolean> => {
     try {
       const existing = await client.http.getNoProject?.();
       const hidden = existing ?? (await client.http.ensureNoProject?.());
       if (!hidden) {
         setCommandError("This host cannot open the No Project space.");
-        return;
+        return false;
       }
       queryClient.setQueryData(noProjectKey, hidden);
       setAtHome(false);
       setNewThreadProjectId(NO_PROJECT_ID);
       setExplicitProjectId(NO_PROJECT_ID);
+      return true;
     } catch (error) {
       setCommandError(describeError(error));
+      return false;
     }
   };
 
@@ -1914,6 +1980,22 @@ export function App({ client, manager }: AppProps) {
       return;
     }
     await newThreadForProject(newThreadProjectTarget, workspaceMode);
+  };
+
+  /**
+   * Starts a thread in an explicit project when one is supplied, so a caller
+   * that just changed the pending target does not depend on that state update
+   * having flushed before the command dispatches.
+   */
+  const newThreadInProject = async (
+    workspaceMode: "auto" | "worktree" | "main",
+    projectId?: string,
+  ) => {
+    const target = projectId ?? newThreadProjectTarget;
+    if (!target) {
+      return;
+    }
+    await newThreadForProject(target, workspaceMode);
   };
 
   /** Deletes a project; its committed event drops the rows and their threads. */
@@ -2608,7 +2690,6 @@ export function App({ client, manager }: AppProps) {
   const desktopHosts = platformMode === "tauri" && manager ? manager : null;
 
   const updateCenter = useUpdateCenter(client, descriptor);
-  const [updateEverythingOpen, setUpdateEverythingOpen] = useState(false);
 
   const sidebarBody = (
     <aside
@@ -2628,6 +2709,7 @@ export function App({ client, manager }: AppProps) {
       <div className="relative shrink-0" ref={hostSwitcherRef}>
         <HostHeader
           descriptor={descriptor}
+          macTitlebar={macTitlebar}
           interactive={desktopHosts !== null}
           open={hostsOpen}
           pendingApprovals={totalPendingApprovals}
@@ -2849,7 +2931,10 @@ export function App({ client, manager }: AppProps) {
     toolBody ??
     (knownProjects.length > 0 ||
     threads.length > 0 ||
-    archivedRows.length > 0 ? (
+    archivedRows.length > 0 ||
+    // The home draft owns the project/No Project entries, so a host that has
+    // finished loading with no project still gets it instead of a bare pane.
+    (!projectsQuery.isPending && knownProjects.length === 0) ? (
       <ThreadWorkspace
         // A host switch replaces the pane, while the workspace itself stays
         // mounted across thread switches so a timeline link can select a fork
@@ -2924,9 +3009,11 @@ export function App({ client, manager }: AppProps) {
           setNewThreadProjectId(projectId);
           setExplicitProjectId(projectId);
         }}
-        onSelectNoProject={() => void selectNoProject()}
+        onSelectNoProject={selectNoProject}
         onNewProject={() => void openNewProject()}
-        onStartThread={(mode) => void newThread(mode)}
+        onStartThread={(mode, projectId) =>
+          void newThreadInProject(mode, projectId)
+        }
         favoriteModels={preferences.favoriteModels}
         onToggleFavoriteModel={toggleFavoriteModel}
         onRefreshProviders={() => void refreshProviders()}
@@ -2938,34 +3025,149 @@ export function App({ client, manager }: AppProps) {
       />
     ));
 
-  const drawerBody =
+  // The panel follows the selected thread when there is one and otherwise the
+  // selected project, so a draft can browse the project root before a thread
+  // exists. The hidden No Project space and a tool page keep it closed.
+  const drawerProjectId =
+    selectedThread?.project_id ?? selectedProjectId ?? null;
+  const drawerTargetVisible =
     toolPage === null &&
     drawerOpen &&
-    selectedThread &&
-    workspace &&
-    selectedThread.project_id !== NO_PROJECT_ID ? (
-      <ReviewDrawer
-        open
-        client={client}
-        projectId={selectedThread.project_id}
-        threadId={selectedThread.thread_id}
-        workspace={workspace}
-        tab={drawerTab}
-        focusPath={focusedDiffPath}
-        terminalSessionId={focusedPtySession}
-        onTerminalSessionApplied={() => setFocusedPtySession(null)}
-        workspaceExclusive={workspaceExclusive}
-        checkpoints={checkpointsQuery.data ?? []}
-        capabilities={descriptor?.capabilities}
-        onGenerateCommitMessage={generateCommitMessage}
-        onTabChange={changeDrawerTab}
-        onClose={toggleDrawer}
-        onCommand={runCommand}
-      />
-    ) : null;
+    drawerProjectId !== null &&
+    drawerProjectId !== NO_PROJECT_ID;
+  const drawerFilesRoot =
+    workspace?.worktree_path ||
+    knownProjects.find((project) => project.project_id === drawerProjectId)
+      ?.root_path ||
+    "";
+  const listFs = client.http.listFs;
+  const projectFileRead = client.http.getProjectFile;
+  const workspaceFileRead = client.http.getWorkspaceFile;
+  const drawerWorkspaceId =
+    workspace?.workspace_id && workspace.worktree_path
+      ? workspace.workspace_id
+      : "";
+  const drawerFiles = useMemo(() => {
+    if (!drawerTargetVisible || !drawerFilesRoot || !listFs) {
+      return undefined;
+    }
+    const root = drawerFilesRoot.replace(/\/+$/, "") || drawerFilesRoot;
+    const relativePath = (path: string) => {
+      if (path === root) {
+        return "";
+      }
+      return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
+    };
+    return {
+      root: drawerFilesRoot,
+      list: (path?: string) => listFs(path),
+      read: (path: string) => {
+        const target = relativePath(path);
+        if (drawerWorkspaceId && workspaceFileRead) {
+          return workspaceFileRead(drawerWorkspaceId, target);
+        }
+        if (projectFileRead && drawerProjectId) {
+          return projectFileRead(drawerProjectId, target);
+        }
+        return Promise.reject(new Error("file read is unavailable"));
+      },
+    };
+  }, [
+    drawerFilesRoot,
+    drawerProjectId,
+    drawerTargetVisible,
+    drawerWorkspaceId,
+    listFs,
+    projectFileRead,
+    workspaceFileRead,
+  ]);
+
+  const drawerBody = drawerTargetVisible ? (
+    <WorkbenchPanel
+      open
+      client={client}
+      projectId={drawerProjectId ?? undefined}
+      threadId={selectedThread?.thread_id}
+      workspace={workspace ?? undefined}
+      tab={drawerTab}
+      focusPath={focusedDiffPath}
+      terminalSessionId={focusedPtySession}
+      onTerminalSessionApplied={() => setFocusedPtySession(null)}
+      workspaceExclusive={workspaceExclusive}
+      checkpoints={checkpointsQuery.data ?? []}
+      capabilities={descriptor?.capabilities}
+      onGenerateCommitMessage={generateCommitMessage}
+      onTabChange={changeDrawerTab}
+      onClose={toggleDrawer}
+      onCommand={runCommand}
+      files={drawerFiles}
+    />
+  ) : null;
+
+  /** Opens one workbench surface through the stored drawer preference. */
+  const openSurface = (tab: string) => {
+    changeDrawerTab(tab);
+    client.store.setPreferences({ drawer: { open: true } });
+  };
+
+  // Palette entries derive from the same handlers the sidebar, header and
+  // drawers already use, so the palette adds no parallel source of truth.
+  const paletteItems = buildPaletteItems({
+    capabilities: descriptor?.capabilities,
+    projects: knownProjects.map((project) => ({
+      project_id: project.project_id,
+      name: project.name,
+    })),
+    threads: threads.map((thread) => ({
+      thread_id: thread.thread_id,
+      title: thread.title,
+    })),
+    hosts: managedHosts.map((row) => ({
+      hostId: row.hostId,
+      displayName: row.displayName,
+    })),
+    handlers: {
+      new_thread: () => void newThread("auto"),
+      add_project: () => void openNewProject(),
+      open_settings: openSettings,
+      open_approvals: () => setApprovalsOpen(true),
+      usage: () => setToolPage("usage"),
+      pull_requests: () => setToolPage("pull-requests"),
+      issues: () => setToolPage("issues"),
+      open_files: () => openSurface("files"),
+      open_diff: () => openSurface("diff"),
+      open_terminal: () => openSurface("terminal"),
+      open_quick_actions: () => openSurface("quick-actions"),
+      open_project: (projectId) => {
+        if (!projectId) {
+          return;
+        }
+        // Opening a project returns to the draft composer with that project as
+        // its target, so the next thread starts in the chosen project.
+        revealProject(projectId);
+        setAtHome(true);
+        setNewThreadProjectId(projectId);
+        setExplicitProjectId(projectId);
+      },
+      open_thread: (threadId) => {
+        const target = threads.find((thread) => thread.thread_id === threadId);
+        if (target) {
+          selectThread(target.thread_id, target.project_id);
+        }
+      },
+      switch_host: (hostId) => {
+        if (hostId) {
+          manager?.selectHost?.(hostId);
+        }
+      },
+    },
+  });
 
   return (
-    <div className="relative flex h-screen flex-col bg-background text-foreground">
+    <div
+      className="relative flex h-screen flex-col bg-background text-foreground"
+      data-titlebar={macTitlebar ? "macos" : undefined}
+    >
       {!sidebarVisible ? (
         <div className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1 py-2 text-muted-foreground shadow-lg">
           <button
@@ -3177,6 +3379,11 @@ export function App({ client, manager }: AppProps) {
           </Button>
         </div>
       </Dialog>
+      <CommandPalette
+        open={paletteOpen}
+        items={paletteItems}
+        onOpenChange={setPaletteOpen}
+      />
       <HostSettingsDialog
         // Device rows and their pending request belong to one host at a time.
         key={client.hostId}

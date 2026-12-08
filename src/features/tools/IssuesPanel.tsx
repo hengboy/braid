@@ -1,7 +1,16 @@
 import type { Project, ProjectIssues } from "@braid/protocol-ts";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ExternalLink } from "lucide-react";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import {
+  ALL_PROJECTS,
+  buildToolListSections,
+  isExternalUrl,
+  SORT_RECENT,
+  type SortOrder,
+  ToolListToolbar,
+} from "./toolListToolbar";
 
 /** The page shows at most this many issues per project. */
 const PROJECT_ISSUE_LIMIT = 50;
@@ -15,16 +24,6 @@ export type IssuesPanelProps = {
   onBack: () => void;
 };
 
-/** Only a web address becomes a navigable external link. */
-function isExternalUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 function projectIssueKey(hostId: string, projectId: string) {
   return [hostId, "project_issue", "list", projectId] as const;
 }
@@ -33,7 +32,8 @@ function projectIssueKey(hostId: string, projectId: string) {
  * Read-only open issues per project of the active host. Rows only navigate to
  * the forge; selecting or activating one never creates a Braid thread. One
  * project whose forge read fails stays marked unavailable without hiding the
- * others, and a manual refresh re-reads every project.
+ * others, and a manual refresh re-reads every project. Search, sort and the
+ * project filter only rearrange the already-loaded per-project results.
  */
 export function IssuesPanel({
   hostId,
@@ -42,6 +42,9 @@ export function IssuesPanel({
   onBack,
 }: IssuesPanelProps) {
   const queryClient = useQueryClient();
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<SortOrder>(SORT_RECENT);
+  const [projectFilter, setProjectFilter] = useState<string>(ALL_PROJECTS);
   const available = typeof http.getProjectIssues === "function";
   const results = useQueries({
     queries: projects.map((project) => ({
@@ -59,6 +62,16 @@ export function IssuesPanel({
       });
     }
   };
+
+  const { rendered, noMatches } = buildToolListSections({
+    projects,
+    results,
+    projectFilter,
+    search,
+    sort,
+    limit: PROJECT_ISSUE_LIMIT,
+    items: (data) => data.issues,
+  });
 
   return (
     <section
@@ -82,6 +95,18 @@ export function IssuesPanel({
         </Button>
       </div>
 
+      <ToolListToolbar
+        search={search}
+        onSearchChange={setSearch}
+        sort={sort}
+        onSortChange={setSort}
+        projectFilter={projectFilter}
+        onProjectFilterChange={setProjectFilter}
+        projects={projects}
+        searchLabel="Search issues"
+        sortLabel="Sort issues"
+      />
+
       {!available ? (
         <p className="mt-4 text-sm text-muted-foreground">
           Issues are unavailable on this host.
@@ -90,13 +115,13 @@ export function IssuesPanel({
         <p className="mt-4 text-sm text-muted-foreground">
           No projects to read.
         </p>
+      ) : noMatches ? (
+        <p className="mt-4 text-sm text-muted-foreground">
+          No matching issues.
+        </p>
       ) : (
         <div className="mt-4 flex flex-col gap-5">
-          {projects.map((project, index) => {
-            const result = results[index];
-            const data = result?.data;
-            const unavailable = result?.isError === true || data?.unavailable;
-            const rows = data?.issues.slice(0, PROJECT_ISSUE_LIMIT);
+          {rendered.map(({ project, result, data, unavailable, rows }) => {
             return (
               <section
                 key={project.project_id}
@@ -110,9 +135,9 @@ export function IssuesPanel({
                   <p className="text-sm text-muted-foreground">
                     Issues are unavailable for this project.
                   </p>
-                ) : !data ? (
+                ) : !data || result?.isPending ? (
                   <p className="text-sm text-muted-foreground">Loading…</p>
-                ) : rows && rows.length > 0 ? (
+                ) : rows.length > 0 ? (
                   <ul className="flex flex-col gap-2">
                     {rows.map((issue) => (
                       <li key={issue.number}>

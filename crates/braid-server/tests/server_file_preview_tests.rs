@@ -1,6 +1,6 @@
-//! Behavior coverage for the confined, read-only workspace file-preview HTTP route.
+//! Behavior coverage for the confined, read-only workspace and project file-preview HTTP routes.
 //!
-//! Traceability: REQ-007 / AC-010 (refusals) and REQ-007 / AC-011 (safe previews).
+//! Traceability: REQ-003 / AC-007, AC-008 and the workspace route's refusal and preview rules.
 //! Every case drives the public Axum router with a Bearer credential and a real temporary
 //! workspace; no product module is called directly.
 
@@ -67,8 +67,10 @@ struct Rig {
     state: Arc<ServerState>,
     storage: Storage,
     runtime: RuntimeHandle,
+    project_id: String,
     workspace_id: String,
     workspace_root: PathBuf,
+    project_root: PathBuf,
     data_dir: PathBuf,
 }
 
@@ -175,6 +177,7 @@ async fn new_rig() -> Rig {
         )
         .await
         .expect("project created");
+    let project_root = std::fs::canonicalize(&project.root_path).expect("canonical project root");
     let (_, workspace_id) =
         create_thread(&storage, &runtime, &project.project_id, "preview-thread").await;
     let workspace = storage
@@ -211,8 +214,10 @@ async fn new_rig() -> Rig {
         state,
         storage,
         runtime,
+        project_id: project.project_id,
         workspace_id,
         workspace_root,
+        project_root,
         data_dir: canonical_data,
     }
 }
@@ -252,6 +257,53 @@ async fn file_get_on(
             query_value(path)
         ),
         None => format!("/api/workspaces/{workspace_id}/file"),
+    };
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(&uri)
+        .body(Body::empty())
+        .expect("file request");
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {TOKEN}")).expect("bearer header"),
+    );
+    request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("file body")
+        .to_vec();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    FileResponse {
+        status,
+        headers,
+        bytes,
+        json,
+    }
+}
+
+async fn project_file_get(rig: &Rig, project_id: &str, path: Option<&str>) -> FileResponse {
+    project_file_get_on(&rig.state, project_id, path).await
+}
+
+async fn project_file_get_on(
+    state: &Arc<ServerState>,
+    project_id: &str,
+    path: Option<&str>,
+) -> FileResponse {
+    let uri = match path {
+        Some(path) => format!("/api/projects/{project_id}/file?path={}", query_value(path)),
+        None => format!("/api/projects/{project_id}/file"),
     };
     let mut request = Request::builder()
         .method("GET")
@@ -835,4 +887,235 @@ async fn file_route_previews_a_registered_worktree_under_data_dir() {
         &[DATA_DIR_SECRET],
     );
     rig.runtime.shutdown().await;
+}
+
+// REQ-003 / AC-007, AC-008: project-root previews use the same confinement and content rules.
+#[tokio::test]
+async fn project_file_route_serves_text_image_and_absolute_paths() {
+    let rig = new_rig().await;
+    let text = utf8_text();
+    let png = png_bytes();
+    write_file(&rig.project_root, "notes.txt", &text);
+    write_file(&rig.project_root, "image.png", &png);
+
+    let plain = project_file_get(&rig, &rig.project_id, Some("notes.txt")).await;
+    assert_eq!(
+        plain.status,
+        StatusCode::OK,
+        "text preview: {}",
+        String::from_utf8_lossy(&plain.bytes)
+    );
+    assert_eq!(
+        header(&plain.headers, "content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_protective(&plain.headers, "project text preview");
+    assert_eq!(plain.bytes, text, "text bytes must be exact and unmodified");
+
+    let absolute = project_file_get(
+        &rig,
+        &rig.project_id,
+        Some(
+            rig.project_root
+                .join("notes.txt")
+                .to_str()
+                .expect("utf8 path"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        absolute.status,
+        StatusCode::OK,
+        "absolute path inside project root: {}",
+        String::from_utf8_lossy(&absolute.bytes)
+    );
+    assert_eq!(absolute.bytes, text);
+
+    let image = project_file_get(&rig, &rig.project_id, Some("image.png")).await;
+    assert_eq!(
+        image.status,
+        StatusCode::OK,
+        "image preview: {}",
+        String::from_utf8_lossy(&image.bytes)
+    );
+    assert_eq!(header(&image.headers, "content-type"), Some("image/png"));
+    assert!(
+        !header(&image.headers, "content-disposition")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("attachment"),
+        "image preview must not force attachment"
+    );
+    assert_protective(&image.headers, "project image preview");
+    assert_eq!(image.bytes, png, "PNG bytes must be exact and unmodified");
+}
+
+#[tokio::test]
+async fn project_file_route_downgrades_active_and_invalid_utf8_and_enforces_ceiling() {
+    let rig = new_rig().await;
+    let active = [
+        (
+            "page.html",
+            b"<html><script>alert(1)</script></html>".as_slice(),
+        ),
+        (
+            "icon.svg",
+            b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".as_slice(),
+        ),
+        ("app.js", b"alert('active');".as_slice()),
+        ("data.xml", b"<?xml version='1.0'?><root/>".as_slice()),
+    ];
+    for (name, bytes) in active {
+        write_file(&rig.project_root, name, bytes);
+        let response = project_file_get(&rig, &rig.project_id, Some(name)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{name} attachment: {}",
+            String::from_utf8_lossy(&response.bytes)
+        );
+        assert_eq!(
+            header(&response.headers, "content-type"),
+            Some("application/octet-stream"),
+            "{name} must never be served as a renderable active type"
+        );
+        assert!(
+            header(&response.headers, "content-disposition")
+                .is_some_and(|value| value.to_ascii_lowercase().contains("attachment")),
+            "{name} must be offered as a download"
+        );
+        assert_protective(&response.headers, name);
+        assert_eq!(
+            response.bytes.as_slice(),
+            bytes,
+            "{name} bytes must be exact"
+        );
+    }
+
+    let binary = binary_bytes();
+    write_file(&rig.project_root, "blob.bin", &binary);
+    let binary_response = project_file_get(&rig, &rig.project_id, Some("blob.bin")).await;
+    assert_eq!(binary_response.status, StatusCode::OK);
+    assert_eq!(
+        header(&binary_response.headers, "content-type"),
+        Some("application/octet-stream"),
+        "invalid UTF-8 must not be served as text"
+    );
+    assert!(
+        header(&binary_response.headers, "content-disposition")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("attachment")),
+        "invalid UTF-8 must be an attachment"
+    );
+    assert_protective(&binary_response.headers, "binary attachment");
+    assert_eq!(binary_response.bytes, binary);
+
+    let exact = vec![b'B'; PREVIEW_CEILING];
+    write_file(&rig.project_root, "exact.bin", &exact);
+    let exact_response = project_file_get(&rig, &rig.project_id, Some("exact.bin")).await;
+    assert_eq!(
+        exact_response.status,
+        StatusCode::OK,
+        "exact 2 MiB file must be served: {}",
+        String::from_utf8_lossy(&exact_response.bytes)
+    );
+    assert_eq!(exact_response.bytes.len(), PREVIEW_CEILING);
+
+    let mut oversized = vec![b'A'; PREVIEW_CEILING + 1];
+    oversized[PREVIEW_CEILING + 1 - OVERSIZE_SENTINEL.len()..].copy_from_slice(OVERSIZE_SENTINEL);
+    write_file(&rig.project_root, "huge.bin", &oversized);
+    let too_large = project_file_get(&rig, &rig.project_id, Some("huge.bin")).await;
+    assert_eq!(
+        too_large.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "oversized file must be refused with 413: {}",
+        String::from_utf8_lossy(&too_large.bytes)
+    );
+    assert_eq!(
+        too_large.json["code"].as_str(),
+        Some("payload_too_large"),
+        "oversized file must return canonical code: {}",
+        too_large.json
+    );
+    assert!(
+        !contains(&too_large.bytes, OVERSIZE_SENTINEL),
+        "oversized refusal must not leak file bytes"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_file_route_refuses_escape_invalid_targets_and_bad_requests() {
+    use std::os::unix::fs::symlink;
+
+    let rig = new_rig().await;
+    let root = rig.project_root.clone();
+    let project = rig.project_id.clone();
+
+    let outside = rig._outer_dir.path().join("outside-secret.txt");
+    std::fs::write(&outside, TRAVERSAL_SECRET).expect("outside fixture");
+    write_file(&root, "inside.txt", b"inside\n");
+
+    let traversal = project_file_get(&rig, &project, Some("../outside-secret.txt")).await;
+    assert_eq!(traversal.status, StatusCode::FORBIDDEN);
+    assert_eq!(traversal.json["code"].as_str(), Some("forbidden"));
+    assert!(!contains(&traversal.bytes, TRAVERSAL_SECRET));
+
+    let foreign_file = outside.to_str().expect("utf8 outside");
+    let absolute_outside = project_file_get(&rig, &project, Some(foreign_file)).await;
+    assert_eq!(absolute_outside.status, StatusCode::FORBIDDEN);
+    assert_eq!(absolute_outside.json["code"].as_str(), Some("forbidden"));
+    assert!(!contains(&absolute_outside.bytes, TRAVERSAL_SECRET));
+    assert!(
+        !contains(&absolute_outside.bytes, b"outside-secret.txt"),
+        "forbidden response must not echo the foreign path/body sentinel"
+    );
+
+    let link_target = rig._outer_dir.path().join("symlink-secret.txt");
+    std::fs::write(&link_target, SYMLINK_SECRET).expect("symlink target fixture");
+    symlink(&link_target, root.join("escape.txt")).expect("symlink outside project root");
+    let symlink_response = project_file_get(&rig, &project, Some("escape.txt")).await;
+    assert_eq!(symlink_response.status, StatusCode::FORBIDDEN);
+    assert_eq!(symlink_response.json["code"].as_str(), Some("forbidden"));
+    assert!(!contains(&symlink_response.bytes, SYMLINK_SECRET));
+
+    std::fs::create_dir_all(root.join("a-directory")).expect("directory fixture");
+    let directory = project_file_get(&rig, &project, Some("a-directory")).await;
+    assert_eq!(directory.status, StatusCode::FORBIDDEN);
+    assert_eq!(directory.json["code"].as_str(), Some("forbidden"));
+
+    let root_itself =
+        project_file_get(&rig, &project, Some(root.to_str().expect("utf8 root"))).await;
+    assert_eq!(root_itself.status, StatusCode::FORBIDDEN);
+    assert_eq!(root_itself.json["code"].as_str(), Some("forbidden"));
+
+    let data_secret = rig.data_dir.join("secret.txt");
+    std::fs::write(&data_secret, DATA_DIR_SECRET).expect("data dir fixture");
+    let data_response =
+        project_file_get(&rig, &project, Some(data_secret.to_str().expect("utf8"))).await;
+    assert_eq!(data_response.status, StatusCode::FORBIDDEN);
+    assert_eq!(data_response.json["code"].as_str(), Some("forbidden"));
+    assert!(!contains(&data_response.bytes, DATA_DIR_SECRET));
+
+    let missing = project_file_get(&rig, &project, None).await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    assert_eq!(missing.json["code"].as_str(), Some("validation_failed"));
+
+    let unknown = project_file_get(&rig, "project-that-does-not-exist", Some("inside.txt")).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.json["code"].as_str(), Some("not_found"));
+
+    let removed_root = TempDir::new().expect("removed project root");
+    let removed_project = rig
+        .storage
+        .create_project(
+            "Removed Root",
+            removed_root.path().to_str().expect("utf8"),
+            "main",
+        )
+        .await
+        .expect("project created");
+    std::fs::remove_dir_all(removed_root.path()).expect("remove project root");
+    let removed = project_file_get(&rig, &removed_project.project_id, Some("missing.txt")).await;
+    assert_eq!(removed.status, StatusCode::NOT_FOUND);
+    assert_eq!(removed.json["code"].as_str(), Some("not_found"));
 }
