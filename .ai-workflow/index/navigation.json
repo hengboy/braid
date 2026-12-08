@@ -1830,7 +1830,7 @@
     {
       "id": "sidebar-tools",
       "name": "Usage, pull request and issue tool pages",
-      "aliases": ["sidebar-tools", "usage-panel", "pull-requests-panel", "issues-panel", "tool-pages", "forge-page", "usage-summary"],
+      "aliases": ["sidebar-tools", "usage-panel", "pull-requests-panel", "issues-panel", "tool-pages", "forge-page", "usage-summary", "tool-list-toolbar"],
       "module_root": "workbench-ui",
       "entries": ["src/features/tools/index.ts"],
       "symbols": [
@@ -1849,6 +1849,18 @@
         {
           "file": "src/features/tools/IssuesPanel.tsx",
           "name": "IssuesPanel",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/tools/toolListToolbar.tsx",
+          "name": "ToolListToolbar",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/tools/toolListToolbar.tsx",
+          "name": "buildToolListSections",
           "kind": "function",
           "visibility": "public"
         }
