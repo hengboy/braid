@@ -84,8 +84,12 @@ export type ThreadWorkspaceProps = {
   projects?: Project[];
   selectedProjectId?: string | null;
   onSelectProject?: (projectId: string) => void;
-  /** Selects the hidden "No Project" scratch space, ensuring it exists. */
-  onSelectNoProject?: () => void;
+  /**
+   * Ensures the hidden "No Project" scratch space exists. It may be async; a
+   * caller that starts a thread there awaits it first, and a resolved `false`
+   * means the space is not usable, so no thread should be created in it.
+   */
+  onSelectNoProject?: () => Promise<unknown> | void;
   /** Opens the project registration flow for the composer control. */
   onNewProject?: () => void;
   /**
@@ -444,10 +448,19 @@ export function ThreadWorkspace({
     const showDraftComposer = selectedProjectId !== null;
     const hasProjects = (projects ?? []).length > 0;
     // The hidden space must exist before a thread can bind it, and App owns
-    // that ensure; the start request follows it and queues behind the same
-    // creation when the selection has not settled yet.
-    const startInNoProject = () => {
-      onSelectNoProject?.();
+    // that ensure; the start request follows it because a `thread_create` that
+    // reaches the host first is rejected for a project row that does not exist
+    // yet. A failed ensure starts nothing, and App already surfaced its error.
+    const startInNoProject = async () => {
+      let ensured: unknown;
+      try {
+        ensured = await onSelectNoProject?.();
+      } catch {
+        return;
+      }
+      if (ensured === false) {
+        return;
+      }
       onStartThread?.("auto", NO_PROJECT_ID);
     };
     return (
@@ -522,7 +535,7 @@ export function ThreadWorkspace({
                 <Button
                   variant="secondary"
                   aria-label="No Project"
-                  onClick={startInNoProject}
+                  onClick={() => void startInNoProject()}
                 >
                   No Project
                 </Button>

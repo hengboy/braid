@@ -3,16 +3,17 @@ import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ExternalLink } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import {
+  ALL_PROJECTS,
+  buildToolListSections,
+  isExternalUrl,
+  SORT_RECENT,
+  type SortOrder,
+  ToolListToolbar,
+} from "./toolListToolbar";
 
 /** The page shows at most this many pull requests per project. */
 const PROJECT_PULL_REQUEST_LIMIT = 50;
-
-const ALL_PROJECTS = "all";
-const SORT_RECENT = "recent";
-const SORT_TITLE = "title";
-
-type SortOrder = typeof SORT_RECENT | typeof SORT_TITLE;
 
 export type PullRequestsPanelProps = {
   hostId: string;
@@ -25,23 +26,9 @@ export type PullRequestsPanelProps = {
   onBack: () => void;
 };
 
-/** Only a web address becomes a navigable external link. */
-function isExternalUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 function projectPullRequestKey(hostId: string, projectId: string) {
   return [hostId, "project_pull_request", "list", projectId] as const;
 }
-
-/** Shared toolbar control frame so the native pickers match the page. */
-const PICKER_CLASS =
-  "h-8 rounded-md border border-border bg-surface-raised px-2 text-xs text-foreground transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45";
 
 /**
  * Live open pull requests per project of the active host. One project whose
@@ -79,55 +66,15 @@ export function PullRequestsPanel({
     }
   };
 
-  const needle = search.trim().toLocaleLowerCase();
-  const visibleProjects =
-    projectFilter === ALL_PROJECTS
-      ? projects
-      : projects.filter((project) => project.project_id === projectFilter);
-
-  const sections = visibleProjects.map((project) => {
-    const index = projects.indexOf(project);
-    const result = results[index];
-    const data = result?.data;
-    const unavailable = result?.isError === true || data?.unavailable === true;
-    const loaded = data?.pull_requests.slice(0, PROJECT_PULL_REQUEST_LIMIT);
-    const matched = (loaded ?? []).filter((pullRequest) =>
-      needle === ""
-        ? true
-        : pullRequest.title.toLocaleLowerCase().includes(needle),
-    );
-    const rows =
-      sort === SORT_TITLE
-        ? [...matched].sort((left, right) =>
-            left.title
-              .toLocaleLowerCase()
-              .localeCompare(right.title.toLocaleLowerCase()),
-          )
-        : matched;
-    return { project, result, data, unavailable, rows };
+  const { rendered, noMatches } = buildToolListSections({
+    projects,
+    results,
+    projectFilter,
+    search,
+    sort,
+    limit: PROJECT_PULL_REQUEST_LIMIT,
+    items: (data) => data.pull_requests,
   });
-
-  const matchedTotal = sections.reduce(
-    (count, section) => count + section.rows.length,
-    0,
-  );
-  const loadedTotal = sections.reduce(
-    (count, section) => count + (section.data?.pull_requests.length ?? 0),
-    0,
-  );
-  const anyPending = sections.some(
-    (section) => !section.data && !section.unavailable,
-  );
-  const anyUnavailable = sections.some((section) => section.unavailable);
-  // Rows existed in the active scope but every one was filtered out, so the
-  // page reports one result instead of empty sections. A project that simply
-  // has no rows keeps its own empty sentence.
-  const noMatches =
-    loadedTotal > 0 && matchedTotal === 0 && !anyPending && !anyUnavailable;
-  const rendered = sections.filter(
-    (section) =>
-      section.unavailable || needle === "" || section.rows.length > 0,
-  );
 
   return (
     <section
@@ -151,39 +98,17 @@ export function PullRequestsPanel({
         </Button>
       </div>
 
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Input
-          type="search"
-          aria-label="Search pull requests"
-          placeholder="Search titles…"
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          autoComplete="off"
-          className="h-8 min-w-40 flex-1 text-xs"
-        />
-        <select
-          aria-label="Sort pull requests"
-          className={PICKER_CLASS}
-          value={sort}
-          onChange={(event) => setSort(event.target.value as SortOrder)}
-        >
-          <option value={SORT_RECENT}>Recent</option>
-          <option value={SORT_TITLE}>Title</option>
-        </select>
-        <select
-          aria-label="Filter projects"
-          className={PICKER_CLASS}
-          value={projectFilter}
-          onChange={(event) => setProjectFilter(event.target.value)}
-        >
-          <option value={ALL_PROJECTS}>All projects</option>
-          {projects.map((project) => (
-            <option key={project.project_id} value={project.project_id}>
-              {project.name}
-            </option>
-          ))}
-        </select>
-      </div>
+      <ToolListToolbar
+        search={search}
+        onSearchChange={setSearch}
+        sort={sort}
+        onSortChange={setSort}
+        projectFilter={projectFilter}
+        onProjectFilterChange={setProjectFilter}
+        projects={projects}
+        searchLabel="Search pull requests"
+        sortLabel="Sort pull requests"
+      />
 
       {!available ? (
         <p className="mt-4 text-sm text-muted-foreground">

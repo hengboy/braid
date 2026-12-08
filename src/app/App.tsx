@@ -1827,22 +1827,26 @@ export function App({ client, manager }: AppProps) {
 
   /**
    * Selects the hidden "No Project" scratch space, ensuring it exists on a host
-   * that has not created it yet. It never joins the visible project list.
+   * that has not created it yet. It never joins the visible project list. It
+   * resolves after the hidden space exists and answers `false` when the ensure
+   * failed, so a caller that starts a thread there waits for the row.
    */
-  const selectNoProject = async () => {
+  const selectNoProject = async (): Promise<boolean> => {
     try {
       const existing = await client.http.getNoProject?.();
       const hidden = existing ?? (await client.http.ensureNoProject?.());
       if (!hidden) {
         setCommandError("This host cannot open the No Project space.");
-        return;
+        return false;
       }
       queryClient.setQueryData(noProjectKey, hidden);
       setAtHome(false);
       setNewThreadProjectId(NO_PROJECT_ID);
       setExplicitProjectId(NO_PROJECT_ID);
+      return true;
     } catch (error) {
       setCommandError(describeError(error));
+      return false;
     }
   };
 
@@ -3005,7 +3009,7 @@ export function App({ client, manager }: AppProps) {
           setNewThreadProjectId(projectId);
           setExplicitProjectId(projectId);
         }}
-        onSelectNoProject={() => void selectNoProject()}
+        onSelectNoProject={selectNoProject}
         onNewProject={() => void openNewProject()}
         onStartThread={(mode, projectId) =>
           void newThreadInProject(mode, projectId)

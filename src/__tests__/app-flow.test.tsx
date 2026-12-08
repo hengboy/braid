@@ -10483,6 +10483,45 @@ describe("home and thread shell", () => {
     );
   });
 
+  it("AC-013: the No Project entry waits for the hidden space before starting a thread", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.getNoProject.mockResolvedValue(null);
+    let resolveEnsure: (project: Project) => void = () => undefined;
+    client.http.ensureNoProject.mockImplementation(
+      () =>
+        new Promise<Project>((resolve) => {
+          resolveEnsure = resolve;
+        }),
+    );
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await user.click(
+      await within(workspace).findByRole("button", { name: /no project/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
+    );
+    // The host rejects a create for a project row that does not exist yet, so
+    // nothing may be dispatched while the ensure is still in flight.
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+
+    await act(async () => {
+      resolveEnsure(noProjectProject());
+    });
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({ project_id: "no-project" }),
+      ]),
+    );
+  });
+
   it("AC-014: one compact header carries context, actions, status and running controls", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());

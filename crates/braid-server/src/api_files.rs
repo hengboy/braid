@@ -127,9 +127,11 @@ pub(crate) async fn preview_project(
         .await?
         .ok_or_else(|| ApiError::not_found("project not found"))?;
 
+    // The same canonical mapping as the workspace route: a missing root is
+    // `404` and a permission failure is `403`, so both previews answer alike.
     let root = tokio::fs::canonicalize(&project.root_path)
         .await
-        .map_err(|_| boundary.unavailable())?;
+        .map_err(|error| boundary.io_error(error))?;
     preview_in_root(&state, &root, boundary, requested).await
 }
 
