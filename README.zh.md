@@ -59,7 +59,7 @@ CLI，以及在具备发布基础设施时更新已签名的桌面应用。数�
 | F1 绑定 | `packages/protocol-ts` | 生成的 TypeScript 声明 |
 | F2 客户端运行时 | `packages/client-runtime` | 按宿主隔离的状态存储（含子代理投影）、多宿主连接池、JSON-RPC、HTTP 与 PTY 客户端、查询键 |
 | F3 平台边界 | `src/platform` | 环境边界：浏览器适配器、Tauri 适配器、端点契约 |
-| F4 工作台 | `src/` | React 应用、功能视图、会话详情、宿主切换器与审批收件箱、共享组件 |
+| F4 工作台 | `src/` | React 应用、功能视图、会话详情、撰写器宿主切换器、持久化的撰写器默认值、审批收件箱、共享组件 |
 
 `braid-protocol` 不声明任何 `braid-*` 依赖。`crates/*` 不得声明 `tauri`、`tauri-build` 或
 `tauri-plugin-*`，桌面外壳是唯一的 Tauri 使用方。`packages/client-runtime` 不得声明 `react`、
@@ -418,7 +418,10 @@ Vite 开发服务器，因此必须在调试版 `cargo run` 旁边同时运行 `
 钥匙串的密钥存储（`keyring-core`：Apple Keychain、Windows Credential Manager、Linux keyutils），
 拥有对等宿主注册表，并把聚合后的待决审批数量同步到托盘角标。关闭主窗口只会隐藏它而不会退出，因此内嵌
 宿主、运行中的轮次与活动终端继续工作；状态菜单中的 **Open Braid**、Dock 图标与应用重新打开都会显示、
-取消最小化并聚焦同一窗口。自动化测试使用内存 mock 存储，因此不会触发钥匙串授权弹窗。
+取消最小化并聚焦同一窗口。自动化测试使用内存 mock 存储，因此不会触发钥匙串授权弹窗。窗口授予
+`core:window:allow-start-dragging`，在 macOS 上侧边栏顶栏、工作区顶栏与折叠侧边栏条都是深层拖拽区，
+且侧边栏顶栏保留红绿灯内缩；浏览器标签页或非 macOS 外壳既不渲染拖拽区也不保留内缩，继续使用原生
+窗口边框。
 
 ```bash
 # 调试：两个终端都必需
@@ -452,6 +455,19 @@ cargo tauri build                                # 需要 Tauri CLI
 ## 侧边栏、工具页与更新
 
 侧边栏是主要的导航界面：一份按项目分组的会话列表，归档区固定在页脚上方。
+
+- **顶栏、宿主切换与启动。** 侧边栏顶栏只保留 Braid 主页标识、后退与前进、折叠侧边栏；宿主状态与
+  切换位于撰写器上下文栏的 `Switch host: <显示名>` 触发器，桌面模式下它打开向上锚定的宿主切换面板，
+  浏览器模式则以静态文本显示宿主名与就绪状态点，独立调用的撰写器仍保留旧的 Host 列表框。启动、点击
+  Braid 标识以及没有显式会话跳转的宿主切换都会落到 No Project 草稿，不会自动选中历史会话；显式点击
+  会话行仍会打开该会话。
+- **草稿撰写器。** Host、Project 与 Branch 显示在初始草稿与零轮次空会话中，并在任何有内容或运行中的
+  会话详情里隐藏；从零轮次会话切换 Project 会转到面向所选项目的草稿，同时不改变该会话自身的
+  `project_id`。`braid.preferences` 持久化由 `resolveComposerDefaults` 解析的、经过校验的
+  `composerDefaults` 组：已记录的 provider、模型或推理强度仅在宿主仍提供时保留，否则回退到第一个就绪
+  provider、其第一个模型与该模型的默认推理强度，权限模式也会被钳制到 provider 声明的范围内。新建
+  线程入口是项目行、命令面板与撰写器 Branch 菜单。模型选择器用品牌色渲染 Codex 与 Claude，OpenCode
+  与通用标识仍随主题着色，并为需要关注的智能体显示独立的危险圆点。
 
 - **按项目分组。** `src/features/thread/thread-sections.ts` 导出 `buildProjectGroups`，按宿主的项目
   显示顺序为每个可见项目返回一个 `ProjectGroup`，并附带全局的稍后提醒列表与归档列表。每个既未归档

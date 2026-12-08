@@ -18,7 +18,7 @@ wire 承载四种模式，每个 provider 只声明它真正能执行的子集�
 - OpenCode 发送一条按顺序评估、最后匹配的规则胜出的权限规则集：supervised 是一条 catch-all `ask`，auto-accept edits 是一条 catch-all `ask` 后接一条 `edit` allow，full access 是一条 allow-all 规则。它声明 supervised、auto-accept edits 与 full access，因此 `auto` 永远不会传到它。
 - ACP 与 `claude_sdk` bridge 只声明 supervised 与 full access。ACP 在 full access 下以自己的 `allow_once` 回答权限请求，其他模式一律走宿主审批路径；bridge 把同样两种模式带给 SDK 的 `canUseTool` 回调。
 - 任何未知、空或不受支持的取值都会在宿主与客户端两侧回落到 supervised，因此一个未声明任何模式的新云端或未来 provider 绝不会收到它可能当作升级处理的取值。`braid_core::trust` 中的 Quick Action 配置无论 `.braid/config.toml` 声明什么都保持收敛为 supervised，并且收敛会以 `TrustWarning` 报告而不是静默应用。
-- `src/features/thread/permissionModes.ts` 是唯一的 composer 模式表。`PERMISSION_MODE_OPTIONS` 固定展示顺序与文案，`supportedPermissionModes` 按该顺序过滤 provider 的声明，并在声明缺失、为空或完全无法识别时回落到 supervised 加 full access，`normalizePermissionMode` 对当前 provider 不支持的任何已存或请求模式返回 supervised。composer 会说明此次回落，只列出派生出的模式，并提交已经归一化的取值，因此切换 provider 不会把新模式从未声明过的取值转发出去。
+- `src/features/thread/permissionModes.ts` 是唯一的 composer 模式表。`PERMISSION_MODE_OPTIONS` 固定展示顺序与文案，`supportedPermissionModes` 按该顺序过滤 provider 的声明，并在声明缺失、为空或完全无法识别时回落到 supervised 加 full access，`normalizePermissionMode` 对当前 provider 不支持的任何已存或请求模式返回 supervised。composer 会说明此次回落，只列出派生出的模式，并提交已经归一化的取值，因此切换 provider 不会把新模式从未声明过的取值转发出去。新草稿通过 `src/features/thread/composerDefaults.ts` 解析其姿态，仅当 provider 仍提供时才保留存储的 provider、模型与原始推理强度，并把模式收敛到该 provider 的声明，因此最近一次显式选择与每次提交都为下一个草稿播种，而重新打开的历史线程保留其自身已保存的设置。
 
 ## Alternatives considered
 

@@ -1386,6 +1386,12 @@
           "name": "ProviderSettingsPanel",
           "kind": "function",
           "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/composerDefaults.ts",
+          "name": "resolveComposerDefaults",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -1459,6 +1465,7 @@
         "src/components/ui/tooltip.tsx",
         "src/features/thread/SubagentPanel.tsx",
         "src/features/thread/WorktreeSetupCard.tsx",
+        "src/features/thread/composerDefaults.ts",
         "src/features/thread/ThreadNow.tsx",
         "src/lib/code-highlight.ts",
         "src/lib/code-highlighter.worker.ts"
@@ -1482,7 +1489,7 @@
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders the surface-based workbench panel with Files, Diff, Terminal and Quick actions beside the virtualized timeline, the Mod+K command palette, the macOS overlay titlebar row, one project-grouped sidebar body with project headers in display order, No Project last while it owns listed threads, a global Snoozed section inside the scroll area, a fixed Archived footer section above the action row with 10/25 pagination, simplified rows without project or Archived labels, bounded navigation history, search and filter, row selection and drag, composer thread references, transient undo, the virtualized timeline, the categorised work log and tool inspectors, live work state, workspace-file and image previews, the queue bar, the multi-host switcher with remote-host administration, approval inbox with ordered question fields, questionnaire cards and the sticky question panel, subagent rows and child pane, worktree setup, compaction and model-switch dividers, the guarded fork action, settings dialog, remote directory browsing, pull-request badges and handoff cards, Usage, Pull requests and Issues tool pages, provider and desktop update surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context without Inbox, Folders or Working-shelf controls and without a sidebar preference group, inline agent brand marks, one merged model-and-thinking-effort composer trigger with no separate effort control, thread detail composers that omit the Host, Project and Branch context strip while the home draft keeps it, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration, fork and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders the surface-based workbench panel with Files, Diff, Terminal and Quick actions beside the virtualized timeline, the Mod+K command palette, the macOS overlay titlebar row with its deep drag regions, one project-grouped sidebar body with project headers in display order, No Project last while it owns listed threads, a global Snoozed section inside the scroll area, a fixed Archived footer section above the action row with 10/25 pagination, simplified rows without project or Archived labels, bounded navigation history, search and filter, row selection and drag, composer thread references, transient undo, the virtualized timeline, the categorised work log and tool inspectors, live work state, workspace-file and image previews, the queue bar, the composer-owned multi-host switcher with remote-host administration, approval inbox with ordered question fields, questionnaire cards and the sticky question panel, subagent rows and child pane, worktree setup, compaction and model-switch dividers, the guarded fork action, settings dialog, remote directory browsing, pull-request badges and handoff cards, Usage, Pull requests and Issues tool pages, provider and desktop update surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context without Inbox, Folders or Working-shelf controls and without a sidebar preference group, colored inline agent brand marks with a separate agent-health dot, persisted composer defaults resolved from the last used posture, one merged model-and-thinking-effort composer trigger with no separate effort control, context-bar composers that show Host, Project and Branch in the initial draft and a 0-turn empty thread while a populated or busy thread detail hides them, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration, fork and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
@@ -1563,6 +1570,7 @@
         "src/components/ui/tooltip.tsx",
         "src/features/thread/SubagentPanel.tsx",
         "src/features/thread/WorktreeSetupCard.tsx",
+        "src/features/thread/composerDefaults.ts",
         "src/features/thread/ThreadNow.tsx",
         "src/lib/code-highlight.ts",
         "src/lib/code-highlighter.worker.ts",
@@ -1777,7 +1785,6 @@
         "src/app/undo.ts",
         "src/features/projects/ProjectSidebar.tsx",
         "src/features/projects/SidebarFooter.tsx",
-        "src/features/projects/SidebarNewThreadMenu.tsx",
         "src/features/projects/SidebarProjectFilter.tsx",
         "src/features/thread/Composer.tsx",
         "src/features/thread/SnoozeDialog.tsx",
@@ -1786,6 +1793,7 @@
         "src/features/thread/ThreadListColumn.tsx",
         "src/features/thread/ThreadRow.tsx",
         "src/features/thread/ThreadSearchResults.tsx",
+        "src/features/thread/composerDefaults.ts",
         "src/features/thread/index.ts",
         "src/features/thread/thread-drag.ts",
         "src/features/thread/thread-sections.ts",
@@ -1811,7 +1819,6 @@
         "src/app/undo.ts",
         "src/features/projects/ProjectSidebar.tsx",
         "src/features/projects/SidebarFooter.tsx",
-        "src/features/projects/SidebarNewThreadMenu.tsx",
         "src/features/projects/SidebarProjectFilter.tsx",
         "src/features/thread/Composer.tsx",
         "src/features/thread/SnoozeDialog.tsx",
@@ -1820,6 +1827,7 @@
         "src/features/thread/ThreadListColumn.tsx",
         "src/features/thread/ThreadRow.tsx",
         "src/features/thread/ThreadSearchResults.tsx",
+        "src/features/thread/composerDefaults.ts",
         "src/features/thread/index.ts",
         "src/features/thread/thread-drag.ts",
         "src/features/thread/thread-sections.ts",
