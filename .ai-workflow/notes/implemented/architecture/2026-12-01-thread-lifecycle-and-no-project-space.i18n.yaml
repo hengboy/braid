@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-12-01-thread-lifecycle-and-no-project-space.md
-2026-12-01-thread-lifecycle-and-no-project-space.md: 6af7c338726cf5998bf40a23908ad7b422c30e35
-2026-12-01-thread-lifecycle-and-no-project-space.zh.md: 19b3901d6e85a38893b8e8a9519dfda2815f2bab
+2026-12-01-thread-lifecycle-and-no-project-space.md: aef2ae441afd76b4a15e6fad348ab1248e92a358
+2026-12-01-thread-lifecycle-and-no-project-space.zh.md: 40cebf3556e72c0aacd5e556ea2d569331cf3dda
