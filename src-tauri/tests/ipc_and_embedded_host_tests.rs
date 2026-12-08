@@ -2290,7 +2290,11 @@ fn desktop_capabilities_grant_updater_default_and_process_restart() {
     let permissions = capabilities["permissions"]
         .as_array()
         .expect("capabilities.permissions must be an array");
-    for permission in ["updater:default", "process:allow-restart"] {
+    for permission in [
+        "updater:default",
+        "process:allow-restart",
+        "core:window:allow-start-dragging",
+    ] {
         assert!(
             permissions
                 .iter()
