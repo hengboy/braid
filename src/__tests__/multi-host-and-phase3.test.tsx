@@ -24,6 +24,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { type ComponentType, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
@@ -847,6 +848,40 @@ function limitedDescriptor(): HostDescriptor {
   };
 }
 
+const PERMISSION_MODE_NAMES = [
+  "Supervised",
+  "Auto-accept edits",
+  "Auto",
+  "Full access",
+] as const;
+
+function permissionNamePattern(name: string): RegExp {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${escaped}(?:\\s|$)`, "i");
+}
+
+function permissionSegments(): HTMLElement[] {
+  return PERMISSION_MODE_NAMES.map((name) =>
+    screen.getByRole("button", { name: permissionNamePattern(name) }),
+  );
+}
+
+async function openPermissions(
+  user: ReturnType<typeof userEvent.setup>,
+): Promise<void> {
+  const trigger =
+    screen.queryByRole("button", { name: "Local Permissions" }) ??
+    screen.queryByRole("button", {
+      name: permissionNamePattern("Permissions"),
+    });
+  if (!trigger) {
+    throw new Error("composer Permissions trigger is missing");
+  }
+  if (trigger.getAttribute("aria-expanded") !== "true") {
+    await user.click(trigger);
+  }
+}
+
 describe("remote filesystem browsing and capability degradation", () => {
   it("remote_directory_browser_navigates_multi_root_and_selects", async () => {
     const { RemoteDirectoryBrowser } = await loadRemoteBrowser();
@@ -1004,7 +1039,8 @@ describe("remote filesystem browsing and capability degradation", () => {
     grouped.unmount();
   });
 
-  it("composer_degrades_unavailable_provider_capabilities", () => {
+  it("composer_degrades_unavailable_provider_capabilities", async () => {
+    const user = userEvent.setup();
     const thread: Thread = {
       thread_id: "thread-1",
       project_id: "proj-1",
@@ -1038,13 +1074,88 @@ describe("remote filesystem browsing and capability degradation", () => {
     ).not.toBeInTheDocument();
     expect(screen.getAllByText(/queue/i).length).toBeGreaterThan(0);
     expect(screen.queryByLabelText(/thinking effort/i)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /permissions/i }));
-    expect(
-      screen.queryByRole("menuitem", { name: /plan mode/i }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("menuitemcheckbox", { name: /plan mode/i }),
-    ).not.toBeInTheDocument();
+    await openPermissions(user);
+    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    expect(permissionSegments()).toHaveLength(4);
+    const auto = permissionSegments()[2];
+    expect(auto).toHaveAttribute("aria-disabled", "true");
+    expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
+  });
+
+  it("older_peer_permission_slots_are_focusable_disabled_and_submit_a_supported_mode", async () => {
+    const user = userEvent.setup();
+    const descriptor = limitedDescriptor();
+    const provider = descriptor.available_providers[0];
+    if (!provider) {
+      throw new Error("limited provider fixture missing");
+    }
+    provider.capabilities.permission_modes = [];
+    const thread: Thread = {
+      thread_id: "remote-thread",
+      project_id: "proj-1",
+      workspace_id: "ws-1",
+      title: "Older peer",
+      status: "idle",
+      provider: "limited",
+      provider_session_id: null,
+      model: "limited-model",
+      reasoning_effort: null,
+      permission_mode: "auto_accept_edits",
+      interaction_mode: "plan",
+      queue_held: false,
+      last_event_seq: 0,
+      updated_at: 1,
+    };
+    const onSubmit = vi.fn();
+    render(
+      <Composer
+        thread={thread}
+        descriptor={descriptor}
+        running={false}
+        followUpBehavior="steer"
+        onFollowUpChange={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: /permissions/i });
+    expect(trigger).toHaveTextContent("Supervised");
+    await openPermissions(user);
+    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    const segments = permissionSegments();
+    expect(segments).toHaveLength(4);
+    for (const index of [1, 2]) {
+      expect(segments[index]).toHaveAttribute("aria-disabled", "true");
+      segments[index].focus();
+      expect(document.activeElement).toBe(segments[index]);
+      expect(
+        screen.getAllByText(/does not support|not supported|unavailable/i)
+          .length,
+      ).toBeGreaterThan(0);
+      await user.hover(segments[index]);
+      expect(
+        screen.getAllByText(/does not support|not supported|unavailable/i)
+          .length,
+      ).toBeGreaterThan(0);
+      await user.click(segments[index]);
+      await user.keyboard("{Enter}");
+      await user.keyboard(" ");
+      expect(segments[0]).toHaveAttribute("aria-pressed", "true");
+    }
+    expect(segments[3]).not.toHaveAttribute("aria-disabled", "true");
+    expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
+
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "remote submit",
+    );
+    await user.click(screen.getByRole("button", { name: /^send$/i }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        permissionMode: "supervised",
+        interactionMode: "normal",
+      }),
+    );
   });
 });
 
@@ -3685,7 +3796,8 @@ describe("provider refresh across hosts", () => {
     expect(h.refreshCalls("host-b")).toBe(0);
   });
 
-  it("ac010_permission_modes_are_rederived_when_the_active_host_switches", async () => {
+  it("ac010_permission_slots_are_rederived_when_the_active_host_switches", async () => {
+    const user = userEvent.setup();
     const h = makeHarness();
     // Host A's provider advertises four modes; Host B's older provider only
     // advertises Supervised and Full access.
@@ -3697,31 +3809,24 @@ describe("provider refresh across hosts", () => {
 
     render(<RefreshSwitchingApp harness={h} />);
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Local Permissions" }),
-    );
-    expect(
-      within(
-        screen.getByRole("menu", { name: "Local Permissions" }),
-      ).getAllByRole("menuitemradio"),
-    ).toHaveLength(4);
+    await openPermissions(user);
+    expect(permissionSegments()).toHaveLength(4);
+    for (const segment of permissionSegments()) {
+      expect(segment).not.toHaveAttribute("aria-disabled", "true");
+    }
 
     act(() => {
       h.manager.selectHost?.("host-b");
     });
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Local Permissions" }),
-    );
-    const radios = within(
-      screen.getByRole("menu", { name: "Local Permissions" }),
-    ).getAllByRole("menuitemradio");
-    expect(
-      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
-    ).toEqual([
-      "Supervised Ask before every tool action.",
-      "Full access Skip all permission checks.",
-    ]);
+    await openPermissions(user);
+    const segments = permissionSegments();
+    expect(segments).toHaveLength(4);
+    expect(segments[1]).toHaveAttribute("aria-disabled", "true");
+    expect(segments[2]).toHaveAttribute("aria-disabled", "true");
+    expect(segments[3]).not.toHaveAttribute("aria-disabled", "true");
+    expect(segments[0]).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Permissions")).toBeInTheDocument();
   });
 });
 
