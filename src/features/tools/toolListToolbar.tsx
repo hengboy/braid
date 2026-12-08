@@ -112,7 +112,8 @@ export type ToolListSection<TData, TRow> = {
  * Derive the visible sections and the page-level empty result from the loaded
  * per-project reads. Rows keep the host order unless the Title sort is chosen,
  * and a section survives an active search only while it has matches or the
- * project read failed.
+ * project read failed. Search and the Title sort run over every loaded row, so
+ * a match beyond the render cap still counts; only the rendered rows are capped.
  */
 export function buildToolListSections<
   TData extends { unavailable: boolean },
@@ -142,30 +143,42 @@ export function buildToolListSections<
       ? projects
       : projects.filter((project) => project.project_id === projectFilter);
 
-  const sections: ToolListSection<TData, TRow>[] = visibleProjects.map(
-    (project) => {
-      const result = results[projects.indexOf(project)];
-      const data = result?.data;
-      const unavailable =
-        result?.isError === true || data?.unavailable === true;
-      const loaded = (data ? items(data) : []).slice(0, limit);
-      const matched = loaded.filter((row) =>
-        needle === "" ? true : row.title.toLocaleLowerCase().includes(needle),
-      );
-      const rows =
-        sort === SORT_TITLE
-          ? [...matched].sort((left, right) =>
-              left.title
-                .toLocaleLowerCase()
-                .localeCompare(right.title.toLocaleLowerCase()),
-            )
-          : matched;
-      return { project, result, data, unavailable, rows };
-    },
+  const built = visibleProjects.map((project) => {
+    const result = results[projects.indexOf(project)];
+    const data = result?.data;
+    const unavailable = result?.isError === true || data?.unavailable === true;
+    const loaded = data ? items(data) : [];
+    const matched = loaded.filter((row) =>
+      needle === "" ? true : row.title.toLocaleLowerCase().includes(needle),
+    );
+    const ordered =
+      sort === SORT_TITLE
+        ? [...matched].sort((left, right) =>
+            left.title
+              .toLocaleLowerCase()
+              .localeCompare(right.title.toLocaleLowerCase()),
+          )
+        : matched;
+    return {
+      section: {
+        project,
+        result,
+        data,
+        unavailable,
+        rows: ordered.slice(0, limit),
+      },
+      matchedCount: matched.length,
+    };
+  });
+  const sections: ToolListSection<TData, TRow>[] = built.map(
+    (entry) => entry.section,
   );
 
-  const matchedTotal = sections.reduce(
-    (count, section) => count + section.rows.length,
+  // Count every filtered row, not just the rendered window: `noMatches` means
+  // rows existed in the active scope but all were filtered out, so a match past
+  // the render cap must not report "no matches".
+  const matchedTotal = built.reduce(
+    (count, entry) => count + entry.matchedCount,
     0,
   );
   const loadedTotal = sections.reduce(

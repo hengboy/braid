@@ -976,6 +976,57 @@ describe("sidebar tool pages", () => {
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
 
+  it("finds a pull request match beyond the render cap and still caps rendered rows", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({ supports_pr_sync: true }),
+    );
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.getProjectPullRequests.mockImplementation(
+      async (projectId: string) => ({
+        project_id: projectId,
+        unavailable: false,
+        pull_requests: Array.from({ length: 60 }, (_, index) => ({
+          number: 100 + index,
+          title:
+            index === 50 ? "Beyond the cap zebra" : `Pull request ${index}`,
+          state: "open",
+          head_branch: `feature/${index}`,
+          base_branch: "main",
+          url: `https://github.com/acme/${projectId}/pull/${100 + index}`,
+        })),
+      }),
+    );
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Pull requests" }),
+    );
+    const page = await screen.findByRole("region", { name: "Pull requests" });
+    const alpha = await screen.findByRole("region", {
+      name: "Alpha pull requests",
+    });
+    expect(within(alpha).getAllByRole("article")).toHaveLength(50);
+
+    // The only match sits at index 50, past the per-project render cap.
+    await user.type(
+      within(page).getByRole("searchbox", { name: "Search pull requests" }),
+      "zebra",
+    );
+    expect(within(page).queryByText("No matching pull requests.")).toBeNull();
+    const filtered = screen.getByRole("region", {
+      name: "Alpha pull requests",
+    });
+    expect(
+      within(filtered).getByRole("link", { name: /Beyond the cap zebra/ }),
+    ).toBeInTheDocument();
+    const rows = within(filtered).getAllByRole("article");
+    expect(rows).toHaveLength(1);
+    expect(rows.length).toBeLessThanOrEqual(50);
+  });
+
   it("shows no-projects empty state for pull requests when there are no projects", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
