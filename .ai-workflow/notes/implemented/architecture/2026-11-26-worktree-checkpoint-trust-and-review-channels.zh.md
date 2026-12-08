@@ -19,7 +19,11 @@ Braid 的智能体在运维方注视下编辑真实工作树并运行仓库定�
 - `.braid/config.toml` 在 `braid_core::trust` 中按敌意输入解析：声明的权限一律收敛为 `supervised`，文档格式错误或值类型错误会得到零个 action 与 `parse_failed`，action 的 `cwd` 必须是相对路径、不含 `..` 与 NUL，且规范化后必须位于工作区根目录内；每次拒绝都变成 `TrustWarning` 而不是一次执行。信任以规范化项目根目录与 action id 为键，保存的是对命令文本、参数向量、相对 `cwd` 与顺序无关的环境变量键计算的 `canonical_sha256(action_id, commands)`，因此改动命令实际执行所需的任何内容都会让记录失效并报告 `hash_changed`。信任库位于 `~/.braid/trusted_actions.json`，权限 `0600`，由建议性文件锁保护并原子替换，每个键只保存一个摘要。审批是三选的——`allowed_once`、`trusted_always`、`denied`——连同不可变的 `canonical_commands_json` 与 `command_sha256` 持久化在 `proj_action_approvals` 中；执行已持久化的命令集之前，运行时会重新校验工作区仍为 `active` 且 `cwd` 仍然有效，并先启动终端会话再写入审批或信任行。
 - 审批与取消流量留在 `/ws/rpc`。终端输出拥有自己的 socket `/ws/pty/{session_id}`，以 16 毫秒或每帧 64 KiB 合并，背后是有界原始通道、256 帧订阅者队列与 64 KiB 重放环；已退出的会话保留该重放内容，直到被关闭、随工作区清除或因保留策略被淘汰，因此迟到的挂接仍能渲染尾部输出。交互式终端与 Quick Action 都在该终端中运行，而 provider turn 继续使用其原生 stdio 协议。diff 通过 HTTP 由 `/api/projects/{project_id}/diff` 分页提供，默认每页 20 个文件、最多 100 个；附件使用 `/api/threads/{thread_id}/attachments`、`/api/attachments` 与 `/api/attachments/{attachment_id}`，路由级请求体上限与流式逐字段校验都取自对外公布的上限（默认 10 MiB）。
 - 两个宿主都自行接通磁盘变更与终端清理。`braid-cli` 与 `src-tauri` 订阅 `WorkspaceWatcher`，通过 `Storage::list_thread_ids_by_workspace` 解析绑定到变更工作区的 thread，在每条绑定的 thread 流上发布瞬时的 `workspace_files_changed` 事件，并在关闭时先中止该桥接任务再停止它向其发布事件的运行时。Unix 终端会话记录子进程 pid，当 `pgid > 0 && pgid != self_pgid` 时向子进程自己的进程组发送 `SIGTERM`，在有界宽限期后再发送 `SIGKILL`，否则回落到单进程终止；关闭会话与宿主 shutdown 都执行同一套终止。`/api/workspaces/{workspace_id}/pty` 返回该工作区保留的全部会话，交互式与 Quick Action 一视同仁。
-- `src/features/thread/VirtualTimeline.tsx` 拥有 thread 工作区唯一的滚动容器并声明 `"use no memo"`，因此 React 编译器绝不会缓存 `@tanstack/react-virtual` 实例；它在测量完成前先渲染首个视口，并且只在读者本就位于底部时保持贴底。评审抽屉把 Diff、Terminal 与 Quick actions 放在同一工作区之上的同一个面板里，Quick Action 会把自己的会话交给 Terminal 标签页，终端则在 WebGL 渲染器不可用时回落到标准渲染器。
+- `src/features/thread/VirtualTimeline.tsx` 拥有 thread 工作区唯一的滚动容器并声明 `"use no memo"`，因此 React 编译器绝不会缓存 `@tanstack/react-virtual` 实例；它在测量完成前先渲染首个视口，并且只在读者本就位于底部时保持贴底。评审抽屉把 Diff、Terminal 与 Quick actions 放在同一工作区之上的同一个面板里，其紧凑的单行页头把各个表面与
+`D`/`T`/`Q`/`F` 快捷键放在展开/恢复宽度切换（`30%` ↔ `60%`）与关闭按钮旁边，Quick Action 会把自己的
+会话交给 Terminal 标签页，终端则在 WebGL 渲染器不可用时回落到标准渲染器。其 Files 表面新增刷新、
+带清除控件的 `Search files`、全部展开/折叠切换、`data-file-kind` 图标，以及在 `404` 或 `405` 宿主上
+回落到过滤已加载节点的防抖后端搜索。
 - 客户端运行时与工作台共享同一套投影契约。九个裸结果 DTO 的 RPC 方法——`queued_turn_edit`、`queued_turn_reorder`、`queued_turn_promote_to_steer`、`workspace_merge`、`workspace_clean`、`checkpoint_restore`、`checkpoint_undo_restore`、`quick_action_run` 与 `action_approval_respond`——都按直接 DTO 读取，绝不按 `{ data: ... }` 信封读取。`BraidStoreApi::addAttachment` 把已上传的附件写入宿主 store，`thread_updated` 与终端 turn 事件保持 thread 状态最新，checkpoint 创建会回填 `turn.checkpoint_id`，因此 thread、工作区、附件与 checkpoint 视图无需重新加载即可刷新。仅在由恰好一个 thread 拥有的活动隔离 worktree 上提供文件还原；共享 worktree、`main` 检出、非活动工作区与非 Git 项目只保留仅对话回滚。diff 高亮器是建立在 `shiki/core` 与 `createJavaScriptRegexEngine` 之上的 ES module worker，按需导入每种语言语法，且不携带 Oniguruma WASM。
 - 迁移 `0003_workspace_rollback_and_action_approvals.sql` 增加 `proj_projects.auto_worktree`、`proj_workspaces.base_branch`、`proj_turns.rolled_back_at`、`proj_turns.rolled_back_by_checkpoint_id`、`checkpoints.captured_max_turn_ordinal` 以及独立的 `proj_action_approvals` 表及其待决索引与摘要索引；每一列都可空或有默认值，因此旧构建仍能读取它已知的行。
 - 在桌面外壳中，活动的终端与活动的 turn 一样会拦截未确认的退出；已退出的会话保留其重放缓冲但释放该拦截，被允许的退出会先关闭终端管理器与宿主。
@@ -50,6 +54,8 @@ Braid 的智能体在运维方注视下编辑真实工作树并运行仓库定�
 - 信任是宿主全局且绑定路径的：把项目移动或克隆到另一个规范化路径会为每个 action 重新询问，而修改一条命令只会让该 action 失效。
 - 各类上限是运维方可见的配置（`max_pty_sessions` 16、diff 每页 20 最多 100、附件默认最多 10 MiB），超过任一项都会返回结构化的配额或校验错误，而不是静默截断。
 - 评审工作台只有一个滚动所有者与一项记忆化豁免，因此新增面板或列表必须加入该结构，而不是再添加第二个滚动容器。
+- 评审面板中的文件浏览保持有界：搜索只从已记录的根目录返回常规文件匹配，而没有该路由的宿主仍会过滤
+  已加载的节点，而不是让面板失败。
 - worktree 身份是 thread id 与分支名的函数，因此重新创建时要么命中已有检出，要么取得有界的数字后缀，而不会与同级目录冲突。
 - 还原是索引干净且有界的：运维方的暂存状态不受影响，受保护路径永远不会被列为可确认项，未捕获的跳过工作会留在磁盘上，除非目标树本身将其覆盖。
 - 终端生命周期归宿主所有：关闭会话或停止任一宿主都会回收 Unix 进程组，而保留下来的 Quick Action 会话可以从新的终端面板挂接。
