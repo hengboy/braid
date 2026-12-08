@@ -821,7 +821,7 @@ async function navigateRemoteDirectory(page, name) {
 
 /** Creates a project through the remote directory browser under an allowed root. */
 async function createProjectViaRemoteBrowser(page, home, rootPath) {
-  const dialog = await openNewProjectDialog(page);
+  const dialog = await openExistingProjectDialog(page);
   await dialog.getByRole("button", { name: "Browse" }).click();
   const browserSection = page.locator(
     'section[aria-label="Remote directories"]',
@@ -843,7 +843,7 @@ async function createProjectViaRemoteBrowser(page, home, rootPath) {
     await navigateRemoteDirectory(page, segment);
   }
   await page.getByRole("button", { name: "Select this folder" }).click();
-  const selected = await page.locator("#new-project-path").inputValue();
+  const selected = await page.locator("#add-project-path").inputValue();
   check(
     selected === realpathSync(rootPath),
     `Directory browser selected the wrong path: ${selected}`,
@@ -1273,16 +1273,21 @@ async function runPureBrowserProfile({
       .getByRole("option", { name: "New Project", exact: true })
       .click();
     const newProjectDialog = page.getByRole("dialog", {
-      name: /new project/i,
+      name: "Add project",
     });
     await newProjectDialog.waitFor({
       state: "visible",
       timeout: DEFAULT_TIMEOUT,
     });
     await newProjectDialog
+      .getByRole("option", { name: "Local folder", exact: true })
+      .click();
+    await newProjectDialog
       .getByLabel(/directory path/i)
       .fill(composerProjectPath);
-    await newProjectDialog.getByRole("button", { name: /create/i }).click();
+    await newProjectDialog
+      .getByRole("button", { name: "Create project", exact: true })
+      .click();
     await newProjectDialog.waitFor({
       state: "hidden",
       timeout: DEFAULT_TIMEOUT,
@@ -3844,8 +3849,8 @@ async function createProjectThroughUi(page, name, rootPath) {
     path.basename(rootPath) === name,
     `Project "${name}" must be registered from a directory with that name: ${rootPath}`,
   );
-  const dialog = await openNewProjectDialog(page);
-  await dialog.locator("#new-project-path").fill(rootPath);
+  const dialog = await openExistingProjectDialog(page);
+  await dialog.locator("#add-project-path").fill(rootPath);
   await dialog
     .getByRole("button", { name: "Create project", exact: true })
     .click();
@@ -3855,14 +3860,26 @@ async function createProjectThroughUi(page, name, rootPath) {
   await selectProject(page, name);
 }
 
-/** Opens the shared project registration dialog. */
+/** Opens the shared Add Project modal on its Sources view. */
 async function openNewProjectDialog(page) {
   // The add control stays visually hidden and non-interactive until its
   // PROJECTS header row is hovered or holds focus.
   await page.getByRole("button", { name: "PROJECTS", exact: true }).hover();
   await page.getByRole("button", { name: "Add project", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "New project" });
+  const dialog = page.getByRole("dialog", { name: "Add project" });
   await dialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  return dialog;
+}
+
+/** Opens the Add Project modal directly on the existing-folder registration view. */
+async function openExistingProjectDialog(page) {
+  const dialog = await openNewProjectDialog(page);
+  await dialog
+    .getByRole("option", { name: "Local folder", exact: true })
+    .click();
+  await dialog
+    .getByRole("heading", { name: "Add existing project", exact: true })
+    .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   return dialog;
 }
 

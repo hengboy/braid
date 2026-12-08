@@ -464,6 +464,8 @@ type FakeClient = {
     health: ReturnType<typeof vi.fn>;
     listProjects: ReturnType<typeof vi.fn>;
     createProject: ReturnType<typeof vi.fn>;
+    getProjectDefaults: ReturnType<typeof vi.fn>;
+    initProject: ReturnType<typeof vi.fn>;
     getNoProject: ReturnType<typeof vi.fn>;
     ensureNoProject: ReturnType<typeof vi.fn>;
     updateProject: ReturnType<typeof vi.fn>;
@@ -651,6 +653,17 @@ function createFakeClient(): FakeClient {
       })),
       listProjects: vi.fn(async () => [] as Project[]),
       createProject: vi.fn(async () => project()),
+      getProjectDefaults: vi.fn(async () => ({
+        default_projects_dir: "/Users/dev/BraidProjects",
+      })),
+      initProject: vi.fn(
+        async (request: { name: string; parent_dir?: string }) => ({
+          ...project(),
+          project_id: "proj-created",
+          name: request.name,
+          root_path: `${request.parent_dir ?? "/Users/dev/BraidProjects"}/${request.name}`,
+        }),
+      ),
       getNoProject: vi.fn(async () => null as Project | null),
       ensureNoProject: vi.fn(async () => noProjectProject()),
       updateProject: vi.fn(async (id: string, patch: AnyRecord) => ({
@@ -766,6 +779,79 @@ function renderApp(client: FakeClient) {
       <App client={client as unknown as AppClient} />
     </AppProviders>,
   );
+}
+
+/**
+ * Unified Add Project modal contract: one dialog named `Add project` whose
+ * `Sources` view offers `Search sources`, two source options and a keyboard
+ * footer. These helpers assert the public boundary only.
+ */
+const SOURCES_FOOTER = [
+  "↑ ↓ Navigate",
+  "Enter Select",
+  "Backspace Back",
+  "Esc Close",
+] as const;
+
+function expectSourcesModal(dialog: HTMLElement): HTMLElement {
+  expect(
+    within(dialog).getByRole("combobox", { name: "Search sources" }),
+  ).toHaveAttribute("placeholder", "Search...");
+  const sources = within(dialog).getByRole("listbox", { name: "Sources" });
+  expect(
+    within(sources).getByRole("option", { name: "New project" }),
+  ).toBeInTheDocument();
+  expect(
+    within(sources).getByRole("option", { name: "Local folder" }),
+  ).toBeInTheDocument();
+  for (const label of SOURCES_FOOTER) {
+    expect(dialog, label).toHaveTextContent(label);
+  }
+  return sources;
+}
+
+async function openSourcesModal(
+  user: ReturnType<typeof userEvent.setup>,
+  trigger: HTMLElement,
+): Promise<HTMLElement> {
+  await user.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Add project" });
+  expectSourcesModal(dialog);
+  return dialog;
+}
+
+async function chooseSource(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement,
+  name: "New project" | "Local folder",
+): Promise<void> {
+  const sources = within(dialog).getByRole("listbox", { name: "Sources" });
+  await user.click(within(sources).getByRole("option", { name }));
+}
+
+async function startNewProject(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement,
+): Promise<void> {
+  await chooseSource(user, dialog, "New project");
+  expect(
+    await within(dialog).findByRole("heading", { name: "New project" }),
+  ).toBeInTheDocument();
+}
+
+async function openExistingFolderView(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement,
+): Promise<void> {
+  await chooseSource(user, dialog, "Local folder");
+  expect(
+    await within(dialog).findByRole("heading", {
+      name: "Add existing project",
+    }),
+  ).toBeInTheDocument();
+  expect(
+    within(dialog).getByRole("textbox", { name: "Directory path" }),
+  ).toBeInTheDocument();
 }
 
 /**
@@ -1670,7 +1756,7 @@ describe("Braid workbench app flow", () => {
     expect(within(sidebar).getByText("Existing")).toBeInTheDocument();
   });
 
-  it("Add project opens the registration dialog instead of an inline form", async () => {
+  it("Add project opens the keyboard-driven Sources modal instead of an inline form", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1687,17 +1773,12 @@ describe("Braid workbench app flow", () => {
     expect(document.getElementById("add-project-form")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
 
-    await user.click(addButton);
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("New project")).toBeInTheDocument();
+    const dialog = await openSourcesModal(user, addButton);
     expect(
-      within(dialog).getByLabelText(/directory path/i),
-    ).toBeInTheDocument();
+      within(dialog).queryByLabelText("Project name"),
+    ).not.toBeInTheDocument();
     expect(
-      within(dialog).getByRole("button", { name: "Create project" }),
-    ).toBeInTheDocument();
-    expect(
-      within(sidebar).queryByLabelText("Project name"),
+      within(dialog).queryByLabelText(/directory path/i),
     ).not.toBeInTheDocument();
     expect(document.getElementById("add-project-form")).toBeNull();
   });
@@ -1970,10 +2051,10 @@ describe("Braid workbench app flow", () => {
     const addButton = await screen.findByRole("button", {
       name: "Add project",
     });
-    await user.click(addButton);
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await openSourcesModal(user, addButton);
+    await openExistingFolderView(user, dialog);
     await user.type(
-      within(dialog).getByLabelText(/directory path/i),
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
       "/work/braid",
     );
     await user.click(
@@ -1984,6 +2065,9 @@ describe("Braid workbench app flow", () => {
       expect(client.http.createProject).toHaveBeenCalledWith(
         expect.objectContaining({ name: "braid", root_path: "/work/braid" }),
       ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
     );
     expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
 
@@ -5535,6 +5619,12 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     await user.click(
       await screen.findByRole("button", { name: /add project/i }),
     );
+    const addDialog = await screen.findByRole("dialog", {
+      name: "Add project",
+    });
+    await user.click(
+      within(addDialog).getByRole("option", { name: "Local folder" }),
+    );
     await user.click(await screen.findByRole("button", { name: "Browse" }));
     const browser = await screen.findByRole("region", {
       name: /remote directories/i,
@@ -5570,16 +5660,22 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     client.http.createProject.mockRejectedValueOnce(new Error(backendError));
     renderApp(client);
 
-    await user.click(
+    const dialog = await openSourcesModal(
+      user,
       await screen.findByRole("button", { name: /add project/i }),
     );
-    const dialog = await screen.findByRole("dialog");
-    await user.type(within(dialog).getByLabelText(/directory path/i), "/nope");
+    await openExistingFolderView(user, dialog);
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
+      "/nope",
+    );
     await user.click(
       within(dialog).getByRole("button", { name: "Create project" }),
     );
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(backendError);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      backendError,
+    );
   });
 
   it("ac015_same_host_thread_switch_resets_title_and_stop_but_keeps_sidebar_inputs", async () => {
@@ -5604,33 +5700,36 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Rename thread" }));
     expect(screen.getByLabelText("Thread title")).toHaveValue("Alpha");
-    await user.click(
+    const draftDialog = await openSourcesModal(
+      user,
       await screen.findByRole("button", { name: /add project/i }),
     );
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.change(within(dialog).getByLabelText(/directory path/i), {
-      target: { value: "/kept/path" },
-    });
-    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await openExistingFolderView(user, draftDialog);
+    fireEvent.change(
+      within(draftDialog).getByRole("textbox", { name: "Directory path" }),
+      {
+        target: { value: "/kept/path" },
+      },
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
 
     await user.click(screen.getByRole("button", { name: "Beta" }));
     expect(screen.queryByLabelText("Thread title")).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
     ).not.toBeInTheDocument();
-    await user.click(
+    const reopenedDialog = await openSourcesModal(
+      user,
       await screen.findByRole("button", { name: /add project/i }),
     );
+    await openExistingFolderView(user, reopenedDialog);
     expect(
-      within(await screen.findByRole("dialog")).getByLabelText(
-        /directory path/i,
-      ),
+      within(reopenedDialog).getByRole("textbox", { name: "Directory path" }),
     ).toHaveValue("/kept/path");
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "Cancel",
-      }),
-    );
+    await user.keyboard("{Escape}");
 
     await user.click(screen.getByRole("button", { name: "Alpha" }));
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
@@ -5675,11 +5774,17 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
       }),
     );
     const projectDialog = await screen.findByRole("dialog", {
-      name: "New project",
+      name: "Add project",
     });
-    fireEvent.change(within(projectDialog).getByLabelText(/directory path/i), {
-      target: { value: "/draft/path" },
-    });
+    fireEvent.click(
+      within(projectDialog).getByRole("option", { name: "Local folder" }),
+    );
+    fireEvent.change(
+      within(projectDialog).getByRole("textbox", { name: "Directory path" }),
+      {
+        target: { value: "/draft/path" },
+      },
+    );
     fireEvent.click(
       within(projectDialog).getByRole("button", { name: "Browse" }),
     );
@@ -5715,12 +5820,15 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
       }),
     ).toBeInTheDocument();
     const reopened = screen.getByRole("dialog", {
-      name: "New project",
+      name: "Add project",
       hidden: true,
     });
-    expect(within(reopened).getByLabelText(/directory path/i)).toHaveValue(
-      "/draft/path",
-    );
+    expect(
+      within(reopened).getByRole("textbox", {
+        name: "Directory path",
+        hidden: true,
+      }),
+    ).toHaveValue("/draft/path");
   });
 
   it("ac015_host_switch_resets_title_and_stop_but_keeps_app_mounted", async () => {
@@ -5941,10 +6049,6 @@ describe("composer project registration and No Project context", () => {
       root_path: "/work/newproj",
     });
     const mounted = renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await useFolderView(user, sidebar);
 
     await user.click(screen.getByRole("button", { name: "Braid home" }));
     const listbox = await composerProjectOptions(user);
@@ -5952,10 +6056,13 @@ describe("composer project registration and No Project context", () => {
       within(listbox).getByRole("option", { name: /^New Project$/i }),
     );
     const dialog = await screen.findByRole("dialog", {
-      name: /new project/i,
+      name: "Add project",
     });
+    await user.click(
+      within(dialog).getByRole("option", { name: "Local folder" }),
+    );
     await user.type(
-      within(dialog).getByLabelText(/Directory path/i),
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
       "/work/newproj",
     );
     await user.click(within(dialog).getByRole("button", { name: /create/i }));
@@ -5966,29 +6073,39 @@ describe("composer project registration and No Project context", () => {
         root_path: "/work/newproj",
       }),
     );
+    await waitFor(() =>
+      expect(client.store.getState().hosts[client.hostId]?.projects).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            project_id: "proj-new",
+            name: "newproj",
+            root_path: "/work/newproj",
+          }),
+        ]),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
     await waitFor(() => expect(projectTriggerText()).toContain("newproj"));
-    expect(
-      await within(sidebar).findByRole("button", { name: /^newproj\b/i }),
-    ).toBeInTheDocument();
     mounted.unmount();
 
     const rejected = fixtureClient();
     rejected.http.createProject.mockRejectedValue(new Error("403 Forbidden"));
     renderApp(rejected);
-    const rejectedSidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await useFolderView(user, rejectedSidebar);
     await user.click(screen.getByRole("button", { name: "Braid home" }));
     const rejectedListbox = await composerProjectOptions(user);
     await user.click(
       within(rejectedListbox).getByRole("option", { name: /^New Project$/i }),
     );
     const rejectedDialog = await screen.findByRole("dialog", {
-      name: /new project/i,
+      name: "Add project",
     });
+    await user.click(
+      within(rejectedDialog).getByRole("option", { name: "Local folder" }),
+    );
     await user.type(
-      within(rejectedDialog).getByLabelText(/Directory path/i),
+      within(rejectedDialog).getByRole("textbox", { name: "Directory path" }),
       "/work/rejected",
     );
     await user.click(
@@ -5997,9 +6114,15 @@ describe("composer project registration and No Project context", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/403 Forbidden/i);
-    expect(
-      within(rejectedSidebar).queryByRole("button", { name: /^rejected\b/i }),
-    ).not.toBeInTheDocument();
+    // A rejection never adopts the project: the store keeps only the seeded
+    // project, so neither the registered row nor the selection changes.
+    await waitFor(() =>
+      expect(
+        rejected.store.getState().hosts[rejected.hostId]?.projects,
+      ).toEqual([
+        expect.objectContaining({ project_id: "proj-1", name: "braid" }),
+      ]),
+    );
   });
 
   it("uses the native picker on a local desktop host and cancels without creating a project", async () => {
@@ -6017,14 +6140,14 @@ describe("composer project registration and No Project context", () => {
     });
 
     const mounted = renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await useFolderView(user, sidebar);
     await user.click(screen.getByRole("button", { name: "Braid home" }));
     const listbox = await composerProjectOptions(user);
     await user.click(
       within(listbox).getByRole("option", { name: /^New Project$/i }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    await user.click(
+      within(dialog).getByRole("option", { name: "Local folder" }),
     );
 
     await waitFor(() =>
@@ -6034,27 +6157,55 @@ describe("composer project registration and No Project context", () => {
       }),
     );
     expect(platformHarness.pickDirectory).toHaveBeenCalledTimes(1);
-    expect(projectTriggerText()).toContain("composer-native-project");
-    expect(
-      await within(sidebar).findByRole("button", {
-        name: /^composer-native-project\b/i,
-      }),
-    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(client.store.getState().hosts[client.hostId]?.projects).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            project_id: "proj-native",
+            name: "composer-native-project",
+            root_path: "/tmp/composer-native-project",
+          }),
+        ]),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(projectTriggerText()).toContain("composer-native-project"),
+    );
     mounted.unmount();
 
     const cancelled = fixtureClient();
     platformHarness.pickDirectory.mockResolvedValueOnce(null);
     renderApp(cancelled);
+    await waitFor(() =>
+      expect(
+        cancelled.store.getState().hosts[cancelled.hostId]?.projects,
+      ).toEqual([
+        expect.objectContaining({ project_id: "proj-1", name: "braid" }),
+      ]),
+    );
     await user.click(await screen.findByRole("button", { name: "Braid home" }));
     const cancelledListbox = await composerProjectOptions(user);
     await user.click(
       within(cancelledListbox).getByRole("option", { name: /^New Project$/i }),
     );
+    const cancelledDialog = await screen.findByRole("dialog", {
+      name: "Add project",
+    });
+    await user.click(
+      within(cancelledDialog).getByRole("option", { name: "Local folder" }),
+    );
     await waitFor(() =>
       expect(platformHarness.pickDirectory).toHaveBeenCalledTimes(2),
     );
     expect(cancelled.http.createProject).not.toHaveBeenCalled();
-    expect(projectTriggerText()).not.toContain("composer-native-project");
+    expect(
+      cancelled.store.getState().hosts[cancelled.hostId]?.projects,
+    ).toEqual([
+      expect.objectContaining({ project_id: "proj-1", name: "braid" }),
+    ]);
   });
 });
 
@@ -10878,4 +11029,317 @@ describe("WorkbenchPanel width and file-search wiring", () => {
       ),
     );
   });
+});
+
+describe("Step 4 unified Add Project modal entries and Sources navigation", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  function projectClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    return client;
+  }
+
+  function sidebarAdd(): Promise<HTMLElement> {
+    return screen
+      .findByRole("complementary", { name: /projects/i })
+      .then((navigation) =>
+        within(navigation).findByRole("button", { name: "Add project" }),
+      );
+  }
+
+  it("home empty-state Add project opens the Sources modal", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([]);
+    client.http.listThreads.mockResolvedValue([]);
+    renderApp(client);
+
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const dialog = await openSourcesModal(
+      user,
+      await within(workspace).findByRole("button", { name: "Add project" }),
+    );
+    expect(
+      within(dialog).queryByRole("textbox", { name: "Directory path" }),
+    ).toBeNull();
+  });
+
+  it("composer project dropdown New Project opens the same Sources modal", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    renderApp(client);
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    const trigger = await screen.findByRole("button", { name: /^project$/i });
+    await user.click(trigger);
+    const listbox = await screen.findByRole("listbox");
+    await user.click(
+      within(listbox).getByRole("option", { name: /^New Project$/i }),
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    expectSourcesModal(dialog);
+  });
+
+  it("Sources filters, arrow-highlights, Enter activates and Escape closes", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    renderApp(client);
+    const dialog = await openSourcesModal(user, await sidebarAdd());
+    const search = within(dialog).getByRole("combobox", {
+      name: "Search sources",
+    });
+
+    await user.type(search, "Local");
+    expect(
+      within(dialog).getByRole("option", { name: "Local folder" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("option", { name: "New project" }),
+    ).toBeNull();
+
+    await user.clear(search);
+    expectSourcesModal(dialog);
+    const local = within(dialog).getByRole("option", { name: "Local folder" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    await waitFor(() => expect(local).toHaveAttribute("aria-selected", "true"));
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("option", { name: "New project" }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+    await user.keyboard("{Enter}");
+    expect(
+      await within(dialog).findByRole("heading", { name: "New project" }),
+    ).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
+    expect(
+      await openSourcesModal(user, await sidebarAdd()),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Step 4 New project view states and submission", () => {
+  const DEFAULT_PARENT = "/Users/dev/BraidProjects";
+
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  function projectClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    return client;
+  }
+
+  async function openCreateView(
+    user: ReturnType<typeof userEvent.setup>,
+    client: FakeClient,
+  ): Promise<HTMLElement> {
+    renderApp(client);
+    const navigation = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const dialog = await openSourcesModal(
+      user,
+      within(navigation).getByRole("button", { name: "Add project" }),
+    );
+    await startNewProject(user, dialog);
+    return dialog;
+  }
+
+  it("probes defaults once and shows live preview,parent override and both back paths", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    const dialog = await openCreateView(user, client);
+
+    await waitFor(() =>
+      expect(client.http.getProjectDefaults).toHaveBeenCalledTimes(1),
+    );
+    expect(dialog).toHaveTextContent(`Goes in ${DEFAULT_PARENT}`);
+    const create = within(dialog).getByRole("button", { name: "Create" });
+    expect(create).toBeDisabled();
+
+    const nameInput = within(dialog).getByRole("textbox", {
+      name: "Project name",
+    });
+    await user.type(nameInput, "t3-ui-demo");
+    expect(
+      within(dialog).getByRole("heading", { name: "t3-ui-demo" }),
+    ).toBeInTheDocument();
+    expect(dialog).toHaveTextContent(`Creates ${DEFAULT_PARENT}/t3-ui-demo`);
+    expect(create).toBeEnabled();
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "Change parent directory" }),
+    );
+    const parentInput = within(dialog).getByRole("textbox", {
+      name: "Parent directory",
+    });
+    await user.clear(parentInput);
+    await user.type(parentInput, "/Users/dev/Work");
+    expect(dialog).toHaveTextContent("Creates /Users/dev/Work/t3-ui-demo");
+
+    await user.clear(nameInput);
+    await user.type(nameInput, "{Backspace}");
+    expectSourcesModal(dialog);
+
+    await chooseSource(user, dialog, "New project");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Back to sources" }),
+    );
+    expectSourcesModal(dialog);
+  });
+
+  it("null default prompts for a parent and keeps Create disabled until parent and name are set", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    client.http.getProjectDefaults.mockResolvedValue({
+      default_projects_dir: null,
+    });
+    const dialog = await openCreateView(user, client);
+    const create = within(dialog).getByRole("button", { name: "Create" });
+
+    expect(dialog).toHaveTextContent(/choose a parent directory/i);
+    expect(create).toBeDisabled();
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Project name" }),
+      "t3-ui-demo",
+    );
+    expect(create).toBeDisabled();
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "Change parent directory" }),
+    );
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Parent directory" }),
+      "/Users/dev/Work",
+    );
+    expect(dialog).toHaveTextContent("Creates /Users/dev/Work/t3-ui-demo");
+    expect(create).toBeEnabled();
+  });
+
+  it.each([404, 405])(
+    "defaults status %i keeps Create disabled while Add existing project stays usable",
+    async (status) => {
+      const user = userEvent.setup();
+      const client = projectClient();
+      client.http.getProjectDefaults.mockRejectedValue(
+        new Error(`${status} projects defaults unavailable`),
+      );
+      const dialog = await openCreateView(user, client);
+
+      expect(await within(dialog).findByRole("status")).toHaveTextContent(
+        /unsupported|not supported/i,
+      );
+      const create = within(dialog).getByRole("button", { name: "Create" });
+      await user.type(
+        within(dialog).getByRole("textbox", { name: "Project name" }),
+        "t3-ui-demo",
+      );
+      expect(create).toBeDisabled();
+
+      const options = within(dialog).getByRole("group", { name: "Options" });
+      await user.click(
+        within(options).getByRole("button", { name: "Add existing project" }),
+      );
+      expect(
+        await within(dialog).findByRole("heading", {
+          name: "Add existing project",
+        }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it("Create calls initProject with name and effective parent, closes and selects the project", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    const dialog = await openCreateView(user, client);
+    await waitFor(() =>
+      expect(client.http.getProjectDefaults).toHaveBeenCalledTimes(1),
+    );
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Project name" }),
+      "t3-ui-demo",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+
+    await waitFor(() =>
+      expect(client.http.initProject).toHaveBeenCalledWith({
+        name: "t3-ui-demo",
+        parent_dir: DEFAULT_PARENT,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      await within(sidebar).findByRole("button", { name: "t3-ui-demo" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^project$/i }),
+    ).toHaveTextContent("t3-ui-demo");
+  });
+
+  it("Enter submits the same initProject payload", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    const dialog = await openCreateView(user, client);
+    const nameInput = within(dialog).getByRole("textbox", {
+      name: "Project name",
+    });
+    await user.type(nameInput, "t3-ui-demo{Enter}");
+
+    await waitFor(() =>
+      expect(client.http.initProject).toHaveBeenCalledWith({
+        name: "t3-ui-demo",
+        parent_dir: DEFAULT_PARENT,
+      }),
+    );
+  });
+
+  it.each([400, 403, 409, 404, 405, 500])(
+    "initProject status %i keeps the modal open, shows the message verbatim and preserves store state",
+    async (status) => {
+      const user = userEvent.setup();
+      const client = projectClient();
+      const message = `${status}: backend rejected the new project`;
+      client.http.initProject.mockRejectedValueOnce(new Error(message));
+      const dialog = await openCreateView(user, client);
+      await user.type(
+        within(dialog).getByRole("textbox", { name: "Project name" }),
+        "t3-ui-demo",
+      );
+      await user.click(within(dialog).getByRole("button", { name: "Create" }));
+
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+        message,
+      );
+      expect(screen.getByRole("dialog", { name: "Add project" })).toBe(dialog);
+      // A rejection never adopts the project: the store keeps only the seeded
+      // project, so neither the registered row nor the selection changes.
+      await waitFor(() =>
+        expect(client.store.getState().hosts[client.hostId]?.projects).toEqual([
+          expect.objectContaining({ project_id: "proj-1", name: "braid" }),
+        ]),
+      );
+    },
+  );
 });

@@ -57,6 +57,7 @@ async function loadHosts(): Promise<HostsModule> {
 
 const platformHarness = vi.hoisted(() => ({
   mode: "tauri" as "tauri" | "web",
+  pickDirectory: vi.fn(async (): Promise<string | null> => null),
   updateTrayBadge: vi.fn(),
   updateTrayMenu: vi.fn(async () => undefined),
   revealInFileManager: vi.fn(async () => undefined),
@@ -79,7 +80,7 @@ vi.mock("../platform", () => ({
       base_url: "http://127.0.0.1:1",
       ws_url: "ws://127.0.0.1:1",
     })),
-    pickDirectory: vi.fn(async () => null),
+    pickDirectory: platformHarness.pickDirectory,
     openInExternalEditor: vi.fn(async () => undefined),
     revealInFileManager: platformHarness.revealInFileManager,
     windowControl: vi.fn(async () => undefined),
@@ -188,11 +189,29 @@ function createFakeClient() {
     },
     http: {
       health: vi.fn(async () => health),
+      listFs: vi.fn(
+        async (_path?: string): Promise<FsListResponse> => ({
+          current_path: "",
+          roots: [],
+          entries: [],
+        }),
+      ),
       listProjects: vi.fn(async () => [] as Project[]),
       createProject: vi.fn(async () => ({
         project_id: "proj-1",
         name: "braid",
         root_path: "/work/braid",
+        default_branch: "main",
+        created_at: 1,
+        updated_at: 1,
+      })),
+      getProjectDefaults: vi.fn(async () => ({
+        default_projects_dir: "/Users/dev/BraidProjects",
+      })),
+      initProject: vi.fn(async (request: { name: string }) => ({
+        project_id: "proj-created",
+        name: request.name,
+        root_path: `/Users/dev/BraidProjects/${request.name}`,
         default_branch: "main",
         created_at: 1,
         updated_at: 1,
@@ -4050,5 +4069,199 @@ describe("provider update host isolation", () => {
     });
     await waitFor(() => expect(updateCalls(remote)).toBe(1));
     expect(updateCalls(local)).toBe(1);
+  });
+});
+
+describe("Step 4 local-folder flow across hosts", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.pickDirectory.mockReset();
+    platformHarness.pickDirectory.mockResolvedValue(null);
+  });
+
+  function modalClient(
+    descriptor: HostDescriptor,
+    listFs?: (path?: string) => Promise<FsListResponse>,
+  ) {
+    const client = createFakeClient();
+    client.store.setHostDescriptor("local-host", descriptor);
+    client.http.listProjects.mockResolvedValue([]);
+    client.http.listThreads.mockResolvedValue([]);
+    if (listFs) {
+      client.http.listFs = vi.fn(listFs);
+    }
+    const manager = {
+      hosts: () => [],
+      totalPendingApprovals: () => 0,
+      onUpdate: () => () => undefined,
+    } as unknown as AppProps["manager"];
+    render(
+      <AppProviders>
+        <App
+          client={client as unknown as AppProps["client"]}
+          manager={manager}
+        />
+      </AppProviders>,
+    );
+    return client;
+  }
+
+  async function openSources(user: ReturnType<typeof userEvent.setup>) {
+    const navigation = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await user.click(
+      within(navigation).getByRole("button", { name: "Add project" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    expect(
+      within(dialog).getByRole("listbox", { name: "Sources" }),
+    ).toBeInTheDocument();
+    return dialog;
+  }
+
+  it("local desktop Local folder picks a directory natively and registers it", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "tauri";
+    platformHarness.pickDirectory.mockResolvedValueOnce("/local/checkout");
+    const client = modalClient(wiredDescriptor(false));
+    client.http.createProject.mockResolvedValueOnce({
+      project_id: "proj-native",
+      name: "checkout",
+      root_path: "/local/checkout",
+      default_branch: "main",
+      created_at: 1,
+      updated_at: 1,
+    });
+
+    const dialog = await openSources(user);
+    await user.click(
+      within(dialog).getByRole("option", { name: "Local folder" }),
+    );
+
+    await waitFor(() =>
+      expect(platformHarness.pickDirectory).toHaveBeenCalled(),
+    );
+    await waitFor(() =>
+      expect(client.http.createProject).toHaveBeenCalledWith({
+        name: "checkout",
+        root_path: "/local/checkout",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
+    expect(client.store.getState().hosts[client.hostId]?.projects).toEqual([
+      expect.objectContaining({
+        project_id: "proj-native",
+        name: "checkout",
+        root_path: "/local/checkout",
+      }),
+    ]);
+  });
+
+  it("browser remote Local folder offers manual path and the remote browser", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "web";
+    const descriptor = {
+      ...wiredDescriptor(false),
+      kind: "remote_headless" as const,
+      capabilities: hostCapabilities({ supports_remote_fs: true }),
+    };
+    const client = modalClient(
+      descriptor,
+      async (path?: string): Promise<FsListResponse> => ({
+        current_path: path ?? "",
+        parent_path: null,
+        roots: ["/web"],
+        entries: path
+          ? []
+          : [{ name: "project", path: "/web/project", kind: "directory" }],
+      }),
+    );
+
+    const dialog = await openSources(user);
+    await user.click(
+      within(dialog).getByRole("option", { name: "Local folder" }),
+    );
+    expect(
+      await within(dialog).findByRole("heading", {
+        name: "Add existing project",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
+    ).toBeInTheDocument();
+    expect(platformHarness.pickDirectory).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole("button", { name: "Browse" }));
+    const browser = await screen.findByRole("region", {
+      name: /remote directories/i,
+    });
+    await user.click(within(browser).getByRole("button", { name: "project" }));
+    await user.click(
+      within(browser).getByRole("button", { name: "Select this folder" }),
+    );
+    expect(
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
+    ).toHaveValue("/web/project");
+  });
+
+  it("New project Options Add existing project follows the same remote branch", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "web";
+    const descriptor = {
+      ...wiredDescriptor(false),
+      kind: "remote_headless" as const,
+      capabilities: hostCapabilities({ supports_remote_fs: false }),
+    };
+    modalClient(descriptor);
+
+    const dialog = await openSources(user);
+    await user.click(
+      within(dialog).getByRole("option", { name: "New project" }),
+    );
+    await within(dialog).findByRole("heading", { name: "New project" });
+    const options = within(dialog).getByRole("group", { name: "Options" });
+    await user.click(
+      within(options).getByRole("button", { name: "Add existing project" }),
+    );
+
+    expect(
+      await within(dialog).findByRole("heading", {
+        name: "Add existing project",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
+    ).toBeInTheDocument();
+  });
+
+  it("remote registration errors stay verbatim inside the modal", async () => {
+    const user = userEvent.setup();
+    platformHarness.mode = "web";
+    const descriptor = {
+      ...wiredDescriptor(false),
+      kind: "remote_headless" as const,
+      capabilities: hostCapabilities({ supports_remote_fs: false }),
+    };
+    const client = modalClient(descriptor);
+    const message = "403 path outside allowed roots";
+    client.http.createProject.mockRejectedValueOnce(new Error(message));
+
+    const dialog = await openSources(user);
+    await user.click(
+      within(dialog).getByRole("option", { name: "Local folder" }),
+    );
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
+      "/outside",
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "Create project" }),
+    );
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("dialog", { name: "Add project" })).toBe(dialog);
   });
 });

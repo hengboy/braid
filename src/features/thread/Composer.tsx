@@ -86,7 +86,7 @@ export type ComposerProps = {
   onSelectProject?: (projectId: string) => void;
   /** Selects the hidden "No Project" scratch space, ensuring it exists. */
   onSelectNoProject?: () => void;
-  /** Opens the project registration flow (native picker or dialog). */
+  /** Opens the unified Add Project modal on its Sources view. */
   onNewProject?: () => void;
   /** Creates a thread for the selected project in the requested checkout mode. */
   onStartThread?: (mode: "auto" | "worktree" | "main") => void;
