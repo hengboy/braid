@@ -2356,9 +2356,7 @@ describe("Braid workbench app flow", () => {
       within(workspace).queryByRole("img", { name: "Braid" }) ??
       within(workspace).queryByText("Braid");
     expect(brand).not.toBeNull();
-    await user.click(
-      within(workspace).getByRole("button", { name: /new thread/i }),
-    );
+    await clickProjectNewThread(user, "braid");
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
@@ -10722,7 +10720,7 @@ describe("home and thread shell", () => {
     localStorage.clear();
   });
 
-  it("AC-013: home keeps the mark and copy and offers both entries with a project", async () => {
+  it("AC-013: home keeps the mark and copy without a hero New Thread button", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -10742,16 +10740,29 @@ describe("home and thread shell", () => {
         "Pick a project, describe the task, and let the agents work.",
       ),
     ).toBeInTheDocument();
-    const primary = within(workspace).getByRole("button", {
-      name: /new thread/i,
-    });
-    const secondary = within(workspace).getByRole("button", {
+    expect(
+      within(workspace).queryByRole("button", { name: "New Thread" }),
+    ).not.toBeInTheDocument();
+    expect(within(workspace).queryByText("New Thread")).not.toBeInTheDocument();
+    expect(
+      within(workspace).queryByRole("button", {
+        name: "Start a new thread",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(workspace).queryByText("Start a new thread"),
+    ).not.toBeInTheDocument();
+    const addProject = within(workspace).getByRole("button", {
       name: /^add project$/i,
     });
-    expect(primary).toBeEnabled();
-    expect(secondary).toBeEnabled();
+    expect(addProject).toBeEnabled();
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("button", { name: /^project$/i }),
+      ).toHaveTextContent("No Project"),
+    );
 
-    await user.click(primary);
+    await clickProjectNewThread(user, "braid");
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
@@ -11026,7 +11037,7 @@ describe("Step 3 draft landing and composer context", () => {
     ).toBeEnabled();
   });
 
-  it("removes redundant New Thread buttons but keeps project and palette entry points", async () => {
+  it("AC-008: removes redundant New Thread buttons but keeps project, palette and Branch entry points", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -11034,7 +11045,21 @@ describe("Step 3 draft landing and composer context", () => {
     client.http.listThreads.mockResolvedValue([thread()]);
     client.store.setPreferences({ layout: { sidebarCollapsed: true } });
     renderApp(client);
-    await screen.findByRole("region", { name: /thread workspace/i });
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    // The hero button's visible text is "New Thread" while its accessible name
+    // is "Start a new thread"; a name-only query misses it, so cover both.
+    expect(
+      within(workspace).queryByRole("button", { name: "New Thread" }),
+    ).not.toBeInTheDocument();
+    expect(within(workspace).queryByText("New Thread")).not.toBeInTheDocument();
+    expect(
+      within(workspace).queryByRole("button", { name: "Start a new thread" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(workspace).queryByText("Start a new thread"),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "New Thread" }),
     ).not.toBeInTheDocument();
@@ -11054,6 +11079,28 @@ describe("Step 3 draft landing and composer context", () => {
     });
     expect(
       within(dialog).getByRole("option", { name: "New thread" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    const branch = await screen.findByLabelText("Branch");
+    await user.click(branch);
+    const branchMenu = await screen.findByRole("menu", {
+      name: "Branch actions",
+    });
+    expect(
+      within(branchMenu).getByRole("menuitem", {
+        name: "Start new thread in project default",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(branchMenu).getByRole("menuitem", {
+        name: "Start new thread in isolated worktree",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(branchMenu).getByRole("menuitem", {
+        name: "Start new thread in main checkout",
+      }),
     ).toBeInTheDocument();
   });
 

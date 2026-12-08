@@ -3071,7 +3071,6 @@ export function App({ client, manager }: AppProps) {
               (selectedThread?.project_id ?? selectedProjectId),
           )?.name
         }
-        onNewThread={() => void newThread("auto")}
         hosts={
           desktopHosts
             ? managedHosts.map((row) => ({

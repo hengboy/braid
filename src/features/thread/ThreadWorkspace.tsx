@@ -78,8 +78,6 @@ export type ThreadWorkspaceProps = {
   onToggleReview: () => void;
   /** Display name of the thread's project, shown in the workspace breadcrumb. */
   projectName?: string;
-  /** Creates a thread in the selected project; powers the empty workspace. */
-  onNewThread?: () => void;
   /** Known hosts for the composer context control. */
   hosts?: { hostId: string; displayName: string }[];
   activeHostId?: string;
@@ -293,7 +291,6 @@ export function ThreadWorkspace({
   reviewOpen,
   onToggleReview,
   projectName,
-  onNewThread,
   hosts,
   activeHostId,
   onSelectHost,
@@ -551,14 +548,6 @@ export function ThreadWorkspace({
             </p>
             {hasProjects ? (
               <div className="flex flex-wrap items-center justify-center gap-2">
-                {onNewThread ? (
-                  <Button
-                    aria-label="Start a new thread"
-                    onClick={() => onNewThread()}
-                  >
-                    New Thread
-                  </Button>
-                ) : null}
                 {onNewProject ? (
                   <Button variant="secondary" onClick={() => onNewProject()}>
                     Add project
