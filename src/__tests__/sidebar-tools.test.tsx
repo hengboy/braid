@@ -323,6 +323,12 @@ function createFakeClient() {
         device_name: "browser",
       })),
       getUsage: vi.fn(async (_days?: number) => usageFixture()),
+      listFs: vi.fn(async (_path?: string) => ({
+        current_path: "/worktrees/braid/auth",
+        parent_path: null as string | null,
+        roots: ["/worktrees/braid/auth"],
+        entries: [] as { name: string; path: string; kind: string }[],
+      })),
       getProjectPullRequests: vi.fn(async (projectId: string) =>
         pullRequests(projectId, projectId === "proj-a" ? 60 : 0),
       ),
@@ -1863,5 +1869,124 @@ describe("provider and desktop update chrome", () => {
       await within(dialog).findByText("error: update aborted"),
     ).toBeInTheDocument();
     expect(platformHarness.downloadAndInstallAppUpdate).not.toHaveBeenCalled();
+  });
+});
+
+describe("WorkbenchPanel files wiring in the sidebar flow", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+    localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ drawer: { open: true, tab: "files" } }),
+    );
+  });
+
+  function withRestoredDrawer(client: ReturnType<typeof createFakeClient>) {
+    localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ drawer: { open: true, tab: "files" } }),
+    );
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    seedThread(client);
+    client.http.listFs = vi.fn(async (path?: string) => {
+      const current = path ?? "/worktrees/braid/auth";
+      return {
+        current_path: current,
+        parent_path: path ? "/worktrees/braid/auth" : null,
+        roots: ["/worktrees/braid/auth"],
+        entries: [
+          { name: "notes.md", path: `${current}/notes.md`, kind: "file" },
+          { name: "other.txt", path: `${current}/other.txt`, kind: "file" },
+        ],
+      };
+    });
+  }
+
+  it("restored drawer width and workspace search", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    withRestoredDrawer(client);
+    const searchWorkspaceFiles = vi.fn(async (_id: string, _q: string) => ({
+      entries: [{ path: "src/deep/hidden.md", name: "hidden.md" }],
+      truncated: false,
+    }));
+    const getWorkspaceFile = vi.fn(
+      async () => new Blob(["sidebar deep preview"], { type: "text/plain" }),
+    );
+    Object.assign(client.http, { searchWorkspaceFiles, getWorkspaceFile });
+
+    renderApp(client);
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(panel).toHaveAttribute("data-width", "compact");
+    await user.click(
+      within(panel).getByRole("button", { name: "Expand panel" }),
+    );
+    expect(panel).toHaveAttribute("data-width", "expanded");
+    await user.click(
+      within(panel).getByRole("button", { name: "Restore panel" }),
+    );
+    expect(panel).toHaveAttribute("data-width", "compact");
+    await user.click(within(panel).getByRole("tab", { name: "Files" }));
+    await within(panel).findByText("notes.md");
+
+    await user.type(
+      within(panel).getByRole("textbox", { name: "Search files" }),
+      "hidden",
+    );
+    await waitFor(() =>
+      expect(searchWorkspaceFiles).toHaveBeenCalledWith("ws-a", "hidden"),
+    );
+    expect(
+      await within(panel).findByText("src/deep/hidden.md"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(panel).getByRole("button", { name: /hidden\.md/i }),
+    );
+    await waitFor(() =>
+      expect(getWorkspaceFile).toHaveBeenCalledWith(
+        "ws-a",
+        "src/deep/hidden.md",
+      ),
+    );
+    expect(
+      await within(panel).findByText("sidebar deep preview"),
+    ).toBeInTheDocument();
+  });
+
+  it("405 workspace search fallback", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    withRestoredDrawer(client);
+    const searchWorkspaceFiles = vi.fn(async () => {
+      throw Object.assign(new Error("method not allowed"), { status: 405 });
+    });
+    Object.assign(client.http, { searchWorkspaceFiles });
+
+    renderApp(client);
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await user.click(within(panel).getByRole("tab", { name: "Files" }));
+    await within(panel).findByText("notes.md");
+    await user.type(
+      within(panel).getByRole("textbox", { name: "Search files" }),
+      "notes",
+    );
+    expect(
+      await within(panel).findByText(
+        "Search unavailable; showing loaded files only.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText("other.txt")).toBeNull();
+    expect(within(panel).queryByRole("alert")).toBeNull();
+    await user.click(
+      within(panel).getByRole("button", { name: "Clear search" }),
+    );
+    expect(await within(panel).findByText("other.txt")).toBeInTheDocument();
   });
 });

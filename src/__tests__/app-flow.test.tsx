@@ -10737,3 +10737,145 @@ describe("home and thread shell", () => {
     ).toBeInTheDocument();
   });
 });
+
+describe("WorkbenchPanel width and file-search wiring", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  function withFileSource(
+    client: FakeClient,
+    entries: Array<{ name: string; path: string; kind: "file" | "directory" }>,
+  ) {
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listFs = vi.fn(async (path?: string) => ({
+      current_path: path ?? "/work/braid",
+      parent_path: path ? "/work/braid" : null,
+      roots: ["/work/braid"],
+      entries:
+        path && path !== "/work/braid"
+          ? []
+          : entries.map((entry) => ({ ...entry })),
+    }));
+    client.http.getProjectFile = vi.fn(
+      async (_id: string, path: string) =>
+        new Blob([`project preview:${path}`], { type: "text/plain" }),
+    );
+    client.http.getWorkspaceFile = vi.fn(
+      async (_id: string, path: string) =>
+        new Blob([`workspace preview:${path}`], { type: "text/plain" }),
+    );
+  }
+
+  it("App panel width toggle", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    withFileSource(client, []);
+    renderApp(client);
+
+    await user.click(await screen.findByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(panel).toHaveAttribute("data-width", "compact");
+    await user.click(
+      within(panel).getByRole("button", { name: "Expand panel" }),
+    );
+    expect(panel).toHaveAttribute("data-width", "expanded");
+    await user.click(
+      within(panel).getByRole("button", { name: "Restore panel" }),
+    );
+    expect(panel).toHaveAttribute("data-width", "compact");
+  });
+
+  it("draft searchProjectFiles wiring", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    withFileSource(client, [
+      { name: "README.md", path: "/work/braid/README.md", kind: "file" },
+    ]);
+    const searchProjectFiles = vi.fn(async (_id: string, query: string) => ({
+      entries:
+        query === "readme"
+          ? [{ path: "docs/deep/readme.md", name: "readme.md" }]
+          : [],
+      truncated: false,
+    }));
+    Object.assign(client.http, { searchProjectFiles });
+    renderApp(client);
+
+    await user.click(await screen.findByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(await within(panel).findByText("README.md")).toBeInTheDocument();
+    await user.type(
+      within(panel).getByRole("textbox", { name: "Search files" }),
+      "readme",
+    );
+    await waitFor(() =>
+      expect(searchProjectFiles).toHaveBeenCalledWith("proj-1", "readme"),
+    );
+    expect(
+      await within(panel).findByText("docs/deep/readme.md"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(panel).getByRole("button", { name: /readme\.md/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getProjectFile).toHaveBeenCalledWith(
+        "proj-1",
+        "docs/deep/readme.md",
+      ),
+    );
+    expect(
+      await within(panel).findByText("project preview:docs/deep/readme.md"),
+    ).toBeInTheDocument();
+  });
+
+  it("thread searchWorkspaceFiles wiring", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    withFileSource(client, [
+      { name: "README.md", path: "/work/braid/README.md", kind: "file" },
+    ]);
+    const activeThread = thread();
+    client.http.listThreads.mockResolvedValue([activeThread]);
+    seedThread(client, activeThread);
+    const searchWorkspaceFiles = vi.fn(async (_id: string, _query: string) => ({
+      entries: [{ path: "src/lib/deep/hidden.rs", name: "hidden.rs" }],
+      truncated: false,
+    }));
+    Object.assign(client.http, { searchWorkspaceFiles });
+    renderApp(client);
+
+    await screen.findByRole("button", { name: "Review" });
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await user.click(within(panel).getByRole("tab", { name: "Files" }));
+    await user.type(
+      within(panel).getByRole("textbox", { name: "Search files" }),
+      "hidden",
+    );
+    await waitFor(() =>
+      expect(searchWorkspaceFiles).toHaveBeenCalledWith("ws-1", "hidden"),
+    );
+    expect(
+      await within(panel).findByText("src/lib/deep/hidden.rs"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(panel).getByRole("button", { name: /hidden\.rs/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith(
+        "ws-1",
+        "src/lib/deep/hidden.rs",
+      ),
+    );
+  });
+});

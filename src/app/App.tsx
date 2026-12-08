@@ -24,6 +24,7 @@ import type {
   CreateProjectRequest,
   CreateRemoteHostRequest,
   EventEnvelope,
+  FileSearchResponse,
   FsListResponse,
   HealthResponse,
   HostDescriptor,
@@ -202,6 +203,18 @@ export type AppHttp = {
   downloadDiagnostics?: () => Promise<{ blob: Blob; filename: string }>;
   /** Sandboxed directory listing under the host's allowed project roots. */
   listFs?: (path?: string) => Promise<FsListResponse>;
+  /** Bounded recursive file search inside one workspace root. */
+  searchWorkspaceFiles?: (
+    workspaceId: string,
+    query: string,
+    limit?: number,
+  ) => Promise<FileSearchResponse>;
+  /** Bounded recursive file search inside one registered project root. */
+  searchProjectFiles?: (
+    projectId: string,
+    query: string,
+    limit?: number,
+  ) => Promise<FileSearchResponse>;
 };
 
 /** Structural client contract the workbench drives. */
@@ -384,6 +397,7 @@ const ACTIVE_STATUSES = new Set<Turn["status"]>([
 const DEFAULT_SIDEBAR_PERCENT = 19;
 const DEFAULT_WORKSPACE_PERCENT = 76;
 const DEFAULT_DRAWER_PERCENT = 30;
+const DRAWER_EXPANDED_PERCENT = 60;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -660,6 +674,10 @@ export function App({ client, manager }: AppProps) {
   const historyAppliedThread = useRef<string | null>(null);
   /** Sidebar panel handle, so a double-click can restore the default width. */
   const sidebarPanelRef = usePanelRef();
+  /** Review panel handle, so the header toggle can widen and restore it. */
+  const drawerPanelRef = usePanelRef();
+  /** Whether the review panel currently occupies the widened width. */
+  const [drawerExpanded, setDrawerExpanded] = useState(false);
   const [paired, setPaired] = useState(false);
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
@@ -821,6 +839,15 @@ export function App({ client, manager }: AppProps) {
     client.store.setPreferences({
       layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
     });
+  };
+
+  /** Widens or restores the review panel from its header control. */
+  const toggleDrawerWidth = () => {
+    const next = !drawerExpanded;
+    setDrawerExpanded(next);
+    drawerPanelRef.current?.resize(
+      `${next ? DRAWER_EXPANDED_PERCENT : DEFAULT_DRAWER_PERCENT}%`,
+    );
   };
 
   // A narrow viewport turns the sidebar into an overlay instead of a pane. The
@@ -3043,6 +3070,8 @@ export function App({ client, manager }: AppProps) {
   const listFs = client.http.listFs;
   const projectFileRead = client.http.getProjectFile;
   const workspaceFileRead = client.http.getWorkspaceFile;
+  const workspaceSearch = client.http.searchWorkspaceFiles;
+  const projectSearch = client.http.searchProjectFiles;
   const drawerWorkspaceId =
     workspace?.workspace_id && workspace.worktree_path
       ? workspace.workspace_id
@@ -3071,6 +3100,12 @@ export function App({ client, manager }: AppProps) {
         }
         return Promise.reject(new Error("file read is unavailable"));
       },
+      search:
+        drawerWorkspaceId && workspaceSearch
+          ? (query: string) => workspaceSearch(drawerWorkspaceId, query)
+          : projectSearch && drawerProjectId
+            ? (query: string) => projectSearch(drawerProjectId, query)
+            : undefined,
     };
   }, [
     drawerFilesRoot,
@@ -3079,7 +3114,9 @@ export function App({ client, manager }: AppProps) {
     drawerWorkspaceId,
     listFs,
     projectFileRead,
+    projectSearch,
     workspaceFileRead,
+    workspaceSearch,
   ]);
 
   const drawerBody = drawerTargetVisible ? (
@@ -3099,6 +3136,8 @@ export function App({ client, manager }: AppProps) {
       onGenerateCommitMessage={generateCommitMessage}
       onTabChange={changeDrawerTab}
       onClose={toggleDrawer}
+      expanded={drawerExpanded}
+      onToggleExpand={toggleDrawerWidth}
       onCommand={runCommand}
       files={drawerFiles}
     />
@@ -3291,8 +3330,9 @@ export function App({ client, manager }: AppProps) {
               <Separator className="w-px bg-border" />
               <Panel
                 id="review"
+                panelRef={drawerPanelRef}
                 minSize="15%"
-                maxSize="60%"
+                maxSize={`${DRAWER_EXPANDED_PERCENT}%`}
                 defaultSize={`${DEFAULT_DRAWER_PERCENT}%`}
               >
                 {drawerBody}
