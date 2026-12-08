@@ -187,9 +187,19 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         )
         .route("/workspaces/{workspace_id}/file", get(api_files::preview))
         .route(
+            "/workspaces/{workspace_id}/files/search",
+            get(api_files::search),
+        )
+        .route(
             "/projects/{project_id}/file",
             get(api_files::preview_project),
         )
+        .route(
+            "/projects/{project_id}/files/search",
+            get(api_files::search_project),
+        )
+        .route("/projects/defaults", get(api_projects::project_defaults))
+        .route("/projects/init", post(api_projects::init_project))
         .route(
             "/workspaces/{workspace_id}/pty",
             get(api_git::list_pty_sessions).post(api_git::create_pty_session),

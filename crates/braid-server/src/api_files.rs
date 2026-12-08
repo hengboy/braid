@@ -17,11 +17,13 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use braid_protocol::error::ErrorCode;
+use braid_protocol::http::{FileSearchEntry, FileSearchResponse};
 
 use crate::router::ApiError;
 use crate::state::ServerState;
@@ -31,6 +33,30 @@ const PREVIEW_CEILING_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Query parameter naming the requested workspace file.
 const PATH_PARAM: &str = "path";
+
+/// Query parameter carrying the file-search needle.
+const SEARCH_QUERY_PARAM: &str = "q";
+
+/// Query parameter bounding one file-search page.
+const SEARCH_LIMIT_PARAM: &str = "limit";
+
+/// Row count a file search answers when the caller names no `limit`.
+const DEFAULT_SEARCH_LIMIT: usize = 50;
+
+/// Smallest file-search page size.
+const MIN_SEARCH_LIMIT: usize = 1;
+
+/// Largest file-search page size.
+const MAX_SEARCH_LIMIT: usize = 200;
+
+/// Deepest directory level a file search descends into, counting the root as level zero.
+const SEARCH_MAX_DEPTH: usize = 12;
+
+/// Largest number of directory entries one file search inspects.
+const SEARCH_MAX_SCANNED: usize = 10_000;
+
+/// Directory names a file search never descends into or reports.
+const SEARCH_IGNORED_DIRS: [&str; 5] = [".git", "node_modules", "target", "dist", ".venv"];
 
 /// Extensions whose bytes a browser could execute or render as active content.
 ///
@@ -97,19 +123,8 @@ pub(crate) async fn preview(
     UrlPath(workspace_id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let requested = requested_path(&query)?;
-    let boundary = PreviewBoundary::Workspace;
-
-    let workspace = state
-        .storage
-        .get_workspace(&workspace_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
-
-    let root = tokio::fs::canonicalize(&workspace.worktree_path)
-        .await
-        .map_err(|error| boundary.io_error(error))?;
-    preview_in_root(&state, &root, boundary, requested).await
+    let (requested, boundary, root) = workspace_root(&state, &workspace_id, &query).await?;
+    preview_in_root(&state, &root, boundary, &requested).await
 }
 
 /// Serve one project file with the same confinement and typing as a workspace preview.
@@ -118,21 +133,87 @@ pub(crate) async fn preview_project(
     UrlPath(project_id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let requested = requested_path(&query)?;
-    let boundary = PreviewBoundary::Project;
+    let (requested, boundary, root) = project_root(&state, &project_id, &query).await?;
+    preview_in_root(&state, &root, boundary, &requested).await
+}
 
+/// Search one workspace checkout for regular files matching `q`.
+pub(crate) async fn search(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(workspace_id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<FileSearchResponse>, ApiError> {
+    let boundary = PreviewBoundary::Workspace;
+    let parsed = SearchQuery::parse(&query)?;
+    let workspace = state
+        .storage
+        .get_workspace(&workspace_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+    let root = tokio::fs::canonicalize(&workspace.worktree_path)
+        .await
+        .map_err(|error| boundary.io_error(error))?;
+    search_in_root(&state, &root, boundary, &parsed).await
+}
+
+/// Search one registered project root for regular files matching `q`.
+pub(crate) async fn search_project(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(project_id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<FileSearchResponse>, ApiError> {
+    let boundary = PreviewBoundary::Project;
+    let parsed = SearchQuery::parse(&query)?;
     let project = state
         .storage
         .get_project(&project_id)
         .await?
         .ok_or_else(|| ApiError::not_found("project not found"))?;
-
-    // The same canonical mapping as the workspace route: a missing root is
-    // `404` and a permission failure is `403`, so both previews answer alike.
     let root = tokio::fs::canonicalize(&project.root_path)
         .await
         .map_err(|error| boundary.io_error(error))?;
-    preview_in_root(&state, &root, boundary, requested).await
+    search_in_root(&state, &root, boundary, &parsed).await
+}
+
+/// Read the requested file path and the canonical root bounding a workspace request.
+async fn workspace_root(
+    state: &ServerState,
+    workspace_id: &str,
+    query: &HashMap<String, String>,
+) -> Result<(String, PreviewBoundary, PathBuf), ApiError> {
+    let requested = requested_path(query)?.to_owned();
+    let boundary = PreviewBoundary::Workspace;
+    let workspace = state
+        .storage
+        .get_workspace(workspace_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+    let root = tokio::fs::canonicalize(&workspace.worktree_path)
+        .await
+        .map_err(|error| boundary.io_error(error))?;
+    Ok((requested, boundary, root))
+}
+
+/// Read the requested file path and the canonical root bounding a project request.
+///
+/// The same canonical mapping as the workspace route applies: a missing root is `404` and a
+/// permission failure is `403`, so both previews answer alike.
+async fn project_root(
+    state: &ServerState,
+    project_id: &str,
+    query: &HashMap<String, String>,
+) -> Result<(String, PreviewBoundary, PathBuf), ApiError> {
+    let requested = requested_path(query)?.to_owned();
+    let boundary = PreviewBoundary::Project;
+    let project = state
+        .storage
+        .get_project(project_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project not found"))?;
+    let root = tokio::fs::canonicalize(&project.root_path)
+        .await
+        .map_err(|error| boundary.io_error(error))?;
+    Ok((requested, boundary, root))
 }
 
 /// Read the required `path` query parameter.
@@ -210,8 +291,191 @@ async fn preview_in_root(
     Ok(preview_response(&canonical, bytes))
 }
 
-/// Turn one requested path into the filesystem path to canonicalize.
+/// A parsed file-search request.
+struct SearchQuery {
+    /// Lowercased needle matched case-insensitively; empty skips the traversal entirely.
+    needle: String,
+    /// Clamped page size.
+    limit: usize,
+}
+
+impl SearchQuery {
+    /// Read `q` and `limit`, clamping the page size into `1..=200`.
+    fn parse(query: &HashMap<String, String>) -> Result<Self, ApiError> {
+        let limit = match query.get(SEARCH_LIMIT_PARAM) {
+            None => DEFAULT_SEARCH_LIMIT,
+            Some(raw) => raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| {
+                    ApiError::bad_request(ErrorCode::ValidationFailed, "limit must be an integer")
+                })?
+                .clamp(MIN_SEARCH_LIMIT, MAX_SEARCH_LIMIT),
+        };
+        Ok(Self {
+            needle: query
+                .get(SEARCH_QUERY_PARAM)
+                .map(|value| value.trim().to_lowercase())
+                .unwrap_or_default(),
+            limit,
+        })
+    }
+}
+
+/// One file matched by a search, with the score that ranks filename matches first.
+struct SearchHit {
+    entry: FileSearchEntry,
+    filename_match: bool,
+}
+
+/// Search `root` for regular files whose relative path contains `needle`.
 ///
+/// The traversal never follows a symlink and never enters an ignored directory; filename matches
+/// rank before path-only matches, ties break lexicographically by path, and the page stops at
+/// `limit`. `truncated` reports a depth, scanned-entry or result bound that stopped the walk early.
+async fn search_in_root(
+    state: &ServerState,
+    root: &Path,
+    boundary: PreviewBoundary,
+    query: &SearchQuery,
+) -> Result<Json<FileSearchResponse>, ApiError> {
+    if query.needle.is_empty() {
+        return Ok(Json(FileSearchResponse {
+            entries: Vec::new(),
+            truncated: false,
+        }));
+    }
+    let root_is_directory = tokio::fs::metadata(root)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir());
+    if !root_is_directory {
+        return Err(boundary.unavailable());
+    }
+    let data_dir = tokio::fs::canonicalize(&state.data_dir)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "host data directory is unavailable",
+            )
+        })?;
+    // The recorded root is the boundary, so a managed isolated worktree under `data_dir` stays
+    // searchable; any other entry that resolves inside `data_dir` is skipped, exactly as the
+    // preview route refuses a file there.
+    let excluded = if root.starts_with(&data_dir) {
+        None
+    } else {
+        Some(data_dir)
+    };
+
+    let root_owned = root.to_path_buf();
+    let needle = query.needle.clone();
+    let limit = query.limit;
+    let hits = tokio::task::spawn_blocking(move || {
+        walk_matching_files(&root_owned, excluded.as_deref(), &needle, limit)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "file search did not complete",
+        )
+    })?;
+    Ok(Json(hits))
+}
+
+/// Breadth-first walk that collects matching regular files under `root`.
+///
+/// Directories are queued with their depth; a level deeper than [`SEARCH_MAX_DEPTH`], an entry past
+/// [`SEARCH_MAX_SCANNED`] inspected entries, or a `limit` that already filled the page marks the
+/// answer truncated. An entry symlink is classified from its own type, so it is neither a directory
+/// to enter nor a regular file to report.
+fn walk_matching_files(
+    root: &Path,
+    excluded: Option<&Path>,
+    needle: &str,
+    limit: usize,
+) -> FileSearchResponse {
+    let excluded_from = |path: &Path| excluded.is_some_and(|dir| path.starts_with(dir));
+
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    let mut scanned = 0usize;
+    let mut truncated = false;
+
+    'walk: while let Some((dir, depth)) = queue.pop_front() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if scanned >= SEARCH_MAX_SCANNED {
+                truncated = true;
+                break 'walk;
+            }
+            scanned += 1;
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+            // An entry symlink is classified from its own type, so it is neither entered as a
+            // directory nor reported as a regular file, whatever it points at.
+            if file_type.is_symlink() {
+                continue;
+            }
+            let entry_path = entry.path();
+            if excluded_from(&entry_path) {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if file_type.is_dir() {
+                if SEARCH_IGNORED_DIRS.contains(&file_name.as_str()) {
+                    continue;
+                }
+                if depth + 1 > SEARCH_MAX_DEPTH {
+                    truncated = true;
+                    continue;
+                }
+                queue.push_back((entry_path, depth + 1));
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let relative = entry_path
+                .strip_prefix(root)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| file_name.clone());
+            if !relative.to_lowercase().contains(needle) {
+                continue;
+            }
+            let filename_match = file_name.to_lowercase().contains(needle);
+            hits.push(SearchHit {
+                entry: FileSearchEntry {
+                    path: relative,
+                    name: file_name,
+                },
+                filename_match,
+            });
+        }
+    }
+
+    if hits.len() > limit {
+        truncated = true;
+    }
+    hits.sort_by(|left, right| {
+        right
+            .filename_match
+            .cmp(&left.filename_match)
+            .then_with(|| left.entry.path.cmp(&right.entry.path))
+    });
+    let entries = hits.into_iter().take(limit).map(|hit| hit.entry).collect();
+    FileSearchResponse { entries, truncated }
+}
+
+/// Turn one requested path into the filesystem path to canonicalize.///
 /// A relative request is joined to the canonical boundary root, while an absolute request is used
 /// as written so the containment check can decide it. A NUL byte or a `..` component is refused
 /// before the filesystem sees it.

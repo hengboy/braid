@@ -382,6 +382,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             max_attachment_bytes: config.max_attachment_bytes,
             host_registry,
             allowed_project_roots: config.allowed_project_roots.clone(),
+            default_projects_dir: config.projects_directory.clone(),
             data_dir: data_dir.clone(),
             supports_sdk_bridge,
             lightweight_generation_timeout: Duration::from_secs(

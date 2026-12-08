@@ -1309,3 +1309,40 @@ async fn clean_removal_succeeds_without_force_and_dirty_removal_is_refused() {
         "dirty\n"
     );
 }
+
+#[test]
+fn init_repository_uses_the_requested_branch_and_is_safe_on_an_existing_repo() {
+    let base = root_for("init-repository");
+    let root = base.join("repo");
+    let home = base.join("home");
+    std::fs::create_dir_all(&root).expect("create repository directory");
+    std::fs::create_dir_all(&home).expect("create isolated git home");
+
+    braid_git::init_repository(&root, "develop").expect("new repository initializes");
+    let repo = Repo {
+        root: root.clone(),
+        home,
+    };
+    assert!(
+        root.join(".git").is_dir(),
+        "a real Git repository is created"
+    );
+    assert_eq!(
+        repo.stdout(&["symbolic-ref", "--short", "HEAD"]),
+        "develop",
+        "HEAD starts on the requested default branch"
+    );
+
+    std::fs::write(root.join("keep.txt"), "do not lose this\n").expect("write sentinel");
+    braid_git::init_repository(&root, "develop").expect("re-initializing stays successful");
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep.txt")).expect("read sentinel"),
+        "do not lose this\n",
+        "a second call must not corrupt the existing repository"
+    );
+    assert_eq!(
+        repo.stdout(&["symbolic-ref", "--short", "HEAD"]),
+        "develop",
+        "the existing repository keeps its branch"
+    );
+}

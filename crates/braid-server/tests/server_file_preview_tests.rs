@@ -22,7 +22,7 @@ use braid_git::{GitWorkspace, GitWorkspaceConfig};
 use braid_protocol::domain::{InteractionMode, PermissionMode, WorkspaceMode};
 use braid_protocol::rpc::{Command, CommandEnvelope, CommandStatus, ThreadCreateParams};
 use braid_server::{ServerCollaborators, ServerConfig, ServerState, build_router};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -1118,4 +1118,202 @@ async fn project_file_route_refuses_escape_invalid_targets_and_bad_requests() {
     let removed = project_file_get(&rig, &removed_project.project_id, Some("missing.txt")).await;
     assert_eq!(removed.status, StatusCode::NOT_FOUND);
     assert_eq!(removed.json["code"].as_str(), Some("not_found"));
+}
+
+struct SearchResponse {
+    status: StatusCode,
+    json: Value,
+    bytes: Vec<u8>,
+}
+
+async fn search_get_on(
+    state: &Arc<ServerState>,
+    route: &str,
+    id: &str,
+    q: &str,
+    limit: Option<u64>,
+) -> SearchResponse {
+    let mut uri = format!("/api/{route}/{id}/files/search?q={}", query_value(q));
+    if let Some(limit) = limit {
+        uri.push_str(&format!("&limit={limit}"));
+    }
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(&uri)
+        .body(Body::empty())
+        .expect("search request");
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {TOKEN}")).expect("bearer header"),
+    );
+    request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("search body")
+        .to_vec();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    SearchResponse {
+        status,
+        json,
+        bytes,
+    }
+}
+
+fn search_paths(response: &SearchResponse) -> Vec<String> {
+    response.json["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("entry path").to_owned())
+        .collect()
+}
+
+fn both_search_targets(rig: &Rig) -> [(&'static str, &str); 2] {
+    [
+        ("workspaces", rig.workspace_id.as_str()),
+        ("projects", rig.project_id.as_str()),
+    ]
+}
+
+#[tokio::test]
+async fn file_search_returns_empty_entries_for_a_blank_query() {
+    let rig = new_rig().await;
+    write_file(&rig.workspace_root, "README.md", b"readme\n");
+
+    for (route, id) in both_search_targets(&rig) {
+        let response = search_get_on(&rig.state, route, id, "", None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{route}: blank search must succeed: {}",
+            String::from_utf8_lossy(&response.bytes)
+        );
+        assert_eq!(response.json["entries"], json!([]));
+        assert_eq!(response.json["truncated"], json!(false));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_search_ranks_filename_matches_and_returns_regular_files_only() {
+    let rig = new_rig().await;
+    write_file(&rig.workspace_root, "README.md", b"root readme\n");
+    write_file(
+        &rig.workspace_root,
+        "notes/READMETAIL.txt",
+        b"notes readme\n",
+    );
+    write_file(
+        &rig.workspace_root,
+        "docs/readme-notes/guide.txt",
+        b"path only\n",
+    );
+    std::fs::create_dir_all(rig.workspace_root.join("readme-dir")).expect("directory fixture");
+    let outside = rig._outer_dir.path().join("readme-outside.txt");
+    std::fs::write(&outside, b"SYMLINK_SECRET_DO_NOT_LEAK").expect("outside fixture");
+    std::os::unix::fs::symlink(outside, rig.workspace_root.join("readme-link.txt"))
+        .expect("escaping symlink");
+
+    for (route, id) in both_search_targets(&rig) {
+        let response = search_get_on(&rig.state, route, id, "rEaDmE", None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{route}: {}",
+            String::from_utf8_lossy(&response.bytes)
+        );
+        let paths = search_paths(&response);
+        assert_eq!(paths.len(), 3, "{route}: unexpected entries {paths:?}");
+        let filename_matches: Vec<&str> = paths[..2].iter().map(String::as_str).collect();
+        assert!(
+            filename_matches.contains(&"README.md")
+                && filename_matches.contains(&"notes/READMETAIL.txt"),
+            "{route}: filename matches must rank first: {paths:?}"
+        );
+        assert_eq!(
+            paths[2], "docs/readme-notes/guide.txt",
+            "{route}: path-only matches follow filename matches"
+        );
+        assert!(
+            !response
+                .bytes
+                .windows(b"SYMLINK_SECRET_DO_NOT_LEAK".len())
+                .any(|part| part == b"SYMLINK_SECRET_DO_NOT_LEAK"),
+            "{route}: an escaping symlink must never be returned"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_search_skips_ignored_directories_and_escaping_symlinks() {
+    let rig = new_rig().await;
+    for dir in [".git", "node_modules", "target", "dist", ".venv"] {
+        write_file(
+            &rig.workspace_root,
+            &format!("{dir}/readme-in-{dir}.txt"),
+            b"must be skipped\n",
+        );
+    }
+    let outside = rig._outer_dir.path().join("readme-escape-target.txt");
+    std::fs::write(&outside, b"SYMLINK_SECRET_DO_NOT_LEAK").expect("outside fixture");
+    std::os::unix::fs::symlink(outside, rig.workspace_root.join("readme-escape.txt"))
+        .expect("escaping symlink");
+
+    for (route, id) in both_search_targets(&rig) {
+        let response = search_get_on(&rig.state, route, id, "readme", None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{route}: {}",
+            String::from_utf8_lossy(&response.bytes)
+        );
+        assert_eq!(response.json["entries"], json!([]), "{route}");
+        assert_eq!(response.json["truncated"], json!(false), "{route}");
+        assert!(
+            !response
+                .bytes
+                .windows(b"SYMLINK_SECRET_DO_NOT_LEAK".len())
+                .any(|part| part == b"SYMLINK_SECRET_DO_NOT_LEAK"),
+            "{route}: an escaping symlink must never be returned"
+        );
+    }
+}
+
+#[tokio::test]
+async fn file_search_clamps_limits_and_reports_truncation() {
+    let rig = new_rig().await;
+    for index in 0..205 {
+        write_file(&rig.workspace_root, &format!("match-{index:02}.txt"), b"x");
+    }
+
+    for (route, id) in both_search_targets(&rig) {
+        let default = search_get_on(&rig.state, route, id, "match", None).await;
+        assert_eq!(default.status, StatusCode::OK, "{route}");
+        assert_eq!(search_paths(&default).len(), 50, "{route}: default limit");
+        assert_eq!(default.json["truncated"], json!(true), "{route}");
+
+        let zero = search_get_on(&rig.state, route, id, "match", Some(0)).await;
+        assert_eq!(zero.status, StatusCode::OK, "{route}");
+        assert_eq!(search_paths(&zero).len(), 1, "{route}: lower clamp");
+        assert_eq!(zero.json["truncated"], json!(true), "{route}");
+
+        let small = search_get_on(&rig.state, route, id, "match", Some(3)).await;
+        assert_eq!(search_paths(&small).len(), 3, "{route}: explicit limit");
+        assert_eq!(small.json["truncated"], json!(true), "{route}");
+
+        let huge = search_get_on(&rig.state, route, id, "match", Some(999)).await;
+        assert_eq!(search_paths(&huge).len(), 200, "{route}: upper clamp");
+        assert_eq!(huge.json["truncated"], json!(true), "{route}: upper clamp");
+    }
 }

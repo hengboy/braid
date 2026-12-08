@@ -74,6 +74,8 @@ pub struct HostConfig {
     pub max_attachment_bytes: u64,
     /// Canonical directories a remote directory browser may read; the home directory by default.
     pub allowed_project_roots: Vec<PathBuf>,
+    /// Directory that holds newly initialized local projects, when one can be resolved.
+    pub projects_directory: Option<PathBuf>,
     /// ACP registry the host may resolve agents from.
     pub acp_registry_url: Option<String>,
     /// OpenCode server the host may talk to instead of spawning the CLI.
@@ -92,6 +94,11 @@ pub struct HostConfig {
 
 impl Default for HostConfig {
     fn default() -> Self {
+        let allowed_project_roots = default_allowed_project_roots();
+        let projects_directory = derived_projects_directory(
+            &allowed_project_roots,
+            &canonicalize_lenient(&crate::storage::default_data_dir()),
+        );
         Self {
             display_name: None,
             allowed_origins: Vec::new(),
@@ -110,7 +117,8 @@ impl Default for HostConfig {
             max_watchers: 16,
             max_pty_sessions: 16,
             max_attachment_bytes: 10 * 1024 * 1024,
-            allowed_project_roots: default_allowed_project_roots(),
+            allowed_project_roots,
+            projects_directory,
             acp_registry_url: None,
             opencode_server_url: None,
             acp_agents: Vec::new(),
@@ -159,6 +167,8 @@ impl HostConfig {
                     "allowed_project_roots",
                     config.allowed_project_roots,
                 )?;
+                config.projects_directory =
+                    resolve_projects_directory(path, &config.allowed_project_roots, None)?;
                 return Ok(config);
             }
             Err(error) => return Err(error.into()),
@@ -321,6 +331,11 @@ impl HostConfig {
         }
         config.allowed_project_roots =
             resolve_project_roots(path, "allowed_project_roots", config.allowed_project_roots)?;
+        config.projects_directory = resolve_projects_directory(
+            path,
+            &config.allowed_project_roots,
+            optional_path(path, table, "projects_directory")?,
+        )?;
 
         config.acp_registry_url = optional_string(path, table, "acp_registry_url")?;
         config.opencode_server_url = optional_string(path, table, "opencode_server_url")?;
@@ -347,6 +362,104 @@ impl HostConfig {
         )?;
 
         Ok(config)
+    }
+}
+
+/// Read one optional string key as a path, rejecting any other TOML type.
+fn optional_path(path: &Path, table: &Table, key: &str) -> Result<Option<PathBuf>, CoreError> {
+    optional_string(path, table, key).map(|value| value.map(PathBuf::from))
+}
+
+/// Resolve the directory newly initialized local projects are created under.
+///
+/// An explicitly configured value must be absolute, must not be a filesystem root, and must resolve
+/// inside one of `allowed_project_roots` while neither equalling nor living inside the host data
+/// directory, the parent of the configuration file; any violation fails startup closed. When the
+/// key is absent, `<home>/BraidProjects` and then `<first allowed root>/BraidProjects` are tried and
+/// the first candidate that satisfies the same containment rules is kept, so a host with no usable
+/// candidate answers `None` instead of refusing to start.
+fn resolve_projects_directory(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    configured: Option<PathBuf>,
+) -> Result<Option<PathBuf>, CoreError> {
+    let data_dir = path
+        .parent()
+        .map(canonicalize_lenient)
+        .unwrap_or_else(|| PathBuf::from("/"));
+
+    match configured {
+        Some(configured) => {
+            if !configured.is_absolute() {
+                return Err(invalid(
+                    path,
+                    "key `projects_directory` must be an absolute path",
+                ));
+            }
+            if configured.parent().is_none() {
+                return Err(invalid(
+                    path,
+                    "key `projects_directory` must not be a filesystem root",
+                ));
+            }
+            let canonical = canonicalize_lenient(&configured);
+            if canonical.starts_with(&data_dir) {
+                return Err(invalid(
+                    path,
+                    "key `projects_directory` must not live inside the host data directory",
+                ));
+            }
+            if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+                return Err(invalid(
+                    path,
+                    "key `projects_directory` must live inside an allowed project root",
+                ));
+            }
+            Ok(Some(canonical))
+        }
+        None => Ok(derived_projects_directory(allowed_roots, &data_dir)),
+    }
+}
+
+/// The first default projects candidate that stays inside an allowed root and outside `data_dir`.
+fn derived_projects_directory(allowed_roots: &[PathBuf], data_dir: &Path) -> Option<PathBuf> {
+    let home = dirs::home_dir().map(|home| canonicalize_lenient(&home));
+    let name = "BraidProjects";
+    let mut candidates: Vec<PathBuf> = home.map(|home| home.join(name)).into_iter().collect();
+    if let Some(first) = allowed_roots.first() {
+        candidates.push(first.join(name));
+    }
+    candidates.into_iter().find(|candidate| {
+        !candidate.starts_with(data_dir)
+            && allowed_roots.iter().any(|root| candidate.starts_with(root))
+    })
+}
+
+/// Canonicalize `path`, resolving the longest existing ancestor when the tail does not exist yet.
+fn canonicalize_lenient(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (
+            current.file_name().map(|name| name.to_owned()),
+            current.parent(),
+        ) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                current = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
     }
 }
 

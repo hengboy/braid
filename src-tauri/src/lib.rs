@@ -460,6 +460,7 @@ async fn start_host(
         .unwrap_or_else(|| data_dir.join(SDK_BRIDGE_RELATIVE_PATH));
     let supports_sdk_bridge = config.sdk_bridge_enabled && sdk_bridge_path.is_file();
     let allowed_project_roots = config.allowed_project_roots.clone();
+    let default_projects_dir = config.projects_directory.clone();
     let lightweight_generation_timeout =
         Duration::from_secs(config.lightweight_generation_timeout_secs);
 
@@ -662,6 +663,7 @@ async fn start_host(
             max_attachment_bytes,
             host_registry: Some(host_registry),
             allowed_project_roots: allowed_project_roots.clone(),
+            default_projects_dir: default_projects_dir.clone(),
             data_dir: data_dir.clone(),
             supports_sdk_bridge,
             lightweight_generation_timeout,

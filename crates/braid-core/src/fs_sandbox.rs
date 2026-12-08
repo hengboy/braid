@@ -11,9 +11,28 @@ use std::path::{Component, Path, PathBuf};
 
 use braid_protocol::http::{FsListEntry, FsListEntryKind, FsListResponse};
 
+/// Longest project name a single directory segment may carry.
+const MAX_PROJECT_NAME_CHARS: usize = 128;
+
 /// Directory listings confined to a set of allowed roots.
 pub struct FsSandbox {
     roots: Vec<PathBuf>,
+}
+
+/// Why a proposed project directory could not be validated or resolved for creation.
+#[derive(Debug)]
+pub enum CreatableTargetError {
+    /// The requested project name is not a single usable directory segment.
+    InvalidName(String),
+    /// The requested default branch is not an acceptable single-branch Git ref.
+    InvalidBranch(String),
+    /// The parent or target lies outside the allowed roots, inside the host data directory, or
+    /// behind an escaping symlink.
+    Forbidden,
+    /// The target directory already exists.
+    Exists,
+    /// The filesystem call failed for another reason.
+    Io(std::io::Error),
 }
 
 /// Why a sandboxed listing was refused or could not be produced.
@@ -27,10 +46,132 @@ pub enum FsSandboxError {
     Io(std::io::Error),
 }
 
+/// Validate a project name as exactly one directory segment.
+///
+/// A name must be non-empty, at most 128 characters, not `.` or `..`, and free of `/`, `\`, NUL and
+/// control characters, so joining it to a parent directory can never move the target elsewhere.
+pub fn validate_project_name(name: &str) -> Result<(), CreatableTargetError> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err(CreatableTargetError::InvalidName(
+            "name is required".to_owned(),
+        ));
+    }
+    if name.chars().count() > MAX_PROJECT_NAME_CHARS {
+        return Err(CreatableTargetError::InvalidName(format!(
+            "name must be at most {MAX_PROJECT_NAME_CHARS} characters"
+        )));
+    }
+    if name == "." || name == ".." {
+        return Err(CreatableTargetError::InvalidName(
+            "name must not be `.` or `..`".to_owned(),
+        ));
+    }
+    if name
+        .chars()
+        .any(|character| matches!(character, '/' | '\\' | '\0'))
+    {
+        return Err(CreatableTargetError::InvalidName(
+            "name must not contain a path separator or NUL".to_owned(),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(CreatableTargetError::InvalidName(
+            "name must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a default branch as a single-branch Git ref.
+///
+/// The value must be non-empty after trimming, must not start with `-` or `.`, must not end with
+/// `.` or `.lock`, and must avoid every character and sequence Git refuses in a ref while staying a
+/// single segment, so it can be handed to `git init -b` without a nested ref.
+pub fn validate_project_branch(branch: &str) -> Result<(), CreatableTargetError> {
+    let invalid = |message: &str| Err(CreatableTargetError::InvalidBranch(message.to_owned()));
+    if branch.trim().is_empty() {
+        return invalid("default_branch must not be blank");
+    }
+    if branch.starts_with('-') {
+        return invalid("default_branch must not start with `-`");
+    }
+    if branch.starts_with('.') {
+        return invalid("default_branch must not start with `.`");
+    }
+    if branch.ends_with('.') {
+        return invalid("default_branch must not end with `.`");
+    }
+    if branch.ends_with(".lock") {
+        return invalid("default_branch must not end with `.lock`");
+    }
+    if branch.contains("..") || branch.contains("@{") {
+        return invalid("default_branch must not contain `..` or `@{`");
+    }
+    if branch.chars().any(|character| {
+        character.is_whitespace()
+            || character.is_control()
+            || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '/')
+    }) {
+        return invalid("default_branch must be a single Git branch name");
+    }
+    Ok(())
+}
+
 impl FsSandbox {
     /// Build a sandbox over `roots`, as configured. Roots are resolved again per request.
     pub fn new(roots: Vec<PathBuf>) -> FsSandbox {
         FsSandbox { roots }
+    }
+
+    /// Resolve the directory `<parent>/<name>` that a request may create.
+    ///
+    /// The parent must be absolute and free of `..`, and its nearest existing ancestor is
+    /// canonicalized so a symlink cannot carry the target elsewhere. Both the canonical parent and
+    /// an already existing target must stay inside one of the allowed roots and outside `data_dir`,
+    /// and a name starting with `.` is refused so a hidden directory is never created. The returned
+    /// path is the canonical parent joined with `name`; an existing target answers
+    /// [`CreatableTargetError::Exists`].
+    pub fn resolve_creatable_target(
+        &self,
+        parent: &Path,
+        name: &str,
+        data_dir: &Path,
+    ) -> Result<PathBuf, CreatableTargetError> {
+        validate_project_name(name)?;
+        if !parent.is_absolute()
+            || parent
+                .components()
+                .any(|component| component == Component::ParentDir)
+        {
+            return Err(CreatableTargetError::Forbidden);
+        }
+        if name.starts_with('.') {
+            return Err(CreatableTargetError::Forbidden);
+        }
+        let roots = self.eligible_roots();
+        if roots.is_empty() {
+            return Err(CreatableTargetError::Forbidden);
+        }
+        let data_dir = std::fs::canonicalize(data_dir).map_err(CreatableTargetError::Io)?;
+        let canonical_parent = canonicalize_existing_ancestor(parent)?;
+        if !roots.iter().any(|root| canonical_parent.starts_with(root))
+            || canonical_parent.starts_with(&data_dir)
+        {
+            return Err(CreatableTargetError::Forbidden);
+        }
+        let target = canonical_parent.join(name);
+        match std::fs::canonicalize(&target) {
+            Ok(canonical) => {
+                if !roots.iter().any(|root| canonical.starts_with(root))
+                    || canonical.starts_with(&data_dir)
+                {
+                    return Err(CreatableTargetError::Forbidden);
+                }
+                Err(CreatableTargetError::Exists)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(target),
+            Err(error) => Err(CreatableTargetError::Io(error)),
+        }
     }
 
     /// List `path`, or the allowed roots themselves when `path` is absent or empty.
@@ -146,6 +287,35 @@ fn canonical_inside(roots: &[PathBuf], requested: &str) -> Result<PathBuf, FsSan
     Ok(canonical)
 }
 
+/// Canonicalize `path`, completing the parts that do not exist yet below its nearest ancestor.
+///
+/// A missing tail is appended to the canonical nearest existing ancestor, so a path that a request
+/// may still create is validated against the real location of its parent. A chain that reaches the
+/// filesystem root without finding an existing ancestor is refused.
+fn canonicalize_existing_ancestor(path: &Path) -> Result<PathBuf, CreatableTargetError> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match std::fs::canonicalize(current) {
+            Ok(canonical) => {
+                let mut resolved = canonical;
+                for part in missing.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+                    return Err(CreatableTargetError::Forbidden);
+                };
+                missing.push(name.to_owned());
+                current = parent;
+            }
+            Err(error) => return Err(CreatableTargetError::Io(error)),
+        }
+    }
+}
+
 /// Read one directory, sorted by name, without following entry symlinks.
 fn read_entries(dir: &Path) -> Result<Vec<FsListEntry>, FsSandboxError> {
     let mut entries = Vec::new();
@@ -207,6 +377,31 @@ impl std::error::Error for FsSandboxError {
         match self {
             FsSandboxError::Io(error) => Some(error),
             FsSandboxError::Forbidden | FsSandboxError::NotFound => None,
+        }
+    }
+}
+
+impl fmt::Display for CreatableTargetError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CreatableTargetError::InvalidName(message)
+            | CreatableTargetError::InvalidBranch(message) => formatter.write_str(message),
+            CreatableTargetError::Forbidden => {
+                formatter.write_str("the project directory is outside the allowed project roots")
+            }
+            CreatableTargetError::Exists => {
+                formatter.write_str("the project directory already exists")
+            }
+            CreatableTargetError::Io(error) => write!(formatter, "filesystem error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for CreatableTargetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CreatableTargetError::Io(error) => Some(error),
+            _ => None,
         }
     }
 }
