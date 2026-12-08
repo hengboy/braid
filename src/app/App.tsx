@@ -1,6 +1,7 @@
 import type { DiffQueryParams } from "@braid/client-runtime";
 import {
   type BraidStoreApi,
+  type ComposerDefaultPreferences,
   checkpointKeys,
   diffKeys,
   type FollowUpBehavior,
@@ -52,7 +53,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { PanelLeft, Plus, Search, X } from "lucide-react";
+import { PanelLeft, Search, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -94,10 +95,10 @@ import {
   SidebarFooter,
   type SidebarTool,
 } from "../features/projects/SidebarFooter";
-import { SidebarNewThreadMenu } from "../features/projects/SidebarNewThreadMenu";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
 import { WorkbenchPanel } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
+import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
@@ -552,6 +553,16 @@ export function App({ client, manager }: AppProps) {
     : null;
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
+  // A fresh draft and a newly created thread both start from the last-used
+  // posture the active host can still offer.
+  const resolvedComposerDefaults = useMemo(
+    () =>
+      resolveComposerDefaults(
+        preferences.composerDefaults,
+        descriptor?.available_providers ?? [],
+      ),
+    [preferences.composerDefaults, descriptor],
+  );
 
   // The multi-host manager owns its rows outside the single-client store, so a
   // version counter re-reads them whenever the manager reports a change.
@@ -644,14 +655,18 @@ export function App({ client, manager }: AppProps) {
   const [explicitProjectId, setExplicitProjectId] = useState<string | null>(
     null,
   );
-  /** The Braid mark selected the empty thread workspace, hiding any thread. */
-  const [atHome, setAtHome] = useState(false);
+  /**
+   * The Braid mark selected the No Project draft, hiding any thread. A fresh
+   * launch starts here so the operator can chat without picking a history row.
+   */
+  const [atHome, setAtHome] = useState(true);
   /**
    * Project the New Thread action and composer target, kept independent of the
-   * conversation the workspace currently shows.
+   * conversation the workspace currently shows. The initial draft targets the
+   * hidden No Project space, which is ensured on first submission.
    */
   const [newThreadProjectId, setNewThreadProjectId] = useState<string | null>(
-    null,
+    NO_PROJECT_ID,
   );
   const [history, setHistory] = useState<NavigationHistory>(
     emptyNavigationHistory,
@@ -690,13 +705,28 @@ export function App({ client, manager }: AppProps) {
   // The header capsule and the panel beneath it; a pointer press outside one
   // of them dismisses the popover.
   const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
+  /** Host the shell was last rendered for, so a switch runs its landing once. */
+  const previousHostId = useRef(client.hostId);
+  const pendingJumpRef = useRef(pendingJump);
+  pendingJumpRef.current = pendingJump;
 
-  // A tool page and its transient notice belong to the host that opened them,
-  // and a pending New Thread target names the previous host's project ids.
+  // A tool page, its transient notice and the draft target belong to the host
+  // that opened them. A host switch without an explicit thread jump lands on
+  // the No Project draft; a held jump keeps its own thread and project.
   useEffect(() => {
+    if (previousHostId.current === client.hostId) {
+      return;
+    }
+    previousHostId.current = client.hostId;
     setToolPage(null);
     setUndoNotice(null);
-    setNewThreadProjectId(null);
+    if (pendingJumpRef.current?.hostId === client.hostId) {
+      return;
+    }
+    setAtHome(true);
+    setNewThreadProjectId(NO_PROJECT_ID);
+    setExplicitThreadId(null);
+    setExplicitProjectId(null);
   }, [client.hostId]);
 
   // A tool page owns the single workspace Back control, so the thread-history
@@ -808,10 +838,12 @@ export function App({ client, manager }: AppProps) {
     }
   };
 
-  /** Returns the Braid mark to the empty thread workspace. */
+  /** Returns the Braid mark to the No Project draft workspace. */
   const goToHome = () => {
     setAtHome(true);
-    setNewThreadProjectId(null);
+    setNewThreadProjectId(NO_PROJECT_ID);
+    setExplicitThreadId(null);
+    setExplicitProjectId(null);
     setHistory((current) => goHome(current));
   };
 
@@ -1096,7 +1128,9 @@ export function App({ client, manager }: AppProps) {
   })();
   // A header click sets the next New Thread and composer target without moving
   // the visible selection. A pending id that is not No Project and no longer a
-  // known project falls back to the project the workspace shows.
+  // known project falls back to the project the workspace shows. The hidden
+  // space only carries the draft once the host created it; a host that has not
+  // created it and already lists a project drafts in that project instead.
   const newThreadProjectTarget =
     newThreadProjectId === NO_PROJECT_ID ||
     (newThreadProjectId !== null &&
@@ -1127,11 +1161,16 @@ export function App({ client, manager }: AppProps) {
     },
     null,
   );
+  // The draft hides any conversation, so a fresh launch and every Braid home
+  // return select no historical row. An explicit thread navigation still
+  // selects its row, and a host switch without a jump lands back on the draft.
   const selectedThreadId = atHome
     ? null
     : explicitThread?.project_id === selectedProjectId
       ? explicitThread.thread_id
-      : (newestProjectThread?.thread_id ?? null);
+      : explicitProjectId === NO_PROJECT_ID
+        ? null
+        : (newestProjectThread?.thread_id ?? null);
   const selectedThread = useMemo(
     () =>
       selectedThreadId
@@ -1843,6 +1882,7 @@ export function App({ client, manager }: AppProps) {
       setAtHome(false);
       setNewThreadProjectId(NO_PROJECT_ID);
       setExplicitProjectId(NO_PROJECT_ID);
+      setExplicitThreadId(null);
       return true;
     } catch (error) {
       setCommandError(describeError(error));
@@ -1925,20 +1965,15 @@ export function App({ client, manager }: AppProps) {
     revealProject(projectId);
     setNewThreadProjectId(projectId);
     setAtHome(false);
-    const provider =
-      descriptor?.available_providers.find(
-        (candidate) => candidate.health.status === "ready",
-      ) ?? descriptor?.available_providers[0];
-    const model = provider?.models[0];
     let result: unknown;
     try {
       result = await client.submit({
         method: "thread_create",
         project_id: projectId,
-        provider: provider?.provider_id ?? "codex",
-        model: model?.model_id ?? "",
-        reasoning_effort: model?.default_reasoning_effort ?? null,
-        permission_mode: "supervised",
+        provider: resolvedComposerDefaults.providerId,
+        model: resolvedComposerDefaults.modelId,
+        reasoning_effort: resolvedComposerDefaults.reasoningEffort,
+        permission_mode: resolvedComposerDefaults.permissionMode,
         interaction_mode: "normal",
         workspace_mode: workspaceMode,
         command_id: nextCommandId(),
@@ -2028,22 +2063,102 @@ export function App({ client, manager }: AppProps) {
     }
   };
 
-  const submitMessage = (draft: ComposerDraft) => {
-    if (!selectedThread) {
-      return;
+  const submitMessage = (draft: ComposerDraft): Promise<boolean> => {
+    if (selectedThread) {
+      void runCommand({
+        method: "message_submit",
+        thread_id: selectedThread.thread_id,
+        message: { text: draft.text, attachments: draft.attachments },
+        dispatch_mode: draft.dispatchMode,
+        delivery_intent: draft.deliveryIntent,
+        interaction_mode: draft.interactionMode,
+        permission_mode: draft.permissionMode,
+        provider: draft.provider,
+        model: draft.model,
+        reasoning_effort: draft.reasoningEffort,
+      });
+      return Promise.resolve(true);
     }
-    void runCommand({
-      method: "message_submit",
-      thread_id: selectedThread.thread_id,
-      message: { text: draft.text, attachments: draft.attachments },
-      dispatch_mode: draft.dispatchMode,
-      delivery_intent: draft.deliveryIntent,
-      interaction_mode: draft.interactionMode,
-      permission_mode: draft.permissionMode,
-      provider: draft.provider,
-      model: draft.model,
-      reasoning_effort: draft.reasoningEffort,
-    });
+    const targetProjectId = newThreadProjectTarget;
+    if (!targetProjectId) {
+      return Promise.resolve(false);
+    }
+    return startThreadFromDraft(targetProjectId, draft);
+  };
+
+  /**
+   * Creates a thread for a draft submission and sends its first message. The
+   * hidden No Project space is ensured first, because the host rejects a
+   * thread_create for a project row that does not exist yet. A failure leaves
+   * the draft untouched and reports through the dismissible command error.
+   */
+  const startThreadFromDraft = async (
+    projectId: string,
+    draft: ComposerDraft,
+  ): Promise<boolean> => {
+    try {
+      if (projectId === NO_PROJECT_ID) {
+        const hidden = await client.http.ensureNoProject?.();
+        if (!hidden) {
+          setCommandError("This host cannot open the No Project space.");
+          return false;
+        }
+        queryClient.setQueryData(noProjectKey, hidden);
+      }
+      const result = await runCommand({
+        method: "thread_create",
+        project_id: projectId,
+        provider: draft.provider,
+        model: draft.model,
+        reasoning_effort: draft.reasoningEffort,
+        permission_mode: draft.permissionMode,
+        interaction_mode: draft.interactionMode,
+        workspace_mode: "auto",
+      });
+      if (asRecord(result)?.ok === false) {
+        return false;
+      }
+      const created = createdThreadFromCommand(result);
+      if (!created) {
+        return false;
+      }
+      const current =
+        client.store.getState().hosts[client.hostId]?.threads ?? [];
+      if (!current.some((thread) => thread.thread_id === created.thread_id)) {
+        client.store.setThreads(client.hostId, projectId, [
+          ...current,
+          created,
+        ]);
+      }
+      setNewThreadProjectId(projectId);
+      setExplicitProjectId(projectId);
+      // The hidden space stays on its draft after the first message, because
+      // that draft is the default landing; a project conversation opens its
+      // own detail instead.
+      if (projectId !== NO_PROJECT_ID) {
+        setExplicitThreadId(created.thread_id);
+      }
+      setAtHome(false);
+      await runCommand({
+        method: "message_submit",
+        thread_id: created.thread_id,
+        message: { text: draft.text, attachments: draft.attachments },
+        dispatch_mode: draft.dispatchMode,
+        delivery_intent: draft.deliveryIntent,
+        interaction_mode: draft.interactionMode,
+        permission_mode: draft.permissionMode,
+        provider: draft.provider,
+        model: draft.model,
+        reasoning_effort: draft.reasoningEffort,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: threadKeys.all(client.hostId),
+      });
+      return true;
+    } catch (error) {
+      setCommandError(describeError(error));
+      return false;
+    }
   };
 
   const changeFollowUpBehavior = (behavior: FollowUpBehavior) => {
@@ -2362,21 +2477,11 @@ export function App({ client, manager }: AppProps) {
     client.store.setPreferences({ favoriteModels });
   };
 
-  // A pointer press outside the capsule and its panel dismisses the popover.
-  useEffect(() => {
-    if (!hostsOpen) {
-      return;
-    }
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target && hostSwitcherRef.current?.contains(target)) {
-        return;
-      }
-      setHostsOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [hostsOpen]);
+  // An explicit model, effort, permission or submission choice becomes the
+  // posture every later fresh draft starts from.
+  const updateComposerDefaults = (defaults: ComposerDefaultPreferences) => {
+    client.store.setPreferences({ composerDefaults: defaults });
+  };
 
   // Escape dismisses the transient host popover, the narrow sidebar overlay and
   // the narrow review overlay, outermost surface first. The desktop drawer keeps
@@ -2689,6 +2794,29 @@ export function App({ client, manager }: AppProps) {
 
   const desktopHosts = platformMode === "tauri" && manager ? manager : null;
 
+  // One mounted switcher node serves the composer's host panel; desktop mode
+  // offers it even for a single local host so operators can add a peer or open
+  // the approval inbox. Browser mode passes none and keeps static status text.
+  const hostSwitcherNode = desktopHosts ? (
+    <HostSwitcher
+      hosts={managedHosts}
+      activeHostId={desktopHosts.activeHostId?.() ?? client.hostId}
+      onSelect={(hostId) => {
+        desktopHosts.selectHost?.(hostId);
+        setHostsOpen(false);
+      }}
+      onAdd={() => setHostDialog({ mode: "create" })}
+      onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
+      onToggle={toggleHost}
+      onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
+      totalPendingApprovals={totalPendingApprovals}
+      onOpenApprovals={() => {
+        setHostsOpen(false);
+        setApprovalsOpen(true);
+      }}
+    />
+  ) : undefined;
+
   const updateCenter = useUpdateCenter(client, descriptor);
 
   const sidebarBody = (
@@ -2708,54 +2836,13 @@ export function App({ client, manager }: AppProps) {
       </div>
       <div className="relative shrink-0" ref={hostSwitcherRef}>
         <HostHeader
-          descriptor={descriptor}
           macTitlebar={macTitlebar}
-          interactive={desktopHosts !== null}
-          open={hostsOpen}
-          pendingApprovals={totalPendingApprovals}
-          onToggleHosts={() => setHostsOpen((open) => !open)}
           canGoBack={historyAvailability.canBack}
           canGoForward={historyAvailability.canForward}
           onBack={navigateBack}
           onForward={navigateForward}
           onHome={goToHome}
           onCollapse={() => setSidebarCollapsed(true)}
-        />
-        {desktopHosts ? (
-          <div
-            hidden={!hostsOpen}
-            className="absolute inset-x-2 top-full z-30 mt-1 max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl"
-          >
-            <HostSwitcher
-              hosts={managedHosts}
-              activeHostId={desktopHosts.activeHostId?.() ?? client.hostId}
-              onSelect={(hostId) => {
-                desktopHosts.selectHost?.(hostId);
-                setHostsOpen(false);
-              }}
-              onAdd={() => setHostDialog({ mode: "create" })}
-              onEdit={(hostId) => setHostDialog({ mode: "edit", hostId })}
-              onToggle={toggleHost}
-              onRemove={(hostId) => setHostDialog({ mode: "remove", hostId })}
-              totalPendingApprovals={totalPendingApprovals}
-              onOpenApprovals={() => {
-                setHostsOpen(false);
-                setApprovalsOpen(true);
-              }}
-            />
-          </div>
-        ) : null}
-      </div>
-      <div className="flex shrink-0 flex-col gap-1.5 px-3 pb-2">
-        <SidebarNewThreadMenu
-          projects={knownProjects}
-          noProjectProject={noProjectProject}
-          currentProjectId={newThreadProjectTarget}
-          noProjectCurrent={newThreadProjectId === NO_PROJECT_ID}
-          onCreateThread={(projectId) =>
-            void newThreadForProject(projectId, "auto")
-          }
-          loading={projectsQuery.isPending && projects.length === 0}
         />
       </div>
       <SidebarProviderUpdatePill
@@ -2900,6 +2987,7 @@ export function App({ client, manager }: AppProps) {
   );
 
   const toolBack = () => setToolPage(null);
+
   const toolBody =
     toolPage === "usage" ? (
       <UsagePanel
@@ -3001,6 +3089,14 @@ export function App({ client, manager }: AppProps) {
         }
         activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
         onSelectHost={desktopHosts?.selectHost}
+        macTitlebar={macTitlebar}
+        hostSwitcher={hostSwitcherNode}
+        hostsOpen={hostsOpen}
+        onToggleHosts={
+          desktopHosts ? () => setHostsOpen((open) => !open) : undefined
+        }
+        onCloseHosts={() => setHostsOpen(false)}
+        pendingApprovals={totalPendingApprovals}
         projects={knownProjects}
         selectedProjectId={newThreadProjectTarget}
         onSelectProject={(projectId) => {
@@ -3017,6 +3113,8 @@ export function App({ client, manager }: AppProps) {
         favoriteModels={preferences.favoriteModels}
         onToggleFavoriteModel={toggleFavoriteModel}
         onRefreshProviders={() => void refreshProviders()}
+        composerDefaults={preferences.composerDefaults}
+        onComposerDefaultsChange={updateComposerDefaults}
       />
     ) : (
       <section
@@ -3169,17 +3267,11 @@ export function App({ client, manager }: AppProps) {
       data-titlebar={macTitlebar ? "macos" : undefined}
     >
       {!sidebarVisible ? (
-        <div className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1 py-2 text-muted-foreground shadow-lg">
-          <button
-            type="button"
-            aria-label="New Thread"
-            title="New Thread"
-            disabled={!newThreadProjectTarget}
-            onClick={() => void newThread("auto")}
-            className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:opacity-40"
-          >
-            <Plus aria-hidden="true" className="size-3.5" />
-          </button>
+        <div
+          className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1 py-2 text-muted-foreground shadow-lg"
+          data-testid="collapsed-sidebar-strip"
+          data-tauri-drag-region={macTitlebar ? "deep" : undefined}
+        >
           <button
             type="button"
             aria-label="Show sidebar"

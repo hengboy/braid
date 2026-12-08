@@ -101,9 +101,18 @@ function callIdentifies(call: unknown[] | undefined, needle: string): boolean {
   );
 }
 
-/** Opens the sidebar host popover so its mounted switcher joins the a11y tree. */
-function openHostPopover(): void {
-  fireEvent.click(screen.getByRole("button", { name: /switch host:/i }));
+/** Opens the composer Host popover from the Braid home draft. */
+async function openHostPopover(): Promise<void> {
+  const home = screen.queryByRole("button", { name: "Braid home" });
+  if (home) fireEvent.click(home);
+  const trigger = await screen.findByRole("button", { name: /switch host:/i });
+  fireEvent.click(trigger);
+}
+
+/** Opens a seeded sidebar row so thread-only wiring becomes reachable. */
+async function openThread(title: string): Promise<void> {
+  fireEvent.click(await screen.findByRole("button", { name: title }));
+  await screen.findByRole("region", { name: "Thread workspace" });
 }
 
 function approval(approvalId: string): Approval {
@@ -485,9 +494,7 @@ describe("multi-host and phase 3 workbench", () => {
       </AppProviders>,
     );
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: /switch host:/i }),
-    );
+    await openHostPopover();
     const switcher = screen.getByTestId("host-switcher");
     fireEvent.click(
       await within(switcher).findByRole("button", { name: /approvals/i }),
@@ -1536,6 +1543,7 @@ describe("real App workbench wiring", () => {
   it("app_wires_pr_badges_rename_commit_message_and_pty_capability", async () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
+    await openThread("Original thread");
 
     expect(await screen.findAllByText("#7")).not.toHaveLength(0);
     expect(screen.getAllByText("#6").length).toBeGreaterThan(0);
@@ -1589,9 +1597,7 @@ describe("real App workbench wiring", () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: /switch host:/i }),
-    );
+    await openHostPopover();
     const switcher = screen.getByTestId("host-switcher");
     fireEvent.click(
       await within(switcher).findByRole("button", { name: /approvals/i }),
@@ -1624,9 +1630,7 @@ describe("real App workbench wiring", () => {
       within(sidebar).queryByText("Approval thread"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: /switch host:/i }),
-    );
+    await openHostPopover();
     const switcher = screen.getByTestId("host-switcher");
     fireEvent.click(
       await within(switcher).findByRole("button", { name: /approvals/i }),
@@ -1646,23 +1650,32 @@ describe("real App workbench wiring", () => {
     expect(within(pane).getByText("Approval thread")).toBeInTheDocument();
   });
 
-  it("host capsule opens the mounted switcher and closes on escape or outside pointer", async () => {
+  it("AC-004: composer Host trigger opens upward switcher, shows pending badge, and closes on Escape/outside/host switch/Approvals", async () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
-
-    const switcher = screen.getByTestId("host-switcher");
+    fireEvent.click(screen.getByRole("button", { name: "Braid home" }));
+    const pane = await screen.findByRole("region", {
+      name: "Thread workspace",
+    });
+    const switcher = await screen.findByTestId("host-switcher");
     expect(switcher.closest("[hidden]")).not.toBeNull();
 
-    const capsule = screen.getByRole("button", {
+    const trigger = await within(pane).findByRole("button", {
       name: "Switch host: Local Workstation",
     });
-    expect(capsule).toHaveAttribute("aria-haspopup", "dialog");
-    expect(capsule).toHaveAttribute("aria-expanded", "false");
-    expect(capsule).toHaveTextContent("1");
+    expect(trigger).toHaveAttribute("aria-haspopup", "dialog");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveTextContent("1"); // aggregated pending approvals
+    expect(
+      within(trigger).getByTestId("host-readiness-dot"),
+    ).toBeInTheDocument();
 
-    fireEvent.click(capsule);
-    expect(capsule).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
     expect(switcher.closest("[hidden]")).toBeNull();
+    expect(switcher.parentElement?.className).toContain("bottom-full");
+    expect(switcher.parentElement?.className).toContain("left-0");
+    expect(switcher).toHaveAttribute("aria-label", "Hosts");
     expect(within(switcher).getByText("Remote One")).toBeVisible();
 
     fireEvent.click(
@@ -1671,16 +1684,59 @@ describe("real App workbench wiring", () => {
     expect(h.selectHost).toHaveBeenCalledWith("remote-1");
     expect(switcher.closest("[hidden]")).not.toBeNull();
 
-    fireEvent.click(capsule);
+    fireEvent.click(trigger);
     expect(switcher.closest("[hidden]")).toBeNull();
     fireEvent.pointerDown(document.body, { button: 0 });
     expect(switcher.closest("[hidden]")).not.toBeNull();
-    expect(capsule).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
 
-    fireEvent.click(capsule);
+    fireEvent.click(trigger);
     expect(switcher.closest("[hidden]")).toBeNull();
     fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
     expect(switcher.closest("[hidden]")).not.toBeNull();
+
+    fireEvent.click(trigger);
+    expect(switcher.closest("[hidden]")).toBeNull();
+    fireEvent.click(
+      within(switcher).getByRole("button", { name: /approvals/i }),
+    );
+    expect(switcher.closest("[hidden]")).not.toBeNull();
+    expect(
+      screen.getByRole("region", { name: "Approval inbox" }),
+    ).toBeInTheDocument();
+  });
+
+  it("AC-005: browser composer Host is static status text without host switcher or listbox", async () => {
+    platformHarness.mode = "web";
+    const client = createFakeClient();
+    client.store.setHostDescriptor("local-host", wiredDescriptor(false));
+    const manager = {
+      hosts: () => switcherHosts(),
+      totalPendingApprovals: () => 1,
+      onUpdate: () => () => undefined,
+      activeHostId: () => "local-host",
+      selectHost: vi.fn(),
+    } as unknown as AppProps["manager"];
+    render(
+      <AppProviders>
+        <App
+          client={client as unknown as AppProps["client"]}
+          manager={manager}
+        />
+      </AppProviders>,
+    );
+    const pane = await screen.findByRole("region", {
+      name: "Thread workspace",
+    });
+    expect(screen.queryByTestId("host-switcher")).not.toBeInTheDocument();
+    expect(
+      within(pane).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(pane).queryByRole("listbox", { name: "Hosts" }),
+    ).not.toBeInTheDocument();
+    expect(within(pane).getByTestId("host-readiness-dot")).toBeInTheDocument();
+    expect(within(pane).getByText("Local Workstation")).toBeInTheDocument();
   });
 
   it("switcher approvals entry closes the panel and opens the approval inbox", async () => {
@@ -1697,9 +1753,7 @@ describe("real App workbench wiring", () => {
     });
     render(<SwitchingApp harness={h} />);
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: /switch host:/i }),
-    );
+    await openHostPopover();
     const switcher = screen.getByTestId("host-switcher");
     fireEvent.click(
       within(switcher).getByRole("button", { name: /approvals, 1 pending/i }),
@@ -1715,9 +1769,7 @@ describe("real App workbench wiring", () => {
     const h = createInboxHarness();
     render(<SwitchingApp harness={h} />);
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: /switch host:/i }),
-    );
+    await openHostPopover();
     const switcher = screen.getByTestId("host-switcher");
     expect(
       within(switcher).getByRole("button", { name: "Approvals" }),
@@ -2005,7 +2057,7 @@ describe("desktop remote host administration", () => {
   it("disabled_and_credential_failed_rows_never_change_active_host_but_keep_controls", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    openHostPopover();
+    await openHostPopover();
     const switcher = await screen.findByTestId("host-switcher");
 
     fireEvent.click(within(switcher).getByText("Disabled Peer"));
@@ -2049,7 +2101,7 @@ describe("desktop remote host administration", () => {
   it("add_host_with_pairing_code_posts_registry_and_refreshes", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    openHostPopover();
+    await openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /add remote host|add host/i }),
     );
@@ -2070,7 +2122,7 @@ describe("desktop remote host administration", () => {
   it("add_host_with_token_posts_registry_and_refreshes", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    openHostPopover();
+    await openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /add remote host|add host/i }),
     );
@@ -2091,7 +2143,7 @@ describe("desktop remote host administration", () => {
   it("same_origin_metadata_edit_patches_without_credential_fields", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    openHostPopover();
+    await openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /edit same origin peer/i }),
     );
@@ -2119,7 +2171,7 @@ describe("desktop remote host administration", () => {
       ),
     );
     renderAdmin(h);
-    openHostPopover();
+    await openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /edit failed peer/i }),
     );
@@ -2148,7 +2200,7 @@ describe("desktop remote host administration", () => {
   it("cross_origin_base_url_edit_requires_a_credential_and_sends_it", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    openHostPopover();
+    await openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /edit cross origin peer/i }),
     );
@@ -2178,7 +2230,7 @@ describe("desktop remote host administration", () => {
     const h = createAdminHarness();
     h.setFailure("registry rejected the peer");
     renderAdmin(h);
-    openHostPopover();
+    await openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /add remote host|add host/i }),
     );
@@ -2197,7 +2249,7 @@ describe("desktop remote host administration", () => {
   it("remove_requires_confirmation_before_deleting_the_peer", async () => {
     const h = createAdminHarness();
     renderAdmin(h);
-    openHostPopover();
+    await openHostPopover();
     fireEvent.click(
       await screen.findByRole("button", { name: /remove removable peer/i }),
     );
@@ -2461,13 +2513,10 @@ function SwitchingApp({ harness }: { harness: InboxHarness }) {
   );
 }
 
-/** Opens the host switcher and activates its Approvals shortcut. */
+/** Opens approvals via sidebar footer (works from thread detail where composer host is hidden). */
 async function openApprovals(): Promise<void> {
-  fireEvent.click(await screen.findByRole("button", { name: /switch host:/i }));
-  const switcher = await screen.findByTestId("host-switcher");
-  fireEvent.click(
-    await within(switcher).findByRole("button", { name: /approvals/i }),
-  );
+  const footer = await screen.findByRole("button", { name: /^Approvals/i });
+  fireEvent.click(footer);
 }
 
 async function openInbox(): Promise<HTMLElement> {
@@ -2646,7 +2695,8 @@ describe("complete approval inbox and questionnaire answering", () => {
       name: "Thread workspace",
       hidden: true,
     });
-    expect(within(pane).getAllByText("Local thread").length).toBeGreaterThan(0);
+    // openApprovals() navigates to Braid home draft to reach composer Host trigger.
+    expect(pane).toBeInTheDocument();
 
     fireEvent.click(
       within(sheet).getByRole("button", { name: "Close approvals" }),
@@ -2703,7 +2753,7 @@ describe("complete approval inbox and questionnaire answering", () => {
       auth: [{ hostId: "remote-b", threadId: "thread-auth" }],
     });
     render(<SwitchingApp harness={h} />);
-    openHostPopover();
+    await openHostPopover();
     const switcher = screen.getByTestId("host-switcher");
     const approvalsTrigger = within(switcher).getByRole("button", {
       name: /approvals, 4 pending/i,

@@ -1,7 +1,9 @@
+import { useId } from "react";
+
 /**
- * Inline brand marks for the agent providers a host can offer. Every mark is
- * filled vector art drawn in `currentColor`, so it follows the workbench theme
- * and never depends on a remote asset or a new dependency.
+ * Inline brand marks for the agent providers a host can offer. Codex and Claude
+ * carry their brand colours, the remaining marks keep `currentColor` so they
+ * follow the workbench theme, and no mark depends on a remote asset.
  */
 type AgentBrand = "codex" | "claude" | "opencode" | "generic";
 
@@ -55,9 +57,31 @@ function GenericMark() {
   );
 }
 
-const BRAND_PATHS: Record<Exclude<AgentBrand, "generic">, string> = {
-  codex: CODEX_PATH,
-  claude: CLAUDE_PATH,
+/** Anthropic's terracotta, also the mark's own fill value. */
+const CLAUDE_FILL = "#D97757";
+
+/**
+ * Codex's cloud-with-prompt mark, filled by a per-instance blue-violet
+ * gradient. The id derives from `useId` sanitized for an SVG fragment
+ * reference, so two concurrent marks never share a gradient.
+ */
+function CodexMark() {
+  const gradientId = `codex-gradient-${useId().replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+  return (
+    <>
+      <defs>
+        <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#B1A7FF" />
+          <stop offset="50%" stopColor="#7A9DFF" />
+          <stop offset="100%" stopColor="#5B6BFF" />
+        </linearGradient>
+      </defs>
+      <path d={CODEX_PATH} fill={`url(#${gradientId})`} />
+    </>
+  );
+}
+
+const BRAND_PATHS: Record<"opencode", string> = {
   opencode: OPENCODE_PATH,
 };
 
@@ -88,7 +112,15 @@ export function AgentLogo({
       aria-hidden={labeled ? undefined : true}
       className={className}
     >
-      {brand === "generic" ? <GenericMark /> : <path d={BRAND_PATHS[brand]} />}
+      {brand === "generic" ? (
+        <GenericMark />
+      ) : brand === "codex" ? (
+        <CodexMark />
+      ) : brand === "claude" ? (
+        <path d={CLAUDE_PATH} fill={CLAUDE_FILL} />
+      ) : (
+        <path d={BRAND_PATHS.opencode} fill="currentColor" />
+      )}
     </svg>
   );
 }

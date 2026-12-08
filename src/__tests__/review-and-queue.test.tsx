@@ -579,6 +579,15 @@ function renderApp(client: FakeClient) {
   );
 }
 
+/** Opens a seeded sidebar row so thread-only surfaces become reachable. */
+async function openThread(
+  user: ReturnType<typeof userEvent.setup>,
+  title: string,
+): Promise<void> {
+  await user.click(await screen.findByRole("button", { name: title }));
+  await screen.findByRole("region", { name: "Thread workspace" });
+}
+
 function renderDrawer(
   client: FakeClient,
   overrides: Partial<DrawerProps> = {},
@@ -660,8 +669,21 @@ describe("review workbench, queue and attachments", () => {
       sidebar,
     );
     expect(sidebar.querySelectorAll("[data-thread-card]")).toHaveLength(1);
-    expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
+    const sidebarHeader = within(sidebar)
+      .getByRole("button", { name: "Braid home" })
+      .closest("header");
+    if (!(sidebarHeader instanceof HTMLElement)) {
+      throw new Error("sidebar header is missing");
+    }
+    expect(within(sidebarHeader).queryByText("Local")).not.toBeInTheDocument();
+    expect(
+      within(sidebarHeader).queryByTestId("host-readiness-dot"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(sidebarHeader).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
 
+    await openThread(user, "Queue audit");
     await user.click(screen.getByRole("button", { name: /review/i }));
     await user.click(await screen.findByRole("tab", { name: /diff/i }));
     await user.click(screen.getByRole("button", { name: /split/i }));
@@ -680,6 +702,8 @@ describe("review workbench, queue and attachments", () => {
     const reloaded = createFakeClient(createBraidStore());
     seed(reloaded);
     renderApp(reloaded);
+    await openThread(user, "Queue audit");
+    await user.click(await screen.findByRole("tab", { name: /diff/i }));
     expect(
       await screen.findByRole("button", { name: /split/i, pressed: true }),
     ).toBeInTheDocument();
@@ -1350,6 +1374,7 @@ describe("review workbench, queue and attachments", () => {
     client.http.getDiff.mockResolvedValue(diffPage(null));
 
     renderApp(client);
+    await openThread(user, "Queue audit");
     const composer = await screen.findByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
@@ -1383,6 +1408,7 @@ describe("review workbench, queue and attachments", () => {
     client.http.getDiff.mockResolvedValue(diffPage(null));
 
     const mounted = renderApp(client);
+    await openThread(user, "Queue audit");
     await screen.findByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
@@ -1419,6 +1445,7 @@ describe("review workbench, queue and attachments", () => {
       workspaceFixture("worktree", "cleaned"),
     ]);
     renderApp(client);
+    await openThread(user, "Queue audit");
     expect(
       await screen.findByRole("button", { name: /add context/i }),
     ).toBeDisabled();
@@ -1509,6 +1536,39 @@ describe("review workbench, queue and attachments", () => {
       /4 bytes|limit|too large/i,
     );
     expect(onUpload).not.toHaveBeenCalled();
+  });
+
+  it("standalone composer keeps the legacy host listbox path for non-App callers", async () => {
+    const user = userEvent.setup();
+    const onSelectHost = vi.fn();
+
+    render(
+      <ComposerWithContext
+        thread={threadFixture()}
+        running={false}
+        followUpBehavior="steer"
+        onFollowUpChange={() => {}}
+        onSubmit={() => {}}
+        hosts={[
+          { hostId: "local", displayName: "Local host" },
+          { hostId: "peer", displayName: "Peer host" },
+        ]}
+        activeHostId="local"
+        onSelectHost={onSelectHost}
+      />,
+    );
+
+    const hostTrigger = screen.getByRole("button", { name: /^host$/i });
+    expect(hostTrigger).toHaveAttribute("aria-haspopup", "listbox");
+    await user.click(hostTrigger);
+    const hostList = await screen.findByRole("listbox", { name: "Hosts" });
+    expect(
+      within(hostList).getAllByRole("option", { selected: true }),
+    ).toHaveLength(1);
+    await user.click(
+      within(hostList).getByRole("option", { name: /peer host/i }),
+    );
+    expect(onSelectHost).toHaveBeenCalledWith("peer");
   });
 
   it("composer context row selects host project and branch", async () => {
@@ -2551,6 +2611,7 @@ describe("review drawer terminal, quick action and diff behavior", () => {
     client.http.listCheckpoints.mockResolvedValue(checkpointList());
     client.http.getDiff.mockResolvedValue(diffPage(null));
     renderApp(client);
+    await openThread(user, "Queue audit");
 
     await waitFor(() =>
       expect(client.http.listCheckpoints).toHaveBeenCalledWith("thread-1"),
@@ -3541,6 +3602,7 @@ describe("session detail file-change evidence and Open diff", () => {
 
     renderApp(client);
 
+    await openThread(user, "Session detail");
     const root = turnRoot("turn-file-change");
     expect(
       root,
@@ -3605,6 +3667,7 @@ describe("session detail file-change evidence and Open diff", () => {
 
     renderApp(client);
 
+    await openThread(user, "Session detail");
     const root = turnRoot("turn-file-change");
     await openWorkLog(user, "turn-file-change");
     await expandEntry(user, "Edit src/missing.ts");
@@ -3659,6 +3722,7 @@ describe("session detail file-change evidence and Open diff", () => {
     ]);
 
     renderApp(client);
+    await openThread(user, "Session detail");
     const root = turnRoot("turn-file-change");
     await openWorkLog(user, "turn-file-change");
 
@@ -3728,6 +3792,7 @@ describe("session detail file-change evidence and Open diff", () => {
     client.http.getDiff.mockResolvedValue(diffIncluding("src/app.ts"));
 
     renderApp(client);
+    await openThread(user, "Session detail");
     const root = turnRoot("turn-file-change");
     await openWorkLog(user, "turn-file-change");
     await expandEntry(user, "Edit src/app.ts");
@@ -3844,6 +3909,7 @@ describe("session detail file-change evidence and Open diff", () => {
     );
 
     renderApp(client);
+    await openThread(user, "Session detail");
     const root = turnRoot("turn-file-change");
     await openWorkLog(user, "turn-file-change");
 

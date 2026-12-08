@@ -321,6 +321,15 @@ function renderApp(client: FakeClient) {
   );
 }
 
+/** Opens a seeded sidebar row so thread-only surfaces become reachable. */
+async function openThread(
+  user: ReturnType<typeof userEvent.setup>,
+  title: string,
+): Promise<void> {
+  await user.click(await screen.findByRole("button", { name: title }));
+  await screen.findByRole("region", { name: "Thread workspace" });
+}
+
 function homeButton(): HTMLElement {
   return screen.getByRole("button", { name: "Braid home" });
 }
@@ -1004,7 +1013,7 @@ describe("project-grouped sidebar search and filter", () => {
     ).toBeInTheDocument();
   });
 
-  it("creates in the current project on plain and Shift clicks of New Thread", async () => {
+  it("creates in the current project from the project row action", async () => {
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -1012,10 +1021,11 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     await sidebar();
-    const create = screen.getByRole("button", { name: "New Thread" });
-    expect(create).toBeEnabled();
+    const create = await screen.findByRole("button", {
+      name: "New thread in Alpha",
+    });
     fireEvent.click(create);
-    fireEvent.click(create, { shiftKey: true });
+    fireEvent.click(create);
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(2),
     );
@@ -1024,7 +1034,7 @@ describe("project-grouped sidebar search and filter", () => {
     ).toEqual(["proj-a", "proj-a"]);
   });
 
-  it("opens a project chooser when no project is current and creates in the chosen space", async () => {
+  it("creates in the No Project space from the project row action", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -1033,12 +1043,8 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     await sidebar();
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
-    const chooser = await screen.findByRole("dialog", {
-      name: "Choose a project",
-    });
     await user.click(
-      within(chooser).getByRole("option", { name: "No Project" }),
+      await screen.findByRole("button", { name: "New thread in No Project" }),
     );
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
@@ -1049,6 +1055,7 @@ describe("project-grouped sidebar search and filter", () => {
   });
 
   it("ignores a stored sidebar preference and drops it on the next write", async () => {
+    const user = userEvent.setup();
     localStorage.setItem(
       "braid.preferences",
       JSON.stringify({
@@ -1063,6 +1070,7 @@ describe("project-grouped sidebar search and filter", () => {
     projectsByThread.set("proj-a", ["thread-a"]);
 
     renderApp(client);
+    await openThread(user, "Alpha thread");
     const list = listScroller();
     await within(list).findByRole("button", { name: /^Alpha$/ });
     expect(within(list).getByText("Alpha thread")).toBeInTheDocument();
@@ -1073,9 +1081,7 @@ describe("project-grouped sidebar search and filter", () => {
 
     // A later preference write drops the obsolete sidebar key but keeps the
     // other groups and never stores credentials.
-    await userEvent
-      .setup()
-      .click(screen.getByRole("button", { name: "Hide sidebar" }));
+    await user.click(screen.getByRole("button", { name: "Hide sidebar" }));
     await waitFor(() => {
       const stored = JSON.parse(
         localStorage.getItem("braid.preferences") ?? "{}",
@@ -1686,7 +1692,9 @@ describe("project groups, sections and row interactions", () => {
     expect(within(workspace).getByText("New thread")).toBeInTheDocument();
     expect(dispatched(client, "thread_create")).toEqual([]);
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await user.click(
+      await screen.findByRole("button", { name: "New thread in Alpha" }),
+    );
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
@@ -1743,7 +1751,9 @@ describe("project groups, sections and row interactions", () => {
       within(workspace).getByRole("heading", { name: "Beta thread" }),
     ).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await user.click(
+      await screen.findByRole("button", { name: "New thread in Alpha" }),
+    );
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
@@ -1773,11 +1783,13 @@ describe("project groups, sections and row interactions", () => {
     await user.click(beta);
     expect(beta).toHaveAttribute("aria-expanded", "false");
     expect(within(list).queryByText("Beta thread")).toBeNull();
-    expect(
-      within(threadWorkspace()).getByRole("heading", { name: "Alpha thread" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Project" })).toHaveTextContent(
+      "Alpha",
+    );
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await user.click(
+      await screen.findByRole("button", { name: "New thread in Alpha" }),
+    );
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );

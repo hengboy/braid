@@ -57,6 +57,7 @@ import {
 } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
+import { AgentLogo } from "../components/agentic/agent-logo";
 
 const platformHarness = vi.hoisted(() => ({
   mode: "web" as "tauri" | "web",
@@ -768,6 +769,13 @@ function renderApp(client: FakeClient) {
   );
 }
 
+/** Selects an existing thread by its sidebar row title and waits for its detail. */
+async function openThread(title: string) {
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: title }));
+  await screen.findByRole("heading", { name: title });
+}
+
 /**
  * The sidebar is always project-grouped. This helper remains for compatibility
  * with older test structure and is now a no-op.
@@ -990,6 +998,18 @@ async function clickActionEntry(
   await user.click(entry as HTMLElement);
 }
 
+/** Starts a thread from the remaining project-row entry point. */
+async function clickProjectNewThread(
+  user: ReturnType<typeof userEvent.setup>,
+  projectName: string,
+): Promise<void> {
+  await user.click(
+    await screen.findByRole("button", {
+      name: `New thread in ${projectName}`,
+    }),
+  );
+}
+
 /** The checked Current branch entry in either menu or listbox form. */
 function checkedCurrentBranch(): HTMLElement | null {
   return (
@@ -1159,7 +1179,7 @@ describe("Braid workbench app flow", () => {
     localStorage.clear();
   });
 
-  it("renders host identity and readiness without provider names in the sidebar", async () => {
+  it("renders host identity and readiness in the composer without provider names in the sidebar", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
 
@@ -1168,12 +1188,17 @@ describe("Braid workbench app flow", () => {
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
-    expect(within(sidebar).getAllByText("Local Host").length).toBeGreaterThan(
-      0,
-    );
-    expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
+    expect(within(sidebar).queryByText("Local Host")).not.toBeInTheDocument();
     expect(within(sidebar).queryByText("codex")).not.toBeInTheDocument();
     expect(within(sidebar).queryByText("claude")).not.toBeInTheDocument();
+
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    expect(within(workspace).getByText("Local Host")).toBeInTheDocument();
+    expect(
+      within(workspace).getByTestId("host-readiness-dot"),
+    ).toBeInTheDocument();
   });
 
   it("removes workspace mode, host switch and the workspace strip in browser mode", async () => {
@@ -1206,7 +1231,7 @@ describe("Braid workbench app flow", () => {
     const strip = hide.parentElement as HTMLElement;
     expect(within(strip).queryByText("Workspace")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await clickProjectNewThread(user, "braid");
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toEqual([
         expect.objectContaining({ workspace_mode: "auto" }),
@@ -1214,7 +1239,7 @@ describe("Braid workbench app flow", () => {
     );
   });
 
-  it("keeps the browser host capsule a static readiness display", async () => {
+  it("keeps the browser host as non-interactive composer status without HostSwitcher", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
 
@@ -1222,22 +1247,37 @@ describe("Braid workbench app flow", () => {
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
-    const header = sidebar.querySelector("header") as HTMLElement | null;
-    expect(header).not.toBeNull();
-    expect(within(header!).getByText("Local Host")).toBeInTheDocument();
-    expect(within(header!).getByText("Ready")).toBeInTheDocument();
-    // The capsule itself stays a static display; the surrounding shell row now
-    // owns the history and Braid home controls.
+    const header = sidebar.querySelector("header");
+    if (!(header instanceof HTMLElement)) {
+      throw new Error("header missing");
+    }
+    expect(within(header).queryByText("Local Host")).not.toBeInTheDocument();
+    expect(within(header).queryByText("Ready")).not.toBeInTheDocument();
     expect(
-      within(header!).queryByRole("button", { name: /switch host:/i }),
+      within(header).queryByRole("button", { name: /switch host:/i }),
     ).not.toBeInTheDocument();
     expect(
-      within(header!).getByRole("button", { name: "Braid home" }),
+      within(header).getByRole("button", { name: "Braid home" }),
     ).toBeInTheDocument();
-    expect(header!.querySelector(".lucide-chevron-down")).toBeNull();
+
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const composer = workspace.querySelector("form");
+    if (!(composer instanceof HTMLElement)) {
+      throw new Error("composer missing");
+    }
+    expect(within(composer).getByText("Local Host")).toBeInTheDocument();
     expect(
-      within(sidebar).queryByRole("button", { name: /switch host:/i }),
+      within(composer).getByTestId("host-readiness-dot"),
+    ).toBeInTheDocument();
+    expect(
+      within(composer).queryByRole("button", { name: /switch host:/i }),
     ).not.toBeInTheDocument();
+    expect(
+      within(composer).queryByRole("listbox", { name: "Hosts" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("host-switcher")).not.toBeInTheDocument();
   });
 
   it("renders one grouped sidebar beside the workspace", async () => {
@@ -1271,15 +1311,17 @@ describe("Braid workbench app flow", () => {
     expect(screen.getByRole("complementary", { name: /projects/i })).toBe(
       sidebar,
     );
-    expect(within(sidebar).getAllByText("Local Host").length).toBeGreaterThan(
-      0,
-    );
-    expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
+    expect(within(sidebar).queryByText("Local Host")).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText("Ready")).not.toBeInTheDocument();
     expect(within(sidebar).queryByText("codex")).not.toBeInTheDocument();
     expect(within(sidebar).queryByText("claude")).not.toBeInTheDocument();
     const workspace = screen.getByRole("region", {
       name: /thread workspace/i,
     });
+    expect(within(workspace).getByText("Local Host")).toBeInTheDocument();
+    expect(
+      within(workspace).getByTestId("host-readiness-dot"),
+    ).toBeInTheDocument();
     expect(sidebar).not.toContainElement(workspace);
     expect(
       await within(sidebar).findByText("Alpha thread"),
@@ -1401,6 +1443,7 @@ describe("Braid workbench app flow", () => {
     );
 
     renderApp(client);
+    await openThread("Alpha");
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
@@ -1450,19 +1493,21 @@ describe("Braid workbench app flow", () => {
       project_id: "proj-2",
       name: "other",
     };
+    const beta = thread({
+      thread_id: "thread-b",
+      project_id: "proj-2",
+      title: "Beta",
+    });
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project(), other]);
     client.http.listThreads.mockImplementation(async (id: string) =>
       id === "proj-1"
         ? [thread({ thread_id: "thread-a", title: "Alpha" })]
-        : [
-            thread({
-              thread_id: "thread-b",
-              project_id: "proj-2",
-              title: "Beta",
-            }),
-          ],
+        : [beta],
     );
+    seedThread(client, beta, {
+      turns: [persistedTurn({ thread_id: "thread-b", status: "completed" })],
+    });
 
     renderApp(client);
     const sidebar = await screen.findByRole("complementary", {
@@ -1579,6 +1624,7 @@ describe("Braid workbench app flow", () => {
       "Middle",
       "Oldest",
     ]);
+    await openThread("Newest");
     expect(cards[0]).toHaveAttribute("aria-current", "true");
 
     const pane = screen.getByRole("region", { name: /thread workspace/i });
@@ -1607,7 +1653,7 @@ describe("Braid workbench app flow", () => {
     expect(braidRow).toHaveAttribute("aria-expanded", "false");
     expect(within(sidebar).queryByText("Existing")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await clickProjectNewThread(user, "braid");
 
     expect(braidRow).toHaveAttribute("aria-expanded", "true");
     expect(
@@ -1846,6 +1892,7 @@ describe("Braid workbench app flow", () => {
     expect(
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
+    await openThread("Alpha thread");
 
     await user.click(
       within(sidebar).getByRole("button", { name: "Beta thread" }),
@@ -1933,7 +1980,7 @@ describe("Braid workbench app flow", () => {
     );
     expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
 
-    await user.click(await screen.findByRole("button", { name: "New Thread" }));
+    await clickProjectNewThread(user, "braid");
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
@@ -1955,8 +2002,11 @@ describe("Braid workbench app flow", () => {
       await screen.findByRole("button", { name: "Auth refactor" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).toBeNull();
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
     await user.click(
-      await screen.findByRole("button", { name: /add project/i }),
+      within(sidebar).getByRole("button", { name: /add project/i }),
     );
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
 
@@ -1965,9 +2015,12 @@ describe("Braid workbench app flow", () => {
     const empty = createFakeClient();
     empty.store.setHostDescriptor(empty.hostId, hostDescriptor());
     renderApp(empty);
+    const emptySidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
     expect(screen.queryByRole("dialog")).toBeNull();
     await user.click(
-      await screen.findByRole("button", { name: /add project/i }),
+      within(emptySidebar).getByRole("button", { name: /add project/i }),
     );
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
@@ -2239,6 +2292,7 @@ describe("Braid workbench app flow", () => {
     client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
 
     const mounted = renderApp(client);
+    await openThread("Auth refactor");
     const workspace = await screen.findByRole("region", {
       name: /thread workspace/i,
     });
@@ -2263,13 +2317,15 @@ describe("Braid workbench app flow", () => {
       within(workspace).getByRole("button", { name: /rename/i }),
     ).toBeInTheDocument();
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
-    expect(within(sidebar).getAllByText("Local Host").length).toBeGreaterThan(
-      0,
-    );
-    expect(within(sidebar).getByText("Ready")).toBeInTheDocument();
+    expect(within(sidebar).queryByText("Local Host")).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText("Ready")).not.toBeInTheDocument();
+    expect(
+      within(sidebar).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
 
     mounted.unmount();
     renderWithTitle(longTitle);
+    await openThread(longTitle);
     const longWorkspace = await screen.findByRole("region", {
       name: /thread workspace/i,
     });
@@ -2335,8 +2391,10 @@ describe("Braid workbench app flow", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([thread({ title: "Hierarchy" })]);
 
     renderApp(client);
+    await openThread("Hierarchy");
     expect(await screen.findByText("please refactor")).toBeInTheDocument();
     const turnRoot = document.querySelector('[data-turn-id="turn-hierarchy"]');
     expect(turnRoot).not.toBeNull();
@@ -2455,7 +2513,6 @@ describe("Braid workbench app flow", () => {
   });
 
   it("AC-006: thread detail hides the composer top context bar for existing and zero-turn threads", async () => {
-    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
@@ -2484,14 +2541,20 @@ describe("Braid workbench app flow", () => {
         : [],
     );
 
+    seedThread(client, existing, {
+      turns: [
+        persistedTurn({
+          thread_id: "thread-existing",
+          turn_id: "turn-existing",
+        }),
+      ],
+    });
+    // Zero turns but an active hot snapshot still makes the thread underway.
+    seedThread(client, fresh, { hot: hotSnapshot({ turn_id: "turn-fresh" }) });
+
     renderApp(client);
 
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await user.click(
-      await within(sidebar).findByRole("button", { name: "Existing work" }),
-    );
+    await openThread("Existing work");
     const workspace = await screen.findByRole("region", {
       name: /thread workspace/i,
     });
@@ -2508,9 +2571,7 @@ describe("Braid workbench app flow", () => {
     ).not.toBeInTheDocument();
     expect(within(composer).queryByLabelText("Branch")).not.toBeInTheDocument();
 
-    await user.click(
-      within(sidebar).getByRole("button", { name: "Fresh thread" }),
-    );
+    await openThread("Fresh thread");
     await waitFor(() =>
       expect(
         within(
@@ -2549,9 +2610,15 @@ describe("Braid workbench app flow", () => {
       await screen.findByText("Hey, what should we build today?"),
     ).toBeInTheDocument();
     const workspace = screen.getByRole("region", { name: /thread workspace/i });
-    // Host is non-interactive with one host (rendered as text, not aria-label).
+    // Browser mode keeps the Host slot a non-interactive status display, but
+    // the active name and readiness dot remain visible next to the other controls.
     expect(within(workspace).getByText("Local Host")).toBeInTheDocument();
+    expect(
+      within(workspace).getByTestId("host-readiness-dot"),
+    ).toBeInTheDocument();
     expect(within(workspace).getByLabelText("Project")).toBeInTheDocument();
+    // Branch is offered once the draft targets a registered project.
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
     expect(within(workspace).getByLabelText("Branch")).toBeInTheDocument();
 
     const projectTrigger = await screen.findByLabelText("Project");
@@ -2589,6 +2656,7 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
     await user.click(await screen.findByRole("button", { name: "Braid home" }));
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
     const branch = await screen.findByLabelText("Branch");
     branch.focus();
     await user.keyboard("{Enter}");
@@ -2612,9 +2680,15 @@ describe("Braid workbench app flow", () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    seedThread(client, { status: "working" }, { turns: [turn()] });
+    const seeded = seedThread(
+      client,
+      { status: "working" },
+      { turns: [turn()] },
+    );
+    client.http.listThreads.mockResolvedValue([seeded]);
 
     renderApp(client);
+    await openThread("Auth refactor");
 
     const steer = (
       await screen.findAllByRole("button", { name: "Steer" })
@@ -2661,9 +2735,11 @@ describe("Braid workbench app flow", () => {
       { status: "waiting_approval" },
       { approvals: [approval()] },
     );
+    client.http.listThreads.mockResolvedValue([thread()]);
 
     renderApp(client);
 
+    await openThread("Auth refactor");
     expect(await screen.findByText("rm -rf /tmp/demo")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Approve" }));
     await waitFor(() =>
@@ -2701,8 +2777,12 @@ describe("Braid workbench app flow", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ status: "waiting_approval" }),
+    ]);
 
     renderApp(client);
+    await openThread("Auth refactor");
 
     const card = await waitFor(() => approvalCard());
     // The reader must see the whole request before deciding: the tool, every
@@ -2739,8 +2819,12 @@ describe("Braid workbench app flow", () => {
       { status: "waiting_approval" },
       { approvals: [approval()] },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ status: "waiting_approval" }),
+    ]);
 
     renderApp(client);
+    await openThread("Auth refactor");
 
     const card = await waitFor(() => approvalCard());
     await user.click(within(card).getByRole("button", { name: /deny/i }));
@@ -2769,8 +2853,12 @@ describe("Braid workbench app flow", () => {
         approvals: [twoFieldQuestionApproval()],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ status: "waiting_approval" }),
+    ]);
 
     renderApp(client);
+    await openThread("Auth refactor");
 
     const first = await screen.findByText("Which environment should deploy?");
     const second = screen.getByText("Explain the rollout rationale");
@@ -2853,8 +2941,10 @@ describe("Braid workbench app flow", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([thread()]);
 
     renderApp(client);
+    await openThread("Auth refactor");
     await screen.findByText("hello");
     act(() => {
       client.emit({
@@ -2898,8 +2988,12 @@ describe("Braid workbench app flow", () => {
         approvals: [pending],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ status: "waiting_approval" }),
+    ]);
 
     renderApp(client);
+    await openThread("Auth refactor");
     await screen.findByText("Which environment should deploy?");
     expect(fieldProgressText()).not.toBeNull();
 
@@ -2969,9 +3063,27 @@ describe("Braid workbench app flow", () => {
       title: "Auth work",
       status: "auth_required",
     });
+    client.http.listThreads.mockResolvedValue([
+      thread({
+        thread_id: "thread-queue",
+        title: "Queued work",
+        queue_held: true,
+      }),
+      thread({
+        thread_id: "thread-stopped",
+        title: "Stopped work",
+        status: "interrupted",
+      }),
+      thread({
+        thread_id: "thread-auth",
+        title: "Auth work",
+        status: "auth_required",
+      }),
+    ]);
 
     renderApp(client);
 
+    await openThread("Queued work");
     expect(await screen.findByText("Queued")).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(2);
     expect(
@@ -3022,9 +3134,11 @@ describe("Braid workbench app flow", () => {
       overflow_truncated: false,
     };
     seedThread(client, { status: "working" }, { turns: [turn()], hot });
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
 
     renderApp(client);
 
+    await openThread("Auth refactor");
     await user.click(
       await screen.findByRole("button", { name: "Expand output" }),
     );
@@ -3092,6 +3206,7 @@ describe("Braid workbench app flow", () => {
     expect(
       await screen.findByRole("button", { name: "Beta thread" }),
     ).toBeInTheDocument();
+    await openThread("Alpha thread");
 
     const projectFetches = client.http.listProjects.mock.calls.length;
     const threadFetches = client.http.listThreads.mock.calls.length;
@@ -3153,9 +3268,11 @@ describe("Braid workbench app flow", () => {
         hot: hotSnapshot({ turn_id: "turn-history" }),
       }),
     );
+    client.http.listThreads.mockResolvedValue([seeded]);
 
     renderApp(client);
 
+    await openThread("History");
     expect(
       await screen.findByText(
         "Three modules were refactored with rollback support.",
@@ -3212,14 +3329,20 @@ describe("Braid workbench app flow", () => {
       title: "Beta",
       status: "idle",
     });
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-a", title: "Alpha", status: "idle" }),
+      thread({ thread_id: "thread-b", title: "Beta", status: "idle" }),
+    ]);
 
     const mounted = renderApp(client);
+    await openThread("Alpha");
     expect(
       await screen.findByText("Durable reply text survives reload."),
     ).toBeInTheDocument();
 
     mounted.unmount();
     renderApp(client);
+    await openThread("Alpha");
     expect(
       await screen.findByText("Durable reply text survives reload."),
     ).toBeInTheDocument();
@@ -3346,8 +3469,10 @@ describe("Braid workbench app flow", () => {
     ];
     client.store.setHostDescriptor(client.hostId, descriptor);
     seedThread(client, { provider: "opencode", model: "opencode-model-1" });
+    client.http.listThreads.mockResolvedValue([thread()]);
 
     renderApp(client);
+    await openThread("Auth refactor");
     await user.click(screen.getByRole("button", { name: "Local Permissions" }));
     const menu = screen.getByRole("menu", { name: "Local Permissions" });
     expect(within(menu).getAllByRole("menuitemradio")).toHaveLength(3);
@@ -3377,8 +3502,10 @@ describe("Braid workbench app flow", () => {
       model: "acp-custom-model-1",
       permission_mode: "auto",
     });
+    client.http.listThreads.mockResolvedValue([thread()]);
 
     renderApp(client);
+    await openThread("Auth refactor");
     const trigger = screen.getByRole("button", { name: "Local Permissions" });
     expect(trigger).toHaveTextContent("Supervised");
     await user.click(trigger);
@@ -3464,8 +3591,10 @@ describe("Braid workbench app flow", () => {
       status: "idle",
       permission_mode: "auto_accept_edits",
     });
+    client.http.listThreads.mockResolvedValue([thread()]);
 
     renderApp(client);
+    await openThread("Auth refactor");
     const trigger = screen.getByRole("button", { name: "Local Permissions" });
     expect(trigger).toHaveTextContent("Auto-accept edits");
     await user.click(trigger);
@@ -3500,11 +3629,13 @@ describe("Braid workbench app flow", () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(client, { status: "working" }, { turns: [turn()] });
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
 
     renderApp(client);
 
     // The follow-up control names the active mode, so steering is the toggle
     // label before the preference is changed.
+    await openThread("Auth refactor");
     const toggle = findFollowUpToggle(/steer/i);
     expect(toggle).not.toBeNull();
     await user.click(toggle as HTMLElement);
@@ -3545,9 +3676,11 @@ describe("Braid workbench app flow", () => {
       { status: "working", provider: "codex" },
       { turns: [turn({ provider: "codex" })] },
     );
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
 
     renderApp(client);
 
+    await openThread("Auth refactor");
     const composer = screen.getByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
@@ -3569,9 +3702,11 @@ describe("Braid workbench app flow", () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(client, { status: "working" }, { turns: [turn()] });
+    client.http.listThreads.mockResolvedValue([thread({ status: "working" })]);
 
     renderApp(client);
 
+    await openThread("Auth refactor");
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() =>
       expect(dispatched(client, "turn_cancel")).toHaveLength(1),
@@ -3634,6 +3769,7 @@ describe("Braid workbench app flow", () => {
     seedThread(client);
 
     renderApp(client);
+    await openThread("Auth refactor");
     await user.click(await screen.findByRole("button", { name: /review/i }));
     const before = client.http.listWorkspaces.mock.calls.length;
     await user.click(await screen.findByRole("button", { name: /^clean$/i }));
@@ -3669,23 +3805,32 @@ describe("Braid workbench app flow", () => {
         ? []
         : [createdWorkspace],
     );
+    const populated = thread({
+      thread_id: "thread-populated",
+      title: "Populated work",
+    });
+    seedThread(client, populated, {
+      turns: [persistedTurn({ thread_id: "thread-populated" })],
+    });
+    client.http.listThreads.mockResolvedValue([populated]);
 
     renderApp(client);
 
     await waitFor(() =>
       expect(client.http.listWorkspaces).toHaveBeenCalledTimes(1),
     );
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await clickProjectNewThread(user, "braid");
 
     expect(dispatched(client, "thread_create")).toEqual([
       expect.objectContaining({ workspace_mode: "auto" }),
     ]);
 
     // The project's workspace projection must refetch after creation, with no
-    // manual page reload; the detail composer context bar stays hidden.
+    // manual page reload; a populated thread detail hides the context bar.
     await waitFor(() =>
       expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(1),
     );
+    await openThread("Populated work");
     expect(screen.queryByLabelText("Branch")).not.toBeInTheDocument();
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
     expect(
@@ -3712,8 +3857,12 @@ describe("Braid workbench app flow", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Attachments" }),
+    ]);
 
     renderApp(client);
+    await openThread("Attachments");
     expect(await screen.findByText("look at this")).toBeInTheDocument();
     const before = client.http.listThreads.mock.calls.length;
 
@@ -3745,8 +3894,12 @@ describe("Braid workbench app flow", () => {
         turns: [turn({ status: "completed", checkpoint_id: null })],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Checkpoints" }),
+    ]);
 
     renderApp(client);
+    await openThread("Checkpoints");
     expect(await screen.findByText("hello")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Restore checkpoint" }),
@@ -3797,8 +3950,10 @@ describe("Braid workbench app flow", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([thread({ title: "Timeline" })]);
 
     renderApp(client);
+    await openThread("Timeline");
     expect(await screen.findByText("kept turn")).toBeInTheDocument();
     expect(screen.queryByText("queued only")).not.toBeInTheDocument();
 
@@ -3866,11 +4021,19 @@ describe("Braid workbench app flow", () => {
   });
 
   it("untitled threads show New thread and the workspace fills its height", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(client, { title: "" });
+    client.http.listThreads.mockResolvedValue([thread({ title: "" })]);
 
     renderApp(client);
+    const row = document.querySelector('[data-thread-id="thread-1"]');
+    if (!(row instanceof HTMLElement)) {
+      throw new Error("thread row missing");
+    }
+    await user.click(within(row).getByRole("button", { name: "New thread" }));
+    await screen.findByRole("heading", { name: "New thread" });
     expect((await screen.findAllByText("New thread")).length).toBeGreaterThan(
       1,
     );
@@ -3888,7 +4051,7 @@ describe("Braid workbench app flow", () => {
     client.failMessage = "host refused thread creation";
 
     renderApp(client);
-    await user.click(await screen.findByRole("button", { name: "New Thread" }));
+    await clickProjectNewThread(user, "braid");
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/host refused thread creation/i);
@@ -5361,9 +5524,12 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     Object.assign(client.http, { listFs });
     renderApp(client);
 
-    await screen.findByRole("button", { name: "Alpha thread" });
+    await openThread("Alpha thread");
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
     await user.click(
-      await screen.findByRole("button", { name: /add project/i }),
+      within(sidebar).getByRole("button", { name: /add project/i }),
     );
     await user.click(await screen.findByRole("button", { name: "Browse" }));
     const browser = await screen.findByRole("region", {
@@ -5426,8 +5592,13 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
       title: "Beta",
       status: "idle",
     });
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-a", title: "Alpha", status: "working" }),
+      thread({ thread_id: "thread-b", title: "Beta", status: "idle" }),
+    ]);
     renderApp(client);
 
+    await openThread("Alpha");
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     expect(
       screen.getByRole("button", { name: /stop\s*&\s*hold queue/i }),
@@ -5559,7 +5730,9 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
       client.hostId = hostId;
       client.store.setHostDescriptor(hostId, hostDescriptor());
       client.http.listProjects.mockResolvedValue([project()]);
-      client.http.listThreads.mockResolvedValue([]);
+      client.http.listThreads.mockResolvedValue([
+        thread({ thread_id: `thread-${hostId}`, title, status: "working" }),
+      ]);
       seedThread(
         client,
         { thread_id: `thread-${hostId}`, title, status: "working" },
@@ -5580,6 +5753,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     });
     renderSwitching(h);
 
+    await openThread("Alpha");
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
     fireEvent.click(
       screen.getByRole("button", { name: "Cancel", hidden: true }),
@@ -5610,6 +5784,9 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     ).not.toBeInTheDocument();
 
     h.select("host-a");
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Alpha", hidden: true }),
+    );
     expect(
       screen.getByRole("button", { name: "Cancel", hidden: true }),
     ).toBeInTheDocument();
@@ -5731,6 +5908,19 @@ describe("composer project registration and No Project context", () => {
   it("creates No Project threads with the hidden project id and hides Review and Branch", async () => {
     const user = userEvent.setup();
     const client = fixtureClient();
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "no-project"
+        ? dispatched(client, "thread_create").length
+          ? [
+              thread({
+                thread_id: "thread-1",
+                project_id: "no-project",
+                title: "Auth refactor",
+              }),
+            ]
+          : []
+        : [thread({ thread_id: "thread-existing", title: "Existing work" })],
+    );
     renderApp(client);
 
     await user.click(screen.getByRole("button", { name: "Braid home" }));
@@ -5739,7 +5929,13 @@ describe("composer project registration and No Project context", () => {
       expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
     );
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await user.keyboard("{Control>}k{/Control}");
+    const palette = await screen.findByRole("dialog", {
+      name: "Command palette",
+    });
+    await user.click(
+      within(palette).getByRole("option", { name: "New thread" }),
+    );
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
     );
@@ -5748,10 +5944,14 @@ describe("composer project registration and No Project context", () => {
     );
 
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
     expect(
       await within(sidebar).findByText("Auth refactor"),
     ).toBeInTheDocument();
-    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    const createdRow = await within(sidebar).findByRole("button", {
+      name: "Auth refactor",
+    });
+    await user.click(createdRow);
     await waitFor(() =>
       expect(within(workspace).getByText("Auth refactor")).toBeInTheDocument(),
     );
@@ -6184,6 +6384,7 @@ describe("thread row lifecycle actions", () => {
         within(sidebar).queryByText("Auth refactor"),
       ).not.toBeInTheDocument(),
     );
+    await openThread("Fallback thread");
     const workspace = screen.getByRole("region", { name: /thread workspace/i });
     expect(within(workspace).getByText("Fallback thread")).toBeInTheDocument();
 
@@ -6321,7 +6522,7 @@ describe("project row lifecycle actions", () => {
       await screen.findByRole("button", { name: "Beta thread" }),
     );
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await clickProjectNewThread(user, "other");
 
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toEqual([
@@ -6455,6 +6656,7 @@ describe("project row lifecycle actions", () => {
     expect(
       within(sidebar).getByRole("button", { name: /^other$/ }),
     ).toHaveAttribute("data-project-id", "proj-2");
+    await openThread("Beta thread");
     const pane = screen.getByRole("region", { name: /thread workspace/i });
     expect(await within(pane).findByText("Beta thread")).toBeInTheDocument();
   });
@@ -6973,7 +7175,7 @@ describe("global archived sidebar section", () => {
     const before = archivedIds(section).sort();
     const beforeFetches = client.http.listThreads.mock.calls.length;
 
-    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    await clickProjectNewThread(user, "braid");
     await waitFor(() =>
       expect(client.http.listThreads.mock.calls.length).toBeGreaterThan(
         beforeFetches,
@@ -7328,10 +7530,10 @@ describe("session detail work log and tool evidence", () => {
     return null;
   }
 
-  function seedCompletedTurn(
+  async function seedCompletedTurn(
     tools: ToolCallProgress[],
     overrides: Partial<Turn> = {},
-  ): FakeClient {
+  ): Promise<FakeClient> {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(
@@ -7349,13 +7551,17 @@ describe("session detail work log and tool evidence", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Session detail" }),
+    ]);
     renderApp(client);
+    await openThread("Session detail");
     return client;
   }
 
   it("AC-005 collapses the work log and expands entries chronologically and independently", async () => {
     const user = userEvent.setup();
-    seedCompletedTurn([
+    await seedCompletedTurn([
       evidenceTool({
         tool_call_id: "read-1",
         name: "read_file",
@@ -7483,7 +7689,7 @@ describe("session detail work log and tool evidence", () => {
       value: { writeText },
     });
     try {
-      seedCompletedTurn([
+      await seedCompletedTurn([
         evidenceTool({
           tool_call_id: "cmd-evidence",
           name: "shell",
@@ -7513,8 +7719,16 @@ describe("session detail work log and tool evidence", () => {
         "output in bounded monospace area",
       ).not.toBeNull();
 
-      const copy = copyButtonNear("cargo test");
+      const copy =
+        screen.queryByRole("button", { name: /^copy command$/i }) ??
+        copyButtonNear("cargo test");
       expect(copy, "copy command action").not.toBeNull();
+      // userEvent installs its own clipboard stub; restore the spy before the
+      // copy click so the inspector writes through the observed mock.
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
       await user.click(copy as HTMLElement);
       expect(writeText).toHaveBeenCalledWith("cargo test");
     } finally {
@@ -7528,7 +7742,7 @@ describe("session detail work log and tool evidence", () => {
 
   it("AC-008 remaining categories expose their dedicated evidence", async () => {
     const user = userEvent.setup();
-    seedCompletedTurn([
+    await seedCompletedTurn([
       evidenceTool({
         tool_call_id: "read-evidence",
         name: "read_file",
@@ -7676,7 +7890,7 @@ describe("session detail work log and tool evidence", () => {
 
   it("AC-008 a missing optional field renders a neutral label rather than a broken panel", async () => {
     const user = userEvent.setup();
-    seedCompletedTurn([
+    await seedCompletedTurn([
       evidenceTool({
         tool_call_id: "fetch-empty",
         name: "web_fetch",
@@ -7736,6 +7950,9 @@ describe("session detail work log and tool evidence", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "File preview" }),
+    ]);
   }
 
   it("AC-009 PNG file read renders a bounded thumbnail that opens and dismisses the lightbox", async () => {
@@ -7747,6 +7964,7 @@ describe("session detail work log and tool evidence", () => {
     const path = "docs/shot.png";
     seedFileReadTurn(client, "turn-image", "Read screenshot", path);
     renderApp(client);
+    await openThread("File preview");
     await openWorkLog(user, "turn-image");
     await expandEntry(user, "Read screenshot");
 
@@ -7794,6 +8012,7 @@ describe("session detail work log and tool evidence", () => {
     const path = "src/answer.ts";
     seedFileReadTurn(client, "turn-text", "Read answer source", path);
     renderApp(client);
+    await openThread("File preview");
     await openWorkLog(user, "turn-text");
     await expandEntry(user, "Read answer source");
 
@@ -7846,6 +8065,7 @@ describe("session detail work log and tool evidence", () => {
     seedFileReadTurn(client, "turn-fallback", title, path);
     const view = renderApp(client);
     try {
+      await openThread("File preview");
       await openWorkLog(user, "turn-fallback");
       await expandEntry(user, title);
       const label = screen.getByText(title);
@@ -7984,7 +8204,7 @@ describe("session detail work log and tool evidence", () => {
       { length: 40 },
       (_, index) => `Bounded entry ${String(index).padStart(2, "0")}`,
     );
-    seedCompletedTurn(
+    await seedCompletedTurn(
       titles.map((title, index) =>
         evidenceTool({
           tool_call_id: `bounded-${index}`,
@@ -8035,7 +8255,7 @@ describe("session detail work log and tool evidence", () => {
     const longPath = `src/${"very-long-nested-directory/".repeat(12)}Module.ts`;
     const longCommand =
       `cargo test --workspace ${"--feature long-feature-name ".repeat(10)}`.trim();
-    seedCompletedTurn([
+    await seedCompletedTurn([
       evidenceTool({
         tool_call_id: "long-read",
         name: "read_file",
@@ -8084,7 +8304,9 @@ describe("session detail work log and tool evidence", () => {
       assistant_message: "second done",
     });
     seedThread(client, { title: "Ordering" }, { turns: [first, second] });
+    client.http.listThreads.mockResolvedValue([thread({ title: "Ordering" })]);
     renderApp(client);
+    await openThread("Ordering");
     expect(await screen.findByText("first prompt")).toBeInTheDocument();
 
     act(() => {
@@ -8234,6 +8456,9 @@ describe("session detail live state and assistant output", () => {
         hot: hotSnapshot({ turn_id: "turn-1", active_tools: [activeTool] }),
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: threadId, title: "Live status", status: "working" }),
+    ]);
   }
 
   it("AC-012 live status shows elapsed time, active tool, queue count and approval above the composer", async () => {
@@ -8245,6 +8470,7 @@ describe("session detail live state and assistant output", () => {
       liveFixture(client);
 
       renderApp(client);
+      await openThread("Live status");
       await waitFor(() => expect(nowRegion()).not.toBeNull());
       const region = nowRegion() as HTMLElement;
       const composer = screen.getByPlaceholderText(
@@ -8337,6 +8563,7 @@ describe("session detail live state and assistant output", () => {
     );
 
     renderApp(client);
+    await openThread("Live status");
     await waitFor(() => expect(nowRegion()).not.toBeNull());
     const region = nowRegion() as HTMLElement;
     expect(region.textContent ?? "").toMatch(
@@ -8365,6 +8592,7 @@ describe("session detail live state and assistant output", () => {
     liveFixture(client);
 
     renderApp(client);
+    await openThread("Live status");
     await waitFor(() => expect(nowRegion()).not.toBeNull());
     const region = nowRegion() as HTMLElement;
     const stop =
@@ -8422,8 +8650,16 @@ describe("session detail live state and assistant output", () => {
         hot: hotSnapshot({ turn_id: "turn-think", reasoning }),
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({
+        thread_id: "thread-think",
+        title: "Live thinking",
+        status: "working",
+      }),
+    ]);
 
     renderApp(client);
+    await openThread("Live thinking");
     const pane = await screen.findByRole("region", {
       name: /thread workspace/i,
     });
@@ -8474,8 +8710,12 @@ describe("session detail live state and assistant output", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-done", title: "Done reasoning" }),
+    ]);
 
     renderApp(client);
+    await openThread("Done reasoning");
     const root = await waitFor(() => {
       const found = document.querySelector(
         '[data-turn-id="turn-done"]',
@@ -8537,8 +8777,12 @@ describe("session detail live state and assistant output", () => {
         attachments: [picture],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-img", title: "Image attachment" }),
+    ]);
 
     renderApp(client);
+    await openThread("Image attachment");
     await user.click(
       await screen.findByRole("button", { name: "Preview shot.png" }),
     );
@@ -8603,8 +8847,12 @@ describe("session detail live state and assistant output", () => {
         attachments: [note],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-long", title: "Long message" }),
+    ]);
 
     renderApp(client);
+    await openThread("Long message");
     const root = await waitFor(() => {
       const found = document.querySelector(
         '[data-turn-id="turn-long"]',
@@ -8775,12 +9023,11 @@ describe("subagent rows and child view", () => {
   async function openApprovals(
     user: ReturnType<typeof userEvent.setup>,
   ): Promise<HTMLElement> {
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
     await user.click(
-      await screen.findByRole("button", { name: /Switch host: Local Host/i }),
-    );
-    const switcher = await screen.findByRole("region", { name: "Hosts" });
-    await user.click(
-      within(switcher).getByRole("button", { name: /^Approvals/ }),
+      within(sidebar).getByRole("button", { name: "Approvals" }),
     );
     return waitFor(() => {
       const inbox = document.querySelector(
@@ -8849,7 +9096,11 @@ describe("subagent rows and child view", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Subagent turns" }),
+    ]);
     renderApp(client);
+    await openThread("Subagent turns");
     expect(await screen.findByText("Parent one done")).toBeInTheDocument();
 
     const single = await findRow("sa-1");
@@ -8960,7 +9211,11 @@ describe("subagent rows and child view", () => {
         subagentItem(2, { kind: "tool", text: "Ran cargo test" }),
       ],
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Child views" }),
+    ]);
     renderApp(client);
+    await openThread("Child views");
     expect(await screen.findByText("Parent one")).toBeInTheDocument();
 
     const view = await openChildView(user, "sa-steer");
@@ -9055,8 +9310,12 @@ describe("subagent rows and child view", () => {
     client.http.getBlob.mockResolvedValue(
       new Blob(["complete truncated child text marker"]),
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Hydrated child" }),
+    ]);
 
     renderApp(client);
+    await openThread("Hydrated child");
     expect(await screen.findByText("Parent")).toBeInTheDocument();
     const view = await openChildView(user, "sa-hydrate");
 
@@ -9137,7 +9396,12 @@ describe("subagent rows and child view", () => {
       }),
       [subagentItem(1, { text: "Final child result" })],
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Read only run" }),
+    ]);
+
     renderApp(client);
+    await openThread("Read only run");
     expect(await screen.findByText("Parent")).toBeInTheDocument();
     const before = JSON.stringify(
       client.store.getState().hosts[client.hostId]?.subagentRunsByThread?.[
@@ -9201,7 +9465,17 @@ describe("subagent rows and child view", () => {
       }),
       [subagentItem(1, { text: "Child is running the tests" })],
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Steerable child" }),
+    ]);
     renderApp(client);
+    const row = document.querySelector('[data-thread-id="thread-1"]');
+    if (!(row instanceof HTMLElement)) {
+      throw new Error("thread row missing");
+    }
+    await user.click(
+      within(row).getByRole("button", { name: "Steerable child" }),
+    );
     expect(await screen.findByText("Parent")).toBeInTheDocument();
 
     const view = await openChildView(user, "sa-steer");
@@ -9288,7 +9562,11 @@ describe("subagent rows and child view", () => {
         ],
       },
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Completions" }),
+    ]);
     renderApp(client);
+    await openThread("Completions");
     expect(await screen.findByText("One")).toBeInTheDocument();
 
     act(() => {
@@ -9398,7 +9676,11 @@ describe("subagent rows and child view", () => {
       [subagentItem(1, { text: "Child asks to run the migration" })],
     );
     const manager = createDesktopManager(client);
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Child approval" }),
+    ]);
     renderDesktop(client, manager);
+    await openThread("Child approval");
     expect(await screen.findByText("Parent")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /Approve child-approval-1/i }),
@@ -9475,7 +9757,11 @@ describe("subagent rows and child view", () => {
       }),
       items,
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Late child approval" }),
+    ]);
     renderApp(client);
+    await openThread("Late child approval");
     expect(await screen.findByText("Parent")).toBeInTheDocument();
     const view = await openChildView(user, "sa-1");
     const itemsBefore = JSON.stringify(
@@ -9561,7 +9847,11 @@ describe("subagent rows and child view", () => {
       }),
       items,
     );
+    client.http.listThreads.mockResolvedValue([
+      thread({ title: "Long child history" }),
+    ]);
     renderApp(client);
+    await openThread("Long child history");
     expect(await screen.findByText("Parent")).toBeInTheDocument();
     await openChildView(user, "sa-long");
 
@@ -9612,6 +9902,9 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
 
     renderApp(client);
 
+    // Review is offered for a draft targeting a registered project.
+    await screen.findByRole("button", { name: /^project$/i });
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
     const toggle = await screen.findByRole("button", { name: "Review" });
     expect(toggle).toBeInTheDocument();
     await user.click(toggle);
@@ -9654,6 +9947,7 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
     }));
 
     renderApp(client);
+    await openThread("One");
     await screen.findByRole("button", { name: "One" });
     await user.click(screen.getByRole("button", { name: "Review" }));
     const panel = await screen.findByRole("region", {
@@ -9707,6 +10001,8 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
     );
 
     renderApp(client);
+    await screen.findByRole("button", { name: /^project$/i });
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
     await user.click(await screen.findByRole("button", { name: "Review" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
@@ -9905,6 +10201,7 @@ describe("session boundary worktree setup and fork", () => {
     vi.stubGlobal("WebSocket", FakeWebSocket);
     try {
       renderApp(client);
+      await openThread("Worktree setup");
       expect(await screen.findByText("source ready")).toBeInTheDocument();
       act(() => {
         client.emit({
@@ -10000,6 +10297,7 @@ describe("session boundary worktree setup and fork", () => {
     const client = createFakeClient();
     seedSetupThread(client);
     renderApp(client);
+    await openThread("Worktree setup");
     expect(await screen.findByText("source ready")).toBeInTheDocument();
     act(() => {
       client.emit({
@@ -10084,6 +10382,7 @@ describe("session boundary worktree setup and fork", () => {
     vi.stubGlobal("WebSocket", RecordingWebSocket);
     try {
       renderApp(client);
+      await openThread("Worktree setup");
       expect(await screen.findByText("source ready")).toBeInTheDocument();
       act(() => {
         client.emit({
@@ -10178,6 +10477,7 @@ describe("session boundary worktree setup and fork", () => {
     vi.stubGlobal("WebSocket", RecordingWebSocket);
     try {
       renderApp(client);
+      await openThread("Worktree setup");
       expect(await screen.findByText("source ready")).toBeInTheDocument();
       act(() => {
         client.emit({
@@ -10274,6 +10574,7 @@ describe("session boundary worktree setup and fork", () => {
     });
 
     renderApp(client);
+    await openThread("Auth refactor");
     expect(await screen.findByText("source done")).toBeInTheDocument();
     const forkAction = await screen.findByRole("button", {
       name: /fork conversation/i,
@@ -10386,6 +10687,7 @@ describe("session boundary worktree setup and fork", () => {
       client.failMethod = "thread_fork";
       client.failMessage = refusal.reason;
       renderApp(client);
+      await openThread("Auth refactor");
       expect(await screen.findByText("source done")).toBeInTheDocument();
 
       const requested = await requestFork(user);
@@ -10535,6 +10837,7 @@ describe("home and thread shell", () => {
     );
 
     renderApp(client);
+    await openThread("Auth refactor");
     const workspace = await screen.findByRole("region", {
       name: /thread workspace/i,
     });
@@ -10565,5 +10868,703 @@ describe("home and thread shell", () => {
     expect(
       within(workspace).getByRole("button", { name: "Cancel" }),
     ).toBeInTheDocument();
+  });
+});
+describe("Step 3 draft landing and composer context", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("startup lands on No Project draft with no historical thread selected", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-old", title: "Old thread" }),
+    ]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("button", { name: /^project$/i }),
+      ).toHaveTextContent("No Project"),
+    );
+    expect(
+      screen.queryAllByRole("button", { name: "Old thread", current: true }),
+    ).toHaveLength(0);
+    expect(within(workspace).getByText("Local Host")).toBeInTheDocument();
+    expect(
+      within(workspace).getByRole("button", { name: /^project$/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(workspace).queryByRole("button", { name: /^branch$/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("zero-project host lands on the No Project draft", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.getNoProject.mockResolvedValue(null);
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("button", { name: /^project$/i }),
+      ).toHaveTextContent("No Project"),
+    );
+    expect(
+      screen.queryByRole("button", { name: "New Thread" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("Braid home returns to the No Project draft from an open thread", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({ thread_id: "thread-1", title: "Open thread" }),
+    ]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    renderApp(client);
+    await openThread("Open thread");
+    expect(
+      await screen.findByRole("heading", { name: "Open thread" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("button", { name: /^project$/i }),
+      ).toHaveTextContent("No Project"),
+    );
+    expect(
+      screen.queryByRole("heading", { name: "Open thread" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("draft submit ensures No Project then creates thread then submits message", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("button", { name: /^project$/i }),
+      ).toHaveTextContent("No Project"),
+    );
+    const composer = within(workspace).getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "hello from draft");
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1);
+    const createIdx = client.submit.mock.calls.findIndex(
+      (call) => asRecord(call[0])?.method === "thread_create",
+    );
+    const msgIdx = client.submit.mock.calls.findIndex(
+      (call) => asRecord(call[0])?.method === "message_submit",
+    );
+    expect(createIdx).toBeGreaterThan(-1);
+    expect(
+      client.http.ensureNoProject.mock.invocationCallOrder[0],
+    ).toBeLessThan(client.submit.mock.invocationCallOrder[createIdx]!);
+    expect(createIdx).toBeLessThan(msgIdx);
+    const msg = dispatched(client, "message_submit")[0] as AnyRecord;
+    expect((msg.message as AnyRecord).text).toBe("hello from draft");
+    const createdThread = (
+      client.store.getState().hosts[client.hostId]?.threads ?? []
+    ).find((t: Thread) => t.project_id === "no-project");
+    expect(msg.thread_id).toBe(createdThread?.thread_id);
+  });
+
+  it("draft submit keeps text and shows dismissible alert when ensureNoProject fails", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.getNoProject.mockResolvedValue(null);
+    client.http.ensureNoProject.mockRejectedValue(new Error("nope"));
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("button", { name: /^project$/i }),
+      ).toHaveTextContent("No Project"),
+    );
+    const composer = within(workspace).getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "keep me");
+    fireEvent.keyDown(composer, { key: "Enter" });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/nope/i);
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+    expect(dispatched(client, "message_submit")).toHaveLength(0);
+    expect(composer).toHaveValue("keep me");
+    expect(
+      within(alert).getByRole("button", { name: "Dismiss" }),
+    ).toBeEnabled();
+  });
+
+  it("removes redundant New Thread buttons but keeps project and palette entry points", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    client.store.setPreferences({ layout: { sidebarCollapsed: true } });
+    renderApp(client);
+    await screen.findByRole("region", { name: /thread workspace/i });
+    expect(
+      screen.queryByRole("button", { name: "New Thread" }),
+    ).not.toBeInTheDocument();
+    client.store.setPreferences({ layout: { sidebarCollapsed: false } });
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    expect(
+      within(sidebar).queryByRole("button", { name: "New Thread" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "New thread in braid" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Control>}k{/Control}");
+    const dialog = await screen.findByRole("dialog", {
+      name: "Command palette",
+    });
+    expect(
+      within(dialog).getByRole("option", { name: "New thread" }),
+    ).toBeInTheDocument();
+  });
+
+  it("empty thread shows context bar and project switch moves to draft without mutating thread", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([
+      project(),
+      {
+        ...project(),
+        project_id: "proj-2",
+        name: "other",
+        root_path: "/work/other",
+      },
+    ]);
+    const empty = thread({
+      thread_id: "thread-empty",
+      title: "Empty",
+      project_id: "proj-1",
+    });
+    client.http.listThreads.mockImplementation(async (id: string) =>
+      id === "proj-1" ? [empty] : [],
+    );
+    seedThread(client, empty);
+    renderApp(client);
+    await openThread("Empty");
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    expect(within(workspace).getByText("Local Host")).toBeInTheDocument();
+    const projectBtn = within(workspace).getByRole("button", {
+      name: /^project$/i,
+    });
+    expect(projectBtn).toBeInTheDocument();
+    expect(
+      within(workspace).getByRole("button", { name: /^branch$/i }),
+    ).toBeInTheDocument();
+    await user.click(projectBtn);
+    await user.click(await screen.findByRole("option", { name: "other" }));
+    await waitFor(() =>
+      expect(
+        within(
+          screen.getByRole("region", { name: /thread workspace/i }),
+        ).getByRole("button", { name: /^project$/i }),
+      ).toHaveTextContent("other"),
+    );
+    expect(
+      screen.queryByRole("heading", { name: "Empty" }),
+    ).not.toBeInTheDocument();
+    const stored = (
+      client.store.getState().hosts[client.hostId]?.threads ?? []
+    ).find((t: Thread) => t.thread_id === "thread-empty");
+    expect(stored?.project_id).toBe("proj-1");
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+  });
+
+  it("populated thread hides Host, Project and Branch from composer", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { thread_id: "thread-1", title: "Busy" },
+      { turns: [persistedTurn()] },
+    );
+    client.http.listThreads.mockResolvedValue([thread({ title: "Busy" })]);
+    renderApp(client);
+    await openThread("Busy");
+    const workspace = screen.getByRole("region", { name: /thread workspace/i });
+    expect(
+      within(workspace).queryByRole("button", { name: /^host$/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(workspace).queryByRole("button", { name: /^project$/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(workspace).queryByRole("button", { name: /^branch$/i }),
+    ).not.toBeInTheDocument();
+    expect(within(workspace).queryByText("Local Host")).not.toBeInTheDocument();
+  });
+});
+
+describe("composer defaults restore and persistence", () => {
+  const PREFERENCES = "braid.preferences";
+
+  type Seed = {
+    providerId?: string;
+    modelId?: string;
+    reasoningEffort?: string | null;
+    permissionMode?: string;
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function seedDefaults(defaults: Seed): void {
+    localStorage.setItem(
+      PREFERENCES,
+      JSON.stringify({ composerDefaults: defaults }),
+    );
+  }
+
+  function storedDefaults(): AnyRecord | null {
+    const raw = localStorage.getItem(PREFERENCES);
+    return raw
+      ? asRecord((JSON.parse(raw) as AnyRecord).composerDefaults)
+      : null;
+  }
+
+  function defaultsDescriptor(): HostDescriptor {
+    const descriptor = hostDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    const claude = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!codex || !claude) {
+      throw new Error("fixture providers missing");
+    }
+    codex.models = [
+      {
+        model_id: "codex-prime",
+        display_name: "Prime",
+        reasoning_efforts: ["low", "high"],
+        default_reasoning_effort: "low",
+      },
+    ];
+    codex.capabilities.permission_modes = ["supervised", "auto"];
+    claude.models = [
+      {
+        model_id: "claude-sonnet",
+        display_name: "Sonnet",
+        reasoning_efforts: ["low", "high"],
+        default_reasoning_effort: "high",
+      },
+      {
+        model_id: "claude-opus",
+        display_name: "Opus",
+        reasoning_efforts: ["low", "high"],
+        default_reasoning_effort: "low",
+      },
+    ];
+    return descriptor;
+  }
+
+  function renderDraft(
+    defaults: Seed,
+    descriptor = defaultsDescriptor(),
+  ): FakeClient {
+    seedDefaults(defaults);
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    renderApp(client);
+    return client;
+  }
+
+  async function modelLabel(): Promise<string> {
+    const trigger = await screen.findByRole("button", { name: "Models" });
+    return trigger.textContent?.replace(/\s+/g, " ").trim() ?? "";
+  }
+
+  function modeLabel(): string {
+    const trigger = screen.getByRole("button", { name: "Local Permissions" });
+    return trigger.textContent?.replace(/\s+/g, " ").trim() ?? "";
+  }
+
+  async function chooseModelAndEffort(
+    user: ReturnType<typeof userEvent.setup>,
+    agentName: string,
+    modelName: string,
+    effortName: string,
+  ): Promise<void> {
+    const trigger = await screen.findByRole("button", { name: "Models" });
+    await user.click(trigger);
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+    await user.click(within(agents).getByRole("option", { name: agentName }));
+    const models = screen.getByRole("listbox", { name: "Models" });
+    await user.click(within(models).getByRole("option", { name: modelName }));
+    await user.click(trigger);
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    await user.click(within(efforts).getByRole("option", { name: effortName }));
+  }
+
+  it("restores matching stored provider, model, effort and mode", async () => {
+    renderDraft({
+      providerId: "codex",
+      modelId: "codex-prime",
+      reasoningEffort: "high",
+      permissionMode: "auto",
+    });
+    const label = await modelLabel();
+    expect(label).toContain("Prime");
+    expect(label).toContain("High");
+    expect(modeLabel()).toContain("Auto");
+  });
+
+  it("falls back to first ready provider and its default effort", async () => {
+    const descriptor = defaultsDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    const claude = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!codex || !claude) {
+      throw new Error("fixture providers missing");
+    }
+    codex.health = { status: "error", detail: null };
+    claude.models = [
+      {
+        model_id: "claude-sonnet",
+        display_name: "Sonnet",
+        reasoning_efforts: ["low", "high"],
+        default_reasoning_effort: "low",
+      },
+    ];
+    renderDraft(
+      {
+        providerId: "retired-provider",
+        modelId: "gone",
+        reasoningEffort: "high",
+        permissionMode: "supervised",
+      },
+      descriptor,
+    );
+    const label = await modelLabel();
+    expect(label).toContain("Sonnet");
+    expect(label).toContain("Low");
+    expect(modeLabel()).toContain("Supervised");
+  });
+
+  it("falls back to provider's first model and its default effort", async () => {
+    renderDraft({
+      providerId: "codex",
+      modelId: "missing-model",
+      reasoningEffort: "high",
+      permissionMode: "auto",
+    });
+    const label = await modelLabel();
+    expect(label).toContain("Prime");
+    expect(label).toContain("Low");
+    expect(modeLabel()).toContain("Auto");
+  });
+
+  it("restores stored null effort for a matching model", async () => {
+    const descriptor = defaultsDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex) {
+      throw new Error("fixture codex provider missing");
+    }
+    const prime = codex.models[0];
+    if (!prime) {
+      throw new Error("fixture codex model missing");
+    }
+    prime.default_reasoning_effort = "high";
+    renderDraft(
+      {
+        providerId: "codex",
+        modelId: "codex-prime",
+        reasoningEffort: null,
+        permissionMode: "supervised",
+      },
+      descriptor,
+    );
+    const label = await modelLabel();
+    expect(label).toContain("Default");
+    expect(label).not.toContain("High");
+  });
+
+  it("clamps unsupported stored mode to supervised", async () => {
+    const descriptor = defaultsDescriptor();
+    const claude = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!claude) {
+      throw new Error("fixture claude provider missing");
+    }
+    claude.capabilities.permission_modes = ["supervised"];
+    renderDraft(
+      {
+        providerId: "claude",
+        modelId: "claude-sonnet",
+        reasoningEffort: "low",
+        permissionMode: "full_access",
+      },
+      descriptor,
+    );
+    expect(await modelLabel()).toContain("Sonnet");
+    expect(modeLabel()).toContain("Supervised");
+  });
+
+  it("stores explicit model and effort choices", async () => {
+    const user = userEvent.setup();
+    renderDraft({
+      providerId: "codex",
+      modelId: "codex-prime",
+      reasoningEffort: "low",
+      permissionMode: "supervised",
+    });
+    await chooseModelAndEffort(user, "Claude", "Opus", "High");
+    await waitFor(() =>
+      expect(storedDefaults()).toEqual(
+        expect.objectContaining({
+          providerId: "claude",
+          modelId: "claude-opus",
+          reasoningEffort: "high",
+        }),
+      ),
+    );
+  });
+
+  it("stores active defaults on draft submission", async () => {
+    const user = userEvent.setup();
+    const client = renderDraft({
+      providerId: "codex",
+      modelId: "codex-prime",
+      reasoningEffort: "low",
+      permissionMode: "supervised",
+    });
+    await chooseModelAndEffort(user, "Claude", "Sonnet", "High");
+    await choosePermissions(user, "Auto");
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await user.click(
+      within(workspace).getByRole("button", { name: /^project$/i }),
+    );
+    await user.click(await screen.findByRole("option", { name: "braid" }));
+    const input = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(input, "persist my posture");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(storedDefaults()).toEqual(
+      expect.objectContaining({
+        providerId: "claude",
+        modelId: "claude-sonnet",
+        reasoningEffort: "high",
+        permissionMode: "auto",
+      }),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        provider: "claude",
+        model: "claude-sonnet",
+        reasoning_effort: "high",
+        permission_mode: "auto",
+      }),
+    );
+  });
+
+  it("historical thread reopen keeps defaults and thread settings", async () => {
+    const defaults: Seed = {
+      providerId: "codex",
+      modelId: "codex-prime",
+      reasoningEffort: "low",
+      permissionMode: "supervised",
+    };
+    seedDefaults(defaults);
+    const before = storedDefaults();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, defaultsDescriptor());
+    const historical = thread({
+      thread_id: "thread-old",
+      title: "Old run",
+      provider: "claude",
+      model: "claude-sonnet",
+      reasoning_effort: "high",
+      permission_mode: "full_access",
+    });
+    seedThread(client, historical, {
+      turns: [persistedTurn({ thread_id: historical.thread_id })],
+    });
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([historical]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    renderApp(client);
+    await openThread("Old run");
+    const label = await modelLabel();
+    expect(label).toContain("Sonnet");
+    expect(label).toContain("High");
+    expect(modeLabel()).toContain("Full access");
+    expect(storedDefaults()).toEqual(before);
+  });
+});
+
+describe("brand marks and provider health indicators", () => {
+  function CodexPair({ showFirst }: { showFirst: boolean }) {
+    return (
+      <div>
+        {showFirst ? <AgentLogo providerId="codex" labeled /> : null}
+        <AgentLogo providerId="codex" labeled />
+      </div>
+    );
+  }
+
+  function codexMarks(container: HTMLElement): Element[] {
+    return Array.from(container.querySelectorAll('[data-agent-logo="codex"]'));
+  }
+
+  function gradientId(mark: Element): string | null {
+    return mark.outerHTML.match(/url\(#([^)]+)\)/)?.[1] ?? null;
+  }
+
+  function normalizedOffset(value: string | null): string | null {
+    if (value === "0") return "0%";
+    if (value === "0.5") return "50%";
+    if (value === "1") return "100%";
+    return value;
+  }
+
+  it("Codex mark uses cloud prompt path and three-stop unique gradient", () => {
+    const view = render(<CodexPair showFirst />);
+    const marks = codexMarks(view.container);
+    const first = marks[0];
+    const second = marks[1];
+    if (!first || !second) {
+      throw new Error("two concurrent Codex marks expected");
+    }
+    expect(marks).toHaveLength(2);
+    const path = first.querySelector("path");
+    const shape = path?.getAttribute("d") ?? "";
+    expect(shape).toContain("l1.694 2.965-1.688 2.848");
+    expect(shape).toContain("h4.848");
+    const stops = Array.from(first.querySelectorAll("stop"));
+    expect(stops).toHaveLength(3);
+    expect(
+      stops.map((stop) => normalizedOffset(stop.getAttribute("offset"))),
+    ).toEqual(["0%", "50%", "100%"]);
+    expect(
+      stops.map((stop) =>
+        (
+          stop.getAttribute("stop-color") ??
+          stop.getAttribute("style") ??
+          ""
+        ).toUpperCase(),
+      ),
+    ).toEqual(["#B1A7FF", "#7A9DFF", "#5B6BFF"]);
+    const firstId = gradientId(first);
+    const secondId = gradientId(second);
+    expect(firstId).toBeTruthy();
+    expect(secondId).toBeTruthy();
+    expect(firstId).not.toBe(secondId);
+    view.rerender(<CodexPair showFirst={false} />);
+    const survivors = codexMarks(view.container);
+    const survivor = survivors[0];
+    if (!survivor) {
+      throw new Error("remaining Codex mark missing");
+    }
+    expect(survivors).toHaveLength(1);
+    const remainingId = gradientId(survivor);
+    expect(remainingId).toBe(secondId);
+    expect(
+      remainingId ? document.getElementById(remainingId) : null,
+    ).not.toBeNull();
+  });
+
+  it("Claude mark uses terracotta fill with labeled image role", () => {
+    const view = render(<AgentLogo providerId="claude" labeled />);
+    const mark = view.container.querySelector('[data-agent-logo="claude"]');
+    if (!(mark instanceof Element)) {
+      throw new Error("Claude mark missing");
+    }
+    expect(mark).toHaveAttribute("role", "img");
+    expect(mark).toHaveAttribute("aria-label", "Claude");
+    const path = mark.querySelector("path");
+    const fill =
+      path?.getAttribute("fill") ??
+      mark.getAttribute("fill") ??
+      path?.getAttribute("style") ??
+      mark.getAttribute("style") ??
+      "";
+    expect(fill.toUpperCase()).toContain("#D97757");
+  });
+
+  it("unauthenticated and error agents show a health error indicator", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    const needsLogin = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    const broken = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "claude",
+    );
+    if (!needsLogin || !broken) {
+      throw new Error("fixture providers missing");
+    }
+    needsLogin.display_name = "Needs Login";
+    needsLogin.health = { status: "unauthenticated", detail: null };
+    broken.display_name = "Broken Claude";
+    broken.health = { status: "error", detail: null };
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client);
+    renderApp(client);
+    await user.click(await screen.findByRole("button", { name: "Models" }));
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+    for (const name of ["Needs Login", "Broken Claude"]) {
+      const row = within(agents).getByRole("option", { name });
+      expect(row.querySelector('[data-agent-health="error"]')).not.toBeNull();
+      expect(row.querySelector("[data-agent-logo]")).not.toBeNull();
+    }
   });
 });

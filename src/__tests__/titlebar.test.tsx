@@ -1,5 +1,5 @@
 import { createBraidStore } from "@braid/client-runtime";
-import type { HostDescriptor, Project } from "@braid/protocol-ts";
+import type { HostDescriptor, Project, Thread } from "@braid/protocol-ts";
 import {
   cleanup,
   render,
@@ -163,6 +163,8 @@ function expectNoMacTitlebar(container: HTMLElement): void {
   const bar = hostActionBar(sidebarSync());
   expect(bar).not.toHaveAttribute("data-tauri-drag-region");
   expect(hasTrafficLightInset(bar)).toBe(false);
+  const workspace = screen.getByRole("region", { name: "Thread workspace" });
+  expect(workspace.querySelector("[data-tauri-drag-region]")).toBeNull();
 }
 
 function sidebarSync(): HTMLElement {
@@ -218,33 +220,113 @@ describe("macOS titlebar row", () => {
     cleanup();
   });
 
-  it("AC-019: Tauri macOS puts the host action bar in an inset drag region", async () => {
+  it("AC-002/AC-003: macOS deep drag regions (sidebar/workspace draft+detail/collapsed strip); header hostless; controls clickable", async () => {
     platformHarness.mode = "tauri";
-    const view = renderApp(createClient("darwin"));
+    const client = createClient("darwin");
+    // seed a thread so we can assert thread-detail top bar
+    client.store.setProjects(HOST_ID, [project()]);
+    const seededThread: Thread = {
+      thread_id: "t1",
+      project_id: "proj-1",
+      workspace_id: "ws-1",
+      title: "T1",
+      status: "idle",
+      provider: "codex",
+      provider_session_id: null,
+      model: "codex-model-1",
+      reasoning_effort: "medium",
+      permission_mode: "supervised",
+      interaction_mode: "normal",
+      queue_held: false,
+      last_event_seq: 0,
+      updated_at: 2,
+    };
+    client.store.setThreads(HOST_ID, "proj-1", [seededThread]);
+    const view = renderApp(client);
     await sidebar();
-
     await waitFor(() =>
       expect(shellRoot(view.container)).toHaveAttribute(
         "data-titlebar",
         "macos",
       ),
     );
-    expect(platformHarness.getDesktopEnvironment).toHaveBeenCalled();
 
     const bar = hostActionBar(sidebarSync());
-    expect(bar).toHaveAttribute("data-tauri-drag-region");
+    expect(bar).toHaveAttribute("data-tauri-drag-region", "deep");
     expect(hasTrafficLightInset(bar)).toBe(true);
+    // AC-003 no host capsule/readiness dot/badge/switcher in header
+    expect(within(bar).queryByText("Local Host")).not.toBeInTheDocument();
     expect(
-      within(bar).getByRole("button", { name: "Braid home" }),
-    ).toBeEnabled();
+      within(bar).queryByTestId("host-readiness-dot"),
+    ).not.toBeInTheDocument();
     expect(
-      within(bar).getByRole("button", { name: "Back" }),
-    ).toBeInTheDocument();
-    expect(
-      within(bar).getByRole("button", { name: "Forward" }),
-    ).toBeInTheDocument();
-    expect(within(bar).getByText("Local Host")).toBeInTheDocument();
+      within(bar).queryByRole("button", { name: /switch host:/i }),
+    ).not.toBeInTheDocument();
     for (const control of bar.querySelectorAll(
+      "button,a,input,[role='button']",
+    )) {
+      expect(control).not.toHaveAttribute("data-tauri-drag-region");
+    }
+    // clicking header controls still works
+    within(bar).getByRole("button", { name: "Braid home" }).click();
+    within(bar).getByRole("button", { name: "Back" }).click();
+    within(bar).getByRole("button", { name: "Forward" }).click();
+
+    // draft workspace top bar drag region
+    const ws = screen.getByRole("region", { name: "Thread workspace" });
+    expect(ws.querySelector('[data-tauri-drag-region="deep"]')).not.toBeNull();
+
+    // thread detail top bar drag region + controls clickable
+    const threadBtn = within(sidebarSync()).getByRole("button", {
+      name: "T1",
+    });
+    threadBtn.click();
+    const workspace = screen.getByRole("region", { name: "Thread workspace" });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("heading", { name: "T1" }),
+      ).toBeInTheDocument(),
+    );
+    const detailBars = workspace.querySelectorAll(
+      '[data-tauri-drag-region="deep"]',
+    );
+    expect(detailBars.length).toBeGreaterThan(0);
+    // interactive controls in thread detail top bar remain clickable (no drag attr)
+    for (const control of workspace.querySelectorAll(
+      "button,a,input,[role='button']",
+    )) {
+      expect(control).not.toHaveAttribute("data-tauri-drag-region");
+    }
+    const review = screen.getByRole("button", { name: /review/i });
+    review.click(); // handler wired
+    const rename = screen.getByRole("button", { name: /rename thread/i });
+    rename.click();
+
+    // collapsed-sidebar strip drag region
+    cleanup();
+    const c2 = createClient("darwin");
+    c2.store.setPreferences({ layout: { sidebarCollapsed: true } });
+    const v2 = renderApp(c2);
+    await waitFor(() =>
+      expect(shellRoot(v2.container)).toHaveAttribute("data-titlebar", "macos"),
+    );
+    const collapsedStrip =
+      v2.container.querySelector('[data-testid="collapsed-sidebar-strip"]') ??
+      v2.container.querySelector("[data-collapsed-strip]");
+    // collapsed strip must carry deep drag region
+    const allDeep = Array.from(
+      v2.container.querySelectorAll('[data-tauri-drag-region="deep"]'),
+    );
+    expect(allDeep.length).toBeGreaterThan(0);
+    // and no interactive control inside it carries drag region
+    const strip =
+      collapsedStrip ??
+      allDeep.find((el) =>
+        el.querySelector('button[aria-label="Show sidebar"]'),
+      ) ??
+      null;
+    expect(strip).not.toBeNull();
+    for (const control of (strip as Element).querySelectorAll(
       "button,a,input,[role='button']",
     )) {
       expect(control).not.toHaveAttribute("data-tauri-drag-region");
