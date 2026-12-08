@@ -184,7 +184,7 @@ pub(crate) async fn init_project(
         )
     })?;
     if created.is_err() {
-        let _ = std::fs::remove_dir_all(&target);
+        remove_created_target(&state, &target).await;
         return Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Internal,
@@ -192,14 +192,17 @@ pub(crate) async fn init_project(
         ));
     }
 
-    let canonical = std::fs::canonicalize(&target).map_err(|error| {
-        let _ = std::fs::remove_dir_all(&target);
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Internal,
-            format!("the new project directory could not be resolved: {error}"),
-        )
-    })?;
+    let canonical = match std::fs::canonicalize(&target) {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            remove_created_target(&state, &target).await;
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("the new project directory could not be resolved: {error}"),
+            ));
+        }
+    };
     let project = state
         .storage
         .create_project(&body.name, &canonical.to_string_lossy(), branch)
@@ -207,9 +210,34 @@ pub(crate) async fn init_project(
     match project {
         Ok(project) => Ok((StatusCode::CREATED, Json(project))),
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&target);
+            remove_created_target(&state, &target).await;
             Err(error.into())
         }
+    }
+}
+
+/// Remove the subtree a refused init created, unless a registered project already owns that root.
+///
+/// `create_dir_all` only runs after the target was absent, so an existing row can own the directory
+/// only when a concurrent or earlier registration shares the canonical root. Deleting it would
+/// destroy registered project content, so the canonical target is compared with every stored root
+/// (by its recorded text and by its current canonical form) and the removal is skipped on a match.
+/// A target that cannot be canonicalized has nothing safely comparable to delete, so it is left in
+/// place as well.
+async fn remove_created_target(state: &ServerState, target: &std::path::Path) {
+    let Ok(canonical) = std::fs::canonicalize(target) else {
+        return;
+    };
+    let Ok(projects) = state.storage.list_projects().await else {
+        return;
+    };
+    let canonical_text = canonical.to_string_lossy();
+    let owned = projects.iter().any(|project| {
+        project.root_path == canonical_text.as_ref()
+            || std::fs::canonicalize(&project.root_path).is_ok_and(|root| root == canonical)
+    });
+    if !owned {
+        let _ = std::fs::remove_dir_all(target);
     }
 }
 
@@ -220,7 +248,7 @@ fn creatable_target_error(error: CreatableTargetError) -> ApiError {
         | CreatableTargetError::InvalidBranch(message) => {
             ApiError::bad_request(ErrorCode::ValidationFailed, message)
         }
-        CreatableTargetError::Forbidden => ApiError::new(
+        CreatableTargetError::Forbidden | CreatableTargetError::HiddenName => ApiError::new(
             StatusCode::FORBIDDEN,
             ErrorCode::Forbidden,
             error.to_string(),

@@ -26,6 +26,8 @@ pub enum CreatableTargetError {
     InvalidName(String),
     /// The requested default branch is not an acceptable single-branch Git ref.
     InvalidBranch(String),
+    /// The requested project name would create a hidden directory, which project creation refuses.
+    HiddenName,
     /// The parent or target lies outside the allowed roots, inside the host data directory, or
     /// behind an escaping symlink.
     Forbidden,
@@ -85,8 +87,9 @@ pub fn validate_project_name(name: &str) -> Result<(), CreatableTargetError> {
 /// Validate a default branch as a single-branch Git ref.
 ///
 /// The value must be non-empty after trimming, must not start with `-` or `.`, must not end with
-/// `.` or `.lock`, and must avoid every character and sequence Git refuses in a ref while staying a
-/// single segment, so it can be handed to `git init -b` without a nested ref.
+/// `.` or `.lock`, must not be the bare `@`, and must avoid every character and sequence Git refuses
+/// in a ref. An internal `/` such as `feature/x` is a legal nested branch name, while a leading or
+/// trailing `/` is refused, so the value can be handed to `git init -b` unchanged.
 pub fn validate_project_branch(branch: &str) -> Result<(), CreatableTargetError> {
     let invalid = |message: &str| Err(CreatableTargetError::InvalidBranch(message.to_owned()));
     if branch.trim().is_empty() {
@@ -104,13 +107,22 @@ pub fn validate_project_branch(branch: &str) -> Result<(), CreatableTargetError>
     if branch.ends_with(".lock") {
         return invalid("default_branch must not end with `.lock`");
     }
+    if branch == "@" {
+        return invalid("default_branch must not be `@`");
+    }
+    if branch.starts_with('/') {
+        return invalid("default_branch must not start with `/`");
+    }
+    if branch.ends_with('/') {
+        return invalid("default_branch must not end with `/`");
+    }
     if branch.contains("..") || branch.contains("@{") {
         return invalid("default_branch must not contain `..` or `@{`");
     }
     if branch.chars().any(|character| {
         character.is_whitespace()
             || character.is_control()
-            || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '/')
+            || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
     }) {
         return invalid("default_branch must be a single Git branch name");
     }
@@ -146,7 +158,7 @@ impl FsSandbox {
             return Err(CreatableTargetError::Forbidden);
         }
         if name.starts_with('.') {
-            return Err(CreatableTargetError::Forbidden);
+            return Err(CreatableTargetError::HiddenName);
         }
         let roots = self.eligible_roots();
         if roots.is_empty() {
@@ -386,6 +398,9 @@ impl fmt::Display for CreatableTargetError {
         match self {
             CreatableTargetError::InvalidName(message)
             | CreatableTargetError::InvalidBranch(message) => formatter.write_str(message),
+            CreatableTargetError::HiddenName => {
+                formatter.write_str("the project name must not start with `.`")
+            }
             CreatableTargetError::Forbidden => {
                 formatter.write_str("the project directory is outside the allowed project roots")
             }

@@ -361,8 +361,9 @@ async fn search_in_root(
             )
         })?;
     // The recorded root is the boundary, so a managed isolated worktree under `data_dir` stays
-    // searchable; any other entry that resolves inside `data_dir` is skipped, exactly as the
-    // preview route refuses a file there.
+    // searchable, and a root outside `data_dir` keeps that exclusion. That exclusion is defensive
+    // depth only: the walk never follows a symlink and only enumerates entries below the already
+    // canonical root, so it cannot currently match, while a future path source stays confined.
     let excluded = if root.starts_with(&data_dir) {
         None
     } else {
@@ -475,7 +476,8 @@ fn walk_matching_files(
     FileSearchResponse { entries, truncated }
 }
 
-/// Turn one requested path into the filesystem path to canonicalize.///
+/// Turn one requested path into the filesystem path to canonicalize.
+///
 /// A relative request is joined to the canonical boundary root, while an absolute request is used
 /// as written so the containment check can decide it. A NUL byte or a `..` component is refused
 /// before the filesystem sees it.

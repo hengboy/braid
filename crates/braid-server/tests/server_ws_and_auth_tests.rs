@@ -3937,7 +3937,6 @@ async fn project_init_rejects_unsafe_branch_names_without_touching_the_filesyste
         "a b",
         "x.lock",
         ".main",
-        "a/b",
         "a\\b",
         "a@{x}",
         "bad\nbranch",
@@ -3961,6 +3960,41 @@ async fn project_init_rejects_unsafe_branch_names_without_touching_the_filesyste
             "branch {branch:?} must not mutate disk"
         );
     }
+}
+
+#[tokio::test]
+async fn project_init_accepts_an_internal_slash_default_branch() {
+    let rig = project_flow_rig().await;
+    let parent = rig.home.join("slash-branch");
+    let target = parent.join("nested-branch-project");
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({
+            "name": "nested-branch-project",
+            "parent_dir": parent.to_str().expect("utf8"),
+            "default_branch": "feature/x"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "init response: {body}");
+    assert_eq!(body["default_branch"], json!("feature/x"));
+    assert!(target.is_dir(), "the project directory is created");
+
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&target)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", rig.home.join("global.gitconfig"))
+        .output()
+        .expect("read branch");
+    assert!(output.status.success(), "read HEAD: {output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "feature/x",
+        "an internal slash is a legal Git branch name"
+    );
 }
 
 #[tokio::test]
@@ -4066,5 +4100,74 @@ async fn project_init_refuses_an_existing_target_without_changing_it() {
         std::fs::read_to_string(target.join("keep.txt")).expect("existing sentinel"),
         "original",
         "an existing target is never overwritten"
+    );
+}
+
+// A failed registration must never delete a directory still owned by another project row.
+#[tokio::test]
+async fn project_init_duplicate_root_never_deletes_an_owned_directory() {
+    let rig = project_flow_rig().await;
+    let target = rig.home.join("owned-project");
+    std::fs::create_dir_all(&target).expect("create owned project directory");
+    let canonical = std::fs::canonicalize(&target).expect("canonical owned root");
+    rig.storage
+        .create_project("Owner", &canonical.to_string_lossy(), "main")
+        .await
+        .expect("register the owning project");
+    std::fs::remove_dir_all(&target).expect("remove the owned directory from disk");
+    assert!(
+        !target.exists(),
+        "fixture leaves the target absent before init"
+    );
+
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({ "name": "owned-project", "parent_dir": rig.home.to_str().expect("utf8") }),
+    )
+    .await;
+    assert!(
+        status.is_client_error() || status.is_server_error(),
+        "duplicate root must fail: {status} {body}"
+    );
+    assert!(
+        target.is_dir(),
+        "cleanup must not delete a directory the existing row still owns: {body}"
+    );
+    let canonical_root = canonical.to_string_lossy().into_owned();
+    let owners = rig
+        .storage
+        .list_projects()
+        .await
+        .expect("list projects")
+        .iter()
+        .filter(|project| project.root_path == canonical_root)
+        .count();
+    assert_eq!(owners, 1, "exactly one row may own the canonical root");
+}
+
+// A bare `@` is refused by `git check-ref-format --branch`, so init must reject it up front.
+#[tokio::test]
+async fn project_init_rejects_at_sign_branch_with_validation_failed() {
+    let rig = project_flow_rig().await;
+    let parent = rig.home.join("at-branch");
+    std::fs::create_dir_all(&parent).expect("create parent");
+    let before = entries(&parent);
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({
+            "name": "valid-name",
+            "parent_dir": parent.to_str().expect("utf8"),
+            "default_branch": "@"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "@ branch: {body}");
+    assert_eq!(body["code"], json!("validation_failed"));
+    assert_eq!(
+        entries(&parent),
+        before,
+        "@ branch must not create a directory"
     );
 }
