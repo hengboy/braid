@@ -134,7 +134,7 @@ pub(crate) async fn preview_project(
 }
 
 /// Read the required `path` query parameter.
-fn requested_path<'a>(query: &'a HashMap<String, String>) -> Result<&'a str, ApiError> {
+fn requested_path(query: &HashMap<String, String>) -> Result<&str, ApiError> {
     query
         .get(PATH_PARAM)
         .map(String::as_str)

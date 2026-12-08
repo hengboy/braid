@@ -1,13 +1,14 @@
 import {
   type KeyboardEvent,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { Dialog } from "../../components/ui/dialog";
-import { Input } from "../../components/ui/input";
-import { cn } from "../../lib/utils";
+import { Dialog } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
 import type { PaletteItem } from "./paletteItems";
 
 export type CommandPaletteProps = {
@@ -61,6 +62,15 @@ function groupItems(items: PaletteItem[], query: string): PaletteGroup[] {
 }
 
 /**
+ * Bounded time window that may reclaim the search field from the dialog
+ * primitive. The portal mounts the field a commit after the palette opens and
+ * the primitive then runs its own focus pass, which may land on the popup or
+ * back on the opener, so a single attempt is not enough.
+ */
+const FOCUS_RETRY_INTERVAL_MS = 30;
+const FOCUS_RETRY_WINDOW_MS = 400;
+
+/**
  * Command palette dialog. The workbench owns whether it is open; this surface
  * owns the query, the keyboard highlight and focus restoration so a selection
  * returns focus to wherever the operator was before invoking it.
@@ -72,12 +82,64 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [highlighted, setHighlighted] = useState(0);
-  const inputRef = useRef<HTMLElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const previouslyFocused = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
+  // Mirrors `open` for the deferred ref callback and pending timers, which must
+  // read the committed value rather than a captured render.
+  const openRef = useRef(open);
+  openRef.current = open;
+  const focusTimer = useRef<number | null>(null);
 
-  // Opening captures the current focus and clears the previous query; every
-  // render while open keeps the search field as the keyboard owner; closing
+  const cancelFocusRetry = () => {
+    if (focusTimer.current !== null) {
+      window.clearTimeout(focusTimer.current);
+      focusTimer.current = null;
+    }
+  };
+
+  // Re-focus the field until the dialog primitive's own focus pass is over.
+  // Keeps running for the whole window even after the first success, because
+  // that pass can steal focus again tens of milliseconds later.
+  const startFocusRetry = () => {
+    cancelFocusRetry();
+    if (!openRef.current) {
+      return;
+    }
+    const deadline = Date.now() + FOCUS_RETRY_WINDOW_MS;
+    const reclaim = () => {
+      focusTimer.current = null;
+      const input = inputRef.current;
+      if (!openRef.current || input === null) {
+        return;
+      }
+      const dialog = input.closest('[role="dialog"]');
+      const focused = document.activeElement;
+      const insideDialog =
+        dialog !== null && focused !== null && dialog.contains(focused);
+      if (!insideDialog) {
+        input.focus();
+      }
+      if (openRef.current && Date.now() < deadline) {
+        focusTimer.current = window.setTimeout(
+          reclaim,
+          FOCUS_RETRY_INTERVAL_MS,
+        );
+      }
+    };
+    reclaim();
+  };
+
+  // The portalled field attaches after the first layout pass, so it opens the
+  // retry window the instant it mounts while the palette is open.
+  const attachInput = (element: HTMLInputElement | null) => {
+    inputRef.current = element;
+    if (element !== null && openRef.current) {
+      startFocusRetry();
+    }
+  };
+
+  // Opening captures the current focus and clears the previous query; closing
   // returns focus to the captured element. A layout effect keeps the restore in
   // the same commit that unmounts the dialog.
   useLayoutEffect(() => {
@@ -88,9 +150,12 @@ export function CommandPalette({
           active instanceof HTMLElement ? active : null;
         setQuery("");
         setHighlighted(0);
+        startFocusRetry();
+      } else {
+        inputRef.current?.focus();
       }
-      inputRef.current?.focus();
     } else if (wasOpen.current) {
+      cancelFocusRetry();
       const target = previouslyFocused.current;
       previouslyFocused.current = null;
       if (target?.isConnected) {
@@ -99,6 +164,9 @@ export function CommandPalette({
     }
     wasOpen.current = open;
   });
+
+  // A pending retry must never outlive the palette itself.
+  useEffect(() => cancelFocusRetry, []);
 
   const normalizedQuery = query.trim().toLowerCase();
   const groups = useMemo(
@@ -166,9 +234,7 @@ export function CommandPalette({
     >
       <div className="flex flex-col gap-2">
         <Input
-          ref={(element) => {
-            inputRef.current = element;
-          }}
+          ref={attachInput}
           role="combobox"
           aria-label="Search commands"
           aria-autocomplete="list"
