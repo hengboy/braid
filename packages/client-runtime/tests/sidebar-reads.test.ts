@@ -130,6 +130,27 @@ describe("persisted preferences without the removed sidebar group", () => {
     expect(Object.keys(preferencesOf(store))).not.toContain("sidebar");
   });
 
+  it("composer_defaults_round_trip_survives_sibling_preference_write", () => {
+    const store = createBraidStore() as PreferencesStore;
+    store.setPreferences({
+      composerDefaults: {
+        providerId: "codex",
+        modelId: "gpt-5-codex",
+        reasoningEffort: "high",
+        permissionMode: "auto_accept_edits",
+      },
+    });
+    store.setPreferences({ diff: { wrap: true } });
+    const stored = storedPreferences();
+    expect(stored.composerDefaults).toEqual({
+      providerId: "codex",
+      modelId: "gpt-5-codex",
+      reasoningEffort: "high",
+      permissionMode: "auto_accept_edits",
+    });
+    expect((stored.diff as Record<string, unknown>).wrap).toBe(true);
+  });
+
   it("persisted_json_never_carries_messages_tokens_or_credentials", () => {
     const tokenLike = "a".repeat(64);
     window.localStorage.setItem(

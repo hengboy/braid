@@ -368,6 +368,16 @@ async function sidebar(): Promise<HTMLElement> {
   return screen.findByRole("complementary", { name: /projects/i });
 }
 
+/** Selects an existing thread by its sidebar row and waits for its detail. */
+async function openThreadRow(
+  user: ReturnType<typeof userEvent.setup>,
+  sidebarEl: HTMLElement,
+  title: string,
+): Promise<void> {
+  await user.click(within(sidebarEl).getByRole("button", { name: title }));
+  await screen.findByRole("heading", { name: title });
+}
+
 function dispatched(
   client: FakeClient,
   method: string,
@@ -465,6 +475,7 @@ describe("sidebar tool pages", () => {
 
     renderApp(client);
     const rootSidebar = await sidebar();
+    await openThreadRow(user, rootSidebar, "Auth refactor");
     expect(
       await screen.findByRole("region", { name: "Workbench panel" }),
     ).toBeInTheDocument();
@@ -1919,6 +1930,8 @@ describe("WorkbenchPanel files wiring in the sidebar flow", () => {
     Object.assign(client.http, { searchWorkspaceFiles, getWorkspaceFile });
 
     renderApp(client);
+    const rootSidebar = await sidebar();
+    await openThreadRow(user, rootSidebar, "Auth refactor");
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });

@@ -1,4 +1,5 @@
 import {
+  type ComposerDefaultPreferences,
   type FavoriteModelPreference,
   type FollowUpBehavior,
   NO_PROJECT_ID,
@@ -21,13 +22,14 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { Folder, GitFork, PanelRight, Pencil } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { approvalFailureMessage } from "@/components/agentic/approval-card";
 import { PendingQuestionPanel } from "@/components/agentic/pending-question-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Composer, type ComposerDraft, type ContextChip } from "./Composer";
+import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SubagentPanel } from "./SubagentPanel";
 import { ThreadNow } from "./ThreadNow";
@@ -44,7 +46,9 @@ export type ThreadWorkspaceProps = {
   activeTurn?: Turn;
   followUpBehavior: FollowUpBehavior;
   onFollowUpChange: (behavior: FollowUpBehavior) => void;
-  onComposerSubmit: (draft: ComposerDraft) => void;
+  onComposerSubmit: (
+    draft: ComposerDraft,
+  ) => void | boolean | Promise<void | boolean>;
   onCommand: (command: Record<string, unknown>) => unknown;
   onGetBlob: (sha256: string) => Promise<Blob>;
   /** Reads one file of the selected thread's workspace as raw bytes. */
@@ -74,12 +78,22 @@ export type ThreadWorkspaceProps = {
   onToggleReview: () => void;
   /** Display name of the thread's project, shown in the workspace breadcrumb. */
   projectName?: string;
-  /** Creates a thread in the selected project; powers the empty workspace. */
-  onNewThread?: () => void;
   /** Known hosts for the composer context control. */
   hosts?: { hostId: string; displayName: string }[];
   activeHostId?: string;
   onSelectHost?: (hostId: string) => void;
+  /** Desktop management path: the composer Host trigger opens the panel. */
+  onToggleHosts?: () => void;
+  /** Whether the composer host switcher panel is open. */
+  hostsOpen?: boolean;
+  /** Closes the composer host switcher panel. */
+  onCloseHosts?: () => void;
+  /** Mounted host switcher panel rendered above the composer Host trigger. */
+  hostSwitcher?: ReactNode;
+  /** Pending approvals across every connected host, shown on the trigger. */
+  pendingApprovals?: number;
+  /** Reserves the macOS overlay title bar row and drag region on the top bar. */
+  macTitlebar?: boolean;
   /** Known projects and the selected one for the composer context control. */
   projects?: Project[];
   selectedProjectId?: string | null;
@@ -127,6 +141,10 @@ export type ThreadWorkspaceProps = {
   onOpenFork?: (threadId: string) => void;
   /** Forks the current conversation into a new thread on the same workspace. */
   onForkThread?: () => void;
+  /** Last-used composer posture stored in the device preferences. */
+  composerDefaults?: ComposerDefaultPreferences;
+  /** Records an explicit composer selection for the next fresh draft. */
+  onComposerDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
 };
 
 const STATUS_DOT_CLASS: Record<Exclude<StatusDot, "none">, string> = {
@@ -273,10 +291,15 @@ export function ThreadWorkspace({
   reviewOpen,
   onToggleReview,
   projectName,
-  onNewThread,
   hosts,
   activeHostId,
   onSelectHost,
+  onToggleHosts,
+  hostsOpen,
+  onCloseHosts,
+  hostSwitcher,
+  pendingApprovals,
+  macTitlebar = false,
   projects,
   selectedProjectId,
   onSelectProject,
@@ -295,6 +318,8 @@ export function ThreadWorkspace({
   onWatchSetupTail,
   onOpenFork,
   onForkThread,
+  composerDefaults,
+  onComposerDefaultsChange,
 }: ThreadWorkspaceProps) {
   /** Turn whose stop was already requested from the primary cancel action. */
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
@@ -421,23 +446,23 @@ export function ThreadWorkspace({
 
   // The hidden "No Project" space may hold no thread yet, but its composer
   // project control must stay reachable so the operator can pick a project or
-  // start composing before the first thread exists.
-  const draftProvider =
-    descriptor?.available_providers.find(
-      (provider) => provider.health.status === "ready",
-    ) ?? descriptor?.available_providers[0];
-  const draftModel = draftProvider?.models[0];
+  // start composing before the first thread exists. The draft starts from the
+  // last-used posture the host can still offer.
+  const resolvedDefaults = resolveComposerDefaults(
+    composerDefaults,
+    descriptor?.available_providers ?? [],
+  );
   const draftThread: Thread = {
     thread_id: "",
     project_id: selectedProjectId ?? "",
     workspace_id: "",
     title: "",
     status: "idle",
-    provider: draftProvider?.provider_id ?? "codex",
+    provider: resolvedDefaults.providerId,
     provider_session_id: null,
-    model: draftModel?.model_id ?? "",
-    reasoning_effort: draftModel?.default_reasoning_effort ?? null,
-    permission_mode: "supervised",
+    model: resolvedDefaults.modelId,
+    reasoning_effort: resolvedDefaults.reasoningEffort,
+    permission_mode: resolvedDefaults.permissionMode,
     interaction_mode: "normal",
     queue_held: false,
     last_event_seq: 0,
@@ -464,114 +489,125 @@ export function ThreadWorkspace({
       onStartThread?.("auto", NO_PROJECT_ID);
     };
     return (
-      <section
-        aria-label="Thread workspace"
-        className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
-      >
-        {projectName ? (
-          <div className="flex items-center gap-1.5 border-b border-border px-4 py-2">
-            <Folder
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-            <span className="max-w-40 truncate text-xs text-muted-foreground">
-              {projectName}
-            </span>
-            <span aria-hidden="true" className="text-xs text-muted-foreground">
-              /
-            </span>
-            <span className="min-w-0 truncate text-sm font-semibold">
-              New thread
-            </span>
-            {selectedProjectId !== null &&
-            selectedProjectId !== NO_PROJECT_ID ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                aria-label="Review"
-                aria-expanded={reviewOpen}
-                className="ml-auto shrink-0"
-                onClick={onToggleReview}
-              >
-                <PanelRight aria-hidden="true" className="size-3.5" />
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
-          <img
-            src="/favicon.svg"
-            alt="Braid"
-            className="size-14 shrink-0 invert opacity-80"
-          />
-          <p className="text-lg font-medium tracking-tight text-foreground">
-            Hey, what should we build today?
-          </p>
-          <p className="text-sm text-muted-foreground">
-            Pick a project, describe the task, and let the agents work.
-          </p>
-          {hasProjects ? (
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              {onNewThread ? (
-                <Button
-                  aria-label="Start a new thread"
-                  onClick={() => onNewThread()}
-                >
-                  New Thread
-                </Button>
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+        <section
+          aria-label="Thread workspace"
+          className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
+        >
+          {projectName || macTitlebar ? (
+            <div
+              className="flex items-center gap-1.5 border-b border-border px-4 py-2"
+              data-tauri-drag-region={macTitlebar ? "deep" : undefined}
+            >
+              {projectName ? (
+                <>
+                  <Folder
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                  />
+                  <span className="max-w-40 truncate text-xs text-muted-foreground">
+                    {projectName}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="text-xs text-muted-foreground"
+                  >
+                    /
+                  </span>
+                </>
               ) : null}
-              {onNewProject ? (
-                <Button variant="secondary" onClick={() => onNewProject()}>
-                  Add project
+              <span className="min-w-0 truncate text-sm font-semibold">
+                New thread
+              </span>
+              {selectedProjectId !== null &&
+              selectedProjectId !== NO_PROJECT_ID ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label="Review"
+                  aria-expanded={reviewOpen}
+                  className="ml-auto shrink-0"
+                  onClick={onToggleReview}
+                >
+                  <PanelRight aria-hidden="true" className="size-3.5" />
                 </Button>
               ) : null}
             </div>
-          ) : (
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              {onNewProject ? (
-                <Button onClick={() => onNewProject()}>Add project</Button>
-              ) : null}
-              {onSelectNoProject ? (
-                <Button
-                  variant="secondary"
-                  aria-label="No Project"
-                  onClick={() => void startInNoProject()}
-                >
-                  No Project
-                </Button>
-              ) : null}
-            </div>
-          )}
-        </div>
-        {showDraftComposer ? (
-          <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
-            <Composer
-              key="no-project-draft"
-              thread={draftThread}
-              descriptor={descriptor}
-              running={false}
-              followUpBehavior={followUpBehavior}
-              onFollowUpChange={onFollowUpChange}
-              onSubmit={onComposerSubmit}
-              onUploadAttachment={onUploadAttachment}
-              onGetAttachment={onGetAttachment}
-              contextChips={contextChips}
-              hosts={hosts}
-              activeHostId={activeHostId}
-              onSelectHost={onSelectHost}
-              projects={projects}
-              selectedProjectId={selectedProjectId}
-              onSelectProject={onSelectProject}
-              onSelectNoProject={onSelectNoProject}
-              onNewProject={onNewProject}
-              onStartThread={onStartThread}
-              favoriteModels={favoriteModels}
-              onToggleFavoriteModel={onToggleFavoriteModel}
-              onRefreshProviders={onRefreshProviders}
+          ) : null}
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+            <img
+              src="/favicon.svg"
+              alt="Braid"
+              className="size-14 shrink-0 invert opacity-80"
             />
+            <p className="text-lg font-medium tracking-tight text-foreground">
+              Hey, what should we build today?
+            </p>
+            <p className="text-sm text-muted-foreground">
+              Pick a project, describe the task, and let the agents work.
+            </p>
+            {hasProjects ? (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {onNewProject ? (
+                  <Button variant="secondary" onClick={() => onNewProject()}>
+                    Add project
+                  </Button>
+                ) : null}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {onNewProject ? (
+                  <Button onClick={() => onNewProject()}>Add project</Button>
+                ) : null}
+                {onSelectNoProject ? (
+                  <Button
+                    variant="secondary"
+                    aria-label="No Project"
+                    onClick={() => void startInNoProject()}
+                  >
+                    No Project
+                  </Button>
+                ) : null}
+              </div>
+            )}
           </div>
-        ) : null}
-      </section>
+          {showDraftComposer ? (
+            <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+              <Composer
+                key="no-project-draft"
+                thread={draftThread}
+                descriptor={descriptor}
+                running={false}
+                followUpBehavior={followUpBehavior}
+                onFollowUpChange={onFollowUpChange}
+                onSubmit={onComposerSubmit}
+                onUploadAttachment={onUploadAttachment}
+                onGetAttachment={onGetAttachment}
+                contextChips={contextChips}
+                hosts={hosts}
+                activeHostId={activeHostId}
+                onSelectHost={onSelectHost}
+                onToggleHosts={onToggleHosts}
+                hostsOpen={hostsOpen}
+                onCloseHosts={onCloseHosts}
+                hostSwitcher={hostSwitcher}
+                pendingApprovals={pendingApprovals}
+                projects={projects}
+                selectedProjectId={selectedProjectId}
+                onSelectProject={onSelectProject}
+                onSelectNoProject={onSelectNoProject}
+                onNewProject={onNewProject}
+                onStartThread={onStartThread}
+                favoriteModels={favoriteModels}
+                onToggleFavoriteModel={onToggleFavoriteModel}
+                onRefreshProviders={onRefreshProviders}
+                defaults={resolvedDefaults}
+                onDefaultsChange={onComposerDefaultsChange}
+              />
+            </div>
+          ) : null}
+        </section>
+      </div>
     );
   }
 
@@ -581,6 +617,16 @@ export function ThreadWorkspace({
       thread.status === "preparing" ||
       thread.status === "waiting_approval",
   );
+  // A conversation still at its starting point keeps the composer context bar;
+  // any recorded turn, hot snapshot, queued turn, running state, approval or
+  // activity means the conversation is underway and the bar steps aside.
+  const isFreshThread =
+    turns.length === 0 &&
+    !hot &&
+    queuedTurns.length === 0 &&
+    !running &&
+    approvals.length === 0 &&
+    (activities ?? []).length === 0;
   const cleaned = workspace?.status === "cleaned";
   const hiddenSpace = thread.project_id === NO_PROJECT_ID;
   const dot = statusDot(thread);
@@ -627,7 +673,11 @@ export function ThreadWorkspace({
         aria-label="Thread workspace"
         className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       >
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-4 py-2">
+        <div
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-4 py-2"
+          data-tauri-drag-region={macTitlebar ? "deep" : undefined}
+          style={macTitlebar ? { paddingLeft: "88px" } : undefined}
+        >
           <div className="flex min-w-0 flex-1 basis-full items-center gap-1.5 min-[901px]:basis-auto">
             {projectName ? (
               <>
@@ -870,74 +920,80 @@ export function ThreadWorkspace({
             onOpenFork={onOpenFork}
           />
         )}
-      </section>
 
-      {openSubagentId ? null : (
-        <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
-          {running ? (
-            <ThreadNow
-              thread={thread}
-              activeTurn={activeTurn}
-              hot={hot}
-              queuedCount={queuedTurns.length}
-              pendingApprovals={
-                parentApprovals.filter(
-                  (approval) => approval.status === "pending",
-                ).length
-              }
-              waitingSubagents={waitingSubagents}
-              onOpenSubagent={setOpenSubagentId}
-              onCancel={cancelCommand}
-            />
-          ) : null}
-          {pendingQuestions.map((approval) => (
-            <PendingQuestionPanel
-              key={approval.approval_id}
-              approval={approval}
-              error={questionErrors[approval.approval_id] ?? null}
-              onRespond={(decision) => respondToQuestion(approval, decision)}
-            />
-          ))}
-          {/* A queue only exists behind a running turn or a held queue; once the
+        {openSubagentId ? null : (
+          <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+            {running ? (
+              <ThreadNow
+                thread={thread}
+                activeTurn={activeTurn}
+                hot={hot}
+                queuedCount={queuedTurns.length}
+                pendingApprovals={
+                  parentApprovals.filter(
+                    (approval) => approval.status === "pending",
+                  ).length
+                }
+                waitingSubagents={waitingSubagents}
+                onOpenSubagent={setOpenSubagentId}
+                onCancel={cancelCommand}
+              />
+            ) : null}
+            {pendingQuestions.map((approval) => (
+              <PendingQuestionPanel
+                key={approval.approval_id}
+                approval={approval}
+                error={questionErrors[approval.approval_id] ?? null}
+                onRespond={(decision) => respondToQuestion(approval, decision)}
+              />
+            ))}
+            {/* A queue only exists behind a running turn or a held queue; once the
             thread is idle and unheld the host dispatches queued rows at once. */}
-          {queuedTurns.length > 0 && (thread.queue_held || running) ? (
-            <QueueBar
+            {queuedTurns.length > 0 && (thread.queue_held || running) ? (
+              <QueueBar
+                thread={thread}
+                queuedTurns={queuedTurns}
+                onCommand={onCommand}
+                onUploadAttachment={onUploadAttachment}
+                onGetAttachment={onGetAttachment}
+                attachments={attachments}
+              />
+            ) : null}
+            <Composer
+              key={thread.thread_id}
               thread={thread}
-              queuedTurns={queuedTurns}
-              onCommand={onCommand}
+              descriptor={descriptor}
+              running={running}
+              followUpBehavior={followUpBehavior}
+              onFollowUpChange={onFollowUpChange}
+              onSubmit={onComposerSubmit}
+              workspace={workspace}
+              hideContextBar={!isFreshThread}
+              onToggleHosts={onToggleHosts}
+              hostsOpen={hostsOpen}
+              onCloseHosts={onCloseHosts}
+              hostSwitcher={hostSwitcher}
+              pendingApprovals={pendingApprovals}
               onUploadAttachment={onUploadAttachment}
               onGetAttachment={onGetAttachment}
-              attachments={attachments}
+              contextChips={contextChips}
+              hosts={hosts}
+              activeHostId={activeHostId}
+              onSelectHost={onSelectHost}
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              onSelectProject={onSelectProject}
+              onSelectNoProject={onSelectNoProject}
+              onNewProject={onNewProject}
+              onStartThread={onStartThread}
+              favoriteModels={favoriteModels}
+              onToggleFavoriteModel={onToggleFavoriteModel}
+              onRefreshProviders={onRefreshProviders}
+              onDefaultsChange={onComposerDefaultsChange}
             />
-          ) : null}
-          <Composer
-            key={thread.thread_id}
-            thread={thread}
-            descriptor={descriptor}
-            running={running}
-            followUpBehavior={followUpBehavior}
-            onFollowUpChange={onFollowUpChange}
-            onSubmit={onComposerSubmit}
-            workspace={workspace}
-            hideContextBar
-            onUploadAttachment={onUploadAttachment}
-            onGetAttachment={onGetAttachment}
-            contextChips={contextChips}
-            hosts={hosts}
-            activeHostId={activeHostId}
-            onSelectHost={onSelectHost}
-            projects={projects}
-            selectedProjectId={selectedProjectId}
-            onSelectProject={onSelectProject}
-            onSelectNoProject={onSelectNoProject}
-            onNewProject={onNewProject}
-            onStartThread={onStartThread}
-            favoriteModels={favoriteModels}
-            onToggleFavoriteModel={onToggleFavoriteModel}
-            onRefreshProviders={onRefreshProviders}
-          />
-        </div>
-      )}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-12-07-four-permission-modes-and-provider-mapping.md
-2026-12-07-four-permission-modes-and-provider-mapping.md: 8ddd463af0af279de5a1a8887352bde6baa8e97a
-2026-12-07-four-permission-modes-and-provider-mapping.zh.md: 648bb908d189d434b94882f7cb7489579f40a2fb
+2026-12-07-four-permission-modes-and-provider-mapping.md: 99c8c1f04d14915360d3d0053541592ae47e2f83
+2026-12-07-four-permission-modes-and-provider-mapping.zh.md: c346ea0d9e16717a9855ea3cb6243ecc17928c93

@@ -73,7 +73,7 @@ frontend stacks the same way.
 | F1 bindings | `packages/protocol-ts` | generated TypeScript declarations |
 | F2 client runtime | `packages/client-runtime` | per-host state store with subagent projections, multi-host pool, JSON-RPC, HTTP and PTY clients, query keys |
 | F3 platform | `src/platform` | environment boundary: browser adapter, Tauri adapter, endpoint contracts |
-| F4 workbench | `src/` | React app, feature views, session detail, host switcher and approval inbox, shared components |
+| F4 workbench | `src/` | React app, feature views, session detail, composer host switcher, persisted composer defaults, approval inbox, shared components |
 
 `braid-protocol` declares zero `braid-*` dependencies. `crates/*` must not declare `tauri`,
 `tauri-build` or `tauri-plugin-*`; the desktop shell is the only Tauri consumer.
@@ -485,7 +485,10 @@ registry and mirrors the aggregated pending-approval count onto the tray badge. 
 window hides it instead of exiting, so the embedded host, running turns and live terminals keep
 working; the status menu's **Open Braid**, the Dock icon and an app reopen show, unminimize and focus
 the same window. Automated tests use the in-memory mock store, so they never trigger a keychain
-prompt.
+prompt. The window grants `core:window:allow-start-dragging`, and on macOS the sidebar top bar, the
+workspace top bar and the collapsed-sidebar strip are deep drag regions while the sidebar bar
+reserves the traffic-light inset; a browser tab or a non-macOS shell renders neither and keeps the
+native window chrome.
 
 ```bash
 # debug: both terminals are required
@@ -524,6 +527,24 @@ endpoint or a credential.
 
 The sidebar is the primary navigation surface: one project-grouped conversation list with a fixed
 Archived section above the footer.
+
+- **Header, host switching and startup.** The sidebar top bar is the Braid home mark, Back and
+  Forward and Collapse sidebar only; host status and switching live in the composer context bar's
+  `Switch host: <display name>` trigger, which opens the upward-anchored host switcher panel in
+  desktop mode, shows the host name and readiness dot as static text in a browser, and leaves a
+  standalone composer on its legacy Host listbox. Startup, the Braid mark and a host switch without
+  an explicit thread jump land on the No Project draft with no historical thread auto-selected,
+  while an explicit thread row still opens that conversation.
+- **Draft composer.** Host, Project and Branch render in the initial draft and in a 0-turn empty
+  thread and hide in any populated or busy thread detail; switching Project from a 0-turn thread
+  moves to a draft for the chosen project without changing that thread's own `project_id`.
+  `braid.preferences` persists a validated `composerDefaults` group resolved by
+  `resolveComposerDefaults`: a stored provider, model or effort survives only while the host still
+  offers it, otherwise the first ready provider, its first model and that model's default effort
+  take over, and the permission mode is clamped to what the provider declares. New Thread entry
+  points are the project rows, the command palette and the composer Branch menu. The model picker
+  marks Codex and Claude in their brand colours, keeps OpenCode and the generic mark theme-coloured,
+  and shows a separate danger dot for an agent needing attention.
 
 - **Project-grouped list.** `src/features/thread/thread-sections.ts` exports `buildProjectGroups`,
   which returns one `ProjectGroup` per visible project in the host's display order plus a global

@@ -1327,6 +1327,178 @@ describe("client runtime", () => {
       expect(value.toLowerCase()).not.toContain("auth");
     }
   });
+
+  it("composer_defaults_round_trip_hydrates_and_null_effort", () => {
+    const store = createBraidStore();
+    store.setPreferences({
+      composerDefaults: {
+        providerId: "codex",
+        modelId: "gpt-5-codex",
+        reasoningEffort: "high",
+        permissionMode: "auto_accept_edits",
+      },
+    });
+    const raw = JSON.parse(
+      window.localStorage.getItem("braid.preferences") ?? "{}",
+    );
+    expect(raw.composerDefaults).toEqual({
+      providerId: "codex",
+      modelId: "gpt-5-codex",
+      reasoningEffort: "high",
+      permissionMode: "auto_accept_edits",
+    });
+    const hydrated = createBraidStore();
+    expect(hydrated.getState().preferences.composerDefaults).toEqual({
+      providerId: "codex",
+      modelId: "gpt-5-codex",
+      reasoningEffort: "high",
+      permissionMode: "auto_accept_edits",
+    });
+    const s2 = createBraidStore();
+    s2.setPreferences({
+      composerDefaults: {
+        providerId: "codex",
+        modelId: "gpt-5-codex",
+        reasoningEffort: null,
+        permissionMode: "supervised",
+      },
+    });
+    const raw2 = JSON.parse(
+      window.localStorage.getItem("braid.preferences") ?? "{}",
+    );
+    expect(raw2.composerDefaults.reasoningEffort).toBeNull();
+    expect(
+      createBraidStore().getState().preferences.composerDefaults
+        ?.reasoningEffort,
+    ).toBeNull();
+    window.localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({
+        composerDefaults: {
+          providerId: "codex",
+          modelId: "gpt-5-codex",
+          reasoningEffort: "",
+          permissionMode: "supervised",
+        },
+      }),
+    );
+    const s3 = createBraidStore();
+    expect(
+      s3.getState().preferences.composerDefaults?.reasoningEffort,
+    ).toBeUndefined();
+    expect(s3.getState().preferences.composerDefaults?.providerId).toBe(
+      "codex",
+    );
+  });
+
+  it("composer_defaults_malformed_rejected_valid_siblings_survive", () => {
+    window.localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ composerDefaults: "bad" }),
+    );
+    expect(
+      createBraidStore().getState().preferences.composerDefaults,
+    ).toBeUndefined();
+    window.localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({ composerDefaults: ["x"] }),
+    );
+    expect(
+      createBraidStore().getState().preferences.composerDefaults,
+    ).toBeUndefined();
+    window.localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({
+        composerDefaults: {
+          providerId: "codex",
+          modelId: "",
+          reasoningEffort: 42,
+          permissionMode: "unknown",
+        },
+      }),
+    );
+    const mixed = createBraidStore().getState().preferences.composerDefaults;
+    expect(mixed?.providerId).toBe("codex");
+    expect(mixed?.modelId).toBeUndefined();
+    expect(mixed?.reasoningEffort).toBeUndefined();
+    expect(mixed?.permissionMode).toBeUndefined();
+    window.localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({
+        composerDefaults: {
+          providerId: "codex",
+          modelId: "m",
+          permissionMode: "yolo",
+        },
+      }),
+    );
+    const badMode = createBraidStore().getState().preferences.composerDefaults;
+    expect(badMode?.providerId).toBe("codex");
+    expect(badMode?.permissionMode).toBeUndefined();
+  });
+
+  it("composer_defaults_preserve_siblings_and_are_credential_free", () => {
+    window.localStorage.setItem(
+      "braid.preferences",
+      JSON.stringify({
+        layout: {
+          sidebarPercent: 20,
+          threadPercent: 30,
+          sidebarCollapsed: true,
+        },
+        drawer: { open: true, tab: "diff" },
+        diff: { view: "split", wrap: false },
+        favoriteModels: [{ providerId: "codex", modelId: "gpt-5" }],
+        followUpBehavior: "queue",
+      }),
+    );
+    const store = createBraidStore();
+    store.setPreferences({
+      composerDefaults: {
+        providerId: "codex",
+        modelId: "gpt-5-codex",
+        reasoningEffort: "high",
+        permissionMode: "auto_accept_edits",
+      },
+    });
+    const raw = window.localStorage.getItem("braid.preferences") ?? "";
+    const stored = JSON.parse(raw);
+    expect(stored.layout).toEqual({
+      sidebarPercent: 20,
+      threadPercent: 30,
+      sidebarCollapsed: true,
+    });
+    expect(stored.drawer).toEqual({ open: true, tab: "diff" });
+    expect(stored.diff).toEqual({ view: "split", wrap: false });
+    expect(stored.favoriteModels).toEqual([
+      { providerId: "codex", modelId: "gpt-5" },
+    ]);
+    expect(stored.followUpBehavior).toBe("queue");
+    const lowered = raw.toLowerCase();
+    expect(lowered).not.toContain("token");
+    expect(lowered).not.toContain("secret");
+    expect(lowered).not.toContain("authorization");
+  });
+
+  it("composer_defaults_partial_patch_merges_group", () => {
+    const store = createBraidStore();
+    store.setPreferences({
+      composerDefaults: {
+        providerId: "codex",
+        modelId: "gpt-5-codex",
+        reasoningEffort: "high",
+        permissionMode: "auto_accept_edits",
+      },
+    });
+    store.setPreferences({
+      composerDefaults: { providerId: "claude", modelId: "claude-sonnet-4-5" },
+    });
+    const cd = store.getState().preferences.composerDefaults;
+    expect(cd?.providerId).toBe("claude");
+    expect(cd?.modelId).toBe("claude-sonnet-4-5");
+    expect(cd?.reasoningEffort).toBe("high");
+    expect(cd?.permissionMode).toBe("auto_accept_edits");
+  });
 });
 
 import type {

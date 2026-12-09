@@ -15,6 +15,7 @@ Status: implemented
 - 迁移 `0005_hidden_projects_and_thread_archives.sql` 增加带默认值的 `proj_projects.hidden` 标记和可空的 `proj_threads.archived_at` 标记。二者都是增量的，旧版本仍能读取自己的行。
 - 隐藏的 No Project 空间使用固定 id `no-project`（`NO_PROJECT_ID`）。`POST /api/no-project` 负责确保其存在，`GET /api/no-project` 负责读取。其唯一的主工作区在没有已注册项目占用该根时使用规范化的主目录，否则创建并使用主目录旁的 `Braid Scratch` 目录。宿主无法解析主目录、主目录不是目录，或两个候选根都已被注册时，以 `invalid_state` 失败关闭；根冲突在写事务内再次检查，因此两个并发的确保操作不会各自插入一条。
 - 可见的项目列表排除隐藏行。隐藏空间中的线程始终绑定主工作区，不附加工作区监视器，不捕获检查点，也不调度拉取请求同步，因为它的根是共享暂存目录而不是仓库检出。
+- 工作台在该隐藏空间中启动：启动、Braid 主页动作以及没有显式线程跳转的宿主切换都会打开 `No Project` 草稿且不选中历史线程，而显式线程行仍会打开该线程，包括隐藏空间中的线程。提交草稿的第一条消息会先确保该空间存在，再用所选的 provider、模型、强度与权限模式创建线程并提交文本，失败时保留草稿并显示可关闭的错误。
 - `thread_archive` 写入 `proj_threads.archived_at` 并发布 `thread_updated`；`thread_unarchive` 清除它；`thread_delete` 只删除该线程的 Braid 行——轮次、包含子审批的审批、子代理运行及其按序条目、检查点和拉取请求行——并发布 `thread_deleted`。每个命令都拒绝带有排队、准备中、运行中或等待审批轮次的线程。已归档行离开项目列表和最近线程列表，而 `GET /api/archived-threads` 按最新归档优先跨项目列出它们，直接读取线程仍会返回该行。
 - `project_delete` 拒绝隐藏空间、任何排队、准备中、运行中或等待审批的轮次，以及任何带有运行中终端会话的工作区。成功时它在同一事务中取消该项目待处理的 Quick Action 审批，发布 `action_approval_resolved` 汇总事件，尽力关闭提供方会话，只删除 Braid 行并发布 `project_deleted`。它从不删除磁盘上的文件。
 - 桌面 Shell 新增 `reveal_in_file_manager`，在编辑器启动相同的允许根、数据目录和控制字符校验之后，以不经过 Shell 的方式在文件管理器中显示规范化路径。
@@ -40,7 +41,6 @@ Command Palette 入口，包含 `Sources`、`New project` 与 `Add existing proj
 - 带守卫的转换失败关闭：忙碌的线程或项目以 `invalid_state` 被拒绝，而不是静默丢失排队或运行中的工作；项目删除还会取消其待处理的 Quick Action 审批，因此没有审批指向已移除的项目。
 - 助手的 Markdown 在一个披露子集之外是惰性的：只有预解析的单行与块级 `<details>`/`<summary>` 形式渲染为受控标记，其他原始标签保持为纯文本，不受支持的链接方案也保持为纯文本，因此提供方输出无法在工作台源中导航或执行。
 - 侧边栏以常驻界面换取悬停和焦点控件，因此这些控件必须保持键盘可达，破坏性操作始终需要确认。
-- 项目引导与 No Project 在同一处是彼此独立的选项：共享弹窗创建或注册项目并选中它，而撰写器保留自己
-  独立的 No Project 选项。
-- No Project 是上下文而非仓库：它无需注册，不能成为 Git 检出，而模型级联、撰写器和全局已归档分组像对待任何其他可选上下文一样对待它。
+- 项目引导与 No Project 在同一处是彼此独立的选项：共享弹窗创建或注册项目并选中它，而撰写器保留自己独立的 No Project 选项。
+- No Project 是上下文而非仓库：它无需注册，不能成为 Git 检出，而模型级联、撰写器和全局已归档分组像对待任何其他可选上下文一样对待它，同时每个全新落点都返回该隐藏草稿而不是重新打开最新会话。
 - 叠加在这些生命周期决定之上的侧边栏导航与读取界面由[线程收件箱功能记录](../feature/2026-12-02-thread-inbox-sidebar-and-update-surfaces.md)记录；本记录中的生命周期、隐藏 No Project 与工作台决定仍然有效。

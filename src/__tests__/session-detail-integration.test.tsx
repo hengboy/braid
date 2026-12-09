@@ -595,6 +595,18 @@ function primaryScrollers(): HTMLElement[] {
   ) as HTMLElement[];
 }
 
+/** Selects the seeded thread by its sidebar row and waits for its detail. */
+async function openSeededThread(
+  user: ReturnType<typeof userEvent.setup>,
+  title: string,
+): Promise<void> {
+  const sidebar = await screen.findByRole("complementary", {
+    name: /projects/i,
+  });
+  await user.click(within(sidebar).getByRole("button", { name: title }));
+  await screen.findByRole("heading", { name: title });
+}
+
 function entryButton(title: string): HTMLElement {
   const label = screen.getByText(title);
   const button = label.closest("button");
@@ -631,6 +643,7 @@ describe("session detail integration", () => {
     };
 
     renderApp(client);
+    await openSeededThread(user, seeded.title);
     expect(
       await screen.findByText("Session detail answer"),
     ).toBeInTheDocument();
@@ -830,6 +843,7 @@ describe("session detail integration", () => {
     seedThread(client, [legacyTurn], [], []);
 
     renderApp(client);
+    await openSeededThread(user, "Session detail thread");
     const summary = await screen.findByRole("button", { name: PREVIEW_SOURCE });
     await user.click(summary);
     expect(await screen.findByText("legacy preview body")).toBeInTheDocument();

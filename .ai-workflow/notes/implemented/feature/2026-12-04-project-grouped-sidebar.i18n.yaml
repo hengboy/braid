@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-04-project-grouped-sidebar.md
-2026-12-04-project-grouped-sidebar.md: c1e4ca565e5aee0360016cc3fb8c8abe6aa02134
-2026-12-04-project-grouped-sidebar.zh.md: 18b49e9ebd9325642ce916fd907fc2ef237f4fad
+2026-12-04-project-grouped-sidebar.md: 2295500e481daf74c65dd8af1c193b9854763e41
+2026-12-04-project-grouped-sidebar.zh.md: 9fac78de0c4756f1861c551e34824345a852ec29

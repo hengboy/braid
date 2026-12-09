@@ -6,6 +6,7 @@ import type {
   CheckpointRecord,
   EventEnvelope,
   HostDescriptor,
+  PermissionMode,
   Project,
   PullRequestRecord,
   QueueReorderResult,
@@ -81,6 +82,17 @@ export type FavoriteModelPreference = {
 };
 
 /**
+ * Last-used composer posture, replayed into a fresh draft. A `null` reasoning
+ * effort is meaningful: it records that the model's own default was chosen.
+ */
+export type ComposerDefaultPreferences = {
+  providerId?: string;
+  modelId?: string;
+  reasoningEffort?: string | null;
+  permissionMode?: PermissionMode;
+};
+
+/**
  * Non-sensitive display preferences. They never contain credentials, and the
  * store drops any field it does not recognize before persisting.
  */
@@ -89,6 +101,7 @@ export type UiPreferences = {
   drawer?: DrawerPreferences;
   diff?: DiffPreferences;
   favoriteModels?: FavoriteModelPreference[];
+  composerDefaults?: ComposerDefaultPreferences;
 };
 
 const DEFAULT_SIDEBAR_COLLAPSED = false;
@@ -288,6 +301,55 @@ function isModelId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
+/** The four selectable permission modes; protocol `unknown` is not persisted. */
+const PERMISSION_MODES: readonly PermissionMode[] = [
+  "supervised",
+  "auto_accept_edits",
+  "auto",
+  "full_access",
+];
+
+function isPermissionMode(value: unknown): value is PermissionMode {
+  return (
+    typeof value === "string" &&
+    (PERMISSION_MODES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Reads the stored composer posture, keeping only recognized fields: non-empty
+ * identifiers, a reasoning effort that is `null` or a non-empty string, and one
+ * of the four selectable permission modes. An empty group yields no value.
+ */
+function readComposerDefaults(
+  value: unknown,
+): ComposerDefaultPreferences | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const composerDefaults: ComposerDefaultPreferences = {};
+  if (isModelId(value.providerId)) {
+    composerDefaults.providerId = value.providerId;
+  }
+  if (isModelId(value.modelId)) {
+    composerDefaults.modelId = value.modelId;
+  }
+  if (value.reasoningEffort === null) {
+    composerDefaults.reasoningEffort = null;
+  } else if (
+    typeof value.reasoningEffort === "string" &&
+    value.reasoningEffort.length > 0
+  ) {
+    composerDefaults.reasoningEffort = value.reasoningEffort;
+  }
+  if (isPermissionMode(value.permissionMode)) {
+    composerDefaults.permissionMode = value.permissionMode;
+  }
+  return Object.keys(composerDefaults).length > 0
+    ? composerDefaults
+    : undefined;
+}
+
 /**
  * Reads a stored favorites list, keeping only entries with non-empty string
  * identifiers, deduplicating by the composite provider/model pair in
@@ -375,6 +437,10 @@ function readPreferences(): StoredPreferences {
   if (favoriteModels) {
     preferences.favoriteModels = favoriteModels;
   }
+  const composerDefaults = readComposerDefaults(parsed.composerDefaults);
+  if (composerDefaults) {
+    preferences.composerDefaults = composerDefaults;
+  }
   return preferences;
 }
 
@@ -407,6 +473,12 @@ function writePreferences(preferences: StoredPreferences): void {
   if (favoriteModels) {
     serialized.favoriteModels = favoriteModels;
   }
+  // Revalidate so empty identifiers, blank efforts and unknown modes are
+  // dropped, and an empty group is omitted entirely.
+  const composerDefaults = readComposerDefaults(preferences.composerDefaults);
+  if (composerDefaults) {
+    serialized.composerDefaults = composerDefaults;
+  }
   storage.setItem(PREFERENCES_KEY, JSON.stringify(serialized));
 }
 
@@ -427,6 +499,11 @@ function mergePreferences(
       patch.favoriteModels !== undefined
         ? (readFavoriteModels(patch.favoriteModels) ?? [])
         : current.favoriteModels,
+    // A stored `reasoningEffort: null` is meaningful, so a field-wise spread
+    // keeps it instead of a nullish fallback restoring a default.
+    composerDefaults: patch.composerDefaults
+      ? { ...current.composerDefaults, ...patch.composerDefaults }
+      : current.composerDefaults,
   };
 }
 

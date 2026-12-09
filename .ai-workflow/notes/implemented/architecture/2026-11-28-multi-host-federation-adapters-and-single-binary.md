@@ -186,7 +186,10 @@ close hides the window without stopping the host, while a busy quit is confirmed
 after a cancel, and shuts the runtime and terminals down only after the operator agrees.
 
 The workbench exposes these decisions where the operator needs them. A desktop-only host switcher shows
-each host's connection state, latency and pending count; a dedicated dialog creates a peer from a
+each host's connection state, latency and pending count from the composer's `Switch host: <display
+name>` control, which anchors the panel upward above the composer and closes it on Escape, an outside
+pointer press, a host selection or opening Approvals, while a browser build shows only the active host
+name with its readiness dot; a dedicated dialog creates a peer from a
 pairing code or token, rotates a credential when the origin changes, repairs a failed exchange and
 confirms removal; a global approval inbox aggregates every host and jumps to the blocking host, project
 and thread; a settings dialog revokes paired devices and downloads diagnostics; the tray badge and
@@ -198,8 +201,9 @@ disabled peer, or one whose credential exchange failed, stays listed with its
 error and management actions while it is barred from becoming the active workspace. The inbox carries
 tool approvals, Quick Action approvals and auth-required threads, renders the same ordered field
 editor for a user-input question, answers every field in order through the sticky pending-question
-panel and the inbox card, and the header, switcher and tray badge count pending tool and Quick
-Action approvals together. Remote directory browsing appears only when the host
+panel and the inbox card, and the composer Host control, the switcher, the sidebar footer Approvals
+icon and the tray badge count pending tool and Quick Action approvals together, while the sidebar
+header itself keeps only the Braid home, Back, Forward and Collapse actions. Remote directory browsing appears only when the host
 advertises the capability, pull-request badges carry stack order, a manual refresh and only http or
 https links, timeline handoff cards name both providers and the generation origin, and the review
 drawer generates a commit message on demand. One centered command-palette Add project modal opens from

@@ -1,4 +1,5 @@
 import {
+  type ComposerDefaultPreferences,
   type FavoriteModelPreference,
   type FollowUpBehavior,
   NO_PROJECT_ID,
@@ -26,12 +27,20 @@ import {
   Plus,
   Star,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { flushSync } from "react-dom";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import type { ResolvedComposerDefaults } from "./composerDefaults";
 import {
   isSupportedPermissionMode,
   normalizePermissionMode,
@@ -69,7 +78,7 @@ export type ComposerProps = {
   running: boolean;
   followUpBehavior: FollowUpBehavior;
   onFollowUpChange: (behavior: FollowUpBehavior) => void;
-  onSubmit: (draft: ComposerDraft) => void;
+  onSubmit: (draft: ComposerDraft) => void | boolean | Promise<void | boolean>;
   /** Workspace of the thread; a cleaned workspace disables sending. */
   workspace?: Workspace | null;
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
@@ -80,6 +89,19 @@ export type ComposerProps = {
   hosts?: { hostId: string; displayName: string }[];
   activeHostId?: string;
   onSelectHost?: (hostId: string) => void;
+  /**
+   * Desktop management path: turns the Host slot into a dialog trigger that
+   * shows the mounted host switcher panel above the composer.
+   */
+  onToggleHosts?: () => void;
+  /** Whether the host switcher panel is open, mirrored into `aria-expanded`. */
+  hostsOpen?: boolean;
+  /** Closes the host switcher panel on Escape or an outside pointer press. */
+  onCloseHosts?: () => void;
+  /** Mounted host switcher panel, revealed while `hostsOpen` is true. */
+  hostSwitcher?: ReactNode;
+  /** Pending approvals across every connected host, shown on the trigger. */
+  pendingApprovals?: number;
   /** Known projects offered by the project control. */
   projects?: Project[];
   selectedProjectId?: string | null;
@@ -102,6 +124,10 @@ export type ComposerProps = {
   onRefreshProviders?: () => void;
   /** Omits the top host, project and branch strip in a thread detail view. */
   hideContextBar?: boolean;
+  /** Posture a fresh conversation starts from, resolved from the last used one. */
+  defaults?: ResolvedComposerDefaults;
+  /** Records an explicit selection so the next draft starts from it. */
+  onDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -313,6 +339,11 @@ const CONTEXT_POPUP =
 const CONTEXT_OPTION =
   "flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-left text-xs text-foreground hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none";
 
+// The desktop host panel is anchored upward, keeps its node mounted so the
+// switcher retains local dialog state, and hides while closed.
+const HOST_PANEL =
+  "absolute bottom-full left-0 z-30 mb-1 max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl";
+
 /**
  * Composer for a thread: context chips, a borderless message field and one
  * grouped model list, effort, permission and follow-up controls. A workspace
@@ -333,6 +364,11 @@ export function Composer({
   hosts,
   activeHostId,
   onSelectHost,
+  onToggleHosts,
+  hostsOpen = false,
+  onCloseHosts,
+  hostSwitcher,
+  pendingApprovals = 0,
   projects,
   selectedProjectId,
   onSelectProject,
@@ -343,14 +379,23 @@ export function Composer({
   onToggleFavoriteModel,
   onRefreshProviders,
   hideContextBar = false,
+  defaults,
+  onDefaultsChange,
 }: ComposerProps) {
-  const [providerId, setProviderId] = useState(thread.provider);
-  const [modelId, setModelId] = useState(thread.model);
-  const [reasoning, setReasoning] = useState(thread.reasoning_effort ?? "");
+  const [providerId, setProviderId] = useState(
+    defaults?.providerId ?? thread.provider,
+  );
+  const [modelId, setModelId] = useState(defaults?.modelId ?? thread.model);
+  const [reasoning, setReasoning] = useState(
+    defaults
+      ? (defaults.reasoningEffort ?? "")
+      : (thread.reasoning_effort ?? ""),
+  );
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
-    isSupportedPermissionMode(thread.permission_mode)
-      ? thread.permission_mode
-      : "supervised",
+    defaults?.permissionMode ??
+      (isSupportedPermissionMode(thread.permission_mode)
+        ? thread.permission_mode
+        : "supervised"),
   );
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
@@ -375,6 +420,9 @@ export function Composer({
     nonce: number;
   } | null>(null);
   const compact = useCompactViewport();
+  // Desktop management path; derived here because the dismissal effects below
+  // need it before the render-time host rows are computed.
+  const hostManaged = Boolean(onToggleHosts);
 
   // Each popup tracks its own trigger and panel so a pointer press anywhere
   // outside that region dismisses it without disturbing option clicks.
@@ -418,6 +466,30 @@ export function Composer({
     document.addEventListener("pointerdown", dismissOutside);
     return () => document.removeEventListener("pointerdown", dismissOutside);
   }, []);
+
+  // The managed host panel closes on an outside pointer press and stays open
+  // for presses inside its own wrapper, so a switcher option still resolves.
+  useEffect(() => {
+    if (!hostManaged || !hostsOpen) {
+      return;
+    }
+    const dismissHosts = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && hostMenuRef.current?.contains(target)) {
+        return;
+      }
+      onCloseHosts?.();
+    };
+    document.addEventListener("pointerdown", dismissHosts);
+    return () => document.removeEventListener("pointerdown", dismissHosts);
+  }, [hostManaged, hostsOpen, onCloseHosts]);
+
+  // A thread detail hides the context bar, so an open host panel closes with it.
+  useEffect(() => {
+    if (hideContextBar && hostsOpen) {
+      onCloseHosts?.();
+    }
+  }, [hideContextBar, hostsOpen, onCloseHosts]);
 
   // The hover column clears on a short delay so crossing the gap between the
   // model and effort columns does not flicker it away.
@@ -539,7 +611,17 @@ export function Composer({
     hostRows.find((row) => row.hostId === activeHostId)?.displayName ??
     descriptor?.display_name ??
     "This host";
-  const hostInteractive = hostRows.length > 1 && Boolean(onSelectHost);
+  const hostInteractive =
+    !hostManaged && hostRows.length > 1 && Boolean(onSelectHost); // An unprobed host still renders the readiness dot in the muted tone; a
+  // probed host is ready only when every provider reports ready.
+  const allProvidersReady = (descriptor?.available_providers ?? []).every(
+    (provider) => provider.health.status === "ready",
+  );
+  const readinessTone = descriptor
+    ? allProvidersReady
+      ? "bg-success"
+      : "bg-warning"
+    : "bg-muted-foreground";
   const projectRows = projects ?? [];
   const projectInteractive = projectRows.length > 0 && Boolean(onSelectProject);
   const hiddenSpace = thread.project_id === NO_PROJECT_ID;
@@ -592,10 +674,28 @@ export function Composer({
     model: AgentModel,
     effort?: string,
   ) => {
+    const nextReasoning =
+      effort !== undefined ? effort : (model.defaultEffort ?? "");
     setProviderId(nextProviderId);
     setModelId(model.id);
-    setReasoning(effort !== undefined ? effort : (model.defaultEffort ?? ""));
+    setReasoning(nextReasoning);
     closeModelPicker();
+    // An explicit model or effort pick becomes the posture the next draft
+    // starts from, clamped to the modes the chosen provider advertises.
+    const nextCapabilities = providerCapabilities(descriptor, nextProviderId);
+    onDefaultsChange?.({
+      providerId: nextProviderId,
+      modelId: model.id,
+      reasoningEffort:
+        nextCapabilities?.supports_reasoning_effort !== false &&
+        nextReasoning !== ""
+          ? nextReasoning
+          : null,
+      permissionMode: normalizePermissionMode(
+        permissionMode,
+        supportedPermissionModes(nextCapabilities?.permission_modes),
+      ),
+    });
   };
 
   const isSelectedModel = (agent: AgentGroup, model: AgentModel) =>
@@ -706,20 +806,53 @@ export function Composer({
       : "start_immediately";
     const deliveryIntent: DeliveryIntent =
       running && queueDispatch ? "explicit" : "auto";
-    onSubmit({
-      text: message,
-      provider: providerId,
-      model: modelId,
-      reasoningEffort:
-        reasoningSupported && reasoning !== "" ? reasoning : null,
-      interactionMode: "normal",
+    const clearDraft = () => {
+      setText("");
+      setAttachments([]);
+    };
+    const submittedReasoning =
+      reasoningSupported && reasoning !== "" ? reasoning : null;
+    // A submission records the settings it sends, from a draft or a thread.
+    onDefaultsChange?.({
+      providerId,
+      modelId,
+      reasoningEffort: submittedReasoning,
       permissionMode: effectivePermissionMode,
-      dispatchMode,
-      deliveryIntent,
-      attachments: attachments.map((attachment) => attachment.attachment_id),
     });
-    setText("");
-    setAttachments([]);
+    let outcome: void | boolean | Promise<void | boolean>;
+    try {
+      outcome = onSubmit({
+        text: message,
+        provider: providerId,
+        model: modelId,
+        reasoningEffort: submittedReasoning,
+        interactionMode: "normal",
+        permissionMode: effectivePermissionMode,
+        dispatchMode,
+        deliveryIntent,
+        attachments: attachments.map((attachment) => attachment.attachment_id),
+      });
+    } catch {
+      // A synchronous rejection leaves the draft intact for a retry.
+      return;
+    }
+    // A blank draft may create the thread first; a refusal keeps the text so
+    // the operator can retry after the reported failure is dismissed.
+    if (outcome instanceof Promise) {
+      void outcome.then(
+        (accepted) => {
+          if (accepted !== false) {
+            clearDraft();
+          }
+        },
+        () => undefined,
+      );
+      return;
+    }
+    if (outcome === false) {
+      return;
+    }
+    clearDraft();
   };
 
   const submitLabel = running
@@ -735,6 +868,13 @@ export function Composer({
   const selectPermissions = (next: SupportedPermissionMode) => {
     setPermissionMode(next);
     setPermissionDetailMode(next);
+    onDefaultsChange?.({
+      providerId,
+      modelId,
+      reasoningEffort:
+        reasoningSupported && reasoning !== "" ? reasoning : null,
+      permissionMode: next,
+    });
   };
 
   const togglePermissions = () => {
@@ -783,8 +923,9 @@ export function Composer({
             fill="currentColor"
           />
         ) : (
-          // The brand mark occupies the leading slot; its tint keeps the probe
-          // status visible without a second glyph.
+          // The brand mark occupies the leading slot; the tint stays as a
+          // secondary cue while the dedicated dot below carries the health
+          // state on its own.
           <AgentLogo
             providerId={options.id}
             className={cn(
@@ -801,6 +942,15 @@ export function Composer({
         <span className="min-w-0 flex-1 truncate text-sm font-medium">
           {options.label}
         </span>
+        {!options.favorites &&
+        (options.health === "unauthenticated" || options.health === "error") ? (
+          <span
+            data-agent-health="error"
+            aria-hidden="true"
+            title="This agent needs attention"
+            className="size-1.5 shrink-0 rounded-full bg-danger"
+          />
+        ) : null}
         {options.favorites ? (
           <span className="shrink-0 text-[10px] text-muted-foreground">
             {favoriteRows.length}
@@ -987,7 +1137,43 @@ export function Composer({
         {hideContextBar ? null : (
           <div className="flex flex-wrap items-center gap-0.5 text-xs text-muted-foreground">
             <div className="relative" ref={hostMenuRef}>
-              {hostInteractive ? (
+              {hostManaged ? (
+                <button
+                  type="button"
+                  aria-label={`Switch host: ${activeHostName}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={hostsOpen}
+                  className={CONTEXT_BUTTON}
+                  onClick={() => onToggleHosts?.()}
+                >
+                  <Monitor aria-hidden="true" className="size-3.5" />
+                  <span className="max-w-40 truncate">{activeHostName}</span>
+                  <span
+                    aria-hidden="true"
+                    data-testid="host-readiness-dot"
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      readinessTone,
+                    )}
+                  />
+                  {pendingApprovals > 0 ? (
+                    <Badge
+                      tone="warning"
+                      aria-hidden="true"
+                      className="px-1.5 py-0 text-[0.6rem]"
+                    >
+                      {pendingApprovals}
+                    </Badge>
+                  ) : null}
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={cn(
+                      "size-3 shrink-0 transition-transform",
+                      hostsOpen && "rotate-180",
+                    )}
+                  />
+                </button>
+              ) : hostInteractive ? (
                 <button
                   type="button"
                   aria-label="Host"
@@ -1010,9 +1196,23 @@ export function Composer({
                 <span className={cn(CONTEXT_BUTTON, "cursor-default")}>
                   <Monitor aria-hidden="true" className="size-3.5" />
                   <span className="max-w-40 truncate">{activeHostName}</span>
+                  <span
+                    aria-hidden="true"
+                    data-testid="host-readiness-dot"
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      readinessTone,
+                    )}
+                  />
                 </span>
               )}
-              {menu === "host" ? (
+              {hostManaged ? (
+                hostSwitcher ? (
+                  <div className={HOST_PANEL} hidden={!hostsOpen}>
+                    {hostSwitcher}
+                  </div>
+                ) : null
+              ) : menu === "host" ? (
                 <div className={CONTEXT_POPUP}>
                   <div role="listbox" aria-label="Hosts">
                     {hostRows.map((row) => (

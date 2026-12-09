@@ -546,7 +546,12 @@ async function assertNoBrowserToken(page) {
 async function selectHost(page, name) {
   const switcher = page.locator('section[data-testid="host-switcher"]');
   if (!(await switcher.isVisible())) {
-    await page.locator('[aria-label^="Switch host:"]').click();
+    const trigger = page.locator('[aria-label^="Switch host:"]');
+    if ((await trigger.count()) === 0 || !(await trigger.first().isVisible())) {
+      // Thread detail hides the composer context bar; return to Braid home draft.
+      await page.getByRole("button", { name: "Braid home" }).click();
+    }
+    await page.locator('[aria-label^="Switch host:"]').first().click();
   }
   await switcher.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   const row = switcher.locator("li").filter({ hasText: name }).first();
@@ -555,11 +560,20 @@ async function selectHost(page, name) {
   await switcher
     .waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT })
     .catch(() => undefined);
+  // Host name/readiness may be shown in composer status (no longer header capsule).
   await page.waitForFunction(
-    (wanted) => {
-      const header = document.querySelector("header");
-      return header?.textContent?.includes(wanted) === true;
-    },
+    (wanted) =>
+      Array.from(
+        document.querySelectorAll(
+          '[aria-label^="Switch host:"], [data-testid="host-readiness-dot"]',
+        ),
+      ).some((el) =>
+        (
+          el.getAttribute("aria-label") ??
+          el.parentElement?.textContent ??
+          ""
+        ).includes(wanted),
+      ) || document.body.textContent?.includes(wanted) === true,
     name,
     { timeout: DEFAULT_TIMEOUT },
   );
@@ -2830,7 +2844,9 @@ async function runDesktopBridgeProfile({
     await page
       .locator('section[data-testid="host-switcher"]')
       .waitFor({ state: "attached", timeout: DEFAULT_TIMEOUT });
-    await page.locator('[aria-label^="Switch host:"]').click();
+    // Host trigger is in the composer context bar (fresh draft/home view).
+    await page.getByRole("button", { name: "Braid home" }).click();
+    await page.locator('[aria-label^="Switch host:"]').first().click();
     await page
       .locator('section[data-testid="host-switcher"]')
       .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
@@ -3478,7 +3494,11 @@ async function openApprovalInbox(page) {
   }
   const switcher = page.locator('section[data-testid="host-switcher"]');
   if (!(await switcher.isVisible())) {
-    await page.locator('[aria-label^="Switch host:"]').click();
+    const trigger = page.locator('[aria-label^="Switch host:"]');
+    if ((await trigger.count()) === 0 || !(await trigger.first().isVisible())) {
+      await page.getByRole("button", { name: "Braid home" }).click();
+    }
+    await page.locator('[aria-label^="Switch host:"]').first().click();
   }
   await switcher.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   await switcher.getByRole("button", { name: /^Approvals/i }).click();
