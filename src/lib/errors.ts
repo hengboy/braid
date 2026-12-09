@@ -1,4 +1,4 @@
-import { asRecord } from "./record";
+import { asRecord } from "@braid/client-runtime";
 
 /**
  * The one human-readable text for a rejected command, `Error` or failure

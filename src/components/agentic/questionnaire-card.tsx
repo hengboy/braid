@@ -1,6 +1,6 @@
+import { asRecord } from "@braid/client-runtime";
 import type { Approval, ApprovalDecision } from "@braid/protocol-ts";
 import { useState } from "react";
-import { asRecord } from "@/lib/record";
 import { Button } from "../ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 

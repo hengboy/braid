@@ -97,6 +97,7 @@ import { ProjectSidebar } from "../features/projects/ProjectSidebar";
 
 const ATTENTION_STATUSES = new Set(["waiting_approval"]);
 
+import { asRecord } from "@braid/client-runtime";
 import {
   SidebarFooter,
   type SidebarTool,
@@ -110,7 +111,6 @@ import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError, failureOf } from "../lib/errors";
-import { asRecord } from "../lib/record";
 import type {
   DesktopEnvironment,
   TrayAction,

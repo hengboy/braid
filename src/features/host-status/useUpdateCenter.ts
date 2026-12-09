@@ -1,3 +1,4 @@
+import { asRecord } from "@braid/client-runtime";
 import type {
   HostDescriptor,
   ProviderUpdateCheck,
@@ -7,7 +8,6 @@ import type {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { describeError } from "@/lib/errors";
 import { providerFallbackName } from "@/lib/providers";
-import { asRecord } from "@/lib/record";
 import type { AppUpdateInfo, DesktopEnvironment } from "@/platform";
 import { getPlatform, platformMode } from "@/platform";
 

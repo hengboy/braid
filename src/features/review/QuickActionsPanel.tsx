@@ -1,3 +1,4 @@
+import { asRecord } from "@braid/client-runtime";
 import type {
   ActionApproval,
   QuickActionRunResult,
@@ -13,7 +14,6 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { describeError, failureOf } from "@/lib/errors";
-import { asRecord } from "@/lib/record";
 import type { ReviewClient } from "./DiffViewer";
 
 export type QuickActionsPanelProps = {

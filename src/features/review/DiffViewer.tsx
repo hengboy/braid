@@ -1,4 +1,5 @@
 import {
+  asRecord,
   type BraidStoreApi,
   type DiffQueryParams,
   diffKeys,
@@ -24,7 +25,6 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { type HighlightToken, requestHighlight } from "@/lib/code-highlight";
 import { describeError } from "@/lib/errors";
-import { asRecord } from "@/lib/record";
 import { cn } from "@/lib/utils";
 
 /** Structural host client the review surfaces depend on. */
