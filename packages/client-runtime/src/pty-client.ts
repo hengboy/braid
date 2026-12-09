@@ -4,6 +4,7 @@ import type {
   PtyServerMessage,
 } from "@braid/protocol-ts";
 import { bindInstanceMethods } from "./bind-methods";
+import { isRecord } from "./record";
 
 /** Negotiated subprotocol of the host WebSocket surface. */
 const SUBPROTOCOL = "braid.v1";
@@ -49,10 +50,6 @@ export type PtyClientOptions = {
   onOpen?: () => void;
   onClose?: () => void;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function defaultMakeSocket(url: string, protocols: string[]): PtySocket {
   const WebSocketCtor = globalThis.WebSocket;

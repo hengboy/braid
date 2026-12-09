@@ -23,6 +23,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { isRecord } from "./record";
 
 /** Stable identifier of one connected host. */
 export type HostId = string;
@@ -236,10 +237,6 @@ function normalizeThreadKey(threadId: string): string {
 type StoredPreferences = UiPreferences & {
   followUpBehavior?: FollowUpBehavior;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isFollowUpBehavior(value: unknown): value is FollowUpBehavior {
   return value === "steer" || value === "queue";
