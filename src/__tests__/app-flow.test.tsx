@@ -2201,11 +2201,20 @@ describe("Braid workbench app flow", () => {
       name: "Thinking effort",
     });
     expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
-    for (const label of ["Default", "Minimal", "High"]) {
+    for (const label of ["Minimal", "High"]) {
       expect(
         within(openedEfforts).getByRole("option", { name: label }),
       ).toBeInTheDocument();
     }
+    expect(
+      within(openedEfforts).queryByRole("option", { name: "Default" }),
+    ).not.toBeInTheDocument();
+    // The provider's own default is annotated on its level, not a separate row.
+    expect(
+      within(
+        within(openedEfforts).getByRole("option", { name: "Minimal" }),
+      ).getByText("Default"),
+    ).toBeInTheDocument();
     expect(
       within(openedEfforts).queryByRole("option", { name: "Medium" }),
     ).not.toBeInTheDocument();
@@ -5009,11 +5018,20 @@ describe("composer model cascade", () => {
     const efforts = await screen.findByRole("listbox", {
       name: "Thinking effort",
     });
-    for (const label of ["Default", "Low", "Medium", "High"]) {
+    for (const label of ["Low", "Medium", "High"]) {
       expect(
         within(efforts).getByRole("option", { name: label }),
       ).toBeInTheDocument();
     }
+    expect(
+      within(efforts).queryByRole("option", { name: "Default" }),
+    ).not.toBeInTheDocument();
+    // "Medium" is this model's declared default, so it carries the annotation.
+    expect(
+      within(within(efforts).getByRole("option", { name: "Medium" })).getByText(
+        "Default",
+      ),
+    ).toBeInTheDocument();
     expect(
       within(efforts).getByRole("option", { name: "Medium" }),
     ).toHaveAttribute("aria-selected", "true");
@@ -5053,6 +5071,44 @@ describe("composer model cascade", () => {
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("orders efforts weakest first and annotates the provider default", async () => {
+    const user = userEvent.setup();
+    const descriptor = effortDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex || codex.models.length === 0) {
+      throw new Error("fixture codex model missing");
+    }
+    // Reported out of order and with one unknown level: known levels sort by
+    // strength, and an unknown level keeps its reported position after them.
+    codex.models[0]!.reasoning_efforts = ["high", "turbo", "minimal", "medium"];
+    codex.models[0]!.default_reasoning_effort = "medium";
+    renderCascade({ descriptor, threadOverrides: { reasoning_effort: null } });
+
+    await openModels(user);
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    const rowLabels = within(efforts)
+      .getAllByRole("option")
+      .map((option) =>
+        (option.textContent ?? "").replace("Default", "").trim(),
+      );
+    expect(rowLabels).toEqual(["Minimal", "Medium", "High", "Turbo"]);
+
+    // With no explicit effort the declared default reads as selected and its
+    // annotation uses the muted tone instead of the row's foreground colour.
+    const medium = within(efforts).getByRole("option", { name: "Medium" });
+    expect(medium).toHaveAttribute("aria-selected", "true");
+    expect(within(medium).getByText("Default")).toHaveClass(
+      "text-muted-foreground",
+    );
+    expect(
+      within(efforts).getByRole("option", { name: "Minimal" }),
+    ).not.toHaveTextContent("Default");
   });
 
   it("loads efforts only on a model click, never on hover, and closes on an effort pick", async () => {
@@ -5121,7 +5177,7 @@ describe("composer model cascade", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("AC-010: effort labels are capitalized but message_submit carries raw lowercase/null values", async () => {
+  it("AC-010: effort labels are capitalized but message_submit carries raw lowercase values", async () => {
     const user = userEvent.setup();
     const client = renderCascade({ descriptor: effortDescriptor() });
 
@@ -5132,11 +5188,14 @@ describe("composer model cascade", () => {
     const efforts = await screen.findByRole("listbox", {
       name: "Thinking effort",
     });
-    for (const label of ["Default", "Minimal", "Low", "Medium", "High"]) {
+    for (const label of ["Minimal", "Low", "Medium", "High"]) {
       expect(
         within(efforts).getByRole("option", { name: label }),
       ).toBeInTheDocument();
     }
+    expect(
+      within(efforts).queryByRole("option", { name: "Default" }),
+    ).not.toBeInTheDocument();
 
     // Select High -> trigger shows High, submit sends raw "high".
     await user.click(within(efforts).getByRole("option", { name: "High" }));
@@ -5159,13 +5218,14 @@ describe("composer model cascade", () => {
     await screen.findByRole("heading", { name: "Auth refactor" });
     await user.click(screen.getByRole("button", { name: "Braid home" }));
 
-    // Select Default -> trigger shows Default, submit sends null.
+    // The level annotated Default still selects itself: the trigger reads
+    // Medium and the submit carries the raw lowercase value.
     await openModels(user);
     const efforts2 = await screen.findByRole("listbox", {
       name: "Thinking effort",
     });
-    await user.click(within(efforts2).getByRole("option", { name: "Default" }));
-    expect(modelTrigger()).toHaveTextContent("Default");
+    await user.click(within(efforts2).getByRole("option", { name: "Medium" }));
+    expect(modelTrigger()).toHaveTextContent("Medium");
     const secondComposer = await screen.findByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
@@ -5175,7 +5235,7 @@ describe("composer model cascade", () => {
       expect(dispatched(client, "message_submit")).toHaveLength(2),
     );
     expect(dispatched(client, "message_submit")[1]).toEqual(
-      expect.objectContaining({ reasoning_effort: null }),
+      expect.objectContaining({ reasoning_effort: "medium" }),
     );
   });
 

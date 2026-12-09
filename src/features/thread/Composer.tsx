@@ -294,6 +294,39 @@ function formatReasoningEffortLabel(value: string): string {
     : value.charAt(0).toUpperCase() + value.slice(1);
 }
 
+/**
+ * Canonical strength order of the reasoning levels the providers report, from
+ * weakest to strongest. A level outside this list keeps the provider's own
+ * order after the known ones, so a new vocabulary still renders deterministically.
+ */
+const REASONING_EFFORT_ORDER = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+/** Weakest-first rank of one reported level; unknown levels rank last. */
+function reasoningEffortRank(value: string): number {
+  const index = REASONING_EFFORT_ORDER.indexOf(value.trim().toLowerCase());
+  return index === -1 ? REASONING_EFFORT_ORDER.length : index;
+}
+
+/** Sorts reported efforts weakest first, keeping ties in provider order. */
+function sortReasoningEfforts(efforts: string[]): string[] {
+  return efforts
+    .map((value, index) => ({ value, index }))
+    .sort((a, b) => {
+      const byRank =
+        reasoningEffortRank(a.value) - reasoningEffortRank(b.value);
+      return byRank !== 0 ? byRank : a.index - b.index;
+    })
+    .map((entry) => entry.value);
+}
+
 /** Whether the selected provider can accept a message into a running turn. */
 function canSteer(
   descriptor: HostDescriptor | undefined,
@@ -1150,7 +1183,13 @@ export function Composer({
 
   const renderEffortList = (agent: AgentGroup, model: AgentModel) => {
     const modelSelected = isSelectedModel(agent, model);
-    const entries = ["", ...model.efforts.filter((effort) => effort !== "")];
+    // Weakest first, with the provider's own default annotated on its level
+    // instead of a separate Default entry; every row still selects the level
+    // it names.
+    const efforts = sortReasoningEfforts(
+      model.efforts.filter((effort) => effort !== ""),
+    );
+    const defaultEffort = model.defaultEffort;
     return (
       <div
         ref={effortsRef}
@@ -1158,11 +1197,14 @@ export function Composer({
         aria-label="Thinking effort"
         className={CASCADE_SCROLL}
       >
-        {entries.map((value) => {
-          const active = modelSelected && reasoning === value;
+        {efforts.map((value) => {
+          const isDefault = value === defaultEffort;
+          const active =
+            modelSelected &&
+            (reasoning === value || (reasoning === "" && isDefault));
           return (
             <div
-              key={value === "" ? "default" : value}
+              key={value}
               role="option"
               aria-selected={active}
               tabIndex={0}
@@ -1187,6 +1229,14 @@ export function Composer({
               <span className="truncate">
                 {formatReasoningEffortLabel(value)}
               </span>
+              {isDefault ? (
+                <span
+                  aria-hidden="true"
+                  className="ml-auto shrink-0 text-[10px] text-muted-foreground"
+                >
+                  Default
+                </span>
+              ) : null}
             </div>
           );
         })}
