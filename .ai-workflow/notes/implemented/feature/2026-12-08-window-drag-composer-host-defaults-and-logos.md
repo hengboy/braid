@@ -34,4 +34,4 @@ Fresh state was equally inconsistent. Startup restored whichever conversation wa
 - Draft submission is the only writer of a new hidden-space thread: the thread row is created first, a failed submit keeps the draft text and reports the dismissible error while the created row remains, and a successful submit transitions into that thread's detail.
 - Fresh-draft defaults are a bounded restoration, not a promise: a provider or model that disappears falls back through the documented ladder, and a permission mode the provider no longer declares degrades to supervised.
 - Brand marks stay local and distinguishable: every instance owns its gradient id, no mark depends on a remote asset, and the danger dot keeps a failed sign-in visible in the picker.
-- One equality baseline covers the frontend change: 450 root Vitest tests and 110 client-runtime tests pass with the new behavior.
+- One equality baseline covers the frontend change: 452 root Vitest tests and 110 client-runtime tests pass with the new behavior.
