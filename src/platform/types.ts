@@ -63,9 +63,10 @@ export type TrayAction =
   | { kind: "settings" };
 
 /**
- * Native runtime environment reported by the desktop shell. `arch` describes
- * the running binary, while `appleSilicon` describes the hardware, so an
- * x86_64 build under Rosetta still reports Apple-Silicon hardware.
+ * Native runtime environment reported by the desktop shell. `os` is the
+ * shell's `std::env::consts::OS` value (`macos`, `windows` or `linux`), `arch`
+ * describes the running binary, while `appleSilicon` describes the hardware, so
+ * an x86_64 build under Rosetta still reports Apple-Silicon hardware.
  */
 export type DesktopEnvironment = {
   os: string;

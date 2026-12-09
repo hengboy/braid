@@ -616,10 +616,12 @@ export function App({ client, manager }: AppProps) {
   const authRequiredThreads = hostSnapshot.authRequired.map(named);
 
   // The macOS overlay title bar lets page content extend under the traffic
-  // lights, so the shell reserves that row only in the desktop shell on
-  // darwin. A browser tab reports no titlebar state even when the host
-  // descriptor names darwin. A missing bridge method or a rejected read leaves
-  // the environment absent, and the shell renders with its native chrome.
+  // lights, so the shell reserves that row only in the desktop shell when the
+  // reported environment reads `macos`, the value Rust's
+  // `std::env::consts::OS` carries on macOS. A browser tab reports no titlebar
+  // state even when the host descriptor names macOS. A missing bridge method
+  // or a rejected read leaves the environment absent, and the shell renders
+  // with its native chrome.
   const [environment, setEnvironment] = useState<DesktopEnvironment | null>(
     null,
   );
@@ -647,7 +649,7 @@ export function App({ client, manager }: AppProps) {
       active = false;
     };
   }, []);
-  const macTitlebar = platformMode === "tauri" && environment?.os === "darwin";
+  const macTitlebar = platformMode === "tauri" && environment?.os === "macos";
 
   // The tray badge mirrors the aggregated pending approval count and clears
   // when nothing waits. A browser build has no tray to update.
