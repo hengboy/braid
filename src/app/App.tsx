@@ -106,6 +106,7 @@ import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
+import { asRecord } from "../lib/record";
 import type {
   DesktopEnvironment,
   TrayAction,
@@ -406,12 +407,6 @@ const DEFAULT_SIDEBAR_PERCENT = 19;
 const DEFAULT_WORKSPACE_PERCENT = 76;
 const DEFAULT_DRAWER_PERCENT = 30;
 const DRAWER_EXPANDED_PERCENT = 60;
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 /**
  * Whether a provider entry carries the fields the cascade reads: identity,

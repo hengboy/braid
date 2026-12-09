@@ -12,6 +12,7 @@ import {
 } from "@/components/agentic/approval-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { asRecord } from "@/lib/record";
 import type { ReviewClient } from "./DiffViewer";
 
 export type QuickActionsPanelProps = {
@@ -44,12 +45,6 @@ type PanelData = {
 };
 
 const noopSubscribe = () => () => {};
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function messageOf(error: unknown): string {
   if (error instanceof Error && error.message) {

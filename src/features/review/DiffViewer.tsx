@@ -23,6 +23,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { type HighlightToken, requestHighlight } from "@/lib/code-highlight";
+import { asRecord } from "@/lib/record";
 import { cn } from "@/lib/utils";
 
 /** Structural host client the review surfaces depend on. */
@@ -391,12 +392,6 @@ function FileSection({
 
 type RpcRecord = Record<string, unknown>;
 type RestoreMode = "files_and_conversation" | "conversation_only";
-
-function asRecord(value: unknown): RpcRecord | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as RpcRecord)
-    : null;
-}
 
 /** Human-readable text of a rejected command or query. */
 function errorMessageOf(error: unknown): string {

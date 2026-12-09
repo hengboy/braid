@@ -1,5 +1,6 @@
 import type { Approval, ApprovalDecision } from "@braid/protocol-ts";
 import { useState } from "react";
+import { asRecord } from "@/lib/record";
 import { Button } from "../ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 
@@ -31,12 +32,6 @@ export type QuestionnaireContent = {
 };
 
 const DEFAULT_QUESTION = "The agent needs an answer before it can continue.";
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;

@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { asRecord } from "@/lib/record";
 import { cn } from "@/lib/utils";
 
 export type QueueBarProps = {
@@ -18,12 +19,6 @@ export type QueueBarProps = {
 };
 
 type Draft = { text: string; attachments: AttachmentInfo[] };
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 function messageOf(error: unknown): string {
   if (error instanceof Error && error.message) {

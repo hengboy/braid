@@ -5,6 +5,7 @@ import type {
   UpdateJob,
 } from "@braid/protocol-ts";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { asRecord } from "@/lib/record";
 import type { AppUpdateInfo, DesktopEnvironment } from "@/platform";
 import { getPlatform, platformMode } from "@/platform";
 
@@ -60,12 +61,6 @@ export type UpdateCenter = {
   runUpdateEverything: (providers: ProviderUpdateRow[]) => Promise<boolean>;
   clearEverythingError: () => void;
 };
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
 
 /** Reads a bare DTO, or the `data` member of a command envelope. */
 function unwrapResult(value: unknown): unknown {
