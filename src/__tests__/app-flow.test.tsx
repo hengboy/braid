@@ -3564,6 +3564,14 @@ describe("Braid workbench app flow", () => {
     await openPermissions(user);
 
     expect(screen.getByText("Permissions")).toBeInTheDocument();
+    // Every mode keeps its detail mounted in the shared cell, so hovering a
+    // slot never changes the panel's height and cannot shift the slots out
+    // from under the pointer.
+    for (const name of PERMISSION_MODE_NAMES) {
+      expect(permissionsPopover()).toHaveTextContent(
+        PERMISSION_DESCRIPTIONS[name],
+      );
+    }
     const segments = permissionSegments();
     expect(segments).toHaveLength(4);
     const allButtons: HTMLElement[] = Array.from(

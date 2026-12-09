@@ -404,8 +404,8 @@ export function Composer({
   const [contextOpen, setContextOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
-  // The slot whose name and description the popover's single detail block
-  // shows; `null` falls back to the effective mode.
+  // The slot whose name and description the popover's detail block shows;
+  // `null` falls back to the effective mode.
   const [permissionDetailMode, setPermissionDetailMode] =
     useState<SupportedPermissionMode | null>(null);
   const [menu, setMenu] = useState<ContextMenu>(null);
@@ -583,13 +583,7 @@ export function Composer({
     : null;
   const permissionFallback =
     requestedOption !== null && permissionMode !== effectivePermissionMode;
-  const detailOption = permissionModeOption(
-    permissionDetailMode ?? effectivePermissionMode,
-  );
-  const detailDisabledReason = permissionModeDisabledReason(
-    detailOption.value,
-    supportedModes,
-  );
+  const detailMode = permissionDetailMode ?? effectivePermissionMode;
   const readOnly =
     workspace !== undefined &&
     workspace !== null &&
@@ -1869,13 +1863,35 @@ export function Composer({
                     {permissionOption.label} instead.
                   </p>
                 ) : null}
-                <div className="mt-1.5 px-1">
-                  <p className="text-xs font-medium text-foreground">
-                    {detailOption.label}
-                  </p>
-                  <p className="text-[11px] leading-snug text-muted-foreground">
-                    {detailDisabledReason ?? detailOption.description}
-                  </p>
+                {/* Every mode's copy shares one grid cell, so the popover
+                    keeps the tallest height while only the hovered, focused
+                    or selected one is visible. A wrapping description can
+                    then never resize the upward-anchored panel and shift the
+                    slots out from under the pointer. */}
+                <div className="mt-1.5 grid px-1">
+                  {PERMISSION_MODE_OPTIONS.map((option) => {
+                    const detail = option.value === detailMode;
+                    return (
+                      <div
+                        key={option.value}
+                        aria-hidden={detail ? undefined : true}
+                        className={cn(
+                          "col-start-1 row-start-1",
+                          !detail && "invisible",
+                        )}
+                      >
+                        <p className="text-xs font-medium text-foreground">
+                          {option.label}
+                        </p>
+                        <p className="text-[11px] leading-snug text-muted-foreground">
+                          {permissionModeDisabledReason(
+                            option.value,
+                            supportedModes,
+                          ) ?? option.description}
+                        </p>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             ) : null}
