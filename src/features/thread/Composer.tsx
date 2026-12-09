@@ -871,6 +871,7 @@ export function Composer({
   const selectPermissions = (next: SupportedPermissionMode) => {
     setPermissionMode(next);
     setPermissionDetailMode(next);
+    setPermissionsOpen(false);
     onDefaultsChange?.({
       providerId,
       modelId,
@@ -1950,8 +1951,7 @@ export function Composer({
           </div>
         </div>
       </form>
-      <div className="flex items-center justify-between px-1 text-[0.65rem] text-muted-foreground">
-        <span>Enter to send · Shift+Enter for a new line</span>
+      <div className="flex items-center justify-end px-1 text-[0.65rem] text-muted-foreground">
         {fileContextCount > 0 ? (
           <span>{fileContextCount} files in context</span>
         ) : null}
