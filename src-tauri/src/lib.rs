@@ -17,42 +17,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use braid_adapters::acp::AcpAdapter;
-use braid_adapters::maintenance::ProviderMaintenanceService;
-use braid_adapters::opencode::OpenCodeAdapter;
-use braid_adapters::process::WatchdogTimeouts;
-use braid_adapters::registry::{AdapterRegistry, RuntimeLimits as AdapterRuntimeLimits};
-use braid_core::HostConfig;
-use braid_core::auth::{PairingStore, TokenService};
-use braid_core::blob_store::BlobStore;
+use braid_core::auth::TokenService;
 use braid_core::host_identity::HostIdentity;
 use braid_core::host_registry::HostRegistry;
-use braid_core::ports::{
-    ProviderAdapter, ProviderMaintenance, ProviderRegistry, QuickActionRunnerPort, SecretStore,
-};
-use braid_core::runtime::{
-    ActiveRunSupervisor, Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts,
-};
-use braid_core::storage::{Storage, StorageConfig, default_data_dir};
-use braid_git::{
-    GitDiffService, GitForgeReadService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig,
-    WorkspaceWatcher, WorkspaceWatcherConfig,
-};
+use braid_core::ports::{ProviderRegistry, QuickActionRunnerPort, SecretStore};
+use braid_core::runtime::{ActiveRunSupervisor, Runtime, RuntimeHandle};
+use braid_core::storage::{Storage, default_data_dir};
+use braid_git::{GitDiffService, WorkspaceWatcher};
 use braid_protocol::host::{HostCapabilities, HostDescriptor, HostKind};
 use braid_protocol::{MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION};
-use braid_pty::{PtyManager, PtyManagerConfig};
+use braid_pty::PtyManager;
+use braid_server::assembly::{self, HostLimits, OpenedHostState};
 use braid_server::{ServerCollaborators, ServerConfig, ServerHandle, ServerState, serve};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-/// Upper bound on provider probing before the listener is announced.
-const PROBE_BUDGET: Duration = Duration::from_secs(4);
 /// Upper bound on embedded startup, including database migration and provider probing.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Browser origins the desktop webview may present to the control channel.
 const TAURI_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
-/// Installed location of the optional Claude Agent SDK bridge relative to the data directory.
-const SDK_BRIDGE_RELATIVE_PATH: &str = "tools/sdk-bridge/braid-sdk-bridge";
 
 /// Everything a webview needs to reach the embedded host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,51 +48,6 @@ pub struct LocalHostEndpoint {
     pub http_url: String,
     /// Ephemeral bearer credential; it lives only in process memory.
     pub session_token: String,
-}
-
-/// Interval and timeout budgets the embedded host applies to its background work.
-///
-/// The values come from `config.toml` and are mirrored into the runtime's outbox and
-/// maintenance loops and into the adapter watchdog and idle-subprocess reaper.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuntimeLimits {
-    /// Spacing between outbox worker polls in milliseconds.
-    pub outbox_poll_interval_ms: u64,
-    /// Spacing between background maintenance passes in seconds.
-    pub maintenance_interval_secs: u64,
-    /// Silence tolerated while a turn streams text, in seconds.
-    pub watchdog_streaming_timeout_secs: u64,
-    /// Silence tolerated while a turn only produces reasoning, in seconds.
-    pub watchdog_reasoning_timeout_secs: u64,
-    /// Runtime allowed for a single tool call, in seconds.
-    pub watchdog_tool_timeout_secs: u64,
-    /// Age at which a completed idle subprocess is reaped, in seconds.
-    pub idle_process_reap_secs: u64,
-}
-
-impl RuntimeLimits {
-    fn from_config(config: &HostConfig) -> Self {
-        Self {
-            outbox_poll_interval_ms: config.outbox_poll_interval_ms,
-            maintenance_interval_secs: config.maintenance_interval_secs,
-            watchdog_streaming_timeout_secs: config.watchdog_streaming_timeout_secs,
-            watchdog_reasoning_timeout_secs: config.watchdog_reasoning_timeout_secs,
-            watchdog_tool_timeout_secs: config.watchdog_tool_timeout_secs,
-            idle_process_reap_secs: config.idle_process_reap_secs,
-        }
-    }
-
-    /// Project the configured budgets onto the shared watchdog and reaper settings.
-    fn adapter_limits(self) -> AdapterRuntimeLimits {
-        AdapterRuntimeLimits {
-            watchdog: WatchdogTimeouts {
-                streaming: Duration::from_secs(self.watchdog_streaming_timeout_secs),
-                reasoning: Duration::from_secs(self.watchdog_reasoning_timeout_secs),
-                tool_running: Duration::from_secs(self.watchdog_tool_timeout_secs),
-            },
-            idle_reap: Duration::from_secs(self.idle_process_reap_secs),
-        }
-    }
 }
 
 /// Whether an exit request may proceed.
@@ -223,7 +161,7 @@ struct HostService {
 struct StartedHost {
     endpoint: LocalHostEndpoint,
     descriptor: HostDescriptor,
-    limits: RuntimeLimits,
+    limits: HostLimits,
     origins: Vec<String>,
     storage: Storage,
     pty: Arc<PtyManager>,
@@ -235,7 +173,7 @@ struct StartedHost {
 pub struct LocalHostHandle {
     endpoint: LocalHostEndpoint,
     descriptor: HostDescriptor,
-    limits: RuntimeLimits,
+    limits: HostLimits,
     origins: Vec<String>,
     storage: Storage,
     pty: Arc<PtyManager>,
@@ -258,7 +196,7 @@ impl LocalHostHandle {
     }
 
     /// Interval and timeout budgets applied to this host.
-    pub fn runtime_limits(&self) -> RuntimeLimits {
+    pub fn runtime_limits(&self) -> HostLimits {
         self.limits
     }
 
@@ -447,140 +385,41 @@ async fn start_host(
     Arc<WorkspaceWatcher>,
     tokio::task::JoinHandle<()>,
 )> {
-    let config = HostConfig::load_from(&HostConfig::path_in(&data_dir))
-        .context("load the host configuration")?;
-    let limits = RuntimeLimits::from_config(&config);
+    let OpenedHostState {
+        config,
+        storage,
+        pairing,
+        blobs,
+        identity,
+    } = assembly::open_host_state(&data_dir).await?;
+    let limits = HostLimits::from_config(&config);
     let max_attachment_bytes = config.max_attachment_bytes;
-    // The bridge is optional: an enabled setting without an installed executable keeps the
-    // adapter unregistered, and the advertised capability follows the same condition so the
-    // descriptor never claims a provider the registry does not own.
-    let sdk_bridge_path = config
-        .sdk_bridge_path
-        .clone()
-        .unwrap_or_else(|| data_dir.join(SDK_BRIDGE_RELATIVE_PATH));
-    let supports_sdk_bridge = config.sdk_bridge_enabled && sdk_bridge_path.is_file();
     let allowed_project_roots = config.allowed_project_roots.clone();
     let default_projects_dir = config.projects_directory.clone();
     let lightweight_generation_timeout =
         Duration::from_secs(config.lightweight_generation_timeout_secs);
-
-    let storage = Storage::open(StorageConfig {
-        data_dir: data_dir.clone(),
-        ..StorageConfig::default()
-    })
-    .await
-    .context("open the host database")?;
-    let pairing = PairingStore::new(data_dir.join("pairing_codes.json"));
-    let blobs = BlobStore::new(data_dir.join("blobs"));
-    let mut identity =
-        HostIdentity::load_or_create(&data_dir.join("host.json")).context("load host identity")?;
-    if let Some(display_name) = config.display_name.clone() {
-        identity.display_name = display_name;
-    }
 
     // The desktop credential never touches disk: a fresh 256-bit token is generated for this
     // process and handed to the webview through native IPC.
     let session_token = TokenService::generate_token();
     let tokens = TokenService::with_memory_token(storage.clone(), &session_token);
 
-    let registry = {
-        // A configured server URL attaches OpenCode to a running server; without one the adapter
-        // launches its own CLI and probes it like any other provider. The explicitly built adapters
-        // receive the same configured per-turn budgets as the registry's own defaults.
-        let adapter_limits = limits.adapter_limits();
-        let watchdog = adapter_limits.watchdog;
-        let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![match &config.opencode_server_url {
-            Some(url) => Arc::new(
-                OpenCodeAdapter::new()
-                    .with_server_url(url.clone())
-                    .with_watchdog_timeouts(
-                        watchdog.streaming,
-                        watchdog.reasoning,
-                        watchdog.tool_running,
-                    ),
-            ),
-            None => Arc::new(OpenCodeAdapter::new().with_watchdog_timeouts(
-                watchdog.streaming,
-                watchdog.reasoning,
-                watchdog.tool_running,
-            )),
-        }];
-        for agent in &config.acp_agents {
-            // The registry keys a provider by a `'static` id, so each configured agent id is
-            // interned once for the lifetime of the host instead of being rebuilt per turn.
-            let provider_id: &'static str = Box::leak(agent.agent_id.clone().into_boxed_str());
-            adapters.push(Arc::new(
-                AcpAdapter::new(provider_id, agent.clone()).with_watchdog_timeouts(
-                    watchdog.streaming,
-                    watchdog.reasoning,
-                    watchdog.tool_running,
-                ),
-            ));
-        }
-        Arc::new(
-            AdapterRegistry::with_providers(adapters)
-                .with_sdk_bridge(config.sdk_bridge_enabled, Some(sdk_bridge_path.clone()))
-                .with_runtime_limits(adapter_limits),
-        )
-    };
-    if tokio::time::timeout(PROBE_BUDGET, registry.discover())
-        .await
-        .is_err()
-    {
-        let registry = Arc::clone(&registry);
-        tokio::spawn(async move {
-            registry.discover().await;
-        });
-        tracing::warn!(
-            "provider probing exceeded its startup budget; the descriptor will refresh in the background"
-        );
-    }
-    let providers: Arc<dyn ProviderRegistry> = registry;
+    let providers = assembly::build_providers(&config, &data_dir, limits).await;
 
     // Provider maintenance shares the registry the runtime dispatches through, so a post-update
     // probe observes the CLI that was just replaced.
-    let provider_maintenance: Arc<dyn ProviderMaintenance> = Arc::new(
-        ProviderMaintenanceService::production(Arc::clone(&providers)),
-    );
+    let provider_maintenance = Arc::clone(&providers.maintenance);
 
     let trust_store_path = data_dir.join("trusted_actions.json");
-    let pty = Arc::new(PtyManager::new(PtyManagerConfig {
-        max_sessions: usize::try_from(config.max_pty_sessions)
-            .unwrap_or(usize::MAX)
-            .max(1),
-        ..PtyManagerConfig::default()
-    }));
-    let watcher = Arc::new(WorkspaceWatcher::new(WorkspaceWatcherConfig {
-        max_watchers: usize::try_from(config.max_watchers)
-            .unwrap_or(usize::MAX)
-            .max(1),
-    }));
-    let ports = RuntimePorts {
-        git: Arc::new(GitWorkspace::new(GitWorkspaceConfig {
-            worktrees_root: config.worktrees_directory.clone(),
-            previous_worktrees_roots: config.previous_worktrees_directories.clone(),
-        })),
-        watcher: watcher.clone(),
-        quick_action: pty.clone(),
-        pull_request: Arc::new(GitPullRequestService::new()),
-        forge: Arc::new(GitForgeReadService::new()),
-    };
+    let pty = assembly::pty_manager(&config);
+    let watcher = assembly::workspace_watcher(&config);
+    let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher));
 
     let runtime_handle = Runtime::spawn_with_ports(
         storage.clone(),
-        Arc::clone(&providers),
+        Arc::clone(&providers.providers),
         blobs.clone(),
-        RuntimeConfig {
-            outbox_poll_interval: Duration::from_millis(limits.outbox_poll_interval_ms),
-            maintenance_interval: Duration::from_secs(limits.maintenance_interval_secs),
-            checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
-            checkpoint_max_untracked: config.checkpoint_max_untracked,
-            checkpoint_max_count: config.checkpoint_max_count,
-            checkpoint_max_age_days: config.checkpoint_max_age_days,
-            trust_store_path: trust_store_path.clone(),
-            lightweight_generation_timeout,
-            ..RuntimeConfig::default()
-        },
+        assembly::runtime_config(&config, limits, trust_store_path.clone()),
         ports.clone(),
     )
     .await
@@ -593,42 +432,14 @@ async fn start_host(
 
     // The embedded host mirrors disk changes onto every thread bound to the changed workspace.
     // Shutdown aborts the bridge before the runtime it publishes to stops.
-    let bridge = {
-        let storage = storage.clone();
-        let bus = runtime_handle.bus();
-        let mut changes = watcher.subscribe();
-        tokio::spawn(async move {
-            loop {
-                match changes.recv().await {
-                    Ok(change) => {
-                        match storage
-                            .list_thread_ids_by_workspace(&change.workspace_id)
-                            .await
-                        {
-                            Ok(thread_ids) => bus
-                                .publish_workspace_files_changed(&change.workspace_id, &thread_ids),
-                            Err(error) => tracing::debug!(
-                                %error,
-                                workspace_id = %change.workspace_id,
-                                "resolving the threads bound to a changed workspace failed"
-                            ),
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::debug!(skipped, "workspace change notifications lagged");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        })
-    };
+    let bridge = assembly::spawn_workspace_bridge(storage.clone(), runtime_handle.bus(), &watcher);
 
     let origins = merge_origins(&config.allowed_origins);
     let descriptor = host_descriptor(
         &identity,
-        providers.as_ref(),
+        providers.providers.as_ref(),
         max_attachment_bytes,
-        supports_sdk_bridge,
+        providers.supports_sdk_bridge,
         !allowed_project_roots.is_empty(),
     );
     let config = ServerConfig {
@@ -652,11 +463,11 @@ async fn start_host(
         pairing,
         blobs,
         runtime_handle.clone(),
-        providers,
+        Arc::clone(&providers.providers),
         identity,
         config,
         ServerCollaborators {
-            pty: pty.clone(),
+            pty: Arc::clone(&pty),
             diff: GitDiffService::new(),
             ports,
             trust_store_path,
@@ -665,7 +476,7 @@ async fn start_host(
             allowed_project_roots: allowed_project_roots.clone(),
             default_projects_dir: default_projects_dir.clone(),
             data_dir: data_dir.clone(),
-            supports_sdk_bridge,
+            supports_sdk_bridge: providers.supports_sdk_bridge,
             lightweight_generation_timeout,
             provider_maintenance: Some(provider_maintenance),
             ..ServerCollaborators::default()
