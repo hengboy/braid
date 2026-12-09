@@ -41,6 +41,7 @@ import type {
   WorkspacesResponse,
 } from "@braid/protocol-ts";
 import { bindInstanceMethods } from "./bind-methods";
+import { isRecord } from "./record";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -78,10 +79,6 @@ export class HttpError extends Error {
     this.code = body?.code;
     this.body = body;
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Serializes only the supplied parameters, keeping absent ones out of the URL. */

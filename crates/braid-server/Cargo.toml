@@ -7,6 +7,7 @@ license.workspace = true
 description = "Axum host server exposing the Braid HTTP data plane and the JSON-RPC WebSocket control plane."
 
 [dependencies]
+braid-adapters.workspace = true
 braid-core.workspace = true
 braid-git.workspace = true
 braid-protocol.workspace = true

@@ -747,6 +747,7 @@ name = "braid-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "braid-adapters",
  "braid-core",
  "braid-git",
  "braid-protocol",

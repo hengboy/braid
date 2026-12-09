@@ -4,6 +4,8 @@
 //! The crate is a transport layer only. Persistence, authentication, blob storage and turn
 //! scheduling stay in [`braid_core`]; this crate turns their APIs into the wire contract defined
 //! by [`braid_protocol`] and enforces the CSWSH, Origin, pairing and fail-closed binding rules.
+//! [`assembly`] additionally owns the startup sequence both entry points share, so neither
+//! restates configuration projection, provider registration, runtime ports or workspace bridging.
 
 mod api_attachments;
 mod api_auth;
@@ -18,6 +20,7 @@ mod api_hosts;
 mod api_projects;
 mod api_threads;
 mod api_usage;
+pub mod assembly;
 pub mod config;
 pub mod router;
 pub mod state;

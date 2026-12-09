@@ -1,5 +1,5 @@
-import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type { Project, ThreadSearchResult } from "@braid/protocol-ts";
+import { projectLabel } from "@/lib/projects";
 import { cn } from "@/lib/utils";
 
 export type ThreadSearchResultsProps = {
@@ -12,21 +12,6 @@ export type ThreadSearchResultsProps = {
   onSelect: (result: ThreadSearchResult) => void;
   onHighlight?: (index: number) => void;
 };
-
-/** Human-readable project label for one search result. */
-function projectLabel(
-  projectId: string,
-  projects: Project[],
-  noProjectLabel: string,
-): string {
-  if (projectId === NO_PROJECT_ID) {
-    return noProjectLabel;
-  }
-  return (
-    projects.find((project) => project.project_id === projectId)?.name ??
-    projectId
-  );
-}
 
 /**
  * Bounded search result list. It replaces the regular sidebar list while a

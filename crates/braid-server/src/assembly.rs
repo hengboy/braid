@@ -1,0 +1,350 @@
+//! Shared host assembly.
+//!
+//! `braid serve` and the desktop shell start the same host: they open the same
+//! state, project the same configuration onto the runtime budgets, build the
+//! same provider registry, spawn the same runtime with the same ports and
+//! mirror the same workspace changes onto thread streams. This module owns that
+//! sequence once. Each entry point supplies only what actually differs: bind
+//! address, credential source, secret store, peer registry, static assets,
+//! startup output and shutdown trigger.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use braid_adapters::acp::AcpAdapter;
+use braid_adapters::maintenance::ProviderMaintenanceService;
+use braid_adapters::opencode::OpenCodeAdapter;
+use braid_adapters::registry::{AdapterRegistry, RuntimeLimits as AdapterRuntimeLimits};
+use braid_core::auth::PairingStore;
+use braid_core::blob_store::BlobStore;
+use braid_core::config::HostConfig;
+use braid_core::error::CoreError;
+use braid_core::host_identity::HostIdentity;
+use braid_core::ports::{ProviderAdapter, ProviderMaintenance, ProviderRegistry};
+use braid_core::runtime::{EventBus, RuntimeConfig, RuntimePorts};
+use braid_core::storage::{Storage, StorageConfig};
+use braid_git::{
+    GitForgeReadService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
+    WorkspaceWatcherConfig,
+};
+use braid_pty::{PtyManager, PtyManagerConfig};
+
+/// Upper bound on provider probing before the host is announced.
+///
+/// A provider probe runs an installed CLI, which can be arbitrarily slow; the
+/// host must still become reachable, so a probe that overruns this budget
+/// continues in the background instead.
+const PROBE_BUDGET: Duration = Duration::from_secs(4);
+
+/// Location of the optional SDK bridge executable inside the host data directory.
+const SDK_BRIDGE_RELATIVE_PATH: &str = "tools/sdk-bridge/braid-sdk-bridge";
+
+/// Interval and timeout budgets the host applies to its background work.
+///
+/// The values come from `config.toml` and are mirrored into the runtime's
+/// outbox and maintenance loops and into the adapter watchdog and
+/// idle-subprocess reaper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLimits {
+    /// Spacing between outbox worker polls in milliseconds.
+    pub outbox_poll_interval_ms: u64,
+    /// Spacing between background maintenance passes in seconds.
+    pub maintenance_interval_secs: u64,
+    /// Silence tolerated while a turn streams text, in seconds.
+    pub watchdog_streaming_timeout_secs: u64,
+    /// Silence tolerated while a turn only produces reasoning, in seconds.
+    pub watchdog_reasoning_timeout_secs: u64,
+    /// Runtime allowed for a single tool call, in seconds.
+    pub watchdog_tool_timeout_secs: u64,
+    /// Age at which a completed idle subprocess is reaped, in seconds.
+    pub idle_process_reap_secs: u64,
+}
+
+impl HostLimits {
+    /// Project the host configuration onto the budgets both entries apply.
+    pub fn from_config(config: &HostConfig) -> Self {
+        Self {
+            outbox_poll_interval_ms: config.outbox_poll_interval_ms,
+            maintenance_interval_secs: config.maintenance_interval_secs,
+            watchdog_streaming_timeout_secs: config.watchdog_streaming_timeout_secs,
+            watchdog_reasoning_timeout_secs: config.watchdog_reasoning_timeout_secs,
+            watchdog_tool_timeout_secs: config.watchdog_tool_timeout_secs,
+            idle_process_reap_secs: config.idle_process_reap_secs,
+        }
+    }
+
+    /// Project the budgets onto the shared adapter watchdog and reaper settings.
+    fn adapter_limits(self) -> AdapterRuntimeLimits {
+        AdapterRuntimeLimits {
+            watchdog: braid_adapters::process::WatchdogTimeouts {
+                streaming: Duration::from_secs(self.watchdog_streaming_timeout_secs),
+                reasoning: Duration::from_secs(self.watchdog_reasoning_timeout_secs),
+                tool_running: Duration::from_secs(self.watchdog_tool_timeout_secs),
+            },
+            idle_reap: Duration::from_secs(self.idle_process_reap_secs),
+        }
+    }
+}
+
+/// The state both entries open before they build anything else.
+pub struct OpenedHostState {
+    /// Resolved host configuration; a malformed document fails here.
+    pub config: HostConfig,
+    /// Database pools and schema migration handle.
+    pub storage: Storage,
+    /// One-time pairing codes beside the database.
+    pub pairing: PairingStore,
+    /// Content-addressed blobs beside the database.
+    pub blobs: BlobStore,
+    /// Stable host identity, carrying the configured display name.
+    pub identity: HostIdentity,
+}
+
+/// The step of the host-state sequence that failed.
+///
+/// Every stage keeps the wording the entry points used before the sequence
+/// moved here, so an operator still sees which file or database failed.
+#[derive(Debug)]
+pub enum HostStateError {
+    /// The configuration document could not be read or validated.
+    Configuration(CoreError),
+    /// The database could not be opened or migrated.
+    Database(CoreError),
+    /// The persisted host identity could not be loaded or created.
+    Identity(CoreError),
+}
+
+impl std::fmt::Display for HostStateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configuration(error) => {
+                write!(formatter, "load the host configuration: {error}")
+            }
+            Self::Database(error) => write!(formatter, "open the host database: {error}"),
+            Self::Identity(error) => write!(formatter, "load the host identity: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for HostStateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Configuration(error) | Self::Database(error) | Self::Identity(error) => error,
+        })
+    }
+}
+
+/// Open the persisted host state in one pass.
+///
+/// The configuration is resolved before any state is opened: a malformed
+/// document or a zero interval must stop startup rather than leave a
+/// half-configured host running.
+pub async fn open_host_state(data_dir: &Path) -> Result<OpenedHostState, HostStateError> {
+    let config = HostConfig::load_from(&HostConfig::path_in(data_dir))
+        .map_err(HostStateError::Configuration)?;
+    let storage = Storage::open(StorageConfig {
+        data_dir: data_dir.to_path_buf(),
+        ..StorageConfig::default()
+    })
+    .await
+    .map_err(HostStateError::Database)?;
+    let pairing = PairingStore::new(data_dir.join("pairing_codes.json"));
+    let blobs = BlobStore::new(data_dir.join("blobs"));
+    let mut identity = HostIdentity::load_or_create(&data_dir.join("host.json"))
+        .map_err(HostStateError::Identity)?;
+    if let Some(display_name) = &config.display_name {
+        identity.display_name = display_name.clone();
+    }
+    Ok(OpenedHostState {
+        config,
+        storage,
+        pairing,
+        blobs,
+        identity,
+    })
+}
+
+/// The provider surface one host dispatches through.
+pub struct ProviderAssembly {
+    /// Registry serving descriptor summaries and maintenance lookups.
+    pub providers: Arc<dyn ProviderRegistry>,
+    /// Compiled provider maintenance service over the same registry.
+    pub maintenance: Arc<dyn ProviderMaintenance>,
+    /// Whether the SDK bridge was registered, so capabilities never overclaim.
+    pub supports_sdk_bridge: bool,
+}
+
+/// Build the provider registry both entries run.
+///
+/// Optional providers are registered only when they are configured, so a host
+/// without OpenCode, ACP agents or the SDK bridge still reports exactly the
+/// built-in Codex and Claude providers.
+pub async fn build_providers(
+    config: &HostConfig,
+    data_dir: &Path,
+    limits: HostLimits,
+) -> ProviderAssembly {
+    let adapter_limits = limits.adapter_limits();
+    let watchdog = adapter_limits.watchdog;
+    let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![match &config.opencode_server_url {
+        Some(url) => Arc::new(
+            OpenCodeAdapter::new()
+                .with_server_url(url.clone())
+                .with_watchdog_timeouts(
+                    watchdog.streaming,
+                    watchdog.reasoning,
+                    watchdog.tool_running,
+                ),
+        ),
+        None => Arc::new(OpenCodeAdapter::new().with_watchdog_timeouts(
+            watchdog.streaming,
+            watchdog.reasoning,
+            watchdog.tool_running,
+        )),
+    }];
+    for agent in &config.acp_agents {
+        // The registry keys a provider by a `'static` id, so each configured
+        // agent id is interned once for the lifetime of the host instead of
+        // being rebuilt per registration.
+        let provider_id: &'static str = Box::leak(agent.agent_id.clone().into_boxed_str());
+        adapters.push(Arc::new(
+            AcpAdapter::new(provider_id, agent.clone()).with_watchdog_timeouts(
+                watchdog.streaming,
+                watchdog.reasoning,
+                watchdog.tool_running,
+            ),
+        ));
+    }
+    let sdk_bridge_path = config
+        .sdk_bridge_path
+        .clone()
+        .unwrap_or_else(|| data_dir.join(SDK_BRIDGE_RELATIVE_PATH));
+    // An enabled bridge that is not installed stays absent, and the advertised
+    // capability follows the same condition so it never claims a provider the
+    // registry did not register.
+    let supports_sdk_bridge = config.sdk_bridge_enabled && sdk_bridge_path.is_file();
+
+    let registry = Arc::new(
+        AdapterRegistry::with_providers(adapters)
+            .with_sdk_bridge(config.sdk_bridge_enabled, Some(sdk_bridge_path))
+            .with_runtime_limits(adapter_limits),
+    );
+    if tokio::time::timeout(PROBE_BUDGET, registry.discover())
+        .await
+        .is_err()
+    {
+        let registry = Arc::clone(&registry);
+        tokio::spawn(async move {
+            registry.discover().await;
+        });
+        tracing::warn!(
+            "provider probing exceeded its startup budget; the descriptor will refresh in the background"
+        );
+    }
+
+    // Provider maintenance shares the same registry the runtime dispatches
+    // through, so a post-update probe observes the CLI that was just replaced.
+    let providers: Arc<dyn ProviderRegistry> = registry.clone();
+    ProviderAssembly {
+        maintenance: Arc::new(ProviderMaintenanceService::production(Arc::clone(
+            &providers,
+        ))),
+        providers,
+        supports_sdk_bridge,
+    }
+}
+
+/// Build the runtime tunables from the host configuration.
+pub fn runtime_config(
+    config: &HostConfig,
+    limits: HostLimits,
+    trust_store_path: PathBuf,
+) -> RuntimeConfig {
+    RuntimeConfig {
+        outbox_poll_interval: Duration::from_millis(limits.outbox_poll_interval_ms),
+        maintenance_interval: Duration::from_secs(limits.maintenance_interval_secs),
+        checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
+        checkpoint_max_untracked: config.checkpoint_max_untracked,
+        checkpoint_max_count: config.checkpoint_max_count,
+        checkpoint_max_age_days: config.checkpoint_max_age_days,
+        trust_store_path,
+        lightweight_generation_timeout: Duration::from_secs(
+            config.lightweight_generation_timeout_secs,
+        ),
+        ..RuntimeConfig::default()
+    }
+}
+
+/// Build the terminal manager both entries serve interactive sessions from.
+pub fn pty_manager(config: &HostConfig) -> Arc<PtyManager> {
+    Arc::new(PtyManager::new(PtyManagerConfig {
+        max_sessions: usize::try_from(config.max_pty_sessions)
+            .unwrap_or(usize::MAX)
+            .max(1),
+        ..PtyManagerConfig::default()
+    }))
+}
+
+/// Build the workspace watcher both entries mirror changes from.
+pub fn workspace_watcher(config: &HostConfig) -> Arc<WorkspaceWatcher> {
+    Arc::new(WorkspaceWatcher::new(WorkspaceWatcherConfig {
+        max_watchers: usize::try_from(config.max_watchers)
+            .unwrap_or(usize::MAX)
+            .max(1),
+    }))
+}
+
+/// Build the runtime ports over the concrete Git, terminal and forge services.
+pub fn runtime_ports(
+    config: &HostConfig,
+    pty: Arc<PtyManager>,
+    watcher: Arc<WorkspaceWatcher>,
+) -> RuntimePorts {
+    RuntimePorts {
+        git: Arc::new(GitWorkspace::new(GitWorkspaceConfig {
+            worktrees_root: config.worktrees_directory.clone(),
+            previous_worktrees_roots: config.previous_worktrees_directories.clone(),
+        })),
+        watcher,
+        quick_action: pty,
+        pull_request: Arc::new(GitPullRequestService::new()),
+        forge: Arc::new(GitForgeReadService::new()),
+    }
+}
+
+/// Mirror workspace changes onto every thread bound to the changed workspace.
+///
+/// The bridge stops with the host, before the runtime it publishes to stops.
+pub fn spawn_workspace_bridge(
+    storage: Storage,
+    bus: Arc<EventBus>,
+    watcher: &WorkspaceWatcher,
+) -> tokio::task::JoinHandle<()> {
+    let mut changes = watcher.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match changes.recv().await {
+                Ok(change) => {
+                    match storage
+                        .list_thread_ids_by_workspace(&change.workspace_id)
+                        .await
+                    {
+                        Ok(thread_ids) => {
+                            bus.publish_workspace_files_changed(&change.workspace_id, &thread_ids)
+                        }
+                        Err(error) => tracing::debug!(
+                            %error,
+                            workspace_id = %change.workspace_id,
+                            "resolving the threads bound to a changed workspace failed"
+                        ),
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "workspace change notifications lagged");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}

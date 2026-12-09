@@ -24,6 +24,7 @@ import type {
   WorkspaceMergeResult,
 } from "@braid/protocol-ts";
 import { bindInstanceMethods } from "./bind-methods";
+import { isRecord } from "./record";
 
 /** Explicit lifecycle state of one host connection. */
 export type RpcConnectionStatus =
@@ -115,10 +116,6 @@ export class RpcCommandError extends Error {
     this.code = error.code;
     this.data = error.data;
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
