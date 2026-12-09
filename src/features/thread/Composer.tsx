@@ -903,7 +903,6 @@ export function Composer({
         tabIndex={0}
         title={options.label}
         className={cn(CASCADE_OPTION, "py-1.5")}
-        onMouseEnter={() => selectModelGroup(options.id)}
         onClick={() => selectModelGroup(options.id)}
         onKeyDown={(event) => {
           if (event.key === "ArrowRight") {

@@ -2325,7 +2325,7 @@ describe("Braid workbench app flow", () => {
     expect(trigger).not.toHaveTextContent("Claude Code");
   });
 
-  it("model cascade keeps its three regions mounted and steady across hovers", async () => {
+  it("model cascade keeps its three regions mounted and steady across agent switches", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const longLabel =
@@ -2377,19 +2377,27 @@ describe("Braid workbench app flow", () => {
     ).toBe(true);
     const heightAtOpen = heightDeclaration();
 
-    await user.hover(within(agents).getByRole("option", { name: /Favorites/ }));
-    expect(
-      effortPresent(),
-      "all three regions must stay mounted after hovering Favorites",
-    ).toBe(true);
-    expect(heightDeclaration()).toBe(heightAtOpen);
-
     await user.hover(
       within(agents).getByRole("option", { name: /Claude Code/ }),
     );
     expect(
+      within(models).queryByRole("option", { name: longLabel }),
+      "hovering an agent row must not swap the model rows",
+    ).not.toBeInTheDocument();
+
+    await user.click(within(agents).getByRole("option", { name: /Favorites/ }));
+    expect(
       effortPresent(),
-      "all three regions must stay mounted after hovering another agent row",
+      "all three regions must stay mounted after switching to Favorites",
+    ).toBe(true);
+    expect(heightDeclaration()).toBe(heightAtOpen);
+
+    await user.click(
+      within(agents).getByRole("option", { name: /Claude Code/ }),
+    );
+    expect(
+      effortPresent(),
+      "all three regions must stay mounted after switching to another agent",
     ).toBe(true);
     expect(heightDeclaration()).toBe(heightAtOpen);
 
@@ -5159,7 +5167,7 @@ describe("composer model cascade", () => {
     ]);
   });
 
-  it("resets the Models scroll position when the hovered agent changes", async () => {
+  it("resets the Models scroll position when the selected agent changes", async () => {
     const user = userEvent.setup();
     const descriptor = cascadeDescriptor();
     const provider = (id: string) => {
@@ -5194,7 +5202,7 @@ describe("composer model cascade", () => {
     renderCascade({ descriptor });
     const { agents, models } = await openModels(user);
 
-    await user.hover(
+    await user.click(
       within(agents).getByRole("option", { name: /^opencode$/i }),
     );
     const labels = () =>
@@ -5206,7 +5214,7 @@ describe("composer model cascade", () => {
     models.scrollTop = 40;
     expect(models.scrollTop).toBeGreaterThan(0);
 
-    await user.hover(within(agents).getByRole("option", { name: /^codex$/i }));
+    await user.click(within(agents).getByRole("option", { name: /^codex$/i }));
 
     expect(models.scrollTop).toBe(0);
     expect(labels()).toEqual(["Codex Only"]);
@@ -5237,7 +5245,7 @@ describe("composer model cascade", () => {
     ];
     renderCascade({ descriptor });
     const { agents, models } = await openModels(user);
-    await user.hover(
+    await user.click(
       within(agents).getByRole("option", { name: /^opencode$/i }),
     );
 
@@ -5272,7 +5280,7 @@ describe("composer model cascade", () => {
     ];
     renderCascade({ descriptor });
     const { agents, models } = await openModels(user);
-    await user.hover(
+    await user.click(
       within(agents).getByRole("option", { name: /^opencode$/i }),
     );
 
