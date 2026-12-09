@@ -164,3 +164,19 @@ Braid is a local orchestration tool for cross-harness collaboration. One Rust ho
 - Runtime state stays outside Git under `~/.braid` (database, `blobs/`, `worktrees/`, `tools/`, `trusted_actions.json`, optional `config.toml`, redacted `logs/`); only `.ai-workflow/plans/` is ignored workflow state.
 - Documentation standards live in `.ai-workflow/AGENTS.md`; decision rationale lives in `.ai-workflow/notes/` and must stay consistent with this file.
 - Every commit message is written in Chinese, including merge commits. The Conventional Commits `type(scope):` prefix stays English while the summary and any body are Chinese, and a merge commit uses a Chinese subject instead of Git's default `Merge branch ...` message. Code identifiers and proper nouns keep their original form.
+
+## Enforcement
+
+Each recurring rule has one machine check instead of a prose reminder. When a rule is added or corrected, add it here with the command that fails on a real violation, and record the escaped defect under `checks/incidents/` when the violation reached a branch.
+
+| Rule | Enforced by |
+| --- | --- |
+| A commit subject is Chinese and keeps the English Conventional Commits prefix. | `.githooks/commit-msg` and the fast `commit-message` check, which validates the CI push, pull request or merge-group range. |
+| A note is a complete English/Chinese/`.i18n.yaml` triplet whose recorded git blob hashes match both bodies after an edit. | The fast `notes-pairing` check; `ai-workflow notes pairing --write` re-records the pair. |
+| The current test floors exist only in `checks/test-manifest.json`; prose does not repeat the counts. | `test-inventory` and `test-inventory-fast`; `check-test-inventory.js` compares live and static counts against the manifest. |
+| Every native `invoke` name resolves to a `#[tauri::command]` and appears in `tauri::generate_handler!`. | The fast `tauri-command-registry` rule with `max_blind_spots: 0`. |
+| Every lint suppression, ignored or skipped test and Biome exclusion has a non-expired budget. | The fast `suppressions` rule against `checks/suppressions.json`. |
+| Required checks cannot be deleted, demoted or swapped for no-ops. | `checks/required.json` through `scripts/check-registry.js`. |
+| Durable documents keep naming the verification entry points. | The fast `check-docs` command. |
+| Generated TypeScript bindings match the Rust protocol crate. | The full `protocol-drift` check. |
+| Dependency and artifact layer boundaries hold. | The full `arch-boundaries` check. |
