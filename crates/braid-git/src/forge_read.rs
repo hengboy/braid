@@ -19,6 +19,7 @@ use tokio::process::Command;
 
 use crate::args;
 use crate::git_text;
+use crate::wire_state;
 
 /// Largest number of rows one forge read returns.
 const MAX_FORGE_ROWS: usize = 50;
@@ -298,15 +299,4 @@ fn required_str(value: &Value, field: &str, context: &str) -> Result<String, Por
                 format!("{context} read returned a malformed {field} field"),
             )
         })
-}
-
-/// Map the forge's state names onto the wire states, keeping unknown values distinguishable.
-fn wire_state(state: &str) -> PullRequestState {
-    match state.to_ascii_uppercase().as_str() {
-        "OPEN" => PullRequestState::Open,
-        "DRAFT" => PullRequestState::Draft,
-        "MERGED" => PullRequestState::Merged,
-        "CLOSED" => PullRequestState::Closed,
-        _ => PullRequestState::Unknown,
-    }
 }

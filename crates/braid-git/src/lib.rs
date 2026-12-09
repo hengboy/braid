@@ -8,6 +8,8 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use braid_protocol::http::PullRequestState;
+
 mod checkpoint;
 mod diff;
 mod error;
@@ -43,6 +45,21 @@ pub(crate) fn git_capture(dir: &Path, arguments: &[String]) -> Result<Output, Gi
         .stdin(Stdio::null())
         .output()?;
     Ok(output)
+}
+
+/// Map a forge's pull-request state name onto the wire state.
+///
+/// GitHub reports `OPEN`/`DRAFT`/`MERGED`/`CLOSED`; any other value stays
+/// `Unknown` instead of failing the read, so a new forge state never breaks the
+/// stack projection.
+pub(crate) fn wire_state(state: &str) -> PullRequestState {
+    match state.to_ascii_uppercase().as_str() {
+        "OPEN" => PullRequestState::Open,
+        "DRAFT" => PullRequestState::Draft,
+        "MERGED" => PullRequestState::Merged,
+        "CLOSED" => PullRequestState::Closed,
+        _ => PullRequestState::Unknown,
+    }
 }
 
 /// Split a NUL-terminated `git` listing into its non-empty entries.

@@ -11,10 +11,10 @@ use std::process::{Command, Stdio};
 
 use async_trait::async_trait;
 use braid_core::ports::{PortError, PullRequestPort, PullRequestSyncRequest};
-use braid_protocol::http::{PullRequestRecord, PullRequestState};
+use braid_protocol::http::PullRequestRecord;
 use serde_json::Value;
 
-use crate::{args, git_text};
+use crate::{args, git_text, wire_state};
 
 /// Fields of one `gh pr list --json` entry this adapter consumes.
 struct GhPullRequest {
@@ -128,17 +128,6 @@ fn parse_pull_request(value: &Value) -> Option<GhPullRequest> {
         base_branch: value.get("baseRefName")?.as_str()?.to_owned(),
         url: value.get("url")?.as_str()?.to_owned(),
     })
-}
-
-/// Map the forge's state names onto the wire states, keeping unknown values distinguishable.
-fn wire_state(state: &str) -> PullRequestState {
-    match state.to_ascii_uppercase().as_str() {
-        "OPEN" => PullRequestState::Open,
-        "DRAFT" => PullRequestState::Draft,
-        "MERGED" => PullRequestState::Merged,
-        "CLOSED" => PullRequestState::Closed,
-        _ => PullRequestState::Unknown,
-    }
 }
 
 /// Project parsed entries onto wire records ordered from the base pull request to the tip.
