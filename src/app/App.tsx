@@ -2990,7 +2990,7 @@ export function App({ client, manager }: AppProps) {
       <div
         data-testid="sidebar-toolbar"
         data-fixed="true"
-        className="flex shrink-0 items-center gap-1 px-3 pb-2"
+        className="flex shrink-0 flex-col gap-1.5 px-3 pb-2"
       >
         <Button
           size="sm"
@@ -3000,41 +3000,46 @@ export function App({ client, manager }: AppProps) {
             setToolPage(null);
             goToHome();
           }}
-          className="min-w-0 flex-1 justify-start gap-1.5"
+          className="w-full shrink-0 justify-start gap-1.5"
         >
           <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
           New Thread
         </Button>
-        <SidebarProjectFilter
-          projects={knownProjects}
-          selectedProjectIds={filterProjectIds}
-          showNoProject={threads.some(
-            (thread) => thread.project_id === NO_PROJECT_ID,
-          )}
-          noProjectLabel={noProjectProject?.name ?? "No Project"}
-          onSelectionChange={setFilterProjectIds}
-          onAddProject={() => setNewProjectOpen(true)}
-          onCreateThread={(projectId) =>
-            void newThreadForProject(projectId, "auto")
-          }
-          onOpenProjectSettings={openProjectSettings}
-          onRevealProject={(project) =>
-            void revealProjectInFileManager(project)
-          }
-          onDeleteProject={requestProjectDelete}
-          showRevealInFinder={
-            platformMode === "tauri" && descriptor?.kind !== "remote_headless"
-          }
-        />
-        <button
-          type="button"
-          aria-label="Add project"
-          title="Add project"
-          onClick={() => setNewProjectOpen(true)}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-        >
-          <FolderPlus aria-hidden="true" className="size-3.5" />
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <h2 className="min-w-0 flex-1 truncate px-1 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+            Projects
+          </h2>
+          <SidebarProjectFilter
+            projects={knownProjects}
+            selectedProjectIds={filterProjectIds}
+            showNoProject={threads.some(
+              (thread) => thread.project_id === NO_PROJECT_ID,
+            )}
+            noProjectLabel={noProjectProject?.name ?? "No Project"}
+            onSelectionChange={setFilterProjectIds}
+            onAddProject={() => setNewProjectOpen(true)}
+            onCreateThread={(projectId) =>
+              void newThreadForProject(projectId, "auto")
+            }
+            onOpenProjectSettings={openProjectSettings}
+            onRevealProject={(project) =>
+              void revealProjectInFileManager(project)
+            }
+            onDeleteProject={requestProjectDelete}
+            showRevealInFinder={
+              platformMode === "tauri" && descriptor?.kind !== "remote_headless"
+            }
+          />
+          <button
+            type="button"
+            aria-label="Add project"
+            title="Add project"
+            onClick={() => setNewProjectOpen(true)}
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <FolderPlus aria-hidden="true" className="size-3.5" />
+          </button>
+        </div>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ProjectSidebar
