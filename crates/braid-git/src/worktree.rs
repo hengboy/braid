@@ -136,6 +136,14 @@ impl GitWorkspace {
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
             .ok_or_else(|| GitError::git_unavailable("repository root has no directory name"))?;
+        // Fail with the reason instead of git's raw `rev-parse` text when the
+        // directory stopped being a repository after it was registered.
+        if !crate::is_repository(&repository_root) {
+            return Err(GitError::git_unavailable(format!(
+                "project root is not a Git repository: {}",
+                repository_root.display()
+            )));
+        }
         let common_dir = common_dir(&repository_root)?;
         // The branch carries one `braid/` namespace and one short thread identifier; the title
         // only supplies the human-readable slug, so a raw title never breaks the ref name.

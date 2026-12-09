@@ -99,6 +99,12 @@ export type ComposerProps = {
    * shows the target project's current branch instead of "No branch".
    */
   branchName?: string;
+  /**
+   * Whether the target project is a Git repository this host can isolate.
+   * `false` disables the isolated-worktree action and names the reason; an
+   * absent value keeps it available for hosts without the repository probe.
+   */
+  repositoryAvailable?: boolean;
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
   /** Candidate context references that can be inserted into the message. */
@@ -384,6 +390,7 @@ export function Composer({
   onSubmit,
   workspace,
   branchName,
+  repositoryAvailable,
   onUploadAttachment,
   onGetAttachment,
   contextChips = [],
@@ -779,6 +786,9 @@ export function Composer({
     workspace?.kind === "worktree" && workspace.branch_name?.trim()
       ? `worktree · ${branchLabel}`
       : branchLabel;
+  // The host can only cut a worktree from a Git repository; a probe that says
+  // otherwise disables the start entry instead of letting the click fail later.
+  const worktreeDisabled = repositoryAvailable === false;
   const fileContextCount =
     attachments.length +
     contextChips.filter((chip) => chip.uri.includes("braid-ctx://v1/file/"))
@@ -1587,13 +1597,31 @@ export function Composer({
                           </div>
                           <div
                             role="menuitem"
-                            tabIndex={0}
-                            className={CONTEXT_OPTION}
+                            aria-disabled={
+                              worktreeDisabled ? "true" : undefined
+                            }
+                            tabIndex={worktreeDisabled ? -1 : 0}
+                            title={
+                              worktreeDisabled
+                                ? "This project is not a Git repository"
+                                : undefined
+                            }
+                            className={cn(
+                              CONTEXT_OPTION,
+                              worktreeDisabled &&
+                                "cursor-not-allowed opacity-45 hover:bg-transparent",
+                            )}
                             onClick={() => {
+                              if (worktreeDisabled) {
+                                return;
+                              }
                               setMenu(null);
                               onStartThread("worktree");
                             }}
                             onKeyDown={(event) => {
+                              if (worktreeDisabled) {
+                                return;
+                              }
                               if (event.key === "Enter" || event.key === " ") {
                                 event.preventDefault();
                                 setMenu(null);
@@ -1601,7 +1629,14 @@ export function Composer({
                               }
                             }}
                           >
-                            Start new thread in isolated worktree
+                            <span className="flex-1">
+                              Start new thread in isolated worktree
+                            </span>
+                            {worktreeDisabled ? (
+                              <span className="text-[0.65rem] text-muted-foreground">
+                                Requires Git
+                              </span>
+                            ) : null}
                           </div>
                           <div
                             role="menuitem"

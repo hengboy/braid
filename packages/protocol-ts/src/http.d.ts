@@ -200,6 +200,14 @@ export type ProjectDefaultsResponse = { default_projects_dir?: string | null, };
 export type ProjectPullRequests = { project_id: string, pull_requests: Array<PullRequestSummary>, unavailable: boolean, };
 
 /**
+ * Whether one project's root is a Git repository this host can isolate worktrees from.
+ *
+ * Returned by `GET /api/projects/:id/repository`. The answer follows the working tree, so a
+ * project becomes isolatable as soon as `git init` runs in its root.
+ */
+export type ProjectRepositoryResponse = { is_repository: boolean, };
+
+/**
  * Project listing returned by `GET /api/projects`.
  */
 export type ProjectsResponse = { projects: Array<Project>, };

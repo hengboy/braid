@@ -473,6 +473,7 @@ type FakeClient = {
     updateProject: ReturnType<typeof vi.fn>;
     listThreads: ReturnType<typeof vi.fn>;
     listWorkspaces: ReturnType<typeof vi.fn>;
+    getProjectRepository: ReturnType<typeof vi.fn>;
     listTurns: ReturnType<typeof vi.fn>;
     listCheckpoints: ReturnType<typeof vi.fn>;
     listPtySessions: ReturnType<typeof vi.fn>;
@@ -675,6 +676,7 @@ function createFakeClient(): FakeClient {
       })),
       listThreads: vi.fn(async () => [] as Thread[]),
       listWorkspaces: vi.fn(async () => [workspaceFixture()]),
+      getProjectRepository: vi.fn(async () => ({ is_repository: true })),
       listTurns: vi.fn(async () => [] as Turn[]),
       listCheckpoints: vi.fn(async () => [] as CheckpointRecord[]),
       listPtySessions: vi.fn(async () => [] as PtySessionInfo[]),
@@ -4396,6 +4398,59 @@ describe("Braid workbench app flow", () => {
     expect(alert).toHaveTextContent(/host refused thread creation/i);
     await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("rejected thread creation renders the host's reason", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+
+    renderApp(client);
+    client.submit.mockResolvedValueOnce({
+      command_id: "cmd-rejected",
+      status: "rejected",
+      data: null,
+      error: {
+        code: "git_unavailable",
+        message: "project root is not a Git repository",
+        detail: null,
+      },
+    });
+    await clickProjectNewThread(user, "braid");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/not a git repository/i);
+    await user.click(within(alert).getByRole("button", { name: /dismiss/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("non-Git draft disables the isolated worktree action", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    client.http.getProjectRepository.mockResolvedValue({
+      is_repository: false,
+    });
+
+    renderApp(client);
+    await screen.findByText("Hey, what should we build today?");
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    const branch = await screen.findByLabelText("Branch");
+    branch.focus();
+    await user.keyboard("{Enter}");
+    const worktree = await screen.findByRole("menuitem", {
+      name: /isolated worktree/i,
+    });
+    await waitFor(() =>
+      expect(worktree).toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(worktree).toHaveTextContent(/requires git/i);
+    await user.click(worktree);
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
   });
 
   it("thread command failures render a dismissible alert", async () => {
