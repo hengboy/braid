@@ -12,6 +12,8 @@ import {
 } from "@/components/agentic/approval-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { describeError, failureOf } from "@/lib/errors";
+import { asRecord } from "@/lib/record";
 import type { ReviewClient } from "./DiffViewer";
 
 export type QuickActionsPanelProps = {
@@ -44,38 +46,6 @@ type PanelData = {
 };
 
 const noopSubscribe = () => () => {};
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function messageOf(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-  const message = asRecord(error)?.message;
-  return typeof message === "string" && message.length > 0
-    ? message
-    : String(error);
-}
-
-/** Reads the structured failure a command result carries, if any. */
-function failureOf(value: unknown): string | null {
-  const record = asRecord(value);
-  if (!record) {
-    return null;
-  }
-  const nested = asRecord(record.error);
-  const code = typeof nested?.code === "string" ? nested.code : null;
-  const message = typeof nested?.message === "string" ? nested.message : null;
-  const rejected = record.ok === false || record.status === "failed";
-  if (!code && !message && !rejected) {
-    return null;
-  }
-  return message ?? code ?? "The host rejected the command.";
-}
 
 /**
  * Workspace-scoped Quick Actions. Trust badges and pending approvals follow the
@@ -166,7 +136,7 @@ export function QuickActionsPanel({
       })
       .catch((cause: unknown) => {
         if (!cancelled) {
-          setError(messageOf(cause));
+          setError(describeError(cause));
         }
       })
       .finally(() => {
@@ -201,7 +171,7 @@ export function QuickActionsPanel({
     try {
       return await onCommand(command);
     } catch (cause: unknown) {
-      onError?.(messageOf(cause));
+      onError?.(describeError(cause));
       return null;
     }
   };

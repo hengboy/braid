@@ -104,8 +104,11 @@ import { WorkbenchPanel } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
+import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
+import { describeError } from "../lib/errors";
+import { asRecord } from "../lib/record";
 import type {
   DesktopEnvironment,
   TrayAction,
@@ -407,12 +410,6 @@ const DEFAULT_WORKSPACE_PERCENT = 76;
 const DEFAULT_DRAWER_PERCENT = 30;
 const DRAWER_EXPANDED_PERCENT = 60;
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 /**
  * Whether a provider entry carries the fields the cascade reads: identity,
  * display label, health, capabilities and a model list.
@@ -435,18 +432,6 @@ function isProviderSummary(value: unknown): value is ProviderSummary {
 /** Whether a refresh answer carries provider summaries a descriptor can hold. */
 function isProviderSummaryList(value: unknown): value is ProviderSummary[] {
   return Array.isArray(value) && value.every(isProviderSummary);
-}
-
-/** Human-readable text for a rejected RPC command. */
-function describeError(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-  const record = asRecord(error);
-  const message = record?.message;
-  return typeof message === "string" && message.length > 0
-    ? message
-    : String(error);
 }
 
 /** `runCommand` returns this marker when the host rejected the command. */
@@ -548,16 +533,11 @@ export function App({ client, manager }: AppProps) {
   const sidebarThreadsByProject = useMemo(() => {
     const allowed =
       filterProjectIds.length > 0 ? new Set(filterProjectIds) : null;
-    const grouped: Record<string, Thread[]> = {};
-    for (const thread of threads) {
-      if (allowed && !allowed.has(thread.project_id)) {
-        continue;
-      }
-      const rows = grouped[thread.project_id] ?? [];
-      rows.push(thread);
-      grouped[thread.project_id] = rows;
-    }
-    return grouped;
+    return groupThreadsByProject(
+      allowed
+        ? threads.filter((thread) => allowed.has(thread.project_id))
+        : threads,
+    );
   }, [filterProjectIds, threads]);
   const openSearchResult = (result: ThreadSearchResult) => {
     selectThread(result.thread_id, result.project_id);
@@ -984,15 +964,10 @@ export function App({ client, manager }: AppProps) {
 
   // Every project's threads live in the store so the grouped sidebar can show
   // accurate counts and nested lists without a per-project selection query.
-  const threadsByProject = useMemo(() => {
-    const grouped: Record<string, Thread[]> = {};
-    for (const thread of threads) {
-      const rows = grouped[thread.project_id] ?? [];
-      rows.push(thread);
-      grouped[thread.project_id] = rows;
-    }
-    return grouped;
-  }, [threads]);
+  const threadsByProject = useMemo(
+    () => groupThreadsByProject(threads),
+    [threads],
+  );
 
   const [commandError, setCommandError] = useState<string | null>(null);
   /** The one project awaiting delete confirmation; the command runs only after. */

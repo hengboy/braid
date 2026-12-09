@@ -23,7 +23,9 @@ import {
 import {
   ARCHIVED_INITIAL_COUNT,
   buildProjectGroups,
+  groupThreadsByProject,
   highestPriorityDot,
+  newestFirst,
   nextArchivedCount,
   type StatusDot,
   statusDot,
@@ -92,23 +94,6 @@ export type ThreadListColumnProps = {
   onRenameThread?: (threadId: string, title: string) => void;
   onDeleteThread?: (threadId: string) => void;
 };
-
-/** Groups a flat thread list by project id. */
-function groupByProject(
-  threads: Thread[] | undefined,
-): Record<string, Thread[]> {
-  const grouped: Record<string, Thread[]> = {};
-  for (const thread of threads ?? []) {
-    const rows = grouped[thread.project_id] ?? [];
-    rows.push(thread);
-    grouped[thread.project_id] = rows;
-  }
-  return grouped;
-}
-
-function newestFirst(threads: Thread[]): Thread[] {
-  return [...threads].sort((left, right) => right.updated_at - left.updated_at);
-}
 
 /** A display-only project row for a thread whose project row is not loaded. */
 function syntheticProject(projectId: string, name: string): Project {
@@ -253,7 +238,7 @@ export function ThreadListColumn({
   onRenameThread,
   onDeleteThread,
 }: ThreadListColumnProps) {
-  const grouped = threadsByProject ?? groupByProject(threads);
+  const grouped = threadsByProject ?? groupThreadsByProject(threads ?? []);
   const [nowMs, setNowMs] = useState(() => Date.now());
   // Until the first minute tick, only the stored arrangement decides whether a
   // snooze is live; the tick then compares the wake times against the clock.

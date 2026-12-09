@@ -77,8 +77,30 @@ export function nextArchivedCount(shown: number): number {
   return shown <= 0 ? ARCHIVED_INITIAL_COUNT : shown + ARCHIVED_PAGE_SIZE;
 }
 
-function newestFirst(threads: Thread[]): Thread[] {
+/**
+ * Newest activity first. Every list of persisted rows orders through this one
+ * comparator so a group, a snoozed list and an archived projection agree.
+ */
+export function newestFirst(threads: Thread[]): Thread[] {
   return [...threads].sort((left, right) => right.updated_at - left.updated_at);
+}
+
+/**
+ * Groups threads by project id for callers that need the raw map, keeping the
+ * order each thread arrived in. The rendered sidebar classification goes
+ * through `buildProjectGroups`, which adds archive, snooze and No Project
+ * ordering on top of the same project key.
+ */
+export function groupThreadsByProject(
+  threads: Thread[],
+): Record<string, Thread[]> {
+  const grouped: Record<string, Thread[]> = {};
+  for (const thread of threads) {
+    const rows = grouped[thread.project_id] ?? [];
+    rows.push(thread);
+    grouped[thread.project_id] = rows;
+  }
+  return grouped;
 }
 
 function projectName(projectId: string, explicitName?: string): string {

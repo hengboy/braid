@@ -23,6 +23,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { type HighlightToken, requestHighlight } from "@/lib/code-highlight";
+import { describeError } from "@/lib/errors";
+import { asRecord } from "@/lib/record";
 import { cn } from "@/lib/utils";
 
 /** Structural host client the review surfaces depend on. */
@@ -392,23 +394,6 @@ function FileSection({
 type RpcRecord = Record<string, unknown>;
 type RestoreMode = "files_and_conversation" | "conversation_only";
 
-function asRecord(value: unknown): RpcRecord | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as RpcRecord)
-    : null;
-}
-
-/** Human-readable text of a rejected command or query. */
-function errorMessageOf(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-  const message = asRecord(error)?.message;
-  return typeof message === "string" && message.length > 0
-    ? message
-    : String(error);
-}
-
 /**
  * Canonical machine code of a host failure. The host states it either as a
  * canonical string or as a snake_case prefix on the message (`dirty_worktree:
@@ -636,7 +621,7 @@ export function DiffViewer({
     if (failure?.code === "GitUnavailable") {
       return;
     }
-    onError?.(failure?.message ?? errorMessageOf(error));
+    onError?.(failure?.message ?? describeError(error));
   }, [diffQuery.error, onError]);
 
   const lastFileChange = useRef({
@@ -719,7 +704,7 @@ export function DiffViewer({
     try {
       return await onCommand(command);
     } catch (error) {
-      reportFailure(errorMessageOf(error));
+      reportFailure(describeError(error));
       return null;
     }
   };
