@@ -9,6 +9,7 @@ import { ChevronDown, ChevronRight, FolderPlus } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { failureOr } from "@/lib/errors";
 import { getPlatform, type PlatformMode } from "@/platform";
 import { ThreadListColumn, type ThreadListSearch } from "../thread";
 import {
@@ -73,15 +74,6 @@ export type ProjectSidebarProps = {
 };
 
 /** Human-readable text for a rejected project registration. */
-function projectErrorText(error: unknown): string {
-  if (error instanceof Error && error.message.length > 0) {
-    return error.message;
-  }
-  return typeof error === "string" && error.length > 0
-    ? error
-    : "Could not create the project.";
-}
-
 /**
  * Sidebar navigation: the PROJECTS header with its icon add control, then the
  * grouped projects. A host that routes registration through the shared dialog
@@ -201,7 +193,7 @@ export function ProjectSidebar({
     } catch (error) {
       // The host's rejection names the concrete policy failure, so it is shown
       // verbatim instead of a generic sentence the operator cannot act on.
-      setError(projectErrorText(error));
+      setError(failureOr(error, "Could not create the project."));
     }
     setBusy(false);
   };

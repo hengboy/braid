@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeError, failureOf } from "@/lib/errors";
+import { describeError, failureOf, failureOr } from "@/lib/errors";
 
 describe("describeError", () => {
   it("prefers an Error message", () => {
@@ -35,5 +35,17 @@ describe("failureOf", () => {
     expect(failureOf({ status: "failed" })).toBe(
       "The host rejected the command.",
     );
+  });
+});
+
+describe("failureOr", () => {
+  it("prefers an Error message, then a non-empty string", () => {
+    expect(failureOr(new Error("denied"), "fallback")).toBe("denied");
+    expect(failureOr("plain text", "fallback")).toBe("plain text");
+  });
+
+  it("uses the caller's copy for anything else", () => {
+    expect(failureOr({ message: "payload" }, "fallback")).toBe("fallback");
+    expect(failureOr(new Error(""), "fallback")).toBe("fallback");
   });
 });

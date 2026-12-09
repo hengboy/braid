@@ -20,6 +20,20 @@ export function describeError(error: unknown, fallback?: string): string {
 }
 
 /**
+ * The human-readable failure for a surface that shows fixed copy.
+ *
+ * `describeError` also reads a `{ message }` payload; this variant keeps the
+ * original ordering for surfaces whose rejection is an `Error`, a bare string
+ * or something else that must fall back to the caller's wording.
+ */
+export function failureOr(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.length > 0) {
+    return error.message;
+  }
+  return typeof error === "string" && error.length > 0 ? error : fallback;
+}
+
+/**
  * The structured failure a command result carries, if any.
  *
  * A result is a failure when it reports `ok: false` or `status: "failed"`, or

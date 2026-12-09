@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { failureOr } from "@/lib/errors";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
 
 export type HostSettingsDialogProps = {
@@ -53,15 +54,6 @@ export type HostSettingsDialogProps = {
 };
 
 /** Human-readable text for a failed device or diagnostics request. */
-function describeError(error: unknown): string {
-  if (error instanceof Error && error.message.length > 0) {
-    return error.message;
-  }
-  return typeof error === "string" && error.length > 0
-    ? error
-    : "The request failed.";
-}
-
 /** Grace period before a finished download releases its object URL. */
 const DOWNLOAD_URL_RELEASE_MS = 250;
 
@@ -156,7 +148,7 @@ export function HostSettingsDialog({
       }
     } catch (error) {
       if (sequence.current === current) {
-        setLoadError(describeError(error));
+        setLoadError(failureOr(error, "The request failed."));
       }
     } finally {
       if (sequence.current === current) {
@@ -207,7 +199,7 @@ export function HostSettingsDialog({
     try {
       await onRevoke?.(tokenId);
     } catch (error) {
-      setRevokeError(describeError(error));
+      setRevokeError(failureOr(error, "The request failed."));
       setRevokingId(null);
       return;
     }
@@ -230,7 +222,7 @@ export function HostSettingsDialog({
       const { blob, filename } = await download();
       saveDownload(blob, filename);
     } catch (error) {
-      setExportError(describeError(error));
+      setExportError(failureOr(error, "The request failed."));
     } finally {
       setExporting(false);
     }
@@ -257,7 +249,7 @@ export function HostSettingsDialog({
     } catch (error) {
       setProjectErrors((current) => ({
         ...current,
-        [projectId]: describeError(error),
+        [projectId]: failureOr(error, "The request failed."),
       }));
     } finally {
       setUpdatingProjects((current) => {

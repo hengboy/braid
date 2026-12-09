@@ -3,6 +3,7 @@ import { type KeyboardEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { failureOr } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 import {
   RemoteDirectoryBrowser,
@@ -94,15 +95,6 @@ function isValidProjectName(value: string): boolean {
 }
 
 /** Human-readable text for a rejected project request. */
-function dialogErrorText(error: unknown): string {
-  if (error instanceof Error && error.message.length > 0) {
-    return error.message;
-  }
-  return typeof error === "string" && error.length > 0
-    ? error
-    : "Could not create the project.";
-}
-
 /** Option element id for the sources combobox active descendant. */
 function sourceOptionId(option: SourceOption): string {
   return `add-project-source-${option.id}`;
@@ -202,7 +194,7 @@ export function NewProjectDialog({
         setParent(selected);
       }
     } catch (cause) {
-      setError(dialogErrorText(cause));
+      setError(failureOr(cause, "Could not create the project."));
     } finally {
       setBusy(false);
     }
@@ -233,7 +225,7 @@ export function NewProjectDialog({
       setName("");
       onOpenChange(false);
     } catch (cause) {
-      setError(dialogErrorText(cause));
+      setError(failureOr(cause, "Could not create the project."));
     } finally {
       setBusy(false);
     }
@@ -268,7 +260,7 @@ export function NewProjectDialog({
       setName("");
       onOpenChange(false);
     } catch (cause) {
-      setError(dialogErrorText(cause));
+      setError(failureOr(cause, "Could not create the project."));
     } finally {
       setBusy(false);
     }
@@ -294,7 +286,7 @@ export function NewProjectDialog({
       await onCreate({ name: existingName, root_path: rootPath });
       onOpenChange(false);
     } catch (cause) {
-      setError(dialogErrorText(cause));
+      setError(failureOr(cause, "Could not create the project."));
     } finally {
       setBusy(false);
     }
