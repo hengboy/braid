@@ -3,7 +3,7 @@ import { useRef, useState } from "react";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { asRecord } from "@/lib/record";
+import { describeError, failureOf } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 
 export type QueueBarProps = {
@@ -19,32 +19,6 @@ export type QueueBarProps = {
 };
 
 type Draft = { text: string; attachments: AttachmentInfo[] };
-
-function messageOf(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-  const message = asRecord(error)?.message;
-  return typeof message === "string" && message.length > 0
-    ? message
-    : String(error);
-}
-
-/** Reads the structured failure a command result carries, if any. */
-function failureOf(value: unknown): string | null {
-  const record = asRecord(value);
-  if (!record) {
-    return null;
-  }
-  const nested = asRecord(record.error);
-  const message = typeof nested?.message === "string" ? nested.message : null;
-  const code = typeof nested?.code === "string" ? nested.code : null;
-  const rejected = record.ok === false || record.status === "failed";
-  if (!message && !code && !rejected) {
-    return null;
-  }
-  return message ?? code ?? "The host rejected the command.";
-}
 
 function placeholderAttachment(id: string): AttachmentInfo {
   return {
@@ -148,7 +122,7 @@ export function QueueBar({
       }
       stopEditing();
     } catch (error: unknown) {
-      setSaveError(messageOf(error));
+      setSaveError(describeError(error));
     } finally {
       setSaving(false);
     }

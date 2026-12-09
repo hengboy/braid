@@ -5,6 +5,7 @@ import type {
   UpdateJob,
 } from "@braid/protocol-ts";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { describeError } from "@/lib/errors";
 import { asRecord } from "@/lib/record";
 import type { AppUpdateInfo, DesktopEnvironment } from "@/platform";
 import { getPlatform, platformMode } from "@/platform";
@@ -73,17 +74,6 @@ function unwrapResult(value: unknown): unknown {
     return record.data;
   }
   return value;
-}
-
-function describeError(error: unknown): string {
-  if (error instanceof Error && error.message.length > 0) {
-    return error.message;
-  }
-  const record = asRecord(error);
-  const message = record?.message;
-  return typeof message === "string" && message.length > 0
-    ? message
-    : "The request failed.";
 }
 
 function availability(value: unknown): UpdateAvailability {
@@ -304,7 +294,7 @@ export function useUpdateCenter(
         return;
       }
       setChecks(null);
-      setCheckError(describeError(error));
+      setCheckError(describeError(error, "The request failed."));
     } finally {
       if (seq === sequence.current) {
         setChecking(false);
@@ -357,7 +347,7 @@ export function useUpdateCenter(
           }
         } catch (error) {
           if (active) {
-            setEnvironmentError(describeError(error));
+            setEnvironmentError(describeError(error, "The request failed."));
           }
         }
         try {
@@ -367,13 +357,13 @@ export function useUpdateCenter(
           }
         } catch (error) {
           if (active) {
-            setAppUpdateError(describeError(error));
+            setAppUpdateError(describeError(error, "The request failed."));
           }
         }
       })
       .catch((error: unknown) => {
         if (active) {
-          setAppUpdateError(describeError(error));
+          setAppUpdateError(describeError(error, "The request failed."));
         }
       });
     return () => {
@@ -453,7 +443,7 @@ export function useUpdateCenter(
           error: job?.status === "failed" ? job.output_tail : null,
         };
       } catch (error) {
-        const message = describeError(error);
+        const message = describeError(error, "The request failed.");
         if (seq === sequence.current) {
           setProviderError(message);
           setRunningProviderId(null);
@@ -489,7 +479,7 @@ export function useUpdateCenter(
       setAppInstalled(true);
       return true;
     } catch (error) {
-      setAppUpdateError(describeError(error));
+      setAppUpdateError(describeError(error, "The request failed."));
       return false;
     } finally {
       setAppInstalling(false);
@@ -501,7 +491,7 @@ export function useUpdateCenter(
       const platform = await getPlatform();
       await platform.relaunchApp?.();
     } catch (error) {
-      setAppUpdateError(describeError(error));
+      setAppUpdateError(describeError(error, "The request failed."));
     }
   }, []);
 

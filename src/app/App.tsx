@@ -106,6 +106,7 @@ import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
+import { describeError } from "../lib/errors";
 import { asRecord } from "../lib/record";
 import type {
   DesktopEnvironment,
@@ -430,18 +431,6 @@ function isProviderSummary(value: unknown): value is ProviderSummary {
 /** Whether a refresh answer carries provider summaries a descriptor can hold. */
 function isProviderSummaryList(value: unknown): value is ProviderSummary[] {
   return Array.isArray(value) && value.every(isProviderSummary);
-}
-
-/** Human-readable text for a rejected RPC command. */
-function describeError(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-  const record = asRecord(error);
-  const message = record?.message;
-  return typeof message === "string" && message.length > 0
-    ? message
-    : String(error);
 }
 
 /** `runCommand` returns this marker when the host rejected the command. */
