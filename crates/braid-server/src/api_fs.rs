@@ -10,9 +10,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use braid_core::fs_sandbox::{FsSandbox, FsSandboxError};
-use braid_protocol::error::ErrorCode;
+use braid_core::fs_sandbox::FsSandbox;
 use braid_protocol::http::FsListResponse;
 
 use crate::router::ApiError;
@@ -28,23 +26,6 @@ pub(crate) async fn list(
 ) -> Result<Json<FsListResponse>, ApiError> {
     let sandbox = FsSandbox::new(state.allowed_project_roots.clone());
     let requested = query.get(PATH_PARAM).map(String::as_str);
-    let listing = sandbox.list(requested).map_err(sandbox_error)?;
+    let listing = sandbox.list(requested)?;
     Ok(Json(listing))
-}
-
-/// Map a sandbox refusal onto the canonical HTTP failures.
-fn sandbox_error(error: FsSandboxError) -> ApiError {
-    match error {
-        FsSandboxError::Forbidden => ApiError::new(
-            StatusCode::FORBIDDEN,
-            ErrorCode::Forbidden,
-            error.to_string(),
-        ),
-        FsSandboxError::NotFound => ApiError::not_found(error.to_string()),
-        FsSandboxError::Io(_) => ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Internal,
-            error.to_string(),
-        ),
-    }
 }

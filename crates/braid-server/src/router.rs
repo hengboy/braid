@@ -10,6 +10,7 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post};
 use braid_core::error::CoreError;
+use braid_core::fs_sandbox::FsSandboxError;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::HostKind;
 use braid_protocol::http::ErrorBody;
@@ -112,6 +113,24 @@ impl From<CoreError> for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorCode::Internal,
                 other.to_string(),
+            ),
+        }
+    }
+}
+
+impl From<FsSandboxError> for ApiError {
+    fn from(error: FsSandboxError) -> Self {
+        match error {
+            FsSandboxError::Forbidden => Self::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::Forbidden,
+                error.to_string(),
+            ),
+            FsSandboxError::NotFound => Self::not_found(error.to_string()),
+            FsSandboxError::Io(_) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                error.to_string(),
             ),
         }
     }

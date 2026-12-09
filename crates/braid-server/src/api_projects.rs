@@ -12,7 +12,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use braid_core::fs_sandbox::{
-    CreatableTargetError, FsSandbox, FsSandboxError, validate_project_branch, validate_project_name,
+    CreatableTargetError, FsSandbox, validate_project_branch, validate_project_name,
 };
 use braid_git::GitError;
 use braid_protocol::domain::Project;
@@ -269,9 +269,7 @@ fn creatable_target_error(error: CreatableTargetError) -> ApiError {
 /// Validate a project root against the directory-listing sandbox and the host data directory.
 fn resolve_project_root(state: &ServerState, requested: &str) -> Result<PathBuf, ApiError> {
     let sandbox = FsSandbox::new(state.allowed_project_roots.clone());
-    let canonical = sandbox
-        .resolve_directory(requested)
-        .map_err(sandbox_error)?;
+    let canonical = sandbox.resolve_directory(requested)?;
     if let Ok(data_dir) = std::fs::canonicalize(&state.data_dir)
         && canonical.starts_with(&data_dir)
     {
@@ -282,23 +280,6 @@ fn resolve_project_root(state: &ServerState, requested: &str) -> Result<PathBuf,
         ));
     }
     Ok(canonical)
-}
-
-/// Map a sandbox refusal onto the status and code the directory listing uses.
-fn sandbox_error(error: FsSandboxError) -> ApiError {
-    match error {
-        FsSandboxError::Forbidden => ApiError::new(
-            StatusCode::FORBIDDEN,
-            ErrorCode::Forbidden,
-            error.to_string(),
-        ),
-        FsSandboxError::NotFound => ApiError::not_found(error.to_string()),
-        FsSandboxError::Io(_) => ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Internal,
-            error.to_string(),
-        ),
-    }
 }
 
 /// Update one project's durable settings.
