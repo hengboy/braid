@@ -135,7 +135,7 @@ export function TerminalPane({
     let cancelled = false;
 
     const openSession = () => {
-      const create = client.http.createPtySession?.bind(client.http);
+      const create = client.http.createPtySession;
       if (!create) {
         setState({
           status: "error",
@@ -179,7 +179,7 @@ export function TerminalPane({
       };
     }
 
-    const list = client.http.listPtySessions?.bind(client.http);
+    const list = client.http.listPtySessions;
     if (!list) {
       openSession();
       return () => {
@@ -356,7 +356,7 @@ export function TerminalPane({
       return;
     }
     onClearSession?.();
-    const create = client.http.createPtySession?.bind(client.http);
+    const create = client.http.createPtySession;
     if (!create) {
       setState({
         status: "error",
@@ -395,7 +395,7 @@ export function TerminalPane({
     setSelection({ scope: workspace.workspace_id, id: null });
     setState({ status: "closed" });
     onClearSession?.();
-    const close = client.http.closePtySession?.bind(client.http);
+    const close = client.http.closePtySession;
     if (!close) {
       return;
     }

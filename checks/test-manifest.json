@@ -12,7 +12,7 @@
     "max_pending": 0
   },
   "vitest_client_runtime": {
-    "min_total": 114,
+    "min_total": 115,
     "max_pending": 0
   },
   "check_unit_test_files": [

@@ -3,6 +3,7 @@ import type {
   PtyClientMessage,
   PtyServerMessage,
 } from "@braid/protocol-ts";
+import { bindInstanceMethods } from "./bind-methods";
 
 /** Negotiated subprotocol of the host WebSocket surface. */
 const SUBPROTOCOL = "braid.v1";
@@ -160,6 +161,7 @@ export class PtyClient {
     socket.onerror = () => {
       this.status = "error";
     };
+    bindInstanceMethods(this);
   }
 
   /** Current lifecycle status, for callers that poll instead of watching. */

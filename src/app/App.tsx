@@ -1958,7 +1958,7 @@ export function App({ client, manager }: AppProps) {
     if (!load) {
       throw new Error("New project creation is not supported on this host.");
     }
-    const defaults = await load.call(client.http);
+    const defaults = await load();
     return { default_projects_dir: defaults.default_projects_dir ?? null };
   };
 
@@ -1968,7 +1968,7 @@ export function App({ client, manager }: AppProps) {
     if (!init) {
       throw new Error("New project creation is not supported on this host.");
     }
-    const created = await init.call(client.http, request);
+    const created = await init(request);
     await adoptProject(created);
   };
 
@@ -1976,7 +1976,7 @@ export function App({ client, manager }: AppProps) {
     projectId: string,
     enabled: boolean,
   ): Promise<void> => {
-    const update = client.http.updateProject?.bind(client.http);
+    const update = client.http.updateProject;
     if (!update) {
       throw new Error("project updates are unavailable");
     }
@@ -2315,7 +2315,7 @@ export function App({ client, manager }: AppProps) {
 
   /** Enqueues a host-side PR re-read, then refetches the cached stack. */
   const refreshPullRequests = (threadId: string) => {
-    const sync = client.http.syncThreadPullRequests?.bind(client.http);
+    const sync = client.http.syncThreadPullRequests;
     if (!sync) {
       return;
     }
@@ -2367,7 +2367,7 @@ export function App({ client, manager }: AppProps) {
     workspaceId: string,
     threadId: string,
   ): Promise<CommitMessageResponse | null> => {
-    const generate = client.http.generateCommitMessage?.bind(client.http);
+    const generate = client.http.generateCommitMessage;
     if (!generate) {
       return Promise.resolve(null);
     }
@@ -2419,7 +2419,7 @@ export function App({ client, manager }: AppProps) {
 
   /** Closes the running setup action's PTY on the host. */
   const closeTerminalSession = (sessionId: string) => {
-    const close = client.http.closePtySession?.bind(client.http);
+    const close = client.http.closePtySession;
     if (!close) {
       return;
     }
@@ -2854,7 +2854,7 @@ export function App({ client, manager }: AppProps) {
   // deltas that re-render the workbench.
   const remoteFs = useMemo(() => {
     const listFs = client.http.listFs;
-    return listFs ? { listFs: listFs.bind(client.http) } : undefined;
+    return listFs ? { listFs } : undefined;
   }, [client.http]);
 
   // Device settings callbacks follow the selected host's HTTP client; keeping

@@ -714,6 +714,55 @@ describe("client runtime", () => {
     expect(error).toMatchObject({ code: "unauthenticated" });
   });
 
+  it("client_methods_stay_bound_when_a_caller_detaches_one", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const http = new HttpClient({
+      baseUrl: "https://host.example",
+      fetchImpl: (async (url: string, init: Record<string, unknown>) => {
+        calls.push({ url, init });
+        return jsonResponse(200, { projects: [project("p1")] });
+      }) as typeof fetch,
+    });
+
+    // A component that stores a client method in a local, or hands it to React
+    // as a callback, must not lose `this`. Production builds a real HttpClient
+    // while the workbench tests use plain `vi.fn` objects, so only the client
+    // itself can guard this boundary.
+    const detachedListProjects = http.listProjects;
+    await expect(detachedListProjects()).resolves.toEqual([project("p1")]);
+    expect(calls[0]?.url).toBe("https://host.example/api/projects");
+
+    for (const client of [
+      { label: "HttpClient", instance: http },
+      {
+        label: "RpcClient",
+        instance: new RpcClient({
+          hostId: "h",
+          url: "ws://host.example/ws/rpc",
+        }),
+      },
+      {
+        label: "PtyClient",
+        instance: new PtyClient({
+          baseUrl: "http://host.example",
+          sessionId: "session-1",
+        }),
+      },
+    ]) {
+      for (const name of Object.getOwnPropertyNames(
+        Object.getPrototypeOf(client.instance),
+      )) {
+        if (name === "constructor") continue;
+        const method = (client.instance as Record<string, unknown>)[name];
+        if (typeof method !== "function") continue;
+        expect(
+          method.name,
+          `${client.label}.${name} must be bound in the constructor`,
+        ).toMatch(/^bound /);
+      }
+    }
+  });
+
   it("query_keys_always_start_with_host_id", () => {
     const cases: Array<{ host: string; domain: string; value: unknown }> = [
       { host: "hostA", domain: "project", value: projectKeys.list("hostA") },
