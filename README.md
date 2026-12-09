@@ -673,16 +673,18 @@ allowed owners; `checks/suppressions.json` budgets every lint suppression, ignor
 `biome.json` exclusion with expiration dates; `checks/test-manifest.json` pins minimum test, fixture
 and incident counts plus ignored/pending ceilings; rule blind spots surface as warnings and fail when
 exceeding `max_blind_spots`. `scripts/check-registry.js` validates these manifests, `package.json`
-gate scripts, the `.githooks/pre-commit` hook, the single
-`.github/workflows/ci.yml` gate step with its pre-gate runner disk cleanup, and the independent
+gate scripts, the `.githooks/pre-commit` and `.githooks/commit-msg` hooks, the single
+`.github/workflows/ci.yml` gate step with its full-history checkout and pre-gate runner disk cleanup, and the independent
 `.github/workflows/verify-canary.yml` (which executes core checks directly without `scripts/verify.js`),
 while `.github/CODEOWNERS` protects gate, rule, hook, workflow and toolchain files. `scripts/check-suite.js`
 proves the checks themselves against declarative fixtures under `checks/fixtures/` and escaped defects
 under `checks/incidents/`. Diff-aware checks receive the changed set from `HEAD` (or `--diff-base <ref>`)
 through `BRAID_VERIFY_CHANGED_FILES`, untracked files included, while a whole-repository run passes no
 set at all. `rust-toolchain.toml` pins Rust 1.94 with `clippy` and `rustfmt` so local and CI verdicts
-match. Hooks are opt-in: `pre-commit` runs the fast tier; a push runs no local full gate, and
-CI remains authoritative. Before the gate, `ci.yml` frees the runner image's unused
+match. Hooks are opt-in: `pre-commit` runs the fast tier, `commit-msg` rejects a non-Chinese
+subject, and the fast `commit-message` check validates the CI push or pull-request range; a push
+runs no local full gate, and CI remains authoritative. The fast `notes-pairing` check rejects an
+incomplete note triplet or a stale bilingual-pair hash. Before the gate, `ci.yml` frees the runner image's unused
 preinstalled SDKs and prints `df -h /`, so the Rust suite keeps disk headroom on `ubuntu-latest`. `checks/test-manifest.json`
 pins the minimum Rust, desktop, root Vitest and client-runtime totals with ignored and pending
 ceilings, so a new suite raises the floor in the same change. The separate

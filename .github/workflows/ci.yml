@@ -14,7 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      # Full history lets the commit-message check validate the PR or push range.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # The runner image's preinstalled SDKs otherwise exhaust the disk during `test-rust`.
       # Remove them right after checkout, before pnpm, the Rust cache restore and compilation.

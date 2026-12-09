@@ -5,6 +5,8 @@
     "changed.test.js",
     "registry.test.js",
     "docs.test.js",
+    "commit-messages.test.js",
+    "notes.test.js",
     "suite.test.js",
     "suppressions.test.js",
     "inventory.test.js"
@@ -57,6 +59,18 @@
       "kind": "command",
       "tier": "fast",
       "command": ["node", "scripts/check-docs.js"]
+    },
+    {
+      "id": "commit-message",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-commit-messages.js"]
+    },
+    {
+      "id": "notes-pairing",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-notes.js"]
     },
     {
       "id": "tauri-command-registry",

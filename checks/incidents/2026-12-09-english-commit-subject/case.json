@@ -1,0 +1,12 @@
+{
+  "name": "an agent committed with an all-English subject despite the Chinese-subject rule",
+  "check": "commit-message",
+  "files": {},
+  "argv": [
+    "node",
+    "{{root}}/scripts/check-commit-messages.js",
+    "--subject",
+    "feat(server): add sandboxed local project creation and bounded file search"
+  ],
+  "expect": { "exit": 1 }
+}

@@ -63,9 +63,10 @@ fails the check and prints the blind-spot diagnostics alongside any findings.
 ## Tiers
 
 - `fast` — formatting, lint, types, registry/suite/unit-test self-checks,
-  documentation surface check, native IPC contract rule, suppression budget
-  governance and static test inventory checks. It stays cheap enough for a
-  pre-commit hook and the inner loop.
+  documentation surface check, commit-subject language, note-pair consistency,
+  native IPC contract rule, suppression budget governance and static test
+  inventory checks. It stays cheap enough for a pre-commit hook and the inner
+  loop.
 - `full` — fast tier plus Rust and frontend tests, Clippy, the production
   build, protocol drift, strict architecture boundaries and live test inventory
   counts.
@@ -159,7 +160,7 @@ valid `freeze_owner`, and an expired freeze fails the metadata gate.
 `node scripts/check-registry.js [--today YYYY-MM-DD]` validates
 `checks/registry.json`, `checks/required.json`, the fixture directories under
 `checks/fixtures/`, the unit test files under `checks/tests/`, `package.json`,
-`.githooks/pre-commit`, `.github/workflows/ci.yml` and
+`.githooks/pre-commit`, `.githooks/commit-msg`, `.github/workflows/ci.yml` and
 `.github/workflows/verify-canary.yml` without running any check. `--today`
 supplies the UTC comparison date and defaults to the current UTC date.
 
@@ -188,9 +189,12 @@ supplies the UTC comparison date and defaults to the current UTC date.
 - `package.json` scripts drifting from the canonical `verify`, `verify:fast`,
   `verify:diff` and `hooks:install` definitions;
 - `.githooks/pre-commit` missing an active (non-comment) `pnpm verify:fast`
-  invocation or lacking executable permissions;
+  invocation or lacking executable permissions, and `.githooks/commit-msg`
+  missing an active `scripts/check-commit-messages.js` invocation or lacking
+  executable permissions;
 - `.github/workflows/ci.yml` missing `push`, `pull_request` or `merge_group`
-  triggers, missing `clippy`/`rustfmt` in `dtolnay/rust-toolchain`, referencing
+  triggers, using `actions/checkout` without `fetch-depth: 0`, missing
+  `clippy`/`rustfmt` in `dtolnay/rust-toolchain`, referencing
   local composite actions or local reusable workflows, containing anything other
   than one `run: pnpm verify` step, setting `continue-on-error`, `if`, `shell`
   or `working-directory` on the gate job or step, running any other direct
@@ -309,6 +313,46 @@ Its fixture is `checks/fixtures/tauri-command-registry/cases.json` and the
 recorded escaped defect is
 `checks/incidents/2026-11-26-native-ipc-registration/case.json`.
 
+## Commit-message rule
+
+`commit-message` (`scripts/check-commit-messages.js`) enforces the Chinese
+commit-subject rule. `subjectOf` ignores blank lines, `#` comments and the
+scissors section of `COMMIT_EDITMSG`; `evaluateSubjects` reports
+`non-chinese-subject` when the first real subject line has no Chinese
+character. The Conventional Commits prefix stays English, so only the presence
+of Chinese text is required.
+
+The check runs in two places. `.githooks/commit-msg` calls
+`--file "$1"` for the message Git is about to create, including a local merge
+commit. The registered fast check calls no argument and validates the current
+CI range: `pull_request` and `merge_group` use the event base and head SHAs,
+`push` uses `before..after`, and a local run validates `HEAD^!`. Merge commits
+(and therefore host-generated merge subjects) are skipped in range mode
+because they have more than one parent. `ci.yml` checks out with
+`fetch-depth: 0` so the range objects exist; `check-registry.js` enforces that
+checkout setting. A shallow range prints a visible skipped line instead of a
+false pass. The hook is opt-in and `--no-verify` bypasses it.
+
+Its fixture is `checks/fixtures/commit-message/cases.json` and the recorded
+escaped defect is
+`checks/incidents/2026-12-09-english-commit-subject/case.json`.
+
+## Agent-note pairing rule
+
+`notes-pairing` (`scripts/check-notes.js`) audits every note under
+`.ai-workflow/notes/{lifecycle}/{class}/`. Each English `*.md` body needs its
+`*.zh.md` sibling and `*.i18n.yaml` consistency record; each record must name
+exactly those two bodies and store their SHA-1 git blob hashes. Editing either
+body without re-recording the pair leaves the hash stale and fails
+`out-of-sync-note-pair`. The check also reports `missing-note-translation`,
+`missing-consistency-record`, `invalid-consistency-record` and
+`orphan-note-side`. It does not prove both languages say the same thing;
+`ai-workflow notes validate` and review own that judgment.
+
+Its fixture is `checks/fixtures/notes-pairing/cases.json` and the recorded
+escaped defect is
+`checks/incidents/2026-12-09-stale-note-pair-hashes/case.json`.
+
 ## Suppression governance rule
 
 `suppressions` (`checks/rules/suppressions.js`) audits lint suppressions,
@@ -387,6 +431,7 @@ supplied text, so the unit tests never depend on the real files.
   workflows/verify-canary.yml independent canary bypassing scripts/verify.js
 .githooks/
   pre-commit                 opt-in hook invoking pnpm verify:fast
+  commit-msg                 opt-in hook invoking check-commit-messages.js --file
 checks/
   registry.json              registered checks and their metadata
   required.json              locked required check identities, owners and unit tests
@@ -403,6 +448,8 @@ scripts/
   check-registry.js          registry, required-manifest, hook and workflow validator
   check-suite.js             fixture and incident self-test suite
   check-docs.js              documentation surface check
+  check-commit-messages.js   commit-subject language validator and CI range check
+  check-notes.js             agent-note triplet and bilingual-pair hash guard
   check-test-inventory.js    static and live test inventory baseline guard
   verify-arch-boundaries.sh  layering and dependency boundary check
   verify-protocol-ts.sh      protocol regeneration and drift check
@@ -445,15 +492,18 @@ itself.
 pnpm hooks:install    # git config core.hooksPath .githooks
 ```
 
-`.githooks/pre-commit` runs `pnpm verify:fast` from the repository root.
-Installation is explicit and opt-in; the hook is not installed automatically,
-and a push runs no local full gate. CI remains authoritative.
+`.githooks/pre-commit` runs `pnpm verify:fast` and `.githooks/commit-msg`
+validates the new subject through `node scripts/check-commit-messages.js --file
+"$1"`. Installation is explicit and opt-in; the hooks are not installed
+automatically, `--no-verify` bypasses them, and a push runs no local full gate.
+CI remains authoritative, including the commit-message range check.
 
 ## CI, canary and ownership
 
-- `.github/workflows/ci.yml` runs exactly one gate step, `pnpm verify`, after
-  checkout, a disk-free step that removes the runner image's unused
-  preinstalled SDKs and prints `df -h /`, pnpm and Node setup,
+- `.github/workflows/ci.yml` checks out with `fetch-depth: 0` so the
+  commit-message range check can resolve its base, then runs exactly one gate
+  step, `pnpm verify`, after a disk-free step that removes the runner image's
+  unused preinstalled SDKs and prints `df -h /`, pnpm and Node setup,
   `pnpm install --frozen-lockfile`, the desktop
   system libraries, the Rust toolchain setup and the Rust cache. It triggers on
   push, pull request and merge queue, uses a concurrency group and a job

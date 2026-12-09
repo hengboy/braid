@@ -74,6 +74,8 @@ const CANARY_FORBIDDEN_COMMANDS = [
 
 const HOOK_VERIFY_FAST =
   /(?:^|&&|\|\||;)\s*(?:exec\s+)?pnpm\s+verify:fast(?:\s|$)/;
+const COMMIT_MSG_HOOK_NEEDLE = /scripts\/check-commit-messages\.js/;
+const CHECKOUT_FULL_HISTORY = /^actions\/checkout@/i;
 
 const RUNNER_SDK_PATHS = [
   "/usr/local/lib/android",
@@ -674,6 +676,18 @@ function validateCiWorkflow(ciText, add) {
 
       if (
         typeof uses === "string" &&
+        CHECKOUT_FULL_HISTORY.test(uses.trim()) &&
+        step.withProps.get("fetch-depth") !== "0"
+      ) {
+        add(
+          "registry",
+          "ci",
+          'actions/checkout must set "fetch-depth: 0" so the commit-message check can read the full CI range',
+        );
+      }
+
+      if (
+        typeof uses === "string" &&
         /^dtolnay\/rust-toolchain(?:@|$)/i.test(uses.trim())
       ) {
         const componentsRaw = step.withProps.get("components") ?? "";
@@ -959,6 +973,30 @@ function validatePreCommitHook(hookText, hookExecutable, add) {
   }
 }
 
+function validateCommitMsgHook(hookText, hookExecutable, add) {
+  if (hookText !== null && hookText !== undefined) {
+    if (typeof hookText !== "string" || hookText.trim().length === 0) {
+      add(
+        "registry",
+        "hook",
+        ".githooks/commit-msg must exist and be non-empty",
+      );
+    } else if (!COMMIT_MSG_HOOK_NEEDLE.test(stripShellComments(hookText))) {
+      add(
+        "registry",
+        "hook",
+        '.githooks/commit-msg must invoke "scripts/check-commit-messages.js" in a non-comment line',
+      );
+    }
+  }
+
+  if (hookExecutable !== null && hookExecutable !== undefined) {
+    if (hookExecutable !== true) {
+      add("registry", "hook", ".githooks/commit-msg must be executable");
+    }
+  }
+}
+
 function resolveAllowedOwners(required, add) {
   if (required === null || required === undefined) {
     return new Set(DEFAULT_ALLOWED_OWNERS);
@@ -1135,6 +1173,8 @@ function validateUnitTestFiles(unitTestFiles, required, add) {
  *   packageJson?: unknown,
  *   hookText?: string | null,
  *   hookExecutable?: boolean | null,
+ *   commitMsgHookText?: string | null,
+ *   commitMsgHookExecutable?: boolean | null,
  *   canaryCiText?: string | null,
  *   unitTestFiles?: string[] | null,
  * }} input
@@ -1149,6 +1189,8 @@ export function validateRegistry({
   packageJson = null,
   hookText = null,
   hookExecutable = null,
+  commitMsgHookText = null,
+  commitMsgHookExecutable = null,
   canaryCiText = null,
   unitTestFiles = null,
 } = {}) {
@@ -1373,6 +1415,13 @@ export function validateRegistry({
     validatePreCommitHook(hookText, hookExecutable, add);
   }
 
+  if (
+    (commitMsgHookText !== null && commitMsgHookText !== undefined) ||
+    (commitMsgHookExecutable !== null && commitMsgHookExecutable !== undefined)
+  ) {
+    validateCommitMsgHook(commitMsgHookText, commitMsgHookExecutable, add);
+  }
+
   if (ciText !== null && ciText !== undefined) {
     validateCiWorkflow(ciText, add);
   }
@@ -1493,6 +1542,14 @@ function main() {
   if (!hookFile.ok) return 1;
   const hookExecutable = isFileExecutable(hookPath);
 
+  const commitMsgHookPath = path.join(root, ".githooks", "commit-msg");
+  const commitMsgHookFile = readRequiredText(
+    commitMsgHookPath,
+    ".githooks/commit-msg",
+  );
+  if (!commitMsgHookFile.ok) return 1;
+  const commitMsgHookExecutable = isFileExecutable(commitMsgHookPath);
+
   const ciFile = readRequiredText(
     path.join(root, ".github", "workflows", "ci.yml"),
     ".github/workflows/ci.yml",
@@ -1516,6 +1573,8 @@ function main() {
     packageJson: packageFile.value,
     hookText: hookFile.value,
     hookExecutable,
+    commitMsgHookText: commitMsgHookFile.value,
+    commitMsgHookExecutable,
     canaryCiText: canaryFile.value,
     unitTestFiles,
   });

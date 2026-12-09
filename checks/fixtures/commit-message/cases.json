@@ -1,0 +1,39 @@
+{
+  "cases": [
+    {
+      "name": "an all-English subject is rejected",
+      "files": {},
+      "argv": [
+        "node",
+        "{{root}}/scripts/check-commit-messages.js",
+        "--subject",
+        "feat(server): add sandboxed project creation"
+      ],
+      "expect": { "exit": 1 }
+    },
+    {
+      "name": "a Chinese subject with an English conventional prefix passes",
+      "files": {},
+      "argv": [
+        "node",
+        "{{root}}/scripts/check-commit-messages.js",
+        "--subject",
+        "feat(server): 新增受限的项目创建"
+      ],
+      "expect": { "exit": 0 }
+    },
+    {
+      "name": "a comment-only commit message file has no subject to check",
+      "files": {
+        "COMMIT_EDITMSG": "# Please enter the commit message for your changes.\n"
+      },
+      "argv": [
+        "node",
+        "{{root}}/scripts/check-commit-messages.js",
+        "--file",
+        "{{case}}/COMMIT_EDITMSG"
+      ],
+      "expect": { "exit": 0 }
+    }
+  ]
+}

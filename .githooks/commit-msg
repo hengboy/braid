@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Reject a commit subject that is not written in Chinese. Install with `pnpm hooks:install`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+node scripts/check-commit-messages.js --file "$1"

@@ -1,0 +1,32 @@
+{
+  "cases": [
+    {
+      "name": "a complete triplet with matching git blob hashes passes",
+      "files": {
+        ".ai-workflow/notes/implemented/architecture/example.md": "# Agent Note: Example\n\nStatus: implemented\n\nEnglish | [中文](example.zh.md)\n\n## Problem\n\np\n",
+        ".ai-workflow/notes/implemented/architecture/example.zh.md": "# Agent Note: 示例\n\nStatus: implemented\n\n[English](example.md) | 中文\n\n## Problem\n\n问\n",
+        ".ai-workflow/notes/implemented/architecture/example.i18n.yaml": "# consistency record\nexample.md: 6a24b80682c040267c0f64ed248c9ed5a081f03f\nexample.zh.md: d0e21fefb061a389dd094ef7d933ec6173e13b91\n"
+      },
+      "argv": ["node", "{{root}}/scripts/check-notes.js", "--root", "{{case}}"],
+      "expect": { "exit": 0 }
+    },
+    {
+      "name": "an edited body whose recorded hash is stale fails",
+      "files": {
+        ".ai-workflow/notes/implemented/architecture/example.md": "# Agent Note: Example\n\nStatus: implemented\n\nEnglish | [中文](example.zh.md)\n\n## Problem\n\nedited\n",
+        ".ai-workflow/notes/implemented/architecture/example.zh.md": "# Agent Note: 示例\n\nStatus: implemented\n\n[English](example.md) | 中文\n\n## Problem\n\n问\n",
+        ".ai-workflow/notes/implemented/architecture/example.i18n.yaml": "# consistency record\nexample.md: 6a24b80682c040267c0f64ed248c9ed5a081f03f\nexample.zh.md: d0e21fefb061a389dd094ef7d933ec6173e13b91\n"
+      },
+      "argv": ["node", "{{root}}/scripts/check-notes.js", "--root", "{{case}}"],
+      "expect": { "exit": 1 }
+    },
+    {
+      "name": "a note without a Chinese body or record fails",
+      "files": {
+        ".ai-workflow/notes/implemented/architecture/example.md": "# Agent Note: Example\n\nStatus: implemented\n\nEnglish | [中文](example.zh.md)\n\n## Problem\n\np\n"
+      },
+      "argv": ["node", "{{root}}/scripts/check-notes.js", "--root", "{{case}}"],
+      "expect": { "exit": 1 }
+    }
+  ]
+}

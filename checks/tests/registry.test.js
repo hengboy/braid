@@ -146,6 +146,14 @@ const GOOD_HOOK = [
   "",
 ].join("\n");
 
+const GOOD_COMMIT_MSG_HOOK = [
+  "#!/usr/bin/env bash",
+  "set -euo pipefail",
+  'cd "$(dirname "$0")/.."',
+  'node scripts/check-commit-messages.js --file "$1"',
+  "",
+].join("\n");
+
 const DISK_FREE_STEP = [
   "      - name: Free disk space",
   "        run: |",
@@ -164,6 +172,8 @@ const GOOD_CI = [
   "    runs-on: ubuntu-latest",
   "    steps:",
   "      - uses: actions/checkout@v4",
+  "        with:",
+  "          fetch-depth: 0",
   "      - name: Install frontend dependencies",
   "        run: pnpm install --frozen-lockfile",
   "      - uses: dtolnay/rust-toolchain@stable",
@@ -206,6 +216,8 @@ function fullValidInput() {
     packageJson: validPackageJson(),
     hookText: GOOD_HOOK,
     hookExecutable: true,
+    commitMsgHookText: GOOD_COMMIT_MSG_HOOK,
+    commitMsgHookExecutable: true,
     canaryCiText: GOOD_CANARY_CI,
     unitTestFiles: [...validRequired().required_unit_tests],
   };
@@ -615,6 +627,49 @@ test("pre-commit hook must be executable and invoke pnpm verify:fast outside com
     expectErrors(echoed),
     (error) => error.field === "hook",
     "echoed verify:fast in hook",
+  );
+});
+
+test("commit-msg hook must be executable and invoke the commit-message checker outside comments", () => {
+  const notExecutable = fullValidInput();
+  notExecutable.commitMsgHookExecutable = false;
+  hasError(
+    expectErrors(notExecutable),
+    (error) => error.field === "hook",
+    "non-executable commit-msg hook",
+  );
+
+  const commentedOut = fullValidInput();
+  commentedOut.commitMsgHookText = [
+    "#!/usr/bin/env bash",
+    "# scripts/check-commit-messages.js",
+    "exit 0",
+  ].join("\n");
+  hasError(
+    expectErrors(commentedOut),
+    (error) => error.field === "hook",
+    "commented out commit-message checker in hook",
+  );
+
+  const missingFile = fullValidInput();
+  missingFile.commitMsgHookText = "";
+  hasError(
+    expectErrors(missingFile),
+    (error) => error.field === "hook",
+    "empty commit-msg hook",
+  );
+});
+
+test("CI checkout must fetch full history for the commit-message range", () => {
+  const shallow = fullValidInput();
+  shallow.ciText = GOOD_CI.replace(
+    "        with:\n          fetch-depth: 0\n",
+    "",
+  );
+  hasError(
+    expectErrors(shallow),
+    (error) => error.field === "ci",
+    "shallow checkout without fetch-depth",
   );
 });
 
@@ -1056,6 +1111,9 @@ test("CLI exits 0 when all wiring files exist and 1 when required files or execu
     const hookPath = path.join(tempRoot, ".githooks", "pre-commit");
     fs.writeFileSync(hookPath, GOOD_HOOK);
     fs.chmodSync(hookPath, 0o755);
+    const commitMsgHookPath = path.join(tempRoot, ".githooks", "commit-msg");
+    fs.writeFileSync(commitMsgHookPath, GOOD_COMMIT_MSG_HOOK);
+    fs.chmodSync(commitMsgHookPath, 0o755);
     fs.writeFileSync(
       path.join(tempRoot, ".github", "workflows", "ci.yml"),
       GOOD_CI,

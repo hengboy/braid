@@ -20,6 +20,8 @@
     "changed.test.js",
     "registry.test.js",
     "docs.test.js",
+    "commit-messages.test.js",
+    "notes.test.js",
     "suite.test.js",
     "suppressions.test.js",
     "inventory.test.js"
@@ -36,7 +38,13 @@
     },
     "protocol-drift": {
       "min_cases": 2
+    },
+    "commit-message": {
+      "min_cases": 3
+    },
+    "notes-pairing": {
+      "min_cases": 3
     }
   },
-  "min_incidents": 1
+  "min_incidents": 3
 }

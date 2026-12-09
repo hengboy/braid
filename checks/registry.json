@@ -89,6 +89,28 @@
       "review_by": "2027-11-26"
     },
     {
+      "id": "commit-message",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-commit-messages.js"],
+      "covers": "Chinese commit subjects for locally authored commits",
+      "blind": "Checks only the current CI range or HEAD, skips host-generated merge commits, and cannot see a commit made with --no-verify.",
+      "owner": "documentation",
+      "invariant": "Every checked non-merge commit subject contains Chinese text after its English conventional prefix.",
+      "review_by": "2027-12-09"
+    },
+    {
+      "id": "notes-pairing",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/check-notes.js"],
+      "covers": "Agent-note triplet completeness and recorded bilingual pair hashes",
+      "blind": "Does not prove both languages say the same thing or that the prose is truthful; ai-workflow notes validate and review cover that.",
+      "owner": "documentation",
+      "invariant": "Every agent note has both language bodies and a consistency record whose two git blob hashes match the current bodies.",
+      "review_by": "2027-12-09"
+    },
+    {
       "id": "tauri-command-registry",
       "kind": "rule",
       "tier": "fast",
