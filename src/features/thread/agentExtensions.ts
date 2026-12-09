@@ -25,7 +25,7 @@ export function matchSlashTrigger(
   return { start: before.length - query.length - 1, query };
 }
 
-/** Case-insensitive filter over the type, name and description of every row. */
+/** Case-insensitive filter over the type and name of every row. */
 export function filterAgentExtensions(
   entries: AgentExtensionEntry[],
   query: string,
@@ -35,9 +35,7 @@ export function filterAgentExtensions(
     return entries;
   }
   return entries.filter((entry) =>
-    `${entry.kind} ${entry.name} ${entry.description}`
-      .toLowerCase()
-      .includes(needle),
+    `${entry.kind} ${entry.name}`.toLowerCase().includes(needle),
   );
 }
 

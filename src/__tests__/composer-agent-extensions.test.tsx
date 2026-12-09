@@ -164,7 +164,7 @@ function renderComposer(
 }
 
 describe("agent extension filtering", () => {
-  it("matches only the type, name and description", () => {
+  it("matches only the type and name", () => {
     const names = (query: string) =>
       filterAgentExtensions(extensionList.extensions, query).map(
         (entry) => entry.name,
@@ -172,9 +172,9 @@ describe("agent extension filtering", () => {
 
     expect(names("skill")).toEqual(["bro"]);
     expect(names("BRO")).toEqual(["bro"]);
-    expect(names("plain human")).toEqual(["bro"]);
     expect(names("command")).toEqual(["review"]);
-    // The source and provider invocation stay out of the search surface.
+    // The description, source and provider invocation stay out of the search surface.
+    expect(names("plain human")).toEqual([]);
     expect(names("user")).toEqual([]);
     expect(names("prompts:review")).toEqual([]);
   });
