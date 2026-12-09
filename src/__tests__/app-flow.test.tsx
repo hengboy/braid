@@ -2193,28 +2193,27 @@ describe("Braid workbench app flow", () => {
     ).toBeInTheDocument();
     expect(modelTrigger).toHaveTextContent("Sonnet");
     expect(modelTrigger).not.toHaveTextContent("Claude Code");
+    // A model click loads that model's efforts and keeps the picker open.
+    const openedEfforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+    for (const label of ["Default", "Minimal", "High"]) {
+      expect(
+        within(openedEfforts).getByRole("option", { name: label }),
+      ).toBeInTheDocument();
+    }
     expect(
-      screen.queryByRole("listbox", { name: "Agents" }),
+      within(openedEfforts).queryByRole("option", { name: "Medium" }),
     ).not.toBeInTheDocument();
 
     expect(modelTrigger).toHaveTextContent("Minimal");
     expect(document.getElementById("composer-reasoning")).toBeNull();
 
-    // The merged trigger reopens the same picker, where the active model's
-    // effort list is already visible without hovering a model row.
-    await user.click(modelTrigger);
-    const efforts = await screen.findByRole("listbox", {
-      name: "Thinking effort",
-    });
-    for (const label of ["Default", "Minimal", "High"]) {
-      expect(
-        within(efforts).getByRole("option", { name: label }),
-      ).toBeInTheDocument();
-    }
-    expect(
-      within(efforts).queryByRole("option", { name: "Medium" }),
-    ).not.toBeInTheDocument();
-    await user.click(within(efforts).getByRole("option", { name: "High" }));
+    // Choosing an effort closes the picker.
+    await user.click(
+      within(openedEfforts).getByRole("option", { name: "High" }),
+    );
     expect(modelTrigger).toHaveTextContent("High");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
@@ -2226,7 +2225,7 @@ describe("Braid workbench app flow", () => {
     expect(permissionsTrigger).toHaveTextContent("Supervised");
     await choosePermissions(user, "Full Access");
     expect(permissionsTrigger).toHaveTextContent("Full Access");
-    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    expect(screen.queryByText("Permissions")).not.toBeInTheDocument();
     expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
@@ -3655,6 +3654,7 @@ describe("Braid workbench app flow", () => {
 
     await user.click(segments[1]);
     expect(trigger).toHaveTextContent("Auto-Accept Edits");
+    expect(screen.queryByText("Permissions")).not.toBeInTheDocument();
     await openPermissions(user);
     expectSelectedMode("Auto-Accept Edits");
     await user.type(
@@ -4218,6 +4218,7 @@ describe("Braid workbench app flow", () => {
       ).toBeInTheDocument(),
     );
     expect(screen.getByText(/files in context/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Enter to send/i)).not.toBeInTheDocument();
     expect(client.http.listThreads).toHaveBeenCalledTimes(before);
   });
 
@@ -4714,7 +4715,10 @@ describe("composer model cascade", () => {
     );
     expect(modelTrigger()).toHaveTextContent("Shared Alpha");
 
-    const second = await openModels(user);
+    // The model click kept the picker open; switch agent in place.
+    const second = {
+      agents: screen.getByRole("listbox", { name: "Agents" }),
+    };
     await user.click(
       within(second.agents).getByRole("option", { name: "Claude Code" }),
     );
@@ -4761,9 +4765,8 @@ describe("composer model cascade", () => {
 
     expect(modelTrigger()).toHaveTextContent("Sonnet");
     expect(modelTrigger()).toHaveTextContent("Minimal");
-    expect(
-      screen.queryByRole("listbox", { name: "Agents" }),
-    ).not.toBeInTheDocument();
+    // Selecting a model with efforts keeps the picker open for the next choice.
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
     expect(readFavorites()).toEqual(beforeFavorites);
     expect(storedThread()).toEqual(before);
 
@@ -4854,9 +4857,11 @@ describe("composer model cascade", () => {
       within(models).getByRole("option", { name: "codex model" }),
     );
     expect(modelTrigger()).toHaveTextContent("codex model");
+    // A model WITH efforts stays open and shows that model's effort column.
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
     expect(
-      screen.queryByRole("listbox", { name: "Agents" }),
-    ).not.toBeInTheDocument();
+      screen.getByRole("listbox", { name: "Thinking effort" }),
+    ).toBeInTheDocument();
   });
 
   it("AC-008: merged model trigger shows brand mark, model name, and active effort only when eligible", async () => {
@@ -4964,7 +4969,8 @@ describe("composer model cascade", () => {
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
 
-    // Reopen and click another agent's model row: applies that model's default effort and closes picker.
+    // Reopen and click another agent's model row: applies that model's default
+    // effort and loads its effort list without closing the picker.
     const second = await openModels(user);
     await user.click(
       within(second.agents).getByRole("option", { name: "Claude Code" }),
@@ -4975,6 +4981,85 @@ describe("composer model cascade", () => {
     );
     expect(modelTrigger()).toHaveTextContent("Sonnet");
     expect(modelTrigger()).toHaveTextContent("Minimal");
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+    const claudeEfforts = screen.getByRole("listbox", {
+      name: "Thinking effort",
+    });
+    expect(
+      within(claudeEfforts).getByRole("option", { name: "High" }),
+    ).toBeInTheDocument();
+
+    // Choosing an effort keeps the close behavior.
+    await user.click(
+      within(claudeEfforts).getByRole("option", { name: "High" }),
+    );
+    expect(modelTrigger()).toHaveTextContent("High");
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("loads efforts only on a model click, never on hover, and closes on an effort pick", async () => {
+    const user = userEvent.setup();
+    const descriptor = cascadeDescriptor();
+    const codex = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "codex",
+    );
+    if (!codex || codex.models.length === 0) {
+      throw new Error("fixture codex provider missing");
+    }
+    codex.models[0]!.reasoning_efforts = ["medium"];
+    codex.models[0]!.default_reasoning_effort = "medium";
+    codex.models = [
+      ...codex.models,
+      {
+        model_id: "codex-prism",
+        display_name: "Prism",
+        reasoning_efforts: ["low", "high"],
+        default_reasoning_effort: "low",
+      },
+    ];
+    renderCascade({ descriptor });
+    const { models } = await openModels(user);
+
+    // The picker opens on the active model's efforts.
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    expect(
+      within(efforts).getByRole("option", { name: "Medium" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    // Hovering another model changes neither the trigger nor the effort list.
+    await user.hover(within(models).getByRole("option", { name: "Prism" }));
+    expect(
+      within(efforts).getByRole("option", { name: "Medium" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(efforts).queryByRole("option", { name: "Low" }),
+    ).not.toBeInTheDocument();
+    expect(modelTrigger()).toHaveTextContent("Medium");
+
+    // Clicking the model applies it, loads its efforts and leaves the picker open.
+    await user.click(within(models).getByRole("option", { name: "Prism" }));
+    expect(modelTrigger()).toHaveTextContent("Prism");
+    expect(modelTrigger()).toHaveTextContent("Low");
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+    const prismEfforts = screen.getByRole("listbox", {
+      name: "Thinking effort",
+    });
+    expect(
+      within(prismEfforts).getByRole("option", { name: "High" }),
+    ).toBeInTheDocument();
+    expect(
+      within(prismEfforts).queryByRole("option", { name: "Medium" }),
+    ).not.toBeInTheDocument();
+
+    // Choosing an effort closes the picker.
+    await user.click(
+      within(prismEfforts).getByRole("option", { name: "High" }),
+    );
+    expect(modelTrigger()).toHaveTextContent("High");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
@@ -5073,14 +5158,10 @@ describe("composer model cascade", () => {
     await user.keyboard("{ArrowRight}");
     expect(models.contains(document.activeElement)).toBe(true);
 
-    const modelRow = within(models).getByRole("option", {
-      name: "codex model",
-    });
-    await user.hover(modelRow);
+    await user.keyboard("{ArrowRight}");
     const efforts = await screen.findByRole("listbox", {
       name: "Thinking effort",
     });
-    await user.keyboard("{ArrowRight}");
     expect(efforts.contains(document.activeElement)).toBe(true);
     await user.keyboard("{ArrowLeft}");
     expect(models.contains(document.activeElement)).toBe(true);
@@ -5098,6 +5179,12 @@ describe("composer model cascade", () => {
     within(modelsAgain).getByRole("option", { name: "codex model" }).focus();
     await user.keyboard(" ");
     expect(modelTrigger()).toHaveTextContent("codex model");
+    // A keyboard model pick loads the effort column and keeps the picker open.
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("listbox", { name: "Thinking effort" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
     expect(
       screen.queryByRole("listbox", { name: "Agents" }),
     ).not.toBeInTheDocument();
@@ -5109,7 +5196,7 @@ describe("composer model cascade", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders efforts inline under the hovered model in a 390px viewport", async () => {
+  it("renders efforts inline under the clicked model in a 390px viewport", async () => {
     if (typeof window.matchMedia !== "function") {
       Object.defineProperty(window, "matchMedia", {
         configurable: true,
@@ -5138,7 +5225,7 @@ describe("composer model cascade", () => {
     const user = userEvent.setup();
     renderCascade();
     const { models } = await openModels(user);
-    await user.hover(
+    await user.click(
       within(models).getByRole("option", { name: "codex model" }),
     );
 
@@ -6629,6 +6716,9 @@ describe("thread row lifecycle actions", () => {
       .closest("li") as HTMLElement;
     const archivedSection = () =>
       within(sidebar).getByRole("region", { name: "Archived" });
+    await user.click(
+      within(archivedSection()).getByRole("button", { name: /^Archived\b/ }),
+    );
     await waitFor(() => {
       expect(
         within(braidGroup).queryByText("Auth refactor"),
@@ -11812,7 +11902,6 @@ describe("composer defaults restore and persistence", () => {
     await user.click(within(agents).getByRole("option", { name: agentName }));
     const models = screen.getByRole("listbox", { name: "Models" });
     await user.click(within(models).getByRole("option", { name: modelName }));
-    await user.click(trigger);
     const efforts = await screen.findByRole("listbox", {
       name: "Thinking effort",
     });

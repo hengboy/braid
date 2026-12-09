@@ -257,7 +257,7 @@ export function ThreadListColumn({
   const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>(
     {},
   );
-  const [archivedCollapsed, setArchivedCollapsed] = useState(false);
+  const [archivedCollapsed, setArchivedCollapsed] = useState(true);
   const [archivedShown, setArchivedShown] = useState(ARCHIVED_INITIAL_COUNT);
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [anchorId, setAnchorId] = useState<string | null>(null);
