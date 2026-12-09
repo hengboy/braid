@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkDocumentationSurface } from "../../scripts/check-docs.js";
+import {
+  checkDocumentationSurface,
+  findDuplicatedBaselines,
+} from "../../scripts/check-docs.js";
 
 const MEMORY = "MEMORY.md";
 const README = "README.md";
@@ -67,6 +70,22 @@ test("removing the full pnpm verify entry from README.zh.md while keeping pnpm v
   assertSingleMissing(result, README_ZH, FULL_ENTRY);
   assertNoMissing(result, README_ZH, FAST_ENTRY);
   assert.equal(result.missing.length, 1);
+});
+
+test("a prose copy of a test floor is reported as a duplicated baseline", () => {
+  const duplicated = findDuplicatedBaselines(
+    "at least 816 listed Rust workspace test entries, 489 root Vitest tests and 114 client-runtime tests",
+  );
+  assert.equal(duplicated.length, 3);
+});
+
+test("pointing at the manifest without repeating numbers reports no duplicated baseline", () => {
+  assert.deepEqual(
+    findDuplicatedBaselines(
+      "Read the floors from checks/test-manifest.json instead of copying them into prose.",
+    ),
+    [],
+  );
 });
 
 test("removing the new note filename from the architecture note reports its missing needle", () => {

@@ -82,10 +82,10 @@
       "kind": "command",
       "tier": "fast",
       "command": ["node", "scripts/check-docs.js"],
-      "covers": "The durable documentation surface naming the verification entry points",
-      "blind": "Checks the required command names and one note link, not the surrounding prose or the other durable documents.",
+      "covers": "The durable documentation surface naming the verification entry points and MEMORY reading test floors from the manifest",
+      "blind": "Checks the required command names, one note link and duplicated test-floor phrases, not the surrounding prose or the other durable documents.",
       "owner": "documentation",
-      "invariant": "MEMORY, both READMEs and the architecture note keep naming the verification entry points.",
+      "invariant": "MEMORY, both READMEs and the architecture note keep naming the verification entry points, and MEMORY does not repeat numeric test floors.",
       "review_by": "2027-11-26"
     },
     {

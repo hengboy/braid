@@ -410,6 +410,12 @@ failure naming that document. Otherwise it prints a summary and exits `0`. The
 exported `checkDocumentationSurface(documents)` applies the same rules to
 supplied text, so the unit tests never depend on the real files.
 
+The same command also rejects a prose copy of a test floor in `MEMORY.md`
+(`at least <n> listed Rust workspace`, `<n> root Vitest tests` or `<n>
+client-runtime tests`). Floors live only in `checks/test-manifest.json`, so
+`findDuplicatedBaselines(memoryText)` makes the stale-number class fail instead
+of needing a later calibration commit.
+
 ## Architecture and protocol check roots
 
 - `bash scripts/verify-arch-boundaries.sh [--strict-final] [--root <dir>]`

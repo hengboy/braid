@@ -19,6 +19,14 @@ const FULL_ENTRY = "pnpm verify";
 const FAST_ENTRY = "pnpm verify:fast";
 const NOTE_FILENAME = "2026-11-26-deterministic-verification-layer.md";
 
+// Test floors live only in checks/test-manifest.json. A prose copy drifts as
+// soon as a suite grows, which previously needed a follow-up calibration commit.
+const DUPLICATED_BASELINE_PATTERNS = [
+  /at least \d+ listed Rust workspace/i,
+  /\b\d+ root Vitest tests/i,
+  /\b\d+ client-runtime tests/i,
+];
+
 const DOCUMENTS = [
   { key: "memory", file: MEMORY },
   { key: "readme", file: README },
@@ -59,6 +67,16 @@ function hasNeedle(text, needle) {
  * @param {{ memory?: string, readme?: string, readmeZh?: string, architectureNote?: string }} documents
  * @returns {{ ok: boolean, missing: Array<{ document: string, needle: string }> }}
  */
+export function findDuplicatedBaselines(memoryText) {
+  const text = typeof memoryText === "string" ? memoryText : "";
+  const matches = [];
+  for (const pattern of DUPLICATED_BASELINE_PATTERNS) {
+    const match = pattern.exec(text);
+    if (match !== null) matches.push(match[0]);
+  }
+  return matches;
+}
+
 export function checkDocumentationSurface(documents = {}) {
   const missing = [];
   for (const requirement of REQUIREMENTS) {
@@ -98,14 +116,20 @@ function main() {
   for (const entry of unreadable) {
     console.log(`check-docs: ${entry.document} is unreadable (${entry.code})`);
   }
+  const duplicated = findDuplicatedBaselines(documents.memory);
+  for (const match of duplicated) {
+    console.log(
+      `check-docs: ${MEMORY} repeats a test floor "${match}"; read it from checks/test-manifest.json`,
+    );
+  }
 
   const needles = REQUIREMENTS.reduce(
     (total, requirement) => total + requirement.needles.length,
     0,
   );
-  if (unreadable.length > 0 || !result.ok) {
+  if (unreadable.length > 0 || !result.ok || duplicated.length > 0) {
     console.error(
-      `check-docs: FAILED (${result.missing.length} missing, ${unreadable.length} unreadable)`,
+      `check-docs: FAILED (${result.missing.length} missing, ${unreadable.length} unreadable, ${duplicated.length} duplicated baseline)`,
     );
     return 1;
   }
