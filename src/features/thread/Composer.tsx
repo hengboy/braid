@@ -1845,8 +1845,11 @@ export function Composer({
                           className="size-3.5 shrink-0 text-muted-foreground"
                         />
                       )}
-                      <span className="shrink-0 font-mono text-xs text-foreground">
-                        {extensionToken(entry)}
+                      <span className="shrink-0 font-mono text-xs">
+                        <span className="text-muted-foreground">{`/${entry.kind}:`}</span>
+                        <span className="font-semibold text-foreground">
+                          {entry.name}
+                        </span>
                       </span>
                       <span
                         className="min-w-0 flex-1 truncate text-xs text-muted-foreground"

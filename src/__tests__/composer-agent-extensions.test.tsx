@@ -7,6 +7,7 @@ import type {
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { filterAgentExtensions } from "@/features/thread/agentExtensions";
 import { Composer } from "@/features/thread/Composer";
 
 function providerSummary(
@@ -162,6 +163,23 @@ function renderComposer(
   return { onSubmit, onLoadAgentExtensions };
 }
 
+describe("agent extension filtering", () => {
+  it("matches only the type, name and description", () => {
+    const names = (query: string) =>
+      filterAgentExtensions(extensionList.extensions, query).map(
+        (entry) => entry.name,
+      );
+
+    expect(names("skill")).toEqual(["bro"]);
+    expect(names("BRO")).toEqual(["bro"]);
+    expect(names("plain human")).toEqual(["bro"]);
+    expect(names("command")).toEqual(["review"]);
+    // The source and provider invocation stay out of the search surface.
+    expect(names("user")).toEqual([]);
+    expect(names("prompts:review")).toEqual([]);
+  });
+});
+
 describe("composer agent extensions", () => {
   it("lists skills and commands with type, description and source", async () => {
     const user = userEvent.setup();
@@ -176,6 +194,13 @@ describe("composer agent extensions", () => {
     const rows = within(list).getAllByRole("option");
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent("/skill:bro");
+    // The type prefix stays muted while the name carries the emphasis.
+    expect(within(rows[0]).getByText("/skill:").className).toContain(
+      "text-muted-foreground",
+    );
+    expect(within(rows[0]).getByText("bro").className).toContain(
+      "font-semibold",
+    );
     expect(rows[0]).toHaveTextContent(
       "Restate the last message in plain human language.",
     );
