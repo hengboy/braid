@@ -876,9 +876,9 @@ function limitedDescriptor(): HostDescriptor {
 
 const PERMISSION_MODE_NAMES = [
   "Supervised",
-  "Auto-accept edits",
+  "Auto-Accept Edits",
   "Auto",
-  "Full access",
+  "Full Access",
 ] as const;
 
 function permissionNamePattern(name: string): RegExp {
@@ -3869,7 +3869,7 @@ describe("provider refresh across hosts", () => {
     const user = userEvent.setup();
     const h = makeHarness();
     // Host A's provider advertises four modes; Host B's older provider only
-    // advertises Supervised and Full access.
+    // advertises Supervised and Full Access.
     const hostB = h.clients["host-b"]!;
     const descriptorB = hostB.store.getState().hosts["host-b"]!.descriptor!;
     const providerB = descriptorB.available_providers[0]!;

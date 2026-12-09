@@ -1791,14 +1791,9 @@ export function Composer({
                 }
               }}
             >
-              <span
+              <permissionOption.icon
                 aria-hidden="true"
-                className={cn(
-                  "size-1.5 rounded-full",
-                  effectivePermissionMode === "full_access"
-                    ? "bg-success"
-                    : "bg-warning",
-                )}
+                className="size-3.5 shrink-0"
               />
               <span className="max-w-40 truncate">
                 {permissionOption.label}
