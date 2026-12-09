@@ -3762,6 +3762,9 @@ describe("Step 8 composer references and partial batch results", () => {
       ).toEqual(expect.arrayContaining(["accepted", "queued"])),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(/queued/i);
+    fireEvent.click(
+      within(archived).getByRole("button", { name: /^Archived\b/ }),
+    );
     const acceptedRow = document.querySelector(
       '[data-thread-card][data-thread-id="accepted"]',
     ) as HTMLElement;

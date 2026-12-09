@@ -360,6 +360,16 @@ function archivedRegion(): HTMLElement {
   return screen.getByRole("region", { name: "Archived" });
 }
 
+/** Archived starts collapsed, so row assertions reveal it first. */
+function expandArchived(): void {
+  const header = within(archivedRegion()).getByRole("button", {
+    name: /^Archived\b/,
+  });
+  if (header.getAttribute("aria-expanded") === "false") {
+    fireEvent.click(header);
+  }
+}
+
 function threadWorkspace(): HTMLElement {
   return screen.getByRole("region", { name: "Thread workspace" });
 }
@@ -819,6 +829,7 @@ describe("project-grouped sidebar search and filter", () => {
     await waitFor(() => {
       expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(3);
     });
+    expandArchived();
     const archivedRows = () =>
       [...archivedRegion().querySelectorAll("[data-thread-card]")].map((row) =>
         row.getAttribute("data-thread-id"),
@@ -909,6 +920,7 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     const region = archivedRegion();
+    expandArchived();
     await waitFor(() =>
       expect(
         region.querySelector('[data-thread-id="archived-a"]'),
@@ -1013,6 +1025,7 @@ describe("project-grouped sidebar search and filter", () => {
     await waitFor(() =>
       expect(within(list).queryByText("Scratch thread")).toBeNull(),
     );
+    expandArchived();
     expect(
       within(archivedRegion()).getByText("Scratch thread"),
     ).toBeInTheDocument();
@@ -1436,9 +1449,13 @@ describe("project groups, sections and row interactions", () => {
 
     // Archived is fixed outside the scroll area, with the disclosure chevron.
     expect(scrollerContains("Archived")).toBe(false);
-    expect(
-      within(archivedRegion()).getByRole("button", { name: /^Archived\b/ }),
-    ).toHaveTextContent(/40/);
+    const archivedHeader = within(archivedRegion()).getByRole("button", {
+      name: /^Archived\b/,
+    });
+    expect(archivedHeader).toHaveTextContent(/40/);
+    // The footer starts collapsed, so its rows stay unrendered until opened.
+    expect(archivedHeader).toHaveAttribute("aria-expanded", "false");
+    expect(within(archivedRegion()).queryAllByRole("article")).toHaveLength(0);
     expect(
       list.querySelectorAll(".lucide-chevron-down, .lucide-chevron-right"),
     ).toHaveLength(0);
@@ -1448,14 +1465,14 @@ describe("project groups, sections and row interactions", () => {
       ),
     ).toHaveLength(1);
 
+    const user = userEvent.setup();
+    await user.click(archivedHeader);
     expect(
       await within(archivedRegion()).findAllByRole("article"),
     ).toHaveLength(ARCHIVED_INITIAL_COUNT);
-    await userEvent
-      .setup()
-      .click(
-        within(archivedRegion()).getByRole("button", { name: "Show more" }),
-      );
+    await user.click(
+      within(archivedRegion()).getByRole("button", { name: "Show more" }),
+    );
     expect(within(archivedRegion()).getAllByRole("article")).toHaveLength(
       ARCHIVED_INITIAL_COUNT + ARCHIVED_PAGE_SIZE,
     );
@@ -1488,20 +1505,20 @@ describe("project groups, sections and row interactions", () => {
     const region = archivedRegion();
     const header = within(region).getByRole("button", { name: /^Archived\b/ });
     expect(header).toBeEnabled();
-    expect(
-      within(region).getByText("No archived threads."),
-    ).toBeInTheDocument();
-
-    await user.click(header);
+    // The footer starts collapsed.
     expect(header).toHaveAttribute("aria-expanded", "false");
     expect(within(region).queryByText("No archived threads.")).toBeNull();
-    expect(header).toBeEnabled();
 
     await user.click(header);
     expect(header).toHaveAttribute("aria-expanded", "true");
     expect(
       within(region).getByText("No archived threads."),
     ).toBeInTheDocument();
+    expect(header).toBeEnabled();
+
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(within(region).queryByText("No archived threads.")).toBeNull();
     expect(header).toBeEnabled();
   });
 
@@ -1524,6 +1541,8 @@ describe("project groups, sections and row interactions", () => {
 
     renderApp(client);
     const region = archivedRegion();
+    const header = within(region).getByRole("button", { name: /^Archived\b/ });
+    await user.click(header);
     await waitFor(() =>
       expect(within(region).getAllByRole("article")).toHaveLength(
         ARCHIVED_INITIAL_COUNT,
@@ -1534,7 +1553,6 @@ describe("project groups, sections and row interactions", () => {
       ARCHIVED_INITIAL_COUNT + ARCHIVED_PAGE_SIZE,
     );
 
-    const header = within(region).getByRole("button", { name: /^Archived\b/ });
     await user.click(header);
     expect(header).toHaveAttribute("aria-expanded", "false");
     expect(within(region).queryAllByRole("article")).toHaveLength(0);
@@ -1676,6 +1694,7 @@ describe("project groups, sections and row interactions", () => {
       }),
     ]);
     renderApp(client);
+    expandArchived();
     await waitFor(() => expect(card("ar")).not.toBeNull());
 
     expect(card("ar")).toHaveAttribute("data-archived", "true");
@@ -1985,6 +2004,7 @@ describe("project groups, sections and row interactions", () => {
     seedRows(client, [archived]);
     client.http.listArchivedThreads.mockResolvedValue([archived]);
     renderApp(client);
+    expandArchived();
     await waitFor(() => expect(inRegion("Archived", "arch-row")).toBe(true));
 
     // Rename is exercised first while the row is still archived.
@@ -2128,6 +2148,7 @@ describe("project groups, sections and row interactions", () => {
     await waitFor(() =>
       expect(dispatched(client, "thread_archive")).toHaveLength(2),
     );
+    expandArchived();
     expect(inRegion("Archived", "one")).toBe(true);
     expect(inRegion("Archived", "two")).toBe(true);
 

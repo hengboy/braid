@@ -6629,6 +6629,9 @@ describe("thread row lifecycle actions", () => {
       .closest("li") as HTMLElement;
     const archivedSection = () =>
       within(sidebar).getByRole("region", { name: "Archived" });
+    await user.click(
+      within(archivedSection()).getByRole("button", { name: /^Archived\b/ }),
+    );
     await waitFor(() => {
       expect(
         within(braidGroup).queryByText("Auth refactor"),

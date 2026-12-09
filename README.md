@@ -558,7 +558,8 @@ Archived section above the footer.
   with no leading chevron or folder icon; clicking a collapsed name also makes that project the
   target of the next New Thread, an expanded-header click only collapses it, and no header click
   opens a conversation. The project, Snoozed and Archived titles share one left edge. Archived starts
-  with 10 rows and reveals 25 more per **Show more**, keeping the revealed count across a collapse.
+  collapsed; opening it shows 10 rows and reveals 25 more per **Show more**, keeping the revealed
+  count across a collapse.
 - **Fixed Archived and global Snoozed.** Snoozed threads leave their project for one host-wide
   section inside the scroll area. The Archived section sits outside that scroll area, fixed
   immediately above the footer action row, with its count on the left, its trailing chevron as the
