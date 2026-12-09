@@ -153,8 +153,6 @@ function renderComposer(
       thread={threadFixture()}
       descriptor={descriptor()}
       running={false}
-      followUpBehavior="steer"
-      onFollowUpChange={() => {}}
       onSubmit={onSubmit}
       workspace={workspaceFixture()}
       onLoadAgentExtensions={onLoadAgentExtensions}
@@ -316,8 +314,6 @@ describe("composer agent extensions", () => {
           ],
         }}
         running={false}
-        followUpBehavior="steer"
-        onFollowUpChange={() => {}}
         onSubmit={vi.fn()}
         workspace={workspaceFixture()}
         onLoadAgentExtensions={onLoadAgentExtensions}

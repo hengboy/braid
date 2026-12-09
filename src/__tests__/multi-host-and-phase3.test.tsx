@@ -1089,17 +1089,14 @@ describe("remote filesystem browsing and capability degradation", () => {
         thread={thread}
         descriptor={limitedDescriptor()}
         running={false}
-        followUpBehavior="steer"
-        onFollowUpChange={vi.fn()}
         onSubmit={vi.fn()}
       />,
     );
 
     expect(screen.getByRole("button", { name: /send/i })).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /^steer$/i }),
+      screen.queryByRole("button", { name: /^(queue|steer)$/i }),
     ).not.toBeInTheDocument();
-    expect(screen.getAllByText(/queue/i).length).toBeGreaterThan(0);
     expect(screen.queryByLabelText(/thinking effort/i)).not.toBeInTheDocument();
     await openPermissions(user);
     expect(screen.getByText("Permissions")).toBeInTheDocument();
@@ -1139,8 +1136,6 @@ describe("remote filesystem browsing and capability degradation", () => {
         thread={thread}
         descriptor={descriptor}
         running={false}
-        followUpBehavior="steer"
-        onFollowUpChange={vi.fn()}
         onSubmit={onSubmit}
       />,
     );
@@ -1296,8 +1291,6 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
       turns: Turn[];
       queuedTurns: Turn[];
       approvals: Approval[];
-      followUpBehavior: "steer" | "queue";
-      onFollowUpChange: () => void;
       onComposerSubmit: () => void;
       onCommand: () => unknown;
       onGetBlob: () => Promise<Blob>;
@@ -1364,8 +1357,6 @@ describe("PR stack badges, handoff cards and commit-message gating", () => {
         turns={[]}
         queuedTurns={[]}
         approvals={[]}
-        followUpBehavior="steer"
-        onFollowUpChange={vi.fn()}
         onComposerSubmit={vi.fn()}
         onCommand={vi.fn()}
         onGetBlob={vi.fn(async () => new Blob())}
@@ -3035,8 +3026,6 @@ describe("complete approval inbox and questionnaire answering", () => {
           questionApproval("approval-question-a", QUESTION_A),
           questionApproval("approval-question-b", QUESTION_B),
         ]}
-        followUpBehavior="steer"
-        onFollowUpChange={vi.fn()}
         onComposerSubmit={vi.fn()}
         onCommand={submit}
         onGetBlob={vi.fn(async () => new Blob())}
@@ -3089,8 +3078,6 @@ describe("complete approval inbox and questionnaire answering", () => {
         turns={[]}
         queuedTurns={[]}
         approvals={[questionApproval("approval-question-b", QUESTION_B)]}
-        followUpBehavior="steer"
-        onFollowUpChange={vi.fn()}
         onComposerSubmit={vi.fn()}
         onCommand={submit}
         onGetBlob={vi.fn(async () => new Blob())}

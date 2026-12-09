@@ -127,16 +127,6 @@ function turnKey(row: TimelineRow): string {
   return `rolled-${row.turns[0]?.turn_id ?? "empty"}`;
 }
 
-/** Whether a turn has reached a terminal state the user may restore past. */
-function isTerminalTurn(turn: Turn): boolean {
-  return (
-    turn.status === "completed" ||
-    turn.status === "failed" ||
-    turn.status === "cancelled" ||
-    turn.status === "interrupted"
-  );
-}
-
 /** Activity kinds the timeline surfaces as warnings rather than tool traces. */
 function isWarningActivity(activity: Activity): boolean {
   return (
@@ -988,22 +978,8 @@ export function VirtualTimeline({
       .filter(
         (attachment): attachment is AttachmentInfo => attachment !== undefined,
       );
-    // Conversation rollback is a host-side history operation, so it stays
-    // available for any terminal turn regardless of the workspace state or
-    // whether the turn itself captured a checkpoint.
-    const restoreEntry =
-      isTerminalTurn(turn) && turn.rolled_back_at == null ? (
-        <Button
-          size="sm"
-          variant="ghost"
-          className="h-6 px-1 text-xs font-normal text-muted-foreground hover:text-foreground"
-          onClick={() => void restore("conversation_only", turn)}
-        >
-          Restore conversation to this turn
-        </Button>
-      ) : null;
-    // The checkpoint restore entry sits beside the conversation rollback in the
-    // same muted action row instead of adding another card to the turn.
+    // The checkpoint restore entry stays in one muted action row instead of
+    // adding another card to the turn.
     const checkpointEntry =
       turn.checkpoint_id && fileRestoreAvailable ? (
         <Button
@@ -1077,19 +1053,19 @@ export function VirtualTimeline({
             ))}
           </div>
         ) : null}
-        <div
-          data-turn-actions
-          className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/40 pt-2"
-        >
-          {restoreEntry}
-          {checkpointEntry}
-          {turn.checkpoint_id && !fileRestoreAvailable ? (
-            <p className="text-xs text-muted-foreground/80">
-              File restore needs an exclusive active worktree; conversation
-              rollback stays available.
-            </p>
-          ) : null}
-        </div>
+        {turn.checkpoint_id ? (
+          <div
+            data-turn-actions
+            className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/40 pt-2"
+          >
+            {checkpointEntry}
+            {fileRestoreAvailable ? null : (
+              <p className="text-xs text-muted-foreground/80">
+                File restore needs an exclusive active worktree.
+              </p>
+            )}
+          </div>
+        ) : null}
       </div>
     );
   };
@@ -1203,9 +1179,12 @@ export function VirtualTimeline({
       <div
         ref={scrollRef}
         data-testid="virtual-timeline-scroll"
-        className="min-h-0 flex-1 overflow-y-auto px-4"
+        className="min-h-0 flex-1 overflow-y-auto px-3 sm:px-4"
       >
-        <div className="relative w-full" style={{ height: `${totalSize}px` }}>
+        <div
+          className="relative mx-auto w-full max-w-3xl"
+          style={{ height: `${totalSize}px` }}
+        >
           {items.map((item) => {
             const row = rows[item.index];
             if (!row) {

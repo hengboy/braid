@@ -22,6 +22,8 @@ export type ThreadNowProps = {
   waitingSubagents?: SubagentSummary[];
   /** Opens the child view of a waiting run. */
   onOpenSubagent?: (subagentId: string) => void;
+  /** Whether the primary stop control already requested this turn's stop. */
+  stopping: boolean;
   /** Cancels the active turn; `holdQueue` keeps the queue after the stop. */
   onCancel: (holdQueue: boolean) => void;
 };
@@ -44,7 +46,9 @@ function formatElapsed(seconds: number): string {
  * Live work state shown above the composer. The elapsed clock is observed on
  * the client from the moment the active turn or state is first seen and resets
  * when that turn changes; the region also names the running tool or thinking
- * state, the queued turns, the pending approvals and the stop controls.
+ * state, the queued turns, the pending approvals and, once a stop is in flight,
+ * the option to hold the queue. The primary stop control lives on the merged
+ * composer send/stop button.
  *
  * The controls live inside the `status` region so a reader of the live bar gets
  * one operable unit, and the ticking clock is hidden from assistive technology
@@ -58,16 +62,15 @@ export function ThreadNow({
   pendingApprovals,
   waitingSubagents = [],
   onOpenSubagent,
+  stopping,
   onCancel,
 }: ThreadNowProps) {
   const marker = activeTurn?.turn_id ?? thread.status;
   const [elapsed, setElapsed] = useState(0);
-  const [stopping, setStopping] = useState(false);
 
   useEffect(() => {
     const seenAt = Date.now();
     setElapsed(0);
-    setStopping(false);
     const timer = setInterval(() => {
       setElapsed(Math.max(0, Math.floor((Date.now() - seenAt) / 1000)));
     }, 1000);
@@ -80,11 +83,6 @@ export function ThreadNow({
   const activity =
     activeTool?.name ??
     (hot?.reasoning ? "Thinking" : (STATUS_LABEL[thread.status] ?? "Working"));
-
-  const requestStop = (holdQueue: boolean) => {
-    setStopping(true);
-    onCancel(holdQueue);
-  };
 
   return (
     <div
@@ -138,30 +136,19 @@ export function ThreadNow({
           </Button>
         </span>
       ))}
-      <div className="ml-auto flex shrink-0 items-center gap-1">
-        {stopping ? (
+      {stopping ? (
+        <div className="ml-auto flex shrink-0 items-center gap-1">
           <span className="text-warning">Stopping…</span>
-        ) : (
-          <Button
-            size="sm"
-            variant="danger"
-            className="h-6 px-2 text-[0.7rem]"
-            onClick={() => requestStop(false)}
-          >
-            Stop
-          </Button>
-        )}
-        {stopping ? (
           <Button
             size="sm"
             variant="outline"
             className="h-6 px-2 text-[0.7rem]"
-            onClick={() => requestStop(true)}
+            onClick={() => onCancel(true)}
           >
             Stop &amp; hold queue
           </Button>
-        ) : null}
-      </div>
+        </div>
+      ) : null}
     </div>
   );
 }

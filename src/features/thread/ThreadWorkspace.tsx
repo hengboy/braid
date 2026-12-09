@@ -1,7 +1,6 @@
 import {
   type ComposerDefaultPreferences,
   type FavoriteModelPreference,
-  type FollowUpBehavior,
   NO_PROJECT_ID,
 } from "@braid/client-runtime";
 import type {
@@ -46,8 +45,6 @@ export type ThreadWorkspaceProps = {
   approvals: Approval[];
   hot?: TurnHotSnapshot;
   activeTurn?: Turn;
-  followUpBehavior: FollowUpBehavior;
-  onFollowUpChange: (behavior: FollowUpBehavior) => void;
   onComposerSubmit: (
     draft: ComposerDraft,
   ) => void | boolean | Promise<void | boolean>;
@@ -276,8 +273,6 @@ export function ThreadWorkspace({
   approvals,
   hot,
   activeTurn,
-  followUpBehavior,
-  onFollowUpChange,
   onComposerSubmit,
   onCommand,
   onGetBlob,
@@ -588,8 +583,6 @@ export function ThreadWorkspace({
                 running={false}
                 branchName={draftBranch}
                 repositoryAvailable={repositoryAvailable}
-                followUpBehavior={followUpBehavior}
-                onFollowUpChange={onFollowUpChange}
                 onSubmit={onComposerSubmit}
                 onUploadAttachment={onUploadAttachment}
                 onGetAttachment={onGetAttachment}
@@ -672,6 +665,19 @@ export function ThreadWorkspace({
       turn_id: activeTurn.turn_id,
       hold_queue: holdQueue,
     });
+  };
+
+  // The composer's merged send/stop control owns the primary stop; the live
+  // bar only keeps the hold-queue option once that stop is in flight.
+  const stoppingActiveTurn = Boolean(
+    activeTurn && stoppingTurnId === activeTurn.turn_id,
+  );
+  const stopActiveTurn = () => {
+    if (!activeTurn) {
+      return;
+    }
+    setStoppingTurnId(activeTurn.turn_id);
+    cancelCommand(false);
   };
 
   const commitTitle = () => {
@@ -839,30 +845,6 @@ export function ThreadWorkspace({
                 <Pencil aria-hidden="true" className="size-3.5" />
               </Button>
             ) : null}
-            {/* Holding the queue is offered once a stop is in flight. */}
-            {activeTurn ? (
-              stoppingTurnId === activeTurn.turn_id ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => cancelCommand(true)}
-                >
-                  Stop &amp; hold queue
-                </Button>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="danger"
-                  className="h-6 px-2 text-[0.7rem]"
-                  onClick={() => {
-                    setStoppingTurnId(activeTurn.turn_id);
-                    cancelCommand(false);
-                  }}
-                >
-                  Cancel
-                </Button>
-              )
-            ) : null}
           </div>
         </div>
 
@@ -975,6 +957,7 @@ export function ThreadWorkspace({
                 }
                 waitingSubagents={waitingSubagents}
                 onOpenSubagent={setOpenSubagentId}
+                stopping={stoppingActiveTurn}
                 onCancel={cancelCommand}
               />
             ) : null}
@@ -1003,8 +986,8 @@ export function ThreadWorkspace({
               thread={thread}
               descriptor={descriptor}
               running={running}
-              followUpBehavior={followUpBehavior}
-              onFollowUpChange={onFollowUpChange}
+              onStop={activeTurn ? stopActiveTurn : undefined}
+              stopping={stoppingActiveTurn}
               onSubmit={onComposerSubmit}
               workspace={workspace}
               hideContextBar={!isFreshThread}

@@ -4,7 +4,6 @@ import {
   type ComposerDefaultPreferences,
   checkpointKeys,
   diffKeys,
-  type FollowUpBehavior,
   type HostState,
   HttpError,
   NO_PROJECT_ID,
@@ -549,7 +548,6 @@ export function App({ client, manager }: AppProps) {
   };
   const noProjectVisible =
     filterProjectIds.length === 0 || filterProjectIds.includes(NO_PROJECT_ID);
-  const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
   // A fresh draft and a newly created thread both start from the last-used
   // posture the active host can still offer.
@@ -2311,10 +2309,6 @@ export function App({ client, manager }: AppProps) {
     }
   };
 
-  const changeFollowUpBehavior = (behavior: FollowUpBehavior) => {
-    client.store.setFollowUpBehavior(behavior);
-  };
-
   const renameThread = (threadId: string, title: string) => {
     // Renaming acts on a row, so that row stays the visible thread even when
     // the committed row's timestamp is not the newest in its project.
@@ -3167,8 +3161,6 @@ export function App({ client, manager }: AppProps) {
         approvals={approvals}
         hot={hot}
         activeTurn={activeTurn}
-        followUpBehavior={followUpBehavior}
-        onFollowUpChange={changeFollowUpBehavior}
         onComposerSubmit={submitMessage}
         onCommand={runCommand}
         onGetBlob={(sha256) => client.http.getBlob(sha256)}

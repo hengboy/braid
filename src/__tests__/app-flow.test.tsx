@@ -999,21 +999,6 @@ function snapshotFor(
   };
 }
 
-/** Locates the follow-up behavior toggle without depending on its UI primitive. */
-function findFollowUpToggle(name: RegExp): HTMLElement | null {
-  // The submit button can share the active mode label, so exclude submit
-  // controls and keep the mode toggle (an aria-pressed button or checkbox).
-  const buttons = screen
-    .queryAllByRole("button", { name })
-    .filter((element) => (element as HTMLButtonElement).type !== "submit");
-  return (
-    buttons[0] ??
-    screen.queryByRole("checkbox", { name }) ??
-    screen.queryByLabelText(name) ??
-    null
-  );
-}
-
 /** Locates a labelled composer control, native or Base UI, without a mode switch. */
 async function chooseLabelledOption(
   user: ReturnType<typeof userEvent.setup>,
@@ -2560,13 +2545,11 @@ describe("Braid workbench app flow", () => {
     });
     await user.click(summary);
     expect(within(root).getByText("ran a command")).toBeInTheDocument();
-    const actions = root.querySelector("[data-turn-actions]");
-    expect(actions).not.toBeNull();
     expect(
-      within(actions as HTMLElement).getByRole("button", {
+      within(root).queryByRole("button", {
         name: /restore conversation to this turn/i,
       }),
-    ).toBeInTheDocument();
+    ).toBeNull();
   });
 
   it("composer project switch keeps each thread in its own project", async () => {
@@ -2875,7 +2858,7 @@ describe("Braid workbench app flow", () => {
     ).toHaveTextContent("feature/current");
   });
 
-  it("running_turn_queues_by_default_and_steer_shortcut_inverts", async () => {
+  it("running_turn_queues_enter_and_ctrl_enter_follow_ups", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -2889,16 +2872,13 @@ describe("Braid workbench app flow", () => {
     renderApp(client);
     await openThread("Auth refactor");
 
-    const queue = (
-      await screen.findAllByRole("button", { name: "Queue" })
-    ).find((candidate) => candidate.getAttribute("type") === "submit");
-    expect(queue).toBeDefined();
-    expect(queue?.textContent).toBe("Queue");
-    await user.type(
-      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
-      "first follow up",
+    // The send control is the stop control while the turn runs.
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeVisible();
+    const composer = screen.getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
     );
-    await user.click(queue as HTMLElement);
+    await user.type(composer, "first follow up");
+    fireEvent.keyDown(composer, { key: "Enter" });
     await waitFor(() =>
       expect(dispatched(client, "message_submit")).toHaveLength(1),
     );
@@ -2909,9 +2889,6 @@ describe("Braid workbench app flow", () => {
       }),
     );
 
-    const composer = screen.getByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
-    );
     await user.type(composer, "second follow up");
     fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
     await waitFor(() =>
@@ -2919,8 +2896,8 @@ describe("Braid workbench app flow", () => {
     );
     expect(dispatched(client, "message_submit")[1]).toEqual(
       expect.objectContaining({
-        dispatch_mode: "steer_active",
-        delivery_intent: "auto",
+        dispatch_mode: "queue_after_active",
+        delivery_intent: "explicit",
       }),
     );
   });
@@ -3960,7 +3937,7 @@ describe("Braid workbench app flow", () => {
     expect(client.store.getState().followUpBehavior).toBe("queue");
   });
 
-  it("toggling follow-up to steer dispatches steered follow-ups and persists it", async () => {
+  it("removed follow-up toggle leaves running submissions queued", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -3969,28 +3946,25 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    // The follow-up control names the active mode, so queueing is the toggle
-    // label before the preference is changed.
     await openThread("Auth refactor");
-    const toggle = findFollowUpToggle(/queue/i);
-    expect(toggle).not.toBeNull();
-    await user.click(toggle as HTMLElement);
+    // No Queue/Steer toggle remains; the send slot is the stop control.
     expect(
-      JSON.parse(localStorage.getItem("braid.preferences") ?? "{}"),
-    ).toEqual(expect.objectContaining({ followUpBehavior: "steer" }));
+      screen.queryByRole("button", { name: /^(queue|steer)$/i }),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
 
     const composer = screen.getByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
-    await user.type(composer, "steer this follow up");
+    await user.type(composer, "queue this follow up");
     fireEvent.keyDown(composer, { key: "Enter" });
     await waitFor(() =>
       expect(dispatched(client, "message_submit")).toHaveLength(1),
     );
     expect(dispatched(client, "message_submit")[0]).toEqual(
       expect.objectContaining({
-        dispatch_mode: "steer_active",
-        delivery_intent: "auto",
+        dispatch_mode: "queue_after_active",
+        delivery_intent: "explicit",
       }),
     );
   });
@@ -4043,7 +4017,7 @@ describe("Braid workbench app flow", () => {
     renderApp(client);
 
     await openThread("Auth refactor");
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Stop" }));
     await waitFor(() =>
       expect(dispatched(client, "turn_cancel")).toHaveLength(1),
     );
@@ -4332,30 +4306,25 @@ describe("Braid workbench app flow", () => {
     expect(screen.queryByText("queued only")).not.toBeInTheDocument();
   });
 
-  it("follow-up control names the active mode and persists across remount", async () => {
-    const user = userEvent.setup();
+  it("keeps no follow-up mode toggle across remount", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(client, { status: "working" }, { turns: [turn()] });
 
     const mounted = renderApp(client);
-    const queue = (
-      await screen.findAllByRole("button", { name: /^queue$/i })
-    ).find((candidate) => candidate.getAttribute("type") !== "submit");
-    expect(queue).toBeDefined();
-    await user.click(queue as HTMLElement);
+    await openThread("Auth refactor");
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeVisible();
     expect(
-      JSON.parse(localStorage.getItem("braid.preferences") ?? "{}"),
-    ).toEqual(expect.objectContaining({ followUpBehavior: "steer" }));
-    expect(
-      screen.getAllByRole("button", { name: /^steer$/i }).length,
-    ).toBeGreaterThan(0);
+      screen.queryByRole("button", { name: /^(queue|steer)$/i }),
+    ).toBeNull();
 
     mounted.unmount();
     renderApp(client);
+    await openThread("Auth refactor");
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeVisible();
     expect(
-      (await screen.findAllByRole("button", { name: /^steer$/i })).length,
-    ).toBeGreaterThan(0);
+      screen.queryByRole("button", { name: /^(queue|steer)$/i }),
+    ).toBeNull();
   });
 
   it("untitled threads show New thread and the workspace fills its height", async () => {
@@ -6146,7 +6115,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     renderApp(client);
 
     await openThread("Alpha");
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
     expect(
       screen.getByRole("button", { name: /stop\s*&\s*hold queue/i }),
     ).toBeInTheDocument();
@@ -6184,7 +6153,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     await user.keyboard("{Escape}");
 
     await user.click(screen.getByRole("button", { name: "Alpha" }));
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
     ).not.toBeInTheDocument();
@@ -6314,9 +6283,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
 
     await openThread("Alpha");
     fireEvent.click(await screen.findByRole("button", { name: /settings/i }));
-    fireEvent.click(
-      screen.getByRole("button", { name: "Cancel", hidden: true }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Stop", hidden: true }));
     expect(
       screen.getByRole("button", {
         name: /stop\s*&\s*hold queue/i,
@@ -6347,7 +6314,7 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
       await screen.findByRole("button", { name: "Alpha", hidden: true }),
     );
     expect(
-      screen.getByRole("button", { name: "Cancel", hidden: true }),
+      screen.getByRole("button", { name: "Stop", hidden: true }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("button", {
@@ -9186,12 +9153,11 @@ describe("session detail live state and assistant output", () => {
     renderApp(client);
     await openThread("Live status");
     await waitFor(() => expect(nowRegion()).not.toBeNull());
-    const region = nowRegion() as HTMLElement;
-    const stop =
-      within(region).queryByRole("button", { name: /^stop$/i }) ??
-      within(region).queryByRole("button", { name: /cancel/i }) ??
-      screen.queryByRole("button", { name: /^cancel$/i });
-    expect(stop, "the status area should keep a Stop action").not.toBeNull();
+    const stop = screen.getByRole("button", { name: "Stop" });
+    expect(
+      stop,
+      "the composer should keep the merged send/stop action",
+    ).toBeVisible();
 
     await user.click(stop as HTMLElement);
     await waitFor(() =>
@@ -11484,7 +11450,7 @@ describe("home and thread shell", () => {
         fork.getAttribute("aria-disabled") === "true",
     ).toBe(true);
     expect(
-      within(workspace).getByRole("button", { name: "Cancel" }),
+      within(workspace).getByRole("button", { name: "Stop" }),
     ).toBeInTheDocument();
   });
 });

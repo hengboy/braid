@@ -872,8 +872,6 @@ describe("review workbench, queue and attachments", () => {
       <ComposerWithContext
         thread={threadFixture()}
         running={false}
-        followUpBehavior="steer"
-        onFollowUpChange={() => {}}
         onSubmit={onSubmit}
         contextChips={[{ label: "Design doc", uri: "braid-ctx://v1/ctx-1" }]}
       />,
@@ -1240,35 +1238,26 @@ describe("review workbench, queue and attachments", () => {
     expect(screen.getByText("system notice")).toBeInTheDocument();
   });
 
-  it("conversation restore stays available without a checkpoint id in every workspace state", async () => {
-    const states: Array<[Workspace["kind"], Workspace["status"]]> = [
-      ["main", "active"],
-      ["worktree", "cleaned"],
-      ["worktree", "archived"],
-      ["unknown", "active"],
-      ["worktree", "active"],
-    ];
-    for (const [kind, status] of states) {
-      const mounted = render(
-        <Timeline
-          turns={[
-            turnFixture({
-              status: "completed",
-              checkpoint_id: null,
-              user_message: { text: "terminal prompt", attachments: [] },
-            }),
-          ]}
-          workspace={workspaceFixture(kind, status)}
-          workspaceExclusive={false}
-        />,
-      );
-      expect(
-        await screen.findByRole("button", {
-          name: /restore conversation to this turn/i,
-        }),
-      ).toBeEnabled();
-      mounted.unmount();
-    }
+  it("the timeline omits conversation-only restore without a checkpoint", async () => {
+    render(
+      <Timeline
+        turns={[
+          turnFixture({
+            status: "completed",
+            checkpoint_id: null,
+            user_message: { text: "terminal prompt", attachments: [] },
+          }),
+        ]}
+        workspace={workspaceFixture("worktree", "active")}
+        workspaceExclusive={false}
+      />,
+    );
+    expect(await screen.findByText("terminal prompt")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: /restore conversation to this turn/i,
+      }),
+    ).toBeNull();
   });
 
   it("file restore requires an exclusive active worktree", async () => {
@@ -1516,8 +1505,6 @@ describe("review workbench, queue and attachments", () => {
     const base = {
       thread: threadFixture(),
       running: false,
-      followUpBehavior: "steer" as const,
-      onFollowUpChange: () => {},
       onSubmit: () => {},
       onUploadAttachment: onUpload,
     };
@@ -1550,8 +1537,6 @@ describe("review workbench, queue and attachments", () => {
       <ComposerWithContext
         thread={threadFixture()}
         running={false}
-        followUpBehavior="steer"
-        onFollowUpChange={() => {}}
         onSubmit={() => {}}
         hosts={[
           { hostId: "local", displayName: "Local host" },
@@ -1584,8 +1569,6 @@ describe("review workbench, queue and attachments", () => {
       thread: threadFixture(),
       descriptor: descriptor(),
       running: false,
-      followUpBehavior: "steer" as const,
-      onFollowUpChange: () => {},
       onSubmit: () => {},
       workspace: workspaceFixture(),
     };
@@ -1656,8 +1639,6 @@ describe("review workbench, queue and attachments", () => {
       <ComposerWithContext
         thread={threadFixture()}
         running={false}
-        followUpBehavior="steer"
-        onFollowUpChange={() => {}}
         onSubmit={onSubmit}
       />,
     );
@@ -1681,8 +1662,6 @@ describe("review workbench, queue and attachments", () => {
       <ComposerWithContext
         thread={threadFixture()}
         running={false}
-        followUpBehavior="steer"
-        onFollowUpChange={() => {}}
         onSubmit={onSubmit}
         workspace={workspaceFixture("worktree", "cleaned")}
       />,
@@ -1701,8 +1680,6 @@ describe("review workbench, queue and attachments", () => {
         thread={threadFixture()}
         descriptor={descriptor()}
         running={false}
-        followUpBehavior="steer"
-        onFollowUpChange={() => {}}
         onSubmit={vi.fn()}
         onUploadAttachment={vi.fn(async () => attachmentFixture())}
         workspace={workspaceFixture("worktree", "active")}
@@ -1733,8 +1710,6 @@ describe("review workbench, queue and attachments", () => {
         thread={threadFixture()}
         descriptor={descriptor()}
         running={false}
-        followUpBehavior="steer"
-        onFollowUpChange={() => {}}
         onSubmit={vi.fn()}
         onUploadAttachment={onUpload}
         workspace={workspaceFixture("worktree", "cleaned")}

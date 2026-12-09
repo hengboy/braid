@@ -1,7 +1,6 @@
 import {
   type ComposerDefaultPreferences,
   type FavoriteModelPreference,
-  type FollowUpBehavior,
   NO_PROJECT_ID,
 } from "@braid/client-runtime";
 import type {
@@ -28,6 +27,7 @@ import {
   Paperclip,
   Plus,
   Sparkles,
+  Square,
   SquareSlash,
   Star,
   User,
@@ -89,8 +89,10 @@ export type ComposerProps = {
   thread: Thread;
   descriptor?: HostDescriptor;
   running: boolean;
-  followUpBehavior: FollowUpBehavior;
-  onFollowUpChange: (behavior: FollowUpBehavior) => void;
+  /** Cancels the active turn from the merged send/stop control. */
+  onStop?: () => void;
+  /** Whether the active turn's stop is already in flight. */
+  stopping?: boolean;
   onSubmit: (draft: ComposerDraft) => void | boolean | Promise<void | boolean>;
   /** Workspace of the thread; a cleaned workspace disables sending. */
   workspace?: Workspace | null;
@@ -327,20 +329,9 @@ function sortReasoningEfforts(efforts: string[]): string[] {
     .map((entry) => entry.value);
 }
 
-/** Whether the selected provider can accept a message into a running turn. */
-function canSteer(
-  descriptor: HostDescriptor | undefined,
-  providerId: string,
-): boolean {
-  const provider = descriptor?.available_providers.find(
-    (candidate) => candidate.provider_id === providerId,
-  );
-  // An unprobed provider is assumed capable; the host still enforces its own
-  // dispatch policy when the message arrives.
-  return provider?.capabilities.supports_active_steering ?? true;
-}
-
-/** Capabilities of the selected provider, absent when the host did not probe. */
+/**
+ * Capabilities of the selected provider, absent when the host did not probe.
+ */
 function providerCapabilities(
   descriptor: HostDescriptor | undefined,
   providerId: string,
@@ -410,7 +401,8 @@ const HOST_PANEL =
 
 /**
  * Composer for a thread: context chips, a borderless message field and one
- * grouped model list, effort, permission and follow-up controls. A workspace
+ * grouped model list, effort and permission controls; its circular send
+ * control becomes a stop control while a turn runs. A workspace
  * that is not active turns the composer read-only instead of silently
  * accepting a message the host would reject.
  */
@@ -418,8 +410,8 @@ export function Composer({
   thread,
   descriptor,
   running,
-  followUpBehavior,
-  onFollowUpChange,
+  onStop,
+  stopping = false,
   onSubmit,
   workspace,
   branchName,
@@ -645,7 +637,6 @@ export function Composer({
     .find((agent) => agent.id === providerId)
     ?.models.find((model) => model.id === modelId);
   const capabilities = providerCapabilities(descriptor, providerId);
-  const steerable = canSteer(descriptor, providerId);
   const reasoningSupported = capabilities?.supports_reasoning_effort !== false;
   const showEffort =
     reasoningSupported && (activeModel?.efforts.length ?? 0) > 0;
@@ -1005,27 +996,17 @@ export function Composer({
     );
   };
 
-  const send = (shortcut: boolean) => {
+  const send = () => {
     const message = composeExtensionMessage(text, selectedExtensions);
     if (!message || readOnly) {
       return;
     }
-    // The shortcut inverts the configured behavior for this one submission,
-    // so a steering default can still queue a single message.
-    const behavior: FollowUpBehavior = shortcut
-      ? followUpBehavior === "steer"
-        ? "queue"
-        : "steer"
-      : followUpBehavior;
-    const queueDispatch =
-      running && (behavior === "queue" || !canSteer(descriptor, providerId));
+    // A running turn always queues this follow-up behind the active one; the
+    // send control itself becomes the stop control while it runs.
     const dispatchMode: DispatchMode = running
-      ? queueDispatch
-        ? "queue_after_active"
-        : "steer_active"
+      ? "queue_after_active"
       : "start_immediately";
-    const deliveryIntent: DeliveryIntent =
-      running && queueDispatch ? "explicit" : "auto";
+    const deliveryIntent: DeliveryIntent = running ? "explicit" : "auto";
     const clearDraft = () => {
       setText("");
       setAttachments([]);
@@ -1076,11 +1057,7 @@ export function Composer({
     clearDraft();
   };
 
-  const submitLabel = running
-    ? followUpBehavior === "queue" || !steerable
-      ? "Queue"
-      : "Steer"
-    : "Send";
+  const submitLabel = "Send";
 
   const toggleMenu = (next: Exclude<ContextMenu, null>) => {
     setMenu((current) => (current === next ? null : next));
@@ -1338,7 +1315,7 @@ export function Composer({
         className="flex w-full flex-col gap-2 rounded-xl border border-border bg-surface-raised/95 px-3 py-2.5 shadow-2xl backdrop-blur"
         onSubmit={(event) => {
           event.preventDefault();
-          send(false);
+          send();
         }}
         onKeyDown={(event) => {
           if (event.key !== "Escape") {
@@ -1959,14 +1936,9 @@ export function Composer({
               if (event.key !== "Enter") {
                 return;
               }
-              if (event.ctrlKey || event.metaKey) {
-                event.preventDefault();
-                send(true);
-                return;
-              }
               if (!event.shiftKey) {
                 event.preventDefault();
-                send(false);
+                send();
               }
             }}
           />
@@ -2327,42 +2299,28 @@ export function Composer({
           </div>
 
           <div className="ml-auto flex items-center gap-1">
-            <div className="flex items-center gap-1 text-xs text-muted-foreground">
-              {steerable ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-pressed={followUpBehavior === "queue"}
-                  title="Toggle between steering a running turn and queuing the message. Ctrl/Cmd+Enter inverts for one submission."
-                  onClick={() =>
-                    onFollowUpChange(
-                      followUpBehavior === "steer" ? "queue" : "steer",
-                    )
-                  }
-                >
-                  {followUpBehavior === "steer" ? "Steer" : "Queue"}
-                </Button>
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled
-                  aria-pressed
-                  title="This agent cannot steer a running turn, so follow-ups are queued."
-                >
-                  Queue
-                </Button>
-              )}
-            </div>
             <Button
-              type="submit"
+              type={running ? "button" : "submit"}
               size="sm"
-              aria-label={submitLabel}
-              disabled={readOnly}
+              aria-label={
+                running ? (stopping ? "Stopping" : "Stop") : submitLabel
+              }
+              disabled={readOnly || (running && (stopping || !onStop))}
               className="size-8 shrink-0 rounded-full bg-foreground px-0 text-background hover:bg-foreground/90 active:bg-foreground/80"
+              onClick={running ? () => onStop?.() : undefined}
             >
-              <ArrowUp aria-hidden="true" className="size-4" />
-              <span className="sr-only">{submitLabel}</span>
+              {running ? (
+                <Square
+                  aria-hidden="true"
+                  className="size-3.5"
+                  fill="currentColor"
+                />
+              ) : (
+                <ArrowUp aria-hidden="true" className="size-4" />
+              )}
+              <span className="sr-only">
+                {running ? (stopping ? "Stopping" : "Stop") : submitLabel}
+              </span>
             </Button>
           </div>
         </div>
