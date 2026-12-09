@@ -58,7 +58,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { PanelLeft, Search, SquarePen, X } from "lucide-react";
+import { FolderPlus, PanelLeft, Search, SquarePen, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -1367,6 +1367,28 @@ export function App({ client, manager }: AppProps) {
     enabled: selectedProjectId !== null,
   });
 
+  const projectIdsKey = useMemo(
+    () => projects.map((project) => project.project_id).join(","),
+    [projects],
+  );
+  const sidebarWorkspacesQuery = useQuery({
+    queryKey: [client.hostId, "workspaces", "sidebar", projectIdsKey],
+    queryFn: async () => {
+      if (!client.http.listWorkspaces) {
+        return [] as Workspace[];
+      }
+      const lists = await Promise.all(
+        projects.map((project) =>
+          client.http
+            .listWorkspaces?.(project.project_id)
+            .catch(() => [] as Workspace[]),
+        ),
+      );
+      return lists.flatMap((rows) => rows ?? []);
+    },
+    enabled: projects.length > 0 && Boolean(client.http.listWorkspaces),
+  });
+
   // Committed `workspace_updated` events land in the store immediately, while
   // the HTTP projection lags until it is refetched; the store therefore wins
   // for a row both sources know so a status change is visible at once.
@@ -1381,6 +1403,29 @@ export function App({ client, manager }: AppProps) {
     }
     return [...byId.values()];
   }, [host?.workspacesByProject, selectedProjectId, workspacesQuery.data]);
+
+  const sidebarWorkspacesById = useMemo(() => {
+    const byId: Record<string, Workspace> = {};
+    for (const row of sidebarWorkspacesQuery.data ?? []) {
+      byId[row.workspace_id] = row;
+    }
+    for (const row of workspacesQuery.data ?? []) {
+      byId[row.workspace_id] = row;
+    }
+    for (const rows of Object.values(host?.workspacesByProject ?? {})) {
+      for (const row of rows) {
+        byId[row.workspace_id] = row;
+      }
+    }
+    return byId;
+  }, [
+    host?.workspacesByProject,
+    sidebarWorkspacesQuery.data,
+    workspacesQuery.data,
+  ]);
+
+  const activeHostName =
+    hostNames.get(client.hostId) ?? descriptor?.display_name ?? client.hostId;
 
   // The Branch menu offers an isolated checkout only where the host can create
   // one. The probe reads the working tree, so a repository initialized after the
@@ -3016,7 +3061,27 @@ export function App({ client, manager }: AppProps) {
           noProjectLabel={noProjectProject?.name ?? "No Project"}
           onSelectionChange={setFilterProjectIds}
           onAddProject={() => setNewProjectOpen(true)}
+          onCreateThread={(projectId) =>
+            void newThreadForProject(projectId, "auto")
+          }
+          onOpenProjectSettings={openProjectSettings}
+          onRevealProject={(project) =>
+            void revealProjectInFileManager(project)
+          }
+          onDeleteProject={requestProjectDelete}
+          showRevealInFinder={
+            platformMode === "tauri" && descriptor?.kind !== "remote_headless"
+          }
         />
+        <button
+          type="button"
+          aria-label="Add project"
+          title="Add project"
+          onClick={() => setNewProjectOpen(true)}
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        >
+          <FolderPlus aria-hidden="true" className="size-3.5" />
+        </button>
         <button
           type="button"
           aria-label="New thread"
@@ -3059,6 +3124,10 @@ export function App({ client, manager }: AppProps) {
           onAddProject={() => setNewProjectOpen(true)}
           mode={platformMode}
           hostKind={descriptor?.kind}
+          hostName={activeHostName}
+          providers={descriptor?.available_providers}
+          workspacesById={sidebarWorkspacesById}
+          activitiesByThread={host?.activitiesByThread}
           capabilities={descriptor?.capabilities}
           remoteFs={remoteFs}
           noProjectThreads={

@@ -1,5 +1,15 @@
+import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type { Thread } from "@braid/protocol-ts";
-import { Archive, ArchiveRestore, Clock, Pin } from "lucide-react";
+import {
+  ArchiveRestore,
+  ArrowLeftRight,
+  Check,
+  Clock,
+  GitBranch,
+  GitFork,
+  Laptop,
+  Pin,
+} from "lucide-react";
 import {
   type DragEvent,
   type FormEvent,
@@ -8,10 +18,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { AgentLogo } from "@/components/agentic/agent-logo";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { PreviewCard } from "@/components/ui/preview-card";
 import { cn } from "@/lib/utils";
 import { ThreadActionsMenu, type ThreadCopyTarget } from "./ThreadActionsMenu";
+import { ProjectBadge, threadStatusLabel } from "./thread-card-meta";
 import type { StatusDot } from "./thread-sections";
 
 const MONTHS = [
@@ -77,10 +90,24 @@ export function formatRelativeActivity(
 
 export type ThreadRowProps = {
   thread: Thread;
-  /** Project the row is grouped under; also supplies its copy values. */
+  /** Project the thread belongs to; supplies its badge, label and copy values. */
   projectId: string;
   projectName: string;
   projectPath: string;
+  /** Host name displayed in the card footer and hover detail card. */
+  hostName?: string;
+  /** Workspace or project branch shown in the hover detail card. */
+  branchName?: string | null;
+  /** Human-readable model label shown in the hover detail card. */
+  modelLabel?: string;
+  /** Previous provider id when a handoff activity has been observed. */
+  handedOffFromProvider?: string | null;
+  /** Human-readable previous provider name for the hover detail card. */
+  handedOffFromLabel?: string | null;
+  /** Title of the source thread when this thread was forked. */
+  forkSourceTitle?: string | null;
+  /** Suppresses the hover detail card while another overlay owns the row. */
+  previewDisabled?: boolean;
   /** Whether the workspace currently shows this thread. */
   selected: boolean;
   /** Whether the row belongs to the sidebar's multi-selection. */
@@ -108,16 +135,22 @@ export type ThreadRowProps = {
 };
 
 /**
- * One sidebar conversation row. The title button selects the thread; hovering
- * or focusing the row reveals its sibling arrangement and actions controls,
- * and the title swaps for an inline editor while renaming. The title, status
- * dot, relative activity and snooze marker are the only visible metadata.
+ * One sidebar conversation card. Three rows frame the project identity and
+ * quick actions, the conversation subject, and the host with provider marks;
+ * hovering reveals a floating detail card to the right with full metadata.
  */
 export function ThreadRow({
   thread,
   projectId,
   projectName,
   projectPath,
+  hostName,
+  branchName,
+  modelLabel,
+  handedOffFromProvider,
+  handedOffFromLabel,
+  forkSourceTitle,
+  previewDisabled = false,
   selected,
   multiSelected = false,
   nowMs,
@@ -140,6 +173,7 @@ export function ThreadRow({
   const [draft, setDraft] = useState("");
   const [copyError, setCopyError] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const seenRenameRequest = useRef(renameRequest);
 
@@ -174,6 +208,14 @@ export function ThreadRow({
     thread.updated_at < MIN_ACTIVITY_MS
       ? ""
       : formatRelativeActivity(thread.updated_at, nowMs);
+  const hostLabel = hostName?.trim() || "This host";
+  const effectiveBranch =
+    projectId !== NO_PROJECT_ID && branchName?.trim()
+      ? branchName.trim()
+      : null;
+  const showHandoffMark =
+    Boolean(handedOffFromProvider) && handedOffFromProvider !== thread.provider;
+  const showStatusInPreview = thread.status !== "idle";
 
   const beginRename = () => {
     setDraft(title);
@@ -207,214 +249,370 @@ export function ThreadRow({
     }
   };
 
-  return (
-    <article
-      data-thread-card
-      data-thread-id={thread.thread_id}
-      data-status-dot={statusDot}
-      data-archived={archived ? "true" : undefined}
-      data-snoozed={snoozed ? "true" : undefined}
-      data-selected={multiSelected ? "true" : undefined}
-      aria-label={title}
-      aria-current={selected ? "true" : undefined}
-      draggable
-      onDragStart={(event) => onDragStart?.(thread, event)}
-      onClick={(event) => {
-        if (event.metaKey || event.ctrlKey || event.shiftKey) {
-          onRowClick?.(thread, event);
-        }
-      }}
-      onKeyDown={(event) => {
-        if (event.key !== "Enter" && event.key !== " ") {
-          return;
-        }
-        if (event.metaKey || event.ctrlKey || event.shiftKey) {
-          event.preventDefault();
-          onRowClick?.(thread, event);
-        }
-      }}
-      onContextMenu={(event) => onContextMenu?.(thread, event)}
-      className={cn(
-        "group relative rounded-md transition-colors",
-        multiSelected
-          ? "bg-accent/15 ring-1 ring-accent/40"
-          : selected
-            ? "bg-surface-muted"
-            : "hover:bg-surface-muted/50",
-      )}
+  const previewContent = (
+    <div
+      data-thread-preview-card={thread.thread_id}
+      className="flex flex-col gap-2.5"
     >
-      {editing ? (
-        <form onSubmit={submitRename} className="px-2 py-1">
-          <input
-            ref={renameInputRef}
-            aria-label="Thread title"
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") {
-                event.preventDefault();
-                setEditing(false);
-              }
-            }}
-            className={cn(
-              "w-full rounded-sm border border-border bg-surface-raised px-1.5 py-0.5 text-sm text-foreground",
-              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-            )}
-          />
-        </form>
-      ) : (
-        <button
-          type="button"
-          aria-label={title}
-          onClick={() => onSelect?.(thread.thread_id, projectId)}
-          className={cn(
-            "flex w-full items-center gap-2 px-2 py-1.5 pr-12 text-left text-sm",
-            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-            selected ? "font-medium text-foreground" : "text-muted-foreground",
-          )}
-        >
-          {statusDot === "none" ? (
-            <span aria-hidden="true" className="size-1.5 shrink-0" />
-          ) : (
+      <p className="break-words text-[13px] font-medium leading-snug text-foreground">
+        {title}
+      </p>
+      <dl className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2">
+          <dt className="sr-only">Project</dt>
+          <ProjectBadge projectId={projectId} projectName={projectName} />
+          <dd className="min-w-0 truncate">{projectName}</dd>
+        </div>
+        <div className="flex items-center gap-2">
+          <dt className="sr-only">Host</dt>
+          <Laptop aria-hidden="true" className="size-3.5 shrink-0" />
+          <dd className="min-w-0 truncate">{hostLabel}</dd>
+        </div>
+        {effectiveBranch ? (
+          <div className="flex items-center gap-2">
+            <dt className="sr-only">Branch</dt>
+            <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
+            <dd className="min-w-0 truncate">{effectiveBranch}</dd>
+          </div>
+        ) : null}
+        {modelLabel ? (
+          <div className="flex items-center gap-2">
+            <dt className="sr-only">Model</dt>
+            <AgentLogo
+              providerId={thread.provider}
+              monochrome
+              className="size-3.5 shrink-0"
+            />
+            <dd className="min-w-0 truncate">{modelLabel}</dd>
+          </div>
+        ) : null}
+        {handedOffFromLabel ? (
+          <div className="flex items-center gap-2">
+            <dt className="sr-only">Handoff</dt>
+            <ArrowLeftRight aria-hidden="true" className="size-3.5 shrink-0" />
+            <dd className="min-w-0 truncate">
+              Handed off from {handedOffFromLabel}
+            </dd>
+          </div>
+        ) : null}
+        {thread.forked_from_thread_id ? (
+          <div className="flex items-center gap-2">
+            <dt className="sr-only">Fork</dt>
+            <GitFork aria-hidden="true" className="size-3.5 shrink-0" />
+            <dd className="min-w-0 truncate">
+              Forked from {forkSourceTitle?.trim() || "previous thread"}
+            </dd>
+          </div>
+        ) : null}
+        {showStatusInPreview ? (
+          <div className="flex items-center gap-2">
+            <dt className="sr-only">Status</dt>
             <span
               aria-hidden="true"
-              data-status-signal={statusDot}
               className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                DOT_CLASS[statusDot],
+                "mx-1 size-1.5 shrink-0 rounded-full",
+                statusDot === "none"
+                  ? "bg-muted-foreground"
+                  : DOT_CLASS[statusDot],
               )}
             />
-          )}
-          <span className="min-w-0 flex-1 truncate">{title}</span>
-          {snoozed ? (
-            <span
-              data-thread-marker="snoozed"
-              className="shrink-0 rounded-sm bg-surface-raised px-1 text-[10px] text-muted-foreground"
-            >
-              Snoozed
-            </span>
-          ) : null}
-          {activity ? (
-            <span
-              className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
-              title={new Date(thread.updated_at).toLocaleString()}
-            >
-              {activity}
-            </span>
-          ) : null}
-        </button>
-      )}
+            <dd className="min-w-0 truncate">
+              {threadStatusLabel(thread.status)}
+            </dd>
+          </div>
+        ) : null}
+      </dl>
+    </div>
+  );
+
+  const headerMetaRow = (
+    <div className="flex h-5 w-full items-center justify-between gap-2">
+      <div className="flex min-w-0 items-center gap-1.5">
+        <ProjectBadge projectId={projectId} projectName={projectName} />
+        <span className="min-w-0 truncate text-[11px] leading-none text-muted-foreground">
+          {projectName}
+        </span>
+      </div>
       <div
         className={cn(
-          "pointer-events-none absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 transition-opacity",
-          "group-hover:pointer-events-auto group-hover:opacity-100",
-          "group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+          "flex shrink-0 items-center gap-1.5 transition-opacity",
+          menuOpen
+            ? "opacity-0"
+            : "group-hover:opacity-0 group-focus-within:opacity-0",
         )}
       >
-        <button
-          type="button"
-          aria-label={pinned ? "Unpin thread" : "Pin thread"}
-          title={pinned ? "Unpin thread" : "Pin thread"}
-          onClick={(event) => {
-            event.stopPropagation();
-            if (pinned) {
-              onUnpin?.(thread.thread_id);
-            } else {
-              onPin?.(thread.thread_id);
-            }
-          }}
-          className={cn(
-            "inline-flex size-5 items-center justify-center rounded-sm bg-surface-raised text-muted-foreground transition-colors",
-            "hover:bg-surface-muted hover:text-foreground",
-            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-          )}
-        >
-          <Pin aria-hidden="true" className="size-3.5" />
-        </button>
-        <button
-          type="button"
-          aria-label="Snooze thread"
-          title="Snooze thread"
-          onClick={(event) => {
-            event.stopPropagation();
-            onSnooze?.(thread.thread_id);
-          }}
-          className={cn(
-            "inline-flex size-5 items-center justify-center rounded-sm bg-surface-raised text-muted-foreground transition-colors",
-            "hover:bg-surface-muted hover:text-foreground",
-            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-          )}
-        >
-          <Clock aria-hidden="true" className="size-3.5" />
-        </button>
-        <button
-          type="button"
-          aria-label={archived ? "Unarchive thread" : "Archive thread"}
-          title={archived ? "Unarchive thread" : "Archive thread"}
-          onClick={(event) => {
-            event.stopPropagation();
-            if (archived) {
-              onUnarchive?.(thread.thread_id);
-            } else {
-              onArchive?.(thread.thread_id);
-            }
-          }}
-          className={cn(
-            "inline-flex size-5 items-center justify-center rounded-sm bg-surface-raised text-muted-foreground transition-colors",
-            "hover:bg-surface-muted hover:text-foreground",
-            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-          )}
-        >
-          {archived ? (
-            <ArchiveRestore aria-hidden="true" className="size-3.5" />
-          ) : (
-            <Archive aria-hidden="true" className="size-3.5" />
-          )}
-        </button>
-        <ThreadActionsMenu
-          archived={archived}
-          onRename={beginRename}
-          onCopy={(target) => void copyValue(target)}
-          onArchive={() => onArchive?.(thread.thread_id)}
-          onUnarchive={() => onUnarchive?.(thread.thread_id)}
-          onDelete={() => setConfirmingDelete(true)}
-        />
+        {pinned ? (
+          <Pin
+            aria-hidden="true"
+            data-thread-marker="pinned"
+            className="size-3 shrink-0 text-muted-foreground/75"
+          />
+        ) : null}
+        {snoozed ? (
+          <span
+            data-thread-marker="snoozed"
+            className="shrink-0 rounded-sm bg-surface-raised px-1 py-0.5 text-[10px] leading-none text-muted-foreground"
+          >
+            Snoozed
+          </span>
+        ) : null}
+        {activity ? (
+          <span
+            className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground/80"
+            title={new Date(thread.updated_at).toLocaleString()}
+          >
+            {activity}
+          </span>
+        ) : null}
       </div>
-      {copyError ? (
-        <p role="alert" className="px-2 pb-1 text-[11px] text-danger">
-          {copyError}
-        </p>
-      ) : null}
-      <Dialog
-        open={confirmingDelete}
-        onOpenChange={(open) => {
-          if (!open) {
-            setConfirmingDelete(false);
+    </div>
+  );
+
+  const footerRow = (
+    <div className="flex w-full items-center justify-between gap-2">
+      <span
+        data-thread-host
+        className="flex min-w-0 items-center gap-1.5 text-[11px] leading-none text-muted-foreground/80"
+      >
+        <Laptop aria-hidden="true" className="size-3 shrink-0 opacity-80" />
+        <span className="min-w-0 truncate">{hostLabel}</span>
+      </span>
+      <span className="flex shrink-0 items-center gap-1 text-muted-foreground/65">
+        {showHandoffMark && handedOffFromProvider ? (
+          <AgentLogo
+            providerId={handedOffFromProvider}
+            monochrome
+            className="size-3.5"
+          />
+        ) : null}
+        <AgentLogo
+          providerId={thread.provider}
+          monochrome
+          className="size-3.5"
+        />
+      </span>
+    </div>
+  );
+
+  return (
+    <PreviewCard
+      content={previewContent}
+      disabled={editing || confirmingDelete || menuOpen || previewDisabled}
+    >
+      <article
+        data-thread-card
+        data-thread-id={thread.thread_id}
+        data-project-id={projectId}
+        data-status-dot={statusDot}
+        data-archived={archived ? "true" : undefined}
+        data-snoozed={snoozed ? "true" : undefined}
+        data-pinned={pinned ? "true" : undefined}
+        data-selected={multiSelected ? "true" : undefined}
+        aria-label={title}
+        aria-current={selected ? "true" : undefined}
+        draggable
+        onDragStart={(event) => onDragStart?.(thread, event)}
+        onClick={(event) => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey) {
+            onRowClick?.(thread, event);
           }
         }}
-        title="Delete thread"
-        description={`Delete "${title}" and its turns? This cannot be undone.`}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" && event.key !== " ") {
+            return;
+          }
+          if (event.metaKey || event.ctrlKey || event.shiftKey) {
+            event.preventDefault();
+            onRowClick?.(thread, event);
+          }
+        }}
+        onContextMenu={(event) => onContextMenu?.(thread, event)}
+        className={cn(
+          "group relative rounded-lg transition-colors",
+          multiSelected
+            ? "bg-accent/15 ring-1 ring-accent/40"
+            : selected
+              ? "bg-surface-muted/90"
+              : "hover:bg-surface-muted/55",
+        )}
       >
-        <div className="flex justify-end gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setConfirmingDelete(false)}
+        {editing ? (
+          <div className="flex flex-col gap-1.5 px-2.5 py-2">
+            {headerMetaRow}
+            <form onSubmit={submitRename}>
+              <input
+                ref={renameInputRef}
+                aria-label="Thread title"
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setEditing(false);
+                  }
+                }}
+                className={cn(
+                  "w-full rounded-sm border border-border bg-surface-raised px-1.5 py-0.5 text-[13px] font-medium text-foreground",
+                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                )}
+              />
+            </form>
+            {footerRow}
+          </div>
+        ) : (
+          <button
+            type="button"
+            aria-label={title}
+            onClick={() => onSelect?.(thread.thread_id, projectId)}
+            className={cn(
+              "flex w-full flex-col gap-1.5 rounded-lg px-2.5 py-2 text-left",
+              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            )}
           >
-            Cancel
-          </Button>
-          <Button
-            variant="danger"
-            size="sm"
-            onClick={() => {
+            {headerMetaRow}
+            <div className="flex w-full items-center gap-1.5">
+              {statusDot === "none" ? null : (
+                <span
+                  aria-hidden="true"
+                  data-status-signal={statusDot}
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    DOT_CLASS[statusDot],
+                  )}
+                />
+              )}
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
+                  selected ? "text-foreground" : "text-foreground/90",
+                )}
+              >
+                {title}
+              </span>
+            </div>
+            {footerRow}
+          </button>
+        )}
+
+        {editing ? null : (
+          <div
+            className={cn(
+              "pointer-events-none absolute top-1.5 right-2 flex items-center gap-1 rounded-md px-1 py-0.5 opacity-0 transition-opacity",
+              selected
+                ? "bg-surface-muted/95"
+                : "bg-surface-muted/90 group-hover:bg-surface-muted/95",
+              menuOpen
+                ? "pointer-events-auto opacity-100"
+                : "group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+            )}
+          >
+            {archived ? (
+              <button
+                type="button"
+                aria-label="Unarchive thread"
+                title="Unarchive thread"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onUnarchive?.(thread.thread_id);
+                }}
+                className={cn(
+                  "inline-flex h-5 items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium text-muted-foreground transition-colors",
+                  "hover:bg-surface-raised hover:text-foreground",
+                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                )}
+              >
+                <ArchiveRestore aria-hidden="true" className="size-3" />
+                <span>Restore</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  aria-label="Snooze thread"
+                  title="Snooze thread"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onSnooze?.(thread.thread_id);
+                  }}
+                  className={cn(
+                    "inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors",
+                    "hover:bg-surface-raised hover:text-foreground",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                  )}
+                >
+                  <Clock aria-hidden="true" className="size-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Archive thread"
+                  title="Archive thread"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onArchive?.(thread.thread_id);
+                  }}
+                  className={cn(
+                    "inline-flex h-5 items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium text-muted-foreground transition-colors",
+                    "hover:bg-surface-raised hover:text-foreground",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                  )}
+                >
+                  <Check aria-hidden="true" className="size-3.5" />
+                  <span>Archive</span>
+                </button>
+              </>
+            )}
+            <ThreadActionsMenu
+              archived={archived}
+              pinned={pinned}
+              onPin={() => onPin?.(thread.thread_id)}
+              onUnpin={() => onUnpin?.(thread.thread_id)}
+              onRename={beginRename}
+              onCopy={(target) => void copyValue(target)}
+              onArchive={() => onArchive?.(thread.thread_id)}
+              onUnarchive={() => onUnarchive?.(thread.thread_id)}
+              onDelete={() => setConfirmingDelete(true)}
+              onOpenChange={setMenuOpen}
+            />
+          </div>
+        )}
+
+        {copyError ? (
+          <p role="alert" className="px-2.5 pb-1.5 text-[11px] text-danger">
+            {copyError}
+          </p>
+        ) : null}
+
+        <Dialog
+          open={confirmingDelete}
+          onOpenChange={(open) => {
+            if (!open) {
               setConfirmingDelete(false);
-              onDelete?.(thread.thread_id);
-            }}
-          >
-            Delete thread
-          </Button>
-        </div>
-      </Dialog>
-    </article>
+            }
+          }}
+          title="Delete thread"
+          description={`Delete "${title}" and its turns? This cannot be undone.`}
+        >
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setConfirmingDelete(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => {
+                setConfirmingDelete(false);
+                onDelete?.(thread.thread_id);
+              }}
+            >
+              Delete thread
+            </Button>
+          </div>
+        </Dialog>
+      </article>
+    </PreviewCard>
   );
 }

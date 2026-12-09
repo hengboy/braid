@@ -1751,15 +1751,9 @@ describe("real App workbench wiring", () => {
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
-    const braidRow = within(sidebar).getByRole("button", {
-      name: "braid",
-    });
-    expect(braidRow).toHaveAttribute("aria-expanded", "true");
-    fireEvent.click(braidRow);
-    expect(braidRow).toHaveAttribute("aria-expanded", "false");
-    expect(
-      within(sidebar).queryByText("Approval thread"),
-    ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(within(sidebar).getByText("Approval thread")).toBeInTheDocument(),
+    );
 
     await openHostPopover();
     const switcher = screen.getByTestId("host-switcher");
@@ -1773,7 +1767,6 @@ describe("real App workbench wiring", () => {
     expect(
       await within(sidebar).findByText("Approval thread"),
     ).toBeInTheDocument();
-    expect(braidRow).toHaveAttribute("aria-expanded", "true");
     expect(
       sidebar.querySelector('[data-thread-id="thread-2"]'),
     ).toHaveAttribute("aria-current", "true");
@@ -3586,10 +3579,14 @@ describe("project actions reveal visibility by host", () => {
   }
 
   async function openActions(): Promise<void> {
-    const header = document.querySelector('[data-project-id="proj-1"]');
-    expect(header, "project header in the grouped list").not.toBeNull();
-    const row = (header as HTMLElement).closest("div") as HTMLElement | null;
-    expect(row, "project row").not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Project filter" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Project filter",
+    });
+    const row = dialog.querySelector(
+      '[data-option-value="proj-1"]',
+    ) as HTMLElement | null;
+    expect(row, "project row in project filter").not.toBeNull();
     fireEvent.mouseEnter(row as HTMLElement);
     const trigger = within(row as HTMLElement).queryByRole("button", {
       name: "Project actions",
@@ -3630,18 +3627,16 @@ describe("project actions reveal visibility by host", () => {
     web.unmount();
 
     platformHarness.mode = "tauri";
-    const Sidebar = ProjectSidebar as unknown as ComponentType<
-      Record<string, unknown>
-    >;
+    const remote = createWiredHarness("thread-2");
+    remote.client.store.setHostDescriptor(remote.client.hostId, {
+      ...(remote.client.store.getState().hosts[remote.client.hostId]
+        ?.descriptor as HostDescriptor),
+      kind: "remote_headless",
+    });
     render(
-      <Sidebar
-        projects={[trayProject("proj-1", "braid")]}
-        threadsByProject={{ "proj-1": [] }}
-        selectedProjectId="proj-1"
-        mode="tauri"
-        hostKind="remote_headless"
-        onCreateProject={vi.fn(async () => undefined)}
-      />,
+      <AppProviders>
+        <App client={remote.client} manager={remote.manager} />
+      </AppProviders>,
     );
     await openActions();
     expect(menuHas(/copy project name/i)).toBe(true);
@@ -3959,9 +3954,10 @@ describe("Step 8 arrangement on the active host", () => {
     fireEvent.click(
       within(card.closest("[data-thread-card]") as HTMLElement).getByRole(
         "button",
-        { name: "Pin thread" },
+        { name: "Thread actions" },
       ),
     );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin" }));
 
     await waitFor(() =>
       expect(

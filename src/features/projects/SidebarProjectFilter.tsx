@@ -1,5 +1,6 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
-import { Plus } from "lucide-react";
+import type { Project } from "@braid/protocol-ts";
+import { Plus, SquarePen } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,12 +10,13 @@ import {
 } from "@/components/ui/combobox";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { cn } from "@/lib/utils";
+import { ProjectActionsMenu, ProjectBadge } from "../thread";
 
 const ALL_PROJECTS = "__all__";
 
 export type SidebarProjectFilterProps = {
   /** Visible projects of the active host; the hidden space is separate. */
-  projects: Array<{ project_id: string; name: string }>;
+  projects: Project[];
   /** Chosen project ids; an empty list means every project. */
   selectedProjectIds: string[];
   /** Whether the hidden No Project space currently has active threads. */
@@ -24,12 +26,22 @@ export type SidebarProjectFilterProps = {
   onSelectionChange: (projectIds: string[]) => void;
   /** Opens the shared project registration dialog. */
   onAddProject: () => void;
+  /** Creates a thread directly inside the chosen project. */
+  onCreateThread?: (projectId: string) => void;
+  /** Opens the settings dialog focused on the named project. */
+  onOpenProjectSettings?: (projectId: string) => void;
+  /** Reveals the named project's checkout in the file manager. */
+  onRevealProject?: (project: Project) => void;
+  /** Deletes the named project; a rejection keeps the row in place. */
+  onDeleteProject?: (projectId: string) => Promise<void> | void;
+  /** Whether the active host can reveal a project in the file manager. */
+  showRevealInFinder?: boolean;
 };
 
 /**
- * Project filter popup. A plain click replaces the selection, Cmd/Ctrl-click adds
- * to or removes from it, and All projects clears it. The popup is non-modal so
- * the operator can keep browsing the sidebar while a filter is applied.
+ * Project filter and management popup. A plain click replaces the selection,
+ * Cmd/Ctrl-click adds to or removes from it, All projects clears it, and each
+ * project row exposes New Thread and project lifecycle actions.
  */
 export function SidebarProjectFilter({
   projects,
@@ -38,8 +50,14 @@ export function SidebarProjectFilter({
   noProjectLabel = "No Project",
   onSelectionChange,
   onAddProject,
+  onCreateThread,
+  onOpenProjectSettings,
+  onRevealProject,
+  onDeleteProject,
+  showRevealInFinder = false,
 }: SidebarProjectFilterProps) {
   const [open, setOpen] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -47,8 +65,12 @@ export function SidebarProjectFilter({
       return;
     }
     const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target && rootRef.current?.contains(target)) {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (rootRef.current?.contains(target) ||
+          target.closest('[role="menu"], [role="menuitem"]'))
+      ) {
         return;
       }
       setOpen(false);
@@ -59,19 +81,114 @@ export function SidebarProjectFilter({
 
   useEscapeDismiss(open, () => setOpen(false));
 
+  const copyProjectName = async (name: string) => {
+    try {
+      await navigator.clipboard.writeText(name);
+      setActionError(null);
+    } catch {
+      setActionError("Could not copy the project name to the clipboard.");
+    }
+  };
+
+  const removeProject = async (projectId: string) => {
+    setActionError(null);
+    try {
+      await onDeleteProject?.(projectId);
+    } catch {
+      setActionError("Could not delete the project.");
+    }
+  };
+
   const options = useMemo<ComboboxOption[]>(() => {
     const rows: ComboboxOption[] = [
       { value: ALL_PROJECTS, label: "All projects" },
       ...projects.map((project) => ({
         value: project.project_id,
         label: project.name,
+        leading: (
+          <ProjectBadge
+            projectId={project.project_id}
+            projectName={project.name}
+          />
+        ),
+        trailing: (
+          <>
+            {onCreateThread ? (
+              <button
+                type="button"
+                aria-label={`New thread in ${project.name}`}
+                title="New Thread"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setOpen(false);
+                  onCreateThread(project.project_id);
+                }}
+                className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                <SquarePen aria-hidden="true" className="size-3.5" />
+              </button>
+            ) : null}
+            {onOpenProjectSettings || onDeleteProject || onRevealProject ? (
+              <ProjectActionsMenu
+                showRevealInFinder={showRevealInFinder}
+                onCopyName={() => {
+                  void copyProjectName(project.name);
+                }}
+                onOpenSettings={() => {
+                  setOpen(false);
+                  onOpenProjectSettings?.(project.project_id);
+                }}
+                onRevealInFinder={() => {
+                  setOpen(false);
+                  onRevealProject?.(project);
+                }}
+                onDelete={() => {
+                  void removeProject(project.project_id);
+                }}
+              />
+            ) : null}
+          </>
+        ),
       })),
     ];
     if (showNoProject) {
-      rows.push({ value: NO_PROJECT_ID, label: noProjectLabel });
+      rows.push({
+        value: NO_PROJECT_ID,
+        label: noProjectLabel,
+        leading: (
+          <ProjectBadge
+            projectId={NO_PROJECT_ID}
+            projectName={noProjectLabel}
+          />
+        ),
+        trailing: onCreateThread ? (
+          <button
+            type="button"
+            aria-label={`New thread in ${noProjectLabel}`}
+            title="New Thread"
+            onClick={(event) => {
+              event.stopPropagation();
+              setOpen(false);
+              onCreateThread(NO_PROJECT_ID);
+            }}
+            className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <SquarePen aria-hidden="true" className="size-3.5" />
+          </button>
+        ) : undefined,
+      });
     }
     return rows;
-  }, [noProjectLabel, projects, showNoProject]);
+  }, [
+    noProjectLabel,
+    onCreateThread,
+    onDeleteProject,
+    onOpenProjectSettings,
+    onRevealProject,
+    projects,
+    showNoProject,
+    showRevealInFinder,
+  ]);
 
   const selected =
     selectedProjectIds.length === 0 ? [ALL_PROJECTS] : selectedProjectIds;
@@ -104,7 +221,9 @@ export function SidebarProjectFilter({
           "inline-flex size-7 items-center justify-center rounded-sm text-muted-foreground transition-colors",
           "hover:bg-surface-muted hover:text-foreground",
           "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-          open ? "bg-surface-muted text-foreground" : "",
+          open || selectedProjectIds.length > 0
+            ? "bg-surface-muted text-foreground"
+            : "",
         )}
       >
         <svg
@@ -133,6 +252,11 @@ export function SidebarProjectFilter({
             selected={selected}
             onSelect={select}
           />
+          {actionError ? (
+            <p role="alert" className="px-2 text-[11px] text-danger">
+              {actionError}
+            </p>
+          ) : null}
           <Button
             type="button"
             size="sm"

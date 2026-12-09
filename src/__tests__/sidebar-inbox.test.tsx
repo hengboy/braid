@@ -9,6 +9,7 @@ import type {
   Thread,
   ThreadSearchResult,
   Turn,
+  Workspace,
 } from "@braid/protocol-ts";
 import {
   act,
@@ -247,7 +248,7 @@ function createFakeClient() {
           }),
         );
       }),
-      listWorkspaces: vi.fn(async () => []),
+      listWorkspaces: vi.fn(async () => [] as Workspace[]),
       listTurns: vi.fn(async () => [] as Turn[]),
       listCheckpoints: vi.fn(async () => []),
       listArchivedThreads: vi.fn(async () => [] as Thread[]),
@@ -469,10 +470,10 @@ describe("project-grouped sidebar search and filter", () => {
     client.http.searchThreads.mockResolvedValue({ results: [] });
 
     renderApp(client);
-    const root = await sidebar();
+    await sidebar();
     await waitFor(() =>
       expect(
-        within(root).getByRole("button", { name: /^Alpha$/ }),
+        within(listScroller()).getByText("Alpha thread"),
       ).toBeInTheDocument(),
     );
     const input = searchbox();
@@ -492,9 +493,6 @@ describe("project-grouped sidebar search and filter", () => {
       ).toBeInTheDocument();
     });
     expect(within(listScroller()).queryByText("Alpha thread")).toBeNull();
-    expect(
-      within(listScroller()).queryByRole("button", { name: /^Alpha$/ }),
-    ).toBeNull();
     expect(archivedRegion()).toBeInTheDocument();
   });
 
@@ -506,7 +504,7 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     const list = listScroller();
-    await within(list).findByRole("button", { name: /^Alpha$/ });
+    await within(list).findByText("Alpha thread");
     fireEvent.change(searchbox(), { target: { value: "   " } });
     await new Promise((resolve) => setTimeout(resolve, 400));
 
@@ -661,7 +659,7 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     const list = listScroller();
-    await within(list).findByRole("button", { name: /^Alpha$/ });
+    await within(list).findByText("Alpha thread");
     fireEvent.change(searchbox(), { target: { value: "boom" } });
     await waitFor(() => expect(client.http.searchThreads).toHaveBeenCalled());
     await waitFor(() =>
@@ -723,15 +721,9 @@ describe("project-grouped sidebar search and filter", () => {
     renderApp(client);
     const list = listScroller();
     await waitFor(() => {
-      expect(
-        within(list).getByRole("button", { name: /^Alpha$/ }),
-      ).toBeInTheDocument();
-      expect(
-        within(list).getByRole("button", { name: /^Beta$/ }),
-      ).toBeInTheDocument();
-      expect(
-        within(list).getByRole("button", { name: /^Gamma$/ }),
-      ).toBeInTheDocument();
+      expect(within(list).getByText("Alpha thread")).toBeInTheDocument();
+      expect(within(list).getByText("Beta thread")).toBeInTheDocument();
+      expect(within(list).getByText("Gamma thread")).toBeInTheDocument();
     });
     expect(visibleThreadTitles(list)).toEqual(
       expect.arrayContaining(["Alpha thread", "Beta thread", "Gamma thread"]),
@@ -763,7 +755,6 @@ describe("project-grouped sidebar search and filter", () => {
       expect(within(list).queryByText("Beta thread")).toBeNull();
       expect(within(list).getByText("Alpha thread")).toBeInTheDocument();
       expect(within(list).getByText("Gamma thread")).toBeInTheDocument();
-      expect(within(list).queryByRole("button", { name: /^Beta$/ })).toBeNull();
     });
     // Archived stays fixed while filtering.
     expect(archivedRegion()).toBeInTheDocument();
@@ -825,7 +816,6 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     const list = listScroller();
-    await within(list).findByRole("button", { name: /^Alpha$/ });
     await waitFor(() => {
       expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(3);
     });
@@ -951,6 +941,7 @@ describe("project-grouped sidebar search and filter", () => {
   });
 
   it("hides the No Project group when its thread list settles empty", async () => {
+    const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -959,21 +950,22 @@ describe("project-grouped sidebar search and filter", () => {
     projectsByThread.set(NO_PROJECT_ID, []);
 
     renderApp(client);
-    const root = await sidebar();
+    await sidebar();
     await waitFor(() =>
       expect(
-        within(root).getByRole("button", { name: /^Alpha$/ }),
+        within(listScroller()).getByText("Alpha thread"),
       ).toBeInTheDocument(),
     );
     await waitFor(() =>
       expect(client.http.listThreads).toHaveBeenCalledWith(NO_PROJECT_ID),
     );
 
+    const filter = await openFilter(user);
     expect(
-      within(root).queryByRole("button", { name: /^No Project$/ }),
+      within(filter).queryByRole("option", { name: "No Project" }),
     ).toBeNull();
     expect(
-      within(root).queryByRole("button", {
+      within(filter).queryByRole("button", {
         name: "New thread in No Project",
       }),
     ).toBeNull();
@@ -1073,6 +1065,7 @@ describe("project-grouped sidebar search and filter", () => {
   });
 
   it("creates in the current project from the project row action", async () => {
+    const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -1080,11 +1073,18 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     await sidebar();
-    const create = await screen.findByRole("button", {
-      name: "New thread in Alpha",
-    });
-    fireEvent.click(create);
-    fireEvent.click(create);
+    await waitFor(() =>
+      expect(
+        within(listScroller()).getByText("Alpha thread"),
+      ).toBeInTheDocument(),
+    );
+    for (let index = 0; index < 2; index += 1) {
+      const filter = await openFilter(user);
+      const create = await within(filter).findByRole("button", {
+        name: "New thread in Alpha",
+      });
+      fireEvent.click(create);
+    }
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(2),
     );
@@ -1102,8 +1102,16 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     await sidebar();
+    await waitFor(() =>
+      expect(
+        within(listScroller()).getByText("Scratch thread"),
+      ).toBeInTheDocument(),
+    );
+    const filter = await openFilter(user);
     await user.click(
-      await screen.findByRole("button", { name: "New thread in No Project" }),
+      await within(filter).findByRole("button", {
+        name: "New thread in No Project",
+      }),
     );
     await waitFor(() =>
       expect(dispatched(client, "thread_create")).toHaveLength(1),
@@ -1131,7 +1139,6 @@ describe("project-grouped sidebar search and filter", () => {
     renderApp(client);
     await openThread(user, "Alpha thread");
     const list = listScroller();
-    await within(list).findByRole("button", { name: /^Alpha$/ });
     expect(within(list).getByText("Alpha thread")).toBeInTheDocument();
     // The stored view mode never restores the flat inbox or its controls.
     expect(screen.queryByRole("button", { name: "View options" })).toBeNull();
@@ -1238,8 +1245,6 @@ describe("project-grouped sidebar search and filter", () => {
     expect(rows[0]).toHaveTextContent("Gamma");
   });
 });
-
-const FOLDER_ICON_CLASS = "size-3.5";
 
 function firstRawSource(sources: Record<string, string>): string {
   return Object.values(sources)[0] ?? "";
@@ -1378,7 +1383,7 @@ describe("project groups, sections and row interactions", () => {
     } as unknown as DataTransfer;
   }
 
-  it("renders project groups in display order with No Project last and one disclosure chevron", async () => {
+  it("renders a flat newest-first card stream across projects with Snoozed and fixed Archived", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -1391,16 +1396,24 @@ describe("project groups, sections and row interactions", () => {
         thread_id: "a1",
         project_id: "proj-a",
         status: "working",
-        updated_at: BASE + 200,
+        updated_at: BASE + 300,
       }),
       arranged({
         thread_id: "a2",
         project_id: "proj-a",
         status: "auth_required",
+        updated_at: BASE + 200,
+      }),
+      arranged({
+        thread_id: "b1",
+        project_id: "proj-b",
         updated_at: BASE + 100,
       }),
-      arranged({ thread_id: "b1", project_id: "proj-b" }),
-      arranged({ thread_id: "s1", project_id: NO_PROJECT_ID }),
+      arranged({
+        thread_id: "s1",
+        project_id: NO_PROJECT_ID,
+        updated_at: BASE,
+      }),
       arranged({
         thread_id: "sz",
         project_id: "proj-a",
@@ -1416,41 +1429,22 @@ describe("project groups, sections and row interactions", () => {
     ]);
     renderApp(client);
     const list = listScroller();
-    // Wait for every header before the synchronous order assertions: a partial
-    // render can otherwise resolve the query with only the last group present.
     await waitFor(() => {
-      expect(
-        within(list).getByRole("button", { name: /^Alpha$/ }),
-      ).toBeInTheDocument();
-      expect(
-        within(list).getByRole("button", { name: /^Beta$/ }),
-      ).toBeInTheDocument();
-      expect(
-        within(list).getByRole("button", { name: /^No Project$/ }),
-      ).toBeInTheDocument();
-    });
-    const headers = within(list).getAllByRole("button", {
-      name: /^(Alpha|Beta|No Project)$/,
+      expect(card("a1")).not.toBeNull();
+      expect(card("a2")).not.toBeNull();
+      expect(card("b1")).not.toBeNull();
+      expect(card("s1")).not.toBeNull();
     });
 
-    // No Project is last and owned by a listed row; every group keeps its
-    // highest-priority dot.
-    expect(headers.map((header) => header.getAttribute("aria-label"))).toEqual([
-      "Alpha",
-      "Beta",
-      "No Project",
-    ]);
-    expect(headers.at(-1)).toHaveAttribute("aria-label", "No Project");
-    const alpha = within(list).getByRole("button", { name: /^Alpha$/ });
-    expect(alpha).toHaveAttribute("data-status-dot", "danger");
-    expect(
-      within(list).getByRole("button", { name: /^Beta$/ }),
-    ).toHaveAttribute("data-status-dot", "none");
-    expect(
-      [
-        ...(alpha.parentElement?.querySelectorAll("[data-thread-card]") ?? []),
-      ].map((row) => row.getAttribute("data-thread-id")),
-    ).toEqual(["a1", "a2"]);
+    const activeIds = [
+      ...list.querySelectorAll("#sidebar-threads-list [data-thread-card]"),
+    ].map((row) => row.getAttribute("data-thread-id"));
+    expect(activeIds).toEqual(["a1", "a2", "b1", "s1"]);
+    expect(card("a1")).toHaveTextContent("Alpha");
+    expect(card("a1")).toHaveTextContent("Local Host");
+    expect(card("b1")).toHaveTextContent("Beta");
+    expect(card("s1")).toHaveTextContent("No Project");
+    expect(list.querySelector("[data-folder-header]")).toBeNull();
 
     // Old arrangement headings and controls are gone.
     for (const old of ["Pinned", "Active", "Working"]) {
@@ -1460,11 +1454,9 @@ describe("project groups, sections and row interactions", () => {
     expect(screen.queryByText("Working shelf")).toBeNull();
 
     // Snoozed is one global section inside the scroll area, with no header
-    // control or icon; its row is not in a project group.
+    // control or icon; its row leaves the active flat stream.
     expect(inRegion("Snoozed", "sz")).toBe(true);
-    expect(
-      alpha.parentElement?.querySelector('[data-thread-id="sz"]'),
-    ).toBeNull();
+    expect(activeIds).not.toContain("sz");
     const snoozedTitle = section("Snoozed").querySelector(
       "[data-section-title]",
     );
@@ -1592,7 +1584,7 @@ describe("project groups, sections and row interactions", () => {
     );
   });
 
-  it("groups conversation rows newest-first under their project without project chips", async () => {
+  it("orders cross-project flat cards newest-first with project badges and host footers", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -1642,54 +1634,42 @@ describe("project groups, sections and row interactions", () => {
 
     renderApp(client);
     const list = listScroller();
-    const alpha = await within(list).findByRole("button", { name: /^Alpha$/ });
-    await within(list).findByRole("button", { name: /^Beta$/ });
-    await within(list).findByRole("button", { name: /^Gamma$/ });
+    await waitFor(() =>
+      expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(4),
+    );
 
-    // Each group holds its own rows in newest-first order; the project name is
-    // only on the header, never a chip on a row.
-    const groupRows = (header: HTMLElement) =>
-      [
-        ...(header.parentElement?.querySelectorAll("[data-thread-card]") ?? []),
-      ].map((row) => row.getAttribute("data-thread-id"));
-    expect(
-      groupRows(within(list).getByRole("button", { name: /^Beta$/ })),
-    ).toEqual(["b-new"]);
-    expect(
-      groupRows(within(list).getByRole("button", { name: /^Gamma$/ })),
-    ).toEqual(["c-mid"]);
-    expect(groupRows(alpha)).toEqual(["a-new", "a-old"]);
+    const renderedOrder = [
+      ...list.querySelectorAll("#sidebar-threads-list [data-thread-card]"),
+    ].map((row) => row.getAttribute("data-thread-id"));
+    expect(renderedOrder).toEqual(["a-new", "b-new", "c-mid", "a-old"]);
+    expect(card("a-new")).toHaveTextContent("Alpha");
+    expect(card("b-new")).toHaveTextContent("Beta");
+    expect(card("c-mid")).toHaveTextContent("Gamma");
     for (const id of ["a-new", "a-old", "b-new", "c-mid"]) {
-      expect(card(id).textContent).not.toMatch(/Alpha|Beta|Gamma/);
+      expect(card(id).querySelector("[data-project-badge]")).not.toBeNull();
+      expect(card(id).querySelector("[data-thread-host]")).toHaveTextContent(
+        "Local Host",
+      );
+      expect(card(id).querySelector("[data-agent-logo]")).not.toBeNull();
     }
-    expect(
-      alpha.parentElement?.parentElement?.querySelector("[data-folder-header]"),
-    ).not.toBeNull();
   });
 
-  it("keeps a project header with an empty state when it owns no listed rows", async () => {
+  it("shows empty conversation state when registered projects own no threads", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
       project("proj-a", "Alpha"),
       project("proj-b", "Beta"),
     ]);
-    client.http.listThreads.mockImplementation(async (projectId: string) =>
-      projectId === "proj-a"
-        ? [arranged({ thread_id: "a1", project_id: "proj-a" })]
-        : [],
-    );
+    client.http.listThreads.mockResolvedValue([]);
     renderApp(client);
-    const root = await sidebar();
+    const list = listScroller();
     await waitFor(() =>
       expect(
-        within(root).getByRole("button", { name: /^Beta$/ }),
+        within(list).getByText("No conversations yet."),
       ).toBeInTheDocument(),
     );
-    const beta = within(root).getByRole("button", { name: /^Beta$/ });
-    expect(beta).toHaveAttribute("aria-expanded", "true");
-    expect(beta.parentElement?.textContent).toContain("No conversations yet.");
-    expect(screen.queryByRole("button", { name: /^No Project$/ })).toBeNull();
+    expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(0);
   });
 
   it("renders one empty-state line for a host with no projects", async () => {
@@ -1704,7 +1684,7 @@ describe("project groups, sections and row interactions", () => {
     expect(archivedRegion()).toBeInTheDocument();
   });
 
-  it("shows status dot and Snoozed marker but no project or archived badge", async () => {
+  it("shows project badge, host footer, status dot and Snoozed marker without PR or issue noise", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -1728,7 +1708,11 @@ describe("project groups, sections and row interactions", () => {
     expect(card("ar")).toHaveAttribute("data-archived", "true");
     expect(card("ar")).toHaveAttribute("data-status-dot", "accent");
     expect(card("ar").getAttribute("aria-label")).toBe("ar");
-    expect(card("ar").textContent).not.toMatch(/Archived|Alpha/);
+    expect(card("ar")).toHaveTextContent("Alpha");
+    expect(card("ar").textContent).not.toMatch(/\bArchived\b/);
+    expect(
+      within(card("ar")).queryByRole("button", { name: "Snooze thread" }),
+    ).toBeNull();
     expect(card("sz")).toHaveAttribute("data-snoozed", "true");
     expect(card("sz")).toHaveTextContent("Snoozed");
     expect(within(section("Archived")).getByText("ar")).toBeInTheDocument();
@@ -1737,64 +1721,162 @@ describe("project groups, sections and row interactions", () => {
     }
   });
 
-  it("keeps the home workspace when a collapsed header is re-clicked and targets that project", async () => {
-    const user = userEvent.setup();
-    const { client, projectsByThread } = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, descriptor());
+  it("renders hover preview card with full title, project, host, branch, model and handoff metadata", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      display_name: "于起宇 的MacBook Pro",
+      available_providers: [
+        {
+          provider_id: "codex",
+          display_name: "Codex",
+          version: "1.0.0",
+          health: { status: "ready", detail: null },
+          models: [
+            {
+              model_id: "gpt-5.6-luna",
+              display_name: "5.6 Luna",
+              reasoning_efforts: ["high"],
+              default_reasoning_effort: "high",
+            },
+          ],
+          capabilities: {
+            supports_active_steering: true,
+            supports_queued_messages: true,
+            supports_interrupt_restart: false,
+            supports_active_approval: true,
+            supports_reasoning_effort: true,
+            supports_plan_mode: false,
+            supports_session_resume: true,
+            supports_session_fork: false,
+            supports_subagent_events: false,
+            supports_subagent_steer: false,
+            supports_subagent_cancel: false,
+            supports_child_approval: false,
+            supports_agent_extensions: false,
+            permission_modes: ["supervised", "full_access"],
+          },
+        },
+        {
+          provider_id: "claude",
+          display_name: "Claude",
+          version: "1.0.0",
+          health: { status: "ready", detail: null },
+          models: [],
+          capabilities: {
+            supports_active_steering: false,
+            supports_queued_messages: true,
+            supports_interrupt_restart: false,
+            supports_active_approval: true,
+            supports_reasoning_effort: false,
+            supports_plan_mode: false,
+            supports_session_resume: true,
+            supports_session_fork: false,
+            supports_subagent_events: false,
+            supports_subagent_steer: false,
+            supports_subagent_cancel: false,
+            supports_child_approval: false,
+            supports_agent_extensions: false,
+            permission_modes: ["supervised", "full_access"],
+          },
+        },
+      ],
+    });
     client.http.listProjects.mockResolvedValue([
-      project("proj-a", "Alpha"),
-      project("proj-b", "Beta"),
+      project("proj-tu", "t3-ui-demo"),
     ]);
-    projectsByThread.set("proj-a", ["alpha-row"]);
-    projectsByThread.set("proj-b", ["beta-row"]);
+    client.http.listWorkspaces.mockResolvedValue([
+      {
+        workspace_id: "ws-tu",
+        project_id: "proj-tu",
+        kind: "main",
+        status: "active",
+        branch_name: "feat/sidebar-card",
+        worktree_path: "/work/t3-ui-demo",
+        created_at: 1,
+        updated_at: 1,
+        base_branch: "main",
+      },
+    ]);
     seedRows(client, [
       arranged({
-        thread_id: "alpha-row",
-        project_id: "proj-a",
-        title: "Alpha thread",
-      }),
-      arranged({
-        thread_id: "beta-row",
-        project_id: "proj-b",
-        title: "Beta thread",
+        thread_id: "preview-row",
+        project_id: "proj-tu",
+        workspace_id: "ws-tu",
+        title: "Unspecified Thread Subject",
+        provider: "codex",
+        model: "gpt-5.6-luna",
+        status: "working",
       }),
     ]);
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 10,
+        stream_id: "thread:preview-row",
+        event: {
+          type: "activity",
+          activity: {
+            activity_id: "act-1",
+            thread_id: "preview-row",
+            turn_id: null,
+            kind: "handoff",
+            summary: "Handed off from Claude",
+            payload: {
+              previous_provider: "claude",
+              next_provider: "codex",
+            },
+            created_at: BASE,
+          },
+        },
+      });
+    });
 
     renderApp(client);
-    await sidebar();
-    const list = listScroller();
-    const alpha = await within(list).findByRole("button", { name: /^Alpha$/ });
-    const home = homeButton();
-    await user.click(home);
-    expect(
-      within(threadWorkspace()).getByText("Hey, what should we build today?"),
-    ).toBeInTheDocument();
+    await waitFor(() => expect(card("preview-row")).not.toBeNull());
 
-    await user.click(alpha);
-    expect(alpha).toHaveAttribute("aria-expanded", "false");
-    await user.click(alpha);
-    expect(alpha).toHaveAttribute("aria-expanded", "true");
-
-    const workspace = threadWorkspace();
+    const row = card("preview-row");
     expect(
-      within(workspace).getByText("Hey, what should we build today?"),
-    ).toBeInTheDocument();
-    expect(
-      within(workspace).queryByRole("heading", { name: "Alpha thread" }),
-    ).toBeNull();
-    expect(within(workspace).getByText("New thread")).toBeInTheDocument();
-    expect(dispatched(client, "thread_create")).toEqual([]);
-
-    await user.click(
-      await screen.findByRole("button", { name: "New thread in Alpha" }),
+      row.querySelector('[data-project-badge="proj-tu"]'),
+    ).toHaveTextContent("TU");
+    expect(row.querySelector("[data-thread-host]")).toHaveTextContent(
+      "于起宇 的MacBook Pro",
     );
+    expect(row.querySelectorAll("[data-agent-logo]")).toHaveLength(2);
+
+    const trigger = row.parentElement as HTMLElement;
+    fireEvent.mouseMove(trigger);
+    fireEvent.pointerMove(trigger);
+    fireEvent.mouseEnter(trigger);
+    fireEvent.pointerEnter(trigger);
+
+    const popup = await waitFor(
+      () => {
+        const el = document.querySelector(
+          '[data-thread-preview-card="preview-row"]',
+        ) as HTMLElement | null;
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      },
+      { timeout: 1500 },
+    );
+
+    expect(popup).toHaveTextContent("Unspecified Thread Subject");
+    expect(popup).toHaveTextContent("t3-ui-demo");
+    expect(popup).toHaveTextContent("于起宇 的MacBook Pro");
+    expect(popup).toHaveTextContent("feat/sidebar-card");
+    expect(popup).toHaveTextContent("5.6 Luna");
+    expect(popup).toHaveTextContent("Handed off from Claude");
+    expect(popup).toHaveTextContent("Working");
+
+    fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() =>
-      expect(dispatched(client, "thread_create")).toHaveLength(1),
+      expect(
+        document.querySelector('[data-thread-preview-card="preview-row"]'),
+      ).toBeNull(),
     );
-    expect(dispatched(client, "thread_create")[0]?.project_id).toBe("proj-a");
   });
 
-  it("keeps an explicit thread visible when a collapsed header is re-clicked but targets that project", async () => {
+  it("keeps home workspace and opens explicit thread cleanly from flat cards", async () => {
     const user = userEvent.setup();
     const client = createFakeClient().client;
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -1819,11 +1901,13 @@ describe("project groups, sections and row interactions", () => {
     seedThread(client, beta, [persistedTurn(beta.thread_id)]);
 
     renderApp(client);
-    const list = listScroller();
-    const alphaHeader = await within(list).findByRole("button", {
-      name: /^Alpha$/,
-    });
+    await sidebar();
     await waitFor(() => expect(card(beta.thread_id)).not.toBeNull());
+    await user.click(homeButton());
+    expect(
+      within(threadWorkspace()).getByText("Hey, what should we build today?"),
+    ).toBeInTheDocument();
+
     fireEvent.click(
       within(card(beta.thread_id)).getByRole("button", { name: "Beta thread" }),
     );
@@ -1831,62 +1915,9 @@ describe("project groups, sections and row interactions", () => {
     expect(
       await within(workspace).findByText("Persisted archived answer"),
     ).toBeInTheDocument();
-
-    await user.click(alphaHeader);
-    expect(alphaHeader).toHaveAttribute("aria-expanded", "false");
-    await user.click(alphaHeader);
-    expect(alphaHeader).toHaveAttribute("aria-expanded", "true");
-
-    expect(
-      within(workspace).getByText("Persisted archived answer"),
-    ).toBeInTheDocument();
     expect(
       within(workspace).getByRole("heading", { name: "Beta thread" }),
     ).toBeInTheDocument();
-
-    await user.click(
-      await screen.findByRole("button", { name: "New thread in Alpha" }),
-    );
-    await waitFor(() =>
-      expect(dispatched(client, "thread_create")).toHaveLength(1),
-    );
-    expect(dispatched(client, "thread_create")[0]?.project_id).toBe("proj-a");
-  });
-
-  it("leaves the New Thread target unchanged when clicking an expanded header", async () => {
-    const user = userEvent.setup();
-    const { client, projectsByThread } = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    client.http.listProjects.mockResolvedValue([
-      project("proj-a", "Alpha"),
-      project("proj-b", "Beta"),
-    ]);
-    projectsByThread.set("proj-a", ["alpha-row"]);
-    projectsByThread.set("proj-b", ["beta-row"]);
-
-    renderApp(client);
-    const list = listScroller();
-    const alpha = await within(list).findByRole("button", { name: /^Alpha$/ });
-    const beta = within(list).getByRole("button", { name: /^Beta$/ });
-    await user.click(alpha);
-    expect(alpha).toHaveAttribute("aria-expanded", "false");
-    await user.click(alpha);
-    expect(alpha).toHaveAttribute("aria-expanded", "true");
-
-    await user.click(beta);
-    expect(beta).toHaveAttribute("aria-expanded", "false");
-    expect(within(list).queryByText("Beta thread")).toBeNull();
-    expect(screen.getByRole("button", { name: "Project" })).toHaveTextContent(
-      "Alpha",
-    );
-
-    await user.click(
-      await screen.findByRole("button", { name: "New thread in Alpha" }),
-    );
-    await waitFor(() =>
-      expect(dispatched(client, "thread_create")).toHaveLength(1),
-    );
-    expect(dispatched(client, "thread_create")[0]?.project_id).toBe("proj-a");
   });
 
   it("opens on click, toggles on Cmd/Ctrl click and extends a Shift range", async () => {
@@ -1937,7 +1968,7 @@ describe("project groups, sections and row interactions", () => {
     expect(screen.getByRole("menuitem", { name: "Copy" })).toBeInTheDocument();
   });
 
-  it("exposes pin, snooze and archive actions on hover/focus and saves inline rename on Enter", async () => {
+  it("exposes snooze, archive and overflow actions on hover/focus, pins via menu and saves inline rename on Enter", async () => {
     const user = userEvent.setup();
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -1949,21 +1980,24 @@ describe("project groups, sections and row interactions", () => {
 
     fireEvent.mouseEnter(card("row"));
     expect(
-      within(card("row")).getByRole("button", { name: "Pin thread" }),
-    ).toBeInTheDocument();
+      within(card("row")).queryByRole("button", { name: "Pin thread" }),
+    ).toBeNull();
     expect(
       within(card("row")).getByRole("button", { name: "Snooze thread" }),
     ).toBeInTheDocument();
-    expect(
-      within(card("row")).getByRole("button", { name: "Archive thread" }),
-    ).toBeInTheDocument();
+    const archiveButton = within(card("row")).getByRole("button", {
+      name: "Archive thread",
+    });
+    expect(archiveButton).toHaveTextContent("Archive");
+
     await user.click(
-      within(card("row")).getByRole("button", { name: "Pin thread" }),
+      within(card("row")).getByRole("button", { name: "Thread actions" }),
     );
+    await user.click(await screen.findByRole("menuitem", { name: "Pin" }));
     await waitFor(() =>
       expect(dispatched(client, "thread_pin")).toHaveLength(1),
     );
-    // Pinned rows remain inside their project group.
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     expect(within(listScroller()).getByText("row")).toBeInTheDocument();
 
     fireEvent.mouseEnter(card("row"));
@@ -1971,7 +2005,7 @@ describe("project groups, sections and row interactions", () => {
       within(card("row")).getByRole("button", { name: "Thread actions" }),
     );
     await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
-    const input = screen.getByRole("textbox", { name: "Thread title" });
+    const input = await screen.findByRole("textbox", { name: "Thread title" });
     await user.clear(input);
     await user.type(input, "Renamed title{Enter}");
     await waitFor(() =>
@@ -2131,7 +2165,9 @@ describe("project groups, sections and row interactions", () => {
     const intervals = vi
       .spyOn(globalThis, "setInterval")
       .mockImplementation((callback, ms, ...args) => {
-        tick = callback as () => void;
+        if (ms === 60_000) {
+          tick = callback as () => void;
+        }
         return realSetInterval(callback, ms, ...args);
       });
     try {
@@ -2141,11 +2177,10 @@ describe("project groups, sections and row interactions", () => {
 
       now.mockReturnValue(BASE + 60_000);
       act(() => tick?.());
-      const alpha = within(listScroller()).getByRole("button", {
-        name: /^Alpha$/,
-      });
       expect(
-        alpha.parentElement?.querySelector('[data-thread-id="expiring"]'),
+        listScroller().querySelector(
+          '#sidebar-threads-list [data-thread-id="expiring"]',
+        ),
       ).not.toBeNull();
       expect(screen.queryByRole("region", { name: "Snoozed" })).toBeNull();
       expect(dispatched(client, "thread_wake")).toEqual([]);
@@ -2200,8 +2235,9 @@ describe("project groups, sections and row interactions", () => {
 
     fireEvent.mouseEnter(card("row"));
     await user.click(
-      within(card("row")).getByRole("button", { name: "Pin thread" }),
+      within(card("row")).getByRole("button", { name: "Thread actions" }),
     );
+    await user.click(await screen.findByRole("menuitem", { name: "Pin" }));
     await waitFor(() =>
       expect(dispatched(client, "thread_pin")).toHaveLength(1),
     );
@@ -2245,11 +2281,10 @@ describe("project groups, sections and row interactions", () => {
     expect(dispatched(client, "thread_unarchive")[0]).toEqual(
       expect.objectContaining({ thread_id: "row" }),
     );
-    const alpha = within(listScroller()).getByRole("button", {
-      name: /^Alpha$/,
-    });
     expect(
-      alpha.parentElement?.querySelector('[data-thread-id="row"]'),
+      listScroller().querySelector(
+        '#sidebar-threads-list [data-thread-id="row"]',
+      ),
     ).not.toBeNull();
     await waitFor(() => expect(within(root).queryByRole("status")).toBeNull());
   });
@@ -2349,125 +2384,33 @@ describe("project groups, sections and row interactions", () => {
   });
 });
 
-/** Step 1 sidebar behavior: compact project headers, section disclosure and quick creation. */
+/** Step 1 sidebar behavior: flat card layout, toolbar Add project and project filter quick creation. */
 describe("sidebar project navigation polish", () => {
   beforeEach(() => {
     localStorage.clear();
     platformHarness.mode = "web";
   });
 
-  it("renders each compact project header with a decorative folder icon and no thread count", async () => {
-    const { client, projectsByThread } = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    client.http.listProjects.mockResolvedValue([
-      project("proj-a", "Alpha"),
-      project("proj-empty", "Gamma"),
-    ]);
-    projectsByThread.set("proj-a", ["thread-a"]);
-    projectsByThread.set("proj-empty", []);
-
-    renderApp(client);
-    const root = await sidebar();
-    const alpha = await within(root).findByRole("button", { name: "Alpha" });
-    const gamma = within(root).getByRole("button", { name: "Gamma" });
-
-    for (const [header, id, name] of [
-      [alpha, "proj-a", "Alpha"],
-      [gamma, "proj-empty", "Gamma"],
-    ] as const) {
-      expect(header).toHaveAttribute("data-folder-header");
-      expect(header).toHaveAttribute("data-project-id", id);
-      expect(header).toHaveAttribute("aria-label", name);
-      expect(header.className.split(/\s+/)).toContain("text-xs");
-      expect(header.textContent).not.toMatch(/\d/);
-      const icon = header.querySelector("[data-project-folder-icon]");
-      expect(icon?.getAttribute("aria-hidden")).toBe("true");
-      expect(icon?.getAttribute("class")?.split(/\s+/)).toContain(
-        FOLDER_ICON_CLASS,
-      );
-      expect(
-        (icon?.compareDocumentPosition(header.firstChild ?? header) ?? 0) &
-          Node.DOCUMENT_POSITION_FOLLOWING,
-      ).toBe(0);
-    }
-    expect(alpha).toHaveAttribute("aria-expanded", "true");
-    fireEvent.click(alpha);
-    expect(alpha).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(alpha);
-    expect(alpha).toHaveAttribute("aria-expanded", "true");
-  });
-
-  it("collapses and expands the project list without hiding Archived or active search results", async () => {
-    const user = userEvent.setup();
-    const { client, projectsByThread } = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
-    projectsByThread.set("proj-a", ["thread-a"]);
-
-    renderApp(client);
-    const root = await sidebar();
-    const toggle = await within(root).findByRole("button", {
-      name: "PROJECTS",
-    });
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(
-      within(listScroller()).getByRole("button", { name: "Alpha" }),
-    ).toBeInTheDocument();
-    expect(archivedRegion()).toBeInTheDocument();
-
-    await user.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(
-      within(listScroller()).queryByRole("button", { name: "Alpha" }),
-    ).toBeNull();
-    expect(archivedRegion()).toBeInTheDocument();
-
-    client.http.searchThreads.mockResolvedValue({
-      results: [searchResult("thread-q", "proj-a", "Quasar ledger", "title")],
-    });
-    fireEvent.change(searchbox(), { target: { value: "quasar" } });
-    expect(await searchRows()).toHaveLength(1);
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-
-    await user.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await user.click(screen.getByRole("button", { name: "Clear search" }));
-    expect(
-      await within(listScroller()).findByRole("button", { name: "Alpha" }),
-    ).toBeInTheDocument();
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-  });
-
-  it("reveals a folder-add control on the PROJECTS header that still opens registration", async () => {
+  it("exposes a toolbar folder-add control that opens the unified Add project modal", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
 
     renderApp(client);
-    const root = await sidebar();
-    const add = await within(root).findByRole("button", {
+    const bar = toolbar();
+    const add = within(bar).getByRole("button", {
       name: "Add project",
     });
     const icon = add.querySelector("svg");
     expect(icon?.classList.contains("lucide-folder-plus")).toBe(true);
-    for (const cls of [
-      "opacity-0",
-      "group-hover:opacity-100",
-      "group-focus-within:opacity-100",
-    ]) {
-      expect(
-        add.className.split(/\s+/).includes(cls) ||
-          add.parentElement?.className.split(/\s+/).includes(cls),
-      ).toBe(true);
-    }
 
     await user.click(add);
     const dialog = await screen.findByRole("dialog", { name: "Add project" });
     await expectSourcesModal(dialog);
   });
 
-  it("dispatches thread_create from each hover-revealed row action without toggling its group", async () => {
+  it("dispatches thread_create from project rows inside the project filter popup", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -2481,31 +2424,27 @@ describe("sidebar project navigation polish", () => {
     projectsByThread.set(NO_PROJECT_ID, ["s1"]);
 
     renderApp(client);
-    const root = await sidebar();
-    const alpha = await within(root).findByRole("button", { name: "Alpha" });
-    const noProject = await within(root).findByRole("button", {
-      name: "No Project",
-    });
-    const alphaGroup = alpha.parentElement as HTMLElement;
-    const noProjectGroup = noProject.parentElement as HTMLElement;
-    fireEvent.mouseEnter(alphaGroup);
-    fireEvent.mouseEnter(noProjectGroup);
+    await sidebar();
+    await waitFor(() =>
+      expect(
+        listScroller().querySelectorAll("[data-thread-card]"),
+      ).toHaveLength(3),
+    );
 
-    expect(alpha).toHaveAttribute("aria-expanded", "true");
+    let filter = await openFilter(user);
     await user.click(
-      within(alphaGroup).getByRole("button", {
+      within(filter).getByRole("button", {
         name: "New thread in Alpha",
       }),
     );
-    expect(alpha).toHaveAttribute("aria-expanded", "true");
     expect(dispatched(client, "thread_create")[0]?.project_id).toBe("proj-a");
 
-    const scratch = within(noProjectGroup).getByRole("button", {
+    filter = await openFilter(user);
+    const scratch = within(filter).getByRole("button", {
       name: "New thread in No Project",
     });
     expect(scratch).toHaveAttribute("title", "New Thread");
     await user.click(scratch);
-    expect(noProject).toHaveAttribute("aria-expanded", "true");
     expect(
       dispatched(client, "thread_create").map((entry) => entry.project_id),
     ).toEqual(["proj-a", "no-project"]);

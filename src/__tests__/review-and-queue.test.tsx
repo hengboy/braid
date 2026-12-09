@@ -3732,9 +3732,11 @@ describe("Step 8 composer references and partial batch results", () => {
 
     renderApp(client);
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
-    const braidGroup = await within(sidebar).findByRole("button", {
-      name: /^braid$/i,
-    });
+    await waitFor(() =>
+      expect(
+        sidebar.querySelector('[data-thread-card][data-thread-id="accepted"]'),
+      ).not.toBeNull(),
+    );
     const first = document.querySelector(
       '[data-thread-card][data-thread-id="accepted"]',
     ) as HTMLElement;
@@ -3768,12 +3770,12 @@ describe("Step 8 composer references and partial batch results", () => {
     const archivedSection = within(sidebar).getByRole("region", {
       name: "Archived",
     });
-    const braidRows = braidGroup.closest("li") as HTMLElement;
+    const scroller = within(sidebar).getByTestId("thread-list-scroll");
     await waitFor(() => {
       expect(
         within(archivedSection).getByText("accepted title"),
       ).toBeInTheDocument();
-      expect(within(braidRows).queryByText("accepted title")).toBeNull();
+      expect(within(scroller).queryByText("accepted title")).toBeNull();
     });
     const queuedRow = document.querySelector(
       '[data-thread-card][data-thread-id="queued"]',

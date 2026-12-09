@@ -8,6 +8,8 @@ import {
   MessageSquareText,
   MoreHorizontal,
   Pencil,
+  Pin,
+  PinOff,
   Trash2,
 } from "lucide-react";
 import {
@@ -27,30 +29,55 @@ export type ThreadCopyTarget =
 export type ThreadActionsMenuProps = {
   /** Whether the row already carries an archive marker. */
   archived: boolean;
+  /** Whether the row is currently pinned. */
+  pinned?: boolean;
+  onPin?: () => void;
+  onUnpin?: () => void;
   onRename: () => void;
   onCopy: (target: ThreadCopyTarget) => void;
   onArchive: () => void;
   onUnarchive: () => void;
   onDelete: () => void;
+  onOpenChange?: (open: boolean) => void;
 };
 
 /**
- * Overflow actions of one conversation row: rename, copy its identifying
- * values, archive or unarchive it, and delete it behind a confirmation.
+ * Overflow actions of one conversation card: pin/unpin, rename, copy its
+ * identifying values, archive or unarchive it, and delete it behind a
+ * confirmation.
  */
 export function ThreadActionsMenu({
   archived,
+  pinned = false,
+  onPin,
+  onUnpin,
   onRename,
   onCopy,
   onArchive,
   onUnarchive,
   onDelete,
+  onOpenChange,
 }: ThreadActionsMenuProps) {
   return (
     <Menu
       triggerLabel="Thread actions"
       trigger={<MoreHorizontal aria-hidden="true" className="size-3.5" />}
+      onOpenChange={onOpenChange}
     >
+      {archived ? null : (
+        <MenuItem
+          icon={
+            pinned ? (
+              <PinOff className="size-3.5" />
+            ) : (
+              <Pin className="size-3.5" />
+            )
+          }
+          onClick={pinned ? onUnpin : onPin}
+        >
+          {pinned ? "Unpin" : "Pin"}
+        </MenuItem>
+      )}
       <MenuItem icon={<Pencil className="size-3.5" />} onClick={onRename}>
         Rename
       </MenuItem>

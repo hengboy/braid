@@ -1,11 +1,14 @@
 import type {
+  Activity,
   CreateProjectRequest,
   HostCapabilities,
   HostKind,
   Project,
+  ProviderSummary,
   Thread,
+  Workspace,
 } from "@braid/protocol-ts";
-import { ChevronDown, ChevronRight, FolderPlus } from "lucide-react";
+import { FolderPlus } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -30,6 +33,14 @@ export type ProjectSidebarProps = {
   mode: PlatformMode;
   /** Host the sidebar is acting on; an omitted kind is treated as local. */
   hostKind?: HostKind;
+  /** Display name of the active host shown in card footers and hover previews. */
+  hostName?: string;
+  /** Provider summaries used to resolve friendly model and handoff names. */
+  providers?: readonly ProviderSummary[];
+  /** Known workspaces keyed by workspace id, used to resolve thread branches. */
+  workspacesById?: Readonly<Record<string, Workspace>>;
+  /** Observed thread activities keyed by thread id, used for handoff origin badges. */
+  activitiesByThread?: Readonly<Record<string, readonly Activity[]>>;
   /** Capabilities of the active host, which gate remote directory browsing. */
   capabilities?: HostCapabilities;
   /** Remote listing surface; present only when the host exposes `/api/fs/list`. */
@@ -37,7 +48,7 @@ export type ProjectSidebarProps = {
   onSelectRemotePath?: (path: string) => void;
   /** Threads of every project, keyed by project id. */
   threadsByProject?: Record<string, Thread[]>;
-  /** Threads of the hidden "No Project" space, shown as their own group. */
+  /** Threads of the hidden "No Project" space. */
   noProjectThreads?: Thread[];
   /** The hidden scratch project, supplying copy values for its rows. */
   noProjectProject?: Project | null;
@@ -58,27 +69,25 @@ export type ProjectSidebarProps = {
   onDeleteProject?: (projectId: string) => Promise<void> | void;
   /** Reveals the named project's checkout in the file manager. */
   onRevealProject?: (project: Project) => void;
-  /** Collapsed project ids; an absent id renders expanded. */
+  /** Collapsed project ids retained for caller compatibility. */
   collapsedProjectIds?: Record<string, boolean>;
-  /** Persists one project's collapsed state. */
+  /** Persists one project's collapsed state; retained for caller compatibility. */
   onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
   onArchiveThread?: (threadId: string) => void;
   onUnarchiveThread?: (threadId: string) => void;
   onRenameThread?: (threadId: string, title: string) => void;
   onDeleteThread?: (threadId: string) => void;
-  /** A settled search whose rows replace the grouped list. */
+  /** A settled search whose rows replace the list. */
   search?: ThreadListSearch | null;
   onPinThread?: (threadId: string) => void;
   onUnpinThread?: (threadId: string) => void;
   onSnoozeThreads?: (threadIds: string[], snoozedUntil: number) => void;
 };
 
-/** Human-readable text for a rejected project registration. */
 /**
- * Sidebar navigation: the PROJECTS header with its icon add control, then the
- * grouped projects. A host that routes registration through the shared dialog
- * renders only the control; a direct caller without that callback keeps the
- * original inline form beside it.
+ * Sidebar navigation housing the flat conversation card list. Direct callers
+ * without a shared registration modal keep the inline project registration form
+ * above the list.
  */
 export function ProjectSidebar({
   projects,
@@ -87,6 +96,10 @@ export function ProjectSidebar({
   onAddProject,
   mode,
   hostKind,
+  hostName,
+  providers,
+  workspacesById,
+  activitiesByThread,
   capabilities,
   remoteFs,
   onSelectRemotePath,
@@ -120,7 +133,6 @@ export function ProjectSidebar({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
-  const [projectsCollapsed, setProjectsCollapsed] = useState(false);
   const hasProjects = projects.length > 0;
   const [formOpen, setFormOpen] = useState(!hasProjects);
   const [formTouched, setFormTouched] = useState(false);
@@ -201,44 +213,30 @@ export function ProjectSidebar({
   return (
     <section
       aria-label="Projects"
-      className="flex h-full min-h-0 w-full flex-col gap-2 px-3 pt-3"
+      className="flex h-full min-h-0 w-full flex-col gap-2 px-2.5 pt-1"
     >
-      <div className="group flex shrink-0 items-center justify-between gap-2 px-2">
-        <button
-          type="button"
-          aria-label="PROJECTS"
-          aria-expanded={!projectsCollapsed}
-          aria-controls="sidebar-projects-list"
-          onClick={() => setProjectsCollapsed((collapsed) => !collapsed)}
-          className="flex min-w-0 items-center gap-1 rounded-sm text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-        >
-          {projectsCollapsed ? (
-            <ChevronRight aria-hidden="true" className="size-3.5 shrink-0" />
-          ) : (
-            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0" />
-          )}
-          <span className="truncate">Projects</span>
-        </button>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="pointer-events-none size-6 shrink-0 p-0 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
-          aria-label="Add project"
-          title="Add project"
-          aria-expanded={inlineForm ? formVisible : undefined}
-          aria-controls={inlineForm ? "add-project-form" : undefined}
-          onClick={() => {
-            if (onAddProject) {
-              onAddProject();
-              return;
-            }
-            setFormOpen(!formVisible);
-            setFormTouched(true);
-          }}
-        >
-          <FolderPlus aria-hidden="true" className="size-3.5" />
-        </Button>
-      </div>
+      {inlineForm ? (
+        <div className="flex shrink-0 items-center justify-between gap-2 px-1.5">
+          <span className="truncate text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+            Projects
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="size-6 shrink-0 p-0"
+            aria-label="Add project"
+            title="Add project"
+            aria-expanded={formVisible}
+            aria-controls="add-project-form"
+            onClick={() => {
+              setFormOpen(!formVisible);
+              setFormTouched(true);
+            }}
+          >
+            <FolderPlus aria-hidden="true" className="size-3.5" />
+          </Button>
+        </div>
+      ) : null}
 
       {formVisible ? (
         <form
@@ -300,6 +298,10 @@ export function ProjectSidebar({
         search={search}
         selectedProjectId={selectedProjectId}
         selectedThreadId={selectedThreadId}
+        hostName={hostName}
+        providers={providers}
+        workspacesById={workspacesById}
+        activitiesByThread={activitiesByThread}
         onSelectProject={onSelectProject}
         onSelectThread={onSelectThread}
         onNewThread={onNewThread}
@@ -323,7 +325,6 @@ export function ProjectSidebar({
         onPinThread={onPinThread}
         onUnpinThread={onUnpinThread}
         onSnoozeThreads={onSnoozeThreads}
-        projectsCollapsed={projectsCollapsed}
         hideHeading
       />
     </section>

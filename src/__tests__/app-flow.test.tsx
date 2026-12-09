@@ -1141,13 +1141,17 @@ async function clickActionEntry(
   await user.click(entry as HTMLElement);
 }
 
-/** Starts a thread from the remaining project-row entry point. */
+/** Starts a thread from the project filter popup's project row entry point. */
 async function clickProjectNewThread(
   user: ReturnType<typeof userEvent.setup>,
   projectName: string,
 ): Promise<void> {
+  if (!screen.queryByRole("dialog", { name: "Project filter" })) {
+    await user.click(screen.getByRole("button", { name: "Project filter" }));
+  }
+  const filter = await screen.findByRole("dialog", { name: "Project filter" });
   await user.click(
-    await screen.findByRole("button", {
+    await within(filter).findByRole("button", {
       name: `New thread in ${projectName}`,
     }),
   );
@@ -1454,7 +1458,8 @@ describe("Braid workbench app flow", () => {
     expect(screen.getByRole("complementary", { name: /projects/i })).toBe(
       sidebar,
     );
-    expect(within(sidebar).queryByText("Local Host")).not.toBeInTheDocument();
+    const header = sidebar.querySelector("header") as HTMLElement;
+    expect(within(header).queryByText("Local Host")).not.toBeInTheDocument();
     expect(within(sidebar).queryByText("Ready")).not.toBeInTheDocument();
     expect(within(sidebar).queryByText("codex")).not.toBeInTheDocument();
     expect(within(sidebar).queryByText("claude")).not.toBeInTheDocument();
@@ -1469,14 +1474,7 @@ describe("Braid workbench app flow", () => {
     expect(
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
-
-    const otherRow = within(sidebar).getByRole("button", { name: "other" });
-    await user.click(otherRow);
-    expect(otherRow).toHaveAttribute("aria-expanded", "false");
-    await user.click(otherRow);
-    expect(otherRow).toHaveAttribute("aria-expanded", "true");
     expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
-    expect(within(sidebar).getByText("Alpha thread")).toBeInTheDocument();
 
     const betaThreadButton = within(sidebar).getByRole("button", {
       name: "Beta thread",
@@ -1489,7 +1487,7 @@ describe("Braid workbench app flow", () => {
     ).toBeInTheDocument();
   });
 
-  it("groups threads under projects with one card per thread", async () => {
+  it("renders flat cards across projects with one card per thread", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const other: Project = {
@@ -1498,14 +1496,25 @@ describe("Braid workbench app flow", () => {
       name: "other",
     };
     const alphaThreads = [
-      thread({ thread_id: "thread-a1", title: "Alpha one", status: "idle" }),
-      thread({ thread_id: "thread-a2", title: "Alpha two", status: "working" }),
+      thread({
+        thread_id: "thread-a1",
+        title: "Alpha one",
+        status: "idle",
+        updated_at: 30,
+      }),
+      thread({
+        thread_id: "thread-a2",
+        title: "Alpha two",
+        status: "working",
+        updated_at: 20,
+      }),
     ];
     const betaThreads = [
       thread({
         thread_id: "thread-b1",
         project_id: "proj-2",
         title: "Beta one",
+        updated_at: 10,
       }),
     ];
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1521,38 +1530,39 @@ describe("Braid workbench app flow", () => {
       name: /projects/i,
     });
     await useFolderView(user, sidebar);
-
-    const braidRow = await within(sidebar).findByRole("button", {
-      name: "braid",
-    });
-    const otherRow = await within(sidebar).findByRole("button", {
-      name: "other",
-    });
-    expect(braidRow).toHaveAttribute("data-project-id", "proj-1");
-    expect(otherRow).toHaveAttribute("data-project-id", "proj-2");
-    expect(within(braidRow).queryByText("2")).not.toBeInTheDocument();
-    expect(within(otherRow).queryByText("1")).not.toBeInTheDocument();
     expect(
       within(sidebar).queryByRole("checkbox", { name: /auto worktree/i }),
     ).not.toBeInTheDocument();
 
-    let cards = sidebar.querySelectorAll("[data-thread-card]");
-    expect(cards).toHaveLength(3);
+    await waitFor(() =>
+      expect(sidebar.querySelectorAll("[data-thread-card]")).toHaveLength(3),
+    );
+    const cards = sidebar.querySelectorAll("[data-thread-card]");
     expect([...cards].map((card) => card.getAttribute("aria-label"))).toEqual([
       "Alpha one",
       "Alpha two",
       "Beta one",
     ]);
+    expect(cards[0]).toHaveAttribute("data-project-id", "proj-1");
+    expect(cards[2]).toHaveAttribute("data-project-id", "proj-2");
 
-    await user.click(braidRow);
-    expect(braidRow).toHaveAttribute("aria-expanded", "false");
-    cards = sidebar.querySelectorAll("[data-thread-card]");
-    expect(cards).toHaveLength(1);
-    expect(cards[0]).toHaveAttribute("aria-label", "Beta one");
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Project filter" }),
+    );
+    const filter = await screen.findByRole("dialog", {
+      name: "Project filter",
+    });
+    await user.click(within(filter).getByRole("option", { name: "other" }));
+    expect(sidebar.querySelectorAll("[data-thread-card]")).toHaveLength(1);
+    expect(sidebar.querySelector("[data-thread-card]")).toHaveAttribute(
+      "aria-label",
+      "Beta one",
+    );
     expect(within(sidebar).queryByText("Alpha one")).not.toBeInTheDocument();
 
-    await user.click(braidRow);
-    expect(braidRow).toHaveAttribute("aria-expanded", "true");
+    await user.click(
+      within(filter).getByRole("option", { name: "All projects" }),
+    );
     expect(within(sidebar).getByText("Alpha one")).toBeInTheDocument();
     expect(within(sidebar).getByText("Beta one")).toBeInTheDocument();
 
@@ -1563,7 +1573,7 @@ describe("Braid workbench app flow", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("lets one project collapse without changing selection and expands on a second click", async () => {
+  it("filters projects without changing the active workspace selection", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const other: Project = {
@@ -1590,36 +1600,22 @@ describe("Braid workbench app flow", () => {
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
-    await useFolderView(user, sidebar);
-    const braidRow = await within(sidebar).findByRole("button", {
-      name: "braid",
-    });
-    const otherRow = await within(sidebar).findByRole("button", {
-      name: "other",
-    });
     const pane = () =>
       within(screen.getByRole("region", { name: /thread workspace/i }));
-    expect(braidRow).toHaveAttribute("aria-expanded", "true");
-    expect(otherRow).toHaveAttribute("aria-expanded", "true");
     expect(within(sidebar).getByText("Alpha")).toBeInTheDocument();
     expect(within(sidebar).getByText("Beta")).toBeInTheDocument();
 
-    await user.click(braidRow);
-    expect(braidRow).toHaveAttribute("aria-expanded", "false");
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Project filter" }),
+    );
+    const filter = await screen.findByRole("dialog", {
+      name: "Project filter",
+    });
+    await user.click(within(filter).getByRole("option", { name: "other" }));
+    await user.keyboard("{Escape}");
     expect(pane().getByText("Alpha")).toBeInTheDocument();
     expect(within(sidebar).queryByText("Alpha")).not.toBeInTheDocument();
     expect(within(sidebar).getByText("Beta")).toBeInTheDocument();
-
-    await user.click(otherRow);
-    expect(otherRow).toHaveAttribute("aria-expanded", "false");
-    expect(pane().getByText("Alpha")).toBeInTheDocument();
-    expect(within(sidebar).queryByText("Beta")).not.toBeInTheDocument();
-
-    await user.click(otherRow);
-    expect(otherRow).toHaveAttribute("aria-expanded", "true");
-    expect(braidRow).toHaveAttribute("aria-expanded", "false");
-    expect(pane().getByText("Alpha")).toBeInTheDocument();
-    expect(pane().queryByText("Beta")).not.toBeInTheDocument();
 
     const betaThreadButton = within(sidebar).getByRole("button", {
       name: "Beta",
@@ -1657,18 +1653,14 @@ describe("Braid workbench app flow", () => {
       name: /projects/i,
     });
     await useFolderView(user, sidebar);
-    const otherRow = await within(sidebar).findByRole("button", {
-      name: "other",
-    });
-    const betaCard = within(sidebar)
-      .getByText("Beta")
-      .closest("[data-thread-card]") as HTMLElement | null;
+    const betaCard = (await within(sidebar).findByText("Beta")).closest(
+      "[data-thread-card]",
+    ) as HTMLElement | null;
     expect(betaCard).not.toBeNull();
     const betaButton = within(betaCard!).getByRole("button", { name: "Beta" });
 
     await user.click(betaButton);
 
-    expect(otherRow).toHaveAttribute("aria-expanded", "true");
     expect(betaCard).toHaveAttribute("aria-current", "true");
     // AC-006: no composer project context control in a thread detail view;
     // the project breadcrumb carries the selected thread's project.
@@ -1774,7 +1766,7 @@ describe("Braid workbench app flow", () => {
     expect(within(pane).getByText("Newest")).toBeInTheDocument();
   });
 
-  it("expands a collapsed selected project before showing a New Thread card", async () => {
+  it("shows a newly created thread card in the flat list", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1787,18 +1779,10 @@ describe("Braid workbench app flow", () => {
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
-    await useFolderView(user, sidebar);
-    const braidRow = await within(sidebar).findByRole("button", {
-      name: "braid",
-    });
-    expect(braidRow).toHaveAttribute("aria-expanded", "true");
-    await user.click(braidRow);
-    expect(braidRow).toHaveAttribute("aria-expanded", "false");
-    expect(within(sidebar).queryByText("Existing")).not.toBeInTheDocument();
+    expect(await within(sidebar).findByText("Existing")).toBeInTheDocument();
 
     await clickProjectNewThread(user, "braid");
 
-    expect(braidRow).toHaveAttribute("aria-expanded", "true");
     expect(
       await within(sidebar).findByText("Auth refactor"),
     ).toBeInTheDocument();
@@ -2475,7 +2459,10 @@ describe("Braid workbench app flow", () => {
       within(workspace).getByRole("button", { name: /rename/i }),
     ).toBeInTheDocument();
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
-    expect(within(sidebar).queryByText("Local Host")).not.toBeInTheDocument();
+    const sidebarHeader = sidebar.querySelector("header") as HTMLElement;
+    expect(
+      within(sidebarHeader).queryByText("Local Host"),
+    ).not.toBeInTheDocument();
     expect(within(sidebar).queryByText("Ready")).not.toBeInTheDocument();
     expect(
       within(sidebar).queryByRole("button", { name: /switch host:/i }),
@@ -4165,9 +4152,8 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    await waitFor(() =>
-      expect(client.http.listWorkspaces).toHaveBeenCalledTimes(1),
-    );
+    await waitFor(() => expect(client.http.listWorkspaces).toHaveBeenCalled());
+    const beforeCalls = client.http.listWorkspaces.mock.calls.length;
     await clickProjectNewThread(user, "braid");
 
     expect(dispatched(client, "thread_create")).toEqual([
@@ -4177,7 +4163,9 @@ describe("Braid workbench app flow", () => {
     // The project's workspace projection must refetch after creation, with no
     // manual page reload; a populated thread detail hides the context bar.
     await waitFor(() =>
-      expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(1),
+      expect(client.http.listWorkspaces.mock.calls.length).toBeGreaterThan(
+        beforeCalls,
+      ),
     );
     await openThread("Populated work");
     expect(screen.queryByLabelText("Branch")).not.toBeInTheDocument();
@@ -6827,9 +6815,7 @@ describe("thread row lifecycle actions", () => {
         } as unknown as EventEnvelope["event"],
       });
     });
-    const braidGroup = within(sidebar)
-      .getByRole("button", { name: /^braid$/ })
-      .closest("li") as HTMLElement;
+    const scroller = within(sidebar).getByTestId("thread-list-scroll");
     const archivedSection = () =>
       within(sidebar).getByRole("region", { name: "Archived" });
     await user.click(
@@ -6837,7 +6823,7 @@ describe("thread row lifecycle actions", () => {
     );
     await waitFor(() => {
       expect(
-        within(braidGroup).queryByText("Auth refactor"),
+        within(scroller).queryByText("Auth refactor"),
       ).not.toBeInTheDocument();
       expect(
         within(archivedSection()).getByText("Auth refactor"),
@@ -7062,12 +7048,17 @@ describe("project row lifecycle actions", () => {
     return client;
   }
 
-  async function projectRow(name: string): Promise<HTMLElement> {
-    const sidebar = screen.getByRole("complementary", { name: /projects/i });
-    const button = await within(sidebar).findByRole("button", {
-      name,
-    });
-    const row = button.closest("li") as HTMLElement | null;
+  async function projectRow(
+    user: ReturnType<typeof userEvent.setup>,
+    name: string,
+  ): Promise<HTMLElement> {
+    let filter = screen.queryByRole("dialog", { name: "Project filter" });
+    if (!filter) {
+      await user.click(screen.getByRole("button", { name: "Project filter" }));
+      filter = await screen.findByRole("dialog", { name: "Project filter" });
+    }
+    const option = await within(filter).findByRole("option", { name });
+    const row = option.closest("[data-option-value]") as HTMLElement | null;
     expect(row, `${name} project row`).not.toBeNull();
     return row as HTMLElement;
   }
@@ -7078,7 +7069,7 @@ describe("project row lifecycle actions", () => {
     name: string,
   ): Promise<{ actions: HTMLElement }> {
     await user.hover(row);
-    within(row).getByRole("button", { name }).focus();
+    within(row).getByRole("option", { name }).focus();
     const actions = within(row).queryByRole("button", {
       name: "Project actions",
     });
@@ -7093,7 +7084,7 @@ describe("project row lifecycle actions", () => {
     user: ReturnType<typeof userEvent.setup>,
     name: string,
   ): Promise<void> {
-    const row = await projectRow(name);
+    const row = await projectRow(user, name);
     const { actions } = await projectControls(user, row, name);
     await user.click(actions);
   }
@@ -7128,7 +7119,7 @@ describe("project row lifecycle actions", () => {
   it("project_row_exposes_project_actions_on_hover_and_focus", async () => {
     const user = userEvent.setup();
     await renderFolderApp(user, twoProjectClient());
-    await projectControls(user, await projectRow("braid"), "braid");
+    await projectControls(user, await projectRow(user, "braid"), "braid");
   });
 
   it("new_thread_menu_targets_the_selected_project_and_selects_created_thread", async () => {
@@ -7234,9 +7225,7 @@ describe("project row lifecycle actions", () => {
       within(firstDialog).getByRole("button", { name: /cancel/i }),
     );
     expect(dispatched(client, "project_delete")).toHaveLength(0);
-    expect(
-      within(sidebar).getByRole("button", { name: "braid" }),
-    ).toBeInTheDocument();
+    expect(within(sidebar).getByText("Auth refactor")).toBeInTheDocument();
 
     await openProjectActions(user, "braid");
     await chooseEntry(user, /delete project/i);
@@ -7257,9 +7246,6 @@ describe("project row lifecycle actions", () => {
     );
     await waitFor(() => {
       expect(
-        within(sidebar).queryByRole("button", { name: /^braid$/ }),
-      ).not.toBeInTheDocument();
-      expect(
         within(sidebar).queryByText("Auth refactor"),
       ).not.toBeInTheDocument();
     });
@@ -7271,8 +7257,8 @@ describe("project row lifecycle actions", () => {
       "thread-1",
     );
     expect(
-      within(sidebar).getByRole("button", { name: /^other$/ }),
-    ).toHaveAttribute("data-project-id", "proj-2");
+      sidebar.querySelector('[data-thread-card][data-project-id="proj-2"]'),
+    ).not.toBeNull();
     await openThread("Beta thread");
     const pane = screen.getByRole("region", { name: /thread workspace/i });
     expect(await within(pane).findByText("Beta thread")).toBeInTheDocument();
@@ -7298,8 +7284,8 @@ describe("project row lifecycle actions", () => {
       "project delete refused",
     );
     expect(
-      within(sidebar).getByRole("button", { name: "braid" }),
-    ).toBeInTheDocument();
+      sidebar.querySelector('[data-thread-card][data-project-id="proj-1"]'),
+    ).not.toBeNull();
     expect(
       within(sidebar).getByRole("button", { name: "Auth refactor" }),
     ).toBeInTheDocument();
@@ -7502,14 +7488,12 @@ describe("global archived sidebar section", () => {
     });
     await useFolderView(user, sidebar);
     const { section } = await archivedGroup(sidebar);
-    const projectRows = [...sidebar.querySelectorAll("[data-project-id]")];
-    const noProject = await within(sidebar).findByRole("button", {
-      name: /^No Project$/,
-    });
+    const scroller = within(sidebar).getByTestId("thread-list-scroll");
+    const activeCards = [...scroller.querySelectorAll("[data-thread-card]")];
     const settings = within(sidebar).getByRole("button", {
       name: /settings/i,
     });
-    expect(projectRows.length).toBeGreaterThan(0);
+    expect(activeCards.length).toBeGreaterThan(0);
 
     expect(
       sidebar.querySelectorAll('[data-inbox-section="archived"]'),
@@ -7518,15 +7502,11 @@ describe("global archived sidebar section", () => {
       within(sidebar).getAllByRole("button", { name: "Archived" }),
     ).toHaveLength(1);
 
-    for (const row of projectRows) {
+    for (const row of activeCards) {
       expect(
         row.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
     }
-    expect(
-      noProject.compareDocumentPosition(section) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
     expect(
       section.compareDocumentPosition(settings) &
         Node.DOCUMENT_POSITION_FOLLOWING,
@@ -7539,9 +7519,7 @@ describe("global archived sidebar section", () => {
       within(section).getByText("Archived scratch thread"),
     ).toBeInTheDocument();
     expect(
-      within(noProject.closest("li") as HTMLElement).queryByText(
-        "Archived scratch thread",
-      ),
+      within(scroller).queryByText("Archived scratch thread"),
     ).not.toBeInTheDocument();
   });
 
@@ -7686,13 +7664,9 @@ describe("global archived sidebar section", () => {
         ).not.toBeInTheDocument(),
       );
       await waitFor(() => {
-        const noProject = within(sidebar).getByRole("button", {
-          name: /^No Project$/,
-        });
+        const scroller = within(sidebar).getByTestId("thread-list-scroll");
         expect(
-          within(noProject.closest("li") as HTMLElement).getByText(
-            "Archived scratch thread",
-          ),
+          within(scroller).getByText("Archived scratch thread"),
         ).toBeInTheDocument();
       });
 
@@ -7896,16 +7870,15 @@ describe("Step 8 arrangement handlers at App level", () => {
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
-    const braidHeader = await within(sidebar).findByRole("button", {
-      name: /^braid$/,
-    });
-    const braidGroup = braidHeader.closest("li") as HTMLElement;
-    const row = within(braidGroup)
-      .getByText("Arrange one")
-      .closest("[data-thread-card]") as HTMLElement;
+    const scroller = within(sidebar).getByTestId("thread-list-scroll");
+    const row = (await within(scroller).findByText("Arrange one")).closest(
+      "[data-thread-card]",
+    ) as HTMLElement;
     await user.hover(row);
-    const pin = within(row).getByRole("button", { name: "Pin thread" });
-    await user.click(pin);
+    await user.click(
+      within(row).getByRole("button", { name: "Thread actions" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "Pin" }));
 
     await waitFor(() =>
       expect(dispatched(client, "thread_pin")).toEqual([
@@ -7920,13 +7893,17 @@ describe("Step 8 arrangement handlers at App level", () => {
       stored?.threads.find((item) => item.thread_id === "arrange-one")
         ?.pinned_at,
     ).toBe(5);
-    expect(within(braidGroup).getByText("Arrange one")).toBeInTheDocument();
-    const pinnedRow = within(braidGroup)
+    expect(within(scroller).getByText("Arrange one")).toBeInTheDocument();
+    const pinnedRow = within(scroller)
       .getByText("Arrange one")
       .closest("[data-thread-card]") as HTMLElement;
+    expect(pinnedRow).toHaveAttribute("data-pinned", "true");
     await user.hover(pinnedRow);
+    await user.click(
+      within(pinnedRow).getByRole("button", { name: "Thread actions" }),
+    );
     expect(
-      within(pinnedRow).getByRole("button", { name: "Unpin thread" }),
+      await screen.findByRole("menuitem", { name: "Unpin" }),
     ).toBeInTheDocument();
     expect(dispatched(client, "thread_pin")[0]).not.toHaveProperty("host_id");
   });
@@ -7954,13 +7931,9 @@ describe("Step 8 arrangement handlers at App level", () => {
     await user.click(within(filter).getByRole("option", { name: "Other" }));
     fireEvent.keyDown(filter, { key: "Escape" });
     expect(within(sidebar).queryByText("Arrange one")).toBeNull();
-
-    const folder = await within(sidebar).findByRole("button", {
-      name: "Other",
-    });
-    await user.click(folder);
-    await user.click(folder);
-    expect(folder).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(sidebar).getByText("No conversations yet."),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /approvals/i }));
     const sheet = await screen.findByRole("dialog");
@@ -11806,9 +11779,16 @@ describe("Step 3 draft landing and composer context", () => {
     expect(
       within(sidebar).getByRole("button", { name: "New thread" }),
     ).toBeInTheDocument();
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Project filter" }),
+    );
+    const filter = await screen.findByRole("dialog", {
+      name: "Project filter",
+    });
     expect(
-      screen.getByRole("button", { name: "New thread in braid" }),
+      within(filter).getByRole("button", { name: "New thread in braid" }),
     ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
     await user.keyboard("{Control>}k{/Control}");
     const dialog = await screen.findByRole("dialog", {
       name: "Command palette",
@@ -12757,8 +12737,14 @@ describe("Step 4 New project view states and submission", () => {
       expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
     );
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Project filter" }),
+    );
+    const filter = await screen.findByRole("dialog", {
+      name: "Project filter",
+    });
     expect(
-      await within(sidebar).findByRole("button", { name: "t3-ui-demo" }),
+      await within(filter).findByRole("option", { name: "t3-ui-demo" }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /^project$/i }),

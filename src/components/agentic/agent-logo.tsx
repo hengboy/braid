@@ -93,10 +93,12 @@ const BRAND_PATHS: Record<"opencode", string> = {
 export function AgentLogo({
   providerId,
   labeled = false,
+  monochrome = false,
   className,
 }: {
   providerId: string;
   labeled?: boolean;
+  monochrome?: boolean;
   className?: string;
 }) {
   const brand = agentBrand(providerId);
@@ -115,9 +117,16 @@ export function AgentLogo({
       {brand === "generic" ? (
         <GenericMark />
       ) : brand === "codex" ? (
-        <CodexMark />
+        monochrome ? (
+          <path d={CODEX_PATH} fill="currentColor" />
+        ) : (
+          <CodexMark />
+        )
       ) : brand === "claude" ? (
-        <path d={CLAUDE_PATH} fill={CLAUDE_FILL} />
+        <path
+          d={CLAUDE_PATH}
+          fill={monochrome ? "currentColor" : CLAUDE_FILL}
+        />
       ) : (
         <path d={BRAND_PATHS.opencode} fill="currentColor" />
       )}

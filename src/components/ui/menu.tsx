@@ -17,6 +17,7 @@ export type MenuProps = {
   className?: string;
   children: ReactNode;
   align?: "start" | "center" | "end";
+  onOpenChange?: (open: boolean) => void;
 };
 
 /**
@@ -30,18 +31,29 @@ export function Menu({
   className,
   children,
   align = "end",
+  onOpenChange,
 }: MenuProps) {
   const [open, setOpen] = useState(false);
+  const handleOpenChange = (nextOpen: boolean) => {
+    setOpen(nextOpen);
+    onOpenChange?.(nextOpen);
+  };
   return (
-    <BaseMenu.Root open={open} onOpenChange={setOpen}>
+    <BaseMenu.Root open={open} onOpenChange={handleOpenChange}>
       <BaseMenu.Trigger
         aria-label={triggerLabel}
         title={triggerLabel}
-        // Replacing the primitive's press handlers keeps opening synchronous:
-        // the default press path opens on the next frame, which leaves the
-        // action rows missing for a call that reads them right after the click.
-        onMouseDown={(event) => event.preventDefault()}
-        onClick={() => setOpen(true)}
+        // Replacing the primitive's press handlers keeps opening synchronous
+        // and prevents Base UI's deferred trigger-press from reopening a menu
+        // right after an item press closes it.
+        onMouseDown={(event) => {
+          event.preventBaseUIHandler();
+          event.preventDefault();
+        }}
+        onClick={(event) => {
+          event.preventBaseUIHandler();
+          handleOpenChange(!open);
+        }}
         className={cn(
           "inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors",
           "hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed",
@@ -106,8 +118,14 @@ export function MenuSubmenu({ label, icon, children }: MenuSubmenuProps) {
         openOnHover={false}
         // Like the root trigger, open on the press itself so the nested rows
         // exist as soon as the click returns.
-        onMouseDown={(event) => event.preventDefault()}
-        onClick={() => setOpen(true)}
+        onMouseDown={(event) => {
+          event.preventBaseUIHandler();
+          event.preventDefault();
+        }}
+        onClick={(event) => {
+          event.preventBaseUIHandler();
+          setOpen(true);
+        }}
         className={ITEM_CLASS}
         aria-label={label}
       >

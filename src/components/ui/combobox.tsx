@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { cn } from "../../lib/utils";
 import { Input } from "./input";
 
 export type ComboboxOption = {
   value: string;
   label: string;
+  leading?: ReactNode;
+  trailing?: ReactNode;
 };
 
 export type ComboboxSelectionEvent = {
@@ -69,27 +71,41 @@ export function Combobox({
           visible.map((option) => {
             const active = selected.includes(option.value);
             return (
-              <button
+              <div
                 key={option.value}
-                type="button"
-                role="option"
-                aria-selected={active}
-                onClick={(event) =>
-                  onSelect(option.value, {
-                    metaKey: event.metaKey,
-                    ctrlKey: event.ctrlKey,
-                  })
-                }
-                className={cn(
-                  "w-full rounded-sm px-2 py-1.5 text-left text-xs transition-colors",
-                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                  active
-                    ? "bg-surface-muted font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
-                )}
+                data-option-value={option.value}
+                className="group/option relative flex"
               >
-                {option.label}
-              </button>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  onClick={(event) =>
+                    onSelect(option.value, {
+                      metaKey: event.metaKey,
+                      ctrlKey: event.ctrlKey,
+                    })
+                  }
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors",
+                    option.trailing ? "pr-12" : "",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                    active
+                      ? "bg-surface-muted font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
+                  )}
+                >
+                  {option.leading}
+                  <span className="min-w-0 flex-1 truncate">
+                    {option.label}
+                  </span>
+                </button>
+                {option.trailing ? (
+                  <div className="pointer-events-none absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/option:pointer-events-auto group-hover/option:opacity-100 group-focus-within/option:pointer-events-auto group-focus-within/option:opacity-100">
+                    {option.trailing}
+                  </div>
+                ) : null}
+              </div>
             );
           })
         )}
