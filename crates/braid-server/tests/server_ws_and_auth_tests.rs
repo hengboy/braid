@@ -3940,6 +3940,9 @@ async fn project_init_rejects_unsafe_branch_names_without_touching_the_filesyste
         "a\\b",
         "a@{x}",
         "bad\nbranch",
+        "a//b",
+        "a/.b",
+        "a.lock/b",
     ] {
         let before = entries(&parent);
         let (status, body) = api_post(

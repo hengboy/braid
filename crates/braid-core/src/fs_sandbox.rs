@@ -89,7 +89,9 @@ pub fn validate_project_name(name: &str) -> Result<(), CreatableTargetError> {
 /// The value must be non-empty after trimming, must not start with `-` or `.`, must not end with
 /// `.` or `.lock`, must not be the bare `@`, and must avoid every character and sequence Git refuses
 /// in a ref. An internal `/` such as `feature/x` is a legal nested branch name, while a leading or
-/// trailing `/` is refused, so the value can be handed to `git init -b` unchanged.
+/// trailing `/` is refused. Every `/`-separated component must also be non-empty, must not start
+/// with `.`, and must not end with the case-sensitive `.lock` suffix, so the value can be handed to
+/// `git init -b` unchanged.
 pub fn validate_project_branch(branch: &str) -> Result<(), CreatableTargetError> {
     let invalid = |message: &str| Err(CreatableTargetError::InvalidBranch(message.to_owned()));
     if branch.trim().is_empty() {
@@ -125,6 +127,17 @@ pub fn validate_project_branch(branch: &str) -> Result<(), CreatableTargetError>
             || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
     }) {
         return invalid("default_branch must be a single Git branch name");
+    }
+    for component in branch.split('/') {
+        if component.is_empty() {
+            return invalid("default_branch must not contain an empty path component");
+        }
+        if component.starts_with('.') {
+            return invalid("default_branch components must not start with `.`");
+        }
+        if component.ends_with(".lock") {
+            return invalid("default_branch components must not end with `.lock`");
+        }
     }
     Ok(())
 }

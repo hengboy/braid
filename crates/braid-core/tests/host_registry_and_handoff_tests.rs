@@ -321,14 +321,17 @@ fn sandbox_reports_not_found_for_missing_children_and_vanished_roots() {
     assert!(matches!(sandbox.list(None), Err(FsSandboxError::NotFound)));
 }
 
-// `git check-ref-format --branch` refuses a bare `@`, so the validator must refuse it too.
+// `git check-ref-format --branch` refuses a bare `@` and component-level defects such as an empty
+// component, a component starting with `.` or one ending with `.lock`; legal nested branches pass.
 #[test]
-fn project_branch_validator_refuses_at_sign_and_keeps_usable_branches() {
-    assert!(
-        validate_project_branch("@").is_err(),
-        "a bare `@` must be refused as a default branch"
-    );
-    for branch in ["main", "feature/x", "release-1.2"] {
+fn project_branch_validator_refuses_invalid_components_and_keeps_nested_branches() {
+    for branch in ["@", "a//b", "a/.b", "a.lock/b"] {
+        assert!(
+            validate_project_branch(branch).is_err(),
+            "{branch} must be refused as a default branch"
+        );
+    }
+    for branch in ["main", "feature/x", "a.b/c", "release-1.2"] {
         assert!(
             validate_project_branch(branch).is_ok(),
             "{branch} is a usable Git branch and must be accepted"
