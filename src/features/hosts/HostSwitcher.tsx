@@ -82,9 +82,9 @@ export function HostSwitcher({
     <section
       data-testid="host-switcher"
       aria-label="Hosts"
-      className="flex flex-col gap-2 p-3"
+      className="flex w-full flex-col gap-3 p-3"
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-3">
         <h2 className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
           Hosts
         </h2>
@@ -92,7 +92,7 @@ export function HostSwitcher({
           Add remote host
         </Button>
       </div>
-      <ul className="flex flex-col gap-0.5">
+      <ul className="flex flex-col gap-1">
         {hosts.map((host) => {
           const remote = host.kind === "remote_headless";
           const active = host.hostId === activeHostId;
@@ -103,12 +103,12 @@ export function HostSwitcher({
             <li
               key={host.hostId}
               className={cn(
-                "flex flex-col gap-1 rounded-md px-2 py-1.5 transition-colors",
+                "flex flex-col gap-2 rounded-md px-2 py-2 transition-colors",
                 active ? "bg-accent/10" : "hover:bg-surface-muted",
                 !selectable && "opacity-60",
               )}
             >
-              <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start justify-between gap-3">
                 <button
                   type="button"
                   onClick={() => {
@@ -123,7 +123,7 @@ export function HostSwitcher({
                   }
                   title={credentialError ?? undefined}
                   className={cn(
-                    "flex min-w-0 flex-col gap-1 rounded-md px-1 py-0.5 text-left",
+                    "flex min-w-0 flex-1 flex-col gap-1.5 rounded-md px-1 py-0.5 text-left",
                     !selectable && "cursor-not-allowed",
                     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
                   )}
@@ -131,7 +131,7 @@ export function HostSwitcher({
                   <span className="truncate text-sm font-medium text-foreground">
                     {host.displayName}
                   </span>
-                  <span className="flex flex-wrap items-center gap-1">
+                  <span className="flex flex-wrap items-center gap-1.5">
                     <Badge tone={remote ? "info" : "neutral"}>
                       {remote ? "Remote" : "Local"}
                     </Badge>

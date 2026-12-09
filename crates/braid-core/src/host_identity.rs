@@ -9,6 +9,13 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 
+/// Label generated when the machine exposes no host name.
+const DEFAULT_DISPLAY_NAME: &str = "Local Host";
+
+/// Label earlier builds generated for that same fallback, replaced on load so an existing
+/// identity file shows the current name without rewriting the document.
+const LEGACY_DEFAULT_DISPLAY_NAME: &str = "Braid Host";
+
 /// Stable identity of this host.
 ///
 /// `host_id` is a UUIDv7 generated once and reused for the lifetime of the data directory, so
@@ -32,7 +39,13 @@ impl HostIdentity {
     /// document.
     pub fn load_or_create(path: &Path) -> Result<HostIdentity, CoreError> {
         match fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => {
+                let mut identity: HostIdentity = serde_json::from_slice(&bytes)?;
+                if identity.display_name == LEGACY_DEFAULT_DISPLAY_NAME {
+                    identity.display_name = DEFAULT_DISPLAY_NAME.to_string();
+                }
+                Ok(identity)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let identity = HostIdentity {
                     host_id: Uuid::now_v7().to_string(),
@@ -55,7 +68,7 @@ fn default_display_name() -> String {
                 .filter(|value| !value.trim().is_empty())
         })
         .map(|value| value.trim().to_string())
-        .unwrap_or_else(|| "Braid Host".to_string())
+        .unwrap_or_else(|| DEFAULT_DISPLAY_NAME.to_string())
 }
 
 fn write_atomically(path: &Path, identity: &HostIdentity) -> Result<(), CoreError> {

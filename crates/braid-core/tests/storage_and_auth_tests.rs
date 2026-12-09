@@ -283,6 +283,22 @@ async fn host_identity_is_stable_uuid_v7_with_private_file() {
 }
 
 #[tokio::test]
+async fn host_identity_replaces_the_legacy_default_display_name() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("host.json");
+    std::fs::write(
+        &path,
+        r#"{"host_id":"01a22a67-e4cf-70c9-830e-58093a74842e","display_name":"Braid Host"}"#,
+    )
+    .expect("seed legacy identity");
+
+    let loaded = HostIdentity::load_or_create(&path).expect("load legacy identity");
+
+    assert_eq!(loaded.host_id, "01a22a67-e4cf-70c9-830e-58093a74842e");
+    assert_eq!(loaded.display_name, "Local Host");
+}
+
+#[tokio::test]
 async fn blob_store_round_trips_and_deduplicates() {
     let dir = tempfile::tempdir().expect("temp dir");
     let store = BlobStore::new(dir.path().to_path_buf());
