@@ -104,6 +104,7 @@ import { WorkbenchPanel } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
+import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError } from "../lib/errors";
@@ -532,16 +533,11 @@ export function App({ client, manager }: AppProps) {
   const sidebarThreadsByProject = useMemo(() => {
     const allowed =
       filterProjectIds.length > 0 ? new Set(filterProjectIds) : null;
-    const grouped: Record<string, Thread[]> = {};
-    for (const thread of threads) {
-      if (allowed && !allowed.has(thread.project_id)) {
-        continue;
-      }
-      const rows = grouped[thread.project_id] ?? [];
-      rows.push(thread);
-      grouped[thread.project_id] = rows;
-    }
-    return grouped;
+    return groupThreadsByProject(
+      allowed
+        ? threads.filter((thread) => allowed.has(thread.project_id))
+        : threads,
+    );
   }, [filterProjectIds, threads]);
   const openSearchResult = (result: ThreadSearchResult) => {
     selectThread(result.thread_id, result.project_id);
@@ -968,15 +964,10 @@ export function App({ client, manager }: AppProps) {
 
   // Every project's threads live in the store so the grouped sidebar can show
   // accurate counts and nested lists without a per-project selection query.
-  const threadsByProject = useMemo(() => {
-    const grouped: Record<string, Thread[]> = {};
-    for (const thread of threads) {
-      const rows = grouped[thread.project_id] ?? [];
-      rows.push(thread);
-      grouped[thread.project_id] = rows;
-    }
-    return grouped;
-  }, [threads]);
+  const threadsByProject = useMemo(
+    () => groupThreadsByProject(threads),
+    [threads],
+  );
 
   const [commandError, setCommandError] = useState<string | null>(null);
   /** The one project awaiting delete confirmation; the command runs only after. */

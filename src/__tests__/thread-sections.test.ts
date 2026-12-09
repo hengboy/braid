@@ -4,7 +4,9 @@ import {
   ARCHIVED_INITIAL_COUNT,
   ARCHIVED_PAGE_SIZE,
   buildProjectGroups,
+  groupThreadsByProject,
   highestPriorityDot,
+  newestFirst,
   nextArchivedCount,
   statusDot,
 } from "../features/thread/thread-sections";
@@ -279,5 +281,33 @@ describe("project-grouped thread sections", () => {
     expect(
       ids(result.archived.slice(0, nextArchivedCount(ARCHIVED_INITIAL_COUNT))),
     ).toEqual(ids(archived.slice(0, 35)));
+  });
+});
+
+describe("flat project grouping and ordering", () => {
+  it("groups every thread by project id and keeps the arrival order", () => {
+    const rows = [
+      thread("b", "proj-b", { updated_at: 1 }),
+      thread("a1", "proj-a", { updated_at: 2 }),
+      thread("a2", "proj-a", { archived_at: 9, updated_at: 3 }),
+      thread("b2", "proj-b", { updated_at: 4 }),
+    ];
+
+    const grouped = groupThreadsByProject(rows);
+
+    expect(Object.keys(grouped)).toEqual(["proj-b", "proj-a"]);
+    expect(ids(grouped["proj-b"] ?? [])).toEqual(["b", "b2"]);
+    expect(ids(grouped["proj-a"] ?? [])).toEqual(["a1", "a2"]);
+  });
+
+  it("orders newest first without mutating the input array", () => {
+    const rows = [
+      thread("old", "proj-a", { updated_at: 10 }),
+      thread("new", "proj-a", { updated_at: 30 }),
+      thread("mid", "proj-a", { updated_at: 20 }),
+    ];
+
+    expect(ids(newestFirst(rows))).toEqual(["new", "mid", "old"]);
+    expect(ids(rows)).toEqual(["old", "new", "mid"]);
   });
 });
