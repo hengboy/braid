@@ -1590,7 +1590,7 @@ export function createBraidStore(): BraidStoreApi {
     };
     return {
       hosts: withHostLookup({}),
-      followUpBehavior: followUpBehavior ?? "steer",
+      followUpBehavior: followUpBehavior ?? "queue",
       preferences,
     };
   });

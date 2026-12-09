@@ -492,17 +492,17 @@ describe("client runtime", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it("follow_up_behavior_defaults_to_steer_and_toggles", () => {
+  it("follow_up_behavior_defaults_to_queue_and_toggles", () => {
     const first = createBraidStore();
     first.setHostDescriptor("hostA", hostDescriptor("hostA"));
-    expect(readBehavior(first)).toBe("steer");
-
-    first.setFollowUpBehavior("queue");
     expect(readBehavior(first)).toBe("queue");
+
+    first.setFollowUpBehavior("steer");
+    expect(readBehavior(first)).toBe("steer");
 
     const second = createBraidStore();
     second.setHostDescriptor("hostA", hostDescriptor("hostA"));
-    expect(readBehavior(second)).toBe("queue");
+    expect(readBehavior(second)).toBe("steer");
 
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i) ?? "";
@@ -1335,7 +1335,7 @@ describe("client runtime", () => {
 
   it("store_writes_only_preferences_and_no_auth_tokens", async () => {
     const store = createBraidStore();
-    expect(readBehavior(store)).toBe("steer");
+    expect(readBehavior(store)).toBe("queue");
     const token = "super-secret-device-token-1234567890abcdef";
     const withToken = new RpcClient({
       hostId: "hostA",

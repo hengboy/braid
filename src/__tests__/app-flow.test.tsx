@@ -2821,7 +2821,7 @@ describe("Braid workbench app flow", () => {
     ).toHaveLength(0);
   });
 
-  it("running_turn_steers_by_default_and_queue_shortcut_inverts", async () => {
+  it("running_turn_queues_by_default_and_steer_shortcut_inverts", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -2835,23 +2835,23 @@ describe("Braid workbench app flow", () => {
     renderApp(client);
     await openThread("Auth refactor");
 
-    const steer = (
-      await screen.findAllByRole("button", { name: "Steer" })
+    const queue = (
+      await screen.findAllByRole("button", { name: "Queue" })
     ).find((candidate) => candidate.getAttribute("type") === "submit");
-    expect(steer).toBeDefined();
-    expect(steer?.textContent).toBe("Steer");
+    expect(queue).toBeDefined();
+    expect(queue?.textContent).toBe("Queue");
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "first follow up",
     );
-    await user.click(steer as HTMLElement);
+    await user.click(queue as HTMLElement);
     await waitFor(() =>
       expect(dispatched(client, "message_submit")).toHaveLength(1),
     );
     expect(dispatched(client, "message_submit")[0]).toEqual(
       expect.objectContaining({
-        dispatch_mode: "steer_active",
-        delivery_intent: "auto",
+        dispatch_mode: "queue_after_active",
+        delivery_intent: "explicit",
       }),
     );
 
@@ -2865,8 +2865,8 @@ describe("Braid workbench app flow", () => {
     );
     expect(dispatched(client, "message_submit")[1]).toEqual(
       expect.objectContaining({
-        dispatch_mode: "queue_after_active",
-        delivery_intent: "explicit",
+        dispatch_mode: "steer_active",
+        delivery_intent: "auto",
       }),
     );
   });
@@ -3892,12 +3892,12 @@ describe("Braid workbench app flow", () => {
     );
   });
 
-  it("defaults follow-up behavior to steer", () => {
+  it("defaults follow-up behavior to queue", () => {
     const client = createFakeClient();
-    expect(client.store.getState().followUpBehavior).toBe("steer");
+    expect(client.store.getState().followUpBehavior).toBe("queue");
   });
 
-  it("toggling follow-up to queue dispatches queued follow-ups and persists it", async () => {
+  it("toggling follow-up to steer dispatches steered follow-ups and persists it", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -3906,28 +3906,28 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    // The follow-up control names the active mode, so steering is the toggle
+    // The follow-up control names the active mode, so queueing is the toggle
     // label before the preference is changed.
     await openThread("Auth refactor");
-    const toggle = findFollowUpToggle(/steer/i);
+    const toggle = findFollowUpToggle(/queue/i);
     expect(toggle).not.toBeNull();
     await user.click(toggle as HTMLElement);
     expect(
       JSON.parse(localStorage.getItem("braid.preferences") ?? "{}"),
-    ).toEqual(expect.objectContaining({ followUpBehavior: "queue" }));
+    ).toEqual(expect.objectContaining({ followUpBehavior: "steer" }));
 
     const composer = screen.getByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
-    await user.type(composer, "queue this follow up");
+    await user.type(composer, "steer this follow up");
     fireEvent.keyDown(composer, { key: "Enter" });
     await waitFor(() =>
       expect(dispatched(client, "message_submit")).toHaveLength(1),
     );
     expect(dispatched(client, "message_submit")[0]).toEqual(
       expect.objectContaining({
-        dispatch_mode: "queue_after_active",
-        delivery_intent: "explicit",
+        dispatch_mode: "steer_active",
+        delivery_intent: "auto",
       }),
     );
   });
@@ -4274,22 +4274,22 @@ describe("Braid workbench app flow", () => {
     seedThread(client, { status: "working" }, { turns: [turn()] });
 
     const mounted = renderApp(client);
-    const steer = (
-      await screen.findAllByRole("button", { name: /^steer$/i })
+    const queue = (
+      await screen.findAllByRole("button", { name: /^queue$/i })
     ).find((candidate) => candidate.getAttribute("type") !== "submit");
-    expect(steer).toBeDefined();
-    await user.click(steer as HTMLElement);
+    expect(queue).toBeDefined();
+    await user.click(queue as HTMLElement);
     expect(
       JSON.parse(localStorage.getItem("braid.preferences") ?? "{}"),
-    ).toEqual(expect.objectContaining({ followUpBehavior: "queue" }));
+    ).toEqual(expect.objectContaining({ followUpBehavior: "steer" }));
     expect(
-      screen.getAllByRole("button", { name: /^queue$/i }).length,
+      screen.getAllByRole("button", { name: /^steer$/i }).length,
     ).toBeGreaterThan(0);
 
     mounted.unmount();
     renderApp(client);
     expect(
-      (await screen.findAllByRole("button", { name: /^queue$/i })).length,
+      (await screen.findAllByRole("button", { name: /^steer$/i })).length,
     ).toBeGreaterThan(0);
   });
 
