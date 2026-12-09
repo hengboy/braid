@@ -342,7 +342,7 @@ const CONTEXT_OPTION =
 // The desktop host panel is anchored upward, keeps its node mounted so the
 // switcher retains local dialog state, and hides while closed.
 const HOST_PANEL =
-  "absolute bottom-full left-0 z-30 mb-1 w-80 max-w-[calc(100vw-2rem)] max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl";
+  "absolute bottom-full left-0 z-30 mb-1 w-[22rem] max-w-[calc(100vw-2rem)] max-h-[70vh] overflow-y-auto rounded-card border border-border-strong bg-surface-raised shadow-2xl";
 
 /**
  * Composer for a thread: context chips, a borderless message field and one
@@ -903,7 +903,6 @@ export function Composer({
         tabIndex={0}
         title={options.label}
         className={cn(CASCADE_OPTION, "py-1.5")}
-        onMouseEnter={() => selectModelGroup(options.id)}
         onClick={() => selectModelGroup(options.id)}
         onKeyDown={(event) => {
           if (event.key === "ArrowRight") {
