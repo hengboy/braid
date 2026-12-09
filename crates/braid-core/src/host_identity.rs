@@ -10,15 +10,15 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 
-/// Label generated when the machine exposes no host name.
+/// Label generated when the machine exposes no name.
 const DEFAULT_DISPLAY_NAME: &str = "Local Host";
 
 /// Labels treated as generated rather than operator-chosen, replaced on load so an existing
 /// identity file shows the current name without rewriting the document.
 const GENERATED_DISPLAY_NAMES: [&str; 2] = ["Local Host", "Braid Host"];
 
-/// Machine host name resolved at most once per process.
-static MACHINE_HOSTNAME: OnceLock<Option<String>> = OnceLock::new();
+/// Computer name resolved at most once per process.
+static COMPUTER_NAME: OnceLock<Option<String>> = OnceLock::new();
 
 /// Stable identity of this host.
 ///
@@ -63,52 +63,27 @@ impl HostIdentity {
     }
 }
 
-/// Human label for this machine: the exported name when the environment carries one, otherwise
-/// the operating system's host name, then the generated fallback.
+/// Human label for this machine: the exported computer name when the environment carries one,
+/// otherwise the operating system's computer name, then its host name, then the generated
+/// fallback.
 fn default_display_name() -> String {
-    machine_hostname().unwrap_or_else(|| DEFAULT_DISPLAY_NAME.to_string())
+    computer_name().unwrap_or_else(|| DEFAULT_DISPLAY_NAME.to_string())
 }
 
-/// Resolve the machine host name once, so a load that still holds a generated label never repeats
-/// the lookup.
-fn machine_hostname() -> Option<String> {
-    MACHINE_HOSTNAME
-        .get_or_init(resolve_machine_hostname)
-        .clone()
+/// Resolve the computer name once, so a load that still holds a generated label never repeats the
+/// lookup.
+fn computer_name() -> Option<String> {
+    COMPUTER_NAME.get_or_init(resolve_computer_name).clone()
 }
 
-fn resolve_machine_hostname() -> Option<String> {
-    ["HOSTNAME", "COMPUTERNAME"]
-        .iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .or_else(os_hostname)
+fn resolve_computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| whoami::devicename().ok())
+        .or_else(|| whoami::hostname().ok())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-}
-
-#[cfg(unix)]
-fn os_hostname() -> Option<String> {
-    // Maximum hostname length including the NULL terminator.
-    let mut buffer = [0u8; 256];
-    // SAFETY: the buffer is valid for writes of the length passed to `gethostname`.
-    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
-    if status != 0 {
-        return None;
-    }
-    let end = buffer
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(buffer.len());
-    std::str::from_utf8(&buffer[..end]).ok().map(str::to_owned)
-}
-
-#[cfg(not(unix))]
-fn os_hostname() -> Option<String> {
-    None
 }
 
 fn write_atomically(path: &Path, identity: &HostIdentity) -> Result<(), CoreError> {
