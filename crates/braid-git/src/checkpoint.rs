@@ -16,7 +16,7 @@ use braid_protocol::error::ErrorCode;
 use crate::error::GitError;
 use crate::lock::with_lock_retry;
 use crate::worktree::{GitWorkspace, common_dir, main_checkout_root};
-use crate::{args, git_capture, git_capture_env, git_capture_input, git_text};
+use crate::{args, git_capture, git_capture_env, git_capture_input, git_text, zlist};
 
 /// Remove the temporary index at the end of the operation, whatever the outcome.
 struct TemporaryIndex(PathBuf);
@@ -529,21 +529,6 @@ fn validate_ref_component(value: &str) -> Result<(), GitError> {
         ));
     }
     Ok(())
-}
-
-fn zlist(output: &std::process::Output) -> Result<Vec<String>, GitError> {
-    if !output.status.success() {
-        return Err(GitError::git_unavailable(format!(
-            "git listing failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|chunk| !chunk.is_empty())
-        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-        .collect())
 }
 
 fn nanos() -> u128 {

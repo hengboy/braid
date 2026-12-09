@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use braid_protocol::http::{DiffFilePatch, DiffFileSummary, PaginatedDiffResponse};
 
 use crate::error::GitError;
-use crate::{args, git_capture, git_succeeds, git_text};
+use crate::{args, git_capture, git_succeeds, git_text, zlist};
 
 /// Upper bound on files returned by one page.
 const MAX_LIMIT: u32 = 100;
@@ -231,21 +231,6 @@ fn numstat(dir: &Path, arguments: &[String]) -> Result<Vec<ChangedFile>, GitErro
         });
     }
     Ok(files)
-}
-
-fn zlist(output: &std::process::Output) -> Result<Vec<String>, GitError> {
-    if !output.status.success() {
-        return Err(GitError::git_unavailable(format!(
-            "git listing failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|chunk| !chunk.is_empty())
-        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-        .collect())
 }
 
 fn canonical_repository(path: &Path) -> Result<PathBuf, GitError> {

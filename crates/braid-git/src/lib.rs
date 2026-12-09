@@ -45,6 +45,26 @@ pub(crate) fn git_capture(dir: &Path, arguments: &[String]) -> Result<Output, Gi
     Ok(output)
 }
 
+/// Split a NUL-terminated `git` listing into its non-empty entries.
+///
+/// The listing commands (`ls-files`, `diff --name-only`) terminate every path
+/// with a NUL byte so a name containing a newline stays one entry; a failed
+/// command reports the Git stderr instead of an empty list.
+pub(crate) fn zlist(output: &Output) -> Result<Vec<String>, GitError> {
+    if !output.status.success() {
+        return Err(GitError::git_unavailable(format!(
+            "git listing failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect())
+}
+
 /// Run Git, rejecting a non-zero exit status with the stderr text.
 pub(crate) fn git_success(dir: &Path, arguments: &[String]) -> Result<Output, GitError> {
     let output = git_capture(dir, arguments)?;
