@@ -18,7 +18,7 @@ wire 承载四种模式，每个 provider 只声明它真正能执行的子集�
 - OpenCode 发送一条按顺序评估、最后匹配的规则胜出的权限规则集：supervised 是一条 catch-all `ask`，auto-accept edits 是一条 catch-all `ask` 后接一条 `edit` allow，full access 是一条 allow-all 规则。它声明 supervised、auto-accept edits 与 full access，因此 `auto` 永远不会传到它。
 - ACP 与 `claude_sdk` bridge 只声明 supervised 与 full access。ACP 在 full access 下以自己的 `allow_once` 回答权限请求，其他模式一律走宿主审批路径；bridge 把同样两种模式带给 SDK 的 `canUseTool` 回调。
 - 任何未知、空或不受支持的取值都会在宿主与客户端两侧回落到 supervised，因此一个未声明任何模式的新云端或未来 provider 绝不会收到它可能当作升级处理的取值。`braid_core::trust` 中的 Quick Action 配置无论 `.braid/config.toml` 声明什么都保持收敛为 supervised，并且收敛会以 `TrustWarning` 报告而不是静默应用。
-- `src/features/thread/permissionModes.ts` 是唯一的 composer 模式表。`PERMISSION_MODE_OPTIONS` 固定展示顺序与文案，`supportedPermissionModes` 按该顺序过滤 provider 的声明，并在声明缺失、为空或完全无法识别时回落到 supervised 加 full access，`normalizePermissionMode` 对当前 provider 不支持的任何已存或请求模式返回 supervised。composer 会说明此次回落，只列出派生出的模式，并提交已经归一化的取值，因此切换 provider 不会把新模式从未声明过的取值转发出去。新草稿通过 `src/features/thread/composerDefaults.ts` 解析其姿态，仅当 provider 仍提供时才保留存储的 provider、模型与原始推理强度，并把模式收敛到该 provider 的声明，因此最近一次显式选择与每次提交都为下一个草稿播种，而重新打开的历史线程保留其自身已保存的设置。
+- `src/features/thread/permissionModes.ts` 是唯一的 composer 模式表。`PERMISSION_MODE_OPTIONS` 固定展示顺序、文案以及 `Lock`、`PenLine`、`Shield` 与 `ShieldOff` 图标；`supportedPermissionModes` 按该顺序过滤 provider 的声明，并在声明缺失、为空或完全无法识别时回落到 supervised 加 full access；`normalizePermissionMode` 对当前 provider 不支持的任何已存或请求模式返回 supervised；`permissionModeDisabledReason` 为每个不受支持的段给出原因。`Permissions` 弹层把四个段显示为一行对齐的图标，并在下方用一个详情块显示悬停、聚焦或选中的模式；不受支持的段保持可聚焦并带 `aria-disabled="true"`，但拒绝点击、`Enter` 与 `Space`，回落提示会解释不受支持的已存模式，而 composer 提交已经归一化的取值，因此切换 provider 不会把新模式从未声明过的取值转发出去。界面没有 Plan mode 开关，也没有 `· Plan` 后缀：`InteractionMode` 继续留在线协议上，每次提交仍发送 `interaction_mode: "normal"`。新草稿通过 `src/features/thread/composerDefaults.ts` 解析其姿态，仅当 provider 仍提供时才保留存储的 provider、模型与原始推理强度，并把模式收敛到该 provider 的声明，因此最近一次显式选择与每次提交都为下一个草稿播种，而重新打开的历史线程保留其自身已保存的设置。
 
 ## Alternatives considered
 
@@ -32,4 +32,4 @@ wire 承载四种模式，每个 provider 只声明它真正能执行的子集�
 - 新增或移除姿态的 provider 只改动自己的 `permission_modes` 声明；composer 从该列表派生控件，不需要按 provider 分支。
 - 四种模式并非等价可用：`auto` 只存在于 Codex 与 Claude Code，composer 在 OpenCode 上显示三个选项，在 ACP 或 bridge 上显示两个。
 - 信任上限保持不变且与 thread 模式无关：仓库声明的 Quick Action 权限仍收敛为 supervised，因此宽松的 thread 姿态绝不会放宽某个仓库的 Quick Action。该收敛仍由 [Worktree isolation, undoable checkpoints, action trust and isolated review channels](2026-11-26-worktree-checkpoint-trust-and-review-channels.md) 所有，该记录保持活跃，此处只是复用。
-- plan 交互在 Codex 与 Claude Code 上都会覆盖沙箱，因此 full-access 权限模式在 plan turn 期间仍然无法写入。
+- plan 交互保持为线协议层面的轮次形态，在 Codex 与 Claude Code 上都会覆盖沙箱，因此 full-access 权限模式在 plan turn 期间仍然无法写入，而工作台不提供 Plan 控件。

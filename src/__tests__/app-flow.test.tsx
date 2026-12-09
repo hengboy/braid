@@ -465,6 +465,8 @@ type FakeClient = {
     health: ReturnType<typeof vi.fn>;
     listProjects: ReturnType<typeof vi.fn>;
     createProject: ReturnType<typeof vi.fn>;
+    getProjectDefaults: ReturnType<typeof vi.fn>;
+    initProject: ReturnType<typeof vi.fn>;
     getNoProject: ReturnType<typeof vi.fn>;
     ensureNoProject: ReturnType<typeof vi.fn>;
     updateProject: ReturnType<typeof vi.fn>;
@@ -652,6 +654,17 @@ function createFakeClient(): FakeClient {
       })),
       listProjects: vi.fn(async () => [] as Project[]),
       createProject: vi.fn(async () => project()),
+      getProjectDefaults: vi.fn(async () => ({
+        default_projects_dir: "/Users/dev/BraidProjects",
+      })),
+      initProject: vi.fn(
+        async (request: { name: string; parent_dir?: string }) => ({
+          ...project(),
+          project_id: "proj-created",
+          name: request.name,
+          root_path: `${request.parent_dir ?? "/Users/dev/BraidProjects"}/${request.name}`,
+        }),
+      ),
       getNoProject: vi.fn(async () => null as Project | null),
       ensureNoProject: vi.fn(async () => noProjectProject()),
       updateProject: vi.fn(async (id: string, patch: AnyRecord) => ({
@@ -774,6 +787,79 @@ async function openThread(title: string) {
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: title }));
   await screen.findByRole("heading", { name: title });
+}
+
+/**
+ * Unified Add Project modal contract: one dialog named `Add project` whose
+ * `Sources` view offers `Search sources`, two source options and a keyboard
+ * footer. These helpers assert the public boundary only.
+ */
+const SOURCES_FOOTER = [
+  "↑ ↓ Navigate",
+  "Enter Select",
+  "Backspace Back",
+  "Esc Close",
+] as const;
+
+function expectSourcesModal(dialog: HTMLElement): HTMLElement {
+  expect(
+    within(dialog).getByRole("combobox", { name: "Search sources" }),
+  ).toHaveAttribute("placeholder", "Search...");
+  const sources = within(dialog).getByRole("listbox", { name: "Sources" });
+  expect(
+    within(sources).getByRole("option", { name: "New project" }),
+  ).toBeInTheDocument();
+  expect(
+    within(sources).getByRole("option", { name: "Local folder" }),
+  ).toBeInTheDocument();
+  for (const label of SOURCES_FOOTER) {
+    expect(dialog, label).toHaveTextContent(label);
+  }
+  return sources;
+}
+
+async function openSourcesModal(
+  user: ReturnType<typeof userEvent.setup>,
+  trigger: HTMLElement,
+): Promise<HTMLElement> {
+  await user.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Add project" });
+  expectSourcesModal(dialog);
+  return dialog;
+}
+
+async function chooseSource(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement,
+  name: "New project" | "Local folder",
+): Promise<void> {
+  const sources = within(dialog).getByRole("listbox", { name: "Sources" });
+  await user.click(within(sources).getByRole("option", { name }));
+}
+
+async function startNewProject(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement,
+): Promise<void> {
+  await chooseSource(user, dialog, "New project");
+  expect(
+    await within(dialog).findByRole("heading", { name: "New project" }),
+  ).toBeInTheDocument();
+}
+
+async function openExistingFolderView(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement,
+): Promise<void> {
+  await chooseSource(user, dialog, "Local folder");
+  expect(
+    await within(dialog).findByRole("heading", {
+      name: "Add existing project",
+    }),
+  ).toBeInTheDocument();
+  expect(
+    within(dialog).getByRole("textbox", { name: "Directory path" }),
+  ).toBeInTheDocument();
 }
 
 /**
@@ -952,34 +1038,88 @@ async function chooseLabelledOption(
   await user.click(within(listbox).getByRole("option", { name: optionName }));
 }
 
-/** Opens the composer Permissions menu and clicks one of its three choices. */
+type PermissionUser = ReturnType<typeof userEvent.setup>;
+
+const PERMISSION_MODE_NAMES = [
+  "Supervised",
+  "Auto-accept edits",
+  "Auto",
+  "Full access",
+] as const;
+
+const PERMISSION_DESCRIPTIONS: Record<string, string> = {
+  Supervised: "Ask before every tool action.",
+  "Auto-accept edits": "Allow file edits without asking.",
+  Auto: "Allow tool actions without asking, with workspace safeguards.",
+  "Full access": "Skip all permission checks.",
+};
+
+function namePattern(name: string | RegExp): RegExp {
+  if (name instanceof RegExp) return name;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${escaped}(?:\\s|$)`, "i");
+}
+
+/** The four aligned slots in fixed display order. */
+function permissionSegments(): HTMLElement[] {
+  return PERMISSION_MODE_NAMES.map((name) =>
+    screen.getByRole("button", { name: namePattern(name) }),
+  );
+}
+
+function permissionsPopover(): HTMLElement {
+  const heading = screen.getByText("Permissions");
+  return (heading.parentElement ?? heading) as HTMLElement;
+}
+
+function expectSelectedMode(name: string): void {
+  for (const mode of PERMISSION_MODE_NAMES) {
+    expect(
+      screen.getByRole("button", { name: namePattern(mode) }),
+      mode,
+    ).toHaveAttribute("aria-pressed", mode === name ? "true" : "false");
+  }
+}
+
+function expectDetail(name: string, description: string): void {
+  expect(permissionsPopover()).toHaveTextContent(name);
+  const escaped = description.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  expect(
+    screen.queryAllByText(new RegExp(escaped, "i")),
+    description,
+  ).toHaveLength(1);
+}
+
+async function openPermissions(user: PermissionUser): Promise<void> {
+  const trigger =
+    screen.queryByRole("button", { name: "Local Permissions" }) ??
+    screen.queryByRole("button", { name: namePattern("Permissions") });
+  if (!trigger) {
+    throw new Error("composer Permissions trigger is missing");
+  }
+  if (trigger.getAttribute("aria-expanded") !== "true") {
+    await user.click(trigger);
+  }
+}
+
+async function tryActivate(
+  user: PermissionUser,
+  entry: HTMLElement,
+): Promise<void> {
+  await user.click(entry);
+  entry.focus();
+  await user.keyboard("{Enter}");
+  await user.keyboard(" ");
+}
+
+/** Opens the composer Permissions popover and activates one mode slot. */
 async function choosePermissions(
-  user: ReturnType<typeof userEvent.setup>,
+  user: PermissionUser,
   optionName: RegExp | string,
 ): Promise<void> {
-  const menuAlreadyOpen = screen.queryByRole("menu", {
-    name: "Local Permissions",
-  });
-  if (!menuAlreadyOpen) {
-    const trigger =
-      screen.queryByRole("button", { name: /permissions/i }) ??
-      screen.queryByRole("combobox", { name: /permissions/i }) ??
-      screen.queryByLabelText(/permissions/i);
-    if (!trigger) {
-      throw new Error("composer Permissions trigger is missing");
-    }
-    await user.click(trigger as HTMLElement);
-  }
-  const entry =
-    screen.queryByRole("menuitemcheckbox", { name: optionName }) ??
-    screen.queryByRole("menuitemradio", { name: optionName }) ??
-    screen.queryByRole("menuitem", { name: optionName }) ??
-    screen.queryByRole("option", { name: optionName }) ??
-    screen.queryByText(optionName);
-  if (!entry) {
-    throw new Error(`Permissions entry ${String(optionName)} is missing`);
-  }
-  await user.click(entry as HTMLElement);
+  await openPermissions(user);
+  const entry = screen.getByRole("button", { name: namePattern(optionName) });
+  await user.click(entry);
 }
 
 /** Clicks an action-menu entry regardless of the primitive that renders it. */
@@ -1662,7 +1802,7 @@ describe("Braid workbench app flow", () => {
     expect(within(sidebar).getByText("Existing")).toBeInTheDocument();
   });
 
-  it("Add project opens the registration dialog instead of an inline form", async () => {
+  it("Add project opens the keyboard-driven Sources modal instead of an inline form", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1679,17 +1819,12 @@ describe("Braid workbench app flow", () => {
     expect(document.getElementById("add-project-form")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
 
-    await user.click(addButton);
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("New project")).toBeInTheDocument();
+    const dialog = await openSourcesModal(user, addButton);
     expect(
-      within(dialog).getByLabelText(/directory path/i),
-    ).toBeInTheDocument();
+      within(dialog).queryByLabelText("Project name"),
+    ).not.toBeInTheDocument();
     expect(
-      within(dialog).getByRole("button", { name: "Create project" }),
-    ).toBeInTheDocument();
-    expect(
-      within(sidebar).queryByLabelText("Project name"),
+      within(dialog).queryByLabelText(/directory path/i),
     ).not.toBeInTheDocument();
     expect(document.getElementById("add-project-form")).toBeNull();
   });
@@ -1963,10 +2098,10 @@ describe("Braid workbench app flow", () => {
     const addButton = await screen.findByRole("button", {
       name: "Add project",
     });
-    await user.click(addButton);
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await openSourcesModal(user, addButton);
+    await openExistingFolderView(user, dialog);
     await user.type(
-      within(dialog).getByLabelText(/directory path/i),
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
       "/work/braid",
     );
     await user.click(
@@ -1977,6 +2112,9 @@ describe("Braid workbench app flow", () => {
       expect(client.http.createProject).toHaveBeenCalledWith(
         expect.objectContaining({ name: "braid", root_path: "/work/braid" }),
       ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
     );
     expect(screen.queryByLabelText("Project name")).not.toBeInTheDocument();
 
@@ -2086,9 +2224,10 @@ describe("Braid workbench app flow", () => {
       name: "Local Permissions",
     });
     expect(permissionsTrigger).toHaveTextContent("Supervised");
-    await choosePermissions(user, "Plan mode");
     await choosePermissions(user, "Full access");
     expect(permissionsTrigger).toHaveTextContent("Full access");
+    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "explain the change",
@@ -2103,7 +2242,7 @@ describe("Braid workbench app flow", () => {
         provider: "claude",
         model: "claude-model-1",
         reasoning_effort: "high",
-        interaction_mode: "plan",
+        interaction_mode: "normal",
         permission_mode: "full_access",
       }),
     );
@@ -3355,7 +3494,7 @@ describe("Braid workbench app flow", () => {
     ).toBeInTheDocument();
   });
 
-  it("leaves the other mode dimension unchanged when one is toggled", async () => {
+  it("keeps interaction mode normal across permission-mode changes", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -3363,7 +3502,7 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    await choosePermissions(user, "Plan mode");
+    await choosePermissions(user, "Full access");
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "first message",
@@ -3374,20 +3513,21 @@ describe("Braid workbench app flow", () => {
     );
     expect(dispatched(client, "message_submit")[0]).toEqual(
       expect.objectContaining({
-        interaction_mode: "plan",
-        permission_mode: "supervised",
+        interaction_mode: "normal",
+        permission_mode: "full_access",
       }),
     );
 
     // The first send opens the created conversation; return to the No Project
-    // draft before submitting the second message. That remount resets plan
-    // mode, so re-enable it here: the check is that choosing Full access below
-    // does not disturb the interaction mode of the same composer session.
+    // draft before submitting the second message. Plan mode is absent from the
+    // combined composer, so mode changes keep interaction_mode normal.
     await screen.findByRole("heading", { name: "Auth refactor" });
     await user.click(screen.getByRole("button", { name: "Braid home" }));
 
-    await choosePermissions(user, "Plan mode");
-    await choosePermissions(user, "Full access");
+    await choosePermissions(user, "Supervised");
+    expect(
+      screen.getByRole("button", { name: "Local Permissions" }),
+    ).toHaveTextContent("Supervised");
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "second message",
@@ -3398,13 +3538,13 @@ describe("Braid workbench app flow", () => {
     );
     expect(dispatched(client, "message_submit")[1]).toEqual(
       expect.objectContaining({
-        interaction_mode: "plan",
-        permission_mode: "full_access",
+        interaction_mode: "normal",
+        permission_mode: "supervised",
       }),
     );
   });
 
-  it("shows provider permission modes with fixed copy and submits the selected mode", async () => {
+  it("shows four permission slots with one detail block and submits the selected mode", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -3413,23 +3553,38 @@ describe("Braid workbench app flow", () => {
     renderApp(client);
 
     const trigger = screen.getByRole("button", { name: "Local Permissions" });
-    await user.click(trigger);
+    await openPermissions(user);
 
-    const menu = screen.getByRole("menu", { name: "Local Permissions" });
-    const radios = within(menu).getAllByRole("menuitemradio");
-    expect(
-      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
-    ).toEqual([
-      "Supervised Ask before every tool action.",
-      "Auto-accept edits Allow file edits without asking.",
-      "Auto Allow tool actions without asking, with workspace safeguards.",
-      "Full access Skip all permission checks.",
-    ]);
-
-    await user.click(
-      within(menu).getByRole("menuitemradio", { name: /Auto-accept edits/i }),
+    expect(screen.getByText("Permissions")).toBeInTheDocument();
+    const segments = permissionSegments();
+    expect(segments).toHaveLength(4);
+    const allButtons: HTMLElement[] = Array.from(
+      document.querySelectorAll("button"),
     );
+    const positions = segments.map((segment) => allButtons.indexOf(segment));
+    expect(
+      positions.every((position, index) =>
+        index === 0 ? true : position > positions[index - 1],
+      ),
+    ).toBe(true);
+    expectSelectedMode("Supervised");
+    expectDetail("Supervised", PERMISSION_DESCRIPTIONS.Supervised);
+
+    await user.hover(segments[1]);
+    expectDetail(
+      "Auto-accept edits",
+      PERMISSION_DESCRIPTIONS["Auto-accept edits"],
+    );
+    await user.unhover(segments[1]);
+    segments[2].focus();
+    expect(document.activeElement).toBe(segments[2]);
+    expectDetail("Auto", PERMISSION_DESCRIPTIONS.Auto);
+    expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
+
+    await user.click(segments[1]);
     expect(trigger).toHaveTextContent("Auto-accept edits");
+    await openPermissions(user);
+    expectSelectedMode("Auto-accept edits");
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "mode one",
@@ -3439,13 +3594,16 @@ describe("Braid workbench app flow", () => {
       expect(dispatched(client, "message_submit")).toHaveLength(1),
     );
     expect(dispatched(client, "message_submit")[0]).toEqual(
-      expect.objectContaining({ permission_mode: "auto_accept_edits" }),
+      expect.objectContaining({
+        permission_mode: "auto_accept_edits",
+        interaction_mode: "normal",
+      }),
     );
 
     await screen.findByRole("heading", { name: "Auth refactor" });
     await user.click(screen.getByRole("button", { name: "Braid home" }));
 
-    await choosePermissions(user, /^Auto\s+Allow tool actions/i);
+    await choosePermissions(user, "Auto");
     expect(trigger).toHaveTextContent("Auto");
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
@@ -3456,11 +3614,14 @@ describe("Braid workbench app flow", () => {
       expect(dispatched(client, "message_submit")).toHaveLength(2),
     );
     expect(dispatched(client, "message_submit")[1]).toEqual(
-      expect.objectContaining({ permission_mode: "auto" }),
+      expect.objectContaining({
+        permission_mode: "auto",
+        interaction_mode: "normal",
+      }),
     );
   });
 
-  it("limits options to the provider capability subset and omits Auto for OpenCode", async () => {
+  it("renders a focusable disabled Auto slot for a provider without Auto", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const descriptor = hostDescriptor();
@@ -3481,18 +3642,44 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
     await openThread("Auth refactor");
-    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
-    const menu = screen.getByRole("menu", { name: "Local Permissions" });
-    expect(within(menu).getAllByRole("menuitemradio")).toHaveLength(3);
+    const trigger = screen.getByRole("button", { name: "Local Permissions" });
+    await openPermissions(user);
+
+    const segments = permissionSegments();
+    expect(segments).toHaveLength(4);
+    const auto = segments[2];
+    expect(auto).toHaveAttribute("aria-disabled", "true");
+    auto.focus();
+    expect(document.activeElement).toBe(auto);
     expect(
-      within(menu).queryByRole("menuitemradio", { name: /^Auto$/i }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(menu).getByRole("menuitemradio", { name: /Auto-accept edits/i }),
+      screen.getByText(/does not support|not supported|unavailable/i),
     ).toBeInTheDocument();
+    await user.hover(auto);
+    expect(
+      screen.getByText(/does not support|not supported|unavailable/i),
+    ).toBeInTheDocument();
+
+    await tryActivate(user, auto);
+    expectSelectedMode("Supervised");
+    expect(trigger).toHaveTextContent("Supervised");
+
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "opencode submit",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        permission_mode: "supervised",
+        interaction_mode: "normal",
+      }),
+    );
   });
 
-  it("falls back to two modes for older peers and filters unknown modes", async () => {
+  it("renders four focusable-disabled slots for an older peer without permission_modes", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const descriptor = hostDescriptor();
@@ -3502,8 +3689,8 @@ describe("Braid workbench app flow", () => {
     if (!acp) {
       throw new Error("fixture acp provider missing");
     }
-    acp.capabilities.permission_modes = [];
-    acp.capabilities.supports_plan_mode = false;
+    delete (acp.capabilities as unknown as Record<string, unknown>)
+      .permission_modes;
     client.store.setHostDescriptor(client.hostId, descriptor);
     seedThread(client, {
       provider: "acp-custom",
@@ -3516,21 +3703,28 @@ describe("Braid workbench app flow", () => {
     await openThread("Auth refactor");
     const trigger = screen.getByRole("button", { name: "Local Permissions" });
     expect(trigger).toHaveTextContent("Supervised");
-    await user.click(trigger);
-    const menu = screen.getByRole("menu", { name: "Local Permissions" });
-    const radios = within(menu).getAllByRole("menuitemradio");
-    expect(radios).toHaveLength(2);
-    expect(
-      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
-    ).toEqual([
-      "Supervised Ask before every tool action.",
-      "Full access Skip all permission checks.",
-    ]);
-    expect(
-      within(menu).queryByRole("menuitemradio", { name: /\bAuto\b/i }),
-    ).not.toBeInTheDocument();
-    expect(menu.textContent).toMatch(/does not support/i);
-    expect(menu.textContent).toMatch(/Supervised/);
+    await openPermissions(user);
+
+    const segments = permissionSegments();
+    expect(segments).toHaveLength(4);
+    for (const index of [1, 2]) {
+      expect(segments[index]).toHaveAttribute("aria-disabled", "true");
+      segments[index].focus();
+      expect(document.activeElement).toBe(segments[index]);
+      expect(
+        screen.getAllByText(/does not support|not supported|unavailable/i)
+          .length,
+      ).toBeGreaterThan(0);
+      await user.hover(segments[index]);
+      expect(
+        screen.getAllByText(/does not support|not supported|unavailable/i)
+          .length,
+      ).toBeGreaterThan(0);
+      await tryActivate(user, segments[index]);
+      expectSelectedMode("Supervised");
+    }
+    expect(segments[0]).not.toHaveAttribute("aria-disabled", "true");
+    expect(segments[3]).not.toHaveAttribute("aria-disabled", "true");
 
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
@@ -3541,11 +3735,64 @@ describe("Braid workbench app flow", () => {
       expect(dispatched(client, "message_submit")).toHaveLength(1),
     );
     expect(dispatched(client, "message_submit")[0]).toEqual(
-      expect.objectContaining({ permission_mode: "supervised" }),
+      expect.objectContaining({
+        permission_mode: "supervised",
+        interaction_mode: "normal",
+      }),
     );
   });
 
-  it("treats unknown permission modes as Supervised and falls back when filtering empties the list", async () => {
+  it("falls back to two supported slots with a stored-mode notice on an empty declaration", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    const descriptor = hostDescriptor();
+    const acp = descriptor.available_providers.find(
+      (provider) => provider.provider_id === "acp-custom",
+    );
+    if (!acp) {
+      throw new Error("fixture acp provider missing");
+    }
+    acp.capabilities.permission_modes = [];
+    client.store.setHostDescriptor(client.hostId, descriptor);
+    seedThread(client, {
+      provider: "acp-custom",
+      model: "acp-custom-model-1",
+      permission_mode: "auto",
+    });
+    client.http.listThreads.mockResolvedValue([thread()]);
+
+    renderApp(client);
+    await openThread("Auth refactor");
+    const trigger = screen.getByRole("button", { name: "Local Permissions" });
+    expect(trigger).toHaveTextContent("Supervised");
+    await openPermissions(user);
+
+    const segments = permissionSegments();
+    expect(segments).toHaveLength(4);
+    expect(segments[1]).toHaveAttribute("aria-disabled", "true");
+    expect(segments[2]).toHaveAttribute("aria-disabled", "true");
+    expect(segments[3]).not.toHaveAttribute("aria-disabled", "true");
+    expect(permissionsPopover().textContent).toMatch(/does not support/i);
+    expect(permissionsPopover().textContent).toMatch(/Supervised/);
+    expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
+
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "empty declaration submit",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        permission_mode: "supervised",
+        interaction_mode: "normal",
+      }),
+    );
+  });
+
+  it("treats unknown permission modes as Supervised and keeps four aligned slots", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const descriptor = hostDescriptor();
@@ -3563,41 +3810,51 @@ describe("Braid workbench app flow", () => {
     seedThread(client, { provider: "codex", model: "codex-model-1" });
 
     renderApp(client);
-    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
-    let menu = screen.getByRole("menu", { name: "Local Permissions" });
-    expect(within(menu).getAllByRole("menuitemradio")).toHaveLength(1);
+    await openPermissions(user);
+    expect(permissionSegments()).toHaveLength(4);
+    expectSelectedMode("Supervised");
     expect(
-      within(menu).getByRole("menuitemradio", { name: /Supervised/i }),
-    ).toBeInTheDocument();
-    expect(
-      within(menu).queryByRole("menuitemradio", { name: /future_mode/i }),
+      screen.queryByRole("button", { name: /future_mode/i }),
     ).not.toBeInTheDocument();
 
-    // A filtered list that becomes empty falls back to Supervised + Full access.
+    // A declaration with no recognized mode still keeps Supervised + Full
+    // access as the usable pair and preserves every slot.
     codex.capabilities.permission_modes = [
       "future_mode",
     ] as unknown as typeof codex.capabilities.permission_modes;
     client.store.setHostDescriptor(client.hostId, { ...descriptor });
-    // Re-open menu after re-render.
     await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: "Local Permissions" }));
-    menu = screen.getByRole("menu", { name: "Local Permissions" });
-    const radios = within(menu).getAllByRole("menuitemradio");
-    expect(
-      radios.map((row) => row.textContent?.replace(/\s+/g, " ").trim()),
-    ).toEqual([
-      "Supervised Ask before every tool action.",
-      "Full access Skip all permission checks.",
-    ]);
+    await openPermissions(user);
+    expect(permissionSegments()).toHaveLength(4);
+    expectSelectedMode("Supervised");
+    expect(permissionSegments()[3]).not.toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await user.type(
+      screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
+      "unknown mode submit",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit")).toHaveLength(1),
+    );
+    expect(dispatched(client, "message_submit")[0]).toEqual(
+      expect.objectContaining({
+        permission_mode: "supervised",
+        interaction_mode: "normal",
+      }),
+    );
   });
 
-  it("initializes a stored supported mode and keeps plan orthogonal across four modes", async () => {
+  it("initializes a stored supported mode and submits a persisted plan thread as normal", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(client, {
       status: "idle",
       permission_mode: "auto_accept_edits",
+      interaction_mode: "plan",
     });
     client.http.listThreads.mockResolvedValue([thread()]);
 
@@ -3605,12 +3862,12 @@ describe("Braid workbench app flow", () => {
     await openThread("Auth refactor");
     const trigger = screen.getByRole("button", { name: "Local Permissions" });
     expect(trigger).toHaveTextContent("Auto-accept edits");
-    await user.click(trigger);
-    const menu = screen.getByRole("menu", { name: "Local Permissions" });
-    expect(menu.textContent).not.toMatch(/does not support/i);
+    expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
+    await openPermissions(user);
+    expect(permissionsPopover().textContent).not.toMatch(/does not support/i);
+    expectSelectedMode("Auto-accept edits");
+    expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
 
-    await choosePermissions(user, "Plan mode");
-    expect(trigger).toHaveTextContent("· Plan");
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "plan with auto edits",
@@ -3621,7 +3878,7 @@ describe("Braid workbench app flow", () => {
     );
     expect(dispatched(client, "message_submit")[0]).toEqual(
       expect.objectContaining({
-        interaction_mode: "plan",
+        interaction_mode: "normal",
         permission_mode: "auto_accept_edits",
       }),
     );
@@ -4201,7 +4458,7 @@ describe("composer model cascade", () => {
       "Models",
       "Favorite Models",
       "Thinking effort",
-      "Local Permissions",
+      "Permissions",
     ]) {
       expect(screen.queryByText(title)).not.toBeInTheDocument();
     }
@@ -4214,11 +4471,12 @@ describe("composer model cascade", () => {
     expect(screen.queryByText("Agents")).not.toBeInTheDocument();
 
     await user.click(permissionsTrigger());
-    expect(screen.getByText("Local Permissions")).toBeInTheDocument();
+    expect(screen.getByText("Permissions")).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
-    await choosePermissions(user, "Plan mode");
-    expect(permissionsTrigger().textContent).toContain("· Plan");
+    await choosePermissions(user, "Full access");
+    expect(permissionsTrigger()).toHaveTextContent("Full access");
+    expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
   });
 
   it("shows the empty-favorites hint when no favorite is available", async () => {
@@ -5545,6 +5803,12 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     await user.click(
       within(sidebar).getByRole("button", { name: /add project/i }),
     );
+    const addDialog = await screen.findByRole("dialog", {
+      name: "Add project",
+    });
+    await user.click(
+      within(addDialog).getByRole("option", { name: "Local folder" }),
+    );
     await user.click(await screen.findByRole("button", { name: "Browse" }));
     const browser = await screen.findByRole("region", {
       name: /remote directories/i,
@@ -5580,16 +5844,22 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     client.http.createProject.mockRejectedValueOnce(new Error(backendError));
     renderApp(client);
 
-    await user.click(
+    const dialog = await openSourcesModal(
+      user,
       await screen.findByRole("button", { name: /add project/i }),
     );
-    const dialog = await screen.findByRole("dialog");
-    await user.type(within(dialog).getByLabelText(/directory path/i), "/nope");
+    await openExistingFolderView(user, dialog);
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
+      "/nope",
+    );
     await user.click(
       within(dialog).getByRole("button", { name: "Create project" }),
     );
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(backendError);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      backendError,
+    );
   });
 
   it("ac015_same_host_thread_switch_resets_title_and_stop_but_keeps_sidebar_inputs", async () => {
@@ -5619,33 +5889,36 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Rename thread" }));
     expect(screen.getByLabelText("Thread title")).toHaveValue("Alpha");
-    await user.click(
+    const draftDialog = await openSourcesModal(
+      user,
       await screen.findByRole("button", { name: /add project/i }),
     );
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.change(within(dialog).getByLabelText(/directory path/i), {
-      target: { value: "/kept/path" },
-    });
-    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await openExistingFolderView(user, draftDialog);
+    fireEvent.change(
+      within(draftDialog).getByRole("textbox", { name: "Directory path" }),
+      {
+        target: { value: "/kept/path" },
+      },
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
 
     await user.click(screen.getByRole("button", { name: "Beta" }));
     expect(screen.queryByLabelText("Thread title")).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /stop\s*&\s*hold queue/i }),
     ).not.toBeInTheDocument();
-    await user.click(
+    const reopenedDialog = await openSourcesModal(
+      user,
       await screen.findByRole("button", { name: /add project/i }),
     );
+    await openExistingFolderView(user, reopenedDialog);
     expect(
-      within(await screen.findByRole("dialog")).getByLabelText(
-        /directory path/i,
-      ),
+      within(reopenedDialog).getByRole("textbox", { name: "Directory path" }),
     ).toHaveValue("/kept/path");
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "Cancel",
-      }),
-    );
+    await user.keyboard("{Escape}");
 
     await user.click(screen.getByRole("button", { name: "Alpha" }));
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
@@ -5690,11 +5963,17 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
       }),
     );
     const projectDialog = await screen.findByRole("dialog", {
-      name: "New project",
+      name: "Add project",
     });
-    fireEvent.change(within(projectDialog).getByLabelText(/directory path/i), {
-      target: { value: "/draft/path" },
-    });
+    fireEvent.click(
+      within(projectDialog).getByRole("option", { name: "Local folder" }),
+    );
+    fireEvent.change(
+      within(projectDialog).getByRole("textbox", { name: "Directory path" }),
+      {
+        target: { value: "/draft/path" },
+      },
+    );
     fireEvent.click(
       within(projectDialog).getByRole("button", { name: "Browse" }),
     );
@@ -5730,12 +6009,15 @@ describe("REQ-007 stable directory, sidebar and workspace reset boundaries", () 
       }),
     ).toBeInTheDocument();
     const reopened = screen.getByRole("dialog", {
-      name: "New project",
+      name: "Add project",
       hidden: true,
     });
-    expect(within(reopened).getByLabelText(/directory path/i)).toHaveValue(
-      "/draft/path",
-    );
+    expect(
+      within(reopened).getByRole("textbox", {
+        name: "Directory path",
+        hidden: true,
+      }),
+    ).toHaveValue("/draft/path");
   });
 
   it("ac015_host_switch_resets_title_and_stop_but_keeps_app_mounted", async () => {
@@ -5985,10 +6267,6 @@ describe("composer project registration and No Project context", () => {
       root_path: "/work/newproj",
     });
     const mounted = renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await useFolderView(user, sidebar);
 
     await user.click(screen.getByRole("button", { name: "Braid home" }));
     const listbox = await composerProjectOptions(user);
@@ -5996,10 +6274,13 @@ describe("composer project registration and No Project context", () => {
       within(listbox).getByRole("option", { name: /^New Project$/i }),
     );
     const dialog = await screen.findByRole("dialog", {
-      name: /new project/i,
+      name: "Add project",
     });
+    await user.click(
+      within(dialog).getByRole("option", { name: "Local folder" }),
+    );
     await user.type(
-      within(dialog).getByLabelText(/Directory path/i),
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
       "/work/newproj",
     );
     await user.click(within(dialog).getByRole("button", { name: /create/i }));
@@ -6010,29 +6291,39 @@ describe("composer project registration and No Project context", () => {
         root_path: "/work/newproj",
       }),
     );
+    await waitFor(() =>
+      expect(client.store.getState().hosts[client.hostId]?.projects).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            project_id: "proj-new",
+            name: "newproj",
+            root_path: "/work/newproj",
+          }),
+        ]),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
     await waitFor(() => expect(projectTriggerText()).toContain("newproj"));
-    expect(
-      await within(sidebar).findByRole("button", { name: /^newproj\b/i }),
-    ).toBeInTheDocument();
     mounted.unmount();
 
     const rejected = fixtureClient();
     rejected.http.createProject.mockRejectedValue(new Error("403 Forbidden"));
     renderApp(rejected);
-    const rejectedSidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await useFolderView(user, rejectedSidebar);
     await user.click(screen.getByRole("button", { name: "Braid home" }));
     const rejectedListbox = await composerProjectOptions(user);
     await user.click(
       within(rejectedListbox).getByRole("option", { name: /^New Project$/i }),
     );
     const rejectedDialog = await screen.findByRole("dialog", {
-      name: /new project/i,
+      name: "Add project",
     });
+    await user.click(
+      within(rejectedDialog).getByRole("option", { name: "Local folder" }),
+    );
     await user.type(
-      within(rejectedDialog).getByLabelText(/Directory path/i),
+      within(rejectedDialog).getByRole("textbox", { name: "Directory path" }),
       "/work/rejected",
     );
     await user.click(
@@ -6041,9 +6332,15 @@ describe("composer project registration and No Project context", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/403 Forbidden/i);
-    expect(
-      within(rejectedSidebar).queryByRole("button", { name: /^rejected\b/i }),
-    ).not.toBeInTheDocument();
+    // A rejection never adopts the project: the store keeps only the seeded
+    // project, so neither the registered row nor the selection changes.
+    await waitFor(() =>
+      expect(
+        rejected.store.getState().hosts[rejected.hostId]?.projects,
+      ).toEqual([
+        expect.objectContaining({ project_id: "proj-1", name: "braid" }),
+      ]),
+    );
   });
 
   it("uses the native picker on a local desktop host and cancels without creating a project", async () => {
@@ -6061,14 +6358,14 @@ describe("composer project registration and No Project context", () => {
     });
 
     const mounted = renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await useFolderView(user, sidebar);
     await user.click(screen.getByRole("button", { name: "Braid home" }));
     const listbox = await composerProjectOptions(user);
     await user.click(
       within(listbox).getByRole("option", { name: /^New Project$/i }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    await user.click(
+      within(dialog).getByRole("option", { name: "Local folder" }),
     );
 
     await waitFor(() =>
@@ -6078,27 +6375,55 @@ describe("composer project registration and No Project context", () => {
       }),
     );
     expect(platformHarness.pickDirectory).toHaveBeenCalledTimes(1);
-    expect(projectTriggerText()).toContain("composer-native-project");
-    expect(
-      await within(sidebar).findByRole("button", {
-        name: /^composer-native-project\b/i,
-      }),
-    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(client.store.getState().hosts[client.hostId]?.projects).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            project_id: "proj-native",
+            name: "composer-native-project",
+            root_path: "/tmp/composer-native-project",
+          }),
+        ]),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(projectTriggerText()).toContain("composer-native-project"),
+    );
     mounted.unmount();
 
     const cancelled = fixtureClient();
     platformHarness.pickDirectory.mockResolvedValueOnce(null);
     renderApp(cancelled);
+    await waitFor(() =>
+      expect(
+        cancelled.store.getState().hosts[cancelled.hostId]?.projects,
+      ).toEqual([
+        expect.objectContaining({ project_id: "proj-1", name: "braid" }),
+      ]),
+    );
     await user.click(await screen.findByRole("button", { name: "Braid home" }));
     const cancelledListbox = await composerProjectOptions(user);
     await user.click(
       within(cancelledListbox).getByRole("option", { name: /^New Project$/i }),
     );
+    const cancelledDialog = await screen.findByRole("dialog", {
+      name: "Add project",
+    });
+    await user.click(
+      within(cancelledDialog).getByRole("option", { name: "Local folder" }),
+    );
     await waitFor(() =>
       expect(platformHarness.pickDirectory).toHaveBeenCalledTimes(2),
     );
     expect(cancelled.http.createProject).not.toHaveBeenCalled();
-    expect(projectTriggerText()).not.toContain("composer-native-project");
+    expect(
+      cancelled.store.getState().hosts[cancelled.hostId]?.projects,
+    ).toEqual([
+      expect.objectContaining({ project_id: "proj-1", name: "braid" }),
+    ]);
   });
 });
 
@@ -10910,6 +11235,7 @@ describe("home and thread shell", () => {
     ).toBeInTheDocument();
   });
 });
+
 describe("Step 3 draft landing and composer context", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -11744,4 +12070,464 @@ describe("brand marks and provider health indicators", () => {
       expect(row.querySelector("[data-agent-logo]")).not.toBeNull();
     }
   });
+});
+
+describe("WorkbenchPanel width and file-search wiring", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  function withFileSource(
+    client: FakeClient,
+    entries: Array<{ name: string; path: string; kind: "file" | "directory" }>,
+  ) {
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listFs = vi.fn(async (path?: string) => ({
+      current_path: path ?? "/work/braid",
+      parent_path: path ? "/work/braid" : null,
+      roots: ["/work/braid"],
+      entries:
+        path && path !== "/work/braid"
+          ? []
+          : entries.map((entry) => ({ ...entry })),
+    }));
+    client.http.getProjectFile = vi.fn(
+      async (_id: string, path: string) =>
+        new Blob([`project preview:${path}`], { type: "text/plain" }),
+    );
+    client.http.getWorkspaceFile = vi.fn(
+      async (_id: string, path: string) =>
+        new Blob([`workspace preview:${path}`], { type: "text/plain" }),
+    );
+  }
+
+  it("App panel width toggle", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    withFileSource(client, []);
+    renderApp(client);
+
+    await screen.findByRole("button", { name: /^project$/i });
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    await user.click(await screen.findByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(panel).toHaveAttribute("data-width", "compact");
+    await user.click(
+      within(panel).getByRole("button", { name: "Expand panel" }),
+    );
+    expect(panel).toHaveAttribute("data-width", "expanded");
+    await user.click(
+      within(panel).getByRole("button", { name: "Restore panel" }),
+    );
+    expect(panel).toHaveAttribute("data-width", "compact");
+  });
+
+  it("draft searchProjectFiles wiring", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    withFileSource(client, [
+      { name: "README.md", path: "/work/braid/README.md", kind: "file" },
+    ]);
+    const searchProjectFiles = vi.fn(async (_id: string, query: string) => ({
+      entries:
+        query === "readme"
+          ? [{ path: "docs/deep/readme.md", name: "readme.md" }]
+          : [],
+      truncated: false,
+    }));
+    Object.assign(client.http, { searchProjectFiles });
+    renderApp(client);
+
+    await screen.findByRole("button", { name: /^project$/i });
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    await user.click(await screen.findByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(await within(panel).findByText("README.md")).toBeInTheDocument();
+    await user.type(
+      within(panel).getByRole("textbox", { name: "Search files" }),
+      "readme",
+    );
+    await waitFor(() =>
+      expect(searchProjectFiles).toHaveBeenCalledWith("proj-1", "readme"),
+    );
+    expect(
+      await within(panel).findByText("docs/deep/readme.md"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(panel).getByRole("button", { name: /readme\.md/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getProjectFile).toHaveBeenCalledWith(
+        "proj-1",
+        "docs/deep/readme.md",
+      ),
+    );
+    expect(
+      await within(panel).findByText("project preview:docs/deep/readme.md"),
+    ).toBeInTheDocument();
+  });
+
+  it("thread searchWorkspaceFiles wiring", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    withFileSource(client, [
+      { name: "README.md", path: "/work/braid/README.md", kind: "file" },
+    ]);
+    const activeThread = thread();
+    client.http.listThreads.mockResolvedValue([activeThread]);
+    seedThread(client, activeThread);
+    const searchWorkspaceFiles = vi.fn(async (_id: string, _query: string) => ({
+      entries: [{ path: "src/lib/deep/hidden.rs", name: "hidden.rs" }],
+      truncated: false,
+    }));
+    Object.assign(client.http, { searchWorkspaceFiles });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    await screen.findByRole("button", { name: "Review" });
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await user.click(within(panel).getByRole("tab", { name: "Files" }));
+    await user.type(
+      within(panel).getByRole("textbox", { name: "Search files" }),
+      "hidden",
+    );
+    await waitFor(() =>
+      expect(searchWorkspaceFiles).toHaveBeenCalledWith("ws-1", "hidden"),
+    );
+    expect(
+      await within(panel).findByText("src/lib/deep/hidden.rs"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(panel).getByRole("button", { name: /hidden\.rs/i }),
+    );
+    await waitFor(() =>
+      expect(client.http.getWorkspaceFile).toHaveBeenCalledWith(
+        "ws-1",
+        "src/lib/deep/hidden.rs",
+      ),
+    );
+  });
+});
+
+describe("Step 4 unified Add Project modal entries and Sources navigation", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  function projectClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    return client;
+  }
+
+  function sidebarAdd(): Promise<HTMLElement> {
+    return screen
+      .findByRole("complementary", { name: /projects/i })
+      .then((navigation) =>
+        within(navigation).findByRole("button", { name: "Add project" }),
+      );
+  }
+
+  it("home empty-state Add project opens the Sources modal", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([]);
+    client.http.listThreads.mockResolvedValue([]);
+    renderApp(client);
+
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const dialog = await openSourcesModal(
+      user,
+      await within(workspace).findByRole("button", { name: "Add project" }),
+    );
+    expect(
+      within(dialog).queryByRole("textbox", { name: "Directory path" }),
+    ).toBeNull();
+  });
+
+  it("composer project dropdown New Project opens the same Sources modal", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    renderApp(client);
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    const trigger = await screen.findByRole("button", { name: /^project$/i });
+    await user.click(trigger);
+    const listbox = await screen.findByRole("listbox");
+    await user.click(
+      within(listbox).getByRole("option", { name: /^New Project$/i }),
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    expectSourcesModal(dialog);
+  });
+
+  it("Sources filters, arrow-highlights, Enter activates and Escape closes", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    renderApp(client);
+    const dialog = await openSourcesModal(user, await sidebarAdd());
+    const search = within(dialog).getByRole("combobox", {
+      name: "Search sources",
+    });
+
+    await user.type(search, "Local");
+    expect(
+      within(dialog).getByRole("option", { name: "Local folder" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("option", { name: "New project" }),
+    ).toBeNull();
+
+    await user.clear(search);
+    expectSourcesModal(dialog);
+    const local = within(dialog).getByRole("option", { name: "Local folder" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    await waitFor(() => expect(local).toHaveAttribute("aria-selected", "true"));
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("option", { name: "New project" }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+    await user.keyboard("{Enter}");
+    expect(
+      await within(dialog).findByRole("heading", { name: "New project" }),
+    ).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
+    expect(
+      await openSourcesModal(user, await sidebarAdd()),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Step 4 New project view states and submission", () => {
+  const DEFAULT_PARENT = "/Users/dev/BraidProjects";
+
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  function projectClient(): FakeClient {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    return client;
+  }
+
+  async function openCreateView(
+    user: ReturnType<typeof userEvent.setup>,
+    client: FakeClient,
+  ): Promise<HTMLElement> {
+    renderApp(client);
+    const navigation = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const dialog = await openSourcesModal(
+      user,
+      within(navigation).getByRole("button", { name: "Add project" }),
+    );
+    await startNewProject(user, dialog);
+    return dialog;
+  }
+
+  it("probes defaults once and shows live preview,parent override and both back paths", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    const dialog = await openCreateView(user, client);
+
+    await waitFor(() =>
+      expect(client.http.getProjectDefaults).toHaveBeenCalledTimes(1),
+    );
+    expect(dialog).toHaveTextContent(`Goes in ${DEFAULT_PARENT}`);
+    const create = within(dialog).getByRole("button", { name: "Create" });
+    expect(create).toBeDisabled();
+
+    const nameInput = within(dialog).getByRole("textbox", {
+      name: "Project name",
+    });
+    await user.type(nameInput, "t3-ui-demo");
+    expect(
+      within(dialog).getByRole("heading", { name: "t3-ui-demo" }),
+    ).toBeInTheDocument();
+    expect(dialog).toHaveTextContent(`Creates ${DEFAULT_PARENT}/t3-ui-demo`);
+    expect(create).toBeEnabled();
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "Change parent directory" }),
+    );
+    const parentInput = within(dialog).getByRole("textbox", {
+      name: "Parent directory",
+    });
+    await user.clear(parentInput);
+    await user.type(parentInput, "/Users/dev/Work");
+    expect(dialog).toHaveTextContent("Creates /Users/dev/Work/t3-ui-demo");
+
+    await user.clear(nameInput);
+    await user.type(nameInput, "{Backspace}");
+    expectSourcesModal(dialog);
+
+    await chooseSource(user, dialog, "New project");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Back to sources" }),
+    );
+    expectSourcesModal(dialog);
+  });
+
+  it("null default prompts for a parent and keeps Create disabled until parent and name are set", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    client.http.getProjectDefaults.mockResolvedValue({
+      default_projects_dir: null,
+    });
+    const dialog = await openCreateView(user, client);
+    const create = within(dialog).getByRole("button", { name: "Create" });
+
+    expect(dialog).toHaveTextContent(/choose a parent directory/i);
+    expect(create).toBeDisabled();
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Project name" }),
+      "t3-ui-demo",
+    );
+    expect(create).toBeDisabled();
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "Change parent directory" }),
+    );
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Parent directory" }),
+      "/Users/dev/Work",
+    );
+    expect(dialog).toHaveTextContent("Creates /Users/dev/Work/t3-ui-demo");
+    expect(create).toBeEnabled();
+  });
+
+  it.each([404, 405])(
+    "defaults status %i keeps Create disabled while Add existing project stays usable",
+    async (status) => {
+      const user = userEvent.setup();
+      const client = projectClient();
+      client.http.getProjectDefaults.mockRejectedValue(
+        new Error(`${status} projects defaults unavailable`),
+      );
+      const dialog = await openCreateView(user, client);
+
+      expect(await within(dialog).findByRole("status")).toHaveTextContent(
+        /unsupported|not supported/i,
+      );
+      const create = within(dialog).getByRole("button", { name: "Create" });
+      await user.type(
+        within(dialog).getByRole("textbox", { name: "Project name" }),
+        "t3-ui-demo",
+      );
+      expect(create).toBeDisabled();
+
+      const options = within(dialog).getByRole("group", { name: "Options" });
+      await user.click(
+        within(options).getByRole("button", { name: "Add existing project" }),
+      );
+      expect(
+        await within(dialog).findByRole("heading", {
+          name: "Add existing project",
+        }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it("Create calls initProject with name and effective parent, closes and selects the project", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    const dialog = await openCreateView(user, client);
+    await waitFor(() =>
+      expect(client.http.getProjectDefaults).toHaveBeenCalledTimes(1),
+    );
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Project name" }),
+      "t3-ui-demo",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+
+    await waitFor(() =>
+      expect(client.http.initProject).toHaveBeenCalledWith({
+        name: "t3-ui-demo",
+        parent_dir: DEFAULT_PARENT,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
+    const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    expect(
+      await within(sidebar).findByRole("button", { name: "t3-ui-demo" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^project$/i }),
+    ).toHaveTextContent("t3-ui-demo");
+  });
+
+  it("Enter submits the same initProject payload", async () => {
+    const user = userEvent.setup();
+    const client = projectClient();
+    const dialog = await openCreateView(user, client);
+    const nameInput = within(dialog).getByRole("textbox", {
+      name: "Project name",
+    });
+    await user.type(nameInput, "t3-ui-demo{Enter}");
+
+    await waitFor(() =>
+      expect(client.http.initProject).toHaveBeenCalledWith({
+        name: "t3-ui-demo",
+        parent_dir: DEFAULT_PARENT,
+      }),
+    );
+  });
+
+  it.each([400, 403, 409, 404, 405, 500])(
+    "initProject status %i keeps the modal open, shows the message verbatim and preserves store state",
+    async (status) => {
+      const user = userEvent.setup();
+      const client = projectClient();
+      const message = `${status}: backend rejected the new project`;
+      client.http.initProject.mockRejectedValueOnce(new Error(message));
+      const dialog = await openCreateView(user, client);
+      await user.type(
+        within(dialog).getByRole("textbox", { name: "Project name" }),
+        "t3-ui-demo",
+      );
+      await user.click(within(dialog).getByRole("button", { name: "Create" }));
+
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+        message,
+      );
+      expect(screen.getByRole("dialog", { name: "Add project" })).toBe(dialog);
+      // A rejection never adopts the project: the store keeps only the seeded
+      // project, so neither the registered row nor the selection changes.
+      await waitFor(() =>
+        expect(client.store.getState().hosts[client.hostId]?.projects).toEqual([
+          expect.objectContaining({ project_id: "proj-1", name: "braid" }),
+        ]),
+      );
+    },
+  );
 });

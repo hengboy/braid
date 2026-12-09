@@ -28,13 +28,13 @@ import {
   Star,
 } from "lucide-react";
 import {
-  Fragment,
   type ReactNode,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
@@ -44,6 +44,8 @@ import type { ResolvedComposerDefaults } from "./composerDefaults";
 import {
   isSupportedPermissionMode,
   normalizePermissionMode,
+  PERMISSION_MODE_OPTIONS,
+  permissionModeDisabledReason,
   permissionModeOption,
   type SupportedPermissionMode,
   supportedPermissionModes,
@@ -106,7 +108,7 @@ export type ComposerProps = {
   onSelectProject?: (projectId: string) => void;
   /** Selects the hidden "No Project" scratch space, ensuring it exists. */
   onSelectNoProject?: () => void;
-  /** Opens the project registration flow (native picker or dialog). */
+  /** Opens the unified Add Project modal on its Sources view. */
   onNewProject?: () => void;
   /** Creates a thread for the selected project in the requested checkout mode. */
   onStartThread?: (mode: "auto" | "worktree" | "main") => void;
@@ -389,9 +391,6 @@ export function Composer({
       ? (defaults.reasoningEffort ?? "")
       : (thread.reasoning_effort ?? ""),
   );
-  const [interactionMode, setInteractionMode] = useState<InteractionMode>(
-    thread.interaction_mode === "plan" ? "plan" : "normal",
-  );
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
     defaults?.permissionMode ??
       (isSupportedPermissionMode(thread.permission_mode)
@@ -403,6 +402,10 @@ export function Composer({
   const [contextOpen, setContextOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
+  // The slot whose name and description the popover's single detail block
+  // shows; `null` falls back to the effective mode.
+  const [permissionDetailMode, setPermissionDetailMode] =
+    useState<SupportedPermissionMode | null>(null);
   const [menu, setMenu] = useState<ContextMenu>(null);
   const [pathInput, setPathInput] = useState("");
   const [pathError, setPathError] = useState<string | null>(null);
@@ -563,8 +566,6 @@ export function Composer({
   const reasoningSupported = capabilities?.supports_reasoning_effort !== false;
   const showEffort =
     reasoningSupported && (activeModel?.efforts.length ?? 0) > 0;
-  const planSupported = capabilities?.supports_plan_mode !== false;
-  const plan = interactionMode === "plan";
   // The provider re-derives its modes whenever the selected agent changes, so a
   // stored mode that the new provider does not honour never reaches the draft.
   const supportedModes = supportedPermissionModes(
@@ -580,6 +581,13 @@ export function Composer({
     : null;
   const permissionFallback =
     requestedOption !== null && permissionMode !== effectivePermissionMode;
+  const detailOption = permissionModeOption(
+    permissionDetailMode ?? effectivePermissionMode,
+  );
+  const detailDisabledReason = permissionModeDisabledReason(
+    detailOption.value,
+    supportedModes,
+  );
   const readOnly =
     workspace !== undefined &&
     workspace !== null &&
@@ -818,7 +826,7 @@ export function Composer({
         provider: providerId,
         model: modelId,
         reasoningEffort: submittedReasoning,
-        interactionMode: planSupported ? interactionMode : "normal",
+        interactionMode: "normal",
         permissionMode: effectivePermissionMode,
         dispatchMode,
         deliveryIntent,
@@ -859,7 +867,7 @@ export function Composer({
 
   const selectPermissions = (next: SupportedPermissionMode) => {
     setPermissionMode(next);
-    setPermissionsOpen(false);
+    setPermissionDetailMode(next);
     onDefaultsChange?.({
       providerId,
       modelId,
@@ -869,9 +877,15 @@ export function Composer({
     });
   };
 
-  const togglePlan = () => {
-    setInteractionMode(plan ? "normal" : "plan");
-    setPermissionsOpen(false);
+  const togglePermissions = () => {
+    const next = !permissionsOpen;
+    setPermissionsOpen(next);
+    // Every open starts on the active mode; hover and focus then preview a slot.
+    setPermissionDetailMode(null);
+    if (next) {
+      setModelOpen(false);
+      setHoveredModel(null);
+    }
   };
 
   const renderAgentOption = (options: {
@@ -1758,20 +1772,14 @@ export function Composer({
               type="button"
               aria-label="Local Permissions"
               title="Local Permissions"
-              aria-haspopup="menu"
+              aria-haspopup="dialog"
               aria-expanded={permissionsOpen}
-              className={CONTEXT_BUTTON}
-              onClick={() => {
-                setPermissionsOpen((open) => !open);
-                setModelOpen(false);
-                setHoveredModel(null);
-              }}
+              className={cn(CONTEXT_BUTTON, "cursor-pointer")}
+              onClick={togglePermissions}
               onKeyDown={(event) => {
                 if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
-                  setPermissionsOpen((open) => !open);
-                  setModelOpen(false);
-                  setHoveredModel(null);
+                  togglePermissions();
                 }
               }}
             >
@@ -1784,77 +1792,86 @@ export function Composer({
                     : "bg-warning",
                 )}
               />
-              <span>{permissionOption.label}</span>
-              {plan ? <span>· Plan</span> : null}
+              <span className="max-w-40 truncate">
+                {permissionOption.label}
+              </span>
               <ChevronDown aria-hidden="true" className="size-3" />
             </button>
             {permissionsOpen ? (
-              <div className={CONTEXT_POPUP}>
-                <div className={CASCADE_HEADING}>Local Permissions</div>
-                <div role="menu" aria-label="Local Permissions">
-                  {permissionFallback && requestedOption ? (
-                    <p className="px-2 py-1 text-[11px] leading-snug text-muted-foreground">
-                      This agent does not support {requestedOption.label}. Using
-                      Supervised instead.
-                    </p>
-                  ) : null}
-                  {supportedModes.map((mode) => {
-                    const option = permissionModeOption(mode);
-                    const descriptionId = `permission-mode-description-${mode}`;
-                    const selected = effectivePermissionMode === mode;
+              <div
+                role="dialog"
+                aria-label="Permissions"
+                className={cn(CONTEXT_POPUP, "w-72")}
+              >
+                <div className={CASCADE_HEADING}>Permissions</div>
+                <fieldset
+                  aria-label="Permission modes"
+                  className="m-0 mt-1.5 flex items-stretch gap-1 rounded-md border border-border p-1"
+                >
+                  {PERMISSION_MODE_OPTIONS.map((option) => {
+                    const disabled = !supportedModes.includes(option.value);
+                    const selected = effectivePermissionMode === option.value;
                     return (
-                      <Fragment key={mode}>
-                        <div
-                          role="menuitemradio"
-                          aria-checked={selected}
-                          aria-label={option.label}
-                          aria-describedby={descriptionId}
-                          tabIndex={0}
-                          className={CONTEXT_OPTION}
-                          onClick={() => selectPermissions(mode)}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" || event.key === " ") {
-                              event.preventDefault();
-                              selectPermissions(mode);
-                            }
-                          }}
-                        >
-                          <option.icon
-                            aria-hidden="true"
-                            className="size-3.5 shrink-0"
-                          />
-                          {/* The accessible name stays the label and the
-                          description is exposed through aria-describedby. */}
-                          <span
-                            aria-hidden="true"
-                            className="min-w-0 flex-1 truncate"
-                          >
-                            {option.label} {option.description}
-                          </span>
-                        </div>
-                        <span id={descriptionId} className="sr-only">
-                          {option.description}
-                        </span>
-                      </Fragment>
+                      <button
+                        key={option.value}
+                        type="button"
+                        aria-label={option.label}
+                        aria-pressed={selected}
+                        aria-disabled={disabled ? "true" : undefined}
+                        tabIndex={0}
+                        className={cn(
+                          "flex min-w-0 flex-1 items-center justify-center rounded-sm p-1.5 text-muted-foreground transition-colors",
+                          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                          selected && "bg-surface-muted text-foreground",
+                          disabled
+                            ? "cursor-not-allowed opacity-45"
+                            : "cursor-pointer hover:bg-surface-muted hover:text-foreground",
+                        )}
+                        onMouseEnter={() =>
+                          setPermissionDetailMode(option.value)
+                        }
+                        onFocus={() =>
+                          // Focus is a discrete keyboard boundary; render the
+                          // focused slot's detail before the next key repeats.
+                          flushSync(() => setPermissionDetailMode(option.value))
+                        }
+                        onMouseLeave={() => setPermissionDetailMode(null)}
+                        onClick={() => {
+                          if (!disabled) {
+                            selectPermissions(option.value);
+                          }
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key !== "Enter" && event.key !== " ") {
+                            return;
+                          }
+                          event.preventDefault();
+                          if (!disabled) {
+                            selectPermissions(option.value);
+                          }
+                        }}
+                      >
+                        <option.icon
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0"
+                        />
+                      </button>
                     );
                   })}
-                  {planSupported ? (
-                    <div
-                      role="menuitemcheckbox"
-                      aria-checked={plan}
-                      tabIndex={0}
-                      className={CONTEXT_OPTION}
-                      onClick={() => togglePlan()}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          togglePlan();
-                        }
-                      }}
-                    >
-                      Plan mode
-                    </div>
-                  ) : null}
+                </fieldset>
+                {permissionFallback && requestedOption ? (
+                  <p className="mt-1.5 px-1 text-[11px] leading-snug text-muted-foreground">
+                    This agent does not support {requestedOption.label}. Using{" "}
+                    {permissionOption.label} instead.
+                  </p>
+                ) : null}
+                <div className="mt-1.5 px-1">
+                  <p className="text-xs font-medium text-foreground">
+                    {detailOption.label}
+                  </p>
+                  <p className="text-[11px] leading-snug text-muted-foreground">
+                    {detailDisabledReason ?? detailOption.description}
+                  </p>
                 </div>
               </div>
             ) : null}

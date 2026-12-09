@@ -1,5 +1,11 @@
 import type { PermissionMode } from "@braid/protocol-ts";
-import { type LucideIcon, PenLine, Shield, Unlock, Zap } from "lucide-react";
+import {
+  Lock,
+  type LucideIcon,
+  PenLine,
+  Shield,
+  ShieldOff,
+} from "lucide-react";
 
 /** A permission mode a provider can actually honour; `unknown` is excluded. */
 export type SupportedPermissionMode = Exclude<PermissionMode, "unknown">;
@@ -21,7 +27,7 @@ export const PERMISSION_MODE_OPTIONS: readonly PermissionModeOption[] = [
     value: "supervised",
     label: "Supervised",
     description: "Ask before every tool action.",
-    icon: Shield,
+    icon: Lock,
   },
   {
     value: "auto_accept_edits",
@@ -34,13 +40,13 @@ export const PERMISSION_MODE_OPTIONS: readonly PermissionModeOption[] = [
     label: "Auto",
     description:
       "Allow tool actions without asking, with workspace safeguards.",
-    icon: Zap,
+    icon: Shield,
   },
   {
     value: "full_access",
     label: "Full access",
     description: "Skip all permission checks.",
-    icon: Unlock,
+    icon: ShieldOff,
   },
 ] as const;
 
@@ -97,4 +103,19 @@ export function permissionModeOption(
     PERMISSION_MODE_OPTIONS.find((option) => option.value === value) ??
     PERMISSION_MODE_OPTIONS[0]
   );
+}
+
+/**
+ * Why one mode is unavailable for the active provider, or `null` when the
+ * provider honours it. The caller renders the reason beside the slot so a
+ * focusable disabled segment still explains itself.
+ */
+export function permissionModeDisabledReason(
+  value: SupportedPermissionMode,
+  supported: readonly SupportedPermissionMode[],
+): string | null {
+  if (supported.includes(value)) {
+    return null;
+  }
+  return `This agent does not offer ${permissionModeOption(value).label}.`;
 }

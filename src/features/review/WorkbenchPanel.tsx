@@ -5,7 +5,7 @@ import type {
   HostCapabilities,
   Workspace,
 } from "@braid/protocol-ts";
-import { X } from "lucide-react";
+import { Maximize2, Minimize2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -44,6 +44,10 @@ export type WorkbenchPanelProps = {
   onTabChange?: (tab: WorkbenchSurface) => void;
   /** Closes the whole panel; when omitted no close control is rendered. */
   onClose?: () => void;
+  /** Whether the panel currently occupies the widened desktop width. */
+  expanded?: boolean;
+  /** Toggles the widened desktop width; the panel tracks it when omitted. */
+  onToggleExpand?: () => void;
   onCommand?: (command: Record<string, unknown>) => unknown;
   /** Capabilities of the active host; `supports_pty = false` omits Terminal. */
   capabilities?: HostCapabilities;
@@ -124,6 +128,8 @@ export function WorkbenchPanel({
   makeSocket,
   onTabChange,
   onClose,
+  expanded,
+  onToggleExpand,
   onCommand,
   capabilities,
   onGenerateCommitMessage,
@@ -132,6 +138,16 @@ export function WorkbenchPanel({
   const [view, setView] = useState<DiffViewSettings>(() =>
     readDiffView(client),
   );
+  // The panel owns its widened width unless the shell supplies it, so the
+  // toggle still works when the panel is embedded without a resizable pane.
+  const [localExpanded, setLocalExpanded] = useState(false);
+  const widthExpanded = expanded ?? localExpanded;
+  const toggleWidth = () => {
+    if (expanded === undefined) {
+      setLocalExpanded((current) => !current);
+    }
+    onToggleExpand?.();
+  };
   const threadScope =
     threadId && workspace ? `${threadId}|${workspace.workspace_id}` : "";
   const [terminalSelection, setTerminalSelection] = useState<{
@@ -304,6 +320,7 @@ export function WorkbenchPanel({
   return (
     <section
       aria-label="Workbench panel"
+      data-width={widthExpanded ? "expanded" : "compact"}
       className="flex h-full min-h-0 flex-col border-l border-border bg-surface/60"
     >
       {bannerMessage ? (
@@ -321,7 +338,11 @@ export function WorkbenchPanel({
           </Button>
         </div>
       ) : null}
-      <div className="mx-2 mt-2 flex items-center gap-1">
+      <div
+        role="toolbar"
+        aria-label="Workbench header"
+        className="mx-2 mt-2 flex items-center gap-1"
+      >
         <div
           role="tablist"
           aria-label="Workbench surfaces"
@@ -355,6 +376,20 @@ export function WorkbenchPanel({
             );
           })}
         </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={widthExpanded ? "Restore panel" : "Expand panel"}
+          aria-pressed={widthExpanded}
+          className="shrink-0 px-1.5"
+          onClick={toggleWidth}
+        >
+          {widthExpanded ? (
+            <Minimize2 aria-hidden="true" className="size-4" />
+          ) : (
+            <Maximize2 aria-hidden="true" className="size-4" />
+          )}
+        </Button>
         {onClose ? (
           <Button
             size="sm"

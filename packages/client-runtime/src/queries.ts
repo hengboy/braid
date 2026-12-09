@@ -2,9 +2,11 @@ import type {
   AttachmentInfo,
   AuthTokenInfo,
   CheckpointRecord,
+  FileSearchResponse,
   FsListResponse,
   PaginatedDiffResponse,
   Project,
+  ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
   PullRequestRecord,
@@ -84,6 +86,17 @@ export const projectKeys = {
   ): QueryDescriptor<Project | null> =>
     descriptor([hostId, "project", "no-project"], async () =>
       requireClient(client).getNoProject(),
+    ),
+  /**
+   * The host's default projects directory. The key sits in its own
+   * `project_defaults` domain so it never collides with a project list.
+   */
+  defaults: (
+    hostId: HostId,
+    client?: HttpClient,
+  ): QueryDescriptor<ProjectDefaultsResponse> =>
+    descriptor([hostId, "project_defaults"], async () =>
+      requireClient(client).getProjectDefaults(),
     ),
 };
 
@@ -255,6 +268,37 @@ export const attachmentKeys = {
   ): QueryDescriptor<AttachmentInfo[]> =>
     descriptor([hostId, "attachment", "list", threadId], async () =>
       requireClient(client).listAttachments(threadId),
+    ),
+};
+
+/**
+ * Bounded recursive file-search reads, keyed by the searched root and the
+ * query, so two roots or two queries never share a cache entry.
+ */
+export const fileSearchKeys = {
+  workspace: (
+    hostId: HostId,
+    workspaceId: string,
+    query: string,
+    limit?: number,
+    client?: HttpClient,
+  ): QueryDescriptor<FileSearchResponse> =>
+    descriptor(
+      [hostId, "file_search", "workspace", workspaceId, query, limit],
+      async () =>
+        requireClient(client).searchWorkspaceFiles(workspaceId, query, limit),
+    ),
+  project: (
+    hostId: HostId,
+    projectId: string,
+    query: string,
+    limit?: number,
+    client?: HttpClient,
+  ): QueryDescriptor<FileSearchResponse> =>
+    descriptor(
+      [hostId, "file_search", "project", projectId, query, limit],
+      async () =>
+        requireClient(client).searchProjectFiles(projectId, query, limit),
     ),
 };
 

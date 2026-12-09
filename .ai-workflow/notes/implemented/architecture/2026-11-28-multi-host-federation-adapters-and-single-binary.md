@@ -76,6 +76,18 @@ and a duplicate root is reported as an invalid state. Opening a terminal against
 recorded directory no longer exists is refused as an invalid state rather than repaired, because
 recreating an empty directory would present a deleted or unmounted checkout as the project.
 
+New project creation reuses the same boundary. `HostConfig.projects_directory` is optional: a
+configured value must be absolute, not `/`, inside an allowed root and outside the data directory or
+startup fails, while an omitted value derives `<home>/BraidProjects`, or
+`<first allowed root>/BraidProjects` when home is not an allowed root, only while that candidate stays inside an
+allowed root and outside the data directory, and otherwise resolves to `None` without failing
+startup. `GET /api/projects/defaults` reports that directory or `null`, and
+`POST /api/projects/init` validates a single-segment name and a single-branch ref, refuses an existing
+target with `409` and a parent or target outside the allowed roots or inside the data directory
+with `403`, initializes the repository through `braid-git` (which prefers `git init -b` and falls
+back to `git init` plus `symbolic-ref`), removes only the newly created subtree on failure and
+registers the project.
+
 Redaction is one shared policy instead of a per-surface regex. Log sinks, the diagnostics bundle and
 the desktop shell all call `braid_core::redaction`, which masks 64-character hex tokens, opaque
 Base64URL tokens of at least 32 characters, a credential value introduced by a header, a quoted JSON
@@ -99,7 +111,13 @@ policy, and an active type such as HTML, SVG, XML or JavaScript is downgraded to
 headers. A separate workspace-file preview route instead reads one file inside a recorded checkout:
 it canonicalizes the workspace boundary, refuses `..`, a symlink escape, a non-workspace path under the host data directory (a registered checkout root inside it remains readable), a non-regular file and anything above 2 MiB, serves a raster image or UTF-8 text as a preview,
 downgrades active markup and every other byte sequence to an attachment, and always sends
-`nosniff`, a sandboxing content policy and `no-store`. Session detail and its boundaries are
+`nosniff`, a sandboxing content policy and `no-store`. Two additive search routes bound a recursive
+read instead of returning a document: `GET /api/workspaces/{workspace_id}/files/search` and
+`GET /api/projects/{project_id}/files/search` match `q` case-insensitively against the `/`-separated
+relative path, rank filename matches before path-only matches, skip symlinks and the ignored
+`.git`, `node_modules`, `target`, `dist` and `.venv` directories, stop at depth 12, 10,000 scanned
+entries and a `1..=200` limit (default `50`), and report `truncated` when a bound cuts the walk.
+Session detail and its boundaries are
 recorded in [Session detail, tool evidence and parent-stream subagent threads](2026-12-02-session-detail-and-subagent-threads.md).
 
 The adapter layer grows without changing the runtime contract. OpenCode is driven natively over its v2
@@ -188,7 +206,13 @@ icon and the tray badge count pending tool and Quick Action approvals together, 
 header itself keeps only the Braid home, Back, Forward and Collapse actions. Remote directory browsing appears only when the host
 advertises the capability, pull-request badges carry stack order, a manual refresh and only http or
 https links, timeline handoff cards name both providers and the generation origin, and the review
-drawer generates a commit message on demand. PR refresh, inline title rename, commit-message generation
+drawer generates a commit message on demand. One centered command-palette Add project modal opens from
+the sidebar header, the project filter, the composer project control, the home empty state and the
+Command Palette; it probes the defaults route, previews `Goes in` and `Creates`, allows a parent
+override and selects the created or registered project. The review file panel gains a toolbar with
+refresh, `Search files` and expand/collapse-all, `data-file-kind` icons, and a debounced backend
+search that falls back to filtering loaded nodes on a `404` or `405` peer, while its workbench header
+adds an expand/restore width toggle beside close. PR refresh, inline title rename, commit-message generation
 and terminal opening resolve through the selected host's client and the target thread's own project and
 workspace, and the Terminal tab stays gated on `supports_pty`. A host switch restarts only the project
 sidebar and the thread workspace, keyed by host and by host plus thread, so per-host drafts reset while
@@ -261,6 +285,11 @@ directory, and a desktop bridge driving one local host plus two peers.
 - Project registration and the editor launcher fail closed at the same boundary the directory browser
   uses, so a path outside an allowed root or inside the data directory is refused everywhere instead
   of in one UI path.
+- Project onboarding has one path: every entry opens the same modal, a host that advertises no default
+  directory asks for an explicit parent instead of guessing one, and the created or registered project
+  becomes the selection.
+- File search returns bounded matches from the recorded root only: symlinks and ignored directories are
+  skipped, and a truncated page says so instead of silently claiming completeness.
 - A deleted or unmounted workspace stays visibly broken: opening a terminal reports an invalid state
   instead of recreating an empty directory that looks like the project.
 - Downloads from the host origin are inert: uploaded markup, scripts and SVG never execute there, and a

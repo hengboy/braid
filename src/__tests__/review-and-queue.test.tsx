@@ -551,6 +551,10 @@ type DrawerProps = {
     root: string;
     list: (path?: string) => Promise<FsListResponse>;
     read: (path: string) => Promise<Blob>;
+    search?: (query: string) => Promise<{
+      entries: Array<{ path: string; name: string }>;
+      truncated: boolean;
+    }>;
   };
 };
 
@@ -2241,6 +2245,330 @@ describe("WorkbenchPanel surfaces and Files (Step 4)", () => {
       await screen.findByText("File is too large to preview (limit 2 MiB)."),
     ).toBeInTheDocument();
     expect(screen.queryByText("bin")).toBeNull();
+  });
+
+  it("compact header and panel width toggle", async () => {
+    const client = createFakeClient();
+    const onClose = vi.fn();
+    renderHarness(client, {
+      tab: "files",
+      onClose,
+      capabilities: descriptor().capabilities,
+      files: {
+        root: "/work/braid",
+        list: vi.fn(async () => fsResponse("/work/braid", [])),
+        read: vi.fn(async () => new Blob(["x"], { type: "text/plain" })),
+      },
+    });
+
+    const panel = screen.getByRole("region", { name: "Workbench panel" });
+    const header = within(panel).getByRole("toolbar", {
+      name: "Workbench header",
+    });
+    for (const name of ["Files", "Diff", "Terminal", "Quick actions"]) {
+      expect(within(header).getByRole("tab", { name })).toBeInTheDocument();
+    }
+    expect(panel).toHaveAttribute("data-width", "compact");
+    const expand = within(header).getByRole("button", { name: "Expand panel" });
+    expect(expand).toHaveAttribute("aria-pressed", "false");
+    expect(
+      within(header).getByRole("button", { name: "Close panel" }),
+    ).toBeInTheDocument();
+
+    await userEvent.click(expand);
+    expect(panel).toHaveAttribute("data-width", "expanded");
+    const restore = within(header).getByRole("button", {
+      name: "Restore panel",
+    });
+    expect(restore).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(restore);
+    expect(panel).toHaveAttribute("data-width", "compact");
+    expect(
+      within(header).getByRole("button", { name: "Expand panel" }),
+    ).toBeInTheDocument();
+
+    await userEvent.click(
+      within(header).getByRole("button", { name: "Close panel" }),
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("Files toolbar controls", async () => {
+    const client = createFakeClient();
+    renderHarness(client, {
+      tab: "files",
+      files: {
+        root: "/work/braid",
+        list: vi.fn(async (path?: string) =>
+          path && path !== "/work/braid"
+            ? fsResponse(path, [])
+            : fsResponse("/work/braid", [
+                { name: "Alpha", kind: "directory" },
+                { name: "notes.md", kind: "file" },
+              ]),
+        ),
+        read: vi.fn(async () => new Blob(["x"], { type: "text/plain" })),
+      },
+    });
+
+    const panel = screen.getByRole("region", { name: "Workbench panel" });
+    await within(panel).findByText("notes.md");
+    expect(
+      within(panel).getByRole("button", { name: "Refresh files" }),
+    ).toBeInTheDocument();
+    const input = within(panel).getByRole("textbox", { name: "Search files" });
+    expect(input).toBeInTheDocument();
+    expect(
+      within(panel).getAllByRole("button", { name: /all directories/i }),
+    ).toHaveLength(1);
+    expect(
+      within(panel).getByRole("button", { name: "Expand all directories" }),
+    ).toBeInTheDocument();
+    await userEvent.type(input, "notes");
+    expect(
+      within(panel).getByRole("button", { name: "Clear search" }),
+    ).toBeInTheDocument();
+  });
+
+  it("expand/collapse-all and refresh reloads", async () => {
+    const client = createFakeClient();
+    const list = vi.fn(async (path?: string) => {
+      if (!path || path === "/work/braid") {
+        return fsResponse("/work/braid", [
+          { name: "Alpha", kind: "directory" },
+          { name: "Beta", kind: "directory" },
+          { name: "root.txt", kind: "file" },
+        ]);
+      }
+      if (path.endsWith("/Alpha")) {
+        return fsResponse(path, [
+          { name: "Nested", kind: "directory" },
+          { name: "a.rs", kind: "file" },
+        ]);
+      }
+      if (path.endsWith("/Beta")) {
+        return fsResponse(path, [{ name: "b.json", kind: "file" }]);
+      }
+      if (path.endsWith("/Nested")) {
+        return fsResponse(path, [{ name: "deep.md", kind: "file" }]);
+      }
+      throw new Error(`unexpected listing ${path}`);
+    });
+    renderHarness(client, {
+      tab: "files",
+      files: {
+        root: "/work/braid",
+        list,
+        read: vi.fn(async () => new Blob(["x"], { type: "text/plain" })),
+      },
+    });
+
+    const panel = screen.getByRole("region", { name: "Workbench panel" });
+    await within(panel).findByText("Alpha");
+    await userEvent.click(
+      within(panel).getByRole("button", { name: "Expand all directories" }),
+    );
+    expect(await within(panel).findByText("a.rs")).toBeInTheDocument();
+    expect(within(panel).getByText("b.json")).toBeInTheDocument();
+    expect(
+      within(panel).getByRole("button", { name: /Alpha/ }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(list).toHaveBeenCalledWith("/work/braid/Alpha");
+    expect(list).toHaveBeenCalledWith("/work/braid/Beta");
+    expect(list).not.toHaveBeenCalledWith("/work/braid/Nested");
+
+    const before = list.mock.calls.length;
+    await userEvent.click(
+      within(panel).getByRole("button", { name: "Refresh files" }),
+    );
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    const calls = list.mock.calls.map(([path]) => path);
+    expect(
+      calls.filter((path) => path === "/work/braid/Alpha").length,
+    ).toBeGreaterThan(1);
+    expect(
+      calls.filter((path) => path === "/work/braid/Beta").length,
+    ).toBeGreaterThan(1);
+
+    await userEvent.click(
+      within(panel).getByRole("button", { name: "Collapse all directories" }),
+    );
+    expect(within(panel).queryByText("a.rs")).toBeNull();
+    expect(within(panel).queryByText("b.json")).toBeNull();
+    expect(
+      within(panel).getByRole("button", { name: "Expand all directories" }),
+    ).toBeInTheDocument();
+  });
+
+  it("file-type markers and read-only preview", async () => {
+    const client = createFakeClient();
+    const read = vi.fn(
+      async (path: string) =>
+        new Blob([`preview:${path}`], { type: "text/plain" }),
+    );
+    renderHarness(client, {
+      tab: "files",
+      files: {
+        root: "/work/braid",
+        list: vi.fn(async () =>
+          fsResponse(
+            "/work/braid",
+            [
+              { name: "README.md", kind: "file" },
+              { name: "app.ts", kind: "file" },
+              { name: "main.rs", kind: "file" },
+              { name: "config.json", kind: "file" },
+              { name: "shot.png", kind: "file" },
+              { name: "notes.txt", kind: "file" },
+            ],
+            null,
+          ),
+        ),
+        read,
+      },
+    });
+
+    const panel = screen.getByRole("region", { name: "Workbench panel" });
+    await within(panel).findByText("README.md");
+    const kinds = [
+      ["README.md", "markdown"],
+      ["app.ts", "typescript"],
+      ["main.rs", "rust"],
+      ["config.json", "json"],
+      ["shot.png", "image"],
+      ["notes.txt", "file"],
+    ] as const;
+    for (const [name, kind] of kinds) {
+      const row = within(panel).getByRole("button", { name });
+      expect(row, `${name} row`).toHaveAttribute("data-file-kind", kind);
+    }
+    await userEvent.click(
+      within(panel).getByRole("button", { name: "app.ts" }),
+    );
+    await waitFor(() =>
+      expect(read).toHaveBeenCalledWith("/work/braid/app.ts"),
+    );
+    expect(
+      await within(panel).findByText("preview:/work/braid/app.ts"),
+    ).toBeInTheDocument();
+  });
+
+  it("Search files debounce", async () => {
+    const client = createFakeClient();
+    const search = vi.fn(async () => ({ entries: [], truncated: false }));
+    renderHarness(client, {
+      tab: "files",
+      files: {
+        root: "/work/braid",
+        list: vi.fn(async () => fsResponse("/work/braid", [])),
+        read: vi.fn(async () => new Blob(["x"])),
+        search,
+      },
+    });
+
+    const panel = screen.getByRole("region", { name: "Workbench panel" });
+    const input = within(panel).getByRole("textbox", { name: "Search files" });
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(input, { target: { value: "re" } });
+      fireEvent.change(input, { target: { value: "read" } });
+      expect(search).not.toHaveBeenCalled();
+      await act(async () => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(search).toHaveBeenCalledTimes(1);
+      expect(search).toHaveBeenCalledWith("read");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("deep search matches and preview", async () => {
+    const client = createFakeClient();
+    const search = vi.fn(async (query: string) => ({
+      entries:
+        query === "hidden"
+          ? [{ path: "src/deep/hidden.md", name: "hidden.md" }]
+          : [],
+      truncated: false,
+    }));
+    const read = vi.fn(
+      async (path: string) =>
+        new Blob([`deep preview:${path}`], { type: "text/plain" }),
+    );
+    renderHarness(client, {
+      tab: "files",
+      files: {
+        root: "/work/braid",
+        list: vi.fn(async () =>
+          fsResponse("/work/braid", [{ name: "notes.md", kind: "file" }]),
+        ),
+        read,
+        search,
+      },
+    });
+
+    const panel = screen.getByRole("region", { name: "Workbench panel" });
+    await userEvent.type(
+      within(panel).getByRole("textbox", { name: "Search files" }),
+      "hidden",
+    );
+    await waitFor(() => expect(search).toHaveBeenCalledWith("hidden"));
+    const match = await within(panel).findByRole("button", {
+      name: /hidden\.md/i,
+    });
+    expect(within(panel).getByText("src/deep/hidden.md")).toBeInTheDocument();
+    await userEvent.click(match);
+    await waitFor(() =>
+      expect(read).toHaveBeenCalledWith("src/deep/hidden.md"),
+    );
+    expect(
+      await within(panel).findByText("deep preview:src/deep/hidden.md"),
+    ).toBeInTheDocument();
+  });
+
+  it("404/405 fallback filters loaded nodes", async () => {
+    for (const status of [404, 405]) {
+      const client = createFakeClient();
+      const search = vi.fn(async () => {
+        throw Object.assign(new Error("unsupported"), { status });
+      });
+      const mounted = renderHarness(client, {
+        tab: "files",
+        files: {
+          root: "/work/braid",
+          list: vi.fn(async () =>
+            fsResponse("/work/braid", [
+              { name: "notes.md", kind: "file" },
+              { name: "other.txt", kind: "file" },
+            ]),
+          ),
+          read: vi.fn(async () => new Blob(["x"], { type: "text/plain" })),
+          search,
+        },
+      });
+
+      const panel = screen.getByRole("region", { name: "Workbench panel" });
+      await within(panel).findByText("notes.md");
+      await userEvent.type(
+        within(panel).getByRole("textbox", { name: "Search files" }),
+        "notes",
+      );
+      expect(
+        await within(panel).findByText(
+          "Search unavailable; showing loaded files only.",
+        ),
+      ).toBeInTheDocument();
+      expect(within(panel).queryByText("other.txt")).toBeNull();
+      expect(within(panel).queryByRole("alert")).toBeNull();
+
+      await userEvent.click(
+        within(panel).getByRole("button", { name: "Clear search" }),
+      );
+      expect(await within(panel).findByText("other.txt")).toBeInTheDocument();
+      expect(within(panel).queryByText(/Search unavailable/i)).toBeNull();
+      mounted.unmount();
+    }
   });
 });
 

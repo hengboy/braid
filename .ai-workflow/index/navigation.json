@@ -13,7 +13,7 @@
       "id": "core-runtime",
       "path": "crates/braid-core",
       "owner_role": "backend",
-      "responsibility": "SQLite persistence, host identity, credentials, blob storage, provider-neutral tool classification, the parent-stream subagent projection, guarded thread fork, the serial turn runtime and the hidden No Project scratch space.",
+      "responsibility": "SQLite persistence, host identity, credentials, blob storage, provider-neutral tool classification, the parent-stream subagent projection, guarded thread fork, the serial turn runtime, optional default projects-directory resolution and the hidden No Project scratch space.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -45,7 +45,7 @@
       "id": "server",
       "path": "crates/braid-server",
       "owner_role": "backend",
-      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane including workspace PTY listing, recent and archived thread reads, the hidden No Project space and the confined workspace-file preview, static hosting and auth enforcement.",
+      "responsibility": "Axum transport: JSON-RPC WebSocket control channel, HTTP data plane including workspace PTY listing, recent and archived thread reads, the hidden No Project space, project defaults and local project initialization, bounded workspace- and project-file search and the confined workspace-file preview, static hosting and auth enforcement.",
       "language": "rust",
       "entry_kinds": ["file"]
     },
@@ -77,7 +77,7 @@
       "id": "client-runtime",
       "path": "packages/client-runtime",
       "owner_role": "frontend",
-      "responsibility": "UI-free per-host state store with live thread, workspace, attachment, checkpoint and subagent projections, workspace-file reads, bare-DTO RPC client, HTTP client with the recent-thread read and query keys.",
+      "responsibility": "UI-free per-host state store with live thread, workspace, attachment, checkpoint and subagent projections, workspace-file reads, project-defaults and project-initialization reads, bounded file search, bare-DTO RPC client, HTTP client with the recent-thread read and query keys.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -85,7 +85,7 @@
       "id": "workbench-ui",
       "path": "src",
       "owner_role": "frontend",
-      "responsibility": "React workbench, feature views, categorised work log and tool inspectors, live work state, session-boundary cards and dividers, subagent child pane, media and question surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context and Archived group, credential-free tray status-menu publication and action routing, on-demand Shiki diff highlighting and the platform boundary between browser and desktop environments.",
+      "responsibility": "React workbench, feature views, categorised work log and tool inspectors, live work state, session-boundary cards and dividers, subagent child pane, media and question surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a unified Add project modal, a compact workbench-panel header with a width toggle, a searchable file tree with file-type icons, a No Project context and Archived group, credential-free tray status-menu publication and action routing, on-demand Shiki diff highlighting and the platform boundary between browser and desktop environments.",
       "language": "typescript",
       "entry_kinds": ["file"]
     },
@@ -133,6 +133,30 @@
         {
           "file": "crates/braid-protocol/src/rpc.rs",
           "name": "ProviderRefreshResult",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/http.rs",
+          "name": "ProjectDefaultsResponse",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/http.rs",
+          "name": "InitProjectRequest",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/http.rs",
+          "name": "FileSearchEntry",
+          "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-protocol/src/http.rs",
+          "name": "FileSearchResponse",
           "kind": "struct",
           "visibility": "public"
         },
@@ -459,7 +483,7 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs, provider-neutral tool classification, the parent-stream subagent projection, guarded thread fork, bounded hot state, the workspace trust ceiling, the peer-host registry with SecretStore-only credentials, the sandboxed directory listing, shared redaction and diagnostics, bounded handoff and title generation, the hidden fixed-id No Project scratch space, guarded thread archive and delete plus guarded project deletion, port traits for Git, terminal and pull-request services, and the project and workspace-thread lookups hosts use for checkpoint cleanup and file-change routing.",
+      "responsibility": "Owns every persisted state change through one serial actor, at-most-once turn supervision, durable terminal turn outputs, provider-neutral tool classification, the parent-stream subagent projection, guarded thread fork, bounded hot state, the workspace trust ceiling, the peer-host registry with SecretStore-only credentials, the sandboxed directory listing, shared redaction and diagnostics, bounded handoff and title generation, the hidden fixed-id No Project scratch space, guarded thread archive and delete plus guarded project deletion, port traits for Git, terminal and pull-request services, and the project and workspace-thread lookups hosts use for checkpoint cleanup and file-change routing, and the optional default projects directory that startup validates or derives.",
       "read_scope": [
         ".ai-workflow/notes/implemented/architecture/2026-11-28-multi-host-federation-adapters-and-single-binary.md",
         ".ai-workflow/notes/implemented/architecture/2026-12-01-thread-lifecycle-and-no-project-space.md",
@@ -769,7 +793,7 @@
     {
       "id": "server",
       "name": "Axum control and data plane",
-"aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "recent-threads-api", "archived-threads-api", "thread-search-api", "usage-api", "forge-read-api", "no-project-api", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe", "provider-update-rpc", "workspace-file-preview", "project-file-preview"],
+"aliases": ["server", "braid-server", "ws-rpc", "ws-pty", "http-api", "pairing", "cswsh", "diff-api", "attachments", "checkpoints-api", "quick-actions-api", "workspace-pty-listing", "recent-threads-api", "archived-threads-api", "thread-search-api", "usage-api", "forge-read-api", "no-project-api", "federation-api", "fs-api", "diagnostics-api", "pull-requests-api", "commit-message", "global-subscribe", "provider-update-rpc", "workspace-file-preview", "project-file-preview", "project-defaults-api", "project-init-api", "file-search-api"],
       "module_root": "server",
       "entries": ["crates/braid-server/src/lib.rs"],
       "symbols": [
@@ -795,6 +819,30 @@
           "file": "crates/braid-server/src/config.rs",
           "name": "ServerConfig",
           "kind": "struct",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-server/src/api_projects.rs",
+          "name": "project_defaults",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-server/src/api_projects.rs",
+          "name": "init_project",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-server/src/api_files.rs",
+          "name": "search",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "crates/braid-server/src/api_files.rs",
+          "name": "search_project",
+          "kind": "function",
           "visibility": "public"
         }
       ],
@@ -829,7 +877,7 @@
       "depends_on": ["protocol", "core-runtime", "adapters", "git-worktree", "pty-terminal"],
       "relations": [],
       "owner_role": "backend",
-      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem, confined workspace- and project-file preview and diagnostics channels, answers the bounded cross-project recent-thread, archived-thread, thread-search, usage, per-project pull-request and per-project issue reads, ensures and reads the hidden No Project space, serves provider update checks, starts and status off the runtime command path, runs host-wide subscriptions, lists every retained workspace terminal session, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
+      "responsibility": "Serves the wire protocol without owning state, isolates RPC, terminal, diff, attachment, federation, filesystem, confined workspace- and project-file preview and diagnostics channels, answers the bounded cross-project recent-thread, archived-thread, thread-search, usage, per-project pull-request and per-project issue reads, ensures and reads the hidden No Project space, serves provider update checks, starts and status off the runtime command path, runs host-wide subscriptions, lists every retained workspace terminal session, serves the project-defaults probe, initializes and registers local Git projects, searches workspace and project roots for bounded regular-file matches, serves the built or embedded web client and enforces Origin, dual token-or-cookie authentication, pairing and fail-closed binding rules.",
       "read_scope": [
         "crates/braid-server/src/api_attachments.rs",
         "crates/braid-server/src/api_auth.rs",
@@ -1002,7 +1050,7 @@
     {
       "id": "client-runtime",
       "name": "Frontend host state and transports",
-"aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "archived-threads", "thread-search", "usage-read", "forge-reads", "no-project-space", "pty-client", "host-manager", "global-approvals", "subagent-store", "workspace-file-read"],
+"aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "archived-threads", "thread-search", "usage-read", "forge-reads", "no-project-space", "pty-client", "host-manager", "global-approvals", "subagent-store", "workspace-file-read", "project-defaults", "project-init", "file-search"],
       "module_root": "client-runtime",
       "entries": ["packages/client-runtime/src/index.ts"],
       "symbols": [
@@ -1107,6 +1155,36 @@
           "name": "HttpClient::getWorkspaceFile",
           "kind": "method",
           "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::getProjectDefaults",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::initProject",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::searchWorkspaceFiles",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/http-client.ts",
+          "name": "HttpClient::searchProjectFiles",
+          "kind": "method",
+          "visibility": "public"
+        },
+        {
+          "file": "packages/client-runtime/src/queries.ts",
+          "name": "fileSearchKeys",
+          "kind": "variable",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -1125,7 +1203,7 @@
       "depends_on": ["protocol"],
       "relations": [],
       "owner_role": "frontend",
-"responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment, checkpoint and subagent events, reads recent threads, archived threads, the hidden No Project space, bounded thread search, usage summaries, per-project pull requests and issues and confined workspace files across projects, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
+"responsibility": "Keeps per-host state isolated and live across thread, workspace, attachment, checkpoint and subagent events, reads recent threads, archived threads, the hidden No Project space, bounded thread search, usage summaries, per-project pull requests and issues and confined workspace files across projects, pools connections for the enabled peers with aggregated approvals, reads bare result DTOs, probes default project locations, initializes local Git projects, searches workspace and project files with bounded results, applies committed events in sequence, resynchronises gaps and exposes the PTY socket client without importing React or Tauri.",
       "read_scope": [
         "packages/client-runtime/src/host-manager.ts",
         "packages/client-runtime/src/http-client.ts",
@@ -1143,7 +1221,7 @@
     {
       "id": "workbench-ui",
       "name": "React workbench and platform boundary",
-      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "workbench-panel", "files-panel", "command-palette", "titlebar", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model", "markdown-rendering", "thread-actions", "project-actions", "archived-group", "no-project-context", "agent-brand-marks", "model-picker", "provider-refresh", "session-detail", "work-log", "tool-inspector", "file-preview", "subagent-panel", "compaction-divider", "model-switch-divider", "sticky-question-panel", "fork-action"],
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "workbench-panel", "files-panel", "command-palette", "titlebar", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model", "markdown-rendering", "thread-actions", "project-actions", "archived-group", "no-project-context", "agent-brand-marks", "model-picker", "provider-refresh", "session-detail", "work-log", "tool-inspector", "file-preview", "subagent-panel", "compaction-divider", "model-switch-divider", "sticky-question-panel", "fork-action", "add-project-modal", "project-filter", "file-type-icons", "files-search"],
       "module_root": "workbench-ui",
       "entries": ["src/main.tsx", "src/features/review/index.ts", "src/features/command-palette/index.ts"],
       "symbols": [
@@ -1392,6 +1470,30 @@
           "name": "resolveComposerDefaults",
           "kind": "function",
           "visibility": "public"
+        },
+        {
+          "file": "src/features/projects/NewProjectDialog.tsx",
+          "name": "NewProjectDialog",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/projects/SidebarProjectFilter.tsx",
+          "name": "SidebarProjectFilter",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/review/fileIcons.tsx",
+          "name": "fileKind",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/review/fileIcons.tsx",
+          "name": "FileKindIcon",
+          "kind": "function",
+          "visibility": "public"
         }
       ],
       "related_files": [
@@ -1419,6 +1521,9 @@
         "src/features/pairing/PairDialog.tsx",
         "src/features/projects/ProjectSidebar.tsx",
         "src/features/projects/RemoteDirectoryBrowser.tsx",
+        "src/features/projects/NewProjectDialog.tsx",
+        "src/features/projects/SidebarProjectFilter.tsx",
+        "src/features/review/fileIcons.tsx",
         "src/features/review/DiffViewer.tsx",
         "src/features/review/QuickActionsPanel.tsx",
         "src/features/command-palette/CommandPalette.tsx",
@@ -1489,7 +1594,7 @@
       "depends_on": ["client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Renders the surface-based workbench panel with Files, Diff, Terminal and Quick actions beside the virtualized timeline, the Mod+K command palette, the macOS overlay titlebar row with its deep drag regions, one project-grouped sidebar body with project headers in display order, No Project last while it owns listed threads, a global Snoozed section inside the scroll area, a fixed Archived footer section above the action row with 10/25 pagination, simplified rows without project or Archived labels, bounded navigation history, search and filter, row selection and drag, composer thread references, transient undo, the virtualized timeline, the categorised work log and tool inspectors, live work state, workspace-file and image previews, the queue bar, the composer-owned multi-host switcher with remote-host administration, approval inbox with ordered question fields, questionnaire cards and the sticky question panel, subagent rows and child pane, worktree setup, compaction and model-switch dividers, the guarded fork action, settings dialog, remote directory browsing, pull-request badges and handoff cards, Usage, Pull requests and Issues tool pages, provider and desktop update surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context without Inbox, Folders or Working-shelf controls and without a sidebar preference group, colored inline agent brand marks with a separate agent-health dot, persisted composer defaults resolved from the last used posture, one merged model-and-thinking-effort composer trigger with no separate effort control, context-bar composers that show Host, Project and Branch in the initial draft and a 0-turn empty thread while a populated or busy thread detail hides them, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration, fork and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
+      "responsibility": "Renders the surface-based workbench panel with a compact header, expand/restore width toggle, Files, Diff, Terminal and Quick actions beside the virtualized timeline, a read-only file tree with file-type icons, refresh, `Search files` and expand/collapse-all toolbar and loaded-tree fallback, the Mod+K command palette, the macOS overlay titlebar row with its deep drag regions, one project-grouped sidebar body with project headers in display order, No Project last while it owns listed threads, a global Snoozed section inside the scroll area, a fixed Archived footer section above the action row with 10/25 pagination, simplified rows without project or Archived labels, bounded navigation history, search and filter, row selection and drag, composer thread references, transient undo, the virtualized timeline, the categorised work log and tool inspectors, live work state, workspace-file and image previews, the queue bar, the composer-owned multi-host switcher with remote-host administration, approval inbox with ordered question fields, questionnaire cards and the sticky question panel, subagent rows and child pane, worktree setup, compaction and model-switch dividers, the guarded fork action, settings dialog, a unified keyboard-driven Add project modal shared by the sidebar header, project filter, composer, home empty state and Command Palette, remote directory browsing, pull-request badges and handoff cards, Usage, Pull requests and Issues tool pages, provider and desktop update surfaces, GitHub-flavored Markdown assistant output, thread and project lifecycle menus, a No Project context without Inbox, Folders or Working-shelf controls and without a sidebar preference group, colored inline agent brand marks with a separate agent-health dot, persisted composer defaults resolved from the last used posture, one merged model-and-thinking-effort composer trigger with no separate effort control, context-bar composers that show Host, Project and Branch in the initial draft and a 0-turn empty thread while a populated or busy thread detail hides them, publishes the bounded credential-free tray status menu and routes its actions, gates file restoration, fork and terminal surfaces on host capabilities, highlights diffs in an on-demand worker, and confines environment-specific behavior behind the platform adapter.",
       "read_scope": [
         "scripts/verify-browser-e2e.js",
         "src/__tests__/app-flow.test.tsx",
@@ -1523,6 +1628,9 @@
         "src/features/pairing/PairDialog.tsx",
         "src/features/projects/ProjectSidebar.tsx",
         "src/features/projects/RemoteDirectoryBrowser.tsx",
+        "src/features/projects/NewProjectDialog.tsx",
+        "src/features/projects/SidebarProjectFilter.tsx",
+        "src/features/review/fileIcons.tsx",
         "src/features/review/DiffViewer.tsx",
         "src/features/review/QuickActionsPanel.tsx",
         "src/features/command-palette/CommandPalette.tsx",
@@ -1583,7 +1691,7 @@
     {
       "id": "permission-modes",
       "name": "Four permission modes and provider-derived composer options",
-      "aliases": ["permission-modes", "permission-mode", "composer-permissions", "supported-permission-modes", "permission-fallback", "auto-accept-edits"],
+      "aliases": ["permission-modes", "permission-mode", "composer-permissions", "supported-permission-modes", "permission-fallback", "auto-accept-edits", "permissions-popover", "permission-disabled-reason"],
       "module_root": "workbench-ui",
       "entries": ["src/features/thread/permissionModes.ts"],
       "symbols": [
@@ -1602,6 +1710,12 @@
         {
           "file": "src/features/thread/permissionModes.ts",
           "name": "normalizePermissionMode",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/features/thread/permissionModes.ts",
+          "name": "permissionModeDisabledReason",
           "kind": "function",
           "visibility": "public"
         },
@@ -1628,7 +1742,7 @@
       "depends_on": ["protocol", "client-runtime"],
       "relations": [],
       "owner_role": "frontend",
-      "responsibility": "Owns the single composer permission-mode table for Supervised, Auto-accept edits, Auto and Full access, derives the offered modes from the active provider's advertised list with Supervised plus Full access as the fallback for an absent, empty or fully unrecognized declaration, and clamps every stored or requested mode to one the provider supports instead of forwarding an unsupported value.",
+      "responsibility": "Owns the single composer permission-mode table for Supervised, Auto-accept edits, Auto and Full access, derives the offered modes from the active provider's advertised list with Supervised plus Full access as the fallback for an absent, empty or fully unrecognized declaration, clamps every stored or requested mode to one the provider supports instead of forwarding an unsupported value, and renders four fixed-order icons as one aligned control with a focusable-disabled reason per unsupported mode, a single detail block and no Plan mode control.",
       "read_scope": [
         "crates/braid-adapters/tests/claude_cli_adapter_tests.rs",
         "crates/braid-adapters/tests/codex_adapter_tests.rs",

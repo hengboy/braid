@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-11-28-multi-host-federation-adapters-and-single-binary.md
-2026-11-28-multi-host-federation-adapters-and-single-binary.md: 475335fbbaac236a1af0618a2498d13a46cf716d
-2026-11-28-multi-host-federation-adapters-and-single-binary.zh.md: 085b615b3c5bedae6a2dd10a3a62c4b597df2964
+2026-11-28-multi-host-federation-adapters-and-single-binary.md: d55dd977b0427659feae0ca726f7b0b60640f353
+2026-11-28-multi-host-federation-adapters-and-single-binary.zh.md: 7cad091c2cc500c32671531200916cefb5f743ca

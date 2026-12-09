@@ -124,6 +124,24 @@ pub(crate) fn is_lock_conflict(error: &GitError) -> bool {
             || message.contains("another git process"))
 }
 
+/// Initialize a Git repository at `root` whose `HEAD` starts on `default_branch`.
+///
+/// The repository is created with `git init -b <branch>`; an older Git that does not understand
+/// `-b` falls back to a plain `git init` followed by `git symbolic-ref HEAD
+/// refs/heads/<branch>`. Re-initializing an existing repository is harmless: its branch and files
+/// stay as they are whenever `HEAD` already points at `default_branch`.
+pub fn init_repository(root: &Path, default_branch: &str) -> Result<(), GitError> {
+    std::fs::create_dir_all(root)?;
+    let initialized = git_capture(root, &args(&["init", "-b", default_branch]))?;
+    if initialized.status.success() {
+        return Ok(());
+    }
+    git_success(root, &args(&["init"]))?;
+    let reference = format!("refs/heads/{default_branch}");
+    git_success(root, &args(&["symbolic-ref", "HEAD", &reference]))?;
+    Ok(())
+}
+
 /// Identity overrides used only when the host has no committer identity configured.
 pub(crate) fn identity_overrides(dir: &Path) -> Vec<String> {
     let name = git_text(dir, &args(&["config", "--get", "user.name"])).unwrap_or_default();

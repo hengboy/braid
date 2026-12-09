@@ -4,8 +4,11 @@ import type {
   Activity,
   Approval,
   EventEnvelope,
+  FileSearchResponse,
   HostDescriptor,
+  InitProjectRequest,
   Project,
+  ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
   ServerEvent,
@@ -4122,6 +4125,316 @@ describe("additive client-runtime reads", () => {
     const definition = descriptorOf("projectKeys", "list", ["hostA", surface]);
     await expect(definition.queryFn()).resolves.toEqual(projects);
     expect(definition.queryKey).toEqual(["hostA", "project", "list"]);
+  });
+});
+
+// --- project defaults, project init and bounded file search ---------------
+
+type ProjectFlowHttp = {
+  getProjectDefaults?: () => Promise<ProjectDefaultsResponse>;
+  initProject?: (request: InitProjectRequest) => Promise<Project>;
+  searchWorkspaceFiles?: (
+    workspaceId: string,
+    query: string,
+    limit?: number,
+  ) => Promise<FileSearchResponse>;
+  searchProjectFiles?: (
+    projectId: string,
+    query: string,
+    limit?: number,
+  ) => Promise<FileSearchResponse>;
+};
+
+function projectFlowHttp(client: HttpClient): ProjectFlowHttp {
+  return client as unknown as ProjectFlowHttp;
+}
+
+function fileSearchFixture(path: string, name: string): FileSearchResponse {
+  return { entries: [{ path, name }], truncated: true };
+}
+
+/**
+ * Query keys are package exports; the read name is discovered from the public
+ * key groups so a differently named group still satisfies the same contract.
+ */
+function descriptorOfAny(
+  candidates: Array<[string, string]>,
+  args: unknown[],
+): QueryDefinition {
+  const failures: string[] = [];
+  for (const [group, method] of candidates) {
+    try {
+      return descriptorOf(group, method, args);
+    } catch (error) {
+      failures.push(`${group}.${method}: ${String(error)}`);
+    }
+  }
+  throw new Error(
+    `no query key for ${candidates.map(([g, m]) => `${g}.${m}`).join(", ")}: ${failures.join(" | ")}`,
+  );
+}
+
+describe("project defaults, project init and bounded file search reads", () => {
+  it("http_client_reads_project_defaults_including_null", async () => {
+    const defaults = { default_projects_dir: "/Users/dev/BraidProjects" };
+    const withDefault = captureHttp(defaults);
+    const reader = projectFlowHttp(withDefault.client);
+    expect(
+      typeof reader.getProjectDefaults,
+      "HttpClient.getProjectDefaults",
+    ).toBe("function");
+    await expect(reader.getProjectDefaults!()).resolves.toEqual(defaults);
+    expect(pathOf(withDefault.calls[0]?.url)).toBe("/api/projects/defaults");
+    expect(withDefault.calls[0]?.init.method).toBe("GET");
+    expect(headerValue(withDefault.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+
+    const withoutDefault = captureHttp({ default_projects_dir: null });
+    await expect(
+      projectFlowHttp(withoutDefault.client).getProjectDefaults!(),
+    ).resolves.toEqual({ default_projects_dir: null });
+    expect(pathOf(withoutDefault.calls[0]?.url)).toBe("/api/projects/defaults");
+  });
+
+  it("http_client_initializes_a_project_with_only_supplied_fields", async () => {
+    const created = project("new-project");
+    const full = captureHttp(created);
+    const reader = projectFlowHttp(full.client);
+    expect(typeof reader.initProject, "HttpClient.initProject").toBe(
+      "function",
+    );
+    await expect(
+      reader.initProject!({
+        name: "new-project",
+        parent_dir: "/Users/dev/BraidProjects",
+        default_branch: "trunk",
+      }),
+    ).resolves.toEqual(created);
+    expect(pathOf(full.calls[0]?.url)).toBe("/api/projects/init");
+    expect(full.calls[0]?.init.method).toBe("POST");
+    expect(JSON.parse(String(full.calls[0]?.init.body))).toEqual({
+      name: "new-project",
+      parent_dir: "/Users/dev/BraidProjects",
+      default_branch: "trunk",
+    });
+    expect(headerValue(full.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+
+    const minimal = captureHttp(created);
+    await projectFlowHttp(minimal.client).initProject!({ name: "new-project" });
+    expect(JSON.parse(String(minimal.calls[0]?.init.body))).toEqual({
+      name: "new-project",
+    });
+  });
+
+  it("http_client_searches_workspace_and_project_files_with_optional_limit", async () => {
+    const workspaceResult = fileSearchFixture("docs/readme.md", "readme.md");
+    const workspace = captureHttp(workspaceResult);
+    const workspaceReader = projectFlowHttp(workspace.client);
+    expect(
+      typeof workspaceReader.searchWorkspaceFiles,
+      "HttpClient.searchWorkspaceFiles",
+    ).toBe("function");
+    await expect(
+      workspaceReader.searchWorkspaceFiles!("ws1", "readme", 10),
+    ).resolves.toEqual(workspaceResult);
+    const workspaceUrl = new URL(String(workspace.calls[0]?.url));
+    expect(workspaceUrl.pathname).toBe("/api/workspaces/ws1/files/search");
+    expect(workspace.calls[0]?.init.method).toBe("GET");
+    expect(Object.fromEntries(workspaceUrl.searchParams.entries())).toEqual({
+      q: "readme",
+      limit: "10",
+    });
+    expect(headerValue(workspace.calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+
+    const workspaceMinimal = captureHttp(workspaceResult);
+    await projectFlowHttp(workspaceMinimal.client).searchWorkspaceFiles!(
+      "ws1",
+      "readme",
+    );
+    const minimalUrl = new URL(String(workspaceMinimal.calls[0]?.url));
+    expect(minimalUrl.pathname).toBe("/api/workspaces/ws1/files/search");
+    expect(Array.from(minimalUrl.searchParams.keys())).toEqual(["q"]);
+    expect(minimalUrl.searchParams.get("q")).toBe("readme");
+
+    const projectResult = fileSearchFixture("src/readme.ts", "readme.ts");
+    const project = captureHttp(projectResult);
+    const projectReader = projectFlowHttp(project.client);
+    expect(
+      typeof projectReader.searchProjectFiles,
+      "HttpClient.searchProjectFiles",
+    ).toBe("function");
+    await expect(
+      projectReader.searchProjectFiles!("p1", "readme", 25),
+    ).resolves.toEqual(projectResult);
+    const projectUrl = new URL(String(project.calls[0]?.url));
+    expect(projectUrl.pathname).toBe("/api/projects/p1/files/search");
+    expect(project.calls[0]?.init.method).toBe("GET");
+    expect(Object.fromEntries(projectUrl.searchParams.entries())).toEqual({
+      q: "readme",
+      limit: "25",
+    });
+  });
+
+  it("project_and_file_search_query_keys_are_stable_and_input_scoped", async () => {
+    const defaultsBody = { default_projects_dir: null };
+    const defaults = captureHttp(defaultsBody);
+    const defaultsKey = descriptorOfAny(
+      [
+        ["projectKeys", "defaults"],
+        ["projectDefaultsKeys", "get"],
+        ["projectDefaultsKeys", "read"],
+        ["projectDefaultsKeys", "list"],
+      ],
+      ["hostA", defaults.client],
+    ).queryKey;
+    expect(Array.isArray(defaultsKey)).toBe(true);
+    expect(defaultsKey[0]).toBe("hostA");
+    expect(String(defaultsKey[1]).toLowerCase()).toContain("default");
+    expect(
+      descriptorOfAny(
+        [
+          ["projectKeys", "defaults"],
+          ["projectDefaultsKeys", "get"],
+          ["projectDefaultsKeys", "read"],
+          ["projectDefaultsKeys", "list"],
+        ],
+        ["hostA", defaults.client],
+      ).queryKey,
+    ).toEqual(defaultsKey);
+    await expect(
+      descriptorOfAny(
+        [
+          ["projectKeys", "defaults"],
+          ["projectDefaultsKeys", "get"],
+          ["projectDefaultsKeys", "read"],
+          ["projectDefaultsKeys", "list"],
+        ],
+        ["hostA", defaults.client],
+      ).queryFn(),
+    ).resolves.toEqual(defaultsBody);
+    expect(pathOf(defaults.calls[0]?.url)).toBe("/api/projects/defaults");
+
+    const workspaceBody = fileSearchFixture("docs/readme.md", "readme.md");
+    const workspace = captureHttp(workspaceBody);
+    const workspaceCandidates: Array<[string, string]> = [
+      ["fileSearchKeys", "workspace"],
+      ["fileSearchKeys", "workspaceFiles"],
+      ["workspaceKeys", "searchFiles"],
+      ["workspaceKeys", "search"],
+    ];
+    const workspaceKey = descriptorOfAny(workspaceCandidates, [
+      "hostA",
+      "ws1",
+      "readme",
+      10,
+      workspace.client,
+    ]).queryKey;
+    expect(Array.isArray(workspaceKey)).toBe(true);
+    expect(workspaceKey[0]).toBe("hostA");
+    expect(JSON.stringify(workspaceKey)).toContain("ws1");
+    expect(JSON.stringify(workspaceKey)).toContain("readme");
+    expect(
+      descriptorOfAny(workspaceCandidates, [
+        "hostA",
+        "ws1",
+        "readme",
+        10,
+        workspace.client,
+      ]).queryKey,
+    ).toEqual(workspaceKey);
+    expect(
+      descriptorOfAny(workspaceCandidates, [
+        "hostA",
+        "ws2",
+        "readme",
+        10,
+        workspace.client,
+      ]).queryKey,
+    ).not.toEqual(workspaceKey);
+    expect(
+      descriptorOfAny(workspaceCandidates, [
+        "hostA",
+        "ws1",
+        "other",
+        10,
+        workspace.client,
+      ]).queryKey,
+    ).not.toEqual(workspaceKey);
+    await expect(
+      descriptorOfAny(workspaceCandidates, [
+        "hostA",
+        "ws1",
+        "readme",
+        10,
+        workspace.client,
+      ]).queryFn(),
+    ).resolves.toEqual(workspaceBody);
+    expect(pathOf(workspace.calls[0]?.url)).toBe(
+      "/api/workspaces/ws1/files/search",
+    );
+
+    const projectBody = fileSearchFixture("src/readme.ts", "readme.ts");
+    const project = captureHttp(projectBody);
+    const projectCandidates: Array<[string, string]> = [
+      ["fileSearchKeys", "project"],
+      ["fileSearchKeys", "projectFiles"],
+      ["projectKeys", "searchFiles"],
+      ["projectKeys", "search"],
+    ];
+    const projectKey = descriptorOfAny(projectCandidates, [
+      "hostA",
+      "p1",
+      "readme",
+      10,
+      project.client,
+    ]).queryKey;
+    expect(Array.isArray(projectKey)).toBe(true);
+    expect(projectKey[0]).toBe("hostA");
+    expect(JSON.stringify(projectKey)).toContain("p1");
+    expect(JSON.stringify(projectKey)).toContain("readme");
+    expect(
+      descriptorOfAny(projectCandidates, [
+        "hostA",
+        "p1",
+        "readme",
+        10,
+        project.client,
+      ]).queryKey,
+    ).toEqual(projectKey);
+    expect(
+      descriptorOfAny(projectCandidates, [
+        "hostA",
+        "p2",
+        "readme",
+        10,
+        project.client,
+      ]).queryKey,
+    ).not.toEqual(projectKey);
+    expect(
+      descriptorOfAny(projectCandidates, [
+        "hostA",
+        "p1",
+        "other",
+        10,
+        project.client,
+      ]).queryKey,
+    ).not.toEqual(projectKey);
+    expect(projectKey).not.toEqual(workspaceKey);
+    await expect(
+      descriptorOfAny(projectCandidates, [
+        "hostA",
+        "p1",
+        "readme",
+        10,
+        project.client,
+      ]).queryFn(),
+    ).resolves.toEqual(projectBody);
+    expect(pathOf(project.calls[0]?.url)).toBe("/api/projects/p1/files/search");
   });
 });
 

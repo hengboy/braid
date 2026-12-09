@@ -209,6 +209,12 @@ function createFakeClient(): FakeClient {
       })),
       listProjects: vi.fn(async () => [] as Project[]),
       createProject: vi.fn(async () => project()),
+      getProjectDefaults: vi.fn(async () => ({
+        default_projects_dir: "/Users/dev/BraidProjects",
+      })),
+      initProject: vi.fn(async (request: { name: string }) =>
+        project({ project_id: "proj-created", name: request.name }),
+      ),
       getNoProject: vi.fn(async () => null as Project | null),
       ensureNoProject: vi.fn(async () =>
         project({
@@ -611,7 +617,16 @@ describe("App command palette integration", () => {
     await user.click(
       within(sidebar).getByRole("button", { name: "Add project" }),
     );
-    await screen.findByRole("dialog", { name: "New project" });
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    expect(
+      within(dialog).getByRole("listbox", { name: "Sources" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("option", { name: "New project" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("option", { name: "Local folder" }),
+    ).toBeInTheDocument();
     await user.keyboard("{Meta>}k{/Meta}");
     expect(
       screen.queryByRole("dialog", { name: "Command palette" }),
@@ -702,5 +717,51 @@ describe("App command palette integration", () => {
         (c) => (c[0] as AnyRecord)?.method === "thread_create",
       ).length,
     ).toBe(before + 1);
+  });
+});
+
+describe("Step 4 command palette Add project entry", () => {
+  afterEach(() => cleanup());
+
+  it("Add project option opens the unified Sources modal on the Sources view", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    renderApp(client);
+
+    await user.keyboard("{Meta>}k{/Meta}");
+    const palette = await screen.findByRole("dialog", {
+      name: "Command palette",
+    });
+    await user.type(
+      within(palette).getByRole("combobox", { name: "Search commands" }),
+      "Add project",
+    );
+    await user.keyboard("{Enter}");
+
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    expect(
+      within(dialog).getByRole("combobox", { name: "Search sources" }),
+    ).toHaveAttribute("placeholder", "Search...");
+    const sources = within(dialog).getByRole("listbox", { name: "Sources" });
+    expect(
+      within(sources).getByRole("option", { name: "New project" }),
+    ).toBeInTheDocument();
+    expect(
+      within(sources).getByRole("option", { name: "Local folder" }),
+    ).toBeInTheDocument();
+    for (const label of [
+      "↑ ↓ Navigate",
+      "Enter Select",
+      "Backspace Back",
+      "Esc Close",
+    ]) {
+      expect(dialog, label).toHaveTextContent(label);
+    }
+    expect(
+      screen.queryByRole("dialog", { name: "Command palette" }),
+    ).toBeNull();
   });
 });
