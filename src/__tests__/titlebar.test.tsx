@@ -15,14 +15,14 @@ import type { DesktopEnvironment } from "../platform/types";
 const platformHarness = vi.hoisted(() => ({
   mode: "web" as "tauri" | "web",
   environment: {
-    os: "darwin",
+    os: "macos",
     arch: "arm64",
     appleSilicon: true,
   } as DesktopEnvironment,
   rejectEnvironment: false,
   missingEnvironment: false,
   getDesktopEnvironment: vi.fn(async () => ({
-    os: "darwin",
+    os: "macos",
     arch: "arm64",
     appleSilicon: true,
   })),
@@ -80,7 +80,7 @@ function project(): Project {
   };
 }
 
-function createClient(os = "darwin"): AppClient {
+function createClient(os = "macos"): AppClient {
   const store = createBraidStore();
   store.setHostDescriptor(HOST_ID, descriptor(os));
   const client: AnyRecord = {
@@ -180,7 +180,7 @@ describe("macOS titlebar row", () => {
     localStorage.clear();
     platformHarness.mode = "web";
     platformHarness.environment = {
-      os: "darwin",
+      os: "macos",
       arch: "arm64",
       appleSilicon: true,
     };
@@ -222,7 +222,7 @@ describe("macOS titlebar row", () => {
 
   it("AC-002/AC-003: macOS deep drag regions (sidebar/workspace draft+detail/collapsed strip); header hostless; controls clickable", async () => {
     platformHarness.mode = "tauri";
-    const client = createClient("darwin");
+    const client = createClient("macos");
     // seed a thread so we can assert thread-detail top bar
     client.store.setProjects(HOST_ID, [project()]);
     const seededThread: Thread = {
@@ -304,7 +304,7 @@ describe("macOS titlebar row", () => {
 
     // collapsed-sidebar strip drag region
     cleanup();
-    const c2 = createClient("darwin");
+    const c2 = createClient("macos");
     c2.store.setPreferences({ layout: { sidebarCollapsed: true } });
     const v2 = renderApp(c2);
     await waitFor(() =>
@@ -333,6 +333,32 @@ describe("macOS titlebar row", () => {
     }
   });
 
+  it("AC-002: the shell's reported `macos` OS value enables the window drag regions", async () => {
+    platformHarness.mode = "tauri";
+    platformHarness.environment = {
+      os: "macos",
+      arch: "arm64",
+      appleSilicon: true,
+    };
+    const view = renderApp(createClient("macos"));
+    await sidebar();
+    await waitFor(() =>
+      expect(shellRoot(view.container)).toHaveAttribute(
+        "data-titlebar",
+        "macos",
+      ),
+    );
+
+    expect(hostActionBar(sidebarSync())).toHaveAttribute(
+      "data-tauri-drag-region",
+      "deep",
+    );
+    const workspace = screen.getByRole("region", { name: "Thread workspace" });
+    expect(
+      workspace.querySelector('[data-tauri-drag-region="deep"]'),
+    ).not.toBeNull();
+  });
+
   it("AC-020: non-macOS Tauri keeps native chrome", async () => {
     platformHarness.mode = "tauri";
     platformHarness.environment = {
@@ -346,9 +372,9 @@ describe("macOS titlebar row", () => {
     expectNoMacTitlebar(view.container);
   });
 
-  it("AC-020: browser mode keeps native chrome even with a darwin descriptor", async () => {
+  it("AC-020: browser mode keeps native chrome even when the host reports macOS", async () => {
     platformHarness.mode = "web";
-    const view = renderApp(createClient("darwin"));
+    const view = renderApp(createClient("macos"));
     await sidebar();
 
     expectNoMacTitlebar(view.container);
@@ -357,7 +383,7 @@ describe("macOS titlebar row", () => {
   it("AC-019: a rejected environment read leaves no titlebar state", async () => {
     platformHarness.mode = "tauri";
     platformHarness.rejectEnvironment = true;
-    const view = renderApp(createClient("darwin"));
+    const view = renderApp(createClient("macos"));
     await sidebar();
     await waitFor(() =>
       expect(platformHarness.getDesktopEnvironment).toHaveBeenCalled(),
@@ -369,7 +395,7 @@ describe("macOS titlebar row", () => {
   it("AC-019: a missing environment method leaves no titlebar state", async () => {
     platformHarness.mode = "tauri";
     platformHarness.missingEnvironment = true;
-    const view = renderApp(createClient("darwin"));
+    const view = renderApp(createClient("macos"));
     await sidebar();
     await waitFor(() => expect(platformHarness.getPlatform).toHaveBeenCalled());
 
