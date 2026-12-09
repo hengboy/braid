@@ -325,7 +325,9 @@ const CASCADE_HEADING =
 
 const CASCADE_COLUMN = "flex min-h-0 min-w-0 flex-col";
 
-const CASCADE_SCROLL = "min-h-0 flex-1 overflow-y-auto py-1";
+// The trailing padding keeps a row's star, count or chevron clear of the
+// column's overlay scrollbar, which otherwise paints over the last pixels.
+const CASCADE_SCROLL = "min-h-0 flex-1 overflow-y-auto py-1 pr-2.5";
 
 const CASCADE_OPTION =
   "flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-left text-xs text-foreground hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none";
