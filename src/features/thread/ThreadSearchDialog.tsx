@@ -168,7 +168,7 @@ export function ThreadSearchDialog({
                 }
               }
             }}
-            className="h-11 rounded-none border-0 bg-transparent px-0 hover:border-0 focus-visible:outline-none"
+            className="h-11 rounded-none border-0 bg-transparent px-0 hover:border-0 focus-visible:outline-none [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
           />
           {query ? (
             <button

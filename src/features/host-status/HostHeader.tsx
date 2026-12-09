@@ -26,7 +26,7 @@ const iconControlClass =
   "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
 
 /**
- * Sidebar brand and history row. The oversized Braid mark is the home action,
+ * Sidebar brand and history row. The larger Braid mark is the home action,
  * the collapse control sits beside it, and the bounded history controls follow;
  * host status and switching live in the composer. The right edge opens the
  * conversation search dialog instead of carrying a persistent search field.
@@ -44,8 +44,8 @@ export function HostHeader({
   return (
     <header
       className={cn(
-        "flex flex-wrap items-center gap-1.5 px-2 py-1.5",
-        macTitlebar && "h-16 flex-nowrap gap-0 py-0 pr-2 select-none",
+        "flex flex-wrap items-center gap-1.5 px-2 py-1",
+        macTitlebar && "h-12 flex-nowrap gap-0 py-0 pr-2 select-none",
       )}
       data-tauri-drag-region={macTitlebar ? "deep" : undefined}
       data-traffic-light-inset={macTitlebar ? "" : undefined}
@@ -56,13 +56,13 @@ export function HostHeader({
         aria-label="Braid home"
         title="Braid home"
         onClick={onHome}
-        className={cn(iconControlClass, "size-12")}
+        className={cn(iconControlClass, "size-9")}
       >
         <img
           src="/favicon.svg"
           alt=""
           aria-hidden="true"
-          className="size-12 shrink-0 invert opacity-90"
+          className="size-9 shrink-0 invert opacity-90"
         />
       </button>
       <button

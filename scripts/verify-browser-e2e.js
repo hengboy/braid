@@ -973,11 +973,12 @@ async function runPureBrowserProfile({
       (await page.locator('[data-testid="host-switcher"]').count()) === 0,
       "A same-origin browser must not render the multi-host switcher.",
     );
-    await waitForBodyText(page, "Projects");
-    const headerText = await page.locator("header").textContent();
+    await page
+      .getByRole("button", { name: "Search threads", exact: true })
+      .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     check(
-      headerText?.includes("Remote") === true,
-      "The paired browser host must identify itself as a remote host.",
+      (await page.getByTestId("host-readiness-dot").count()) === 1,
+      "The paired browser host must render its readiness dot in the composer.",
     );
     check(
       registryCalls.length === 0,
@@ -1814,10 +1815,25 @@ async function runPureBrowserProfile({
     await submitViaForm(page, "inbox needle message");
     await waitHello(page, searchTurnBefore + 1);
 
-    const searchInput = page.getByRole("searchbox", { name: "Search threads" });
+    // Conversation search is a modal opened from the sidebar header; the
+    // sidebar list stays in place while the dialog owns the query and results.
+    const openSearchDialog = async () => {
+      await page
+        .getByRole("button", { name: "Search threads", exact: true })
+        .click();
+      const dialog = page.getByRole("dialog", { name: "Search threads" });
+      await dialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+      return dialog;
+    };
+    let searchDialog = await openSearchDialog();
+    let searchInput = searchDialog.getByRole("searchbox", {
+      name: "Search threads",
+    });
     await page.bringToFront();
     await searchInput.fill("Inbox");
-    const searchList = page.getByRole("listbox", { name: "Search results" });
+    let searchList = searchDialog.getByRole("listbox", {
+      name: "Search results",
+    });
     const searchDeadline = Date.now() + DEFAULT_TIMEOUT;
     while (!(await searchList.isVisible()) && Date.now() < searchDeadline) {
       if (pageErrors.length > 0) {
@@ -1832,7 +1848,7 @@ async function runPureBrowserProfile({
     await page.waitForFunction(
       () =>
         document.querySelectorAll(
-          'section [role="listbox"][aria-label="Search results"] [role="option"]',
+          '[role="dialog"] [role="listbox"][aria-label="Search results"] [role="option"]',
         ).length >= 3,
       { timeout: DEFAULT_TIMEOUT },
     );
@@ -1847,7 +1863,7 @@ async function runPureBrowserProfile({
       () => {
         const options = Array.from(
           document.querySelectorAll(
-            'section [role="listbox"][aria-label="Search results"] [role="option"]',
+            '[role="dialog"] [role="listbox"][aria-label="Search results"] [role="option"]',
           ),
         );
         return (
@@ -1864,6 +1880,7 @@ async function runPureBrowserProfile({
       keyboardTitle.length > 0 && keyboardTitle !== firstMatch,
       "ArrowDown did not move the search highlight to the second match.",
     );
+    await screenshot(page, screenshotDir, "p9e-search-dialog");
     await searchInput.press("Enter");
     await page.waitForFunction(
       (title) =>
@@ -1873,17 +1890,23 @@ async function runPureBrowserProfile({
       keyboardTitle,
       { timeout: DEFAULT_TIMEOUT },
     );
-    await screenshot(page, screenshotDir, "p9e-search-title-keyboard");
-    await searchInput.press("Escape");
     await searchList.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "p9e-search-title-keyboard");
 
+    searchDialog = await openSearchDialog();
+    searchInput = searchDialog.getByRole("searchbox", {
+      name: "Search threads",
+    });
     await searchInput.fill("needle");
+    searchList = searchDialog.getByRole("listbox", {
+      name: "Search results",
+    });
     await searchList.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
     const messageMatch = searchList.locator('[data-match-kind="message"]');
     await page.waitForFunction(
       () =>
         document.querySelectorAll(
-          'section [role="listbox"][aria-label="Search results"] [data-match-kind="message"]',
+          '[role="dialog"] [role="listbox"][aria-label="Search results"] [data-match-kind="message"]',
         ).length === 1,
       { timeout: DEFAULT_TIMEOUT },
     );
@@ -1902,9 +1925,8 @@ async function runPureBrowserProfile({
       messageTitle,
       { timeout: DEFAULT_TIMEOUT },
     );
-    await screenshot(page, screenshotDir, "p9f-search-message");
-    await searchInput.press("Escape");
     await searchList.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+    await screenshot(page, screenshotDir, "p9f-search-message");
     console.log("PASS pure-browser-title-and-message-search-keyboard");
 
     // ---------------------------------------------------- usage and forge pages
