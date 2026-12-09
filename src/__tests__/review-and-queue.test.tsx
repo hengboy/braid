@@ -1664,10 +1664,6 @@ describe("review workbench, queue and attachments", () => {
     const composer = screen.getByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
-    expect(screen.getByText(/enter to send/i)).toBeInTheDocument();
-    expect(
-      screen.getByText(/shift\+enter for a new line/i),
-    ).toBeInTheDocument();
     await user.type(composer, "first line{Shift>}{Enter}{/Shift}second line");
     expect(composer).toHaveValue("first line\nsecond line");
     expect(onSubmit).not.toHaveBeenCalled();

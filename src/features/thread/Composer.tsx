@@ -295,7 +295,7 @@ function providerCapabilities(
 
 /**
  * Reads `(max-width: 639px)`, the width where the cascade stops rendering a
- * third column and inlines the effort list under the hovered model instead.
+ * third column and inlines the effort list under the clicked model instead.
  */
 function useCompactViewport(): boolean {
   const query = "(max-width: 639px)";
@@ -320,8 +320,8 @@ function useCompactViewport(): boolean {
   return compact;
 }
 
-// One fixed panel height keeps the cascade steady while the pointer crosses the
-// agent, model and effort columns; each column scrolls inside that height.
+// One fixed panel height keeps the cascade steady while a click loads the
+// effort column; each column scrolls inside that height.
 const CASCADE_PANEL =
   "absolute bottom-full left-0 z-30 mb-1.5 flex h-72 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-border-strong bg-surface-raised shadow-2xl";
 
@@ -419,7 +419,9 @@ export function Composer({
   const [pathError, setPathError] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [modelGroup, setModelGroup] = useState(thread.provider);
-  const [hoveredModel, setHoveredModel] = useState<{
+  // The model whose effort list the third column shows. Only a click (or a
+  // keyboard selection) sets it; pointer hover never changes it.
+  const [effortModel, setEffortModel] = useState<{
     providerId: string;
     modelId: string;
   } | null>(null);
@@ -443,7 +445,6 @@ export function Composer({
   const agentsRef = useRef<HTMLDivElement | null>(null);
   const modelsRef = useRef<HTMLDivElement | null>(null);
   const effortsRef = useRef<HTMLDivElement | null>(null);
-  const leaveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const dismissOutside = (event: PointerEvent) => {
@@ -462,7 +463,7 @@ export function Composer({
       }
       if (!modelMenuRef.current?.contains(target)) {
         setModelOpen(false);
-        setHoveredModel(null);
+        setEffortModel(null);
       }
       if (!contextMenuRef.current?.contains(target)) {
         setContextOpen(false);
@@ -498,16 +499,6 @@ export function Composer({
       onCloseHosts?.();
     }
   }, [hideContextBar, hostsOpen, onCloseHosts]);
-
-  // The hover column clears on a short delay so crossing the gap between the
-  // model and effort columns does not flicker it away.
-  useEffect(() => {
-    return () => {
-      if (leaveTimerRef.current !== null) {
-        window.clearTimeout(leaveTimerRef.current);
-      }
-    };
-  }, []);
 
   // Column traversal focuses the first option of the requested column after the
   // state update has rendered that column.
@@ -559,13 +550,13 @@ export function Composer({
           agent: activeAgent as AgentGroup,
           model,
         }));
-  const hoveredAgent = agents.find(
-    (agent) => agent.id === hoveredModel?.providerId,
+  const effortAgent = agents.find(
+    (agent) => agent.id === effortModel?.providerId,
   );
-  const hoveredModelRow = hoveredAgent?.models.find(
-    (model) => model.id === hoveredModel?.modelId,
+  const effortModelRow = effortAgent?.models.find(
+    (model) => model.id === effortModel?.modelId,
   );
-  const hoveredEfforts = hoveredModelRow?.efforts ?? [];
+  const effortValues = effortModelRow?.efforts ?? [];
   const activeModel = agents
     .find((agent) => agent.id === providerId)
     ?.models.find((model) => model.id === modelId);
@@ -649,40 +640,34 @@ export function Composer({
     contextChips.filter((chip) => chip.uri.includes("braid-ctx://v1/file/"))
       .length;
 
-  const clearLeaveTimer = () => {
-    if (leaveTimerRef.current !== null) {
-      window.clearTimeout(leaveTimerRef.current);
-      leaveTimerRef.current = null;
-    }
-  };
-
   const requestFocus = (column: "agent" | "model" | "effort") => {
     setFocusRequest({ column, nonce: Date.now() });
   };
 
   const closeModelPicker = () => {
-    clearLeaveTimer();
     setModelOpen(false);
-    setHoveredModel(null);
+    setEffortModel(null);
   };
 
   const selectModelGroup = (group: string) => {
     setModelGroup(group);
-    setHoveredModel(null);
-    clearLeaveTimer();
+    setEffortModel(null);
   };
 
   const applyModel = (
     nextProviderId: string,
     model: AgentModel,
     effort?: string,
+    keepOpen = false,
   ) => {
     const nextReasoning =
       effort !== undefined ? effort : (model.defaultEffort ?? "");
     setProviderId(nextProviderId);
     setModelId(model.id);
     setReasoning(nextReasoning);
-    closeModelPicker();
+    if (!keepOpen) {
+      closeModelPicker();
+    }
     // An explicit model or effort pick becomes the posture the next draft
     // starts from, clamped to the modes the chosen provider advertises.
     const nextCapabilities = providerCapabilities(descriptor, nextProviderId);
@@ -704,6 +689,19 @@ export function Composer({
   const isSelectedModel = (agent: AgentGroup, model: AgentModel) =>
     agent.id === providerId && model.id === modelId;
 
+  // A model click selects it and loads its effort list in place; the picker
+  // stays open so the effort can be chosen next. A model without efforts has
+  // no further choice, so that click closes the picker instead.
+  const pickModel = (agent: AgentGroup, model: AgentModel) => {
+    setEffortModel({ providerId: agent.id, modelId: model.id });
+    applyModel(
+      agent.id,
+      model,
+      model.defaultEffort ?? "",
+      model.efforts.length > 0,
+    );
+  };
+
   const isFavorite = (agent: AgentGroup, model: AgentModel) =>
     favoriteModels.some(
       (favorite) =>
@@ -716,15 +714,13 @@ export function Composer({
     setPermissionsOpen(false);
     if (next) {
       selectModelGroup(providerId);
-      // The active model's efforts are already visible when the cascade opens,
-      // so choosing an effort never needs a preliminary model hover.
-      setHoveredModel({ providerId, modelId });
+      // The active model's efforts are already visible when the cascade opens.
+      setEffortModel({ providerId, modelId });
       // Opening requests one refresh; a failed request leaves the current
       // catalog in place, and closing never asks again.
       onRefreshProviders?.();
     } else {
-      clearLeaveTimer();
-      setHoveredModel(null);
+      setEffortModel(null);
     }
   };
 
@@ -888,7 +884,7 @@ export function Composer({
     setPermissionDetailMode(null);
     if (next) {
       setModelOpen(false);
-      setHoveredModel(null);
+      setEffortModel(null);
     }
   };
 
@@ -986,7 +982,7 @@ export function Composer({
               onKeyDown={(event) => {
                 if (event.key === "ArrowLeft") {
                   event.preventDefault();
-                  setHoveredModel({ providerId: agent.id, modelId: model.id });
+                  setEffortModel({ providerId: agent.id, modelId: model.id });
                   requestFocus("model");
                 } else if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
@@ -1024,24 +1020,13 @@ export function Composer({
       : model.route;
     const inlineEfforts =
       compact &&
-      hoveredModel?.providerId === agent.id &&
-      hoveredModel.modelId === model.id &&
+      effortModel?.providerId === agent.id &&
+      effortModel.modelId === model.id &&
       model.efforts.length > 0;
     return (
       <fieldset
         key={`${agent.id}|${model.id}`}
         className="m-0 flex flex-col border-0 p-0"
-        onMouseEnter={() => {
-          clearLeaveTimer();
-          setHoveredModel(pair);
-        }}
-        onMouseLeave={() => {
-          clearLeaveTimer();
-          leaveTimerRef.current = window.setTimeout(() => {
-            setHoveredModel(null);
-            leaveTimerRef.current = null;
-          }, 120);
-        }}
       >
         <div className="flex items-center">
           <div
@@ -1050,20 +1035,18 @@ export function Composer({
             tabIndex={0}
             title={model.label}
             className={cn(CASCADE_OPTION, "min-w-0 flex-1")}
-            onClick={() =>
-              applyModel(agent.id, model, model.defaultEffort ?? "")
-            }
+            onClick={() => pickModel(agent, model)}
             onKeyDown={(event) => {
               if (event.key === "ArrowRight" && model.efforts.length > 0) {
                 event.preventDefault();
-                setHoveredModel(pair);
+                setEffortModel(pair);
                 requestFocus("effort");
               } else if (event.key === "ArrowLeft") {
                 event.preventDefault();
                 requestFocus("agent");
               } else if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault();
-                applyModel(agent.id, model, model.defaultEffort ?? "");
+                pickModel(agent, model);
               }
             }}
           >
@@ -1126,7 +1109,7 @@ export function Composer({
             menu !== null || modelOpen || contextOpen || permissionsOpen;
           setMenu(null);
           setModelOpen(false);
-          setHoveredModel(null);
+          setEffortModel(null);
           setContextOpen(false);
           setPermissionsOpen(false);
           // Consume the key only when a menu actually closed, so an Escape
@@ -1765,16 +1748,15 @@ export function Composer({
                       "m-0 w-44 shrink-0 border-0 border-l border-border p-0",
                       CASCADE_COLUMN,
                     )}
-                    onMouseEnter={clearLeaveTimer}
                   >
                     <div className={CASCADE_HEADING}>Thinking effort</div>
-                    {hoveredAgent &&
-                    hoveredModelRow &&
-                    hoveredEfforts.length > 0 ? (
-                      renderEffortList(hoveredAgent, hoveredModelRow)
+                    {effortAgent &&
+                    effortModelRow &&
+                    effortValues.length > 0 ? (
+                      renderEffortList(effortAgent, effortModelRow)
                     ) : (
                       <p className="min-h-0 flex-1 overflow-y-auto px-2 py-1 text-[11px] leading-snug text-muted-foreground">
-                        Hover a model to choose its thinking effort.
+                        Click a model to choose its thinking effort.
                       </p>
                     )}
                   </fieldset>
