@@ -11450,7 +11450,7 @@ describe("Step 3 draft landing and composer context", () => {
       ).toHaveTextContent("No Project"),
     );
     expect(
-      screen.queryByRole("button", { name: "New Thread" }),
+      within(workspace).queryByRole("button", { name: "New Thread" }),
     ).not.toBeInTheDocument();
   });
 
@@ -11657,7 +11657,7 @@ describe("Step 3 draft landing and composer context", () => {
     ).toBeEnabled();
   });
 
-  it("AC-008: removes redundant New Thread buttons but keeps project, palette and Branch entry points", async () => {
+  it("keeps the sidebar-toolbar New thread entry beside project, palette and Branch entry points", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -11681,15 +11681,15 @@ describe("Step 3 draft landing and composer context", () => {
       within(workspace).queryByText("Start a new thread"),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "New Thread" }),
+      screen.queryByRole("button", { name: "New thread" }),
     ).not.toBeInTheDocument();
     client.store.setPreferences({ layout: { sidebarCollapsed: false } });
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
     expect(
-      within(sidebar).queryByRole("button", { name: "New Thread" }),
-    ).not.toBeInTheDocument();
+      within(sidebar).getByRole("button", { name: "New thread" }),
+    ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "New thread in braid" }),
     ).toBeInTheDocument();

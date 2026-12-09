@@ -19,9 +19,9 @@ export type HostHeaderProps = {
   onCollapse?: () => void;
 };
 
-/** Compact icon control used by the history, brand and collapse actions. */
+/** Compact icon control used by the history and collapse actions. */
 const iconControlClass =
-  "inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
+  "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
 
 /**
  * Sidebar brand and history row. The Braid mark is the home action and sits
@@ -40,7 +40,7 @@ export function HostHeader({
   return (
     <header
       className={cn(
-        "flex flex-wrap items-center gap-1.5 px-2 py-2",
+        "flex flex-wrap items-center gap-1.5 px-2 py-1.5",
         macTitlebar && "h-[52px] flex-nowrap py-0 pr-2 select-none",
       )}
       data-tauri-drag-region={macTitlebar ? "deep" : undefined}
@@ -52,13 +52,13 @@ export function HostHeader({
         aria-label="Braid home"
         title="Braid home"
         onClick={onHome}
-        className={iconControlClass}
+        className={cn(iconControlClass, "size-8")}
       >
         <img
           src="/favicon.svg"
           alt=""
           aria-hidden="true"
-          className="size-[18px] shrink-0 invert opacity-80"
+          className="size-6 shrink-0 invert opacity-90"
         />
       </button>
       <div className="flex shrink-0 items-center gap-0.5">
@@ -90,7 +90,7 @@ export function HostHeader({
         onClick={onCollapse}
         className={cn(iconControlClass, "ml-auto")}
       >
-        <PanelLeft aria-hidden="true" className="size-3.5" />
+        <PanelLeft aria-hidden="true" className="size-4" />
       </button>
     </header>
   );

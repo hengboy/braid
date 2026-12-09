@@ -56,7 +56,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { PanelLeft, Search, X } from "lucide-react";
+import { PanelLeft, Search, SquarePen, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -2958,6 +2958,18 @@ export function App({ client, manager }: AppProps) {
           onSelectionChange={setFilterProjectIds}
           onAddProject={() => setNewProjectOpen(true)}
         />
+        <button
+          type="button"
+          aria-label="New thread"
+          title="New thread"
+          onClick={() => {
+            setToolPage(null);
+            goToHome();
+          }}
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        >
+          <SquarePen aria-hidden="true" className="size-3.5" />
+        </button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ProjectSidebar

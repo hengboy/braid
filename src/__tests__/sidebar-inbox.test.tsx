@@ -1178,6 +1178,34 @@ describe("project-grouped sidebar search and filter", () => {
     expect(scroller.contains(archivedRegion())).toBe(false);
   });
 
+  it("starts a No Project draft from the always-visible New thread control", async () => {
+    const user = userEvent.setup();
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    projectsByThread.set("proj-a", ["thread-a"]);
+
+    renderApp(client);
+    await openThread(user, "Alpha thread");
+    const fixed = toolbar();
+    // The control lives in the fixed toolbar rather than a hover-only row.
+    const newThread = within(fixed).getByRole("button", {
+      name: "New thread",
+    });
+    await user.click(newThread);
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("button", { name: /^project$/i }),
+      ).toHaveTextContent("No Project"),
+    );
+    expect(
+      screen.queryByRole("heading", { name: "Alpha thread" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("loads every project's threads and searches that full set", async () => {
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
