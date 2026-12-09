@@ -69,6 +69,7 @@ import {
 import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
+import { useEscapeDismiss } from "../components/ui/escape-layer";
 import { Input } from "../components/ui/input";
 import { buildPaletteItems, CommandPalette } from "../features/command-palette";
 import { HostHeader } from "../features/host-status/HostHeader";
@@ -1958,7 +1959,7 @@ export function App({ client, manager }: AppProps) {
     if (!load) {
       throw new Error("New project creation is not supported on this host.");
     }
-    const defaults = await load.call(client.http);
+    const defaults = await load();
     return { default_projects_dir: defaults.default_projects_dir ?? null };
   };
 
@@ -1968,7 +1969,7 @@ export function App({ client, manager }: AppProps) {
     if (!init) {
       throw new Error("New project creation is not supported on this host.");
     }
-    const created = await init.call(client.http, request);
+    const created = await init(request);
     await adoptProject(created);
   };
 
@@ -1976,7 +1977,7 @@ export function App({ client, manager }: AppProps) {
     projectId: string,
     enabled: boolean,
   ): Promise<void> => {
-    const update = client.http.updateProject?.bind(client.http);
+    const update = client.http.updateProject;
     if (!update) {
       throw new Error("project updates are unavailable");
     }
@@ -2315,7 +2316,7 @@ export function App({ client, manager }: AppProps) {
 
   /** Enqueues a host-side PR re-read, then refetches the cached stack. */
   const refreshPullRequests = (threadId: string) => {
-    const sync = client.http.syncThreadPullRequests?.bind(client.http);
+    const sync = client.http.syncThreadPullRequests;
     if (!sync) {
       return;
     }
@@ -2367,7 +2368,7 @@ export function App({ client, manager }: AppProps) {
     workspaceId: string,
     threadId: string,
   ): Promise<CommitMessageResponse | null> => {
-    const generate = client.http.generateCommitMessage?.bind(client.http);
+    const generate = client.http.generateCommitMessage;
     if (!generate) {
       return Promise.resolve(null);
     }
@@ -2419,7 +2420,7 @@ export function App({ client, manager }: AppProps) {
 
   /** Closes the running setup action's PTY on the host. */
   const closeTerminalSession = (sessionId: string) => {
-    const close = client.http.closePtySession?.bind(client.http);
+    const close = client.http.closePtySession;
     if (!close) {
       return;
     }
@@ -2559,46 +2560,15 @@ export function App({ client, manager }: AppProps) {
     client.store.setPreferences({ composerDefaults: defaults });
   };
 
-  // Escape dismisses the transient host popover, the narrow sidebar overlay and
-  // the narrow review overlay, outermost surface first. The desktop drawer keeps
-  // its top-bar toggle and is not affected. A modal sheet or dialog owns its own
-  // dismissal, so this handler stays quiet while one is open.
-  useEffect(() => {
-    const reviewOverlayOpen = narrow && drawerOpen;
-    const modalOpen = approvalsOpen || settingsOpen || hostDialog !== null;
-    if (
-      modalOpen ||
-      (!hostsOpen && !(narrow && sidebarOpen) && !reviewOverlayOpen)
-    ) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") {
-        return;
-      }
-      if (narrow && sidebarOpen) {
-        setSidebarOpen(false);
-      } else if (reviewOverlayOpen) {
-        client.store.setPreferences({
-          drawer: { open: false, tab: drawerTab },
-        });
-      } else if (hostsOpen) {
-        setHostsOpen(false);
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [
-    hostsOpen,
-    narrow,
-    sidebarOpen,
-    drawerOpen,
-    drawerTab,
-    approvalsOpen,
-    settingsOpen,
-    hostDialog,
-    client,
-  ]);
+  // Escape dismisses the transient host popover, the narrow review overlay and
+  // the narrow sidebar overlay, topmost first. The desktop drawer keeps its
+  // top-bar toggle and is not affected. A modal sheet or dialog handles the
+  // same key first and consumes it, so these layers stay quiet behind one.
+  useEscapeDismiss(hostsOpen, () => setHostsOpen(false));
+  useEscapeDismiss(narrow && drawerOpen, () =>
+    client.store.setPreferences({ drawer: { open: false, tab: drawerTab } }),
+  );
+  useEscapeDismiss(narrow && sidebarOpen, () => setSidebarOpen(false));
 
   const pair = async (pairingCode: string) => {
     const response = await client.http.pair({
@@ -2854,7 +2824,7 @@ export function App({ client, manager }: AppProps) {
   // deltas that re-render the workbench.
   const remoteFs = useMemo(() => {
     const listFs = client.http.listFs;
-    return listFs ? { listFs: listFs.bind(client.http) } : undefined;
+    return listFs ? { listFs } : undefined;
   }, [client.http]);
 
   // Device settings callbacks follow the selected host's HTTP client; keeping

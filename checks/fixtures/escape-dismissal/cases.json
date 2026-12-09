@@ -1,0 +1,35 @@
+{
+  "cases": [
+    {
+      "name": "a named Escape handler on a global keydown listener fails",
+      "files": {
+        "src/features/projects/ProjectFilter.tsx": "import { useEffect, useRef, useState } from \"react\";\n\nexport function ProjectFilter() {\n  const [open, setOpen] = useState(false);\n  const rootRef = useRef<HTMLDivElement | null>(null);\n\n  useEffect(() => {\n    if (!open) {\n      return;\n    }\n    const onKeyDown = (event: KeyboardEvent) => {\n      if (event.key === \"Escape\") {\n        setOpen(false);\n      }\n    };\n    document.addEventListener(\"keydown\", onKeyDown);\n    return () => document.removeEventListener(\"keydown\", onKeyDown);\n  }, [open]);\n\n  return <div ref={rootRef} data-open={open} />;\n}\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["raw-escape-listener"]
+      }
+    },
+    {
+      "name": "an inline Escape handler on a global keydown listener fails",
+      "files": {
+        "src/features/review/Drawer.tsx": "import { useEffect } from \"react\";\n\nexport function Drawer({ open, onClose }: { open: boolean; onClose: () => void }) {\n  useEffect(() => {\n    if (!open) {\n      return;\n    }\n    document.addEventListener(\"keydown\", (event) => {\n      if (event.key === \"Escape\") {\n        onClose();\n      }\n    });\n  }, [open, onClose]);\n  return null;\n}\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["raw-escape-listener"]
+      }
+    },
+    {
+      "name": "the shared hook and a non-Escape global shortcut pass",
+      "files": {
+        "src/features/review/Drawer.tsx": "import { useEscapeDismiss } from \"@/components/ui/escape-layer\";\n\nexport function Drawer({ open, onClose }: { open: boolean; onClose: () => void }) {\n  useEscapeDismiss(open, onClose);\n  return null;\n}\n",
+        "src/app/Shortcuts.tsx": "import { useEffect } from \"react\";\n\nexport function Shortcuts({ onPalette }: { onPalette: () => void }) {\n  useEffect(() => {\n    const onKeyDown = (event: KeyboardEvent) => {\n      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === \"k\") {\n        event.preventDefault();\n        onPalette();\n      }\n    };\n    document.addEventListener(\"keydown\", onKeyDown);\n    return () => document.removeEventListener(\"keydown\", onKeyDown);\n  }, [onPalette]);\n  return null;\n}\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    }
+  ]
+}

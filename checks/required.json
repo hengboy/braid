@@ -9,7 +9,8 @@
     "notes.test.js",
     "suite.test.js",
     "suppressions.test.js",
-    "inventory.test.js"
+    "inventory.test.js",
+    "escape.test.js"
   ],
   "required_checks": [
     {
@@ -83,6 +84,12 @@
       "kind": "rule",
       "tier": "fast",
       "module": "checks/rules/suppressions.js"
+    },
+    {
+      "id": "escape-dismissal",
+      "kind": "rule",
+      "tier": "fast",
+      "module": "checks/rules/escape-dismissal.js"
     },
     {
       "id": "test-inventory-fast",

@@ -1823,7 +1823,7 @@ describe("real App workbench wiring", () => {
     fireEvent.click(trigger);
     expect(switcher.closest("[hidden]")).toBeNull();
     fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
-    expect(switcher.closest("[hidden]")).not.toBeNull();
+    await waitFor(() => expect(switcher.closest("[hidden]")).not.toBeNull());
 
     fireEvent.click(trigger);
     expect(switcher.closest("[hidden]")).toBeNull();

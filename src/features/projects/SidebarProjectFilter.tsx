@@ -7,6 +7,7 @@ import {
   type ComboboxOption,
   type ComboboxSelectionEvent,
 } from "@/components/ui/combobox";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { cn } from "@/lib/utils";
 
 const ALL_PROJECTS = "__all__";
@@ -52,18 +53,11 @@ export function SidebarProjectFilter({
       }
       setOpen(false);
     };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-      }
-    };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
+    return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [open]);
+
+  useEscapeDismiss(open, () => setOpen(false));
 
   const options = useMemo<ComboboxOption[]>(() => {
     const rows: ComboboxOption[] = [

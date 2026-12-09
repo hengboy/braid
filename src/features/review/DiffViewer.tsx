@@ -538,9 +538,9 @@ export function DiffViewer({
 
   const hostId = client.hostId ?? "";
   const store = client.store;
-  // HttpClient.getDiff reads its own baseUrl, token and fetch implementation
-  // through `this`, so the optional method must stay bound to its receiver.
-  const getDiff = client.http.getDiff?.bind(client.http);
+  // Every HttpClient method is bound to its instance at construction, so a
+  // component may hold one or hand it to an effect as a callback.
+  const getDiff = client.http.getDiff;
   const inactive =
     workspace.status === "cleaned" || workspace.status === "archived";
   const gitCheckout =

@@ -137,6 +137,18 @@
       "review_by": "2027-11-26"
     },
     {
+      "id": "escape-dismissal",
+      "kind": "rule",
+      "tier": "fast",
+      "module": "checks/rules/escape-dismissal.js",
+      "max_blind_spots": 0,
+      "covers": "Ownership of Escape dismissal for non-modal surfaces",
+      "blind": "Cannot see a listener registered through an aliased addEventListener, a handler whose body cannot be resolved, or a surface that only closes on a pointer press.",
+      "owner": "frontend",
+      "invariant": "No global keydown listener in product source handles Escape itself; every non-modal surface registers with src/components/ui/escape-layer.ts.",
+      "review_by": "2027-12-09"
+    },
+    {
       "id": "test-inventory-fast",
       "kind": "command",
       "tier": "fast",

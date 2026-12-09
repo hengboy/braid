@@ -736,6 +736,7 @@ export function ThreadWorkspace({
                       event.preventDefault();
                       commitTitle();
                     } else if (event.key === "Escape") {
+                      event.preventDefault();
                       setTitleDraft(null);
                     }
                   }}

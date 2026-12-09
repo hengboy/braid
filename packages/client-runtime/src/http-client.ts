@@ -40,6 +40,7 @@ import type {
   Workspace,
   WorkspacesResponse,
 } from "@braid/protocol-ts";
+import { bindInstanceMethods } from "./bind-methods";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -146,6 +147,7 @@ export class HttpClient {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.token = options.token;
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
+    bindInstanceMethods(this);
   }
 
   health(): Promise<HealthResponse> {

@@ -23,6 +23,7 @@ import type {
   WorkspaceCleanResult,
   WorkspaceMergeResult,
 } from "@braid/protocol-ts";
+import { bindInstanceMethods } from "./bind-methods";
 
 /** Explicit lifecycle state of one host connection. */
 export type RpcConnectionStatus =
@@ -217,6 +218,7 @@ export class RpcClient {
     if (options.onStatus) {
       this.statusListeners.add(options.onStatus);
     }
+    bindInstanceMethods(this);
   }
 
   /** Current lifecycle state of this connection. */

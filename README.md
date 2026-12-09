@@ -684,7 +684,8 @@ set at all. `rust-toolchain.toml` pins Rust 1.94 with `clippy` and `rustfmt` so 
 match. Hooks are opt-in: `pre-commit` runs the fast tier, `commit-msg` rejects a non-Chinese
 subject, and the fast `commit-message` check validates the CI push or pull-request range; a push
 runs no local full gate, and CI remains authoritative. The fast `notes-pairing` check rejects an
-incomplete note triplet or a stale bilingual-pair hash. Before the gate, `ci.yml` frees the runner image's unused
+incomplete note triplet or a stale bilingual-pair hash, and the fast `escape-dismissal` rule rejects a
+global keydown listener that handles Escape itself. Before the gate, `ci.yml` frees the runner image's unused
 preinstalled SDKs and prints `df -h /`, so the Rust suite keeps disk headroom on `ubuntu-latest`. `checks/test-manifest.json`
 pins the minimum Rust, desktop, root Vitest and client-runtime totals with ignored and pending
 ceilings, so a new suite raises the floor in the same change. The separate
@@ -716,6 +717,17 @@ turn, not a local tweak.
 
 **The transport does not own state.** `braid-server` may translate and enforce; it may not persist.
 The same boundary keeps business logic out of the four desktop IPC commands.
+
+**One owner for Escape dismissal.** A non-modal surface registers with `useEscapeDismiss` from
+`src/components/ui/escape-layer.ts`; never add a `document` or `window` keydown listener that handles
+`Escape`. The shared layer dismisses only the topmost registered surface and yields to a modal or menu
+that consumed the key, so adding a surface never edits another surface's precedence. The fast
+`escape-dismissal` rule fails a raw listener.
+
+**A client method stays callable when detached.** `HttpClient`, `RpcClient` and `PtyClient` bind their
+prototype methods to the instance at construction, so a component may store `client.http.listProjects`
+in a local or hand it to an effect as a callback. Never re-add `.bind(...)` or `.call(...)` at a call
+site; the client-runtime regression test enumerates every prototype method of all three clients.
 
 ## Extension recipes
 

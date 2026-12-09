@@ -351,7 +351,7 @@ describe("image lightbox", () => {
       document.querySelector("dialog")) as HTMLElement | null;
   }
 
-  it("AC-017 opens an http(s) Markdown image in an Escape-dismissable lightbox", () => {
+  it("AC-017 opens an http(s) Markdown image in an Escape-dismissable lightbox", async () => {
     const markdown = [
       "![diagram](https://example.com/diagram.png)",
       "![insecure](http://example.com/insecure.png)",
@@ -389,7 +389,7 @@ describe("image lightbox", () => {
     fireEvent.click(safe);
     expect(findLightbox()).not.toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(findLightbox()).toBeNull();
+    await waitFor(() => expect(findLightbox()).toBeNull());
   });
 
   it("AC-017 never turns a non-http(s) image source into a lightbox", () => {
