@@ -2832,9 +2832,9 @@ export function App({ client, manager }: AppProps) {
   const deviceSettings = useMemo(() => {
     const http = client.http;
     return {
-      loadTokens: http.listTokens?.bind(http),
-      revokeToken: http.revokeToken?.bind(http),
-      downloadDiagnostics: http.downloadDiagnostics?.bind(http),
+      loadTokens: http.listTokens,
+      revokeToken: http.revokeToken,
+      downloadDiagnostics: http.downloadDiagnostics,
     };
   }, [client.http]);
 

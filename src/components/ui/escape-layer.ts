@@ -51,9 +51,6 @@ function onKeyDown(event: KeyboardEvent): void {
   if (event.key !== "Escape") {
     return;
   }
-  // A modal or menu closes itself during dispatch and calls `preventDefault`;
-  // deciding afterwards is what keeps one Escape from also closing a lower
-  // layer, regardless of which listener the browser registered first.
   queueMicrotask(() => {
     if (event.defaultPrevented) {
       return;

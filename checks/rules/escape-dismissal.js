@@ -8,10 +8,6 @@
  * precedence depend on listener registration order, so adding one surface can
  * silently make one Escape dismiss two of them. The shared layer dismisses only
  * the topmost registered surface and yields to a modal that consumed the key.
- *
- * The rule scans product TypeScript under `src`, skips test files and the
- * shared module itself, and reports a handler it cannot resolve as a blind
- * spot so `max_blind_spots: 0` fails closed.
  */
 
 import fs from "node:fs";
@@ -30,7 +26,6 @@ const SKIPPED_DIRS = new Set([
   "__tests__",
 ]);
 
-/** Reads one balanced `{...}` body, ignoring braces inside string literals. */
 function readBalancedBrace(text, openIndex) {
   if (text[openIndex] !== "{") {
     return null;
@@ -63,7 +58,6 @@ function readBalancedBrace(text, openIndex) {
   return null;
 }
 
-/** Reads the next declaration or inline function starting at `start`. */
 function readFunctionBody(text, start) {
   let index = start;
   while (index < text.length && /\s/u.test(text[index])) {
@@ -143,11 +137,6 @@ function readFunctionBody(text, start) {
   return readFunctionBody(text, last.index + last[0].length);
 }
 
-/**
- * Collects global `keydown` listeners that handle `Escape` themselves.
- *
- * @returns {{listeners: Array<{line: number}>, blindSpots: Array<{line: number, reason: string}>}}
- */
 export function collectEscapeListeners(text) {
   const listeners = [];
   const blindSpots = [];
