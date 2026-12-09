@@ -1,4 +1,3 @@
-import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type {
   Project,
   TurnUsage,
@@ -9,6 +8,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { projectLabel } from "@/lib/projects";
 import { cn } from "@/lib/utils";
 
 /** Trailing periods the usage page offers, in days. */
@@ -50,17 +50,6 @@ function formatCost(cost: number | null | undefined): string | null {
 function formatCount(count: number): string {
   const safe = Number.isFinite(count) ? count : 0;
   return `${safe} tokens`;
-}
-
-/** Resolves a usage group key to a project label, including the hidden space. */
-function projectLabel(projectId: string, projects: Project[]): string {
-  if (projectId === NO_PROJECT_ID) {
-    return "No Project";
-  }
-  return (
-    projects.find((project) => project.project_id === projectId)?.name ??
-    projectId
-  );
 }
 
 /**
