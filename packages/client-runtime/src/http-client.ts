@@ -1,4 +1,5 @@
 import type {
+  AgentExtensionList,
   AttachmentInfo,
   AttachmentsResponse,
   AuthTokenInfo,
@@ -580,6 +581,19 @@ export class HttpClient {
       "GET",
       `/api/projects/${encodeURIComponent(projectId)}/files/search${queryString(
         { q: query, limit },
+      )}`,
+    );
+  }
+
+  /** Lists the skills and commands the selected agent loads for one project. */
+  listAgentExtensions(
+    provider: string,
+    projectId: string,
+  ): Promise<AgentExtensionList> {
+    return this.send<AgentExtensionList>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/agent-extensions${queryString(
+        { provider },
       )}`,
     );
   }

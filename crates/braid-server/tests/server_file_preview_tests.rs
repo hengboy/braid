@@ -1317,3 +1317,83 @@ async fn file_search_clamps_limits_and_reports_truncation() {
         assert_eq!(huge.json["truncated"], json!(true), "{route}: upper clamp");
     }
 }
+
+async fn agent_extensions_get(
+    state: &Arc<ServerState>,
+    project_id: &str,
+    provider: &str,
+) -> FileResponse {
+    let uri = format!(
+        "/api/projects/{project_id}/agent-extensions?provider={}",
+        query_value(provider)
+    );
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(&uri)
+        .body(Body::empty())
+        .expect("agent extensions request");
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {TOKEN}")).expect("bearer header"),
+    );
+    request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("agent extensions body")
+        .to_vec();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    FileResponse {
+        status,
+        headers,
+        bytes,
+        json,
+    }
+}
+
+#[tokio::test]
+async fn agent_extensions_route_lists_project_scope_and_degrades_unsupported_providers() {
+    let rig = new_rig().await;
+    write_file(
+        &rig.project_root,
+        ".claude/skills/braid-only/SKILL.md",
+        b"---\nname: braid-only\ndescription: Project skill for the route test.\n---\n",
+    );
+
+    let listed = agent_extensions_get(&rig.state, &rig.project_id, "claude").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    let supported = listed.json["supported"].as_bool().unwrap_or(false);
+    assert!(supported, "claude must be a supported provider");
+    let entry = listed.json["extensions"]
+        .as_array()
+        .expect("extensions array")
+        .iter()
+        .find(|entry| entry["name"] == json!("braid-only"))
+        .expect("project skill is listed")
+        .clone();
+    assert_eq!(entry["kind"], json!("skill"));
+    assert_eq!(entry["source"], json!("project"));
+    assert_eq!(entry["invocation"], json!("/braid-only"));
+    assert_eq!(
+        entry["description"],
+        json!("Project skill for the route test.")
+    );
+
+    let unsupported = agent_extensions_get(&rig.state, &rig.project_id, "acp:custom").await;
+    assert_eq!(unsupported.status, StatusCode::OK);
+    assert_eq!(unsupported.json["supported"], json!(false));
+    assert_eq!(unsupported.json["extensions"], json!([]));
+
+    let missing = agent_extensions_get(&rig.state, "missing-project", "claude").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}

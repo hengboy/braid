@@ -5,6 +5,8 @@ import {
   NO_PROJECT_ID,
 } from "@braid/client-runtime";
 import type {
+  AgentExtensionEntry,
+  AgentExtensionList,
   AttachmentInfo,
   DeliveryIntent,
   DispatchMode,
@@ -25,7 +27,11 @@ import {
   Monitor,
   Paperclip,
   Plus,
+  Sparkles,
+  SquareSlash,
   Star,
+  User,
+  X,
 } from "lucide-react";
 import {
   type ReactNode,
@@ -40,6 +46,13 @@ import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import {
+  composeExtensionMessage,
+  extensionToken,
+  filterAgentExtensions,
+  matchSlashTrigger,
+  removeSlashTrigger,
+} from "./agentExtensions";
 import type { ResolvedComposerDefaults } from "./composerDefaults";
 import {
   isSupportedPermissionMode,
@@ -127,6 +140,11 @@ export type ComposerProps = {
    * or closes the picker.
    */
   onRefreshProviders?: () => void;
+  /**
+   * Lists the skills and commands the selected agent loads for this thread's
+   * project. Absent, or a capability bit of false, keeps the slash menu hidden.
+   */
+  onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
   /** Omits the top host, project and branch strip in a thread detail view. */
   hideContextBar?: boolean;
   /** Posture a fresh conversation starts from, resolved from the last used one. */
@@ -386,6 +404,7 @@ export function Composer({
   favoriteModels = [],
   onToggleFavoriteModel,
   onRefreshProviders,
+  onLoadAgentExtensions,
   hideContextBar = false,
   defaults,
   onDefaultsChange,
@@ -406,7 +425,22 @@ export function Composer({
         : "supervised"),
   );
   const [text, setText] = useState("");
+  const [caret, setCaret] = useState(0);
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
+  const [extensionOpen, setExtensionOpen] = useState(false);
+  const [extensionQuery, setExtensionQuery] = useState("");
+  const [extensionEntries, setExtensionEntries] = useState<
+    AgentExtensionEntry[] | null
+  >(null);
+  const [extensionActive, setExtensionActive] = useState(0);
+  const [extensionLoading, setExtensionLoading] = useState(false);
+  // Skills and commands picked for this draft; each contributes its agent-native
+  // invocation when the message is sent.
+  const [selectedExtensions, setSelectedExtensions] = useState<
+    AgentExtensionEntry[]
+  >([]);
+  // Caret position to restore after a selection rewrites the controlled value.
+  const [pendingCaret, setPendingCaret] = useState<number | null>(null);
   const [contextOpen, setContextOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
@@ -445,6 +479,13 @@ export function Composer({
   const agentsRef = useRef<HTMLDivElement | null>(null);
   const modelsRef = useRef<HTMLDivElement | null>(null);
   const effortsRef = useRef<HTMLDivElement | null>(null);
+  const extensionMenuRef = useRef<HTMLDivElement | null>(null);
+  const extensionListRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  // The provider whose extension list is already requested or loaded.
+  const extensionRequestRef = useRef<string | null>(null);
+  const providerIdRef = useRef(providerId);
+  providerIdRef.current = providerId;
 
   useEffect(() => {
     const dismissOutside = (event: PointerEvent) => {
@@ -470,6 +511,9 @@ export function Composer({
       }
       if (!permissionsMenuRef.current?.contains(target)) {
         setPermissionsOpen(false);
+      }
+      if (!extensionMenuRef.current?.contains(target)) {
+        setExtensionOpen(false);
       }
     };
     document.addEventListener("pointerdown", dismissOutside);
@@ -589,6 +633,18 @@ export function Composer({
     descriptor?.capabilities.supports_attachments !== false;
   const maxAttachmentBytes = descriptor?.capabilities.max_attachment_bytes;
   const canAttach = Boolean(onUploadAttachment) && attachmentsSupported;
+  // The slash menu needs both a host that lists extensions and the provider
+  // capability bit, so an older peer never issues the request.
+  const extensionsSupported =
+    Boolean(onLoadAgentExtensions) &&
+    capabilities?.supports_agent_extensions === true;
+  const visibleExtensions = extensionEntries
+    ? filterAgentExtensions(extensionEntries, extensionQuery)
+    : [];
+  const activeExtensionIndex = Math.min(
+    extensionActive,
+    Math.max(visibleExtensions.length - 1, 0),
+  );
   // The first commit can only see the placeholder workspace; the context
   // picker therefore appears from the next commit, by which point a loaded
   // inactive workspace is already reflected as disabled.
@@ -598,6 +654,94 @@ export function Composer({
     workspace == null
       ? contextChips.length > 0
       : workspace.kind !== "unknown" || commits.current > 1;
+
+  // A different agent loads a different catalog, and its invocation syntax
+  // differs too, so the draft never keeps a selection across a switch.
+  useEffect(() => {
+    setSelectedExtensions([]);
+    setExtensionEntries(null);
+    setExtensionOpen(false);
+    setExtensionQuery("");
+    setExtensionLoading(false);
+    extensionRequestRef.current = null;
+  }, [providerId]);
+
+  // A slash token at the caret opens the menu and asks the host once per
+  // provider; later opens reuse the loaded list.
+  useEffect(() => {
+    if (!extensionsSupported || readOnly) {
+      setExtensionOpen(false);
+      return;
+    }
+    const trigger = matchSlashTrigger(text, caret);
+    if (!trigger) {
+      setExtensionOpen(false);
+      return;
+    }
+    setExtensionOpen(true);
+    setExtensionQuery(trigger.query);
+    setExtensionActive(0);
+    if (extensionRequestRef.current === providerId || !onLoadAgentExtensions) {
+      return;
+    }
+    extensionRequestRef.current = providerId;
+    const requested = providerId;
+    setExtensionLoading(true);
+    void onLoadAgentExtensions(requested)
+      .then((list) => {
+        if (providerIdRef.current !== requested) {
+          return;
+        }
+        setExtensionEntries(list.extensions);
+        if (!list.supported) {
+          setExtensionOpen(false);
+        }
+      })
+      .catch(() => {
+        if (providerIdRef.current !== requested) {
+          return;
+        }
+        extensionRequestRef.current = null;
+        setExtensionEntries([]);
+        setExtensionOpen(false);
+      })
+      .finally(() => {
+        if (providerIdRef.current === requested) {
+          setExtensionLoading(false);
+        }
+      });
+  }, [
+    caret,
+    extensionsSupported,
+    onLoadAgentExtensions,
+    providerId,
+    readOnly,
+    text,
+  ]);
+
+  // Restore the caret once the controlled textarea has rendered the rewritten
+  // draft that removed the typed `/query`.
+  useLayoutEffect(() => {
+    if (pendingCaret === null) {
+      return;
+    }
+    const textarea = textareaRef.current;
+    textarea?.focus();
+    textarea?.setSelectionRange(pendingCaret, pendingCaret);
+    setCaret(pendingCaret);
+    setPendingCaret(null);
+  }, [pendingCaret]);
+
+  // Keep the keyboard-selected row inside the scrollable menu.
+  useEffect(() => {
+    if (!extensionOpen) {
+      return;
+    }
+    const row = extensionListRef.current?.querySelector<HTMLElement>(
+      `[data-extension-row="${activeExtensionIndex}"]`,
+    );
+    row?.scrollIntoView?.({ block: "nearest" });
+  }, [activeExtensionIndex, extensionOpen]);
 
   const hostRows = hosts ?? [];
   const activeHostName =
@@ -784,8 +928,42 @@ export function Composer({
     addContext({ label: value, uri: `braid-ctx://v1/file/${value}` });
   };
 
+  /** Turns one menu row into a draft chip, removing the typed `/query`. */
+  const chooseExtension = (entry: AgentExtensionEntry) => {
+    const trigger = matchSlashTrigger(
+      text,
+      textareaRef.current?.selectionStart ?? caret,
+    );
+    if (trigger) {
+      const next = removeSlashTrigger(text, trigger);
+      setText(next.text);
+      setPendingCaret(next.caret);
+    } else {
+      setPendingCaret(text.length);
+    }
+    setSelectedExtensions((current) =>
+      current.some(
+        (candidate) =>
+          candidate.kind === entry.kind && candidate.name === entry.name,
+      )
+        ? current
+        : [...current, entry],
+    );
+    setExtensionOpen(false);
+    setExtensionQuery("");
+  };
+
+  const removeExtension = (entry: AgentExtensionEntry) => {
+    setSelectedExtensions((current) =>
+      current.filter(
+        (candidate) =>
+          candidate.kind !== entry.kind || candidate.name !== entry.name,
+      ),
+    );
+  };
+
   const send = (shortcut: boolean) => {
-    const message = text.trim();
+    const message = composeExtensionMessage(text, selectedExtensions);
     if (!message || readOnly) {
       return;
     }
@@ -808,6 +986,7 @@ export function Composer({
     const clearDraft = () => {
       setText("");
       setAttachments([]);
+      setSelectedExtensions([]);
     };
     const submittedReasoning =
       reasoningSupported && reasoning !== "" ? reasoning : null;
@@ -1106,12 +1285,17 @@ export function Composer({
             return;
           }
           const menuWasOpen =
-            menu !== null || modelOpen || contextOpen || permissionsOpen;
+            menu !== null ||
+            modelOpen ||
+            contextOpen ||
+            permissionsOpen ||
+            extensionOpen;
           setMenu(null);
           setModelOpen(false);
           setEffortModel(null);
           setContextOpen(false);
           setPermissionsOpen(false);
+          setExtensionOpen(false);
           // Consume the key only when a menu actually closed, so an Escape
           // with nothing open still reaches the surface behind the composer.
           if (menuWasOpen) {
@@ -1489,54 +1673,216 @@ export function Composer({
           </p>
         ) : null}
 
-        <textarea
-          className={cn(
-            "field-sizing-content max-h-48 min-h-12 w-full resize-none border-0 bg-transparent px-1 py-2 text-sm text-foreground",
-            "placeholder:text-muted-foreground",
-            "focus-visible:outline-none",
-          )}
-          placeholder="Ask anything, @ to mention, / for actions"
-          value={text}
-          aria-label="Message"
-          disabled={readOnly}
-          onDragOver={(event) => {
-            if (!readOnly && hasThreadDrag(event.dataTransfer)) {
+        {selectedExtensions.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedExtensions.map((entry) => (
+              <span
+                key={`${entry.kind}:${entry.name}`}
+                className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-surface-muted px-1.5 py-0.5 text-xs text-foreground"
+              >
+                {entry.kind === "command" ? (
+                  <SquareSlash
+                    aria-hidden="true"
+                    className="size-3 shrink-0 text-muted-foreground"
+                  />
+                ) : (
+                  <Sparkles
+                    aria-hidden="true"
+                    className="size-3 shrink-0 text-muted-foreground"
+                  />
+                )}
+                <span className="max-w-48 truncate" title={entry.name}>
+                  {entry.name}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${entry.name}`}
+                  className="rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                  onClick={() => removeExtension(entry)}
+                >
+                  <X aria-hidden="true" className="size-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+
+        <div className="relative" ref={extensionMenuRef}>
+          {extensionOpen && extensionsSupported ? (
+            <div className="absolute bottom-full left-0 z-30 mb-1.5 max-h-72 w-full min-w-64 overflow-y-auto rounded-md border border-border-strong bg-surface-raised p-1 shadow-2xl">
+              <div
+                role="listbox"
+                aria-label="Skills and commands"
+                ref={extensionListRef}
+              >
+                {visibleExtensions.length === 0 ? (
+                  <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                    {extensionLoading
+                      ? "Loading skills and commands…"
+                      : "No matching skills or commands."}
+                  </p>
+                ) : null}
+                {visibleExtensions.map((entry, index) => {
+                  const sourceLabel =
+                    entry.source === "project" ? "Project" : "User";
+                  return (
+                    <div
+                      key={`${entry.kind}:${entry.source}:${entry.name}`}
+                      role="option"
+                      data-extension-row={index}
+                      aria-selected={index === activeExtensionIndex}
+                      tabIndex={0}
+                      title={`${extensionToken(entry)} — ${entry.description}`}
+                      className={cn(
+                        CASCADE_OPTION,
+                        "py-1.5",
+                        index === activeExtensionIndex
+                          ? "bg-surface-muted"
+                          : null,
+                      )}
+                      onMouseEnter={() => setExtensionActive(index)}
+                      onClick={() => chooseExtension(entry)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          chooseExtension(entry);
+                        }
+                      }}
+                    >
+                      {entry.kind === "command" ? (
+                        <SquareSlash
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                        />
+                      ) : (
+                        <Sparkles
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                        />
+                      )}
+                      <span className="shrink-0 font-mono text-xs text-foreground">
+                        {extensionToken(entry)}
+                      </span>
+                      <span
+                        className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+                        title={entry.description}
+                      >
+                        {entry.description || "No description"}
+                      </span>
+                      <span className="shrink-0" title={sourceLabel}>
+                        {entry.source === "project" ? (
+                          <Folder
+                            aria-hidden="true"
+                            className="size-3.5 text-muted-foreground"
+                          />
+                        ) : (
+                          <User
+                            aria-hidden="true"
+                            className="size-3.5 text-muted-foreground"
+                          />
+                        )}
+                        <span className="sr-only">{sourceLabel}</span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <textarea
+            ref={textareaRef}
+            className={cn(
+              "field-sizing-content max-h-48 min-h-12 w-full resize-none border-0 bg-transparent px-1 py-2 text-sm text-foreground",
+              "placeholder:text-muted-foreground",
+              "focus-visible:outline-none",
+            )}
+            placeholder="Ask anything, @ to mention, / for actions"
+            value={text}
+            aria-label="Message"
+            disabled={readOnly}
+            onDragOver={(event) => {
+              if (!readOnly && hasThreadDrag(event.dataTransfer)) {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+              }
+            }}
+            onDrop={(event) => {
+              if (readOnly) {
+                return;
+              }
+              const ids = readThreadDragIds(event.dataTransfer);
+              if (ids.length === 0) {
+                return;
+              }
               event.preventDefault();
-              event.dataTransfer.dropEffect = "move";
+              const references = ids.map(threadReference).join(" ");
+              setText((current) =>
+                current.trim().length === 0
+                  ? references
+                  : `${current.trimEnd()} ${references}`,
+              );
+            }}
+            onChange={(event) => {
+              setText(event.target.value);
+              setCaret(
+                event.target.selectionStart ?? event.target.value.length,
+              );
+            }}
+            onSelect={(event) =>
+              setCaret(
+                event.currentTarget.selectionStart ??
+                  event.currentTarget.value.length,
+              )
             }
-          }}
-          onDrop={(event) => {
-            if (readOnly) {
-              return;
+            onClick={(event) =>
+              setCaret(
+                event.currentTarget.selectionStart ??
+                  event.currentTarget.value.length,
+              )
             }
-            const ids = readThreadDragIds(event.dataTransfer);
-            if (ids.length === 0) {
-              return;
-            }
-            event.preventDefault();
-            const references = ids.map(threadReference).join(" ");
-            setText((current) =>
-              current.trim().length === 0
-                ? references
-                : `${current.trimEnd()} ${references}`,
-            );
-          }}
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== "Enter") {
-              return;
-            }
-            if (event.ctrlKey || event.metaKey) {
-              event.preventDefault();
-              send(true);
-              return;
-            }
-            if (!event.shiftKey) {
-              event.preventDefault();
-              send(false);
-            }
-          }}
-        />
+            onKeyDown={(event) => {
+              if (extensionOpen && extensionsSupported) {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault();
+                  const count = visibleExtensions.length;
+                  if (count > 0) {
+                    const delta = event.key === "ArrowDown" ? 1 : -1;
+                    setExtensionActive(
+                      (activeExtensionIndex + delta + count) % count,
+                    );
+                  }
+                  return;
+                }
+                if (event.key === "Enter" || event.key === "Tab") {
+                  const entry = visibleExtensions[activeExtensionIndex];
+                  if (entry) {
+                    event.preventDefault();
+                    chooseExtension(entry);
+                    return;
+                  }
+                }
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setExtensionOpen(false);
+                  return;
+                }
+              }
+              if (event.key !== "Enter") {
+                return;
+              }
+              if (event.ctrlKey || event.metaKey) {
+                event.preventDefault();
+                send(true);
+                return;
+              }
+              if (!event.shiftKey) {
+                event.preventDefault();
+                send(false);
+              }
+            }}
+          />
+        </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           <div className="flex items-center gap-0.5">

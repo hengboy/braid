@@ -30,6 +30,7 @@ use braid_protocol::host::{
     ProviderHealth, ProviderHealthStatus, ProviderSummary,
 };
 use braid_protocol::http::{
+    AgentExtensionEntry, AgentExtensionKind, AgentExtensionList, AgentExtensionSource,
     AttachmentInfo, AttachmentsResponse, AuthTokenInfo, AuthTokensResponse, CheckpointsResponse,
     CommitMessageRequest, CommitMessageResponse, CreateProjectRequest, CreateRemoteHostRequest,
     DiagnosticsBundle, DiagnosticsRuntimeSummary, DiffFilePatch, DiffFileSummary, ErrorBody,
@@ -228,6 +229,10 @@ fn http_module(cfg: &Config) -> String {
     render_module(&[
         chunk::<AttachmentInfo>(cfg),
         chunk::<AttachmentsResponse>(cfg),
+        chunk::<AgentExtensionEntry>(cfg),
+        chunk::<AgentExtensionKind>(cfg),
+        chunk::<AgentExtensionList>(cfg),
+        chunk::<AgentExtensionSource>(cfg),
         chunk::<AuthTokenInfo>(cfg),
         chunk::<AuthTokensResponse>(cfg),
         chunk::<CheckpointsResponse>(cfg),

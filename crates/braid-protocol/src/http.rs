@@ -130,6 +130,51 @@ pub struct FileSearchResponse {
     pub truncated: bool,
 }
 
+wire_enum! {
+    /// Whether an agent extension is a skill or a reusable command.
+    #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+    AgentExtensionKind {
+        Skill => "skill",
+        Command => "command",
+    }
+}
+
+wire_enum! {
+    /// Whether an agent extension comes from the user's home or the project checkout.
+    #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+    AgentExtensionSource {
+        User => "user",
+        Project => "project",
+    }
+}
+
+/// One skill or command the selected agent loads from disk.
+///
+/// `invocation` is the harness-native text that names this extension in a prompt, so the workbench
+/// never has to know each agent's slash-command syntax.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct AgentExtensionEntry {
+    pub kind: AgentExtensionKind,
+    pub name: String,
+    pub description: String,
+    pub source: AgentExtensionSource,
+    pub invocation: String,
+}
+
+/// Skills and commands discoverable for one agent, in display order.
+///
+/// `supported` is false for a provider with no documented extension directories, so the client can
+/// keep the slash menu closed instead of showing an empty list.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct AgentExtensionList {
+    pub extensions: Vec<AgentExtensionEntry>,
+    pub supported: bool,
+}
+
 /// Project listing returned by `GET /api/projects`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

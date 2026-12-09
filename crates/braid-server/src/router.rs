@@ -24,6 +24,7 @@ use crate::api_attachments;
 use crate::api_auth;
 use crate::api_blobs;
 use crate::api_diagnostics;
+use crate::api_extensions;
 use crate::api_files;
 use crate::api_forge;
 use crate::api_fs;
@@ -197,6 +198,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route(
             "/projects/{project_id}/files/search",
             get(api_files::search_project),
+        )
+        .route(
+            "/projects/{project_id}/agent-extensions",
+            get(api_extensions::list),
         )
         .route("/projects/defaults", get(api_projects::project_defaults))
         .route("/projects/init", post(api_projects::init_project))

@@ -813,6 +813,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             supports_plan_mode: false,
             supports_session_resume: true,
             supports_session_fork: true,
+            supports_agent_extensions: true,
             supports_subagent_events: true,
             supports_subagent_steer: true,
             supports_subagent_cancel: true,

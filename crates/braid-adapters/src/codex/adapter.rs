@@ -529,6 +529,7 @@ impl ProviderAdapter for CodexAdapter {
             supports_plan_mode: true,
             supports_session_resume: true,
             supports_session_fork: true,
+            supports_agent_extensions: true,
             supports_subagent_events: true,
             permission_modes: vec![
                 PermissionMode::Supervised,

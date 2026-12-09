@@ -16,6 +16,7 @@ import {
 import type {
   ActionApprovalOutcome,
   Activity,
+  AgentExtensionList,
   ApprovalDecision,
   AttachmentInfo,
   AuthTokenInfo,
@@ -226,6 +227,11 @@ export type AppHttp = {
     query: string,
     limit?: number,
   ) => Promise<FileSearchResponse>;
+  /** Skills and commands the selected agent loads for one project. */
+  listAgentExtensions?: (
+    provider: string,
+    projectId: string,
+  ) => Promise<AgentExtensionList>;
 };
 
 /** Structural client contract the workbench drives. */
@@ -2814,6 +2820,19 @@ export function App({ client, manager }: AppProps) {
     return chips;
   }, [checkpointsQuery.data, diffContextQuery.data, workspace]);
 
+  // The slash menu asks for the selected agent's catalog whenever it opens;
+  // the project id follows the thread being composed, or the draft project.
+  const loadAgentExtensions = useMemo(() => {
+    const http = client.http;
+    const projectId = selectedThread?.project_id ?? selectedProjectId;
+    return (providerId: string): Promise<AgentExtensionList> => {
+      if (!projectId || !http.listAgentExtensions) {
+        return Promise.resolve({ extensions: [], supported: false });
+      }
+      return http.listAgentExtensions(providerId, projectId);
+    };
+  }, [client.http, selectedProjectId, selectedThread?.project_id]);
+
   // The directory browser refetches whenever its `http` object changes, so the
   // listing surface is memoized per host HTTP client and survives streaming
   // deltas that re-render the workbench.
@@ -3106,6 +3125,7 @@ export function App({ client, manager }: AppProps) {
         activities={activities}
         workspaceExclusive={workspaceExclusive}
         contextChips={contextChips}
+        onLoadAgentExtensions={loadAgentExtensions}
         subagents={subagents}
         subagentItemsByRun={subagentItemsByRun}
         subagentCompletions={subagentCompletions}

@@ -6,6 +6,7 @@ import {
 } from "@braid/client-runtime";
 import type {
   Activity,
+  AgentExtensionList,
   Approval,
   ApprovalDecision,
   AttachmentInfo,
@@ -77,6 +78,8 @@ export type ThreadWorkspaceProps = {
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
   contextChips?: ContextChip[];
+  /** Lists the skills and commands the selected agent loads for this project. */
+  onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
   reviewOpen: boolean;
   onToggleReview: () => void;
   /** Display name of the thread's project, shown in the workspace breadcrumb. */
@@ -289,6 +292,7 @@ export function ThreadWorkspace({
   onUploadAttachment,
   onGetAttachment,
   contextChips,
+  onLoadAgentExtensions,
   reviewOpen,
   onToggleReview,
   projectName,
@@ -603,6 +607,7 @@ export function ThreadWorkspace({
                 favoriteModels={favoriteModels}
                 onToggleFavoriteModel={onToggleFavoriteModel}
                 onRefreshProviders={onRefreshProviders}
+                onLoadAgentExtensions={onLoadAgentExtensions}
                 defaults={resolvedDefaults}
                 onDefaultsChange={onComposerDefaultsChange}
               />
@@ -1019,6 +1024,7 @@ export function ThreadWorkspace({
               favoriteModels={favoriteModels}
               onToggleFavoriteModel={onToggleFavoriteModel}
               onRefreshProviders={onRefreshProviders}
+              onLoadAgentExtensions={onLoadAgentExtensions}
               onDefaultsChange={onComposerDefaultsChange}
             />
           </div>

@@ -82,6 +82,9 @@ pub struct ProviderCapabilities {
     /// Whether a provider session can be forked.
     #[serde(default)]
     pub supports_session_fork: bool,
+    /// Whether the provider loads skills or commands this host can list.
+    #[serde(default)]
+    pub supports_agent_extensions: bool,
     /// Permission modes the provider maps to native behavior.
     ///
     /// An empty list comes from a peer that predates the field and means only `supervised` and

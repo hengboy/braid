@@ -46,6 +46,10 @@ supports_child_approval: boolean,
  */
 supports_session_fork: boolean, 
 /**
+ * Whether the provider loads skills or commands this host can list.
+ */
+supports_agent_extensions: boolean, 
+/**
  * Permission modes the provider maps to native behavior.
  *
  * An empty list comes from a peer that predates the field and means only `supervised` and

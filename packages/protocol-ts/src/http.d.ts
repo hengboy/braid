@@ -14,6 +14,32 @@ export type AttachmentInfo = { attachment_id: string, thread_id: string, name: s
 export type AttachmentsResponse = { attachments: Array<AttachmentInfo>, };
 
 /**
+ * One skill or command the selected agent loads from disk.
+ *
+ * `invocation` is the harness-native text that names this extension in a prompt, so the workbench
+ * never has to know each agent's slash-command syntax.
+ */
+export type AgentExtensionEntry = { kind: AgentExtensionKind, name: string, description: string, source: AgentExtensionSource, invocation: string, };
+
+/**
+ * Whether an agent extension is a skill or a reusable command.
+ */
+export type AgentExtensionKind = "skill" | "command" | "unknown";
+
+/**
+ * Skills and commands discoverable for one agent, in display order.
+ *
+ * `supported` is false for a provider with no documented extension directories, so the client can
+ * keep the slash menu closed instead of showing an empty list.
+ */
+export type AgentExtensionList = { extensions: Array<AgentExtensionEntry>, supported: boolean, };
+
+/**
+ * Whether an agent extension comes from the user's home or the project checkout.
+ */
+export type AgentExtensionSource = "user" | "project" | "unknown";
+
+/**
  * Public metadata about one persisted device token.
  */
 export type AuthTokenInfo = { token_id: string, device_name: string, created_at: number, last_used_at: number | null, revoked_at: number | null, };

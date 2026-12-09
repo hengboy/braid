@@ -141,6 +141,7 @@ function providerSummary(providerId: string): ProviderSummary {
       supports_reasoning_effort: true,
       supports_plan_mode: true,
       supports_session_resume: true,
+      supports_agent_extensions: false,
       supports_subagent_events: false,
       supports_subagent_steer: false,
       supports_subagent_cancel: false,
