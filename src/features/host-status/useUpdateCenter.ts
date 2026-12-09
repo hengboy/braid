@@ -6,6 +6,7 @@ import type {
 } from "@braid/protocol-ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { describeError } from "@/lib/errors";
+import { providerFallbackName } from "@/lib/providers";
 import { asRecord } from "@/lib/record";
 import type { AppUpdateInfo, DesktopEnvironment } from "@/platform";
 import { getPlatform, platformMode } from "@/platform";
@@ -175,21 +176,6 @@ function startMessage(reason: string): string {
   }
 }
 
-function fallbackName(providerId: string): string {
-  switch (providerId) {
-    case "codex":
-      return "Codex";
-    case "claude":
-      return "Claude Code";
-    case "claude_sdk":
-      return "Claude SDK";
-    case "opencode":
-      return "OpenCode";
-    default:
-      return providerId;
-  }
-}
-
 function providerRows(
   descriptor: HostDescriptor | undefined,
   checks: ProviderUpdateCheck[] | null,
@@ -208,7 +194,7 @@ function providerRows(
     const displayName =
       provider.display_name.length > 0
         ? provider.display_name
-        : fallbackName(provider.provider_id);
+        : providerFallbackName(provider.provider_id);
     rows.push({
       provider_id: provider.provider_id,
       display_name: displayName,
@@ -224,7 +210,7 @@ function providerRows(
     rows.push({
       ...check,
       display_name:
-        names.get(check.provider_id) ?? fallbackName(check.provider_id),
+        names.get(check.provider_id) ?? providerFallbackName(check.provider_id),
     });
   }
   return rows;

@@ -7,6 +7,7 @@ import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { providerFallbackName } from "@/lib/providers";
 
 /** A rejected provider update start and its display message. */
 export type ProviderStartError = {
@@ -29,21 +30,6 @@ export type ProviderSettingsPanelProps = {
   /** Re-runs the host-wide provider update check on demand. */
   onCheck?: () => Promise<unknown> | unknown;
 };
-
-function fallbackName(providerId: string): string {
-  switch (providerId) {
-    case "codex":
-      return "Codex";
-    case "claude":
-      return "Claude Code";
-    case "claude_sdk":
-      return "Claude SDK";
-    case "opencode":
-      return "OpenCode";
-    default:
-      return providerId;
-  }
-}
 
 function availabilityLabel(
   availability: ProviderUpdateCheck["availability"],
@@ -118,14 +104,15 @@ export function ProviderSettingsPanel({
         command: null,
         command_digest: null,
       },
-      name: provider.display_name || fallbackName(provider.provider_id),
+      name: provider.display_name || providerFallbackName(provider.provider_id),
     });
     byId.delete(provider.provider_id);
   }
   for (const check of byId.values()) {
     rows.push({
       check,
-      name: names.get(check.provider_id) ?? fallbackName(check.provider_id),
+      name:
+        names.get(check.provider_id) ?? providerFallbackName(check.provider_id),
     });
   }
 
