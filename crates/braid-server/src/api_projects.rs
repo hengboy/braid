@@ -11,15 +11,22 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use braid_core::fs_sandbox::{FsSandbox, FsSandboxError};
+use braid_core::fs_sandbox::{
+    CreatableTargetError, FsSandbox, FsSandboxError, validate_project_branch, validate_project_name,
+};
+use braid_git::GitError;
 use braid_protocol::domain::Project;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{
-    CreateProjectRequest, ProjectsResponse, ThreadsResponse, TurnsResponse, UpdateProjectRequest,
+    CreateProjectRequest, InitProjectRequest, ProjectDefaultsResponse, ProjectsResponse,
+    ThreadsResponse, TurnsResponse, UpdateProjectRequest,
 };
 
 use crate::router::ApiError;
 use crate::state::ServerState;
+
+/// Branch a new project starts on when the request names none.
+const DEFAULT_PROJECT_BRANCH: &str = "main";
 
 /// Row count answered by the recent-thread listing when the caller names no `limit`.
 const DEFAULT_RECENT_THREADS: i64 = 8;
@@ -108,6 +115,155 @@ pub(crate) async fn create_project(
         .create_project(name, &root_path.to_string_lossy(), branch)
         .await?;
     Ok(Json(project))
+}
+
+/// Report the directory new projects are created under, or `null` when none is derivable.
+pub(crate) async fn project_defaults(
+    State(state): State<Arc<ServerState>>,
+) -> Json<ProjectDefaultsResponse> {
+    Json(ProjectDefaultsResponse {
+        default_projects_dir: state
+            .default_projects_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned()),
+    })
+}
+
+/// Initialize a new local Git repository and register it as a project.
+///
+/// The name must be one directory segment and the branch one Git branch name, a missing parent
+/// falls back to the advertised default projects directory, and both the parent and the final
+/// target must stay inside the allowed project roots and outside the host data directory. A request
+/// that fails validation, confinement or existing-target rules touches no filesystem entry; a
+/// failure after `<parent>/<name>` was created removes exactly that subtree and persists no row.
+pub(crate) async fn init_project(
+    State(state): State<Arc<ServerState>>,
+    body: Result<Json<InitProjectRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Project>), ApiError> {
+    let Json(body) = body.map_err(|rejection| {
+        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
+    })?;
+
+    validate_project_name(&body.name).map_err(creatable_target_error)?;
+    let branch = match body.default_branch.as_deref() {
+        None => DEFAULT_PROJECT_BRANCH,
+        Some(branch) => {
+            validate_project_branch(branch).map_err(creatable_target_error)?;
+            branch
+        }
+    };
+    let parent = match body.parent_dir.as_deref() {
+        Some(parent) => PathBuf::from(parent),
+        None => state.default_projects_dir.clone().ok_or_else(|| {
+            ApiError::bad_request(
+                ErrorCode::ValidationFailed,
+                "parent_dir is required because this host has no default projects directory",
+            )
+        })?,
+    };
+
+    let sandbox = FsSandbox::new(state.allowed_project_roots.clone());
+    let target = sandbox
+        .resolve_creatable_target(&parent, &body.name, &state.data_dir)
+        .map_err(creatable_target_error)?;
+
+    let created = tokio::task::spawn_blocking({
+        let target = target.clone();
+        let branch = branch.to_owned();
+        move || {
+            std::fs::create_dir_all(&target).map_err(GitError::from)?;
+            braid_git::init_repository(&target, &branch)
+        }
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "project initialization did not complete",
+        )
+    })?;
+    if created.is_err() {
+        remove_created_target(&state, &target).await;
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "git initialization failed",
+        ));
+    }
+
+    let canonical = match std::fs::canonicalize(&target) {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            remove_created_target(&state, &target).await;
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("the new project directory could not be resolved: {error}"),
+            ));
+        }
+    };
+    let project = state
+        .storage
+        .create_project(&body.name, &canonical.to_string_lossy(), branch)
+        .await;
+    match project {
+        Ok(project) => Ok((StatusCode::CREATED, Json(project))),
+        Err(error) => {
+            remove_created_target(&state, &target).await;
+            Err(error.into())
+        }
+    }
+}
+
+/// Remove the subtree a refused init created, unless a registered project already owns that root.
+///
+/// `create_dir_all` only runs after the target was absent, so an existing row can own the directory
+/// only when a concurrent or earlier registration shares the canonical root. Deleting it would
+/// destroy registered project content, so the canonical target is compared with every stored root
+/// (by its recorded text and by its current canonical form) and the removal is skipped on a match.
+/// A target that cannot be canonicalized has nothing safely comparable to delete, so it is left in
+/// place as well.
+async fn remove_created_target(state: &ServerState, target: &std::path::Path) {
+    let Ok(canonical) = std::fs::canonicalize(target) else {
+        return;
+    };
+    let Ok(projects) = state.storage.list_projects().await else {
+        return;
+    };
+    let canonical_text = canonical.to_string_lossy();
+    let owned = projects.iter().any(|project| {
+        project.root_path == canonical_text.as_ref()
+            || std::fs::canonicalize(&project.root_path).is_ok_and(|root| root == canonical)
+    });
+    if !owned {
+        let _ = std::fs::remove_dir_all(target);
+    }
+}
+
+/// Map a creatable-target refusal onto the canonical status and code for project initialization.
+fn creatable_target_error(error: CreatableTargetError) -> ApiError {
+    match error {
+        CreatableTargetError::InvalidName(message)
+        | CreatableTargetError::InvalidBranch(message) => {
+            ApiError::bad_request(ErrorCode::ValidationFailed, message)
+        }
+        CreatableTargetError::Forbidden | CreatableTargetError::HiddenName => ApiError::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            error.to_string(),
+        ),
+        CreatableTargetError::Exists => ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidState,
+            error.to_string(),
+        ),
+        CreatableTargetError::Io(error) => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            format!("project directory could not be resolved: {error}"),
+        ),
+    }
 }
 
 /// Validate a project root against the directory-listing sandbox and the host data directory.

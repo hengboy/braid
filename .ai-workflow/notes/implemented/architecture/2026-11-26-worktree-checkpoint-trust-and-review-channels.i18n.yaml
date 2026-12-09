@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-11-26-worktree-checkpoint-trust-and-review-channels.md
-2026-11-26-worktree-checkpoint-trust-and-review-channels.md: 3c98151b3040146ec6d7affe900094f61a540281
-2026-11-26-worktree-checkpoint-trust-and-review-channels.zh.md: 9ad9aff7727a0555b148dafb7fc199d82edc7f60
+2026-11-26-worktree-checkpoint-trust-and-review-channels.md: c122456046d2d06172621302c1e90819efaf9770
+2026-11-26-worktree-checkpoint-trust-and-review-channels.zh.md: 8aa1140c6f4c6dae3020d57dd861334407425924

@@ -96,9 +96,37 @@ export type FsListEntryKind = "file" | "directory" | "unknown";
 export type FsListResponse = { current_path: string, parent_path?: string | null, roots: Array<string>, entries: Array<FsListEntry>, };
 
 /**
+ * One regular file matched by a bounded recursive file search.
+ */
+export type FileSearchEntry = { 
+/**
+ * Path relative to the searched workspace or project root, `/`-separated.
+ */
+path: string, 
+/**
+ * File name without its directories.
+ */
+name: string, };
+
+/**
+ * Bounded file search answer for one workspace or project root.
+ *
+ * `truncated` reports that a scan, depth or result bound stopped the traversal early.
+ */
+export type FileSearchResponse = { entries: Array<FileSearchEntry>, truncated: boolean, };
+
+/**
  * Liveness and compatibility summary returned by `GET /api/health`.
  */
 export type HealthResponse = { status: string, version: string, protocol_version: number, host_id: string, };
+
+/**
+ * Request body for initializing a new local Git project.
+ *
+ * `parent_dir` falls back to the host's advertised default projects directory, and
+ * `default_branch` to `main`.
+ */
+export type InitProjectRequest = { name: string, parent_dir?: string | null, default_branch?: string | null, };
 
 /**
  * One open issue of a project.
@@ -131,6 +159,14 @@ export type PairResponse = { token: string, token_id: string, device_name: strin
  * Live issue listing for one project, or its explicit unavailable state.
  */
 export type ProjectIssues = { project_id: string, issues: Array<IssueSummary>, unavailable: boolean, };
+
+/**
+ * Default projects directory advertised by `GET /api/projects/defaults`.
+ *
+ * `null` means this host could derive no directory that lies inside its allowed project roots and
+ * outside its own data directory, so a caller has to choose a parent directory itself.
+ */
+export type ProjectDefaultsResponse = { default_projects_dir?: string | null, };
 
 /**
  * Live pull request listing for one project, or its explicit unavailable state.

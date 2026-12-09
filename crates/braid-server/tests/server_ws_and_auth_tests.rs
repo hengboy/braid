@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -47,7 +48,9 @@ use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandStatus, MessageSubmitParams, ProviderUpdateCheck,
     ProviderUpdateStart, ThreadCreateParams, UpdateAvailability, UpdateJob, UpdateJobStatus,
 };
-use braid_server::{ServerConfig, ServerHandle, ServerState, build_router, serve};
+use braid_server::{
+    ServerCollaborators, ServerConfig, ServerHandle, ServerState, build_router, serve,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -3693,4 +3696,481 @@ async fn ws_snapshot_carries_subagent_summaries_and_ordered_history() {
     assert_eq!(sequences, vec![1, 2]);
 
     handle.shutdown().await;
+}
+
+struct ProjectFlowRig {
+    _dir: TempDir,
+    state: Arc<ServerState>,
+    storage: Storage,
+    home: PathBuf,
+    data_dir: PathBuf,
+}
+
+async fn project_flow_rig() -> ProjectFlowRig {
+    let dir = TempDir::new().expect("temp project-flow dir");
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(&home_dir).expect("create home");
+    let home = std::fs::canonicalize(&home_dir).expect("canonical home");
+    let data_dir = home.join(".braid");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let data_dir = std::fs::canonicalize(&data_dir).expect("canonical data dir");
+
+    let storage = Storage::open(StorageConfig {
+        data_dir: data_dir.clone(),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+    })
+    .await
+    .expect("storage opens");
+    let blobs = BlobStore::new(data_dir.join("blobs"));
+    let tokens = TokenService::with_memory_token(storage.clone(), MEMORY_TOKEN);
+    let pairing = PairingStore::new(data_dir.join("pairing_codes.json"));
+    let identity =
+        HostIdentity::load_or_create(&data_dir.join("host.json")).expect("host identity");
+    let providers: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![Arc::new(
+        MockProvider::new("codex", Default::default()),
+    )]));
+    let runtime = Runtime::spawn(
+        storage.clone(),
+        providers.clone(),
+        blobs.clone(),
+        RuntimeConfig::default(),
+    )
+    .await
+    .expect("runtime spawns");
+    let collaborators = ServerCollaborators {
+        trust_store_path: data_dir.join("trusted_actions.json"),
+        allowed_project_roots: vec![home.clone()],
+        data_dir: data_dir.clone(),
+        ..ServerCollaborators::default()
+    };
+    let state = ServerState::with_collaborators(
+        storage.clone(),
+        tokens,
+        pairing,
+        blobs,
+        runtime,
+        providers,
+        identity,
+        ServerConfig::loopback(),
+        collaborators,
+    );
+    ProjectFlowRig {
+        _dir: dir,
+        state,
+        storage,
+        home,
+        data_dir,
+    }
+}
+
+async fn api_get(
+    rig: &ProjectFlowRig,
+    path: &str,
+    credential: Option<&str>,
+) -> (StatusCode, Value) {
+    let req = match credential {
+        Some(token) => with_bearer(request("GET", path), token),
+        None => request("GET", path),
+    };
+    let response = http(build_router(rig.state.clone()), req).await;
+    let status = response.status();
+    let body = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .unwrap_or(Value::Null);
+    (status, body)
+}
+
+async fn api_post(rig: &ProjectFlowRig, path: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("post request");
+    let response = http(
+        build_router(rig.state.clone()),
+        with_bearer(req, MEMORY_TOKEN),
+    )
+    .await;
+    let status = response.status();
+    let value = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .unwrap_or(Value::Null);
+    (status, value)
+}
+
+fn entries(root: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn project_defaults_endpoint_requires_auth_and_returns_a_nullable_directory() {
+    let rig = project_flow_rig().await;
+    let (unauthenticated, _) = api_get(&rig, "/api/projects/defaults", None).await;
+    assert_eq!(unauthenticated, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = api_get(&rig, "/api/projects/defaults", Some(MEMORY_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "defaults: {body}");
+    assert!(
+        body["default_projects_dir"].is_null() || body["default_projects_dir"].is_string(),
+        "defaults must carry a nullable string: {body}"
+    );
+    let req = with_cookie(request("GET", "/api/projects/defaults"), MEMORY_TOKEN);
+    let cookie = http(build_router(rig.state.clone()), req).await;
+    assert_eq!(cookie.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn project_init_creates_directories_git_branch_and_a_registered_project() {
+    let rig = project_flow_rig().await;
+    let parent = rig.home.join("nested").join("deeper");
+    let target = parent.join("t3-ui-demo");
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({ "name": "t3-ui-demo", "parent_dir": parent.to_str().expect("utf8") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "init response: {body}");
+    assert_eq!(body["name"], json!("t3-ui-demo"));
+    assert_eq!(body["default_branch"], json!("main"));
+    assert!(body["project_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(parent.is_dir(), "missing parent segments are created");
+    assert!(target.is_dir(), "the project directory is created");
+    assert!(
+        target.join(".git").is_dir(),
+        "a real repository is initialized"
+    );
+
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&target)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", rig.home.join("global.gitconfig"))
+        .output()
+        .expect("read branch");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "main",
+        "the project starts on main"
+    );
+
+    let canonical = std::fs::canonicalize(&target).expect("canonical project root");
+    let projects = rig.storage.list_projects().await.expect("list projects");
+    assert!(
+        projects.iter().any(|project| {
+            project.root_path == canonical.to_string_lossy() && project.default_branch == "main"
+        }),
+        "the new project must be registered in SQLite"
+    );
+}
+
+#[tokio::test]
+async fn project_init_rejects_unsafe_names_without_touching_the_filesystem() {
+    let rig = project_flow_rig().await;
+    let parent = rig.home.join("names");
+    std::fs::create_dir_all(&parent).expect("create parent");
+    let overlong = "x".repeat(129);
+    for name in [
+        "",
+        " ",
+        ".",
+        "..",
+        "/",
+        "a/b",
+        "a\\b",
+        "a\u{0001}b",
+        overlong.as_str(),
+    ] {
+        let before = entries(&parent);
+        let (status, body) = api_post(
+            &rig,
+            "/api/projects/init",
+            json!({ "name": name, "parent_dir": parent.to_str().expect("utf8") }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "name {name:?}: {body}");
+        assert_eq!(body["code"], json!("validation_failed"));
+        assert_eq!(
+            entries(&parent),
+            before,
+            "name {name:?} must not mutate disk"
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_init_rejects_unsafe_branch_names_without_touching_the_filesystem() {
+    let rig = project_flow_rig().await;
+    let parent = rig.home.join("branches");
+    std::fs::create_dir_all(&parent).expect("create parent");
+    for branch in [
+        "",
+        " ",
+        "-x",
+        "a..b",
+        "~x",
+        "^x",
+        ":x",
+        "?x",
+        "*x",
+        "a b",
+        "x.lock",
+        ".main",
+        "a\\b",
+        "a@{x}",
+        "bad\nbranch",
+        "a//b",
+        "a/.b",
+        "a.lock/b",
+    ] {
+        let before = entries(&parent);
+        let (status, body) = api_post(
+            &rig,
+            "/api/projects/init",
+            json!({
+                "name": "branch-case",
+                "parent_dir": parent.to_str().expect("utf8"),
+                "default_branch": branch
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "branch {branch:?}: {body}");
+        assert_eq!(body["code"], json!("validation_failed"));
+        assert_eq!(
+            entries(&parent),
+            before,
+            "branch {branch:?} must not mutate disk"
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_init_accepts_an_internal_slash_default_branch() {
+    let rig = project_flow_rig().await;
+    let parent = rig.home.join("slash-branch");
+    let target = parent.join("nested-branch-project");
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({
+            "name": "nested-branch-project",
+            "parent_dir": parent.to_str().expect("utf8"),
+            "default_branch": "feature/x"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "init response: {body}");
+    assert_eq!(body["default_branch"], json!("feature/x"));
+    assert!(target.is_dir(), "the project directory is created");
+
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&target)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", rig.home.join("global.gitconfig"))
+        .output()
+        .expect("read branch");
+    assert!(output.status.success(), "read HEAD: {output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "feature/x",
+        "an internal slash is a legal Git branch name"
+    );
+}
+
+#[tokio::test]
+async fn project_init_without_a_parent_returns_400_when_the_host_has_no_default() {
+    let rig = project_flow_rig().await;
+    let (_, defaults) = api_get(&rig, "/api/projects/defaults", Some(MEMORY_TOKEN)).await;
+    assert!(
+        defaults["default_projects_dir"].is_null(),
+        "this fixture must exercise a null default: {defaults}"
+    );
+    let before = entries(&rig.home);
+    let (status, body) = api_post(&rig, "/api/projects/init", json!({ "name": "no-parent" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "missing parent: {body}");
+    assert_eq!(body["code"], json!("validation_failed"));
+    assert_eq!(
+        entries(&rig.home),
+        before,
+        "a missing parent must not mutate disk"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_init_refuses_outside_and_data_dir_targets_without_mutation() {
+    let rig = project_flow_rig().await;
+    let outside = rig._dir.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("create outside directory");
+    std::fs::write(outside.join("keep.txt"), "untouched").expect("outside sentinel");
+    let home_before = entries(&rig.home);
+    let outside_before = entries(&outside);
+    let data_before = entries(&rig.data_dir);
+
+    let cases = [
+        json!({ "name": "blocked", "parent_dir": outside.to_str().expect("utf8") }),
+        json!({ "name": "..outside", "parent_dir": rig.home.to_str().expect("utf8") }),
+        json!({ "name": ".braid", "parent_dir": rig.home.to_str().expect("utf8") }),
+    ];
+    for body in cases {
+        let (status, response) = api_post(&rig, "/api/projects/init", body.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "confined init: {body} => {response}"
+        );
+        assert_eq!(response["code"], json!("forbidden"));
+        assert_eq!(entries(&rig.home), home_before);
+        assert_eq!(entries(&outside), outside_before);
+        assert_eq!(entries(&rig.data_dir), data_before);
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep.txt")).expect("outside sentinel"),
+        "untouched"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_init_refuses_a_symlink_escape_without_mutation() {
+    let rig = project_flow_rig().await;
+    let outside = rig._dir.path().join("symlink-target");
+    std::fs::create_dir_all(&outside).expect("create symlink target");
+    std::fs::write(outside.join("keep.txt"), "untouched").expect("outside sentinel");
+    let link = rig.home.join("escape");
+    std::os::unix::fs::symlink(&outside, &link).expect("plant escaping symlink");
+    let before = entries(&rig.home);
+
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({ "name": "escape", "parent_dir": rig.home.to_str().expect("utf8") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "symlink escape: {body}");
+    assert_eq!(body["code"], json!("forbidden"));
+    assert_eq!(entries(&rig.home), before);
+    assert_eq!(
+        std::fs::read_link(&link).expect("symlink survives"),
+        outside
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep.txt")).expect("outside sentinel"),
+        "untouched"
+    );
+}
+
+#[tokio::test]
+async fn project_init_refuses_an_existing_target_without_changing_it() {
+    let rig = project_flow_rig().await;
+    let target = rig.home.join("existing");
+    std::fs::create_dir_all(&target).expect("create existing target");
+    std::fs::write(target.join("keep.txt"), "original").expect("existing sentinel");
+
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({ "name": "existing", "parent_dir": rig.home.to_str().expect("utf8") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "existing target: {body}");
+    assert_eq!(body["code"], json!("invalid_state"));
+    assert!(target.is_dir(), "existing target stays a directory");
+    assert_eq!(
+        std::fs::read_to_string(target.join("keep.txt")).expect("existing sentinel"),
+        "original",
+        "an existing target is never overwritten"
+    );
+}
+
+// A failed registration must never delete a directory still owned by another project row.
+#[tokio::test]
+async fn project_init_duplicate_root_never_deletes_an_owned_directory() {
+    let rig = project_flow_rig().await;
+    let target = rig.home.join("owned-project");
+    std::fs::create_dir_all(&target).expect("create owned project directory");
+    let canonical = std::fs::canonicalize(&target).expect("canonical owned root");
+    rig.storage
+        .create_project("Owner", &canonical.to_string_lossy(), "main")
+        .await
+        .expect("register the owning project");
+    std::fs::remove_dir_all(&target).expect("remove the owned directory from disk");
+    assert!(
+        !target.exists(),
+        "fixture leaves the target absent before init"
+    );
+
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({ "name": "owned-project", "parent_dir": rig.home.to_str().expect("utf8") }),
+    )
+    .await;
+    assert!(
+        status.is_client_error() || status.is_server_error(),
+        "duplicate root must fail: {status} {body}"
+    );
+    assert!(
+        target.is_dir(),
+        "cleanup must not delete a directory the existing row still owns: {body}"
+    );
+    let canonical_root = canonical.to_string_lossy().into_owned();
+    let owners = rig
+        .storage
+        .list_projects()
+        .await
+        .expect("list projects")
+        .iter()
+        .filter(|project| project.root_path == canonical_root)
+        .count();
+    assert_eq!(owners, 1, "exactly one row may own the canonical root");
+}
+
+// A bare `@` is refused by `git check-ref-format --branch`, so init must reject it up front.
+#[tokio::test]
+async fn project_init_rejects_at_sign_branch_with_validation_failed() {
+    let rig = project_flow_rig().await;
+    let parent = rig.home.join("at-branch");
+    std::fs::create_dir_all(&parent).expect("create parent");
+    let before = entries(&parent);
+    let (status, body) = api_post(
+        &rig,
+        "/api/projects/init",
+        json!({
+            "name": "valid-name",
+            "parent_dir": parent.to_str().expect("utf8"),
+            "default_branch": "@"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "@ branch: {body}");
+    assert_eq!(body["code"], json!("validation_failed"));
+    assert_eq!(
+        entries(&parent),
+        before,
+        "@ branch must not create a directory"
+    );
 }

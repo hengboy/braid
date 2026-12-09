@@ -24,13 +24,16 @@ import type {
   CreateProjectRequest,
   CreateRemoteHostRequest,
   EventEnvelope,
+  FileSearchResponse,
   FsListResponse,
   HealthResponse,
   HostDescriptor,
+  InitProjectRequest,
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
   Project,
+  ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
   ProviderSummary,
@@ -137,6 +140,10 @@ export type AppHttp = {
   health: () => Promise<HealthResponse>;
   listProjects: () => Promise<Project[]>;
   createProject: (request: CreateProjectRequest) => Promise<Project>;
+  /** Reads the host's default parent directory for new local projects. */
+  getProjectDefaults?: () => Promise<ProjectDefaultsResponse>;
+  /** Creates and registers a new local Git project. */
+  initProject?: (request: InitProjectRequest) => Promise<Project>;
   /** Reads the hidden "No Project" scratch space; absent until registered. */
   getNoProject?: () => Promise<Project | null>;
   /** Ensures the hidden "No Project" scratch space exists. */
@@ -202,6 +209,18 @@ export type AppHttp = {
   downloadDiagnostics?: () => Promise<{ blob: Blob; filename: string }>;
   /** Sandboxed directory listing under the host's allowed project roots. */
   listFs?: (path?: string) => Promise<FsListResponse>;
+  /** Bounded recursive file search inside one workspace root. */
+  searchWorkspaceFiles?: (
+    workspaceId: string,
+    query: string,
+    limit?: number,
+  ) => Promise<FileSearchResponse>;
+  /** Bounded recursive file search inside one registered project root. */
+  searchProjectFiles?: (
+    projectId: string,
+    query: string,
+    limit?: number,
+  ) => Promise<FileSearchResponse>;
 };
 
 /** Structural client contract the workbench drives. */
@@ -384,6 +403,7 @@ const ACTIVE_STATUSES = new Set<Turn["status"]>([
 const DEFAULT_SIDEBAR_PERCENT = 19;
 const DEFAULT_WORKSPACE_PERCENT = 76;
 const DEFAULT_DRAWER_PERCENT = 30;
+const DRAWER_EXPANDED_PERCENT = 60;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -660,6 +680,10 @@ export function App({ client, manager }: AppProps) {
   const historyAppliedThread = useRef<string | null>(null);
   /** Sidebar panel handle, so a double-click can restore the default width. */
   const sidebarPanelRef = usePanelRef();
+  /** Review panel handle, so the header toggle can widen and restore it. */
+  const drawerPanelRef = usePanelRef();
+  /** Whether the review panel currently occupies the widened width. */
+  const [drawerExpanded, setDrawerExpanded] = useState(false);
   const [paired, setPaired] = useState(false);
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
@@ -821,6 +845,15 @@ export function App({ client, manager }: AppProps) {
     client.store.setPreferences({
       layout: { sidebarPercent: DEFAULT_SIDEBAR_PERCENT },
     });
+  };
+
+  /** Widens or restores the review panel from its header control. */
+  const toggleDrawerWidth = () => {
+    const next = !drawerExpanded;
+    setDrawerExpanded(next);
+    drawerPanelRef.current?.resize(
+      `${next ? DRAWER_EXPANDED_PERCENT : DEFAULT_DRAWER_PERCENT}%`,
+    );
   };
 
   // A narrow viewport turns the sidebar into an overlay instead of a pane. The
@@ -1803,8 +1836,12 @@ export function App({ client, manager }: AppProps) {
     [client],
   );
 
-  const createProject = async (request: CreateProjectRequest) => {
-    const created = await client.http.createProject(request);
+  /**
+   * Adopts a project the host just registered: it joins the visible list when
+   * absent, becomes the New Thread and composer target, and the composite
+   * thread and workspace reads refresh for the row that did not exist before.
+   */
+  const adoptProject = async (created: Project) => {
     const current =
       client.store.getState().hosts[client.hostId]?.projects ?? [];
     if (!current.some((project) => project.project_id === created.project_id)) {
@@ -1812,8 +1849,6 @@ export function App({ client, manager }: AppProps) {
     }
     setExplicitProjectId(created.project_id);
     setNewThreadProjectId(created.project_id);
-    // The composite thread read now covers a project that did not exist when it
-    // last ran, so refresh it and the new project's workspace projection.
     await Promise.all([
       queryClient.invalidateQueries({
         queryKey: [...threadKeys.all(client.hostId), "composite"],
@@ -1823,6 +1858,11 @@ export function App({ client, manager }: AppProps) {
           .queryKey,
       }),
     ]);
+  };
+
+  const createProject = async (request: CreateProjectRequest) => {
+    const created = await client.http.createProject(request);
+    await adoptProject(created);
   };
 
   /**
@@ -1851,36 +1891,13 @@ export function App({ client, manager }: AppProps) {
   };
 
   /**
-   * Opens project registration. A local desktop host uses its native directory
-   * picker; every other host opens the dialog, which offers the host directory
-   * browser when that capability exists.
+   * Opens the unified Add Project modal on its Sources view. The native
+   * directory picker belongs to the modal's Local folder source, so every
+   * entry point - sidebar, filter, composer, home and command palette - takes
+   * the same keyboard-first path.
    */
-  const openNewProject = async () => {
-    const localDesktop =
-      platformMode === "tauri" && descriptor?.kind === "local_embedded";
-    if (!localDesktop) {
-      setNewProjectOpen(true);
-      return;
-    }
-    try {
-      const platform = await getPlatform();
-      const picked = await platform.pickDirectory();
-      if (!picked) {
-        return;
-      }
-      const name =
-        picked
-          .replace(/[\\/]+$/, "")
-          .split(/[\\/]/)
-          .filter(Boolean)
-          .pop() ?? "";
-      if (!name) {
-        return;
-      }
-      await createProject({ name, root_path: picked } as CreateProjectRequest);
-    } catch (error) {
-      setCommandError(describeError(error));
-    }
+  const openNewProject = () => {
+    setNewProjectOpen(true);
   };
 
   /** Registers a directory chosen in the dialog and selects the new project. */
@@ -1888,15 +1905,31 @@ export function App({ client, manager }: AppProps) {
     name: string;
     root_path: string;
   }) => {
-    try {
-      await createProject(request as CreateProjectRequest);
-    } catch (error) {
-      // The dialog closes so the rejection is visible in the workbench banner
-      // instead of being trapped behind a modal backdrop.
-      setNewProjectOpen(false);
-      setCommandError(describeError(error));
-      throw error;
+    // A rejection propagates to the dialog, which keeps itself open and shows
+    // the host's message inline; no store state changes before success.
+    await createProject(request as CreateProjectRequest);
+  };
+
+  /** Loads the host's new-project defaults for the dialog probe. */
+  const loadProjectDefaults = async (): Promise<{
+    default_projects_dir: string | null;
+  }> => {
+    const load = client.http.getProjectDefaults;
+    if (!load) {
+      throw new Error("New project creation is not supported on this host.");
     }
+    const defaults = await load.call(client.http);
+    return { default_projects_dir: defaults.default_projects_dir ?? null };
+  };
+
+  /** Initializes a new local Git project and adopts the returned project. */
+  const initProjectFromDialog = async (request: InitProjectRequest) => {
+    const init = client.http.initProject;
+    if (!init) {
+      throw new Error("New project creation is not supported on this host.");
+    }
+    const created = await init.call(client.http, request);
+    await adoptProject(created);
   };
 
   const toggleAutoWorktree = async (
@@ -2689,6 +2722,11 @@ export function App({ client, manager }: AppProps) {
 
   const desktopHosts = platformMode === "tauri" && manager ? manager : null;
 
+  // The native folder picker is reachable only from the local desktop host;
+  // browser and remote hosts register through the modal's path or browser.
+  const localDesktopHost =
+    platformMode === "tauri" && descriptor?.kind === "local_embedded";
+
   const updateCenter = useUpdateCenter(client, descriptor);
 
   const sidebarBody = (
@@ -3043,6 +3081,8 @@ export function App({ client, manager }: AppProps) {
   const listFs = client.http.listFs;
   const projectFileRead = client.http.getProjectFile;
   const workspaceFileRead = client.http.getWorkspaceFile;
+  const workspaceSearch = client.http.searchWorkspaceFiles;
+  const projectSearch = client.http.searchProjectFiles;
   const drawerWorkspaceId =
     workspace?.workspace_id && workspace.worktree_path
       ? workspace.workspace_id
@@ -3071,6 +3111,12 @@ export function App({ client, manager }: AppProps) {
         }
         return Promise.reject(new Error("file read is unavailable"));
       },
+      search:
+        drawerWorkspaceId && workspaceSearch
+          ? (query: string) => workspaceSearch(drawerWorkspaceId, query)
+          : projectSearch && drawerProjectId
+            ? (query: string) => projectSearch(drawerProjectId, query)
+            : undefined,
     };
   }, [
     drawerFilesRoot,
@@ -3079,7 +3125,9 @@ export function App({ client, manager }: AppProps) {
     drawerWorkspaceId,
     listFs,
     projectFileRead,
+    projectSearch,
     workspaceFileRead,
+    workspaceSearch,
   ]);
 
   const drawerBody = drawerTargetVisible ? (
@@ -3099,6 +3147,8 @@ export function App({ client, manager }: AppProps) {
       onGenerateCommitMessage={generateCommitMessage}
       onTabChange={changeDrawerTab}
       onClose={toggleDrawer}
+      expanded={drawerExpanded}
+      onToggleExpand={toggleDrawerWidth}
       onCommand={runCommand}
       files={drawerFiles}
     />
@@ -3291,8 +3341,9 @@ export function App({ client, manager }: AppProps) {
               <Separator className="w-px bg-border" />
               <Panel
                 id="review"
+                panelRef={drawerPanelRef}
                 minSize="15%"
-                maxSize="60%"
+                maxSize={`${DRAWER_EXPANDED_PERCENT}%`}
                 defaultSize={`${DEFAULT_DRAWER_PERCENT}%`}
               >
                 {drawerBody}
@@ -3437,6 +3488,13 @@ export function App({ client, manager }: AppProps) {
         open={newProjectOpen}
         onOpenChange={setNewProjectOpen}
         onCreate={createProjectFromDialog}
+        onLoadDefaults={loadProjectDefaults}
+        onInitProject={initProjectFromDialog}
+        pickDirectory={
+          localDesktopHost
+            ? async () => (await getPlatform()).pickDirectory()
+            : undefined
+        }
         capabilities={descriptor?.capabilities}
         remoteFs={remoteFs}
       />

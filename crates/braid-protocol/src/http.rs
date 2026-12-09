@@ -78,6 +78,58 @@ pub struct CreateProjectRequest {
     pub default_branch: String,
 }
 
+/// Default projects directory advertised by `GET /api/projects/defaults`.
+///
+/// `null` means this host could derive no directory that lies inside its allowed project roots and
+/// outside its own data directory, so a caller has to choose a parent directory itself.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProjectDefaultsResponse {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub default_projects_dir: Option<String>,
+}
+
+/// Request body for initializing a new local Git project.
+///
+/// `parent_dir` falls back to the host's advertised default projects directory, and
+/// `default_branch` to `main`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct InitProjectRequest {
+    pub name: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_dir: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub default_branch: Option<String>,
+}
+
+/// One regular file matched by a bounded recursive file search.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct FileSearchEntry {
+    /// Path relative to the searched workspace or project root, `/`-separated.
+    pub path: String,
+    /// File name without its directories.
+    pub name: String,
+}
+
+/// Bounded file search answer for one workspace or project root.
+///
+/// `truncated` reports that a scan, depth or result bound stopped the traversal early.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct FileSearchResponse {
+    pub entries: Vec<FileSearchEntry>,
+    pub truncated: bool,
+}
+
 /// Project listing returned by `GET /api/projects`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

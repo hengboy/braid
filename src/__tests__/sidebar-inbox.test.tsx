@@ -229,6 +229,12 @@ function createFakeClient() {
           root_path: request.root_path,
         }),
       ),
+      getProjectDefaults: vi.fn(async () => ({
+        default_projects_dir: "/Users/dev/BraidProjects",
+      })),
+      initProject: vi.fn(async (request: { name: string }) =>
+        project("proj-created", request.name),
+      ),
       getNoProject: vi.fn(async () => null as Project | null),
       ensureNoProject: vi.fn(async () => noProjectProject()),
       listThreads: vi.fn(async (projectId: string) => {
@@ -358,6 +364,42 @@ function card(id: string): HTMLElement {
 async function openFilter(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "Project filter" }));
   return screen.findByRole("dialog", { name: "Project filter" });
+}
+
+/** Unified Add Project modal boundary shared by the sidebar entry tests. */
+async function expectSourcesModal(dialog: HTMLElement): Promise<void> {
+  expect(
+    within(dialog).getByRole("combobox", { name: "Search sources" }),
+  ).toHaveAttribute("placeholder", "Search...");
+  const sources = within(dialog).getByRole("listbox", { name: "Sources" });
+  expect(
+    within(sources).getByRole("option", { name: "New project" }),
+  ).toBeInTheDocument();
+  expect(
+    within(sources).getByRole("option", { name: "Local folder" }),
+  ).toBeInTheDocument();
+  for (const label of [
+    "↑ ↓ Navigate",
+    "Enter Select",
+    "Backspace Back",
+    "Esc Close",
+  ]) {
+    expect(dialog, label).toHaveTextContent(label);
+  }
+}
+
+async function openLocalFolderView(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement,
+): Promise<void> {
+  await user.click(
+    within(dialog).getByRole("option", { name: "Local folder" }),
+  );
+  expect(
+    await within(dialog).findByRole("heading", {
+      name: "Add existing project",
+    }),
+  ).toBeInTheDocument();
 }
 
 function visibleThreadTitles(root: HTMLElement): string[] {
@@ -983,10 +1025,11 @@ describe("project-grouped sidebar search and filter", () => {
     await user.click(
       within(filter).getByRole("button", { name: "Add project" }),
     );
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("New project")).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    await expectSourcesModal(dialog);
+    await openLocalFolderView(user, dialog);
     await user.type(
-      within(dialog).getByLabelText(/directory path/i),
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
       "/work/gamma",
     );
     await user.click(
@@ -997,6 +1040,9 @@ describe("project-grouped sidebar search and filter", () => {
       expect(client.http.createProject).toHaveBeenCalledWith(
         expect.objectContaining({ name: "gamma", root_path: "/work/gamma" }),
       ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
     );
     filter = await openFilter(user);
     expect(
@@ -2356,7 +2402,8 @@ describe("sidebar project navigation polish", () => {
     }
 
     await user.click(add);
-    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    await expectSourcesModal(dialog);
   });
 
   it("dispatches thread_create from each hover-revealed row action without toggling its group", async () => {
@@ -2425,5 +2472,100 @@ describe("pointer cursor styling", () => {
     const menu = MENU_SOURCE;
     expect(menu).toContain("cursor-pointer");
     expect(menu).toContain("disabled:cursor-not-allowed");
+  });
+});
+
+describe("Step 4 sidebar Add Project entries", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    platformHarness.mode = "web";
+  });
+
+  function clientWithProjects(): FakeClient {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    return client;
+  }
+
+  it("project filter footer Add project opens the Sources modal with filter and Escape", async () => {
+    const user = userEvent.setup();
+    const client = clientWithProjects();
+    renderApp(client);
+    await sidebar();
+    const filter = await openFilter(user);
+    await user.click(
+      within(filter).getByRole("button", { name: "Add project" }),
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    await expectSourcesModal(dialog);
+    const search = within(dialog).getByRole("combobox", {
+      name: "Search sources",
+    });
+    await user.type(search, "New");
+    expect(
+      within(dialog).getByRole("option", { name: "New project" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("option", { name: "Local folder" }),
+    ).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
+  });
+
+  it("PROJECTS header Add project and filter footer open the same modal", async () => {
+    const user = userEvent.setup();
+    const client = clientWithProjects();
+    renderApp(client);
+    const root = await sidebar();
+
+    await user.click(within(root).getByRole("button", { name: "Add project" }));
+    const first = await screen.findByRole("dialog", { name: "Add project" });
+    await expectSourcesModal(first);
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add project" })).toBeNull(),
+    );
+
+    const filter = await openFilter(user);
+    await user.click(
+      within(filter).getByRole("button", { name: "Add project" }),
+    );
+    const second = await screen.findByRole("dialog", { name: "Add project" });
+    await expectSourcesModal(second);
+  });
+
+  it("browser Local folder keeps the registration error in the modal without adding a project", async () => {
+    const user = userEvent.setup();
+    const client = clientWithProjects();
+    const message = "403 root outside allowed roots";
+    client.http.createProject.mockRejectedValueOnce(new Error(message));
+    renderApp(client);
+    const root = await sidebar();
+
+    await user.click(within(root).getByRole("button", { name: "Add project" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    await openLocalFolderView(user, dialog);
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Directory path" }),
+      "/outside",
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "Create project" }),
+    );
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(message);
+    await waitFor(() =>
+      expect(client.store.getState().hosts[client.hostId]?.projects).toEqual([
+        expect.objectContaining({ project_id: "proj-a", name: "Alpha" }),
+        expect.objectContaining({ project_id: "proj-b", name: "Beta" }),
+      ]),
+    );
   });
 });

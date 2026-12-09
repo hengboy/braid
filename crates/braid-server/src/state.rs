@@ -56,6 +56,8 @@ pub struct ServerCollaborators {
     pub host_registry: Option<Arc<HostRegistry>>,
     /// Roots the sandboxed directory listing may read.
     pub allowed_project_roots: Vec<PathBuf>,
+    /// Directory newly initialized local projects are created under, when one is resolvable.
+    pub default_projects_dir: Option<PathBuf>,
     /// Directory holding the database, blobs, logs and optional configuration.
     pub data_dir: PathBuf,
     /// Whether an enabled and installed SDK bridge provider is registered.
@@ -83,6 +85,7 @@ impl Default for ServerCollaborators {
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
             host_registry: None,
             allowed_project_roots: Vec::new(),
+            default_projects_dir: None,
             data_dir: default_data_dir(),
             supports_sdk_bridge: false,
             started_at_ms: braid_core::now_ms(),
@@ -125,6 +128,8 @@ pub struct ServerState {
     pub host_registry: Option<Arc<HostRegistry>>,
     /// Roots the sandboxed directory listing may read.
     pub allowed_project_roots: Vec<PathBuf>,
+    /// Directory newly initialized local projects are created under, when one is resolvable.
+    pub default_projects_dir: Option<PathBuf>,
     /// Directory holding the database, blobs, logs and optional configuration.
     pub data_dir: PathBuf,
     /// Whether an enabled and installed SDK bridge provider is registered.
@@ -202,6 +207,7 @@ impl ServerState {
             max_attachment_bytes: collaborators.max_attachment_bytes,
             host_registry: collaborators.host_registry,
             allowed_project_roots: collaborators.allowed_project_roots,
+            default_projects_dir: collaborators.default_projects_dir,
             data_dir: collaborators.data_dir,
             supports_sdk_bridge: collaborators.supports_sdk_bridge,
             started_at_ms: collaborators.started_at_ms,

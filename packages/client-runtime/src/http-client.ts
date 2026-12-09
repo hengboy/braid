@@ -10,13 +10,16 @@ import type {
   CreateRemoteHostRequest,
   ErrorBody,
   ErrorCode,
+  FileSearchResponse,
   FsListResponse,
   HealthResponse,
+  InitProjectRequest,
   LogoutResponse,
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
   Project,
+  ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
   PtyCreateRequest,
@@ -227,6 +230,27 @@ export class HttpClient {
 
   createProject(request: CreateProjectRequest): Promise<Project> {
     return this.send<Project>("POST", "/api/projects", request);
+  }
+
+  /** The host's default directory for newly created projects, when derivable. */
+  getProjectDefaults(): Promise<ProjectDefaultsResponse> {
+    return this.send<ProjectDefaultsResponse>("GET", "/api/projects/defaults");
+  }
+
+  /**
+   * Creates, initializes and registers one local Git project. Only supplied
+   * fields are serialized, so the host applies its own parent and branch
+   * defaults for an omitted `parent_dir` or `default_branch`.
+   */
+  initProject(request: InitProjectRequest): Promise<Project> {
+    const body: InitProjectRequest = { name: request.name };
+    if (request.parent_dir !== undefined) {
+      body.parent_dir = request.parent_dir;
+    }
+    if (request.default_branch !== undefined) {
+      body.default_branch = request.default_branch;
+    }
+    return this.send<Project>("POST", "/api/projects/init", body);
   }
 
   /**
@@ -530,6 +554,34 @@ export class HttpClient {
   getProjectFile(projectId: string, path: string): Promise<Blob> {
     return this.download(
       `/api/projects/${encodeURIComponent(projectId)}/file${queryString({ path })}`,
+    );
+  }
+
+  /** Bounded recursive search of one workspace's regular files. */
+  searchWorkspaceFiles(
+    workspaceId: string,
+    query: string,
+    limit?: number,
+  ): Promise<FileSearchResponse> {
+    return this.send<FileSearchResponse>(
+      "GET",
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/files/search${queryString(
+        { q: query, limit },
+      )}`,
+    );
+  }
+
+  /** Bounded recursive search of one registered project's regular files. */
+  searchProjectFiles(
+    projectId: string,
+    query: string,
+    limit?: number,
+  ): Promise<FileSearchResponse> {
+    return this.send<FileSearchResponse>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/files/search${queryString(
+        { q: query, limit },
+      )}`,
     );
   }
 

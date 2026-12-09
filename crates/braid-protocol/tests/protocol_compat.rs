@@ -12,7 +12,8 @@ use braid_protocol::host::{
     HostCapabilities, HostDescriptor, HostKind, ProviderCapabilities, ProviderHealthStatus,
 };
 use braid_protocol::http::{
-    ErrorBody, IssueSummary, ProjectIssues, ProjectPullRequests, PullRequestSummary,
+    ErrorBody, FileSearchEntry, FileSearchResponse, InitProjectRequest, IssueSummary,
+    ProjectDefaultsResponse, ProjectIssues, ProjectPullRequests, PullRequestSummary,
     ThreadSearchResponse, ThreadSearchResult, UsageGroup, UsageSummary,
 };
 use braid_protocol::rpc::{
@@ -3129,4 +3130,83 @@ fn thread_fork_link_is_an_optional_thread_field() {
             .is_some_and(serde_json::Value::is_null),
         "a thread with no fork source must serialize a null link: {value}"
     );
+}
+
+#[test]
+fn project_flow_dtos_round_trip_and_tolerate_missing_or_unknown_fields() {
+    let empty_defaults: ProjectDefaultsResponse =
+        serde_json::from_value(json!({})).expect("an empty defaults payload must decode");
+    assert!(empty_defaults.default_projects_dir.is_none());
+
+    let defaults: ProjectDefaultsResponse = serde_json::from_value(json!({
+        "default_projects_dir": "/tmp/BraidProjects",
+        "future_field": true
+    }))
+    .expect("a defaults payload with an unknown field must decode");
+    assert_eq!(
+        defaults.default_projects_dir.as_deref(),
+        Some("/tmp/BraidProjects")
+    );
+    let value = serde_json::to_value(&defaults).expect("defaults must serialize");
+    assert_eq!(value["default_projects_dir"], json!("/tmp/BraidProjects"));
+    assert!(value.get("future_field").is_none());
+
+    let empty_init: InitProjectRequest =
+        serde_json::from_value(json!({})).expect("an empty init request must decode");
+    assert!(empty_init.name.is_empty());
+    assert!(empty_init.parent_dir.is_none());
+    assert!(empty_init.default_branch.is_none());
+
+    let init: InitProjectRequest = serde_json::from_value(json!({
+        "name": "t3-ui-demo",
+        "parent_dir": "/tmp/projects",
+        "default_branch": "develop",
+        "future_field": 1
+    }))
+    .expect("an init request with an unknown field must decode");
+    assert_eq!(init.name, "t3-ui-demo");
+    assert_eq!(init.parent_dir.as_deref(), Some("/tmp/projects"));
+    assert_eq!(init.default_branch.as_deref(), Some("develop"));
+    let value = serde_json::to_value(&init).expect("init request must serialize");
+    assert_eq!(value["name"], json!("t3-ui-demo"));
+    assert_eq!(value["parent_dir"], json!("/tmp/projects"));
+    assert_eq!(value["default_branch"], json!("develop"));
+    assert!(value.get("future_field").is_none());
+
+    let empty_entry: FileSearchEntry =
+        serde_json::from_value(json!({})).expect("an empty search entry must decode");
+    assert!(empty_entry.path.is_empty());
+    assert!(empty_entry.name.is_empty());
+
+    let entry: FileSearchEntry = serde_json::from_value(json!({
+        "path": "docs/readme.md",
+        "name": "readme.md",
+        "future_field": true
+    }))
+    .expect("a search entry with an unknown field must decode");
+    assert_eq!(entry.path, "docs/readme.md");
+    assert_eq!(entry.name, "readme.md");
+    let value = serde_json::to_value(&entry).expect("search entry must serialize");
+    assert_eq!(value["path"], json!("docs/readme.md"));
+    assert_eq!(value["name"], json!("readme.md"));
+    assert!(value.get("future_field").is_none());
+
+    let empty_response: FileSearchResponse =
+        serde_json::from_value(json!({})).expect("an empty search response must decode");
+    assert!(empty_response.entries.is_empty());
+    assert!(!empty_response.truncated);
+
+    let response: FileSearchResponse = serde_json::from_value(json!({
+        "entries": [{ "path": "README.md", "name": "README.md" }],
+        "truncated": true,
+        "future_field": 1
+    }))
+    .expect("a search response with an unknown field must decode");
+    assert_eq!(response.entries.len(), 1);
+    assert_eq!(response.entries[0].path, "README.md");
+    assert!(response.truncated);
+    let value = serde_json::to_value(&response).expect("search response must serialize");
+    assert_eq!(value["entries"][0]["name"], json!("README.md"));
+    assert_eq!(value["truncated"], json!(true));
+    assert!(value.get("future_field").is_none());
 }

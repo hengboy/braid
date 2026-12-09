@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use braid_core::config::{AcpAgentConfig, HostConfig};
-use braid_core::fs_sandbox::{FsSandbox, FsSandboxError};
+use braid_core::fs_sandbox::{FsSandbox, FsSandboxError, validate_project_branch};
 use braid_protocol::http::{FsListEntryKind, FsListResponse};
 
 /// Quote a path for TOML, escaping backslashes so Windows paths stay literal.
@@ -319,6 +319,24 @@ fn sandbox_reports_not_found_for_missing_children_and_vanished_roots() {
     ));
     std::fs::remove_dir_all(&root).expect("delete configured root at runtime");
     assert!(matches!(sandbox.list(None), Err(FsSandboxError::NotFound)));
+}
+
+// `git check-ref-format --branch` refuses a bare `@` and component-level defects such as an empty
+// component, a component starting with `.` or one ending with `.lock`; legal nested branches pass.
+#[test]
+fn project_branch_validator_refuses_invalid_components_and_keeps_nested_branches() {
+    for branch in ["@", "a//b", "a/.b", "a.lock/b"] {
+        assert!(
+            validate_project_branch(branch).is_err(),
+            "{branch} must be refused as a default branch"
+        );
+    }
+    for branch in ["main", "feature/x", "a.b/c", "release-1.2"] {
+        assert!(
+            validate_project_branch(branch).is_ok(),
+            "{branch} is a usable Git branch and must be accepted"
+        );
+    }
 }
 
 // Remote host registry and additive schema migration behavior appended below. Existing tests stay intact.
