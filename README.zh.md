@@ -586,7 +586,8 @@ Lint 抑制、忽略/跳过测试与 `biome.json` 排除项实行带过期日的
 `--diff-base <ref>`）的变更集，其中包含未跟踪文件，而全仓库运行完全不传集合。`rust-toolchain.toml`
 固定 Rust 1.94 并带 `clippy` 与 `rustfmt`，使本地与 CI 的结论一致。钩子需要显式安装：`pre-commit`
 运行快速档，`commit-msg` 拒绝非中文提交标题，快速档的 `commit-message` 检查校验 CI 的推送或拉取请求范围；
-推送不再运行本地完整门禁，CI 仍是权威。快速档的 `notes-pairing` 检查拒绝不完整的笔记三件套或过期的双语配对哈希。门禁之前，`ci.yml` 会删除 runner 镜像中未使用的预装 SDK 并打印 `df -h /`，
+推送不再运行本地完整门禁，CI 仍是权威。快速档的 `notes-pairing` 检查拒绝不完整的笔记三件套或过期的双语配对哈希，快速档的 `escape-dismissal`
+规则拒绝自行处理 Escape 的全局 keydown 监听。门禁之前，`ci.yml` 会删除 runner 镜像中未使用的预装 SDK 并打印 `df -h /`，
 让 Rust 套件在 `ubuntu-latest` 上保留磁盘余量。
 `checks/test-manifest.json` 固定 Rust、桌面、根 Vitest 与客户端运行时的最少测试数，以及 ignored 与
 pending 上限，因此新增套件必须在同一次改动中抬高下限。独立的
@@ -616,6 +617,15 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 
 **传输层不持有状态。** `braid-server` 可以翻译与校验，但不可以持久化。同一条边界也把业务逻辑挡在
 四组桌面 IPC 命令之外。
+
+**Escape 关闭只有一个归属。** 非模态界面通过 `src/components/ui/escape-layer.ts` 的 `useEscapeDismiss`
+注册；绝不再添加自行处理 `Escape` 的 `document` 或 `window` keydown 监听。共享层只关闭最后注册的表面，
+并让位于已消费该按键的模态框或菜单，因此新增界面永远不需要改动其他界面的优先级。快速档
+`escape-dismissal` 规则会让裸监听失败。
+
+**客户端方法脱离接收者后仍可调用。** `HttpClient`、`RpcClient` 与 `PtyClient` 在构造时把原型方法绑定到
+实例，因此组件可以把 `client.http.listProjects` 存入局部变量或作为回调传给 effect。绝不在调用点重新添加
+`.bind(...)` 或 `.call(...)`；客户端运行时回归测试会枚举三个客户端的每个原型方法。
 
 ## 扩展指引
 

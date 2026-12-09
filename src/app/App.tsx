@@ -69,6 +69,7 @@ import {
 import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
+import { useEscapeDismiss } from "../components/ui/escape-layer";
 import { Input } from "../components/ui/input";
 import { buildPaletteItems, CommandPalette } from "../features/command-palette";
 import { HostHeader } from "../features/host-status/HostHeader";
@@ -2559,46 +2560,15 @@ export function App({ client, manager }: AppProps) {
     client.store.setPreferences({ composerDefaults: defaults });
   };
 
-  // Escape dismisses the transient host popover, the narrow sidebar overlay and
-  // the narrow review overlay, outermost surface first. The desktop drawer keeps
-  // its top-bar toggle and is not affected. A modal sheet or dialog owns its own
-  // dismissal, so this handler stays quiet while one is open.
-  useEffect(() => {
-    const reviewOverlayOpen = narrow && drawerOpen;
-    const modalOpen = approvalsOpen || settingsOpen || hostDialog !== null;
-    if (
-      modalOpen ||
-      (!hostsOpen && !(narrow && sidebarOpen) && !reviewOverlayOpen)
-    ) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") {
-        return;
-      }
-      if (narrow && sidebarOpen) {
-        setSidebarOpen(false);
-      } else if (reviewOverlayOpen) {
-        client.store.setPreferences({
-          drawer: { open: false, tab: drawerTab },
-        });
-      } else if (hostsOpen) {
-        setHostsOpen(false);
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [
-    hostsOpen,
-    narrow,
-    sidebarOpen,
-    drawerOpen,
-    drawerTab,
-    approvalsOpen,
-    settingsOpen,
-    hostDialog,
-    client,
-  ]);
+  // Escape dismisses the transient host popover, the narrow review overlay and
+  // the narrow sidebar overlay, topmost first. The desktop drawer keeps its
+  // top-bar toggle and is not affected. A modal sheet or dialog handles the
+  // same key first and consumes it, so these layers stay quiet behind one.
+  useEscapeDismiss(hostsOpen, () => setHostsOpen(false));
+  useEscapeDismiss(narrow && drawerOpen, () =>
+    client.store.setPreferences({ drawer: { open: false, tab: drawerTab } }),
+  );
+  useEscapeDismiss(narrow && sidebarOpen, () => setSidebarOpen(false));
 
   const pair = async (pairingCode: string) => {
     const response = await client.http.pair({

@@ -64,8 +64,8 @@ fails the check and prints the blind-spot diagnostics alongside any findings.
 
 - `fast` — formatting, lint, types, registry/suite/unit-test self-checks,
   documentation surface check, commit-subject language, note-pair consistency,
-  native IPC contract rule, suppression budget governance and static test
-  inventory checks. It stays cheap enough for a pre-commit hook and the inner
+  native IPC contract rule, Escape-dismissal ownership, suppression budget
+  governance and static test inventory checks. It stays cheap enough for a pre-commit hook and the inner
   loop.
 - `full` — fast tier plus Rust and frontend tests, Clippy, the production
   build, protocol drift, strict architecture boundaries and live test inventory
@@ -353,6 +353,28 @@ Its fixture is `checks/fixtures/notes-pairing/cases.json` and the recorded
 escaped defect is
 `checks/incidents/2026-12-09-stale-note-pair-hashes/case.json`.
 
+## Escape dismissal rule
+
+`escape-dismissal` (`checks/rules/escape-dismissal.js`) keeps Escape dismissal
+in one owner. A non-modal surface registers with `useEscapeDismiss` from
+`src/components/ui/escape-layer.ts`; the shared layer dismisses only the
+topmost registered surface and yields to a modal or menu that handled the same
+key and called `preventDefault`. A surface that instead installs its own global
+`keydown` listener and handles `Escape` inside it makes precedence depend on
+listener registration order, so adding a surface can silently make one Escape
+dismiss two of them.
+
+The rule scans product TypeScript under `src` (test files and the shared module
+excluded) for `addEventListener("keydown", ...)` and resolves the handler body;
+a handler that mentions `Escape` reports `raw-escape-listener` with the path,
+line and the fix. A handler body the scanner cannot resolve is a blind spot, and
+`max_blind_spots: 0` fails closed. It runs whole-repository, so a listener
+cannot hide behind a narrow diff.
+
+Its fixture is `checks/fixtures/escape-dismissal/cases.json` and the recorded
+escaped defect is
+`checks/incidents/2026-12-09-raw-escape-listener/case.json`.
+
 ## Suppression governance rule
 
 `suppressions` (`checks/rules/suppressions.js`) audits lint suppressions,
@@ -448,7 +470,7 @@ checks/
   fixtures/<check-id>/cases.json   per-check good and bad cases (self-test suite)
   incidents/<date>-<slug>/case.json  escaped defects the checks must catch
   incidents/README.md        incident format and recording policy
-  rules/<name>.js            rule modules (tauri-command-registry, suppressions)
+  rules/<name>.js            rule modules (tauri-command-registry, escape-dismissal, suppressions)
 scripts/
   verify.js                  the runner
   check-registry.js          registry, required-manifest, hook and workflow validator
@@ -465,10 +487,11 @@ scripts/
 
 Fixtures and incidents are consumed by the self-test suite. Every active rule
 needs a case that must find a violation and a case that must stay clean. The
-fast tier registers `check-registry`, `check-suite`, `check-unit-tests`,
-`check-docs`, `tauri-command-registry`, `suppressions` and
-`test-inventory-fast`, so `pnpm verify:fast` validates the check library itself
-and the documents that describe it.
+fast tier runs the check library itself (`check-registry`, `check-suite`,
+`check-unit-tests`, `check-docs`, `tauri-command-registry`, `escape-dismissal`,
+`suppressions` and `test-inventory-fast`), so `pnpm verify:fast` validates the
+check library and the documents that describe it; `pnpm verify --list` prints
+the authoritative fast and full sets.
 
 ## Adding a check
 

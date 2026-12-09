@@ -1116,12 +1116,20 @@ export function Composer({
           send(false);
         }}
         onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            setMenu(null);
-            setModelOpen(false);
-            setHoveredModel(null);
-            setContextOpen(false);
-            setPermissionsOpen(false);
+          if (event.key !== "Escape") {
+            return;
+          }
+          const menuWasOpen =
+            menu !== null || modelOpen || contextOpen || permissionsOpen;
+          setMenu(null);
+          setModelOpen(false);
+          setHoveredModel(null);
+          setContextOpen(false);
+          setPermissionsOpen(false);
+          // Consume the key only when a menu actually closed, so an Escape
+          // with nothing open still reaches the surface behind the composer.
+          if (menuWasOpen) {
+            event.preventDefault();
           }
         }}
       >

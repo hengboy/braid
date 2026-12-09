@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../../lib/utils";
+import { useEscapeDismiss } from "./escape-layer";
 
 export type ContextMenuProps = {
   open: boolean;
@@ -40,19 +41,11 @@ export function ContextMenu({
       }
       onClose();
     };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-      }
-    };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
+    return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [open, onClose]);
+
+  useEscapeDismiss(open, onClose);
 
   if (!open) {
     return null;

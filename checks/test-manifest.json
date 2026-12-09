@@ -8,7 +8,7 @@
     "max_ignored": 0
   },
   "vitest_root": {
-    "min_total": 489,
+    "min_total": 492,
     "max_pending": 0
   },
   "vitest_client_runtime": {
@@ -24,7 +24,8 @@
     "notes.test.js",
     "suite.test.js",
     "suppressions.test.js",
-    "inventory.test.js"
+    "inventory.test.js",
+    "escape.test.js"
   ],
   "fixtures": {
     "arch-boundaries": {
@@ -44,7 +45,10 @@
     },
     "notes-pairing": {
       "min_cases": 3
+    },
+    "escape-dismissal": {
+      "min_cases": 3
     }
   },
-  "min_incidents": 3
+  "min_incidents": 4
 }

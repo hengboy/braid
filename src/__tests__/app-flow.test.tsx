@@ -8338,7 +8338,9 @@ describe("session detail work log and tool evidence", () => {
     fireEvent.click(thumbnail);
     expect(fileLightbox()).not.toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(fileLightbox(), "Escape dismisses the lightbox").toBeNull();
+    await waitFor(() =>
+      expect(fileLightbox(), "Escape dismisses the lightbox").toBeNull(),
+    );
   });
 
   it("AC-009 UTF-8 text file is fetched on demand and rendered as selectable monospace", async () => {
@@ -9148,7 +9150,7 @@ describe("session detail live state and assistant output", () => {
     fireEvent.click(image);
     expect(findLightbox()).not.toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(findLightbox()).toBeNull();
+    await waitFor(() => expect(findLightbox()).toBeNull());
   });
 
   it("AC-017 long user message starts collapsed with a gradient and keeps attachments", async () => {

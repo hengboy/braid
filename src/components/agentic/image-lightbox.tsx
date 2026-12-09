@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "../ui/button";
+import { useEscapeDismiss } from "../ui/escape-layer";
 
 /**
  * Shared image lightbox. It renders nothing until a source is supplied, mounts
@@ -25,15 +26,9 @@ export function ImageLightbox({
       return;
     }
     closeRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
   }, [src]);
+
+  useEscapeDismiss(src !== null, () => onCloseRef.current());
 
   if (!src) {
     return null;

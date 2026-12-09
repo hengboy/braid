@@ -1050,7 +1050,7 @@
     {
       "id": "client-runtime",
       "name": "Frontend host state and transports",
-"aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "archived-threads", "thread-search", "usage-read", "forge-reads", "no-project-space", "pty-client", "host-manager", "global-approvals", "subagent-store", "workspace-file-read", "project-defaults", "project-init", "file-search"],
+"aliases": ["client-runtime", "frontend-runtime", "store", "live-projections", "bare-result-dto", "rpc-client", "http-client", "recent-threads", "archived-threads", "thread-search", "usage-read", "forge-reads", "no-project-space", "pty-client", "host-manager", "global-approvals", "subagent-store", "workspace-file-read", "project-defaults", "project-init", "file-search", "bound-methods", "detached-methods"],
       "module_root": "client-runtime",
       "entries": ["packages/client-runtime/src/index.ts"],
       "symbols": [
@@ -1221,13 +1221,19 @@
     {
       "id": "workbench-ui",
       "name": "React workbench and platform boundary",
-      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "workbench-panel", "files-panel", "command-palette", "titlebar", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model", "markdown-rendering", "thread-actions", "project-actions", "archived-group", "no-project-context", "agent-brand-marks", "model-picker", "provider-refresh", "session-detail", "work-log", "tool-inspector", "file-preview", "subagent-panel", "compaction-divider", "model-switch-divider", "sticky-question-panel", "fork-action", "add-project-modal", "project-filter", "file-type-icons", "files-search"],
+      "aliases": ["workbench-ui", "ui", "platform", "thread-view", "pairing-dialog", "review-workbench", "workbench-panel", "files-panel", "command-palette", "titlebar", "diff-viewer", "diff-highlighter", "shiki-worker", "quick-actions-panel", "terminal-pane", "queue-bar", "virtual-timeline", "attachment-chips", "restore-gating", "multi-host", "host-switcher", "remote-host-dialog", "approval-inbox", "questionnaire-card", "host-settings", "remote-directory-browser", "pull-request-badges", "handoff-card", "commit-message-action", "tray-menu", "tray-menu-model", "markdown-rendering", "thread-actions", "project-actions", "archived-group", "no-project-context", "agent-brand-marks", "model-picker", "provider-refresh", "session-detail", "work-log", "tool-inspector", "file-preview", "subagent-panel", "compaction-divider", "model-switch-divider", "sticky-question-panel", "fork-action", "add-project-modal", "project-filter", "file-type-icons", "files-search", "escape-layer", "escape-dismissal"],
       "module_root": "workbench-ui",
       "entries": ["src/main.tsx", "src/features/review/index.ts", "src/features/command-palette/index.ts"],
       "symbols": [
         {
           "file": "src/app/App.tsx",
           "name": "App",
+          "kind": "function",
+          "visibility": "public"
+        },
+        {
+          "file": "src/components/ui/escape-layer.ts",
+          "name": "useEscapeDismiss",
           "kind": "function",
           "visibility": "public"
         },
@@ -1775,7 +1781,9 @@
         "checks/fixtures/notes-pairing/cases.json",
         "checks/fixtures/protocol-drift/cases.json",
         "checks/fixtures/suppressions/cases.json",
+        "checks/fixtures/escape-dismissal/cases.json",
         "checks/fixtures/tauri-command-registry/cases.json",
+        "checks/incidents/2026-12-09-raw-escape-listener/case.json",
         "checks/incidents/2026-11-26-native-ipc-registration/case.json",
         "checks/incidents/2026-12-09-english-commit-subject/case.json",
         "checks/incidents/2026-12-09-stale-note-pair-hashes/case.json",
@@ -1783,6 +1791,7 @@
         "checks/registry.json",
         "checks/required.json",
         "checks/rules/suppressions.js",
+        "checks/rules/escape-dismissal.js",
         "checks/rules/tauri-command-registry.js",
         "checks/suppressions.json",
         "checks/test-manifest.json",
@@ -1826,7 +1835,9 @@
         "checks/fixtures/notes-pairing/cases.json",
         "checks/fixtures/protocol-drift/cases.json",
         "checks/fixtures/suppressions/cases.json",
+        "checks/fixtures/escape-dismissal/cases.json",
         "checks/fixtures/tauri-command-registry/cases.json",
+        "checks/incidents/2026-12-09-raw-escape-listener/case.json",
         "checks/incidents/2026-11-26-native-ipc-registration/case.json",
         "checks/incidents/2026-12-09-english-commit-subject/case.json",
         "checks/incidents/2026-12-09-stale-note-pair-hashes/case.json",
@@ -1834,6 +1845,7 @@
         "checks/registry.json",
         "checks/required.json",
         "checks/rules/suppressions.js",
+        "checks/rules/escape-dismissal.js",
         "checks/rules/tauri-command-registry.js",
         "checks/suppressions.json",
         "checks/test-manifest.json",
