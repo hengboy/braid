@@ -1958,13 +1958,34 @@ export function App({ client, manager }: AppProps) {
     );
   };
 
-  const newThreadForProject = async (
+  /**
+   * Ensures the hidden No Project space exists and caches it. Callers that
+   * create a thread there wait for the row first, because the host refuses a
+   * create for a project that does not exist yet.
+   */
+  const ensureNoProjectSpace = async (): Promise<boolean> => {
+    try {
+      if (queryClient.getQueryData(noProjectKey)) {
+        return true;
+      }
+      const hidden = await client.http.ensureNoProject?.();
+      if (!hidden) {
+        setCommandError("This host cannot open the No Project space.");
+        return false;
+      }
+      queryClient.setQueryData(noProjectKey, hidden);
+      return true;
+    } catch (error) {
+      setCommandError(describeError(error));
+      return false;
+    }
+  };
+
+  /** Creates the thread row and opens its detail for an already-ready project. */
+  const createThreadInProject = async (
     projectId: string,
     workspaceMode: "auto" | "worktree" | "main",
   ) => {
-    revealProject(projectId);
-    setNewThreadProjectId(projectId);
-    setAtHome(false);
     let result: unknown;
     try {
       result = await client.submit({
@@ -2010,6 +2031,19 @@ export function App({ client, manager }: AppProps) {
     ]);
   };
 
+  const newThreadForProject = async (
+    projectId: string,
+    workspaceMode: "auto" | "worktree" | "main",
+  ) => {
+    revealProject(projectId);
+    setNewThreadProjectId(projectId);
+    if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
+      return;
+    }
+    setAtHome(false);
+    await createThreadInProject(projectId, workspaceMode);
+  };
+
   const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
     if (!newThreadProjectTarget) {
       return;
@@ -2020,7 +2054,8 @@ export function App({ client, manager }: AppProps) {
   /**
    * Starts a thread in an explicit project when one is supplied, so a caller
    * that just changed the pending target does not depend on that state update
-   * having flushed before the command dispatches.
+   * having flushed before the command dispatches. An explicit hidden target is
+   * already ensured by its caller; the pending-target path still ensures it.
    */
   const newThreadInProject = async (
     workspaceMode: "auto" | "worktree" | "main",
@@ -2030,7 +2065,14 @@ export function App({ client, manager }: AppProps) {
     if (!target) {
       return;
     }
-    await newThreadForProject(target, workspaceMode);
+    if (projectId === undefined) {
+      await newThreadForProject(target, workspaceMode);
+      return;
+    }
+    revealProject(target);
+    setNewThreadProjectId(target);
+    setAtHome(false);
+    await createThreadInProject(target, workspaceMode);
   };
 
   /** Deletes a project; its committed event drops the rows and their threads. */
@@ -2097,13 +2139,8 @@ export function App({ client, manager }: AppProps) {
     draft: ComposerDraft,
   ): Promise<boolean> => {
     try {
-      if (projectId === NO_PROJECT_ID) {
-        const hidden = await client.http.ensureNoProject?.();
-        if (!hidden) {
-          setCommandError("This host cannot open the No Project space.");
-          return false;
-        }
-        queryClient.setQueryData(noProjectKey, hidden);
+      if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
+        return false;
       }
       const result = await runCommand({
         method: "thread_create",
@@ -2130,16 +2167,7 @@ export function App({ client, manager }: AppProps) {
           created,
         ]);
       }
-      setNewThreadProjectId(projectId);
-      setExplicitProjectId(projectId);
-      // The hidden space stays on its draft after the first message, because
-      // that draft is the default landing; a project conversation opens its
-      // own detail instead.
-      if (projectId !== NO_PROJECT_ID) {
-        setExplicitThreadId(created.thread_id);
-      }
-      setAtHome(false);
-      await runCommand({
+      const submitted = await runCommand({
         method: "message_submit",
         thread_id: created.thread_id,
         message: { text: draft.text, attachments: draft.attachments },
@@ -2151,6 +2179,21 @@ export function App({ client, manager }: AppProps) {
         model: draft.model,
         reasoning_effort: draft.reasoningEffort,
       });
+      if (asRecord(submitted)?.ok === false) {
+        setCommandError(
+          describeError(
+            asRecord(submitted)?.error ?? "The message could not be sent.",
+          ),
+        );
+        return false;
+      }
+      // Navigation follows the accepted submit: the created row stays in the
+      // store, but a rejected first message must leave the draft mounted so its
+      // text and attachments survive for a retry.
+      setNewThreadProjectId(projectId);
+      setExplicitProjectId(projectId);
+      setExplicitThreadId(created.thread_id);
+      setAtHome(false);
       void queryClient.invalidateQueries({
         queryKey: threadKeys.all(client.hostId),
       });

@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-08-window-drag-composer-host-defaults-and-logos.md
-2026-12-08-window-drag-composer-host-defaults-and-logos.md: 7396f1afd5b2c935ba4b2af8e3c2e7d9c7fdca65
-2026-12-08-window-drag-composer-host-defaults-and-logos.zh.md: 2a9822ca4d70bb2b264bd79702a339b43193cbd7
+2026-12-08-window-drag-composer-host-defaults-and-logos.md: 0ac3d23392c7dd04cd9e33db0b2f76cb8c460551
+2026-12-08-window-drag-composer-host-defaults-and-logos.zh.md: 92034cf03d8f056f3d2923e817702f986a3caef6

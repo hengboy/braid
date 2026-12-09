@@ -481,21 +481,6 @@ export function Composer({
     return () => document.removeEventListener("pointerdown", dismissHosts);
   }, [hostManaged, hostsOpen, onCloseHosts]);
 
-  // Escape dismisses the managed host panel from anywhere on the page, not
-  // only while focus sits inside the composer form.
-  useEffect(() => {
-    if (!hostManaged || !hostsOpen) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onCloseHosts?.();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [hostManaged, hostsOpen, onCloseHosts]);
-
   // A thread detail hides the context bar, so an open host panel closes with it.
   useEffect(() => {
     if (hideContextBar && hostsOpen) {

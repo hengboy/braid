@@ -3379,6 +3379,13 @@ describe("Braid workbench app flow", () => {
       }),
     );
 
+    // The first send opens the created conversation; return to the No Project
+    // draft before submitting the second message. That remount resets plan
+    // mode, so re-enable it here: the check is that choosing Full access below
+    // does not disturb the interaction mode of the same composer session.
+    await screen.findByRole("heading", { name: "Auth refactor" });
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
+
     await choosePermissions(user, "Plan mode");
     await choosePermissions(user, "Full access");
     await user.type(
@@ -3391,7 +3398,7 @@ describe("Braid workbench app flow", () => {
     );
     expect(dispatched(client, "message_submit")[1]).toEqual(
       expect.objectContaining({
-        interaction_mode: "normal",
+        interaction_mode: "plan",
         permission_mode: "full_access",
       }),
     );
@@ -3434,6 +3441,9 @@ describe("Braid workbench app flow", () => {
     expect(dispatched(client, "message_submit")[0]).toEqual(
       expect.objectContaining({ permission_mode: "auto_accept_edits" }),
     );
+
+    await screen.findByRole("heading", { name: "Auth refactor" });
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
 
     await choosePermissions(user, /^Auto\s+Allow tool actions/i);
     expect(trigger).toHaveTextContent("Auto");
@@ -4675,6 +4685,9 @@ describe("composer model cascade", () => {
       "High",
     );
 
+    await screen.findByRole("heading", { name: "Auth refactor" });
+    await user.click(screen.getByRole("button", { name: "Braid home" }));
+
     // Select Default -> trigger shows Default, submit sends null.
     await openModels(user);
     const efforts2 = await screen.findByRole("listbox", {
@@ -4682,7 +4695,10 @@ describe("composer model cascade", () => {
     });
     await user.click(within(efforts2).getByRole("option", { name: "Default" }));
     expect(modelTrigger()).toHaveTextContent("Default");
-    await user.type(composer, "second");
+    const secondComposer = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(secondComposer, "second");
     await user.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() =>
       expect(dispatched(client, "message_submit")).toHaveLength(2),
@@ -10804,12 +10820,17 @@ describe("home and thread shell", () => {
     client.http.listThreads.mockResolvedValue([]);
     client.http.getNoProject.mockResolvedValue(null);
     let resolveEnsure: (project: Project) => void = () => undefined;
-    client.http.ensureNoProject.mockImplementation(
-      () =>
-        new Promise<Project>((resolve) => {
-          resolveEnsure = resolve;
-        }),
-    );
+    // The first ensure selects the draft; starting the thread ensures the
+    // hidden space once more before creating. Only the first call gates the
+    // create below, so the repeat resolves immediately.
+    client.http.ensureNoProject
+      .mockImplementationOnce(
+        () =>
+          new Promise<Project>((resolve) => {
+            resolveEnsure = resolve;
+          }),
+      )
+      .mockResolvedValue(noProjectProject());
 
     renderApp(client);
     const workspace = await screen.findByRole("region", {
@@ -10833,6 +10854,14 @@ describe("home and thread shell", () => {
         expect.objectContaining({ project_id: "no-project" }),
       ]),
     );
+    // The hidden space must be ensured before the create that binds it.
+    const createIdx = client.submit.mock.calls.findIndex(
+      (call) => asRecord(call[0])?.method === "thread_create",
+    );
+    expect(createIdx).toBeGreaterThan(-1);
+    expect(
+      client.http.ensureNoProject.mock.invocationCallOrder[0],
+    ).toBeLessThan(client.submit.mock.invocationCallOrder[createIdx]!);
   });
 
   it("AC-014: one compact header carries context, actions, status and running controls", async () => {
@@ -10961,7 +10990,7 @@ describe("Step 3 draft landing and composer context", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("draft submit ensures No Project then creates thread then submits message", async () => {
+  it("draft submit reuses cached No Project then creates thread then submits message", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -10985,7 +11014,7 @@ describe("Step 3 draft landing and composer context", () => {
     await waitFor(() =>
       expect(dispatched(client, "message_submit")).toHaveLength(1),
     );
-    expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1);
+    expect(client.http.ensureNoProject).not.toHaveBeenCalled();
     const createIdx = client.submit.mock.calls.findIndex(
       (call) => asRecord(call[0])?.method === "thread_create",
     );
@@ -10993,9 +11022,6 @@ describe("Step 3 draft landing and composer context", () => {
       (call) => asRecord(call[0])?.method === "message_submit",
     );
     expect(createIdx).toBeGreaterThan(-1);
-    expect(
-      client.http.ensureNoProject.mock.invocationCallOrder[0],
-    ).toBeLessThan(client.submit.mock.invocationCallOrder[createIdx]!);
     expect(createIdx).toBeLessThan(msgIdx);
     const msg = dispatched(client, "message_submit")[0] as AnyRecord;
     expect((msg.message as AnyRecord).text).toBe("hello from draft");
@@ -11003,6 +11029,110 @@ describe("Step 3 draft landing and composer context", () => {
       client.store.getState().hosts[client.hostId]?.threads ?? []
     ).find((t: Thread) => t.project_id === "no-project");
     expect(msg.thread_id).toBe(createdThread?.thread_id);
+    // A successful first message opens the created conversation's detail.
+    const detailWorkspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await within(detailWorkspace).findByRole("heading", {
+      name: createdThread?.title ?? "Auth refactor",
+    });
+    const detailComposer = within(detailWorkspace)
+      .getByPlaceholderText("Ask anything, @ to mention, / for actions")
+      .closest("form") as HTMLElement;
+    // The fake host does not persist a turn for the first message, so the
+    // created detail is still a fresh thread: its context bar stays visible,
+    // with Branch hidden while No Project is selected.
+    expect(within(detailComposer).getByText("Local Host")).toBeInTheDocument();
+    expect(
+      within(detailComposer).getByLabelText("Project"),
+    ).toBeInTheDocument();
+    expect(
+      within(detailComposer).queryByLabelText("Branch"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("draft submit keeps text and shows a dismissible alert when message_submit is rejected", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    const defaultSubmit = client.submit.getMockImplementation();
+    client.submit.mockImplementation(async (command: unknown) => {
+      if (asRecord(command)?.method === "message_submit") {
+        return { ok: false, error: new Error("host rejected the message") };
+      }
+      return await defaultSubmit?.(command);
+    });
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("button", { name: /^project$/i }),
+      ).toHaveTextContent("No Project"),
+    );
+    const composer = within(workspace).getByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "keep this text");
+    fireEvent.keyDown(composer, { key: "Enter" });
+    const alert = await screen.findByRole("alert");
+    expect(dispatched(client, "message_submit")).toHaveLength(1);
+    expect(composer).toHaveValue("keep this text");
+    expect(
+      within(alert).getByRole("button", { name: "Dismiss" }),
+    ).toBeEnabled();
+  });
+
+  it("command palette New thread awaits No Project ensure before creating in No Project", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.getNoProject.mockResolvedValue(null);
+    let resolveEnsure: (project: Project) => void = () => undefined;
+    client.http.ensureNoProject.mockImplementation(
+      () =>
+        new Promise<Project>((resolve) => {
+          resolveEnsure = resolve;
+        }),
+    );
+    renderApp(client);
+    await screen.findByRole("region", { name: /thread workspace/i });
+    await user.keyboard("{Control>}k{/Control}");
+    const palette = await screen.findByRole("dialog", {
+      name: "Command palette",
+    });
+    await user.click(
+      within(palette).getByRole("option", { name: "New thread" }),
+    );
+    await waitFor(() =>
+      expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
+    );
+    // A create dispatched while the ensure is still pending races the hidden
+    // project row and is refused by the host.
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+    await act(async () => {
+      resolveEnsure(noProjectProject());
+    });
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")).toEqual([
+        expect.objectContaining({ project_id: "no-project" }),
+      ]),
+    );
+    const createIdx = client.submit.mock.calls.findIndex(
+      (call) => asRecord(call[0])?.method === "thread_create",
+    );
+    expect(createIdx).toBeGreaterThan(-1);
+    expect(
+      client.submit.mock.invocationCallOrder[createIdx] ?? -1,
+    ).toBeGreaterThan(
+      client.http.ensureNoProject.mock.invocationCallOrder[0] ?? -1,
+    );
   });
 
   it("draft submit keeps text and shows dismissible alert when ensureNoProject fails", async () => {
