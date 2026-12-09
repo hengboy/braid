@@ -2821,6 +2821,62 @@ describe("Braid workbench app flow", () => {
     ).toHaveLength(0);
   });
 
+  it("populated thread header names its branch and isolated worktree", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const populated = thread({ thread_id: "thread-1", title: "Busy" });
+    seedThread(client, populated, { turns: [persistedTurn()] });
+    client.http.listThreads.mockResolvedValue([populated]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({
+        kind: "worktree",
+        branch_name: "braid/isolated",
+        worktree_path: "/worktrees/braid/braid-isolated-abcd1234",
+      }),
+    ]);
+
+    renderApp(client);
+    await openThread("Busy");
+
+    expect(await screen.findByTestId("thread-branch")).toHaveTextContent(
+      "braid/isolated",
+    );
+    expect(screen.getByTestId("thread-worktree")).toHaveTextContent(
+      "braid-isolated-abcd1234",
+    );
+  });
+
+  it("draft branch control names the target project's current main branch", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+    client.http.listWorkspaces.mockResolvedValue([
+      workspaceFixture({
+        kind: "main",
+        branch_name: "feature/current",
+        worktree_path: "/work/braid",
+      }),
+    ]);
+
+    renderApp(client);
+    await user.click(await screen.findByRole("button", { name: "Braid home" }));
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    const branch = await screen.findByLabelText("Branch");
+    await waitFor(() => expect(branch).toHaveTextContent("feature/current"));
+    await user.click(branch);
+    const branchMenu = await screen.findByRole("menu", {
+      name: "Branch actions",
+    });
+    expect(
+      within(branchMenu).getByRole("menuitemradio", {
+        name: /current branch/i,
+      }),
+    ).toHaveTextContent("feature/current");
+  });
+
   it("running_turn_queues_by_default_and_steer_shortcut_inverts", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

@@ -536,8 +536,11 @@ Archived section above the footer.
   an explicit thread jump land on the No Project draft with no historical thread auto-selected,
   while an explicit thread row still opens that conversation.
 - **Draft composer.** Host, Project and Branch render in the initial draft and in a 0-turn empty
-  thread and hide in any populated or busy thread detail; switching Project from a 0-turn thread
-  moves to a draft for the chosen project without changing that thread's own `project_id`.
+  thread; the draft names the target project's current main-checkout branch, refreshed from Git by
+  the host's workspace listing. A populated or busy thread detail hides the Host, Project and
+  Branch controls and names the bound checkout's branch in its header instead, adding the managed
+  worktree directory when the conversation runs in isolation; switching Project from a 0-turn
+  thread moves to a draft for the chosen project without changing that thread's own `project_id`.
   `braid.preferences` persists a validated `composerDefaults` group resolved by
   `resolveComposerDefaults`: a stored provider, model or effort survives only while the host still
   offers it, otherwise the first ready provider, its first model and that model's default effort

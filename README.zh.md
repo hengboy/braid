@@ -461,8 +461,10 @@ cargo tauri build                                # 需要 Tauri CLI
   浏览器模式则以静态文本显示宿主名与就绪状态点，独立调用的撰写器仍保留旧的 Host 列表框。启动、点击
   Braid 标识以及没有显式会话跳转的宿主切换都会落到 No Project 草稿，不会自动选中历史会话；显式点击
   会话行仍会打开该会话。
-- **草稿撰写器。** Host、Project 与 Branch 显示在初始草稿与零轮次空会话中，并在任何有内容或运行中的
-  会话详情里隐藏；从零轮次会话切换 Project 会转到面向所选项目的草稿，同时不改变该会话自身的
+- **草稿撰写器。** Host、Project 与 Branch 显示在初始草稿与零轮次空会话中；草稿会自动命名目标项目
+  主检出当前所在的分支，宿主在列出工作区时从 Git 刷新该分支。有内容或运行中的会话详情会隐藏
+  Host、Project 与 Branch 控件，改为在顶栏显示所绑定检出的分支，隔离会话还会显示受管 worktree
+  目录名；从零轮次会话切换 Project 会转到面向所选项目的草稿，同时不改变该会话自身的
   `project_id`。`braid.preferences` 持久化由 `resolveComposerDefaults` 解析的、经过校验的
   `composerDefaults` 组：已记录的 provider、模型或推理强度仅在宿主仍提供时保留，否则回退到第一个就绪
   provider、其第一个模型与该模型的默认推理强度，权限模式也会被钳制到 provider 声明的范围内。新建

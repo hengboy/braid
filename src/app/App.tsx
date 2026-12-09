@@ -1380,6 +1380,24 @@ export function App({ client, manager }: AppProps) {
   };
 
   const workspace = selectedThread ? workspaceFor(selectedThread) : null;
+  // A draft has no thread workspace yet, so its branch control follows the
+  // target project's main checkout when this host has loaded it and otherwise
+  // the registered default branch. The hidden space keeps its branch hidden.
+  const draftProject = knownProjects.find(
+    (project) => project.project_id === newThreadProjectTarget,
+  );
+  const draftBranch =
+    draftProject === undefined
+      ? undefined
+      : knownWorkspaces
+          .find(
+            (candidate) =>
+              candidate.project_id === draftProject.project_id &&
+              candidate.kind === "main",
+          )
+          ?.branch_name.trim() ||
+        draftProject.default_branch.trim() ||
+        undefined;
   // A file restore rewrites the checkout, so it is only safe when this thread
   // is the sole owner of an active isolated worktree.
   const workspaceExclusive = Boolean(
@@ -3071,6 +3089,7 @@ export function App({ client, manager }: AppProps) {
         onGetBlob={(sha256) => client.http.getBlob(sha256)}
         onGetWorkspaceFile={getWorkspaceFile}
         workspace={workspace}
+        draftBranch={draftBranch}
         attachments={attachments}
         activities={activities}
         workspaceExclusive={workspaceExclusive}

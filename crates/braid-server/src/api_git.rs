@@ -52,13 +52,33 @@ const SYNC_PR_LEASE: Duration = Duration::from_secs(30);
 const SYNC_PR_RETRIES: u32 = 3;
 
 /// List the workspaces of one project.
+///
+/// The main checkout's branch is read from Git when the working tree still answers, because a
+/// checkout may have moved since the row was written; an unreadable repository keeps the stored
+/// branch instead of failing the listing.
 pub(crate) async fn list_workspaces(
     State(state): State<Arc<ServerState>>,
     UrlPath(project_id): UrlPath<String>,
 ) -> Result<Json<WorkspacesResponse>, ApiError> {
-    require_project(&state, &project_id).await?;
-    let workspaces = state.storage.list_workspaces(&project_id).await?;
+    let project = require_project(&state, &project_id).await?;
+    let mut workspaces = state.storage.list_workspaces(&project_id).await?;
+    refresh_main_branch(&mut workspaces, &project.root_path).await;
     Ok(Json(WorkspacesResponse { workspaces }))
+}
+
+/// Replace the main workspace's stored branch with the checkout's current branch when readable.
+async fn refresh_main_branch(workspaces: &mut [Workspace], root_path: &str) {
+    let Some(main) = workspaces
+        .iter_mut()
+        .find(|workspace| workspace.kind == WorkspaceKind::Main)
+    else {
+        return;
+    };
+    let root = PathBuf::from(root_path);
+    let branch = tokio::task::spawn_blocking(move || braid_git::current_branch(&root)).await;
+    if let Ok(Ok(branch)) = branch {
+        main.branch_name = branch;
+    }
 }
 
 /// List the checkpoints a thread can restore or diff against.

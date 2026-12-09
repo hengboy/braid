@@ -81,6 +81,11 @@ export type ComposerProps = {
   onSubmit: (draft: ComposerDraft) => void | boolean | Promise<void | boolean>;
   /** Workspace of the thread; a cleaned workspace disables sending. */
   workspace?: Workspace | null;
+  /**
+   * Branch to name while no thread workspace is bound yet, so a draft still
+   * shows the target project's current branch instead of "No branch".
+   */
+  branchName?: string;
   onUploadAttachment?: (file: File) => Promise<AttachmentInfo>;
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
   /** Candidate context references that can be inserted into the message. */
@@ -360,6 +365,7 @@ export function Composer({
   onFollowUpChange,
   onSubmit,
   workspace,
+  branchName,
   onUploadAttachment,
   onGetAttachment,
   contextChips = [],
@@ -628,6 +634,7 @@ export function Composer({
           ?.name ?? "Project");
   const branchLabel =
     workspace?.branch_name?.trim() ||
+    branchName?.trim() ||
     (workspace?.kind && workspace.kind !== "unknown"
       ? workspace.kind
       : "No branch");
@@ -1365,7 +1372,12 @@ export function Composer({
                   <ChevronDown aria-hidden="true" className="size-3" />
                 </button>
                 {menu === "branch" ? (
-                  <div className={CONTEXT_POPUP}>
+                  <div
+                    className={cn(
+                      CONTEXT_POPUP,
+                      "w-max max-w-[calc(100vw-2rem)] whitespace-nowrap",
+                    )}
+                  >
                     <div role="menu" aria-label="Branch actions">
                       <div
                         role="menuitemradio"
@@ -1381,7 +1393,7 @@ export function Composer({
                         }}
                       >
                         <span className="flex-1 truncate">Current branch</span>
-                        <span className="font-mono text-[0.65rem] text-muted-foreground">
+                        <span className="max-w-60 truncate font-mono text-[0.65rem] text-muted-foreground">
                           {branchLabel}
                         </span>
                       </div>

@@ -124,6 +124,21 @@ pub(crate) fn is_lock_conflict(error: &GitError) -> bool {
             || message.contains("another git process"))
 }
 
+/// Read the branch `HEAD` currently points at in `root`.
+///
+/// A detached checkout, a missing repository or a directory Git cannot read answers an error so
+/// callers keep the branch they already know instead of showing a synthetic name.
+pub fn current_branch(root: &Path) -> Result<String, GitError> {
+    let branch = git_text(root, &args(&["symbolic-ref", "--short", "HEAD"]))?;
+    if branch.is_empty() || branch == "HEAD" {
+        return Err(GitError::git_unavailable(format!(
+            "{} is not on a named branch",
+            root.display()
+        )));
+    }
+    Ok(branch)
+}
+
 /// Initialize a Git repository at `root` whose `HEAD` starts on `default_branch`.
 ///
 /// The repository is created with `git init -b <branch>`; an older Git that does not understand

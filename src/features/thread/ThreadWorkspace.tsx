@@ -21,7 +21,7 @@ import type {
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { Folder, GitFork, PanelRight, Pencil } from "lucide-react";
+import { Folder, GitBranch, GitFork, PanelRight, Pencil } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { approvalFailureMessage } from "@/components/agentic/approval-card";
 import { PendingQuestionPanel } from "@/components/agentic/pending-question-panel";
@@ -55,6 +55,8 @@ export type ThreadWorkspaceProps = {
   onGetWorkspaceFile?: (workspaceId: string, path: string) => Promise<Blob>;
   /** Workspace of the selected thread, when the host reported one. */
   workspace?: Workspace | null;
+  /** Current branch of the draft's target project before a thread binds one. */
+  draftBranch?: string;
   /** Whether this thread solely owns an active isolated worktree. */
   workspaceExclusive?: boolean;
   /** Committed warning activities of the selected thread. */
@@ -173,6 +175,17 @@ export function ThreadStatusBadge({ status }: { status: ThreadStatus }) {
   return <Badge tone={descriptor.tone}>{descriptor.label}</Badge>;
 }
 
+/** Final path segment of a checkout, used as the worktree's display name. */
+function checkoutName(path: string): string {
+  return (
+    path
+      .replace(/[\\/]+$/, "")
+      .split(/[\\/]/)
+      .filter(Boolean)
+      .pop() ?? ""
+  );
+}
+
 /** Badge tone for a pull request state. */
 function pullRequestTone(
   state: PullRequestState,
@@ -278,6 +291,7 @@ export function ThreadWorkspace({
   onGetBlob,
   onGetWorkspaceFile,
   workspace,
+  draftBranch,
   workspaceExclusive,
   activities,
   subagents = [],
@@ -578,6 +592,7 @@ export function ThreadWorkspace({
                 thread={draftThread}
                 descriptor={descriptor}
                 running={false}
+                branchName={draftBranch}
                 followUpBehavior={followUpBehavior}
                 onFollowUpChange={onFollowUpChange}
                 onSubmit={onComposerSubmit}
@@ -629,6 +644,13 @@ export function ThreadWorkspace({
     (activities ?? []).length === 0;
   const cleaned = workspace?.status === "cleaned";
   const hiddenSpace = thread.project_id === NO_PROJECT_ID;
+  // A bound workspace names the checkout that carries this conversation: its
+  // branch always, and the managed worktree directory when isolation applies.
+  const workspaceBranch = workspace?.branch_name?.trim() ?? "";
+  const worktreeName =
+    workspace?.kind === "worktree" && workspace.worktree_path
+      ? checkoutName(workspace.worktree_path)
+      : "";
   const dot = statusDot(thread);
   // Only a provider that advertises session forking can fork this thread; an
   // absent bit from an older host keeps the action disabled.
@@ -717,6 +739,26 @@ export function ThreadWorkspace({
                 <span className="shrink-0 text-xs text-muted-foreground">
                   {THREAD_STATUS[thread.status]?.label ?? "Unknown"}
                 </span>
+                {!hiddenSpace && workspaceBranch ? (
+                  <span
+                    data-testid="thread-branch"
+                    title={workspaceBranch}
+                    className="inline-flex min-w-0 shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5 font-mono text-[0.65rem] text-muted-foreground"
+                  >
+                    <GitBranch aria-hidden="true" className="size-3 shrink-0" />
+                    <span className="max-w-48 truncate">{workspaceBranch}</span>
+                  </span>
+                ) : null}
+                {worktreeName ? (
+                  <span
+                    data-testid="thread-worktree"
+                    title={workspace?.worktree_path}
+                    className="inline-flex min-w-0 shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5 font-mono text-[0.65rem] text-muted-foreground"
+                  >
+                    <GitFork aria-hidden="true" className="size-3 shrink-0" />
+                    <span className="max-w-40 truncate">{worktreeName}</span>
+                  </span>
+                ) : null}
               </>
             ) : (
               <form
