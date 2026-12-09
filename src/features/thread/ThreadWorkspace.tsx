@@ -28,6 +28,7 @@ import { PendingQuestionPanel } from "@/components/agentic/pending-question-pane
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { isHttpUrl } from "@/lib/url";
 import { Composer, type ComposerDraft, type ContextChip } from "./Composer";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
@@ -202,20 +203,6 @@ function pullRequestTone(
 }
 
 /**
- * Whether a recorded URL may become an anchor. Only an absolute `http:` or
- * `https:` URL is safe; any other scheme (`javascript:`, `data:`, a relative
- * path) renders as plain text instead of navigable markup.
- */
-function isExternalHttpUrl(raw: string): boolean {
-  try {
-    const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Pull request stack of one thread. Every entry links to its host and reports
  * number, state and stack position. A caller that has no PR data passes
  * nothing, and the component then renders nothing at all instead of an empty
@@ -242,7 +229,7 @@ export function PullRequestBadges({
           className="inline-flex items-center gap-1"
         >
           <Badge tone={pullRequestTone(pullRequest.state)}>
-            {isExternalHttpUrl(pullRequest.url) ? (
+            {isHttpUrl(pullRequest.url) ? (
               <a
                 href={pullRequest.url}
                 target="_blank"

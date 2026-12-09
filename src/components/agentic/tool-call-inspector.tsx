@@ -4,6 +4,7 @@ import type {
   ToolFileChange,
 } from "@braid/protocol-ts";
 import { type ReactNode, useState } from "react";
+import { isHttpUrl } from "@/lib/url";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
@@ -43,16 +44,6 @@ export const TOOL_CATEGORY_LABEL: Record<ToolCallCategory, string> = {
 /** Reads a possibly-missing string, falling back to a neutral label. */
 function valueOr(value: string | null | undefined, fallback: string): string {
   return value && value.trim() ? value : fallback;
-}
-
-/** Whether a recorded URL may become a navigable link. */
-function isHttpUrl(raw: string): boolean {
-  try {
-    const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
 }
 
 function Section({ label, children }: { label: string; children: ReactNode }) {
