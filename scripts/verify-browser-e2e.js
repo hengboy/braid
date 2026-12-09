@@ -3530,11 +3530,11 @@ async function readPermission(page, label) {
 }
 
 async function setPermission(page, label, checked) {
-  if (label === "Full access") {
-    // Full access is a radio pair: leaving it means choosing Supervised.
+  if (label === "Full Access") {
+    // Full Access is a radio pair: leaving it means choosing Supervised.
     const entry = await openPermissionEntry(
       page,
-      checked ? "Full access" : "Supervised",
+      checked ? "Full Access" : "Supervised",
     );
     await entry.click();
     return;
@@ -4312,12 +4312,12 @@ async function runLegacyProfile({
     await waitForPermission(page, "Plan mode", !planBefore);
     await setPermission(page, "Plan mode", planBefore);
     await waitForPermission(page, "Plan mode", planBefore);
-    const fullBefore = await readPermission(page, "Full access");
-    await setPermission(page, "Full access", !fullBefore);
-    await waitForPermission(page, "Full access", !fullBefore);
+    const fullBefore = await readPermission(page, "Full Access");
+    await setPermission(page, "Full Access", !fullBefore);
+    await waitForPermission(page, "Full Access", !fullBefore);
     await waitForPermission(page, "Plan mode", planBefore);
-    await setPermission(page, "Full access", fullBefore);
-    await waitForPermission(page, "Full access", fullBefore);
+    await setPermission(page, "Full Access", fullBefore);
+    await waitForPermission(page, "Full Access", fullBefore);
 
     setCodexMode("approval");
     const beforeApprovalHello = await helloCount(page);

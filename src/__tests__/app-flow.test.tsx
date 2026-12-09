@@ -1042,16 +1042,16 @@ type PermissionUser = ReturnType<typeof userEvent.setup>;
 
 const PERMISSION_MODE_NAMES = [
   "Supervised",
-  "Auto-accept edits",
+  "Auto-Accept Edits",
   "Auto",
-  "Full access",
+  "Full Access",
 ] as const;
 
 const PERMISSION_DESCRIPTIONS: Record<string, string> = {
   Supervised: "Ask before every tool action.",
-  "Auto-accept edits": "Allow file edits without asking.",
+  "Auto-Accept Edits": "Allow file edits without asking.",
   Auto: "Allow tool actions without asking, with workspace safeguards.",
-  "Full access": "Skip all permission checks.",
+  "Full Access": "Skip all permission checks.",
 };
 
 function namePattern(name: string | RegExp): RegExp {
@@ -2224,8 +2224,8 @@ describe("Braid workbench app flow", () => {
       name: "Local Permissions",
     });
     expect(permissionsTrigger).toHaveTextContent("Supervised");
-    await choosePermissions(user, "Full access");
-    expect(permissionsTrigger).toHaveTextContent("Full access");
+    await choosePermissions(user, "Full Access");
+    expect(permissionsTrigger).toHaveTextContent("Full Access");
     expect(screen.getByText("Permissions")).toBeInTheDocument();
     expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
     await user.type(
@@ -3502,7 +3502,7 @@ describe("Braid workbench app flow", () => {
 
     renderApp(client);
 
-    await choosePermissions(user, "Full access");
+    await choosePermissions(user, "Full Access");
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "first message",
@@ -3572,8 +3572,8 @@ describe("Braid workbench app flow", () => {
 
     await user.hover(segments[1]);
     expectDetail(
-      "Auto-accept edits",
-      PERMISSION_DESCRIPTIONS["Auto-accept edits"],
+      "Auto-Accept Edits",
+      PERMISSION_DESCRIPTIONS["Auto-Accept Edits"],
     );
     await user.unhover(segments[1]);
     segments[2].focus();
@@ -3582,9 +3582,9 @@ describe("Braid workbench app flow", () => {
     expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
 
     await user.click(segments[1]);
-    expect(trigger).toHaveTextContent("Auto-accept edits");
+    expect(trigger).toHaveTextContent("Auto-Accept Edits");
     await openPermissions(user);
-    expectSelectedMode("Auto-accept edits");
+    expectSelectedMode("Auto-Accept Edits");
     await user.type(
       screen.getByPlaceholderText("Ask anything, @ to mention, / for actions"),
       "mode one",
@@ -3861,11 +3861,11 @@ describe("Braid workbench app flow", () => {
     renderApp(client);
     await openThread("Auth refactor");
     const trigger = screen.getByRole("button", { name: "Local Permissions" });
-    expect(trigger).toHaveTextContent("Auto-accept edits");
+    expect(trigger).toHaveTextContent("Auto-Accept Edits");
     expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
     await openPermissions(user);
     expect(permissionsPopover().textContent).not.toMatch(/does not support/i);
-    expectSelectedMode("Auto-accept edits");
+    expectSelectedMode("Auto-Accept Edits");
     expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
 
     await user.type(
@@ -4474,8 +4474,8 @@ describe("composer model cascade", () => {
     expect(screen.getByText("Permissions")).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
-    await choosePermissions(user, "Full access");
-    expect(permissionsTrigger()).toHaveTextContent("Full access");
+    await choosePermissions(user, "Full Access");
+    expect(permissionsTrigger()).toHaveTextContent("Full Access");
     expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
   });
 
@@ -11950,7 +11950,7 @@ describe("composer defaults restore and persistence", () => {
     const label = await modelLabel();
     expect(label).toContain("Sonnet");
     expect(label).toContain("High");
-    expect(modeLabel()).toContain("Full access");
+    expect(modeLabel()).toContain("Full Access");
     expect(storedDefaults()).toEqual(before);
   });
 });

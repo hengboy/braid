@@ -31,7 +31,7 @@ export const PERMISSION_MODE_OPTIONS: readonly PermissionModeOption[] = [
   },
   {
     value: "auto_accept_edits",
-    label: "Auto-accept edits",
+    label: "Auto-Accept Edits",
     description: "Allow file edits without asking.",
     icon: PenLine,
   },
@@ -44,7 +44,7 @@ export const PERMISSION_MODE_OPTIONS: readonly PermissionModeOption[] = [
   },
   {
     value: "full_access",
-    label: "Full access",
+    label: "Full Access",
     description: "Skip all permission checks.",
     icon: ShieldOff,
   },
@@ -70,7 +70,7 @@ export function isSupportedPermissionMode(
 /**
  * Derives the supported modes from a provider's `permission_modes` declaration:
  * table order, unrecognized strings dropped, and an absent, empty or fully
- * unrecognized declaration treated as Supervised plus Full access.
+ * unrecognized declaration treated as Supervised plus Full Access.
  */
 export function supportedPermissionModes(
   declared: readonly string[] | null | undefined,
