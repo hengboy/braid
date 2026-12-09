@@ -349,6 +349,12 @@ function searchbox(): HTMLElement {
   return screen.getByRole("searchbox", { name: "Search threads" });
 }
 
+/** The header search entry opens the one modal conversation-search surface. */
+async function openSearchDialog(): Promise<HTMLElement> {
+  fireEvent.click(screen.getByRole("button", { name: "Search threads" }));
+  return screen.findByRole("dialog", { name: "Search threads" });
+}
+
 function toolbar(): HTMLElement {
   return screen.getByTestId("sidebar-toolbar");
 }
@@ -429,7 +435,11 @@ function visibleThreadTitles(root: HTMLElement): string[] {
 }
 
 async function searchRows(): Promise<HTMLElement[]> {
-  const list = await screen.findByRole("listbox", { name: "Search results" });
+  await waitFor(() => {
+    const list = screen.getByRole("listbox", { name: "Search results" });
+    expect(within(list).getAllByRole("option").length).toBeGreaterThan(0);
+  });
+  const list = screen.getByRole("listbox", { name: "Search results" });
   return within(list).getAllByRole("option");
 }
 
@@ -458,7 +468,7 @@ describe("project-grouped sidebar search and filter", () => {
     platformHarness.mode = "web";
   });
 
-  it("debounces a trimmed query into one bounded host search and replaces the regular list", async () => {
+  it("debounces a trimmed query into one bounded host search", async () => {
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -476,6 +486,7 @@ describe("project-grouped sidebar search and filter", () => {
         within(listScroller()).getByText("Alpha thread"),
       ).toBeInTheDocument(),
     );
+    await openSearchDialog();
     const input = searchbox();
     fireEvent.change(input, { target: { value: "q" } });
     fireEvent.change(input, { target: { value: "qu" } });
@@ -492,8 +503,12 @@ describe("project-grouped sidebar search and filter", () => {
         within(list).getByText("No matching threads."),
       ).toBeInTheDocument();
     });
-    expect(within(listScroller()).queryByText("Alpha thread")).toBeNull();
-    expect(archivedRegion()).toBeInTheDocument();
+    expect(
+      within(listScroller()).getByText("Alpha thread"),
+    ).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-inbox-section="archived"]'),
+    ).not.toBeNull();
   });
 
   it("ignores whitespace-only queries without requesting or replacing the list", async () => {
@@ -505,6 +520,7 @@ describe("project-grouped sidebar search and filter", () => {
     renderApp(client);
     const list = listScroller();
     await within(list).findByText("Alpha thread");
+    await openSearchDialog();
     fireEvent.change(searchbox(), { target: { value: "   " } });
     await new Promise((resolve) => setTimeout(resolve, 400));
 
@@ -531,6 +547,7 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     await sidebar();
+    await openSearchDialog();
     fireEvent.change(searchbox(), { target: { value: "quasar" } });
     const rows = await searchRows();
 
@@ -558,6 +575,7 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     await sidebar();
+    await openSearchDialog();
     const input = searchbox();
     fireEvent.change(input, { target: { value: "quasar" } });
     let rows = await searchRows();
@@ -570,15 +588,15 @@ describe("project-grouped sidebar search and filter", () => {
       expect(rows[0]).toHaveAttribute("aria-selected", "true"),
     );
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(within(listScroller()).getByText("First hit")).toBeInTheDocument();
-
-    fireEvent.keyDown(input, { key: "Escape" });
     await waitFor(() =>
       expect(
-        screen.queryByRole("listbox", { name: "Search results" }),
+        screen.queryByRole("dialog", { name: "Search threads" }),
       ).toBeNull(),
     );
-    fireEvent.change(input, { target: { value: "again" } });
+
+    await openSearchDialog();
+    const reopened = searchbox();
+    fireEvent.change(reopened, { target: { value: "again" } });
     rows = await searchRows();
     await user.click(screen.getByRole("button", { name: "Clear search" }));
     await waitFor(() =>
@@ -587,6 +605,12 @@ describe("project-grouped sidebar search and filter", () => {
       ).toBeNull(),
     );
     expect(rows).toHaveLength(2);
+    fireEvent.keyDown(searchbox(), { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Search threads" }),
+      ).toBeNull(),
+    );
   });
 
   it("never lets a delayed older answer overwrite the newer query result", async () => {
@@ -610,6 +634,7 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     await sidebar();
+    await openSearchDialog();
     fireEvent.change(searchbox(), { target: { value: "slow" } });
     await waitFor(() => expect(client.http.searchThreads).toHaveBeenCalled());
     fireEvent.change(searchbox(), { target: { value: "fast" } });
@@ -643,6 +668,7 @@ describe("project-grouped sidebar search and filter", () => {
     await waitFor(() =>
       expect(within(list).getByText("Quasar beta thread")).toBeInTheDocument(),
     );
+    await openSearchDialog();
     fireEvent.change(searchbox(), { target: { value: "quasar" } });
     const rows = await searchRows();
     expect(rows).toHaveLength(1);
@@ -660,13 +686,16 @@ describe("project-grouped sidebar search and filter", () => {
     renderApp(client);
     const list = listScroller();
     await within(list).findByText("Alpha thread");
+    await openSearchDialog();
     fireEvent.change(searchbox(), { target: { value: "boom" } });
     await waitFor(() => expect(client.http.searchThreads).toHaveBeenCalled());
+    const results = screen.getByRole("listbox", { name: "Search results" });
     await waitFor(() =>
       expect(
-        screen.queryByRole("listbox", { name: "Search results" }),
-      ).toBeNull(),
+        within(results).getByText("Search is unavailable on this host."),
+      ).toBeInTheDocument(),
     );
+    expect(within(results).queryAllByRole("option")).toHaveLength(0);
     expect(searchbox()).toBeEnabled();
     expect(within(list).getByText("Alpha thread")).toBeInTheDocument();
   });
@@ -691,6 +720,7 @@ describe("project-grouped sidebar search and filter", () => {
 
     renderApp(client);
     await sidebar();
+    await openSearchDialog();
     fireEvent.change(searchbox(), { target: { value: "quasar" } });
     const rows = await searchRows();
     const firstRow = rows[0];
@@ -1161,7 +1191,7 @@ describe("project-grouped sidebar search and filter", () => {
     );
   });
 
-  it("keeps the search and filter controls fixed outside the scrolling thread list", async () => {
+  it("keeps the New Thread and filter controls fixed outside the scrolling thread list", async () => {
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -1174,10 +1204,14 @@ describe("project-grouped sidebar search and filter", () => {
     expect(fixed).toHaveAttribute("data-fixed", "true");
     expect(scroller).toHaveAttribute("data-scroll", "true");
     expect(
-      within(fixed).getByRole("searchbox", { name: "Search threads" }),
+      within(fixed).getByRole("button", { name: "New Thread" }),
     ).toBeInTheDocument();
+    expect(within(fixed).queryByRole("searchbox")).toBeNull();
     expect(
       within(fixed).getByRole("button", { name: "Project filter" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Search threads" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "View options" })).toBeNull();
     expect(scroller.querySelector("[data-thread-card]")).not.toBeNull();
@@ -1185,7 +1219,7 @@ describe("project-grouped sidebar search and filter", () => {
     expect(scroller.contains(archivedRegion())).toBe(false);
   });
 
-  it("starts a No Project draft from the always-visible New thread control", async () => {
+  it("starts a No Project draft from the always-visible New Thread control", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -1197,7 +1231,7 @@ describe("project-grouped sidebar search and filter", () => {
     const fixed = toolbar();
     // The control lives in the fixed toolbar rather than a hover-only row.
     const newThread = within(fixed).getByRole("button", {
-      name: "New thread",
+      name: "New Thread",
     });
     await user.click(newThread);
     const workspace = screen.getByRole("region", {
@@ -1238,6 +1272,7 @@ describe("project-grouped sidebar search and filter", () => {
     expect(client.http.listThreads).toHaveBeenCalledWith("proj-a");
     expect(client.http.listThreads).toHaveBeenCalledWith("proj-b");
     expect(client.http.listThreads).toHaveBeenCalledWith("proj-c");
+    await openSearchDialog();
     fireEvent.change(searchbox(), { target: { value: "needle" } });
     const rows = await searchRows();
     expect(rows).toHaveLength(1);

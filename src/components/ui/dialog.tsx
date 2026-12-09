@@ -8,6 +8,10 @@ export type DialogProps = {
   title: string;
   description?: string;
   className?: string;
+  /** Additional styling for the title, such as hiding it visually. */
+  titleClassName?: string;
+  /** Additional styling for the content wrapper. */
+  bodyClassName?: string;
   children: ReactNode;
 };
 
@@ -22,6 +26,8 @@ export function Dialog({
   title,
   description,
   className,
+  titleClassName,
+  bodyClassName,
   children,
 }: DialogProps) {
   return (
@@ -36,7 +42,12 @@ export function Dialog({
             className,
           )}
         >
-          <BaseDialog.Title className="text-sm font-semibold text-foreground">
+          <BaseDialog.Title
+            className={cn(
+              "text-sm font-semibold text-foreground",
+              titleClassName,
+            )}
+          >
             {title}
           </BaseDialog.Title>
           {description ? (
@@ -44,7 +55,7 @@ export function Dialog({
               {description}
             </BaseDialog.Description>
           ) : null}
-          <div className="mt-3">{children}</div>
+          <div className={cn("mt-3", bodyClassName)}>{children}</div>
         </BaseDialog.Popup>
       </BaseDialog.Portal>
     </BaseDialog.Root>

@@ -4,7 +4,6 @@ import type {
   Project,
   ProviderSummary,
   Thread,
-  ThreadSearchResult,
   Workspace,
 } from "@braid/protocol-ts";
 import { ChevronDown, ChevronRight } from "lucide-react";
@@ -20,7 +19,6 @@ import { cn } from "@/lib/utils";
 import { SnoozeDialog } from "./SnoozeDialog";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { ThreadRow } from "./ThreadRow";
-import { ThreadSearchResults } from "./ThreadSearchResults";
 import {
   extractHandoffFromProvider,
   formatThreadModelLabel,
@@ -49,14 +47,6 @@ const MINUTE_MS = 60_000;
 /** How a new thread selects its checkout. */
 export type NewThreadWorkspaceMode = "auto" | "worktree" | "main";
 
-/** A settled search that replaces the regular list. */
-export type ThreadListSearch = {
-  results: ThreadSearchResult[];
-  highlightedIndex: number;
-  onSelect: (result: ThreadSearchResult) => void;
-  onHighlight?: (index: number) => void;
-};
-
 export type ThreadListColumnProps = {
   /** Projects in display order; supply badge labels, paths and default branches. */
   projects?: Project[];
@@ -79,8 +69,6 @@ export type ThreadListColumnProps = {
   onNewThread?: (mode: NewThreadWorkspaceMode) => void;
   /** Opens a thread in the named project instead of the selected one. */
   onCreateThread?: (projectId: string) => void;
-  /** A settled search whose rows replace the regular list. */
-  search?: ThreadListSearch | null;
   /** Opens the settings dialog focused on the named project. */
   onOpenProjectSettings?: (projectId: string) => void;
   /** Deletes the named project; a rejection keeps the row in place. */
@@ -182,9 +170,9 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
 /**
  * Sidebar thread list. Active conversations render as a cross-project flat
  * stream of three-row cards ordered pinned-then-newest-first, each carrying
- * its own project badge, host footer and hover detail card. An active search
- * replaces the list, Snoozed sits in one global section inside the scroll
- * area, and Archived stays fixed above the footer with upward pagination.
+ * its own project badge, host footer and hover detail card. Snoozed sits in one
+ * global section inside the scroll area, and Archived stays fixed above the
+ * footer with upward pagination; conversation search lives in its own dialog.
  */
 export function ThreadListColumn({
   projects = [],
@@ -196,7 +184,6 @@ export function ThreadListColumn({
   workspacesById,
   activitiesByThread,
   onSelectThread,
-  search,
   projectsCollapsed = false,
   noProjectThreads,
   noProjectProject,
@@ -490,59 +477,42 @@ export function ThreadListColumn({
         data-scroll="true"
         className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5"
       >
-        {search ? (
-          <ThreadSearchResults
-            results={search.results}
-            projects={displayProjects}
-            noProjectLabel={noProjectPlaceholder.name}
-            highlightedIndex={search.highlightedIndex}
-            onSelect={search.onSelect}
-            onHighlight={search.onHighlight}
-          />
-        ) : (
-          <>
-            {projectsCollapsed ? null : (
-              <div id="sidebar-threads-list" className="flex flex-col gap-1.5">
-                {activeThreads.length === 0 ? (
-                  snoozedThreads.length === 0 ? (
-                    <p className="px-2 py-1 text-xs text-muted-foreground">
-                      {displayProjects.length === 0
-                        ? "No projects yet."
-                        : "No conversations yet."}
-                    </p>
-                  ) : null
-                ) : (
-                  activeThreads.map((thread) =>
-                    renderThreadRow(
-                      thread,
-                      projectForThread(thread),
-                      activeThreads,
-                    ),
-                  )
-                )}
-              </div>
+        {projectsCollapsed ? null : (
+          <div id="sidebar-threads-list" className="flex flex-col gap-1.5">
+            {activeThreads.length === 0 ? (
+              snoozedThreads.length === 0 ? (
+                <p className="px-2 py-1 text-xs text-muted-foreground">
+                  {displayProjects.length === 0
+                    ? "No projects yet."
+                    : "No conversations yet."}
+                </p>
+              ) : null
+            ) : (
+              activeThreads.map((thread) =>
+                renderThreadRow(
+                  thread,
+                  projectForThread(thread),
+                  activeThreads,
+                ),
+              )
             )}
-            {snoozedThreads.length === 0 ? null : (
-              <section
-                aria-label="Snoozed"
-                data-inbox-section="snoozed"
-                className="flex flex-col gap-1.5"
-              >
-                <SectionHeader
-                  title="Snoozed"
-                  count={snoozedThreads.length}
-                  dot={highestPriorityDot(snoozedThreads)}
-                />
-                {snoozedThreads.map((thread) =>
-                  renderThreadRow(
-                    thread,
-                    projectForThread(thread),
-                    snoozedThreads,
-                  ),
-                )}
-              </section>
+          </div>
+        )}
+        {snoozedThreads.length === 0 ? null : (
+          <section
+            aria-label="Snoozed"
+            data-inbox-section="snoozed"
+            className="flex flex-col gap-1.5"
+          >
+            <SectionHeader
+              title="Snoozed"
+              count={snoozedThreads.length}
+              dot={highestPriorityDot(snoozedThreads)}
+            />
+            {snoozedThreads.map((thread) =>
+              renderThreadRow(thread, projectForThread(thread), snoozedThreads),
             )}
-          </>
+          </section>
         )}
       </div>
       <section

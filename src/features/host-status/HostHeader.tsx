@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, PanelLeft } from "lucide-react";
+import { ChevronLeft, ChevronRight, PanelLeft, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export type HostHeaderProps = {
@@ -17,16 +17,19 @@ export type HostHeaderProps = {
   onHome?: () => void;
   /** Collapses the desktop sidebar pane. */
   onCollapse?: () => void;
+  /** Opens the conversation search dialog. */
+  onSearch?: () => void;
 };
 
 /** Compact icon control used by the history and collapse actions. */
 const iconControlClass =
-  "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
+  "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
 
 /**
- * Sidebar brand and history row. The Braid mark is the home action and sits
- * beside the bounded history controls; host status and switching live in the
- * composer, so this bar only navigates and collapses the sidebar.
+ * Sidebar brand and history row. The oversized Braid mark is the home action,
+ * the collapse control sits beside it, and the bounded history controls follow;
+ * host status and switching live in the composer. The right edge opens the
+ * conversation search dialog instead of carrying a persistent search field.
  */
 export function HostHeader({
   macTitlebar = false,
@@ -36,12 +39,13 @@ export function HostHeader({
   onForward,
   onHome,
   onCollapse,
+  onSearch,
 }: HostHeaderProps) {
   return (
     <header
       className={cn(
         "flex flex-wrap items-center gap-1.5 px-2 py-1.5",
-        macTitlebar && "h-[52px] flex-nowrap py-0 pr-2 select-none",
+        macTitlebar && "h-16 flex-nowrap gap-0 py-0 pr-2 select-none",
       )}
       data-tauri-drag-region={macTitlebar ? "deep" : undefined}
       data-traffic-light-inset={macTitlebar ? "" : undefined}
@@ -52,14 +56,23 @@ export function HostHeader({
         aria-label="Braid home"
         title="Braid home"
         onClick={onHome}
-        className={cn(iconControlClass, "size-8")}
+        className={cn(iconControlClass, "size-12")}
       >
         <img
           src="/favicon.svg"
           alt=""
           aria-hidden="true"
-          className="size-6 shrink-0 invert opacity-90"
+          className="size-12 shrink-0 invert opacity-90"
         />
+      </button>
+      <button
+        type="button"
+        aria-label="Collapse sidebar"
+        title="Collapse sidebar"
+        onClick={onCollapse}
+        className={cn(iconControlClass, "ml-0.5")}
+      >
+        <PanelLeft aria-hidden="true" className="size-4" />
       </button>
       <div className="flex shrink-0 items-center gap-0.5">
         <button
@@ -85,12 +98,12 @@ export function HostHeader({
       </div>
       <button
         type="button"
-        aria-label="Collapse sidebar"
-        title="Collapse sidebar"
-        onClick={onCollapse}
+        aria-label="Search threads"
+        title="Search threads"
+        onClick={onSearch}
         className={cn(iconControlClass, "ml-auto")}
       >
-        <PanelLeft aria-hidden="true" className="size-4" />
+        <Search aria-hidden="true" className="size-4" />
       </button>
     </header>
   );

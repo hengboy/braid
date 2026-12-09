@@ -58,7 +58,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderPlus, PanelLeft, Search, SquarePen, X } from "lucide-react";
+import { FolderPlus, PanelLeft, SquarePen } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -72,7 +72,6 @@ import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { useEscapeDismiss } from "../components/ui/escape-layer";
-import { Input } from "../components/ui/input";
 import { buildPaletteItems, CommandPalette } from "../features/command-palette";
 import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
@@ -106,9 +105,9 @@ import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter"
 import { WorkbenchPanel } from "../features/review";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { resolveComposerDefaults } from "../features/thread/composerDefaults";
+import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
-import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError, failureOf } from "../lib/errors";
 import type {
@@ -534,11 +533,6 @@ export function App({ client, manager }: AppProps) {
   useEffect(() => {
     setFilterProjectIds([]);
   }, [client.hostId]);
-  const search = useThreadSearch({
-    http: client.http,
-    loadedThreads: knownThreadRows,
-    projectIds: filterProjectIds.length > 0 ? filterProjectIds : undefined,
-  });
   // The filter narrows only what the sidebar renders; the workspace keeps its
   // complete project projection so selection and review are unaffected.
   const sidebarThreadsByProject = useMemo(() => {
@@ -555,14 +549,6 @@ export function App({ client, manager }: AppProps) {
   };
   const noProjectVisible =
     filterProjectIds.length === 0 || filterProjectIds.includes(NO_PROJECT_ID);
-  const searchList = search.active
-    ? {
-        results: search.results,
-        highlightedIndex: search.highlightedIndex,
-        onSelect: openSearchResult,
-        onHighlight: search.setHighlightedIndex,
-      }
-    : null;
   const followUpBehavior: FollowUpBehavior = state.followUpBehavior;
   const preferences = state.preferences;
   // A fresh draft and a newly created thread both start from the last-used
@@ -699,6 +685,7 @@ export function App({ client, manager }: AppProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** Keyboard-invoked command palette visibility. */
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   /** Project card the settings dialog focuses when opened from its row. */
   const [focusedProjectId, setFocusedProjectId] = useState<string | null>(null);
   const [hostsOpen, setHostsOpen] = useState(false);
@@ -2993,6 +2980,7 @@ export function App({ client, manager }: AppProps) {
           onForward={navigateForward}
           onHome={goToHome}
           onCollapse={() => setSidebarCollapsed(true)}
+          onSearch={() => setSearchOpen(true)}
         />
       </div>
       <SidebarProviderUpdatePill
@@ -3004,54 +2992,19 @@ export function App({ client, manager }: AppProps) {
         data-fixed="true"
         className="flex shrink-0 items-center gap-1 px-3 pb-2"
       >
-        <div className="relative min-w-0 flex-1">
-          <Search
-            aria-hidden="true"
-            className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
-          />
-          <Input
-            type="search"
-            aria-label="Search threads"
-            placeholder="Search threads"
-            value={search.query}
-            onChange={(event) => search.setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape" && search.query) {
-                event.preventDefault();
-                search.clear();
-                return;
-              }
-              if (!search.active) {
-                return;
-              }
-              if (event.key === "ArrowDown") {
-                event.preventDefault();
-                search.moveHighlight(1);
-              } else if (event.key === "ArrowUp") {
-                event.preventDefault();
-                search.moveHighlight(-1);
-              } else if (event.key === "Enter") {
-                const row = search.results[search.highlightedIndex];
-                if (row) {
-                  event.preventDefault();
-                  openSearchResult(row);
-                }
-              }
-            }}
-            className="pr-7 pl-7"
-          />
-          {search.query ? (
-            <button
-              type="button"
-              aria-label="Clear search"
-              title="Clear search"
-              onClick={search.clear}
-              className="absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-            >
-              <X aria-hidden="true" className="size-3.5" />
-            </button>
-          ) : null}
-        </div>
+        <Button
+          size="sm"
+          variant="secondary"
+          title="New thread"
+          onClick={() => {
+            setToolPage(null);
+            goToHome();
+          }}
+          className="min-w-0 flex-1 justify-start gap-1.5"
+        >
+          <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
+          New Thread
+        </Button>
         <SidebarProjectFilter
           projects={knownProjects}
           selectedProjectIds={filterProjectIds}
@@ -3081,18 +3034,6 @@ export function App({ client, manager }: AppProps) {
           className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
         >
           <FolderPlus aria-hidden="true" className="size-3.5" />
-        </button>
-        <button
-          type="button"
-          aria-label="New thread"
-          title="New thread"
-          onClick={() => {
-            setToolPage(null);
-            goToHome();
-          }}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-        >
-          <SquarePen aria-hidden="true" className="size-3.5" />
         </button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
@@ -3138,7 +3079,6 @@ export function App({ client, manager }: AppProps) {
           noProjectProject={noProjectProject}
           archivedThreads={sidebarArchivedThreads}
           storedArchivedThreads={sidebarStoredArchivedThreads}
-          search={searchList}
           onArchiveThread={archiveThread}
           onUnarchiveThread={unarchiveThread}
           onRenameThread={renameThread}
@@ -3676,6 +3616,16 @@ export function App({ client, manager }: AppProps) {
         open={paletteOpen}
         items={paletteItems}
         onOpenChange={setPaletteOpen}
+      />
+      <ThreadSearchDialog
+        open={searchOpen}
+        onOpenChange={setSearchOpen}
+        http={client.http}
+        loadedThreads={knownThreadRows}
+        projectIds={filterProjectIds.length > 0 ? filterProjectIds : undefined}
+        projects={knownProjects}
+        noProjectLabel={noProjectProject?.name ?? "No Project"}
+        onSelect={openSearchResult}
       />
       <HostSettingsDialog
         // Device rows and their pending request belong to one host at a time.

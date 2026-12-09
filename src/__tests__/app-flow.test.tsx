@@ -11770,14 +11770,14 @@ describe("Step 3 draft landing and composer context", () => {
       within(workspace).queryByText("Start a new thread"),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "New thread" }),
+      screen.queryByRole("button", { name: "New Thread" }),
     ).not.toBeInTheDocument();
     client.store.setPreferences({ layout: { sidebarCollapsed: false } });
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
     });
     expect(
-      within(sidebar).getByRole("button", { name: "New thread" }),
+      within(sidebar).getByRole("button", { name: "New Thread" }),
     ).toBeInTheDocument();
     await user.click(
       within(sidebar).getByRole("button", { name: "Project filter" }),

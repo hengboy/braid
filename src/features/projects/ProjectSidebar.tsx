@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { failureOr } from "@/lib/errors";
 import { getPlatform, type PlatformMode } from "@/platform";
-import { ThreadListColumn, type ThreadListSearch } from "../thread";
+import { ThreadListColumn } from "../thread";
 import {
   RemoteDirectoryBrowser,
   type RemoteFsListing,
@@ -77,8 +77,6 @@ export type ProjectSidebarProps = {
   onUnarchiveThread?: (threadId: string) => void;
   onRenameThread?: (threadId: string, title: string) => void;
   onDeleteThread?: (threadId: string) => void;
-  /** A settled search whose rows replace the list. */
-  search?: ThreadListSearch | null;
   onPinThread?: (threadId: string) => void;
   onUnpinThread?: (threadId: string) => void;
   onSnoozeThreads?: (threadIds: string[], snoozedUntil: number) => void;
@@ -123,7 +121,6 @@ export function ProjectSidebar({
   onUnarchiveThread,
   onRenameThread,
   onDeleteThread,
-  search,
   onPinThread,
   onUnpinThread,
   onSnoozeThreads,
@@ -295,7 +292,6 @@ export function ProjectSidebar({
         projects={projects}
         threadsByProject={threadsByProject}
         threads={threads}
-        search={search}
         selectedProjectId={selectedProjectId}
         selectedThreadId={selectedThreadId}
         hostName={hostName}

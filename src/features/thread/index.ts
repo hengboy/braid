@@ -7,12 +7,11 @@ export {
   type NewThreadWorkspaceMode,
   ThreadListColumn,
   type ThreadListColumnProps,
-  type ThreadListSearch,
 } from "./ThreadListColumn";
 export {
-  ThreadSearchResults,
-  type ThreadSearchResultsProps,
-} from "./ThreadSearchResults";
+  ThreadSearchDialog,
+  type ThreadSearchDialogProps,
+} from "./ThreadSearchDialog";
 export { ProjectBadge } from "./thread-card-meta";
 export {
   type ThreadSearchHttp,
