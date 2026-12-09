@@ -283,19 +283,25 @@ async fn host_identity_is_stable_uuid_v7_with_private_file() {
 }
 
 #[tokio::test]
-async fn host_identity_replaces_the_legacy_default_display_name() {
+async fn host_identity_replaces_generated_display_names() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("host.json");
-    std::fs::write(
-        &path,
-        r#"{"host_id":"01a22a67-e4cf-70c9-830e-58093a74842e","display_name":"Braid Host"}"#,
-    )
-    .expect("seed legacy identity");
+    for generated in ["Braid Host", "Local Host"] {
+        let path = dir.path().join(format!("host-{generated}.json"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"host_id":"01a22a67-e4cf-70c9-830e-58093a74842e","display_name":"{generated}"}}"#
+            ),
+        )
+        .expect("seed generated identity");
 
-    let loaded = HostIdentity::load_or_create(&path).expect("load legacy identity");
+        let loaded = HostIdentity::load_or_create(&path).expect("load generated identity");
 
-    assert_eq!(loaded.host_id, "01a22a67-e4cf-70c9-830e-58093a74842e");
-    assert_eq!(loaded.display_name, "Local Host");
+        assert_eq!(loaded.host_id, "01a22a67-e4cf-70c9-830e-58093a74842e");
+        assert!(!loaded.display_name.is_empty());
+        assert_ne!(loaded.display_name, "Local Host");
+        assert_ne!(loaded.display_name, "Braid Host");
+    }
 }
 
 #[tokio::test]
