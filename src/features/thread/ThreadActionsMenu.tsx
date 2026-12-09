@@ -1,4 +1,15 @@
-import { MoreHorizontal } from "lucide-react";
+import {
+  Archive,
+  ArchiveRestore,
+  Copy,
+  Folder,
+  FolderTree,
+  Hash,
+  MessageSquareText,
+  MoreHorizontal,
+  Pencil,
+  Trash2,
+} from "lucide-react";
 import {
   Menu,
   MenuItem,
@@ -40,18 +51,51 @@ export function ThreadActionsMenu({
       triggerLabel="Thread actions"
       trigger={<MoreHorizontal aria-hidden="true" className="size-3.5" />}
     >
-      <MenuItem onClick={onRename}>Rename</MenuItem>
-      <MenuSubmenu label="Copy">
-        <MenuItem onClick={() => onCopy("thread_name")}>Thread name</MenuItem>
-        <MenuItem onClick={() => onCopy("thread_id")}>Thread ID</MenuItem>
-        <MenuItem onClick={() => onCopy("project_name")}>Project name</MenuItem>
-        <MenuItem onClick={() => onCopy("project_path")}>Project path</MenuItem>
+      <MenuItem icon={<Pencil className="size-3.5" />} onClick={onRename}>
+        Rename
+      </MenuItem>
+      <MenuSubmenu label="Copy" icon={<Copy className="size-3.5" />}>
+        <MenuItem
+          icon={<MessageSquareText className="size-3.5" />}
+          onClick={() => onCopy("thread_name")}
+        >
+          Thread name
+        </MenuItem>
+        <MenuItem
+          icon={<Hash className="size-3.5" />}
+          onClick={() => onCopy("thread_id")}
+        >
+          Thread ID
+        </MenuItem>
+        <MenuItem
+          icon={<Folder className="size-3.5" />}
+          onClick={() => onCopy("project_name")}
+        >
+          Project name
+        </MenuItem>
+        <MenuItem
+          icon={<FolderTree className="size-3.5" />}
+          onClick={() => onCopy("project_path")}
+        >
+          Project path
+        </MenuItem>
       </MenuSubmenu>
-      <MenuItem onClick={archived ? onUnarchive : onArchive}>
+      <MenuItem
+        icon={
+          archived ? (
+            <ArchiveRestore className="size-3.5" />
+          ) : (
+            <Archive className="size-3.5" />
+          )
+        }
+        onClick={archived ? onUnarchive : onArchive}
+      >
         {archived ? "Unarchive" : "Archive"}
       </MenuItem>
       <MenuSeparator />
-      <MenuItem onClick={onDelete}>Delete</MenuItem>
+      <MenuItem icon={<Trash2 className="size-3.5" />} onClick={onDelete}>
+        Delete
+      </MenuItem>
     </Menu>
   );
 }

@@ -1,4 +1,10 @@
-import { MoreHorizontal } from "lucide-react";
+import {
+  Copy,
+  FolderOpen,
+  MoreHorizontal,
+  Settings,
+  Trash2,
+} from "lucide-react";
 import { Menu, MenuItem, MenuSeparator } from "@/components/ui/menu";
 
 export type ProjectActionsMenuProps = {
@@ -27,13 +33,27 @@ export function ProjectActionsMenu({
       triggerLabel="Project actions"
       trigger={<MoreHorizontal aria-hidden="true" className="size-3.5" />}
     >
-      <MenuItem onClick={onCopyName}>Copy Project Name</MenuItem>
-      <MenuItem onClick={onOpenSettings}>Project Settings</MenuItem>
+      <MenuItem icon={<Copy className="size-3.5" />} onClick={onCopyName}>
+        Copy Project Name
+      </MenuItem>
+      <MenuItem
+        icon={<Settings className="size-3.5" />}
+        onClick={onOpenSettings}
+      >
+        Project Settings
+      </MenuItem>
       {showRevealInFinder ? (
-        <MenuItem onClick={onRevealInFinder}>Reveal in Finder</MenuItem>
+        <MenuItem
+          icon={<FolderOpen className="size-3.5" />}
+          onClick={onRevealInFinder}
+        >
+          Reveal in Finder
+        </MenuItem>
       ) : null}
       <MenuSeparator />
-      <MenuItem onClick={onDelete}>Delete Project</MenuItem>
+      <MenuItem icon={<Trash2 className="size-3.5" />} onClick={onDelete}>
+        Delete Project
+      </MenuItem>
     </Menu>
   );
 }

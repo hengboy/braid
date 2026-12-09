@@ -564,7 +564,7 @@ export function ThreadListColumn({
                       const controlsId = `project-threads-${group.projectId}`;
                       return (
                         <li key={group.projectId} className="flex flex-col">
-                          <div className="group relative flex flex-col">
+                          <div className="group/project relative flex flex-col">
                             <ProjectHeader
                               projectId={group.projectId}
                               name={projectNameForId(group.projectId)}
@@ -583,8 +583,8 @@ export function ThreadListColumn({
                               <div
                                 className={cn(
                                   "pointer-events-none absolute top-1 right-1 flex items-center gap-0.5 opacity-0 transition-opacity",
-                                  "group-hover:pointer-events-auto group-hover:opacity-100",
-                                  "group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+                                  "group-hover/project:pointer-events-auto group-hover/project:opacity-100",
+                                  "group-focus-within/project:pointer-events-auto group-focus-within/project:opacity-100",
                                 )}
                               >
                                 {onCreateThread ? (

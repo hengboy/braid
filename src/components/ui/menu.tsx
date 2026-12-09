@@ -62,20 +62,35 @@ export function Menu({
 
 export type MenuItemProps = {
   children: ReactNode;
+  /** Optional leading icon, hidden from assistive technology. */
+  icon?: ReactNode;
   onClick?: () => void;
 };
 
+function MenuIcon({ icon }: { icon: ReactNode }) {
+  return (
+    <span aria-hidden="true" className="shrink-0">
+      {icon}
+    </span>
+  );
+}
+
 /** One actionable menu row. */
-export function MenuItem({ children, onClick }: MenuItemProps) {
+export function MenuItem({ children, icon, onClick }: MenuItemProps) {
   return (
     <BaseMenu.Item className={ITEM_CLASS} onClick={onClick}>
-      {children}
+      <span className="flex min-w-0 items-center gap-2">
+        {icon ? <MenuIcon icon={icon} /> : null}
+        <span className="truncate">{children}</span>
+      </span>
     </BaseMenu.Item>
   );
 }
 
 export type MenuSubmenuProps = {
   label: string;
+  /** Optional leading icon, hidden from assistive technology. */
+  icon?: ReactNode;
   children: ReactNode;
 };
 
@@ -83,7 +98,7 @@ export type MenuSubmenuProps = {
  * A nested menu opened by activating its trigger rather than by hovering, so
  * pointer, keyboard and assistive activation all take the same path.
  */
-export function MenuSubmenu({ label, children }: MenuSubmenuProps) {
+export function MenuSubmenu({ label, icon, children }: MenuSubmenuProps) {
   const [open, setOpen] = useState(false);
   return (
     <BaseMenu.SubmenuRoot open={open} onOpenChange={setOpen}>
@@ -96,7 +111,10 @@ export function MenuSubmenu({ label, children }: MenuSubmenuProps) {
         className={ITEM_CLASS}
         aria-label={label}
       >
-        <span>{label}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          {icon ? <MenuIcon icon={icon} /> : null}
+          <span className="truncate">{label}</span>
+        </span>
         <ChevronRight aria-hidden="true" className="size-3.5 shrink-0" />
       </BaseMenu.SubmenuTrigger>
       <BaseMenu.Portal>
