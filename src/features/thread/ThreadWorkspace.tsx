@@ -59,6 +59,8 @@ export type ThreadWorkspaceProps = {
   workspace?: Workspace | null;
   /** Current branch of the draft's target project before a thread binds one. */
   draftBranch?: string;
+  /** Whether the target project is a Git repository the host can isolate worktrees from. */
+  repositoryAvailable?: boolean;
   /** Whether this thread solely owns an active isolated worktree. */
   workspaceExclusive?: boolean;
   /** Committed warning activities of the selected thread. */
@@ -292,6 +294,7 @@ export function ThreadWorkspace({
   onUploadAttachment,
   onGetAttachment,
   contextChips,
+  repositoryAvailable,
   onLoadAgentExtensions,
   reviewOpen,
   onToggleReview,
@@ -584,6 +587,7 @@ export function ThreadWorkspace({
                 descriptor={descriptor}
                 running={false}
                 branchName={draftBranch}
+                repositoryAvailable={repositoryAvailable}
                 followUpBehavior={followUpBehavior}
                 onFollowUpChange={onFollowUpChange}
                 onSubmit={onComposerSubmit}
@@ -1004,6 +1008,7 @@ export function ThreadWorkspace({
               onSubmit={onComposerSubmit}
               workspace={workspace}
               hideContextBar={!isFreshThread}
+              repositoryAvailable={repositoryAvailable}
               onToggleHosts={onToggleHosts}
               hostsOpen={hostsOpen}
               onCloseHosts={onCloseHosts}

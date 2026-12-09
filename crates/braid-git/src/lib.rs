@@ -139,6 +139,15 @@ pub fn current_branch(root: &Path) -> Result<String, GitError> {
     Ok(branch)
 }
 
+/// Whether `root` is inside a Git working tree this host can isolate worktrees from.
+///
+/// The probe matches the one the diff and watcher paths use, so a project registered on a
+/// subdirectory of a repository reports the repository that owns it. A missing directory is not a
+/// repository, and a failed probe is reported as `false` rather than surfacing an error.
+pub fn is_repository(root: &Path) -> bool {
+    root.is_dir() && git_succeeds(root, &args(&["rev-parse", "--git-dir"]))
+}
+
 /// Initialize a Git repository at `root` whose `HEAD` starts on `default_branch`.
 ///
 /// The repository is created with `git init -b <branch>`; an older Git that does not understand

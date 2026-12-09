@@ -23,6 +23,7 @@ import type {
   ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
+  ProjectRepositoryResponse,
   PtyCreateRequest,
   PtySessionInfo,
   PtySessionsResponse,
@@ -291,6 +292,21 @@ export class HttpClient {
       `/api/projects/${encodeURIComponent(projectId)}/workspaces`,
     );
     return response.workspaces;
+  }
+
+  /**
+   * Whether one project's root is a Git repository the host can isolate worktrees from.
+   *
+   * The host reads the working tree on every call, so a repository initialized after the
+   * project was registered starts answering `true`.
+   */
+  async getProjectRepository(
+    projectId: string,
+  ): Promise<ProjectRepositoryResponse> {
+    return this.send<ProjectRepositoryResponse>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/repository`,
+    );
   }
 
   /** Paginated diff of one project, optionally scoped to a workspace or turn. */

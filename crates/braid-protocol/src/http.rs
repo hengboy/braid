@@ -91,6 +91,17 @@ pub struct ProjectDefaultsResponse {
     pub default_projects_dir: Option<String>,
 }
 
+/// Whether one project's root is a Git repository this host can isolate worktrees from.
+///
+/// Returned by `GET /api/projects/:id/repository`. The answer follows the working tree, so a
+/// project becomes isolatable as soon as `git init` runs in its root.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ProjectRepositoryResponse {
+    pub is_repository: bool,
+}
+
 /// Request body for initializing a new local Git project.
 ///
 /// `parent_dir` falls back to the host's advertised default projects directory, and

@@ -28,8 +28,9 @@ use braid_protocol::domain::{
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{
     CheckpointsResponse, CommitMessageRequest, CommitMessageResponse, PaginatedDiffResponse,
-    PtyCreateRequest, PtySessionInfo, PtySessionsResponse, PullRequestRecord, PullRequestState,
-    PullRequestsResponse, QuickActionsResponse, WorkspacesResponse,
+    ProjectRepositoryResponse, PtyCreateRequest, PtySessionInfo, PtySessionsResponse,
+    PullRequestRecord, PullRequestState, PullRequestsResponse, QuickActionsResponse,
+    WorkspacesResponse,
 };
 use braid_pty::PtyError;
 
@@ -64,6 +65,22 @@ pub(crate) async fn list_workspaces(
     let mut workspaces = state.storage.list_workspaces(&project_id).await?;
     refresh_main_branch(&mut workspaces, &project.root_path).await;
     Ok(Json(WorkspacesResponse { workspaces }))
+}
+
+/// Report whether one project's root is a Git repository this host can isolate worktrees from.
+///
+/// The probe reads the working tree instead of a stored flag, so a directory that gains a
+/// repository later starts answering `true` without re-registering the project.
+pub(crate) async fn project_repository(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(project_id): UrlPath<String>,
+) -> Result<Json<ProjectRepositoryResponse>, ApiError> {
+    let project = require_project(&state, &project_id).await?;
+    let root = PathBuf::from(&project.root_path);
+    let is_repository = tokio::task::spawn_blocking(move || braid_git::is_repository(&root))
+        .await
+        .unwrap_or(false);
+    Ok(Json(ProjectRepositoryResponse { is_repository }))
 }
 
 /// Replace the main workspace's stored branch with the checkout's current branch when readable.

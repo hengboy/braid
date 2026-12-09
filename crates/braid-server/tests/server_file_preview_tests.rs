@@ -339,6 +339,41 @@ async fn project_file_get_on(
     }
 }
 
+async fn repository_get_on(state: &Arc<ServerState>, project_id: &str) -> FileResponse {
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(format!("/api/projects/{project_id}/repository"))
+        .body(Body::empty())
+        .expect("repository request");
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {TOKEN}")).expect("bearer header"),
+    );
+    request
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>(SocketAddr::from((
+            [127, 0, 0, 1],
+            51_515,
+        ))));
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("repository body")
+        .to_vec();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    FileResponse {
+        status,
+        headers,
+        bytes,
+        json,
+    }
+}
+
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
@@ -1118,6 +1153,28 @@ async fn project_file_route_refuses_escape_invalid_targets_and_bad_requests() {
     let removed = project_file_get(&rig, &removed_project.project_id, Some("missing.txt")).await;
     assert_eq!(removed.status, StatusCode::NOT_FOUND);
     assert_eq!(removed.json["code"].as_str(), Some("not_found"));
+}
+
+/// The repository probe follows the working tree: a plain directory answers false, `git init`
+/// flips it to true without re-registering the project, and an unknown id is not found.
+#[tokio::test]
+async fn repository_route_reports_git_roots_and_plain_directories() {
+    let rig = new_rig().await;
+
+    let plain = repository_get_on(&rig.state, &rig.project_id).await;
+    assert_eq!(plain.status, StatusCode::OK);
+    assert_eq!(plain.json, json!({ "is_repository": false }));
+
+    let home = TempDir::new().expect("git home");
+    git_ok(&rig.project_root, home.path(), &["init", "-b", "main"]);
+
+    let repository = repository_get_on(&rig.state, &rig.project_id).await;
+    assert_eq!(repository.status, StatusCode::OK);
+    assert_eq!(repository.json, json!({ "is_repository": true }));
+
+    let unknown = repository_get_on(&rig.state, "project-that-does-not-exist").await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.json["code"].as_str(), Some("not_found"));
 }
 
 struct SearchResponse {

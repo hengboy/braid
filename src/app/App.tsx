@@ -38,6 +38,7 @@ import type {
   ProjectDefaultsResponse,
   ProjectIssues,
   ProjectPullRequests,
+  ProjectRepositoryResponse,
   ProviderSummary,
   PtySessionInfo,
   PullRequestRecord,
@@ -108,7 +109,7 @@ import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { useThreadSearch } from "../features/thread/useThreadSearch";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
-import { describeError } from "../lib/errors";
+import { describeError, failureOf } from "../lib/errors";
 import { asRecord } from "../lib/record";
 import type {
   DesktopEnvironment,
@@ -184,6 +185,10 @@ export type AppHttp = {
   getProjectFile?: (projectId: string, path: string) => Promise<Blob>;
   pair: (request: PairRequest) => Promise<PairResponse>;
   listWorkspaces?: (projectId: string) => Promise<Workspace[]>;
+  /** Whether a project's root is a Git repository the host can isolate. */
+  getProjectRepository?: (
+    projectId: string,
+  ) => Promise<ProjectRepositoryResponse>;
   getDiff?: (
     projectId: string,
     params?: DiffQueryParams,
@@ -1377,6 +1382,30 @@ export function App({ client, manager }: AppProps) {
     return [...byId.values()];
   }, [host?.workspacesByProject, selectedProjectId, workspacesQuery.data]);
 
+  // The Branch menu offers an isolated checkout only where the host can create
+  // one. The probe reads the working tree, so a repository initialized after the
+  // project was registered becomes selectable without a reload; an older host
+  // without the route leaves the entry enabled.
+  const repositoryProjectId =
+    selectedThread?.project_id ?? newThreadProjectTarget;
+  const repositoryQuery = useQuery({
+    queryKey: [
+      client.hostId,
+      "project",
+      "repository",
+      repositoryProjectId ?? "",
+    ],
+    queryFn: () =>
+      client.http.getProjectRepository?.(repositoryProjectId ?? "") ??
+      Promise.resolve(null),
+    enabled: Boolean(
+      repositoryProjectId &&
+        repositoryProjectId !== NO_PROJECT_ID &&
+        client.http.getProjectRepository,
+    ),
+  });
+  const repositoryAvailable = repositoryQuery.data?.is_repository;
+
   const workspaceFor = (thread: Thread): Workspace => {
     const projectId = thread.project_id || selectedProjectId || "";
     const known = knownWorkspaces.find(
@@ -2040,6 +2069,13 @@ export function App({ client, manager }: AppProps) {
     }
     const created = createdThreadFromCommand(result);
     if (!created) {
+      // A rejected command is a receipt, not a thrown error: the host answers
+      // `status: "rejected"` with the reason, so a caller that only catches
+      // exceptions would drop the failure and leave the click silent.
+      const failure = failureOf(result);
+      if (failure || asRecord(result)?.status === "rejected") {
+        setCommandError(failure ?? "The host rejected the new thread.");
+      }
       return;
     }
     const current = client.store.getState().hosts[client.hostId]?.threads ?? [];
@@ -2192,6 +2228,10 @@ export function App({ client, manager }: AppProps) {
       }
       const created = createdThreadFromCommand(result);
       if (!created) {
+        const failure = failureOf(result);
+        if (failure || asRecord(result)?.status === "rejected") {
+          setCommandError(failure ?? "The host rejected the new thread.");
+        }
         return false;
       }
       const current =
@@ -3121,6 +3161,7 @@ export function App({ client, manager }: AppProps) {
         onGetWorkspaceFile={getWorkspaceFile}
         workspace={workspace}
         draftBranch={draftBranch}
+        repositoryAvailable={repositoryAvailable}
         attachments={attachments}
         activities={activities}
         workspaceExclusive={workspaceExclusive}
