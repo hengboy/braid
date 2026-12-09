@@ -23,6 +23,7 @@ use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{AttachmentInfo, AttachmentsResponse};
 use uuid::Uuid;
 
+use crate::download;
 use crate::router::ApiError;
 use crate::state::ServerState;
 
@@ -183,17 +184,10 @@ pub(crate) async fn download(
         header::CONTENT_TYPE,
         download_content_type(&record.mime_type),
     );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("sandbox"),
-    );
+    download::harden(headers);
     headers.insert(
         header::CONTENT_DISPOSITION,
-        attachment_disposition(&record.filename),
+        download::attachment_disposition(&record.filename),
     );
     Ok(response)
 }
@@ -214,67 +208,6 @@ fn download_content_type(mime_type: &str) -> HeaderValue {
     }
     HeaderValue::from_str(mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
-}
-
-/// Build the download disposition with an ASCII fallback and an RFC 5987 UTF-8 file name.
-fn attachment_disposition(filename: &str) -> HeaderValue {
-    let filename = if filename.is_empty() {
-        "attachment"
-    } else {
-        filename
-    };
-    let value = format!(
-        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-        ascii_fallback_filename(filename),
-        rfc5987_encode(filename)
-    );
-    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
-}
-
-/// Reduce a file name to the ASCII characters a quoted header parameter can carry.
-///
-/// Every non-ASCII or unsafe character becomes `_`, so a Chinese name still yields a usable
-/// fallback for clients that ignore the RFC 5987 parameter.
-fn ascii_fallback_filename(filename: &str) -> String {
-    let fallback: String = filename
-        .chars()
-        .map(|character| {
-            if character.is_ascii()
-                && !character.is_ascii_control()
-                && character != '"'
-                && character != '\\'
-            {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if fallback.is_empty() {
-        "attachment".to_owned()
-    } else {
-        fallback
-    }
-}
-
-/// Percent-encode a file name for the RFC 5987 `filename*` parameter.
-///
-/// Only the RFC 5987 `attr-char` set stays literal; every other UTF-8 byte is escaped.
-fn rfc5987_encode(filename: &str) -> String {
-    let mut encoded = String::with_capacity(filename.len());
-    for byte in filename.bytes() {
-        if byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-            )
-        {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 /// One parsed file field held until its thread has been verified.

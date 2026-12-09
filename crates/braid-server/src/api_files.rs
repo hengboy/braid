@@ -25,6 +25,7 @@ use axum::response::Response;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{FileSearchEntry, FileSearchResponse};
 
+use crate::download;
 use crate::router::ApiError;
 use crate::state::ServerState;
 
@@ -524,14 +525,7 @@ fn preview_response(path: &Path, bytes: Vec<u8>) -> Response {
     let mut response = Response::new(Body::from(bytes));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("sandbox"),
-    );
+    download::harden(headers);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if disposition {
         let filename = path
@@ -540,7 +534,7 @@ fn preview_response(path: &Path, bytes: Vec<u8>) -> Response {
             .unwrap_or_default();
         headers.insert(
             header::CONTENT_DISPOSITION,
-            attachment_disposition(filename),
+            download::attachment_disposition(filename),
         );
     }
     response
@@ -558,62 +552,6 @@ fn image_content_type(extension: &str) -> Option<&'static str> {
         "ico" => Some("image/x-icon"),
         _ => None,
     }
-}
-
-/// Build the download disposition with an ASCII fallback and an RFC 5987 UTF-8 file name.
-fn attachment_disposition(filename: &str) -> HeaderValue {
-    let filename = if filename.is_empty() {
-        "attachment"
-    } else {
-        filename
-    };
-    let value = format!(
-        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-        ascii_fallback_filename(filename),
-        rfc5987_encode(filename)
-    );
-    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
-}
-
-/// Reduce a file name to the ASCII characters a quoted header parameter can carry.
-fn ascii_fallback_filename(filename: &str) -> String {
-    let fallback: String = filename
-        .chars()
-        .map(|character| {
-            if character.is_ascii()
-                && !character.is_ascii_control()
-                && character != '"'
-                && character != '\\'
-            {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if fallback.is_empty() {
-        "attachment".to_owned()
-    } else {
-        fallback
-    }
-}
-
-/// Percent-encode a file name for the RFC 5987 `filename*` parameter.
-fn rfc5987_encode(filename: &str) -> String {
-    let mut encoded = String::with_capacity(filename.len());
-    for byte in filename.bytes() {
-        if byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-            )
-        {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 /// The explicit refusal for a file above the preview ceiling.

@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use braid_core::error::CoreError;
 use braid_protocol::error::ErrorCode;
 
+use crate::download;
 use crate::router::ApiError;
 use crate::state::ServerState;
 
@@ -32,14 +33,7 @@ pub(crate) async fn get_blob(
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("attachment"),
             );
-            headers.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static("sandbox"),
-            );
+            download::harden(headers);
             response
         }
         Err(CoreError::InvalidHash) => {

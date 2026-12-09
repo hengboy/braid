@@ -23,6 +23,7 @@ mod api_threads;
 mod api_usage;
 pub mod assembly;
 pub mod config;
+mod download;
 pub mod router;
 pub mod state;
 pub mod ws_pty;
