@@ -108,13 +108,7 @@ import { useThreadCompletion } from "../features/thread/thread-completion";
 import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError, failureOf } from "../lib/errors";
-import type {
-  DesktopEnvironment,
-  TrayAction,
-  TrayHostEntry,
-  TrayMenuModel,
-  TrayThreadEntry,
-} from "../platform";
+import type { TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
 import {
   emptyNavigationHistory,
@@ -127,18 +121,10 @@ import {
   navigationAvailability,
   recordSelection,
 } from "./navigation-history";
-import {
-  buildTrayMenuModel,
-  MAX_TRAY_THREADS,
-  planTrayAction,
-  trayMenuSignature,
-} from "./tray-menu";
-import {
-  type ArrangementMethod,
-  reduceUndoNotice,
-  type UndoNotice,
-  undoCommands,
-} from "./undo";
+import { planTrayAction } from "./tray-menu";
+import { useDesktopEnvironment } from "./use-desktop-environment";
+import { useThreadArrangements } from "./use-thread-arrangements";
+import { useTrayMenu } from "./use-tray-menu";
 
 export type AppHttp = {
   health: () => Promise<HealthResponse>;
@@ -442,11 +428,6 @@ function isProviderSummaryList(value: unknown): value is ProviderSummary[] {
   return Array.isArray(value) && value.every(isProviderSummary);
 }
 
-/** `runCommand` returns this marker when the host rejected the command. */
-function commandRejected(result: unknown): boolean {
-  return asRecord(result)?.ok === false;
-}
-
 /** Recognizes a subscribe response so a client may hand back the snapshot. */
 function isThreadSubscribeResult(
   value: unknown,
@@ -593,64 +574,7 @@ export function App({ client, manager }: AppProps) {
   const pendingActionApprovals = hostSnapshot.pendingActions.map(named);
   const authRequiredThreads = hostSnapshot.authRequired.map(named);
 
-  // The macOS overlay title bar lets page content extend under the traffic
-  // lights, so the shell reserves that row only in the desktop shell when the
-  // reported environment reads `macos`, the value Rust's
-  // `std::env::consts::OS` carries on macOS. A browser tab reports no titlebar
-  // state even when the host descriptor names macOS. A missing bridge method
-  // or a rejected read leaves the environment absent, and the shell renders
-  // with its native chrome.
-  const [environment, setEnvironment] = useState<DesktopEnvironment | null>(
-    null,
-  );
-  useEffect(() => {
-    if (platformMode !== "tauri") {
-      return;
-    }
-    let active = true;
-    void getPlatform()
-      .then((platform) => {
-        const read = platform.getDesktopEnvironment;
-        if (!active || !read) {
-          return;
-        }
-        return read.call(platform).then((value) => {
-          if (active) {
-            setEnvironment(value);
-          }
-        });
-      })
-      .catch(() => {
-        // An unavailable desktop bridge keeps the native window chrome.
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-  const macTitlebar = platformMode === "tauri" && environment?.os === "macos";
-
-  // The tray badge mirrors the aggregated pending approval count and clears
-  // when nothing waits. A browser build has no tray to update.
-  useEffect(() => {
-    if (!manager || platformMode !== "tauri") {
-      return;
-    }
-    let active = true;
-    void getPlatform()
-      .then((platform) => {
-        if (active) {
-          return platform.updateTrayBadge(
-            totalPendingApprovals > 0 ? totalPendingApprovals : null,
-          );
-        }
-      })
-      .catch(() => {
-        // A missing desktop bridge leaves the badge untouched.
-      });
-    return () => {
-      active = false;
-    };
-  }, [manager, totalPendingApprovals]);
+  const { macTitlebar } = useDesktopEnvironment(manager, totalPendingApprovals);
 
   const [explicitThreadId, setExplicitThreadId] = useState<string | null>(null);
   const [explicitProjectId, setExplicitProjectId] = useState<string | null>(
@@ -709,8 +633,6 @@ export function App({ client, manager }: AppProps) {
   }, [preferences.sidebar?.collapsedProjects]);
   /** Tool page currently replacing the thread workspace, if any. */
   const [toolPage, setToolPage] = useState<SidebarTool | null>(null);
-  /** The latest accepted arrangement, still reversible until it expires. */
-  const [undoNotice, setUndoNotice] = useState<UndoNotice | null>(null);
   // The header capsule and the panel beneath it; a pointer press outside one
   // of them dismisses the popover.
   const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
@@ -728,7 +650,6 @@ export function App({ client, manager }: AppProps) {
     }
     previousHostId.current = client.hostId;
     setToolPage(null);
-    setUndoNotice(null);
     if (
       (client.store.getState().preferences.sidebar?.collapsedProjects?.length ??
         0) > 0
@@ -1275,99 +1196,16 @@ export function App({ client, manager }: AppProps) {
   const pullRequestsByThread = host?.pullRequestsByThread ?? {};
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
-  // The tray status menu lists recent work across every project. Browser mode
-  // has no tray, and a peer that predates the route reads as an empty section
-  // instead of an error, so the read never surfaces a banner.
-  const recentThreadsEnabled =
-    platformMode === "tauri" && Boolean(client.http.listRecentThreads);
-  const recentThreadsQuery = useQuery({
-    queryKey: threadKeys.recent(client.hostId, MAX_TRAY_THREADS).queryKey,
-    queryFn: async () => {
-      try {
-        return (await client.http.listRecentThreads?.(MAX_TRAY_THREADS)) ?? [];
-      } catch {
-        return [] as Thread[];
-      }
-    },
-    enabled: recentThreadsEnabled,
-  });
-
-  // The tray model carries only labels, ids and counts; the shell owns the
-  // native menu and never sees endpoints or credentials.
-  const trayModel = useMemo<TrayMenuModel>(() => {
-    const activeHostId = manager?.activeHostId?.() ?? client.hostId;
-    const hosts: TrayHostEntry[] =
-      managedHosts.length > 0
-        ? managedHosts.map((row) => ({
-            hostId: row.hostId,
-            displayName: row.displayName,
-            active: row.hostId === activeHostId,
-            // A peer whose credential exchange failed stays listed but cannot
-            // be entered from the menu.
-            enabled: row.enabled && !row.credentialError,
-            pendingApprovals: row.pendingApprovals,
-          }))
-        : [
-            {
-              hostId: client.hostId,
-              displayName: descriptor?.display_name ?? client.hostId,
-              active: true,
-              enabled: true,
-              pendingApprovals: totalPendingApprovals,
-            },
-          ];
-    const projectNames = new Map(
-      (projects.length > 0 ? projects : (projectsQuery.data ?? [])).map(
-        (project) => [project.project_id, project.name] as const,
-      ),
-    );
-    const recentThreads: TrayThreadEntry[] = (
-      recentThreadsQuery.data ?? []
-    ).map((thread) => ({
-      hostId: client.hostId,
-      projectId: thread.project_id,
-      threadId: thread.thread_id,
-      title: thread.title,
-      projectName: projectNames.get(thread.project_id) ?? "",
-    }));
-    return buildTrayMenuModel({
-      hosts,
-      totalPendingApprovals,
-      recentThreads,
-    });
-  }, [
-    client.hostId,
-    descriptor?.display_name,
-    managedHosts,
+  useTrayMenu({
+    client,
     manager,
+    managedHosts,
+    descriptor,
     projects,
-    projectsQuery.data,
-    recentThreadsQuery.data,
+    projectsData: projectsQuery.data,
+    projectsPending: projectsQuery.isPending,
     totalPendingApprovals,
-  ]);
-
-  // Publication is driven by state alone, so it keeps flowing while the window
-  // is hidden. The menu is rebuilt only when a material field changed, and a
-  // missing bridge or a failed invoke leaves the current menu in place.
-  const lastTraySignature = useRef<string | null>(null);
-  const trayReady =
-    projectsQuery.isPending === false &&
-    (!recentThreadsEnabled || recentThreadsQuery.isPending === false);
-  useEffect(() => {
-    if (platformMode !== "tauri" || !trayReady) {
-      return;
-    }
-    const signature = trayMenuSignature(trayModel);
-    if (signature === lastTraySignature.current) {
-      return;
-    }
-    lastTraySignature.current = signature;
-    void getPlatform()
-      .then((platform) => platform.updateTrayMenu(trayModel))
-      .catch(() => {
-        // A missing desktop bridge leaves the menu untouched.
-      });
-  }, [trayModel, trayReady]);
+  });
 
   const workspacesQuery = useQuery({
     queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId ?? "")
@@ -1742,218 +1580,15 @@ export function App({ client, manager }: AppProps) {
     }
   };
 
-  /**
-   * Arrangement callbacks arrive one thread at a time (a batch drop loops over
-   * its ids), so accepted ids queue into one notice per operation and flush on
-   * the next task. That keeps the inverse set equal to the accepted thread set
-   * instead of letting a later sibling replace an earlier single-thread notice.
-   */
-  type QueuedArrangement = {
-    method: ArrangementMethod;
-    entries: Array<{
-      threadId: string;
-      previousSnoozedUntil?: number | null;
-    }>;
-  };
-  const arrangementQueue = useRef<QueuedArrangement | null>(null);
-  const arrangementFlush = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const flushArrangementNotice = () => {
-    const queue = arrangementQueue.current;
-    arrangementQueue.current = null;
-    if (arrangementFlush.current !== null) {
-      clearTimeout(arrangementFlush.current);
-      arrangementFlush.current = null;
-    }
-    if (!queue || queue.entries.length === 0) {
-      return;
-    }
-    const threadIds = queue.entries.map((entry) => entry.threadId);
-    const notice = reduceUndoNotice(
-      null,
-      {
-        method: queue.method,
-        threadIds,
-        previousSnoozedUntil: queue.entries.find(
-          (entry) => typeof entry.previousSnoozedUntil === "number",
-        )?.previousSnoozedUntil,
-      },
-      Date.now(),
-    );
-    if (notice && queue.method === "thread_wake") {
-      // Every woken thread restores the wake time it carried at dispatch time,
-      // which a batch may report differently per thread.
-      const previous = new Map(
-        queue.entries.map(
-          (entry) => [entry.threadId, entry.previousSnoozedUntil] as const,
-        ),
-      );
-      notice.commands = notice.commands.map((command) => {
-        const prior = previous.get(command.thread_id);
-        return typeof prior === "number"
-          ? { ...command, snoozed_until: prior }
-          : command;
-      });
-    }
-    setUndoNotice(notice);
-  };
-
-  const queueArrangement = (
-    method: ArrangementMethod,
-    threadId: string,
-    previousSnoozedUntil?: number | null,
-  ) => {
-    const queue = arrangementQueue.current;
-    if (queue && queue.method !== method) {
-      flushArrangementNotice();
-    }
-    if (arrangementQueue.current) {
-      arrangementQueue.current.entries.push({ threadId, previousSnoozedUntil });
-    } else {
-      arrangementQueue.current = {
-        method,
-        entries: [{ threadId, previousSnoozedUntil }],
-      };
-    }
-    if (arrangementFlush.current === null) {
-      arrangementFlush.current = setTimeout(() => {
-        arrangementFlush.current = null;
-        flushArrangementNotice();
-      }, 0);
-    }
-  };
-
-  /**
-   * Shows an accepted arrangement immediately on this host, including an
-   * archived row that leaves the visible lists. The committed `thread_updated`
-   * event remains authoritative and replaces this projection when it arrives.
-   */
-  const applyArrangement = (
-    method: Exclude<ArrangementMethod, "thread_delete">,
-    threadId: string,
-    snoozedUntil?: number,
-  ) => {
-    const hostState = client.store.getState().hosts[client.hostId];
-    const row = [
-      ...(hostState?.threads ?? []),
-      ...Object.values(hostState?.archivedThreads ?? {}),
-    ].find((thread) => thread.thread_id === threadId);
-    if (!row) {
-      return;
-    }
-    // A committed event may already carry the accepted result; only fill the
-    // gap for a host that has not published one yet.
-    const reflected =
-      method === "thread_pin"
-        ? row.pinned_at !== null && row.pinned_at !== undefined
-        : method === "thread_unpin"
-          ? row.pinned_at === null || row.pinned_at === undefined
-          : method === "thread_snooze"
-            ? row.snoozed_until === snoozedUntil
-            : method === "thread_wake"
-              ? row.snoozed_until === null || row.snoozed_until === undefined
-              : method === "thread_archive"
-                ? row.archived_at !== null && row.archived_at !== undefined
-                : row.archived_at === null || row.archived_at === undefined;
-    if (reflected) {
-      return;
-    }
-    const now = Date.now();
-    const thread: Thread = {
-      ...row,
-      pinned_at:
-        method === "thread_pin"
-          ? now
-          : method === "thread_unpin"
-            ? null
-            : (row.pinned_at ?? null),
-      snoozed_until:
-        method === "thread_snooze"
-          ? (snoozedUntil ?? null)
-          : method === "thread_wake"
-            ? null
-            : (row.snoozed_until ?? null),
-      archived_at:
-        method === "thread_archive"
-          ? now
-          : method === "thread_unarchive"
-            ? null
-            : (row.archived_at ?? null),
-    };
-    client.store.applyEvent(client.hostId, {
-      seq: 0,
-      stream_id: `thread:${threadId}`,
-      event: { type: "thread_updated", thread },
-    });
-  };
-
-  /** Hides the notice and issues its still-valid inverse commands on this host. */
-  const undoArrangement = () => {
-    const notice = undoNotice;
-    if (!notice) {
-      return;
-    }
-    const commands = undoCommands(notice, Date.now());
-    setUndoNotice(null);
-    for (const command of commands) {
-      void runCommand({ ...command }).then((result) => {
-        if (!commandRejected(result)) {
-          applyArrangement(
-            command.method,
-            command.thread_id,
-            command.snoozed_until,
-          );
-        }
-      });
-    }
-  };
-
-  // The notice owns its lifetime: whenever one appears, a timer clears it at
-  // its expiry so an untouched footer returns to the plain controls.
-  useEffect(() => {
-    if (!undoNotice) {
-      return;
-    }
-    const remaining = undoNotice.expiresAt - Date.now();
-    if (remaining <= 0) {
-      setUndoNotice(null);
-      return;
-    }
-    const timer = setTimeout(() => setUndoNotice(null), remaining);
-    return () => clearTimeout(timer);
-  }, [undoNotice]);
-
-  // A flushed notice must not leave a pending timer behind on unmount.
-  useEffect(
-    () => () => {
-      if (arrangementFlush.current !== null) {
-        clearTimeout(arrangementFlush.current);
-      }
-    },
-    [],
-  );
-
-  const latestUndo = useRef(undoArrangement);
-  useEffect(() => {
-    latestUndo.current = undoArrangement;
-  });
-
-  // Mod+Z reverses the latest arrangement while its notice is still active.
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "z"
-      ) {
-        event.preventDefault();
-        latestUndo.current();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, []);
+  const {
+    undoNotice,
+    undoArrangement,
+    pinThread,
+    unpinThread,
+    snoozeThreads,
+    archiveThread,
+    unarchiveThread,
+  } = useThreadArrangements({ client, runCommand });
 
   const loadSubagentHistory = useCallback(
     async (threadId: string, subagentId: string): Promise<unknown> => {
@@ -2351,66 +1986,6 @@ export function App({ client, manager }: AppProps) {
     setAtHome(false);
     setExplicitThreadId(threadId);
     void runCommand({ method: "thread_rename", thread_id: threadId, title });
-  };
-
-  const pinThread = (threadId: string) => {
-    void runCommand({ method: "thread_pin", thread_id: threadId }).then(
-      (result) => {
-        if (!commandRejected(result)) {
-          applyArrangement("thread_pin", threadId);
-          queueArrangement("thread_pin", threadId);
-        }
-      },
-    );
-  };
-
-  const unpinThread = (threadId: string) => {
-    void runCommand({ method: "thread_unpin", thread_id: threadId }).then(
-      (result) => {
-        if (!commandRejected(result)) {
-          applyArrangement("thread_unpin", threadId);
-          queueArrangement("thread_unpin", threadId);
-        }
-      },
-    );
-  };
-
-  const snoozeThreads = (threadIds: string[], snoozedUntil: number) =>
-    Promise.all(
-      threadIds.map(async (threadId) => {
-        const result = await runCommand({
-          method: "thread_snooze",
-          thread_id: threadId,
-          snoozed_until: snoozedUntil,
-        });
-        if (!commandRejected(result)) {
-          applyArrangement("thread_snooze", threadId, snoozedUntil);
-          queueArrangement("thread_snooze", threadId);
-        }
-        return result;
-      }),
-    );
-
-  const archiveThread = (threadId: string) => {
-    void runCommand({ method: "thread_archive", thread_id: threadId }).then(
-      (result) => {
-        if (!commandRejected(result)) {
-          applyArrangement("thread_archive", threadId);
-          queueArrangement("thread_archive", threadId);
-        }
-      },
-    );
-  };
-
-  const unarchiveThread = (threadId: string) => {
-    void runCommand({ method: "thread_unarchive", thread_id: threadId }).then(
-      (result) => {
-        if (!commandRejected(result)) {
-          applyArrangement("thread_unarchive", threadId);
-          queueArrangement("thread_unarchive", threadId);
-        }
-      },
-    );
   };
 
   const deleteThread = (threadId: string) => {
