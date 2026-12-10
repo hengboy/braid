@@ -159,10 +159,10 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
  * project headers (with No Project last only when non-empty) and ordered
  * pinned-then-newest-first within each group. In-flight conversations leave
  * their project for one Working section below the groups, newest first.
- * Grouped cards omit the redundant project label while cross-project Working,
- * Snoozed and fixed Archived sections retain full three-row cards; every card's
- * hover detail card shows its branch and separate Model and Reasoning effort
- * rows.
+ * Grouped cards omit the redundant project label while cross-project Working and
+ * Snoozed sections retain full three-row cards and Archived rows collapse to one
+ * compact title-and-agent-mark row; every card's hover detail card shows its
+ * project, host, branch and separate Model and Reasoning effort rows.
  */
 export function ThreadListColumn({
   projects = [],
@@ -349,7 +349,7 @@ export function ThreadListColumn({
     thread: Thread,
     project: Project,
     groupRows: Thread[],
-    options?: { hideProjectBadge?: boolean },
+    options?: { hideProjectBadge?: boolean; compact?: boolean },
   ) => {
     const workspace = workspacesById?.[thread.workspace_id];
     const branchName =
@@ -387,6 +387,7 @@ export function ThreadListColumn({
         modelLabel={modelLabel}
         reasoningEffortLabel={reasoningEffortLabel}
         hideProjectBadge={options?.hideProjectBadge ?? false}
+        compact={options?.compact ?? false}
         handedOffFromProvider={handedOffFromProvider}
         handedOffFromLabel={handedOffFromLabel}
         forkSourceTitle={forkSourceTitle}
@@ -757,6 +758,7 @@ export function ThreadListColumn({
                     thread,
                     projectForThread(thread),
                     visibleArchived,
+                    { compact: true },
                   ),
                 )}
                 {archivedShown < archivedList.length ? (

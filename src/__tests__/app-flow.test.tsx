@@ -7497,6 +7497,42 @@ describe("global archived sidebar section", () => {
     expect(dispatched(client, "thread_unarchive")).toEqual([]);
   });
 
+  it("renders archived rows as compact title-and-agent rows with hover detail", async () => {
+    renderApp(archivedClient());
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    const { section } = await archivedGroup(sidebar);
+    const card = archivedCard(section, "Archived scratch thread");
+
+    expect(card.querySelector("[data-project-badge]")).toBeNull();
+    expect(card.querySelector("[data-thread-host]")).toBeNull();
+    expect(card.querySelector("[data-status-signal]")).toBeNull();
+    expect(within(card).queryByText("No Project")).toBeNull();
+    expect(card.querySelector("[data-agent-logo]")).not.toBeNull();
+
+    const trigger = card.parentElement as HTMLElement;
+    fireEvent.mouseMove(trigger);
+    fireEvent.pointerMove(trigger);
+    fireEvent.mouseEnter(trigger);
+    fireEvent.pointerEnter(trigger);
+
+    const popup = await waitFor(
+      () => {
+        const el = document.querySelector(
+          '[data-thread-preview-card="thread-archived-scratch"]',
+        );
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      },
+      { timeout: 1500 },
+    );
+    expect(popup).toHaveTextContent("Archived scratch thread");
+    expect(popup).toHaveTextContent("No Project");
+    expect(popup).toHaveTextContent("Local Host");
+  });
+
   it("places one Archived group below projects and No Project and above Settings with archived scratch-space rows", async () => {
     const user = userEvent.setup();
     renderApp(archivedClient());

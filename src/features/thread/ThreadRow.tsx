@@ -136,6 +136,8 @@ export type ThreadRowProps = {
   reasoningEffortLabel?: string;
   /** Hides the redundant top project row when rendered under a project header. */
   hideProjectBadge?: boolean;
+  /** Renders the archived one-row card: title and agent marks only. */
+  compact?: boolean;
   /** Previous provider id when a handoff activity has been observed. */
   handedOffFromProvider?: string | null;
   /** Human-readable previous provider name for the hover detail card. */
@@ -175,7 +177,8 @@ export type ThreadRowProps = {
 /**
  * One sidebar conversation card. Three rows frame the project identity and
  * quick actions, the conversation subject, and the host with provider marks;
- * hovering reveals a floating detail card to the right with full metadata.
+ * the compact archived variant keeps only the subject and agent marks. Hovering
+ * reveals a floating detail card to the right with full metadata.
  */
 export function ThreadRow({
   thread,
@@ -187,6 +190,7 @@ export function ThreadRow({
   modelLabel,
   reasoningEffortLabel,
   hideProjectBadge = false,
+  compact = false,
   handedOffFromProvider,
   handedOffFromLabel,
   forkSourceTitle,
@@ -427,6 +431,15 @@ export function ThreadRow({
     </div>
   );
 
+  const agentMarks = (
+    <span className="flex shrink-0 items-center gap-1 text-foreground/70">
+      {showHandoffMark && handedOffFromProvider ? (
+        <AgentLogo providerId={handedOffFromProvider} className="size-3.5" />
+      ) : null}
+      <AgentLogo providerId={thread.provider} className="size-3.5" />
+    </span>
+  );
+
   const footerRow = (
     <div className="flex w-full items-center justify-between gap-2">
       <span
@@ -436,12 +449,7 @@ export function ThreadRow({
         <Laptop aria-hidden="true" className="size-3 shrink-0 opacity-80" />
         <span className="min-w-0 truncate">{hostLabel}</span>
       </span>
-      <span className="flex shrink-0 items-center gap-1 text-foreground/70">
-        {showHandoffMark && handedOffFromProvider ? (
-          <AgentLogo providerId={handedOffFromProvider} className="size-3.5" />
-        ) : null}
-        <AgentLogo providerId={thread.provider} className="size-3.5" />
-      </span>
+      {agentMarks}
     </div>
   );
 
@@ -489,7 +497,7 @@ export function ThreadRow({
       >
         {editing ? (
           <div className="flex flex-col gap-1.5 px-2.5 py-2">
-            {headerMetaRow}
+            {compact ? null : headerMetaRow}
             <form onSubmit={submitRename}>
               <input
                 ref={renameInputRef}
@@ -508,7 +516,7 @@ export function ThreadRow({
                 )}
               />
             </form>
-            {footerRow}
+            {compact ? null : footerRow}
           </div>
         ) : (
           <button
@@ -516,33 +524,61 @@ export function ThreadRow({
             aria-label={title}
             onClick={() => onSelect?.(thread.thread_id, projectId)}
             className={cn(
-              "flex w-full flex-col gap-1.5 rounded-lg px-2.5 py-2 text-left",
+              "flex w-full rounded-lg text-left",
+              compact
+                ? "items-center gap-2 px-2.5 py-1.5"
+                : "flex-col gap-1.5 px-2.5 py-2",
               "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
             )}
           >
-            {headerMetaRow}
-            <div className="flex w-full items-center gap-1.5">
-              {statusDot === "none" || runState !== null ? null : (
+            {compact ? (
+              <>
                 <span
-                  aria-hidden="true"
-                  data-status-signal={statusDot}
                   className={cn(
-                    "size-1.5 shrink-0 rounded-full",
-                    DOT_CLASS[statusDot],
+                    "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
+                    selected ? "text-foreground" : "text-foreground/90",
                   )}
-                />
-              )}
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
-                  selected ? "text-foreground" : "text-foreground/90",
-                )}
-              >
-                {title}
-              </span>
-              {hideProjectBadge ? trailingMeta : null}
-            </div>
-            {footerRow}
+                >
+                  {title}
+                </span>
+                <span
+                  className={cn(
+                    "shrink-0 transition-opacity",
+                    menuOpen
+                      ? "opacity-0"
+                      : "group-hover:opacity-0 group-focus-within:opacity-0",
+                  )}
+                >
+                  {agentMarks}
+                </span>
+              </>
+            ) : (
+              <>
+                {headerMetaRow}
+                <div className="flex w-full items-center gap-1.5">
+                  {statusDot === "none" || runState !== null ? null : (
+                    <span
+                      aria-hidden="true"
+                      data-status-signal={statusDot}
+                      className={cn(
+                        "size-1.5 shrink-0 rounded-full",
+                        DOT_CLASS[statusDot],
+                      )}
+                    />
+                  )}
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
+                      selected ? "text-foreground" : "text-foreground/90",
+                    )}
+                  >
+                    {title}
+                  </span>
+                  {hideProjectBadge ? trailingMeta : null}
+                </div>
+                {footerRow}
+              </>
+            )}
           </button>
         )}
 

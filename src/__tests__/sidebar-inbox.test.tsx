@@ -1948,7 +1948,7 @@ describe("project groups, sections and row interactions", () => {
     expect(archivedRegion()).toBeInTheDocument();
   });
 
-  it("shows project badge, host footer, status dot and Snoozed marker without PR or issue noise", async () => {
+  it("shows project badge, host footer, status dot and Snoozed marker on active rows and one compact archived row", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -1972,13 +1972,19 @@ describe("project groups, sections and row interactions", () => {
     expect(card("ar")).toHaveAttribute("data-archived", "true");
     expect(card("ar")).toHaveAttribute("data-status-dot", "accent");
     expect(card("ar").getAttribute("aria-label")).toBe("ar");
-    expect(card("ar")).toHaveTextContent("Alpha");
+    expect(card("ar").querySelector("[data-project-badge]")).toBeNull();
+    expect(card("ar").querySelector("[data-thread-host]")).toBeNull();
+    expect(card("ar").querySelector("[data-status-signal]")).toBeNull();
+    expect(within(card("ar")).queryByText("Alpha")).toBeNull();
+    expect(card("ar").querySelector("[data-agent-logo]")).not.toBeNull();
     expect(card("ar").textContent).not.toMatch(/\bArchived\b/);
     expect(
       within(card("ar")).queryByRole("button", { name: "Snooze thread" }),
     ).toBeNull();
     expect(card("sz")).toHaveAttribute("data-snoozed", "true");
     expect(card("sz")).toHaveTextContent("Snoozed");
+    expect(card("sz")).toHaveTextContent("Alpha");
+    expect(card("sz").querySelector("[data-thread-host]")).not.toBeNull();
     expect(within(section("Archived")).getByText("ar")).toBeInTheDocument();
     for (const row of document.querySelectorAll("[data-thread-card]")) {
       expect(row.textContent ?? "").not.toMatch(/branch|pull request|issue/i);
