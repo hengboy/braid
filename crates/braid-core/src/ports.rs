@@ -47,6 +47,16 @@ pub enum NormalizedAgentEvent {
         name: String,
         input: serde_json::Value,
     },
+    /// A running tool's structured input became known after it started.
+    ///
+    /// Providers that stream a tool's arguments separately announce the call before its input is
+    /// complete (OpenCode v2 names the tool in `session.tool.input.started` and publishes the
+    /// parsed arguments in `session.tool.called`), so the adapter reports the input once it settles
+    /// and the runtime reclassifies the existing row without resetting its status or output.
+    ToolInput {
+        tool_call_id: String,
+        input: serde_json::Value,
+    },
     /// Incremental output produced by a running tool.
     ToolOutput { tool_call_id: String, chunk: String },
     /// A tool invocation finished with a terminal status.

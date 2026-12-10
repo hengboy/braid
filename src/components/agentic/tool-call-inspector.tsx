@@ -24,6 +24,7 @@ import {
   toolFilePath,
   useWorkspaceRoot,
 } from "./file-preview";
+import { prettyToolInput, toolInputField, toolInputObject } from "./tool-input";
 
 export type ToolCallInspectorProps = {
   tool: ToolCallProgress;
@@ -491,21 +492,32 @@ function SkillEvidence({ tool }: { tool: ToolCallProgress }) {
 function GenericEvidence({ tool }: { tool: ToolCallProgress }) {
   const workspaceRoot = useWorkspaceRoot();
   const path = normalizeWorkspacePath(toolFilePath(tool), workspaceRoot);
+  const code = toolInputField(tool.input, ["code"]);
+  const description = toolInputField(tool.input, ["description", "summary"]);
+  const argumentsText = prettyToolInput(tool.input);
   return (
     <>
-      <Section label="Tool">
-        <EvidenceCode text={valueOr(tool.name, "unknown")} />
-      </Section>
-      <Section label="Arguments">
-        {tool.input ? (
+      {description ? (
+        <Section label="Description">
+          <p className="break-words text-xs leading-relaxed text-foreground/90">
+            {description}
+          </p>
+        </Section>
+      ) : null}
+      {code ? (
+        <Section label="Code">
+          <EvidenceCode text={code} language="javascript" />
+        </Section>
+      ) : argumentsText ? (
+        <Section label="Arguments">
           <EvidenceCode
-            text={tool.input}
-            language={looksLikeJson(tool.input) ? "json" : undefined}
+            text={argumentsText}
+            language={toolInputObject(tool.input) ? "json" : undefined}
           />
-        ) : (
-          <EmptyNote text="No arguments provided." />
-        )}
-      </Section>
+        </Section>
+      ) : (
+        <EmptyNote text="No arguments provided." />
+      )}
       {path ? (
         <Section label="File preview">
           <FilePreview path={path} />
@@ -529,6 +541,27 @@ const PREVIEW_CATEGORIES: ReadonlySet<ToolCallCategory> = new Set([
 ]);
 
 /**
+ * What the expanded record is, before its evidence: the shared category, the provider's own tool
+ * name and the derived title, so a row never opens into an unexplained monospace blob.
+ */
+function ToolHeader({ tool }: { tool: ToolCallProgress }) {
+  const category = tool.category ?? "unknown";
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border/40 pb-2">
+      <Badge
+        tone="neutral"
+        className="px-1.5 py-0 text-3xs tracking-[0.04em] uppercase"
+      >
+        {TOOL_CATEGORY_LABEL[category]}
+      </Badge>
+      <span className="break-all font-mono text-2xs text-muted-foreground">
+        {valueOr(tool.name, "unknown")}
+      </span>
+    </div>
+  );
+}
+
+/**
  * Category-specific evidence of one expanded tool entry. Every optional field
  * degrades to a neutral label, and every long value sits in a bounded
  * monospace block so a path, command or diff never widens the timeline.
@@ -541,6 +574,7 @@ export function ToolCallInspector({
   const category = tool.category ?? "unknown";
   return (
     <div className="flex flex-col gap-2.5 text-xs">
+      <ToolHeader tool={tool} />
       {category === "command" ? (
         <CommandEvidence tool={tool} getBlob={getBlob} />
       ) : null}

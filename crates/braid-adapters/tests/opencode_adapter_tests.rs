@@ -541,6 +541,7 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
             json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"hello"}}).to_string(),
             json!({"type":"session.reasoning.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"thinking"}}).to_string(),
             json!({"type":"session.tool.input.started","data":{"sessionID":"session-1","assistantMessageID":"msg-1","id":"tool-1","name":"shell"}}).to_string(),
+            json!({"type":"session.tool.called","data":{"sessionID":"session-1","assistantMessageID":"msg-1","id":"tool-1","input":{"command":"ls -la"},"executed":true}}).to_string(),
             json!({"type":"session.tool.success","data":{"sessionID":"session-1","assistantMessageID":"msg-1","id":"tool-1","content":[{"type":"text","text":"done"}],"executed":true}}).to_string(),
             json!({"type":"session.tool.failed","data":{"sessionID":"session-1","assistantMessageID":"msg-1","id":"tool-2","error":{"type":"tool_error","message":"boom"},"executed":true}}).to_string(),
             json!({"type":"session.usage.updated","data":{"sessionID":"session-1","cost":0.0,"tokens":{"input":10,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
@@ -588,6 +589,14 @@ async fn attached_turn_streams_text_reasoning_tools_and_usage_with_basic_auth() 
                 if tool_call_id == "tool-1" && name == "shell"
         )),
         "tool start missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolInput { tool_call_id, input }
+                if tool_call_id == "tool-1" && input["command"] == json!("ls -la")
+        )),
+        "tool input update missing: {events:?}"
     );
     assert!(
         events.iter().any(|event| matches!(

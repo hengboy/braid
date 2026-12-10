@@ -289,6 +289,12 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
                 .to_owned(),
             input: data.get("input").cloned().unwrap_or(Value::Null),
         },
+        // The provider publishes the parsed arguments only once their stream settles, so this
+        // frame upgrades the running row that `session.tool.input.started` already created.
+        "session.tool.called" => NormalizedAgentEvent::ToolInput {
+            tool_call_id: text_field(data, "id"),
+            input: data.get("input").cloned().unwrap_or(Value::Null),
+        },
         "session.tool.success" => NormalizedAgentEvent::ToolCompleted {
             tool_call_id: text_field(data, "id"),
             status: ToolCallStatus::Completed,

@@ -220,6 +220,35 @@ impl ActiveTurnBuffer {
         progress
     }
 
+    /// Update the structured input of a tool call that had none when it started.
+    ///
+    /// The buffered row keeps its status, output, blob and timestamps; only the classified
+    /// fields derived from the input are replaced. Returns `None` for an unknown call, an empty
+    /// input or a call that already carries the same input.
+    pub fn tool_input(&mut self, tool_call_id: &str, input: &Value) -> Option<ToolCallProgress> {
+        if input.is_null() {
+            return None;
+        }
+        let name = self.tool(tool_call_id)?.name.clone();
+        let classified = classify(&name, input);
+        let progress = self.tool_mut(tool_call_id)?;
+        if progress.input.as_deref() == classified.display_input.as_deref()
+            && progress.title == classified.title
+        {
+            return None;
+        }
+        progress.category = Some(classified.category);
+        progress.title = classified.title;
+        progress.input = classified.display_input;
+        progress.input_truncated = classified.input_truncated;
+        if classified.metadata.is_some() {
+            progress.metadata = classified.metadata;
+        }
+        let progress = progress.clone();
+        self.recompute();
+        Some(progress)
+    }
+
     /// Append tool output and return the resulting progress event.
     ///
     /// Output grows in memory only up to the blob threshold; past it the full output is stored by

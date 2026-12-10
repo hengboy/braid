@@ -21,6 +21,7 @@ import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
 import { MarkdownText } from "./markdown-text";
 import { ToolCallInspector } from "./tool-call-inspector";
+import { compactToolInput } from "./tool-input";
 
 export type WorkLogProps = {
   tools: ToolCallProgress[];
@@ -259,6 +260,36 @@ function entryTitle(tool: ToolCallProgress): string {
   return tool.title?.trim() || tool.name?.trim() || "Tool call";
 }
 
+/**
+ * One-line detail of a tool whose row has no derived title, so a generic provider name such as
+ * `execute` still tells the reader what the call touched.
+ */
+function entryDetail(tool: ToolCallProgress): string | null {
+  if (tool.title?.trim()) {
+    return null;
+  }
+  const category = tool.category ?? "unknown";
+  switch (category) {
+    case "file_read":
+    case "file_change":
+      return tool.metadata?.files?.[0]?.path?.trim() || null;
+    case "file_search":
+      return tool.metadata?.search?.pattern?.trim() || null;
+    case "web_search":
+      return tool.metadata?.web?.query?.trim() || null;
+    case "web_fetch":
+      return tool.metadata?.web?.url?.trim() || null;
+    case "skill":
+      return tool.metadata?.skill?.name?.trim() || null;
+    case "todo_list":
+      return tool.metadata?.todos?.length
+        ? `${tool.metadata.todos.length} steps`
+        : null;
+    default:
+      return compactToolInput(tool.input);
+  }
+}
+
 function flattenThoughtPreview(reasoning: string): string {
   const flat = reasoning
     .replace(/```[\s\S]*?```/g, " ")
@@ -350,7 +381,7 @@ function ThoughtEntryRow({ reasoning }: { reasoning: string }) {
           />
         </span>
         <span className="shrink-0 font-medium text-muted-foreground">
-          Reasoning
+          Thought
         </span>
         {!open && preview !== "Thought" ? (
           <span className="min-w-0 flex-1 truncate text-muted-foreground/75">
@@ -390,6 +421,7 @@ function EntryRow({
   const legacy = !tool.category && !tool.input && !tool.metadata;
   const failed = tool.status === "failed";
   const diffTotals = category === "file_change" ? fileDiffTotals(tool) : null;
+  const detail = entryDetail(tool);
 
   return (
     <li data-tool-call-id={tool.tool_call_id} className="min-w-0">
@@ -412,6 +444,11 @@ function EntryRow({
         >
           {entryTitle(tool)}
         </span>
+        {detail ? (
+          <span className="hidden max-w-[45%] min-w-0 shrink-0 truncate text-xs text-muted-foreground/60 sm:block">
+            · {detail}
+          </span>
+        ) : null}
         {diffTotals ? (
           <span className="inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums">
             <span className="text-success">+{diffTotals.additions}</span>

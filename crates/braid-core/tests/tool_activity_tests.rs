@@ -145,6 +145,31 @@ fn normalized_tool_started_keeps_id_name_and_input() {
 }
 
 #[test]
+fn late_tool_input_reclassifies_a_running_row_without_resetting_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut buf = buffer(dir.path());
+    buf.tool_started_with_input("tc-1", "shell", &json!({}), 1_000);
+
+    let progress = buf
+        .tool_input("tc-1", &json!({ "command": "ls -la" }))
+        .expect("a known running tool accepts late input");
+
+    assert_eq!(progress.status, ToolCallStatus::Running);
+    assert_eq!(progress.started_at, Some(1_000));
+    assert_eq!(progress.title.as_deref(), Some("ls -la"));
+    assert_eq!(progress.input.as_deref(), Some("ls -la"));
+    assert!(
+        buf.tool_input("missing", &json!({ "command": "x" }))
+            .is_none(),
+        "an unknown tool call is left untouched"
+    );
+    assert!(
+        buf.tool_input("tc-1", &serde_json::Value::Null).is_none(),
+        "a null input is not a late argument update"
+    );
+}
+
+#[test]
 fn normalized_tool_completed_carries_exit_code_and_metadata() {
     let event = NormalizedAgentEvent::ToolCompleted {
         tool_call_id: "tc-1".to_owned(),
@@ -365,6 +390,21 @@ fn shared_classifier_maps_provider_neutral_names_to_categories() {
         edit.title.as_deref().unwrap_or("").contains("src/a.rs"),
         "file-change title should be derived: {:?}",
         edit.title
+    );
+
+    let dynamic = classify(
+        "future_tool_xyz",
+        &json!({ "description": "Resolve a library id" }),
+    );
+    assert_eq!(
+        dynamic.title.as_deref(),
+        Some("Resolve a library id"),
+        "an unclassified tool may use the provider's own description"
+    );
+    let undescribed = classify("future_tool_xyz", &json!({ "anything": true }));
+    assert!(
+        undescribed.title.is_none(),
+        "an unclassified tool without a description gets no guessed title"
     );
 }
 

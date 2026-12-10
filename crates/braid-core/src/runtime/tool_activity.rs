@@ -60,7 +60,10 @@ pub fn classify(name: &str, input: &Value) -> ClassifiedTool {
         ToolCallCategory::ContextCompaction => Some("Context compacted".to_owned()),
         ToolCallCategory::Skill => string_field(input, &["skill", "name"])
             .map(|skill| short_title(&format!("Skill {skill}"))),
-        ToolCallCategory::Dynamic | ToolCallCategory::Unknown => None,
+        // An unclassified tool only offers a provider-written description, never a guessed one.
+        ToolCallCategory::Dynamic | ToolCallCategory::Unknown => {
+            string_field(input, &["description", "summary", "title"]).map(short_title)
+        }
     };
     let (display_input, input_truncated) = match display_input(category, input, command.as_deref())
     {

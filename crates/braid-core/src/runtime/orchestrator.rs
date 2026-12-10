@@ -5322,6 +5322,13 @@ impl Actor {
                 self.agent_tool_started(&thread_id, &turn_id, tool_call_id, name, input, now)
                     .await
             }
+            NormalizedAgentEvent::ToolInput {
+                tool_call_id,
+                input,
+            } => {
+                self.agent_tool_input(&thread_id, &turn_id, tool_call_id, input, now)
+                    .await
+            }
             NormalizedAgentEvent::ToolOutput {
                 tool_call_id,
                 chunk,
@@ -5621,6 +5628,40 @@ impl Actor {
                 exit_code: None,
                 metadata: classified.metadata,
             }
+        };
+        let event = ServerEvent::ToolProgress {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            progress,
+        };
+        let transaction = self.storage.write_pool().begin().await?;
+        self.finalize(
+            transaction,
+            thread_id,
+            &[("tool_progress", event)],
+            None,
+            now,
+        )
+        .await
+    }
+
+    async fn agent_tool_input(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        tool_call_id: String,
+        input: Value,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let Some(buffer) = self.bus.buffer_for(thread_id) else {
+            return Ok(());
+        };
+        let progress = {
+            let mut guard = buffer.lock().await;
+            guard.tool_input(&tool_call_id, &input)
+        };
+        let Some(progress) = progress else {
+            return Ok(());
         };
         let event = ServerEvent::ToolProgress {
             thread_id: thread_id.to_owned(),

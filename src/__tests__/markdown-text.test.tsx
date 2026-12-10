@@ -493,6 +493,46 @@ describe("image lightbox", () => {
     expect(screen.getByText("pnpm test")).toBeInTheDocument();
   });
 
+  it("labels a finished thought and previews an untitled tool input", () => {
+    render(
+      <MessageBubble
+        author="assistant"
+        text="Done."
+        reasoning="Checked the layout."
+        startedAt={1_000}
+        finishedAt={2_000}
+        tools={[
+          {
+            tool_call_id: "t-1",
+            name: "execute",
+            category: "unknown",
+            title: null,
+            status: "completed",
+            output_preview: null,
+            blob_sha256: null,
+            input: '{"code":"const r = await tools.search({query: \\"x\\"});"}',
+            input_truncated: false,
+            started_at: 1_100,
+            finished_at: 1_500,
+          },
+        ]}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /worked for 1(\.0)?s/i }),
+    );
+    expect(screen.getByText("Thought")).toBeInTheDocument();
+    expect(screen.queryByText("Reasoning")).not.toBeInTheDocument();
+    expect(screen.getByText("execute")).toBeInTheDocument();
+    expect(
+      screen.getByText(/const r = await tools\.search/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("execute").closest("button") as Element);
+    expect(screen.getByText("Code")).toBeInTheDocument();
+  });
+
   it("formats work durations cleanly across ms, s, m and h without 60s rollover", () => {
     expect(formatWorkDuration(0, 420)).toBe("420ms");
     expect(formatWorkDuration(0, 1_240)).toBe("1.2s");
