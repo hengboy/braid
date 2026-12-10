@@ -516,10 +516,19 @@ cargo tauri build                                # 需要 Tauri CLI
   侧边栏只呈现 provider 更新：braid 自身的应用更新检查、下载安装与重新启动控件不再暴露。设置 →
   Providers 显示版本、状态、命令确认、任务输出与不支持的行；浏览器构建从不渲染更新控件。
 
+## 桌面通知
+
+桌面外壳会为本地内嵌 Host 发送系统原生通知：工具审批、结构化提问、Quick Action 审批、登录失效
+以及轮次的终态。横幅包含“动作 + 项目 + 会话 + 具体对象”，但不包含 Host 显示名。完成、中断和
+取消的轮次静音；需要处理的阻塞事件和失败会响铃。点击横幅会显示并聚焦 Braid 窗口。macOS 首次启动时会请求通知权限。
+
+通知只针对本地 Host。远程无头 Host 不会在桌面机器上弹横幅；无头自动化仍应使用 Host 级 Hook。
+
 ## 会话 Hook
 
 宿主在启动时读取 `<数据目录>/hooks.toml`，把会话生命周期事件作为只读观察者交给外部命令；
-`hooks.example.toml` 给出审批、提问、轮次结束通知和可选的开发自动化示例。
+`hooks.example.toml` 给出审批、提问、轮次结束通知和可选的开发自动化示例。这些 Hook 面向无头
+Host 和外部自动化；桌面应用已经发送原生通知，把其中的 `osascript` 示例复制到桌面 Host 会产生重复横幅。
 
 - 事件覆盖 `thread.started`、`thread.idle`、`thread.archived`、`thread.deleted`、
   `thread.status_changed`、`prompt.submitted`、`turn.started`、`turn.ended`、

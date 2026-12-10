@@ -14,6 +14,10 @@
 #   prompt.submitted, turn.started, turn.ended
 #   approval.waiting, approval.resolved, question.waiting, question.resolved
 #   action_approval.waiting, action_approval.resolved, auth.required
+#
+# The desktop app already posts native notifications for its local host. The osascript examples
+# below are for headless hosts and external automation; copying them into a desktop host would
+# produce duplicate banners.
 
 # Desktop notification when a tool approval waits (macOS example; use `notify-send` on Linux).
 [[hooks]]

@@ -612,11 +612,24 @@ Archived section above the footer.
   shows versions, state, command confirmation, job output and unsupported rows, and a browser build
   never renders update controls.
 
+## Desktop notifications
+
+The desktop shell posts native OS notifications for the local embedded host: tool approvals,
+structured questions, Quick Action approvals, authentication failures and terminal turn outcomes.
+A banner names the action and the project and thread; the host display name is never included.
+Completed, interrupted and cancelled turns are silent, while blocking events and failures use the
+alert sound. Clicking a banner reveals and focuses the Braid window. macOS asks for notification permission on first launch.
+
+Notifications describe the local host only. A remote headless host does not post banners on the
+desktop machine; host-level hooks remain the right tool for headless automation.
+
 ## Session hooks
 
 The host reads `<data dir>/hooks.toml` at startup and turns session lifecycle events into
 observer-only external commands; `hooks.example.toml` shows approval, question, turn-end and opt-in
-development-automation entries.
+development-automation entries. These hooks are for headless hosts and external automation: the
+desktop app already posts native notifications, so copying the `osascript` entries into a desktop
+host would produce duplicate banners.
 
 - Events cover `thread.started`, `thread.idle`, `thread.archived`, `thread.deleted`,
   `thread.status_changed`, `prompt.submitted`, `turn.started`, `turn.ended`,

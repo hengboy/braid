@@ -7,6 +7,7 @@
 
 pub mod commands;
 pub mod logging;
+pub mod notifications;
 pub mod secret;
 pub mod tray;
 
@@ -165,6 +166,7 @@ struct StartedHost {
     origins: Vec<String>,
     storage: Storage,
     pty: Arc<PtyManager>,
+    runtime: RuntimeHandle,
     allowed_project_roots: Vec<PathBuf>,
     data_dir: PathBuf,
 }
@@ -177,6 +179,7 @@ pub struct LocalHostHandle {
     origins: Vec<String>,
     storage: Storage,
     pty: Arc<PtyManager>,
+    runtime: RuntimeHandle,
     secret_store: Arc<dyn SecretStore>,
     allowed_project_roots: Vec<PathBuf>,
     data_dir: PathBuf,
@@ -210,6 +213,16 @@ impl LocalHostHandle {
     /// The store is never used for the ephemeral desktop session token, which stays in memory.
     pub fn secret_store(&self) -> Arc<dyn SecretStore> {
         Arc::clone(&self.secret_store)
+    }
+
+    /// Cloneable runtime surface the desktop shell observes for native notifications.
+    pub fn runtime(&self) -> RuntimeHandle {
+        self.runtime.clone()
+    }
+
+    /// Host storage the shell reads for notification context labels.
+    pub fn storage(&self) -> Storage {
+        self.storage.clone()
     }
 
     /// Project roots and data directory that bound native editor launches.
@@ -352,6 +365,7 @@ pub fn start_local_host_with_secret_store(
             origins: started.origins,
             storage: started.storage,
             pty: started.pty,
+            runtime: started.runtime,
             secret_store,
             allowed_project_roots: started.allowed_project_roots,
             data_dir: started.data_dir,
@@ -500,6 +514,7 @@ async fn start_host(
         origins,
         storage,
         pty: pty.clone(),
+        runtime: runtime_handle.clone(),
         allowed_project_roots,
         data_dir,
     };
@@ -549,13 +564,17 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(move |app| {
             let handle = start_local_host(data_dir.clone()).map_err(std::io::Error::other)?;
             let store = handle.secret_store();
+            let runtime = handle.runtime();
+            let storage = handle.storage();
             app.manage(handle);
             app.manage(store);
+            notifications::start(app.handle().clone(), runtime, storage);
             // The tray is presentation only: it announces the pending-approval count the badge
             // command pushes and shows the status menu the workbench publishes, while providers,
             // credentials and persistence stay in the host.

@@ -4,7 +4,7 @@
     "max_ignored": 5
   },
   "rust_desktop": {
-    "min_total": 38,
+    "min_total": 51,
     "max_ignored": 0
   },
   "vitest_root": {

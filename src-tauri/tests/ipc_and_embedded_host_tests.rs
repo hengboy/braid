@@ -2272,7 +2272,11 @@ fn desktop_invoke_handler_registers_desktop_environment() {
 #[test]
 fn desktop_shell_registers_updater_and_process_plugins() {
     let lib = desktop_shell_source();
-    for plugin in ["tauri_plugin_updater", "tauri_plugin_process"] {
+    for plugin in [
+        "tauri_plugin_notification",
+        "tauri_plugin_updater",
+        "tauri_plugin_process",
+    ] {
         assert!(
             lib.contains(plugin),
             "src-tauri/src/lib.rs must register the {plugin} Tauri plugin"
@@ -2291,6 +2295,7 @@ fn desktop_capabilities_grant_updater_default_and_process_restart() {
         .as_array()
         .expect("capabilities.permissions must be an array");
     for permission in [
+        "notification:default",
         "updater:default",
         "process:allow-restart",
         "core:window:allow-start-dragging",
