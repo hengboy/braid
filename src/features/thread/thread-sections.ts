@@ -14,7 +14,7 @@ export const ARCHIVED_PAGE_SIZE = 25;
 export type ProjectGroup = {
   projectId: string;
   name: string;
-  /** Every non-archived, non-snoozed thread of the project, newest first. */
+  /** Every non-archived, non-snoozed thread of the project, pinned then newest first. */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
   count: number;
@@ -78,11 +78,117 @@ export function nextArchivedCount(shown: number): number {
 }
 
 /**
- * Newest activity first. Every list of persisted rows orders through this one
- * comparator so a group, a snoozed list and an archived projection agree.
+ * Newest activity first. Snoozed and archived projections order through this
+ * comparator so global lists stay chronological.
  */
 export function newestFirst(threads: Thread[]): Thread[] {
   return [...threads].sort((left, right) => right.updated_at - left.updated_at);
+}
+
+/**
+ * Orders a project group's active threads with pinned conversations first
+ * (newest pin first), followed by unpinned conversations newest activity first.
+ */
+export function orderGroupThreads(threads: Thread[]): Thread[] {
+  return [...threads].sort((left, right) => {
+    const leftPinned = left.pinned_at !== null && left.pinned_at !== undefined;
+    const rightPinned =
+      right.pinned_at !== null && right.pinned_at !== undefined;
+    if (leftPinned !== rightPinned) {
+      return leftPinned ? -1 : 1;
+    }
+    if (leftPinned && rightPinned) {
+      const pinDiff = (right.pinned_at ?? 0) - (left.pinned_at ?? 0);
+      if (pinDiff !== 0) {
+        return pinDiff;
+      }
+    }
+    return right.updated_at - left.updated_at;
+  });
+}
+
+function splitPathSegments(rootPath: string): string[] {
+  return rootPath
+    .trim()
+    .replace(/[\\/]+$/, "")
+    .split(/[\\/]+/)
+    .filter(Boolean);
+}
+
+/**
+ * Computes the shortest parent-path suffix that disambiguates projects sharing
+ * the same display name. Unique names receive no entry.
+ */
+export function disambiguateProjectPaths(
+  projects: readonly Project[],
+): Record<string, string> {
+  const byName = new Map<string, Project[]>();
+  for (const project of projects) {
+    if (project.project_id === NO_PROJECT_ID) {
+      continue;
+    }
+    const key = project.name.trim().toLowerCase();
+    if (!key) {
+      continue;
+    }
+    const bucket = byName.get(key) ?? [];
+    bucket.push(project);
+    byName.set(key, bucket);
+  }
+
+  const labels: Record<string, string> = {};
+  for (const bucket of byName.values()) {
+    if (bucket.length < 2) {
+      continue;
+    }
+    const parentsByProject = bucket.map((project) => {
+      const segments = splitPathSegments(project.root_path);
+      return {
+        projectId: project.project_id,
+        // Drop the final segment (usually the project directory name itself)
+        // when parent segments exist so the hint stays compact.
+        parents: segments.length > 1 ? segments.slice(0, -1) : segments,
+      };
+    });
+    const maxDepth = Math.max(
+      ...parentsByProject.map((item) => item.parents.length),
+      0,
+    );
+    if (maxDepth === 0) {
+      continue;
+    }
+
+    let chosen: Map<string, string> | null = null;
+    for (let depth = 1; depth <= maxDepth; depth += 1) {
+      const candidate = new Map<string, string>();
+      const seen = new Set<string>();
+      let unique = true;
+      for (const item of parentsByProject) {
+        const suffix = item.parents.slice(-depth).join("/");
+        if (!suffix) {
+          unique = false;
+          continue;
+        }
+        if (seen.has(suffix)) {
+          unique = false;
+        }
+        seen.add(suffix);
+        candidate.set(item.projectId, suffix);
+      }
+      chosen = candidate;
+      if (unique) {
+        break;
+      }
+    }
+
+    if (chosen) {
+      for (const [projectId, suffix] of chosen.entries()) {
+        labels[projectId] = suffix;
+      }
+    }
+  }
+
+  return labels;
 }
 
 /**
@@ -117,7 +223,7 @@ function projectGroup(
   return {
     projectId,
     name,
-    threads: newestFirst(rows),
+    threads: orderGroupThreads(rows),
     count: rows.length,
     statusDot: highestPriorityDot(rows),
   };

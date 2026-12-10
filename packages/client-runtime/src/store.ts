@@ -93,12 +93,18 @@ export type ComposerDefaultPreferences = {
   permissionMode?: PermissionMode;
 };
 
+/** Persisted sidebar project-group collapse state. */
+export type SidebarPreferences = {
+  collapsedProjects?: string[];
+};
+
 /**
  * Non-sensitive display preferences. They never contain credentials, and the
  * store drops any field it does not recognize before persisting.
  */
 export type UiPreferences = {
   layout?: LayoutPreferences;
+  sidebar?: SidebarPreferences;
   drawer?: DrawerPreferences;
   diff?: DiffPreferences;
   favoriteModels?: FavoriteModelPreference[];
@@ -291,6 +297,37 @@ function readDiff(value: unknown): DiffPreferences | undefined {
   return Object.keys(diff).length > 0 ? diff : undefined;
 }
 
+/** Upper bound on persisted collapsed project ids, keeping the first seen. */
+const COLLAPSED_PROJECTS_LIMIT = 200;
+
+/**
+ * Reads persisted sidebar collapse state, keeping only deduplicated non-empty
+ * project ids up to {@link COLLAPSED_PROJECTS_LIMIT}. Obsolete sidebar fields
+ * (such as old view-mode flags) are dropped, and an empty list omits the group.
+ */
+function readSidebar(value: unknown): SidebarPreferences | undefined {
+  if (!isRecord(value) || !Array.isArray(value.collapsedProjects)) {
+    return undefined;
+  }
+  const collapsedProjects: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value.collapsedProjects) {
+    if (collapsedProjects.length >= COLLAPSED_PROJECTS_LIMIT) {
+      break;
+    }
+    if (typeof entry !== "string") {
+      continue;
+    }
+    const id = entry.trim();
+    if (!id || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    collapsedProjects.push(id);
+  }
+  return collapsedProjects.length > 0 ? { collapsedProjects } : undefined;
+}
+
 /** Upper bound on persisted favorite models, keeping the first seen. */
 const FAVORITE_MODELS_LIMIT = 100;
 
@@ -422,6 +459,10 @@ function readPreferences(): StoredPreferences {
   if (layout) {
     preferences.layout = layout;
   }
+  const sidebar = readSidebar(parsed.sidebar);
+  if (sidebar) {
+    preferences.sidebar = sidebar;
+  }
   const drawer = readDrawer(parsed.drawer);
   if (drawer) {
     preferences.drawer = drawer;
@@ -459,6 +500,10 @@ function writePreferences(preferences: StoredPreferences): void {
   if (preferences.followUpBehavior) {
     serialized.followUpBehavior = preferences.followUpBehavior;
   }
+  const sidebar = readSidebar(preferences.sidebar);
+  if (sidebar) {
+    serialized.sidebar = sidebar;
+  }
   if (preferences.drawer) {
     serialized.drawer = preferences.drawer;
   }
@@ -488,6 +533,9 @@ function mergePreferences(
     layout: patch.layout
       ? { ...current.layout, ...patch.layout }
       : current.layout,
+    sidebar: patch.sidebar
+      ? readSidebar({ ...current.sidebar, ...patch.sidebar })
+      : current.sidebar,
     drawer: patch.drawer
       ? { ...current.drawer, ...patch.drawer }
       : current.drawer,

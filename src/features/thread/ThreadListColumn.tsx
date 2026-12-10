@@ -6,7 +6,7 @@ import type {
   Thread,
   Workspace,
 } from "@braid/protocol-ts";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import {
   type DragEvent,
   type MouseEvent,
@@ -16,12 +16,15 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { SnoozeDialog } from "./SnoozeDialog";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { ThreadRow } from "./ThreadRow";
 import {
   extractHandoffFromProvider,
-  formatThreadModelLabel,
+  formatThreadModelName,
+  formatThreadReasoningEffort,
+  ProjectBadge,
   providerDisplayName,
 } from "./thread-card-meta";
 import {
@@ -32,6 +35,7 @@ import {
 import {
   ARCHIVED_INITIAL_COUNT,
   buildProjectGroups,
+  disambiguateProjectPaths,
   groupThreadsByProject,
   highestPriorityDot,
   newestFirst,
@@ -77,9 +81,9 @@ export type ThreadListColumnProps = {
   onRevealProject?: (project: Project) => void;
   /** Whether the active host can reveal a project in the file manager. */
   showRevealInFinder?: boolean;
-  /** Collapsed project ids retained for caller compatibility. */
+  /** Collapsed project ids keyed by project id. */
   collapsedProjectIds?: Record<string, boolean>;
-  /** Persists one project's collapsed state; retained for caller compatibility. */
+  /** Persists one project's collapsed state. */
   onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
   /** Hides the section heading when a parent header already names the list. */
   hideHeading?: boolean;
@@ -124,25 +128,6 @@ function dotClass(dot: StatusDot): string {
         : "bg-accent";
 }
 
-/** Orders active flat-list cards with pinned rows first, then newest activity first. */
-function orderActiveThreads(threads: Thread[]): Thread[] {
-  return [...threads].sort((left, right) => {
-    const leftPinned = left.pinned_at !== null && left.pinned_at !== undefined;
-    const rightPinned =
-      right.pinned_at !== null && right.pinned_at !== undefined;
-    if (leftPinned !== rightPinned) {
-      return leftPinned ? -1 : 1;
-    }
-    if (leftPinned && rightPinned) {
-      const pinDiff = (right.pinned_at ?? 0) - (left.pinned_at ?? 0);
-      if (pinDiff !== 0) {
-        return pinDiff;
-      }
-    }
-    return right.updated_at - left.updated_at;
-  });
-}
-
 type SectionHeaderProps = {
   title: string;
   count: number;
@@ -168,22 +153,32 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
 }
 
 /**
- * Sidebar thread list. Active conversations render as a cross-project flat
- * stream of three-row cards ordered pinned-then-newest-first, each carrying
- * its own project badge, host footer and hover detail card. Snoozed sits in one
- * global section inside the scroll area, and Archived stays fixed above the
- * footer with upward pagination; conversation search lives in its own dialog.
+ * Sidebar thread list. Active conversations are grouped under collapsible
+ * project headers (with No Project last only when non-empty) and ordered
+ * pinned-then-newest-first within each group. Grouped cards omit the redundant
+ * project label while cross-project Snoozed and fixed Archived sections retain
+ * full three-row cards; every card's hover detail card shows its branch and
+ * separate Model and Reasoning effort rows.
  */
 export function ThreadListColumn({
   projects = [],
   threadsByProject,
   threads,
+  selectedProjectId,
   selectedThreadId,
   hostName,
   providers,
   workspacesById,
   activitiesByThread,
+  onSelectProject,
   onSelectThread,
+  onCreateThread,
+  onOpenProjectSettings,
+  onDeleteProject,
+  onRevealProject,
+  showRevealInFinder = false,
+  collapsedProjectIds,
+  onToggleProjectCollapsed,
   projectsCollapsed = false,
   noProjectThreads,
   noProjectProject,
@@ -224,6 +219,7 @@ export function ThreadListColumn({
     threadId: string;
     nonce: number;
   } | null>(null);
+  const [projectCopyError, setProjectCopyError] = useState<string | null>(null);
 
   // A host may report threads before any project row lands; the synthetic row
   // keeps those threads reachable instead of hiding them.
@@ -244,11 +240,26 @@ export function ThreadListColumn({
     [noProjectProject],
   );
 
-  const projectForThread = (thread: Thread): Project =>
-    projects.find((project) => project.project_id === thread.project_id) ??
-    (thread.project_id === NO_PROJECT_ID
+  const projectById = useMemo(
+    () =>
+      new Map(displayProjects.map((project) => [project.project_id, project])),
+    [displayProjects],
+  );
+
+  const projectPathHints = useMemo(
+    () => disambiguateProjectPaths(displayProjects),
+    [displayProjects],
+  );
+
+  const projectForId = (projectId: string, fallbackName?: string): Project =>
+    projectById.get(projectId) ??
+    projects.find((project) => project.project_id === projectId) ??
+    (projectId === NO_PROJECT_ID
       ? noProjectPlaceholder
-      : syntheticProject(thread.project_id, thread.project_id));
+      : syntheticProject(projectId, fallbackName ?? projectId));
+
+  const projectForThread = (thread: Thread): Project =>
+    projectForId(thread.project_id);
 
   const flatThreads = useMemo(() => {
     const rows = threadsByProject
@@ -269,13 +280,8 @@ export function ThreadListColumn({
     [displayProjects, flatThreads, snoozeNowMs],
   );
 
-  // Flatten every non-archived, non-snoozed conversation across projects into
-  // one stream so each card's own project badge carries project identity.
-  const activeThreads = useMemo(
-    () =>
-      orderActiveThreads(
-        projectGroups.groups.flatMap((group) => group.threads),
-      ),
+  const allActiveThreads = useMemo(
+    () => projectGroups.groups.flatMap((group) => group.threads),
     [projectGroups.groups],
   );
 
@@ -287,6 +293,20 @@ export function ThreadListColumn({
     archivedThreads ?? storedArchivedThreads ?? projectGroups.archived,
   );
   const visibleArchived = archivedList.slice(0, archivedShown);
+
+  const allOrderedRows = useMemo(() => {
+    const byId = new Map<string, Thread>();
+    for (const thread of [
+      ...allActiveThreads,
+      ...snoozedThreads,
+      ...visibleArchived,
+    ]) {
+      if (!byId.has(thread.thread_id)) {
+        byId.set(thread.thread_id, thread);
+      }
+    }
+    return [...byId.values()];
+  }, [allActiveThreads, snoozedThreads, visibleArchived]);
 
   const allRows = useMemo(() => {
     const byId = new Map<string, Thread>();
@@ -306,18 +326,30 @@ export function ThreadListColumn({
     [allRows],
   );
 
+  const copyProjectName = async (project: Project) => {
+    try {
+      await navigator.clipboard.writeText(project.name);
+      setProjectCopyError(null);
+    } catch {
+      setProjectCopyError("Could not copy the project name to the clipboard.");
+    }
+  };
+
   const renderThreadRow = (
     thread: Thread,
     project: Project,
-    rows: Thread[],
+    groupRows: Thread[],
+    options?: { hideProjectBadge?: boolean },
   ) => {
     const workspace = workspacesById?.[thread.workspace_id];
     const branchName =
-      workspace?.branch_name?.trim() ||
-      (project.project_id !== NO_PROJECT_ID
-        ? project.default_branch?.trim() || null
-        : null);
-    const modelLabel = formatThreadModelLabel(
+      workspace?.branch_name?.trim() || project.default_branch?.trim() || null;
+    const modelLabel = formatThreadModelName(
+      thread.provider,
+      thread.model,
+      providers,
+    );
+    const reasoningEffortLabel = formatThreadReasoningEffort(
       thread.provider,
       thread.model,
       thread.reasoning_effort,
@@ -343,6 +375,8 @@ export function ThreadListColumn({
         hostName={hostName}
         branchName={branchName}
         modelLabel={modelLabel}
+        reasoningEffortLabel={reasoningEffortLabel}
+        hideProjectBadge={options?.hideProjectBadge ?? false}
         handedOffFromProvider={handedOffFromProvider}
         handedOffFromLabel={handedOffFromLabel}
         forkSourceTitle={forkSourceTitle}
@@ -367,9 +401,11 @@ export function ThreadListColumn({
           }
           onSelectThread?.(threadId, projectId);
         }}
-        onRowClick={(row, event) => handleSelection(row, event, rows)}
-        onContextMenu={(row, event) => openContextMenu(row, event, rows)}
-        onDragStart={(row, event) => startDrag(row, event, rows)}
+        onRowClick={(row, event) => handleSelection(row, event, groupRows)}
+        onContextMenu={(row, event) =>
+          openContextMenu(row, event, allOrderedRows)
+        }
+        onDragStart={(row, event) => startDrag(row, event, allOrderedRows)}
         onPin={onPinThread}
         onUnpin={onUnpinThread}
         onSnooze={(threadId) => setSnoozeIds([threadId])}
@@ -398,7 +434,11 @@ export function ThreadListColumn({
           next.add(selectedId);
         }
         setSelection(next);
+        return;
       }
+      // Cross-group Shift collapses to a single-row selection in the target group.
+      setAnchorId(id);
+      setSelection(new Set([id]));
       return;
     }
     setAnchorId(id);
@@ -478,24 +518,172 @@ export function ThreadListColumn({
         className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5"
       >
         {projectsCollapsed ? null : (
-          <div id="sidebar-threads-list" className="flex flex-col gap-1.5">
-            {activeThreads.length === 0 ? (
+          <div id="sidebar-threads-list" className="flex flex-col gap-2">
+            {projectGroups.groups.length === 0 ? (
               snoozedThreads.length === 0 ? (
                 <p className="px-2 py-1 text-xs text-muted-foreground">
-                  {displayProjects.length === 0
-                    ? "No projects yet."
-                    : "No conversations yet."}
+                  No projects yet.
                 </p>
               ) : null
             ) : (
-              activeThreads.map((thread) =>
-                renderThreadRow(
-                  thread,
-                  projectForThread(thread),
-                  activeThreads,
-                ),
-              )
+              <ul className="flex flex-col gap-2">
+                {projectGroups.groups.map((group) => {
+                  const project = projectForId(group.projectId, group.name);
+                  const collapsed = Boolean(
+                    collapsedProjectIds?.[group.projectId],
+                  );
+                  const disambiguator = projectPathHints[group.projectId];
+                  const isScratch = group.projectId === NO_PROJECT_ID;
+                  const showProjectMenu =
+                    !isScratch &&
+                    Boolean(
+                      onOpenProjectSettings ||
+                        onDeleteProject ||
+                        onRevealProject,
+                    );
+                  const hasHeaderActions =
+                    Boolean(onCreateThread) || showProjectMenu;
+                  const controlsId = `project-threads-${group.projectId}`;
+
+                  return (
+                    <li key={group.projectId} className="flex flex-col">
+                      <div className="group/project relative">
+                        <button
+                          type="button"
+                          data-folder-header
+                          data-project-id={group.projectId}
+                          data-status-dot={group.statusDot}
+                          aria-label={group.name}
+                          aria-expanded={!collapsed}
+                          aria-controls={controlsId}
+                          title={project.root_path || undefined}
+                          onClick={() => {
+                            if (collapsed) {
+                              onSelectProject?.(group.projectId);
+                              onToggleProjectCollapsed?.(
+                                group.projectId,
+                                false,
+                              );
+                            } else {
+                              onToggleProjectCollapsed?.(group.projectId, true);
+                            }
+                          }}
+                          className={cn(
+                            "flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left transition-colors",
+                            "hover:bg-surface-muted/60",
+                            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                            group.projectId === selectedProjectId && !collapsed
+                              ? "text-foreground"
+                              : "text-foreground/90",
+                          )}
+                        >
+                          <ProjectBadge
+                            projectId={group.projectId}
+                            projectName={group.name}
+                          />
+                          <span className="min-w-0 truncate text-xs font-medium leading-none">
+                            {group.name}
+                          </span>
+                          {disambiguator ? (
+                            <span
+                              data-project-disambiguator={group.projectId}
+                              className="min-w-0 shrink truncate text-[11px] leading-none text-muted-foreground/75"
+                            >
+                              · {disambiguator}
+                            </span>
+                          ) : null}
+                          <span
+                            className={cn(
+                              "ml-auto flex shrink-0 items-center gap-1.5 transition-opacity",
+                              hasHeaderActions
+                                ? "group-hover/project:opacity-0 group-focus-within/project:opacity-0"
+                                : null,
+                            )}
+                          >
+                            {group.statusDot === "none" ? null : (
+                              <span
+                                aria-hidden="true"
+                                data-status-signal={group.statusDot}
+                                className={cn(
+                                  "size-1.5 shrink-0 rounded-full",
+                                  dotClass(group.statusDot),
+                                )}
+                              />
+                            )}
+                            <span
+                              aria-hidden="true"
+                              className="text-[11px] leading-none tabular-nums text-muted-foreground/75"
+                            >
+                              {group.count}
+                            </span>
+                          </span>
+                        </button>
+                        {hasHeaderActions ? (
+                          <div className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-surface-muted/95 px-0.5 opacity-0 transition-opacity group-hover/project:pointer-events-auto group-hover/project:opacity-100 group-focus-within/project:pointer-events-auto group-focus-within/project:opacity-100">
+                            {onCreateThread ? (
+                              <button
+                                type="button"
+                                aria-label={`New thread in ${group.name}`}
+                                title={`New thread in ${group.name}`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  onCreateThread(group.projectId);
+                                }}
+                                className={cn(
+                                  "inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors",
+                                  "hover:bg-surface-raised hover:text-foreground",
+                                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                                )}
+                              >
+                                <Plus aria-hidden="true" className="size-3.5" />
+                              </button>
+                            ) : null}
+                            {showProjectMenu ? (
+                              <ProjectActionsMenu
+                                showRevealInFinder={showRevealInFinder}
+                                onCopyName={() => void copyProjectName(project)}
+                                onOpenSettings={() =>
+                                  onOpenProjectSettings?.(project.project_id)
+                                }
+                                onRevealInFinder={() =>
+                                  onRevealProject?.(project)
+                                }
+                                onDelete={() => {
+                                  void onDeleteProject?.(project.project_id);
+                                }}
+                              />
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                      {collapsed ? null : (
+                        <div
+                          id={controlsId}
+                          className="mt-1 ml-2 flex flex-col gap-1.5 border-l border-border/60 pl-2"
+                        >
+                          {group.threads.length === 0 ? (
+                            <p className="px-2 py-1 text-xs text-muted-foreground">
+                              No conversations yet.
+                            </p>
+                          ) : (
+                            group.threads.map((thread) =>
+                              renderThreadRow(thread, project, group.threads, {
+                                hideProjectBadge: true,
+                              }),
+                            )
+                          )}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
             )}
+            {projectCopyError ? (
+              <p role="alert" className="px-2 text-[11px] text-danger">
+                {projectCopyError}
+              </p>
+            ) : null}
           </div>
         )}
         {snoozedThreads.length === 0 ? null : (

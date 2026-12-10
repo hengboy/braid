@@ -554,14 +554,19 @@ Archived section above the footer.
 - **Project-grouped list.** `src/features/thread/thread-sections.ts` exports `buildProjectGroups`,
   which returns one `ProjectGroup` per visible project in the host's display order plus a global
   snoozed list and an archived list. Every thread that is neither archived nor snoozed appears under
-  its project, newest first; archived wins over a future snooze; No Project appears last only while
-  it owns a listed conversation, and a project with no listed conversation keeps its header and an
-  empty-state line. Each header is a name-only toggle with its count and highest-priority status dot,
-  with no leading chevron or folder icon; clicking a collapsed name also makes that project the
-  target of the next New Thread, an expanded-header click only collapses it, and no header click
-  opens a conversation. The project, Snoozed and Archived titles share one left edge. Archived starts
-  collapsed; opening it shows 10 rows and reveals 25 more per **Show more**, keeping the revealed
-  count across a collapse.
+  its project, pinned first and then newest first; archived wins over a future snooze; No Project
+  appears last only while it owns a listed conversation, and a project with no listed conversation
+  keeps its header and an empty-state line. Each header toggles collapse without a leading chevron
+  and carries its `ProjectBadge` (or dashed folder for No Project), count, highest-priority status
+  dot, shortest parent-path disambiguator when project names collide, and hover/focus `New thread`
+  and `Project actions` controls; collapsed project ids persist in
+  `braid.preferences.sidebar.collapsedProjects` and reset on host switches. Clicking a collapsed
+  header also makes that project the target of the next New Thread, an expanded-header click only
+  collapses it, and no header click opens a conversation. Grouped active cards omit the redundant
+  project header line while cross-project Snoozed and Archived cards retain full three-row cards;
+  every card's hover preview card displays its branch (including No Project) and splits `Model` and
+  `Reasoning effort` onto separate rows. Archived starts collapsed; opening it shows 10 rows and
+  reveals 25 more per **Show more**, keeping the revealed count across a collapse.
 - **Fixed Archived and global Snoozed.** Snoozed threads leave their project for one host-wide
   section inside the scroll area. The Archived section sits outside that scroll area, fixed
   immediately above the footer action row, with its count on the left, its trailing chevron as the

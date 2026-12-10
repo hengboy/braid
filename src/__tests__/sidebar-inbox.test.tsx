@@ -1456,7 +1456,7 @@ describe("project groups, sections and row interactions", () => {
     } as unknown as DataTransfer;
   }
 
-  it("renders a flat newest-first card stream across projects with Snoozed and fixed Archived", async () => {
+  it("renders project-grouped collapsible cards with Snoozed and fixed Archived", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -1509,25 +1509,40 @@ describe("project groups, sections and row interactions", () => {
       expect(card("s1")).not.toBeNull();
     });
 
+    const headers = [...list.querySelectorAll("[data-folder-header]")];
+    expect(headers.map((el) => el.getAttribute("data-project-id"))).toEqual([
+      "proj-a",
+      "proj-b",
+      NO_PROJECT_ID,
+    ]);
+    expect(headers[0]).toHaveAttribute("aria-expanded", "true");
+    expect(headers[0]).toHaveAttribute("data-status-dot", "danger");
+
     const activeIds = [
       ...list.querySelectorAll("#sidebar-threads-list [data-thread-card]"),
     ].map((row) => row.getAttribute("data-thread-id"));
     expect(activeIds).toEqual(["a1", "a2", "b1", "s1"]);
-    expect(card("a1")).toHaveTextContent("Alpha");
+    // Grouped active cards omit the redundant project header badge/label while
+    // keeping their host footer; cross-project Snoozed cards retain it.
+    expect(card("a1").querySelector("[data-project-badge]")).toBeNull();
     expect(card("a1")).toHaveTextContent("Local Host");
-    expect(card("b1")).toHaveTextContent("Beta");
-    expect(card("s1")).toHaveTextContent("No Project");
-    expect(list.querySelector("[data-folder-header]")).toBeNull();
+    expect(
+      card("sz").querySelector('[data-project-badge="proj-a"]'),
+    ).not.toBeNull();
+    expect(card("sz")).toHaveTextContent("Alpha");
 
-    // The hidden scratch space renders a dashed folder outline, not a monogram.
-    const scratchBadge = card("s1").querySelector(
+    // The hidden scratch space header renders a dashed folder outline, not a monogram.
+    const scratchHeader = list.querySelector(
+      `[data-folder-header][data-project-id="${NO_PROJECT_ID}"]`,
+    ) as HTMLElement;
+    const scratchBadge = scratchHeader.querySelector(
       `[data-project-badge="${NO_PROJECT_ID}"]`,
     );
     expect(scratchBadge?.tagName.toLowerCase()).toBe("svg");
     expect(scratchBadge).toHaveAttribute("stroke-dasharray", "3 2");
     expect(
-      card("a1")
-        .querySelector('[data-project-badge="proj-a"]')
+      headers[0]
+        ?.querySelector('[data-project-badge="proj-a"]')
         ?.tagName.toLowerCase(),
     ).toBe("span");
 
@@ -1726,12 +1741,21 @@ describe("project groups, sections and row interactions", () => {
     const renderedOrder = [
       ...list.querySelectorAll("#sidebar-threads-list [data-thread-card]"),
     ].map((row) => row.getAttribute("data-thread-id"));
-    expect(renderedOrder).toEqual(["a-new", "b-new", "c-mid", "a-old"]);
-    expect(card("a-new")).toHaveTextContent("Alpha");
-    expect(card("b-new")).toHaveTextContent("Beta");
-    expect(card("c-mid")).toHaveTextContent("Gamma");
+    expect(renderedOrder).toEqual(["a-new", "a-old", "b-new", "c-mid"]);
+    const headerNames = [...list.querySelectorAll("[data-folder-header]")].map(
+      (header) => header.getAttribute("aria-label"),
+    );
+    expect(headerNames).toEqual(["Alpha", "Beta", "Gamma"]);
+    for (const projectId of ["proj-a", "proj-b", "proj-c"]) {
+      const header = list.querySelector(
+        `[data-folder-header][data-project-id="${projectId}"]`,
+      );
+      expect(
+        header?.querySelector(`[data-project-badge="${projectId}"]`),
+      ).not.toBeNull();
+    }
     for (const id of ["a-new", "a-old", "b-new", "c-mid"]) {
-      expect(card(id).querySelector("[data-project-badge]")).not.toBeNull();
+      expect(card(id).querySelector("[data-project-badge]")).toBeNull();
       expect(card(id).querySelector("[data-thread-host]")).toHaveTextContent(
         "Local Host",
       );
@@ -1739,7 +1763,7 @@ describe("project groups, sections and row interactions", () => {
     }
   });
 
-  it("shows empty conversation state when registered projects own no threads", async () => {
+  it("shows empty conversation state under each empty project group", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -1750,10 +1774,11 @@ describe("project groups, sections and row interactions", () => {
     renderApp(client);
     const list = listScroller();
     await waitFor(() =>
-      expect(
-        within(list).getByText("No conversations yet."),
-      ).toBeInTheDocument(),
+      expect(within(list).getAllByText("No conversations yet.")).toHaveLength(
+        2,
+      ),
     );
+    expect(list.querySelectorAll("[data-folder-header]")).toHaveLength(2);
     expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(0);
   });
 
@@ -1920,9 +1945,13 @@ describe("project groups, sections and row interactions", () => {
     await waitFor(() => expect(card("preview-row")).not.toBeNull());
 
     const row = card("preview-row");
+    const header = listScroller().querySelector(
+      '[data-folder-header][data-project-id="proj-tu"]',
+    ) as HTMLElement;
     expect(
-      row.querySelector('[data-project-badge="proj-tu"]'),
+      header.querySelector('[data-project-badge="proj-tu"]'),
     ).toHaveTextContent("TU");
+    expect(row.querySelector('[data-project-badge="proj-tu"]')).toBeNull();
     expect(row.querySelector("[data-thread-host]")).toHaveTextContent(
       "于起宇 的MacBook Pro",
     );
@@ -1948,8 +1977,18 @@ describe("project groups, sections and row interactions", () => {
     expect(popup).toHaveTextContent("Unspecified Thread Subject");
     expect(popup).toHaveTextContent("t3-ui-demo");
     expect(popup).toHaveTextContent("于起宇 的MacBook Pro");
-    expect(popup).toHaveTextContent("feat/sidebar-card");
-    expect(popup).toHaveTextContent("5.6 Luna");
+    expect(
+      popup.querySelector('[data-preview-field="branch"]'),
+    ).toHaveTextContent("feat/sidebar-card");
+    expect(
+      popup.querySelector('[data-preview-field="model"]'),
+    ).toHaveTextContent("5.6 Luna");
+    expect(
+      popup.querySelector('[data-preview-field="model"]'),
+    ).not.toHaveTextContent("high");
+    expect(
+      popup.querySelector('[data-preview-field="reasoning-effort"]'),
+    ).toHaveTextContent("High");
     expect(popup).toHaveTextContent("Handed off from Claude");
     expect(popup).toHaveTextContent("Working");
 
@@ -1959,6 +1998,178 @@ describe("project groups, sections and row interactions", () => {
         document.querySelector('[data-thread-preview-card="preview-row"]'),
       ).toBeNull(),
     );
+  });
+
+  it("shows branch and separate model and reasoning effort rows for No Project hover previews", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    client.http.listWorkspaces.mockResolvedValue([
+      {
+        workspace_id: "ws-no-project",
+        project_id: NO_PROJECT_ID,
+        kind: "main",
+        status: "active",
+        branch_name: "scratch-branch",
+        worktree_path: "/tmp/no-project",
+        created_at: 1,
+        updated_at: 1,
+        base_branch: "main",
+      },
+    ]);
+    seedRows(client, [
+      arranged({
+        thread_id: "scratch-preview",
+        project_id: NO_PROJECT_ID,
+        workspace_id: "ws-no-project",
+        title: "Scratch inspection",
+        provider: "codex",
+        model: "codex/gpt-5",
+        reasoning_effort: "xhigh",
+      }),
+    ]);
+
+    renderApp(client);
+    await waitFor(() => expect(card("scratch-preview")).not.toBeNull());
+
+    const row = card("scratch-preview");
+    const trigger = row.parentElement as HTMLElement;
+    fireEvent.mouseMove(trigger);
+    fireEvent.pointerMove(trigger);
+    fireEvent.mouseEnter(trigger);
+    fireEvent.pointerEnter(trigger);
+
+    const popup = await waitFor(
+      () => {
+        const el = document.querySelector(
+          '[data-thread-preview-card="scratch-preview"]',
+        ) as HTMLElement | null;
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      },
+      { timeout: 1500 },
+    );
+
+    expect(
+      popup.querySelector('[data-preview-field="branch"]'),
+    ).toHaveTextContent("scratch-branch");
+    expect(
+      popup.querySelector('[data-preview-field="model"]'),
+    ).toHaveTextContent("gpt-5");
+    expect(
+      popup.querySelector('[data-preview-field="reasoning-effort"]'),
+    ).toHaveTextContent("Xhigh");
+  });
+
+  it("persists collapsed project groups across reloads and auto-expands on thread selection", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    seedRows(client, [
+      arranged({ thread_id: "a1", project_id: "proj-a", title: "Alpha task" }),
+      arranged({ thread_id: "b1", project_id: "proj-b", title: "Beta task" }),
+    ]);
+
+    const first = renderApp(client);
+    await waitFor(() => expect(card("a1")).not.toBeNull());
+
+    const alphaHeader = listScroller().querySelector(
+      '[data-folder-header][data-project-id="proj-a"]',
+    ) as HTMLButtonElement;
+    await user.click(alphaHeader);
+    expect(alphaHeader).toHaveAttribute("aria-expanded", "false");
+    expect(listScroller().querySelector('[data-thread-id="a1"]')).toBeNull();
+
+    const stored = JSON.parse(
+      localStorage.getItem("braid.preferences") ?? "{}",
+    );
+    expect(stored.sidebar?.collapsedProjects).toEqual(["proj-a"]);
+    first.unmount();
+
+    // Re-mounting restores the persisted collapsed state from localStorage.
+    const { client: reloaded } = createFakeClient();
+    reloaded.store.setHostDescriptor(HOST_ID, descriptor());
+    reloaded.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    seedRows(reloaded, [
+      arranged({ thread_id: "a1", project_id: "proj-a", title: "Alpha task" }),
+      arranged({ thread_id: "b1", project_id: "proj-b", title: "Beta task" }),
+    ]);
+    renderApp(reloaded);
+    await waitFor(() => expect(card("b1")).not.toBeNull());
+    const reloadedHeader = listScroller().querySelector(
+      '[data-folder-header][data-project-id="proj-a"]',
+    ) as HTMLButtonElement;
+    expect(reloadedHeader).toHaveAttribute("aria-expanded", "false");
+    expect(listScroller().querySelector('[data-thread-id="a1"]')).toBeNull();
+
+    // Expanding a collapsed header reveals its threads without opening one.
+    await user.click(reloadedHeader);
+    expect(reloadedHeader).toHaveAttribute("aria-expanded", "true");
+    expect(card("a1")).not.toBeNull();
+    expect(card("a1")).not.toHaveAttribute("aria-current", "true");
+  });
+
+  it("keeps Shift range selection scoped to one project group and disambiguates duplicate project names", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      { ...project("proj-work", "web"), root_path: "/Users/dev/work/web" },
+      {
+        ...project("proj-personal", "web"),
+        root_path: "/Users/dev/personal/web",
+      },
+    ]);
+    seedRows(client, [
+      arranged({
+        thread_id: "w1",
+        project_id: "proj-work",
+        updated_at: BASE + 300,
+      }),
+      arranged({
+        thread_id: "w2",
+        project_id: "proj-work",
+        updated_at: BASE + 200,
+      }),
+      arranged({
+        thread_id: "p1",
+        project_id: "proj-personal",
+        updated_at: BASE + 100,
+      }),
+    ]);
+
+    renderApp(client);
+    await waitFor(() => {
+      expect(card("w1")).not.toBeNull();
+      expect(card("p1")).not.toBeNull();
+    });
+
+    expect(
+      listScroller().querySelector('[data-project-disambiguator="proj-work"]'),
+    ).toHaveTextContent("work");
+    expect(
+      listScroller().querySelector(
+        '[data-project-disambiguator="proj-personal"]',
+      ),
+    ).toHaveTextContent("personal");
+
+    // Anchor in proj-work, Shift-click w2 selects range within proj-work.
+    fireEvent.click(card("w1"), { ctrlKey: true });
+    fireEvent.click(card("w2"), { shiftKey: true });
+    expect(card("w1")).toHaveAttribute("data-selected", "true");
+    expect(card("w2")).toHaveAttribute("data-selected", "true");
+
+    // Shift-clicking across to proj-personal collapses to a single selection in proj-personal.
+    fireEvent.click(card("p1"), { shiftKey: true });
+    expect(card("p1")).toHaveAttribute("data-selected", "true");
+    expect(card("w1")).not.toHaveAttribute("data-selected", "true");
+    expect(card("w2")).not.toHaveAttribute("data-selected", "true");
   });
 
   it("keeps home workspace and opens explicit thread cleanly from flat cards", async () => {

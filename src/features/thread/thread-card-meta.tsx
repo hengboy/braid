@@ -143,14 +143,17 @@ export function providerDisplayName(
   return catalogName || providerFallbackName(providerId);
 }
 
+function capitalizeEffort(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
 /**
- * Formats the model shown in the hover detail card, preferring the host
- * catalog's display name and falling back to a trimmed model id.
+ * Formats only the model display name for hover metadata, preferring the host
+ * catalog's display name and falling back to a trimmed model id or provider name.
  */
-export function formatThreadModelLabel(
+export function formatThreadModelName(
   providerId: string,
   modelId: string,
-  reasoningEffort: string | null | undefined,
   providers?: readonly ProviderSummary[],
 ): string {
   const provider = providers?.find((item) => item.provider_id === providerId);
@@ -180,6 +183,46 @@ export function formatThreadModelLabel(
   if (!label) {
     label = providerDisplayName(providerId, providers);
   }
+  return label;
+}
+
+/**
+ * Formats the reasoning effort shown on its own row in the hover detail card.
+ * Prefers the thread's explicit effort, falls back to the catalog model's
+ * default effort when declared, and otherwise renders `Default`.
+ */
+export function formatThreadReasoningEffort(
+  providerId: string,
+  modelId: string,
+  reasoningEffort: string | null | undefined,
+  providers?: readonly ProviderSummary[],
+): string {
+  const explicit = reasoningEffort?.trim();
+  if (explicit) {
+    return capitalizeEffort(explicit);
+  }
+  const provider = providers?.find((item) => item.provider_id === providerId);
+  const matchedModel = provider?.models.find(
+    (model) => model.model_id === modelId,
+  );
+  const modelDefault = matchedModel?.default_reasoning_effort?.trim();
+  if (modelDefault) {
+    return capitalizeEffort(modelDefault);
+  }
+  return "Default";
+}
+
+/**
+ * Formats the model shown in the hover detail card, preferring the host
+ * catalog's display name and falling back to a trimmed model id.
+ */
+export function formatThreadModelLabel(
+  providerId: string,
+  modelId: string,
+  reasoningEffort: string | null | undefined,
+  providers?: readonly ProviderSummary[],
+): string {
+  const label = formatThreadModelName(providerId, modelId, providers);
   const effort = reasoningEffort?.trim();
   if (effort && !label.toLowerCase().includes(effort.toLowerCase())) {
     return `${label} · ${effort}`;

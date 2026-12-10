@@ -1,8 +1,8 @@
-import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type { Thread } from "@braid/protocol-ts";
 import {
   ArchiveRestore,
   ArrowLeftRight,
+  Brain,
   Check,
   Clock,
   GitBranch,
@@ -100,6 +100,10 @@ export type ThreadRowProps = {
   branchName?: string | null;
   /** Human-readable model label shown in the hover detail card. */
   modelLabel?: string;
+  /** Human-readable reasoning effort shown on its own row in the hover detail card. */
+  reasoningEffortLabel?: string;
+  /** Hides the redundant top project row when rendered under a project header. */
+  hideProjectBadge?: boolean;
   /** Previous provider id when a handoff activity has been observed. */
   handedOffFromProvider?: string | null;
   /** Human-readable previous provider name for the hover detail card. */
@@ -147,6 +151,8 @@ export function ThreadRow({
   hostName,
   branchName,
   modelLabel,
+  reasoningEffortLabel,
+  hideProjectBadge = false,
   handedOffFromProvider,
   handedOffFromLabel,
   forkSourceTitle,
@@ -209,10 +215,8 @@ export function ThreadRow({
       ? ""
       : formatRelativeActivity(thread.updated_at, nowMs);
   const hostLabel = hostName?.trim() || "This host";
-  const effectiveBranch =
-    projectId !== NO_PROJECT_ID && branchName?.trim()
-      ? branchName.trim()
-      : null;
+  const effectiveBranch = branchName?.trim() || null;
+  const effectiveReasoningEffort = reasoningEffortLabel?.trim() || null;
   const showHandoffMark =
     Boolean(handedOffFromProvider) && handedOffFromProvider !== thread.provider;
   const showStatusInPreview = thread.status !== "idle";
@@ -269,14 +273,14 @@ export function ThreadRow({
           <dd className="min-w-0 truncate">{hostLabel}</dd>
         </div>
         {effectiveBranch ? (
-          <div className="flex items-center gap-2">
+          <div data-preview-field="branch" className="flex items-center gap-2">
             <dt className="sr-only">Branch</dt>
             <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
             <dd className="min-w-0 truncate">{effectiveBranch}</dd>
           </div>
         ) : null}
         {modelLabel ? (
-          <div className="flex items-center gap-2">
+          <div data-preview-field="model" className="flex items-center gap-2">
             <dt className="sr-only">Model</dt>
             <AgentLogo
               providerId={thread.provider}
@@ -284,6 +288,16 @@ export function ThreadRow({
               className="size-3.5 shrink-0"
             />
             <dd className="min-w-0 truncate">{modelLabel}</dd>
+          </div>
+        ) : null}
+        {effectiveReasoningEffort ? (
+          <div
+            data-preview-field="reasoning-effort"
+            className="flex items-center gap-2"
+          >
+            <dt className="sr-only">Reasoning effort</dt>
+            <Brain aria-hidden="true" className="size-3.5 shrink-0" />
+            <dd className="min-w-0 truncate">{effectiveReasoningEffort}</dd>
           </div>
         ) : null}
         {handedOffFromLabel ? (
@@ -325,7 +339,42 @@ export function ThreadRow({
     </div>
   );
 
-  const headerMetaRow = (
+  const trailingMeta = (
+    <div
+      className={cn(
+        "flex shrink-0 items-center gap-1.5 transition-opacity",
+        menuOpen
+          ? "opacity-0"
+          : "group-hover:opacity-0 group-focus-within:opacity-0",
+      )}
+    >
+      {pinned ? (
+        <Pin
+          aria-hidden="true"
+          data-thread-marker="pinned"
+          className="size-3 shrink-0 text-muted-foreground/75"
+        />
+      ) : null}
+      {snoozed ? (
+        <span
+          data-thread-marker="snoozed"
+          className="shrink-0 rounded-sm bg-surface-raised px-1 py-0.5 text-[10px] leading-none text-muted-foreground"
+        >
+          Snoozed
+        </span>
+      ) : null}
+      {activity ? (
+        <span
+          className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground/80"
+          title={new Date(thread.updated_at).toLocaleString()}
+        >
+          {activity}
+        </span>
+      ) : null}
+    </div>
+  );
+
+  const headerMetaRow = hideProjectBadge ? null : (
     <div className="flex h-5 w-full items-center justify-between gap-2">
       <div className="flex min-w-0 items-center gap-1.5">
         <ProjectBadge projectId={projectId} projectName={projectName} />
@@ -333,38 +382,7 @@ export function ThreadRow({
           {projectName}
         </span>
       </div>
-      <div
-        className={cn(
-          "flex shrink-0 items-center gap-1.5 transition-opacity",
-          menuOpen
-            ? "opacity-0"
-            : "group-hover:opacity-0 group-focus-within:opacity-0",
-        )}
-      >
-        {pinned ? (
-          <Pin
-            aria-hidden="true"
-            data-thread-marker="pinned"
-            className="size-3 shrink-0 text-muted-foreground/75"
-          />
-        ) : null}
-        {snoozed ? (
-          <span
-            data-thread-marker="snoozed"
-            className="shrink-0 rounded-sm bg-surface-raised px-1 py-0.5 text-[10px] leading-none text-muted-foreground"
-          >
-            Snoozed
-          </span>
-        ) : null}
-        {activity ? (
-          <span
-            className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground/80"
-            title={new Date(thread.updated_at).toLocaleString()}
-          >
-            {activity}
-          </span>
-        ) : null}
-      </div>
+      {trailingMeta}
     </div>
   );
 
@@ -489,6 +507,7 @@ export function ThreadRow({
               >
                 {title}
               </span>
+              {hideProjectBadge ? trailingMeta : null}
             </div>
             {footerRow}
           </button>

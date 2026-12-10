@@ -4,10 +4,12 @@ import {
   ARCHIVED_INITIAL_COUNT,
   ARCHIVED_PAGE_SIZE,
   buildProjectGroups,
+  disambiguateProjectPaths,
   groupThreadsByProject,
   highestPriorityDot,
   newestFirst,
   nextArchivedCount,
+  orderGroupThreads,
   statusDot,
 } from "../features/thread/thread-sections";
 
@@ -104,14 +106,15 @@ describe("project-grouped thread sections", () => {
     expect(result.archived).toEqual([]);
   });
 
-  it("places every listed thread in its project group newest first, keeping pinned and working rows", () => {
+  it("places pinned threads first inside each project group, followed by newest activity first", () => {
     const projects = [project("proj-a", "Alpha"), project("proj-b", "Beta")];
     const result = buildProjectGroups(
       projects,
       [
         thread("older", "proj-a", { updated_at: 100 }),
         thread("newest", "proj-a", { updated_at: 900 }),
-        thread("pinned", "proj-a", { pinned_at: 200, updated_at: 300 }),
+        thread("pinned-old", "proj-a", { pinned_at: 200, updated_at: 300 }),
+        thread("pinned-new", "proj-a", { pinned_at: 500, updated_at: 250 }),
         thread("working", "proj-a", {
           status: "working",
           updated_at: 600,
@@ -123,15 +126,45 @@ describe("project-grouped thread sections", () => {
 
     const alpha = at(result.groups, 0);
     expect(ids(alpha.threads)).toEqual([
+      "pinned-new",
+      "pinned-old",
       "newest",
       "working",
-      "pinned",
       "older",
     ]);
-    expect(alpha.count).toBe(4);
+    expect(alpha.count).toBe(5);
     expect(alpha.statusDot).toBe("accent");
     expect(ids(at(result.groups, 1).threads)).toEqual(["beta"]);
     expect(at(result.groups, 1).count).toBe(1);
+    expect(
+      ids(
+        orderGroupThreads([
+          thread("a", "proj-a", { updated_at: 200 }),
+          thread("b", "proj-a", { pinned_at: 100, updated_at: 100 }),
+        ]),
+      ),
+    ).toEqual(["b", "a"]);
+  });
+
+  it("disambiguates duplicate project names with the shortest distinct parent path", () => {
+    const projects: Project[] = [
+      { ...project("p1", "web"), root_path: "/Users/dev/work/web" },
+      { ...project("p2", "web"), root_path: "/Users/dev/personal/web" },
+      { ...project("p3", "unique"), root_path: "/Users/dev/work/unique" },
+    ];
+    expect(disambiguateProjectPaths(projects)).toEqual({
+      p1: "work",
+      p2: "personal",
+    });
+
+    const deepSameParent: Project[] = [
+      { ...project("p1", "app"), root_path: "/Users/dev/org-a/shared/app" },
+      { ...project("p2", "app"), root_path: "/Users/dev/org-b/shared/app" },
+    ];
+    expect(disambiguateProjectPaths(deepSameParent)).toEqual({
+      p1: "org-a/shared",
+      p2: "org-b/shared",
+    });
   });
 
   it("adds a No Project group only when it owns a listed thread and sorts it last", () => {

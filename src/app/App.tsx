@@ -698,9 +698,13 @@ export function App({ client, manager }: AppProps) {
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [updateEverythingOpen, setUpdateEverythingOpen] = useState(false);
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
-  const [collapsedProjectIds, setCollapsedProjectIds] = useState<
-    Record<string, boolean>
-  >({});
+  const collapsedProjectIds = useMemo<Record<string, boolean>>(() => {
+    const map: Record<string, boolean> = {};
+    for (const projectId of preferences.sidebar?.collapsedProjects ?? []) {
+      map[projectId] = true;
+    }
+    return map;
+  }, [preferences.sidebar?.collapsedProjects]);
   /** Tool page currently replacing the thread workspace, if any. */
   const [toolPage, setToolPage] = useState<SidebarTool | null>(null);
   /** The latest accepted arrangement, still reversible until it expires. */
@@ -723,6 +727,12 @@ export function App({ client, manager }: AppProps) {
     previousHostId.current = client.hostId;
     setToolPage(null);
     setUndoNotice(null);
+    if (
+      (client.store.getState().preferences.sidebar?.collapsedProjects?.length ??
+        0) > 0
+    ) {
+      client.store.setPreferences({ sidebar: { collapsedProjects: [] } });
+    }
     if (pendingJumpRef.current?.hostId === client.hostId) {
       return;
     }
@@ -757,16 +767,33 @@ export function App({ client, manager }: AppProps) {
 
   /** Expands a project group so a target conversation becomes visible. */
   const revealProject = (projectId: string) => {
-    setCollapsedProjectIds((current) =>
-      current[projectId] ? { ...current, [projectId]: false } : current,
-    );
+    const current =
+      client.store.getState().preferences.sidebar?.collapsedProjects ?? [];
+    if (!current.includes(projectId)) {
+      return;
+    }
+    client.store.setPreferences({
+      sidebar: {
+        collapsedProjects: current.filter((id) => id !== projectId),
+      },
+    });
   };
 
   const toggleProjectCollapsed = (projectId: string, collapsed: boolean) => {
-    setCollapsedProjectIds((current) => ({
-      ...current,
-      [projectId]: collapsed,
-    }));
+    const current =
+      client.store.getState().preferences.sidebar?.collapsedProjects ?? [];
+    const hasId = current.includes(projectId);
+    if (collapsed && !hasId) {
+      client.store.setPreferences({
+        sidebar: { collapsedProjects: [...current, projectId] },
+      });
+    } else if (!collapsed && hasId) {
+      client.store.setPreferences({
+        sidebar: {
+          collapsedProjects: current.filter((id) => id !== projectId),
+        },
+      });
+    }
   };
 
   /** Opens one thread row and leaves the empty home workspace. */
@@ -1353,9 +1380,16 @@ export function App({ client, manager }: AppProps) {
     enabled: selectedProjectId !== null,
   });
 
+  const sidebarWorkspaceProjectIds = useMemo(() => {
+    const ids = projects.map((project) => project.project_id);
+    if (noProjectQuery.data && !ids.includes(NO_PROJECT_ID)) {
+      ids.push(NO_PROJECT_ID);
+    }
+    return ids;
+  }, [noProjectQuery.data, projects]);
   const projectIdsKey = useMemo(
-    () => projects.map((project) => project.project_id).join(","),
-    [projects],
+    () => sidebarWorkspaceProjectIds.join(","),
+    [sidebarWorkspaceProjectIds],
   );
   const sidebarWorkspacesQuery = useQuery({
     queryKey: [client.hostId, "workspaces", "sidebar", projectIdsKey],
@@ -1364,15 +1398,17 @@ export function App({ client, manager }: AppProps) {
         return [] as Workspace[];
       }
       const lists = await Promise.all(
-        projects.map((project) =>
+        sidebarWorkspaceProjectIds.map((projectId) =>
           client.http
-            .listWorkspaces?.(project.project_id)
+            .listWorkspaces?.(projectId)
             .catch(() => [] as Workspace[]),
         ),
       );
       return lists.flatMap((rows) => rows ?? []);
     },
-    enabled: projects.length > 0 && Boolean(client.http.listWorkspaces),
+    enabled:
+      sidebarWorkspaceProjectIds.length > 0 &&
+      Boolean(client.http.listWorkspaces),
   });
 
   // Committed `workspace_updated` events land in the store immediately, while
@@ -1499,8 +1535,8 @@ export function App({ client, manager }: AppProps) {
     ),
   });
 
-  // `Add context` offers the changed files of the active Git checkout even
-  // while the review drawer is closed, so the composer does not depend on it.
+  // The changed files of the active Git checkout, read even while the review
+  // drawer is closed so the composer's file-context count stays current.
   const diffContextQuery = useQuery({
     queryKey: diffKeys.list(
       client.hostId,
