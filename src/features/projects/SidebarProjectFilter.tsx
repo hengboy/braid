@@ -1,7 +1,8 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type { Project } from "@braid/protocol-ts";
 import { Plus, SquarePen } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import {
   Combobox,
@@ -13,6 +14,11 @@ import { cn } from "@/lib/utils";
 import { ProjectActionsMenu, ProjectBadge } from "../thread";
 
 const ALL_PROJECTS = "__all__";
+
+/** Fixed popup width in pixels, used to clamp it to the viewport. */
+const POPUP_WIDTH = 256;
+const POPUP_GAP = 4;
+const VIEWPORT_PADDING = 8;
 
 export type SidebarProjectFilterProps = {
   /** Visible projects of the active host; the hidden space is separate. */
@@ -58,7 +64,42 @@ export function SidebarProjectFilter({
 }: SidebarProjectFilterProps) {
   const [open, setOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [popupPosition, setPopupPosition] = useState<{
+    top: number;
+    left: number;
+  } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const popupRef = useRef<HTMLDivElement | null>(null);
+
+  // The sidebar clips its own children, so the popup renders in a portal and
+  // is clamped to the viewport; a narrow sidebar would otherwise cut off its
+  // left edge.
+  useLayoutEffect(() => {
+    if (!open) {
+      setPopupPosition(null);
+      return;
+    }
+    const place = () => {
+      const rect = rootRef.current?.getBoundingClientRect();
+      if (!rect) {
+        return;
+      }
+      const maxLeft = Math.max(
+        VIEWPORT_PADDING,
+        window.innerWidth - POPUP_WIDTH - VIEWPORT_PADDING,
+      );
+      setPopupPosition({
+        top: rect.bottom + POPUP_GAP,
+        left: Math.max(
+          VIEWPORT_PADDING,
+          Math.min(rect.right - POPUP_WIDTH, maxLeft),
+        ),
+      });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -69,6 +110,7 @@ export function SidebarProjectFilter({
       if (
         target &&
         (rootRef.current?.contains(target) ||
+          popupRef.current?.contains(target) ||
           target.closest('[role="menu"], [role="menuitem"]'))
       ) {
         return;
@@ -239,39 +281,48 @@ export function SidebarProjectFilter({
           <path d="M3 5h18l-7 8v6l-4 2v-8L3 5Z" />
         </svg>
       </button>
-      {open ? (
-        <div
-          role="dialog"
-          aria-label="Project filter"
-          className="absolute top-full right-0 z-40 mt-1 flex w-64 flex-col gap-2 rounded-card border border-border-strong bg-surface-raised p-2 shadow-2xl"
-        >
-          <Combobox
-            searchLabel="Search projects"
-            listLabel="Projects"
-            options={options}
-            selected={selected}
-            onSelect={select}
-          />
-          {actionError ? (
-            <p role="alert" className="px-2 text-[11px] text-danger">
-              {actionError}
-            </p>
-          ) : null}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="justify-start gap-1.5"
-            onClick={() => {
-              setOpen(false);
-              onAddProject();
-            }}
-          >
-            <Plus aria-hidden="true" className="size-3.5" />
-            Add project
-          </Button>
-        </div>
-      ) : null}
+      {open && popupPosition
+        ? createPortal(
+            <div
+              ref={popupRef}
+              role="dialog"
+              aria-label="Project filter"
+              style={{
+                top: popupPosition.top,
+                left: popupPosition.left,
+                width: POPUP_WIDTH,
+              }}
+              className="fixed z-40 flex flex-col gap-2 rounded-card border border-border-strong bg-surface-raised p-2 shadow-2xl"
+            >
+              <Combobox
+                searchLabel="Search projects"
+                listLabel="Projects"
+                options={options}
+                selected={selected}
+                onSelect={select}
+              />
+              {actionError ? (
+                <p role="alert" className="px-2 text-[11px] text-danger">
+                  {actionError}
+                </p>
+              ) : null}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="justify-start gap-1.5"
+                onClick={() => {
+                  setOpen(false);
+                  onAddProject();
+                }}
+              >
+                <Plus aria-hidden="true" className="size-3.5" />
+                Add project
+              </Button>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

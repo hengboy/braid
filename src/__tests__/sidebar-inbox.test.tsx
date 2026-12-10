@@ -1219,6 +1219,44 @@ describe("project-grouped sidebar search and filter", () => {
     expect(scroller.contains(archivedRegion())).toBe(false);
   });
 
+  it("keeps the project filter popup clear of the clipping sidebar edge", async () => {
+    const user = userEvent.setup();
+    const { client, projectsByThread } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    projectsByThread.set("proj-a", ["thread-a"]);
+
+    renderApp(client);
+    const aside = await sidebar();
+    const trigger = within(aside).getByRole("button", {
+      name: "Project filter",
+    });
+    // In a narrow sidebar the trigger sits close to the sidebar's left edge,
+    // so a 256px popup left of the button no longer fits: it renders in a
+    // portal and stops at the viewport padding instead of being clipped.
+    const anchor = trigger.parentElement as HTMLElement;
+    anchor.getBoundingClientRect = () =>
+      ({
+        x: 192,
+        y: 100,
+        top: 100,
+        left: 192,
+        right: 220,
+        bottom: 120,
+        width: 28,
+        height: 20,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    await user.click(trigger);
+    const filter = await screen.findByRole("dialog", {
+      name: "Project filter",
+    });
+    expect(aside.contains(filter)).toBe(false);
+    expect(filter).toHaveClass("fixed");
+    expect(filter).toHaveStyle({ left: "8px", top: "124px" });
+  });
+
   it("starts a No Project draft from the always-visible New Thread control", async () => {
     const user = userEvent.setup();
     const { client, projectsByThread } = createFakeClient();
