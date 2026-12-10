@@ -1,4 +1,14 @@
 import type { AttachmentInfo, Thread, Turn } from "@braid/protocol-ts";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  CornerUpRight,
+  Paperclip,
+  Pencil,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useRef, useState } from "react";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
@@ -34,10 +44,11 @@ function placeholderAttachment(id: string): AttachmentInfo {
 
 /**
  * Compact muted styling shared by the queue row actions so every affordance
- * reads as secondary metadata rather than another bordered control.
+ * reads as secondary metadata rather than another bordered control. Actions are
+ * icon-only, sized to one row height and keep an accessible label and title.
  */
 const ROW_ACTION =
-  "h-6 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground";
+  "size-6 shrink-0 px-0 text-muted-foreground hover:bg-surface-raised hover:text-foreground";
 
 /**
  * The queue of a thread: every queued turn can be edited, cancelled, reordered
@@ -192,9 +203,9 @@ export function QueueBar({
   return (
     <section
       aria-label="Queued turns"
-      className="flex flex-col gap-2 rounded-card border border-border/70 bg-surface-muted/40 px-3 py-2"
+      className="mx-auto mb-1 flex w-full max-w-3xl flex-col rounded-xl border border-border/70 bg-surface-muted/40 px-2 py-1.5"
     >
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-1.5 px-1 pb-1">
         <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
           Queued
         </span>
@@ -203,7 +214,9 @@ export function QueueBar({
           <Button
             size="sm"
             variant="ghost"
-            className={ROW_ACTION}
+            className={cn(ROW_ACTION, "ml-auto")}
+            aria-label="Resume queue"
+            title="Resume queue"
             onClick={() =>
               onCommand({
                 method: "queue_resume",
@@ -211,12 +224,12 @@ export function QueueBar({
               })
             }
           >
-            Resume queue
+            <CornerUpRight aria-hidden="true" className="size-3.5" />
           </Button>
         ) : null}
       </div>
 
-      <ul className="flex flex-col gap-1">
+      <ul className="flex flex-col">
         {queuedTurns.map((turn, index) => {
           const editing = editingTurnId === turn.turn_id;
           return (
@@ -235,10 +248,10 @@ export function QueueBar({
                 event.preventDefault();
                 drop(index, event.dataTransfer);
               }}
-              className="flex flex-col gap-1 rounded-lg px-2 py-1.5 transition-colors hover:bg-surface-muted/60"
+              className="flex flex-col gap-1 rounded-lg px-1 py-1 transition-colors hover:bg-surface-muted/60"
             >
               {editing ? (
-                <div className="flex flex-col gap-1.5">
+                <div className="flex flex-col gap-1.5 py-0.5">
                   <textarea
                     aria-label="Queued message"
                     className={cn(
@@ -256,38 +269,58 @@ export function QueueBar({
                       }))
                     }
                   />
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1">
                     {onUploadAttachment ? (
-                      <input
-                        ref={fileInput}
-                        type="file"
-                        aria-label="Attach file to queued message"
-                        className="text-xs"
-                        onChange={(event) => void upload(event.target.files)}
-                      />
+                      <>
+                        <input
+                          ref={fileInput}
+                          type="file"
+                          aria-label="Attach file to queued message"
+                          className="sr-only"
+                          onChange={(event) => void upload(event.target.files)}
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className={ROW_ACTION}
+                          aria-label="Add attachment"
+                          title="Attach file"
+                          onClick={() => fileInput.current?.click()}
+                        >
+                          <Paperclip aria-hidden="true" className="size-3.5" />
+                        </Button>
+                      </>
                     ) : null}
-                    <Button
-                      size="sm"
-                      disabled={saving}
-                      onClick={() => void save(turn)}
-                    >
-                      Save
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className={ROW_ACTION}
-                      onClick={stopEditing}
-                    >
-                      Cancel editing
-                    </Button>
+                    <div className="ml-auto flex items-center gap-1">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className={ROW_ACTION}
+                        disabled={saving}
+                        aria-label="Save"
+                        title="Save"
+                        onClick={() => void save(turn)}
+                      >
+                        <Check aria-hidden="true" className="size-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className={ROW_ACTION}
+                        aria-label="Cancel editing"
+                        title="Cancel editing"
+                        onClick={stopEditing}
+                      >
+                        <X aria-hidden="true" className="size-3.5" />
+                      </Button>
+                    </div>
                   </div>
                   {draft.attachments.length > 0 && onGetAttachment ? (
                     <div className="flex flex-col gap-1">
                       {draft.attachments.map((attachment) => (
                         <span
                           key={attachment.attachment_id}
-                          className="flex items-center gap-2"
+                          className="flex items-center gap-1"
                         >
                           <AttachmentChip
                             attachment={attachment}
@@ -297,6 +330,8 @@ export function QueueBar({
                             size="sm"
                             variant="ghost"
                             className={ROW_ACTION}
+                            aria-label={`Remove ${attachment.name}`}
+                            title="Remove attachment"
                             onClick={() =>
                               setDraft((current) => ({
                                 ...current,
@@ -308,7 +343,7 @@ export function QueueBar({
                               }))
                             }
                           >
-                            Remove
+                            <X aria-hidden="true" className="size-3.5" />
                           </Button>
                         </span>
                       ))}
@@ -326,52 +361,42 @@ export function QueueBar({
                   ) : null}
                 </div>
               ) : (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-xs text-foreground">
+                <div className="flex items-center gap-1.5">
+                  <span className="min-w-0 flex-1 truncate text-xs text-foreground">
                     {turn.user_message.text}
                   </span>
-                  <div className="flex items-center gap-1">
-                    {onGetAttachment
-                      ? turn.user_message.attachments.map((id) => (
-                          <AttachmentChip
-                            key={id}
-                            attachment={
-                              known.get(id) ?? placeholderAttachment(id)
-                            }
-                            getBlob={onGetAttachment}
-                          />
-                        ))
-                      : null}
+                  {onGetAttachment
+                    ? turn.user_message.attachments.map((id) => (
+                        <AttachmentChip
+                          key={id}
+                          attachment={
+                            known.get(id) ?? placeholderAttachment(id)
+                          }
+                          getBlob={onGetAttachment}
+                        />
+                      ))
+                    : null}
+                  <div className="flex shrink-0 items-center gap-0.5">
                     <Button
                       size="sm"
                       variant="ghost"
                       className={ROW_ACTION}
+                      aria-label="Edit"
+                      title="Edit"
                       onClick={() => startEditing(turn)}
                     >
-                      Edit
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className={ROW_ACTION}
-                      onClick={() =>
-                        onCommand({
-                          method: "queued_turn_cancel",
-                          thread_id: thread.thread_id,
-                          turn_id: turn.turn_id,
-                        })
-                      }
-                    >
-                      Cancel
+                      <Pencil aria-hidden="true" className="size-3.5" />
                     </Button>
                     {index > 0 ? (
                       <Button
                         size="sm"
                         variant="ghost"
                         className={ROW_ACTION}
+                        aria-label="Move up"
+                        title="Move up"
                         onClick={() => move(index, index - 1)}
                       >
-                        Move up
+                        <ArrowUp aria-hidden="true" className="size-3.5" />
                       </Button>
                     ) : null}
                     {index < queuedTurns.length - 1 ? (
@@ -379,15 +404,19 @@ export function QueueBar({
                         size="sm"
                         variant="ghost"
                         className={ROW_ACTION}
+                        aria-label="Move down"
+                        title="Move down"
                         onClick={() => move(index, index + 1)}
                       >
-                        Move down
+                        <ArrowDown aria-hidden="true" className="size-3.5" />
                       </Button>
                     ) : null}
                     <Button
                       size="sm"
                       variant="ghost"
                       className={ROW_ACTION}
+                      aria-label="Promote to steer"
+                      title="Promote to steer"
                       onClick={() =>
                         onCommand({
                           method: "queued_turn_promote_to_steer",
@@ -396,7 +425,23 @@ export function QueueBar({
                         })
                       }
                     >
-                      Promote to steer
+                      <CornerUpRight aria-hidden="true" className="size-3.5" />
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className={cn(ROW_ACTION, "hover:text-danger")}
+                      aria-label="Cancel"
+                      title="Cancel queued message"
+                      onClick={() =>
+                        onCommand({
+                          method: "queued_turn_cancel",
+                          thread_id: thread.thread_id,
+                          turn_id: turn.turn_id,
+                        })
+                      }
+                    >
+                      <Trash2 aria-hidden="true" className="size-3.5" />
                     </Button>
                   </div>
                 </div>
