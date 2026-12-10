@@ -9,7 +9,6 @@ import {
   HttpError,
   NO_PROJECT_ID,
   projectKeys,
-  threadKeys,
   workspaceKeys,
 } from "@braid/client-runtime";
 import type {
@@ -104,9 +103,14 @@ import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError } from "../lib/errors";
 import type { TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
-import { createdThreadFromCommand, nextCommandId } from "./command-results";
+import { nextCommandId } from "./command-results";
 import { planTrayAction } from "./tray-menu";
 import { useDesktopEnvironment } from "./use-desktop-environment";
+import {
+  placeholderWorkspace,
+  useHostProjections,
+  useSidebarWorkspaces,
+} from "./use-host-projections";
 import { useProjectActions } from "./use-project-actions";
 import { useThreadArrangements } from "./use-thread-arrangements";
 import { jumpThread, useThreadNavigation } from "./use-thread-navigation";
@@ -393,20 +397,6 @@ function isThreadSubscribeResult(
       typeof thread.thread_id === "string" &&
       Array.isArray(record.turns),
   );
-}
-
-/** Placeholder workspace for a thread whose workspace row is not loaded yet. */
-function placeholderWorkspace(thread: Thread, projectId: string): Workspace {
-  return {
-    workspace_id: thread.workspace_id,
-    project_id: projectId,
-    kind: "unknown",
-    status: "active",
-    branch_name: "",
-    worktree_path: "",
-    created_at: 0,
-    updated_at: 0,
-  };
 }
 
 /**
@@ -739,131 +729,24 @@ export function App({ client, manager }: AppProps) {
   );
   const sidebarPercent = preferences.layout?.sidebarPercent;
 
-  const threadsQueryKey = [...threadKeys.all(client.hostId), "composite"];
-  const projectsQuery = useQuery({
-    queryKey: projectKeys.list(client.hostId).queryKey,
-    queryFn: async () => {
-      const rows = await client.http.listProjects();
-      // Hydrate every project's conversations with the same read so the
-      // grouped sidebar and the selected thread paint without a second round.
-      const lists = await Promise.all(
-        rows.map((project) => client.http.listThreads(project.project_id)),
-      );
-      const entries = rows.map(
-        (project, index) => [project.project_id, lists[index]] as const,
-      );
-      for (const [projectId, projectRows] of entries) {
-        const current = (
-          client.store.getState().hosts[client.hostId]?.threads ?? []
-        ).filter((thread) => thread.project_id === projectId);
-        if (projectRows.length > 0 || current.length === 0) {
-          client.store.setThreads(client.hostId, projectId, projectRows);
-        }
-      }
-      queryClient.setQueryData(threadsQueryKey, entries);
-      return rows;
-    },
-  });
-  // One composite read covers every project, and its key stays under the
-  // host's thread prefix so a single invalidation refreshes all projects.
-  const threadsQuery = useQuery({
-    queryKey: threadsQueryKey,
-    queryFn: async () => {
-      const rows = projectsQuery.data ?? [];
-      const lists = await Promise.all(
-        rows.map((project) => client.http.listThreads(project.project_id)),
-      );
-      return rows.map(
-        (project, index) => [project.project_id, lists[index]] as const,
-      );
-    },
-    enabled: (projectsQuery.data?.length ?? 0) > 0,
-    staleTime: Number.POSITIVE_INFINITY,
+  const {
+    projectsQuery,
+    threadsQuery,
+    noProjectKey,
+    noProjectProject,
+    sidebarArchivedThreads,
+    sidebarStoredArchivedThreads,
+    knownProjects,
+    sidebarProjects,
+  } = useHostProjections({
+    client,
+    queryClient,
+    projects,
+    threads,
+    archivedRows,
+    filterProjectIds,
   });
 
-  // The hidden "No Project" space is loaded through its own query and kept out
-  // of the visible project list; its threads merge into the store like any
-  // other project so selection and grouping stay consistent.
-  const noProjectKey = projectKeys.noProject(client.hostId).queryKey;
-  const noProjectQuery = useQuery({
-    queryKey: noProjectKey,
-    queryFn: async () => client.http.getNoProject?.() ?? null,
-    staleTime: Number.POSITIVE_INFINITY,
-  });
-  const noProjectProject = noProjectQuery.data ?? null;
-  const noProjectThreadsQuery = useQuery({
-    queryKey: threadKeys.list(client.hostId, NO_PROJECT_ID).queryKey,
-    queryFn: async () => {
-      try {
-        return await client.http.listThreads(NO_PROJECT_ID);
-      } catch {
-        return [] as Thread[];
-      }
-    },
-    enabled: noProjectProject !== null,
-    staleTime: Number.POSITIVE_INFINITY,
-  });
-
-  // Archived threads are one host-wide projection: they include rows from every
-  // project and the hidden scratch space, so they never join a project group.
-  const archiveEnabled = Boolean(client.http.listArchivedThreads);
-  const archivedThreadsQuery = useQuery({
-    queryKey: threadKeys.archived(client.hostId).queryKey,
-    queryFn: async () => {
-      const rows = (await client.http.listArchivedThreads?.()) ?? [];
-      // Merge the host projection through the same committed row shape so the
-      // archive slice survives later project and thread refetches.
-      for (const thread of rows) {
-        client.store.applyEvent(client.hostId, {
-          seq: 0,
-          stream_id: `thread:${thread.thread_id}`,
-          event: { type: "thread_updated", thread },
-        });
-      }
-      return rows;
-    },
-    enabled: archiveEnabled,
-    staleTime: Number.POSITIVE_INFINITY,
-  });
-  // A store row is already committed when it reaches the sidebar, so it paints
-  // before the archive route answers; an empty answer still opens the group.
-  const archivedThreads =
-    archiveEnabled && (archivedRows.length > 0 || archivedThreadsQuery.data)
-      ? archivedRows
-      : undefined;
-  // The project filter narrows only the live stored archive projection
-  // (`archivedRows`, surfaced as `archivedThreads`), never a one-time route
-  // snapshot. `undefined` stays reserved for an absent archive route so the
-  // sidebar keeps its stored fallback and neutral label.
-  const archivedFilter = useMemo(
-    () => (filterProjectIds.length > 0 ? new Set(filterProjectIds) : null),
-    [filterProjectIds],
-  );
-  const sidebarArchivedThreads = useMemo(() => {
-    if (archivedThreads === undefined || archivedFilter === null) {
-      return archivedThreads;
-    }
-    return archivedThreads.filter((row) => archivedFilter.has(row.project_id));
-  }, [archivedFilter, archivedThreads]);
-  const sidebarStoredArchivedThreads = useMemo(
-    () =>
-      archivedFilter
-        ? archivedRows.filter((row) => archivedFilter.has(row.project_id))
-        : archivedRows,
-    [archivedFilter, archivedRows],
-  );
-
-  const knownProjects =
-    projects.length > 0 ? projects : (projectsQuery.data ?? []);
-  const sidebarProjects = useMemo(
-    () =>
-      filterProjectIds.length > 0
-        ? knownProjects.filter((project) =>
-            filterProjectIds.includes(project.project_id),
-          )
-        : knownProjects,
-    [filterProjectIds, knownProjects],
-  );
   const {
     setAtHome,
     explicitThreadId,
@@ -934,6 +817,12 @@ export function App({ client, manager }: AppProps) {
     totalPendingApprovals,
   });
 
+  const sidebarWorkspaces = useSidebarWorkspaces({
+    client,
+    projects,
+    noProjectProject,
+  });
+
   const workspacesQuery = useQuery({
     queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId ?? "")
       .queryKey,
@@ -942,37 +831,6 @@ export function App({ client, manager }: AppProps) {
         ? client.http.listWorkspaces(selectedProjectId ?? "")
         : Promise.resolve([] as Workspace[]),
     enabled: selectedProjectId !== null,
-  });
-
-  const sidebarWorkspaceProjectIds = useMemo(() => {
-    const ids = projects.map((project) => project.project_id);
-    if (noProjectQuery.data && !ids.includes(NO_PROJECT_ID)) {
-      ids.push(NO_PROJECT_ID);
-    }
-    return ids;
-  }, [noProjectQuery.data, projects]);
-  const projectIdsKey = useMemo(
-    () => sidebarWorkspaceProjectIds.join(","),
-    [sidebarWorkspaceProjectIds],
-  );
-  const sidebarWorkspacesQuery = useQuery({
-    queryKey: [client.hostId, "workspaces", "sidebar", projectIdsKey],
-    queryFn: async () => {
-      if (!client.http.listWorkspaces) {
-        return [] as Workspace[];
-      }
-      const lists = await Promise.all(
-        sidebarWorkspaceProjectIds.map((projectId) =>
-          client.http
-            .listWorkspaces?.(projectId)
-            .catch(() => [] as Workspace[]),
-        ),
-      );
-      return lists.flatMap((rows) => rows ?? []);
-    },
-    enabled:
-      sidebarWorkspaceProjectIds.length > 0 &&
-      Boolean(client.http.listWorkspaces),
   });
 
   // Committed `workspace_updated` events land in the store immediately, while
@@ -992,7 +850,7 @@ export function App({ client, manager }: AppProps) {
 
   const sidebarWorkspacesById = useMemo(() => {
     const byId: Record<string, Workspace> = {};
-    for (const row of sidebarWorkspacesQuery.data ?? []) {
+    for (const row of sidebarWorkspaces) {
       byId[row.workspace_id] = row;
     }
     for (const row of workspacesQuery.data ?? []) {
@@ -1004,11 +862,7 @@ export function App({ client, manager }: AppProps) {
       }
     }
     return byId;
-  }, [
-    host?.workspacesByProject,
-    sidebarWorkspacesQuery.data,
-    workspacesQuery.data,
-  ]);
+  }, [host?.workspacesByProject, sidebarWorkspaces, workspacesQuery.data]);
 
   const activeHostName =
     hostNames.get(client.hostId) ?? descriptor?.display_name ?? client.hostId;
@@ -1113,40 +967,6 @@ export function App({ client, manager }: AppProps) {
         client.http.getDiff,
     ),
   });
-
-  useEffect(() => {
-    if (projectsQuery.data) {
-      client.store.setProjects(client.hostId, projectsQuery.data);
-    }
-  }, [client, projectsQuery.data]);
-
-  useEffect(() => {
-    const rows = threadsQuery.data;
-    if (!rows) {
-      return;
-    }
-    for (const [projectId, projectRows] of rows) {
-      const current = (
-        client.store.getState().hosts[client.hostId]?.threads ?? []
-      ).filter((thread) => thread.project_id === projectId);
-      if (projectRows.length > 0 || current.length === 0) {
-        client.store.setThreads(client.hostId, projectId, projectRows);
-      }
-    }
-  }, [client, threadsQuery.data]);
-
-  useEffect(() => {
-    const rows = noProjectThreadsQuery.data;
-    if (!rows) {
-      return;
-    }
-    const current = (
-      client.store.getState().hosts[client.hostId]?.threads ?? []
-    ).filter((thread) => thread.project_id === NO_PROJECT_ID);
-    if (rows.length > 0 || current.length === 0) {
-      client.store.setThreads(client.hostId, NO_PROJECT_ID, rows);
-    }
-  }, [client, noProjectThreadsQuery.data]);
 
   useEffect(() => {
     const layout = preferences.layout;
