@@ -2622,22 +2622,24 @@ async function runPureBrowserProfile({
     await waitForBodyText(page, "E2E PREVIEW CONTENT");
     await screenshot(page, screenshotDir, "sd1-work-log-and-file-preview");
 
-    const questionHeading = page.getByText("Question from the agent");
+    const questionHeading = page.getByText("The agent has a question");
     await questionHeading.waitFor({
       state: "visible",
       timeout: DEFAULT_TIMEOUT,
     });
     await page.getByRole("button", { name: "Production", exact: true }).click();
+    await screenshot(page, screenshotDir, "sd2-question-panel");
+    await page.getByRole("button", { name: "Next", exact: true }).click();
     await page
       .getByRole("textbox", { name: "Explain the rollout rationale" })
       .fill("because it is safe");
-    await screenshot(page, screenshotDir, "sd2-question-panel");
+    await screenshot(page, screenshotDir, "sd2b-question-step-two");
     await page.getByRole("button", { name: "Submit", exact: true }).click();
     await questionHeading.waitFor({
       state: "hidden",
       timeout: DEFAULT_TIMEOUT,
     });
-    await waitForBodyText(page, "Answered 2 questions");
+    await waitForBodyText(page, "because it is safe");
 
     const childRow = page.locator('[data-subagent-id="sa-e2e-detail"]');
     await childRow.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });

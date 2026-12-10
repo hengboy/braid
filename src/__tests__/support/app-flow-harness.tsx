@@ -1108,29 +1108,37 @@ function approvalCard(): HTMLElement {
   return card as HTMLElement;
 }
 
-const FIELD_PROGRESS = /\d+\s*(?:of|\/)\s*2/i;
+const FIELD_PROGRESS = /^Question \d+ of \d+$/i;
 
+/** The one questionnaire currently rendered, located by its own wrapper. */
+function questionnairePanel(): HTMLElement {
+  const panel = document.querySelector("[data-questionnaire]");
+  if (!panel) {
+    throw new Error("questionnaire panel is missing");
+  }
+  return panel as HTMLElement;
+}
+
+/** The current step label, or null for a single-question request. */
 function fieldProgressText(): string | null {
   return screen.queryAllByText(FIELD_PROGRESS)[0]?.textContent ?? null;
 }
 
+/** Picks one offered option with the keyboard, as a reader would. */
 async function selectOptionWithKeyboard(
   user: ReturnType<typeof userEvent.setup>,
   container: HTMLElement,
   label: string,
-  progressBefore: string,
 ): Promise<void> {
-  const radio = within(container).queryByRole("radio", { name: label });
   const target =
-    radio ??
-    within(container)
-      .getByText(label)
-      .closest<HTMLElement>("button,[role='option'],[role='radio'],label") ??
-    within(container).getByText(label);
+    within(container).queryByRole("button", { name: label }) ??
+    within(container).getByText(label).closest<HTMLElement>("button,label");
+  if (!target) {
+    throw new Error(`option "${label}" is not an interactive row`);
+  }
   target.focus();
   await user.keyboard("{ }");
-  if (fieldProgressText() === progressBefore) {
-    target.focus();
+  if (target.getAttribute("aria-pressed") !== "true") {
     await user.keyboard("{Enter}");
   }
 }
@@ -1483,6 +1491,7 @@ export {
   project,
   providerSummary,
   questionHistoryActivity,
+  questionnairePanel,
   RESULT_DTO_METHODS,
   renderApp,
   SOURCES_FOOTER,

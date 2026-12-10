@@ -473,42 +473,33 @@ function asQuestionHistory(payload: unknown): QuestionAnswer[] {
 }
 
 /**
- * Compact history of one answered question, linked to the turn it resolved.
- * The row stays one line with the question summary and answer count until the
- * reader expands it into each question and the submitted answer.
+ * One answered question rendered on the reader's own side of the
+ * conversation. The answer is the reader's reply, so it is a user bubble in
+ * the timeline; the question it answers stays as a muted line above the reply,
+ * because the pending panel is gone by the time the answer arrives.
  */
-function QuestionHistory({ activity }: { activity: Activity }) {
-  const [expanded, setExpanded] = useState(false);
+function QuestionReply({ activity }: { activity: Activity }) {
   const rows = asQuestionHistory(activity.payload);
-  const answered = rows.filter((row) => row.answer !== null).length;
+  if (rows.length === 0) {
+    return null;
+  }
   return (
-    <div className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs">
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          aria-expanded={expanded}
-          className="font-semibold text-foreground"
-          onClick={() => setExpanded((current) => !current)}
-        >
-          {activity.summary}
-        </button>
-        <Badge tone="neutral">
-          {answered} {answered === 1 ? "answer" : "answers"}
-        </Badge>
-      </div>
-      {expanded && rows.length > 0 ? (
-        <ul className="mt-1 flex flex-col gap-1">
-          {rows.map((row, index) => (
-            <li key={`${row.text}:${index}`} className="flex flex-col gap-0.5">
-              <span className="text-muted-foreground">{row.text}</span>
-              <span className="font-mono break-words text-foreground">
-                {row.answer ?? "No answer"}
-              </span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-    </div>
+    <article
+      data-message-author="user"
+      data-question-reply
+      aria-label="Answer to the agent's question"
+      className="ml-auto flex max-w-[80%] flex-col gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5"
+    >
+      <span className="sr-only">You answered the agent</span>
+      {rows.map((row, index) => (
+        <div key={`${row.text}:${index}`} className="flex flex-col gap-0.5">
+          <span className="text-2xs text-muted-foreground">{row.text}</span>
+          <span className="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
+            {row.answer ?? "No answer"}
+          </span>
+        </div>
+      ))}
+    </article>
   );
 }
 
@@ -891,7 +882,7 @@ export function VirtualTimeline({
       );
     }
     if (activity.kind === "user_question") {
-      return <QuestionHistory activity={activity} />;
+      return <QuestionReply activity={activity} />;
     }
     if (activity.kind === "worktree_setup") {
       return (

@@ -1,6 +1,8 @@
 import { asRecord } from "@braid/client-runtime";
 import type { Approval, ApprovalDecision } from "@braid/protocol-ts";
-import { useState } from "react";
+import { useId, useState } from "react";
+import { cn } from "../../lib/utils";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 
@@ -12,12 +14,18 @@ export type QuestionnaireOption = {
   label: string;
   /** Text submitted for this option. */
   value: string;
+  /** Secondary explanation the provider supplied, when it carried one. */
+  description: string | null;
+  /** Whether this option is the suggested answer. */
+  recommended: boolean;
 };
 
 /** One question read from an approval request. */
 export type QuestionnaireField = {
   /** Stable identifier the payload carried, when it had one. */
   id: string | null;
+  /** Short provider label above the question, when it carried one. */
+  header: string | null;
   /** Question text the reader answers. */
   text: string;
   /** Whether a blank answer blocks submission; absent payloads default true. */
@@ -29,9 +37,11 @@ export type QuestionnaireField = {
    * `type: "multiselect"`, while Claude's questions carry `multiSelect: true`.
    */
   multiple: boolean;
+  /** Whether a typed answer is offered as the last option row. */
+  allowCustom: boolean;
 };
 
-/** Every question and answers read from one approval request. */
+/** Every question read from one approval request. */
 export type QuestionnaireContent = {
   fields: QuestionnaireField[];
 };
@@ -44,13 +54,21 @@ function text(value: unknown): string | null {
 
 /**
  * Reads one option. A bare string is both its label and its submitted value; an
- * object may carry an id, a display label and the submitted value, and the
- * submitted value falls back to the id and then the label so a partially
- * shaped option still answers with something meaningful.
+ * object may carry an id, a display label, the submitted value, an explanation
+ * and a suggestion mark. The submitted value falls back to the id and then the
+ * label so a partially shaped option still answers with something meaningful.
  */
 function readOption(value: unknown): QuestionnaireOption | null {
   if (typeof value === "string") {
-    return value.trim().length > 0 ? { id: null, label: value, value } : null;
+    return value.trim().length > 0
+      ? {
+          id: null,
+          label: value,
+          value,
+          description: null,
+          recommended: false,
+        }
+      : null;
   }
   const record = asRecord(value);
   if (!record) {
@@ -67,6 +85,12 @@ function readOption(value: unknown): QuestionnaireOption | null {
     id,
     label: resolvedLabel,
     value: submitted ?? id ?? resolvedLabel,
+    description: text(record.description) ?? text(record.detail),
+    recommended:
+      record.recommended === true ||
+      record.isRecommended === true ||
+      record.preferred === true ||
+      record.default === true,
   };
 }
 
@@ -85,20 +109,39 @@ function readOptions(value: unknown): QuestionnaireOption[] {
 }
 
 /**
+ * Marks the suggested answer of one field. A provider that carries an explicit
+ * mark keeps it; otherwise the first offered option is the recommendation, so a
+ * question with choices always names one.
+ */
+function markRecommended(
+  options: QuestionnaireOption[],
+): QuestionnaireOption[] {
+  if (options.length === 0 || options.some((option) => option.recommended)) {
+    return options;
+  }
+  return options.map((option, index) =>
+    index === 0 ? { ...option, recommended: true } : option,
+  );
+}
+
+/**
  * Reads one question. The provider decides how the payload is worded, so the
  * text falls back across the payload's question labels and the choices may be
  * named `options` or `choices`. A field without `required` counts as required
- * so a multi-field payload can never be answered partially.
+ * so a multi-field payload can never be answered partially. A question keeps the
+ * typed-answer row unless the payload turns it off with `isOther: false`.
  */
 function readField(value: unknown, index: number): QuestionnaireField | null {
   if (typeof value === "string") {
     return value.trim().length > 0
       ? {
           id: null,
+          header: null,
           text: value,
           required: true,
           options: [],
           multiple: false,
+          allowCustom: true,
         }
       : null;
   }
@@ -113,16 +156,22 @@ function readField(value: unknown, index: number): QuestionnaireField | null {
     text(record.title) ??
     text(record.question);
   const offered = readOptions(record.options);
-  const options = offered.length > 0 ? offered : readOptions(record.choices);
+  const options = markRecommended(
+    offered.length > 0 ? offered : readOptions(record.choices),
+  );
   if (!labelText && options.length === 0) {
     return null;
   }
   return {
     id,
+    header: text(record.header),
     text: labelText ?? `Question ${index + 1}`,
     required: record.required !== false,
     options,
     multiple: record.multiSelect === true || record.type === "multiselect",
+    // A question with no offered answers must keep its typed row, or it could
+    // never be answered; `isOther: false` only removes it beside real options.
+    allowCustom: record.isOther !== false || options.length === 0,
   };
 }
 
@@ -159,10 +208,14 @@ export function readQuestionnaire(approval: Approval): QuestionnaireContent {
     fields: [
       {
         id: null,
+        header: null,
         text: question,
         required: true,
-        options: offered.length > 0 ? offered : readOptions(payload.choices),
+        options: markRecommended(
+          offered.length > 0 ? offered : readOptions(payload.choices),
+        ),
         multiple: payload.multiSelect === true,
+        allowCustom: true,
       },
     ],
   };
@@ -176,22 +229,23 @@ export type QuestionnaireFieldsProps = {
 
 /**
  * Ordered question fields shared by the sticky panel and the approval inbox.
- * The reader either picks offered options or types an answer; a picked option
- * fills that field, typing replaces it, and a blank or whitespace-only required
- * answer never leaves the form. A field marked multi-select keeps every toggled
- * option, while every other field keeps exactly one. Answers submit in field
- * order, with the legacy single `answer` and flat `answers` kept for a payload
- * that only understands one value per field.
+ * Questions are answered one step at a time: only the current question is
+ * shown, offered options are listed one per row under their ordinal, and the
+ * reader advances or submits only after answering it. Every question ends with
+ * a numbered custom-answer row, so a typed answer is one more option rather
+ * than a separate field. Answers submit in field order, with the legacy single
+ * `answer` and flat `answers` kept for a payload that only understands one
+ * value per field, and a blank required answer never advances.
  */
 export function QuestionnaireFields({
   approval,
   onRespond,
 }: QuestionnaireFieldsProps) {
   const { fields } = readQuestionnaire(approval);
-  const [drafts, setDrafts] = useState<string[]>(() => fields.map(() => ""));
-  const [selected, setSelected] = useState<number[][]>(() =>
-    fields.map(() => []),
-  );
+  const [step, setStep] = useState(0);
+  const [custom, setCustom] = useState<string[]>(() => fields.map(() => ""));
+  const [picked, setPicked] = useState<number[][]>(() => fields.map(() => []));
+  const baseId = useId();
 
   /** Every value the reader chose or typed for one field, in option order. */
   const groupAt = (index: number): string[] => {
@@ -199,32 +253,36 @@ export function QuestionnaireFields({
     if (!field) {
       return [];
     }
-    const typed = (drafts[index] ?? "").trim();
+    const typed = (custom[index] ?? "").trim();
     if (typed.length > 0) {
       return [typed];
     }
-    return selected[index]
+    return (picked[index] ?? [])
       .slice()
       .sort((left, right) => left - right)
       .map((optionIndex) => field.options[optionIndex]?.value)
-      .filter((value): value is string => Boolean(value && value.trim()));
+      .filter((value): value is string => Boolean(value?.trim()));
   };
-  const canSubmit = fields.every(
-    (field, index) => !field.required || groupAt(index).length > 0,
-  );
-  const answered = fields.reduce(
-    (count, _field, index) => count + (groupAt(index).length > 0 ? 1 : 0),
-    0,
-  );
 
-  const choose = (index: number, optionIndex: number, value: string) => {
-    const multiple = fields[index]?.multiple === true;
-    setSelected((current) =>
+  const active = Math.min(step, Math.max(fields.length - 1, 0));
+  const field = fields[active];
+  const last = active >= fields.length - 1;
+  const answered = field
+    ? !field.required || groupAt(active).length > 0
+    : false;
+
+  /** Picks one option and drops a typed answer so the pick is what submits. */
+  const choose = (index: number, optionIndex: number) => {
+    const target = fields[index];
+    if (!target?.options[optionIndex]) {
+      return;
+    }
+    setPicked((current) =>
       current.map((entry, position) => {
         if (position !== index) {
           return entry;
         }
-        if (!multiple) {
+        if (!target.multiple) {
           return [optionIndex];
         }
         return entry.includes(optionIndex)
@@ -232,21 +290,24 @@ export function QuestionnaireFields({
           : [...entry, optionIndex];
       }),
     );
-    setDrafts((current) =>
-      current.map((entry, position) =>
-        position === index ? (multiple ? "" : value) : entry,
-      ),
+    setCustom((current) =>
+      current.map((entry, position) => (position === index ? "" : entry)),
     );
   };
 
-  const submit = () => {
-    if (!canSubmit) {
+  /** Moves to the next question, or sends every answer from the last one. */
+  const advance = () => {
+    if (!answered) {
+      return;
+    }
+    if (!last) {
+      setStep(active + 1);
       return;
     }
     const groups = fields.map((_field, index) => groupAt(index));
     const answers = groups.map((group) => group[0] ?? "");
     const first = answers[0] ?? "";
-    const multiple = fields.some((field) => field.multiple);
+    const multiple = fields.some((entry) => entry.multiple);
     onRespond({
       outcome: "answered",
       modified_input: null,
@@ -260,77 +321,171 @@ export function QuestionnaireFields({
     });
   };
 
+  if (!field) {
+    return null;
+  }
+
+  const customChosen = (custom[active] ?? "").trim().length > 0;
+  const customOrdinal = field.options.length + 1;
+
   return (
-    <div className="flex flex-col gap-2">
-      <p className="text-xs text-muted-foreground">
-        <span>
-          {answered} of {fields.length}
-        </span>{" "}
-        answered
-      </p>
-      {fields.map((field, index) => (
-        <fieldset
-          key={field.id ?? index}
-          className="flex flex-col gap-1 border-0 p-0"
-        >
-          <legend className="text-sm text-foreground">{field.text}</legend>
-          {field.options.length > 0 ? (
-            <div className="flex flex-wrap gap-1">
-              {field.options.map((option, optionIndex) => {
-                const pressed = (selected[index] ?? []).includes(optionIndex);
-                return (
-                  <Button
-                    // A repeated label still answers differently by position.
-                    key={`${option.id ?? option.label}:${optionIndex}`}
-                    size="sm"
-                    variant={pressed ? "default" : "outline"}
-                    aria-pressed={pressed}
-                    onClick={() => choose(index, optionIndex, option.value)}
-                    onKeyDown={(event) => {
-                      // Keyboard selection works even where the host does not
-                      // translate Space or Enter on a focused button to a click.
-                      if (event.key === " " || event.key === "Enter") {
-                        event.preventDefault();
-                        choose(index, optionIndex, option.value);
-                      }
-                    }}
-                  >
-                    {option.label}
-                  </Button>
-                );
-              })}
-            </div>
+    <div data-questionnaire="" className="flex flex-col gap-2.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="flex min-w-0 flex-col gap-0.5">
+          {field.header ? (
+            <span className="text-2xs font-medium tracking-wide text-muted-foreground uppercase">
+              {field.header}
+            </span>
           ) : null}
-          <input
-            aria-label={field.text}
-            className="h-7 min-w-0 flex-1 rounded-md border border-border bg-surface px-2 text-sm text-foreground transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-invalid:border-danger aria-invalid:focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-45"
-            value={drafts[index] ?? ""}
-            onChange={(event) => {
-              const next = event.target.value;
-              setDrafts((current) =>
-                current.map((entry, position) =>
-                  position === index ? next : entry,
-                ),
-              );
-              setSelected((current) =>
-                current.map((entry, position) =>
-                  position === index ? [] : entry,
-                ),
-              );
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                submit();
-              }
-            }}
-          />
-        </fieldset>
-      ))}
-      <div className="flex items-center gap-2">
-        <Button size="sm" disabled={!canSubmit} onClick={submit}>
-          Submit
+          <span className="text-sm leading-snug text-foreground">
+            {field.text}
+          </span>
+        </span>
+        {fields.length > 1 ? (
+          <span className="text-2xs font-medium whitespace-nowrap text-muted-foreground">
+            Question {active + 1} of {fields.length}
+          </span>
+        ) : null}
+      </div>
+
+      <ul className="flex flex-col gap-1">
+        {field.options.map((option, optionIndex) => {
+          const pressed = (picked[active] ?? []).includes(optionIndex);
+          return (
+            <li key={`${option.id ?? option.label}:${optionIndex}`}>
+              <button
+                type="button"
+                aria-label={option.label}
+                aria-describedby={
+                  option.recommended || option.description
+                    ? `${baseId}-detail-${optionIndex}`
+                    : undefined
+                }
+                aria-pressed={pressed}
+                className={cn(
+                  "flex w-full items-start gap-2 rounded-md border px-2 py-1.5 text-left transition-colors",
+                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                  pressed
+                    ? "border-accent/60 bg-accent/10"
+                    : "border-border bg-surface hover:border-border-strong hover:bg-surface-muted/70",
+                )}
+                onClick={() => choose(active, optionIndex)}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded border font-mono text-2xs",
+                    pressed
+                      ? "border-accent bg-accent text-accent-foreground"
+                      : "border-border text-muted-foreground",
+                  )}
+                >
+                  {optionIndex + 1}
+                </span>
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-sm text-foreground">
+                      {option.label}
+                    </span>
+                    {option.recommended ? (
+                      <Badge tone="info">Recommended</Badge>
+                    ) : null}
+                  </span>
+                  {option.description ? (
+                    <span className="text-xs text-muted-foreground">
+                      {option.description}
+                    </span>
+                  ) : null}
+                  {option.recommended || option.description ? (
+                    <span
+                      id={`${baseId}-detail-${optionIndex}`}
+                      className="sr-only"
+                    >
+                      {[
+                        option.recommended ? "Recommended." : "",
+                        option.description ?? "",
+                      ].join(" ")}
+                    </span>
+                  ) : null}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+        {field.allowCustom ? (
+          <li>
+            <label
+              className={cn(
+                "flex w-full items-center gap-2 rounded-md border px-2 py-1 transition-colors",
+                "focus-within:border-accent focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus",
+                customChosen
+                  ? "border-accent/60 bg-accent/10"
+                  : "border-border bg-surface",
+              )}
+            >
+              {field.options.length > 0 ? (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "flex size-5 shrink-0 items-center justify-center rounded border font-mono text-2xs",
+                    customChosen
+                      ? "border-accent bg-accent text-accent-foreground"
+                      : "border-border text-muted-foreground",
+                  )}
+                >
+                  {customOrdinal}
+                </span>
+              ) : null}
+              <input
+                aria-label={field.text}
+                placeholder={
+                  field.options.length > 0
+                    ? "Custom answer"
+                    : "Type your answer"
+                }
+                className="h-7 w-full min-w-0 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/60"
+                value={custom[active] ?? ""}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setCustom((current) =>
+                    current.map((entry, position) =>
+                      position === active ? next : entry,
+                    ),
+                  );
+                  setPicked((current) =>
+                    current.map((entry, position) =>
+                      position === active ? [] : entry,
+                    ),
+                  );
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    advance();
+                  }
+                }}
+              />
+            </label>
+          </li>
+        ) : null}
+      </ul>
+
+      <div className="flex flex-wrap items-center gap-2">
+        {active > 0 ? (
+          <Button size="sm" variant="ghost" onClick={() => setStep(active - 1)}>
+            Back
+          </Button>
+        ) : null}
+        <Button size="sm" disabled={!answered} onClick={advance}>
+          {last ? "Submit" : "Next"}
         </Button>
+        <span className="text-2xs text-muted-foreground">
+          {field.multiple
+            ? "Several options may be selected"
+            : field.options.length > 0
+              ? "Pick one or type your own"
+              : "An answer is required"}
+        </span>
       </div>
     </div>
   );

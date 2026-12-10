@@ -27,10 +27,8 @@ import {
   clickProjectNewThread,
   createFakeClient,
   dispatched,
-  enclosingElement,
   expectDetail,
   expectSelectedMode,
-  FIELD_PROGRESS,
   fieldProgressText,
   hostDescriptor,
   hotSnapshot,
@@ -45,6 +43,7 @@ import {
   persistedTurn,
   project,
   questionHistoryActivity,
+  questionnairePanel,
   RESULT_DTO_METHODS,
   renderApp,
   seedThread,
@@ -1792,23 +1791,22 @@ describe("Braid workbench app flow", () => {
     await openThread("Auth refactor");
 
     const first = await screen.findByText("Which environment should deploy?");
-    const second = screen.getByText("Explain the rollout rationale");
     const timeline = screen.getByTestId("virtual-timeline-scroll");
     // A pending question belongs in the sticky panel above the composer, not
     // in the inline timeline, and it must appear exactly once.
     expect(timeline.textContent).not.toContain(
       "Which environment should deploy?",
     );
-    expect(timeline.textContent).not.toContain("Explain the rollout rationale");
     expect(
       screen.getAllByText("Which environment should deploy?"),
     ).toHaveLength(1);
 
-    const progress = screen.getAllByText(FIELD_PROGRESS)[0] as HTMLElement;
-    const progressBefore = progress.textContent ?? "";
-    const panel = enclosingElement([progress, first, second]);
+    const panel = questionnairePanel();
+    expect(panel.contains(first)).toBe(true);
     expect(panel.textContent).toContain("Production");
     expect(panel.textContent).toContain("QA");
+    // Only the current question is shown; the second step arrives later.
+    expect(panel.textContent).not.toContain("Explain the rollout rationale");
     const composer = screen.getByPlaceholderText(
       "Ask anything, @ to mention, / for actions",
     );
@@ -1817,29 +1815,36 @@ describe("Braid workbench app flow", () => {
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
 
-    const freeText = within(panel)
-      .getAllByRole("textbox")
-      .at(-1) as HTMLElement;
-    // The second required field counts as blank when it only holds whitespace.
-    await user.type(freeText, "   ");
+    // A blank required answer never advances to the next question.
     await user.click(
-      within(panel).getByRole("button", { name: /submit|answer|send/i }),
+      within(panel).getByRole("button", { name: /next|submit|answer/i }),
+    );
+    expect(dispatched(client, "approval_respond")).toHaveLength(0);
+    expect(panel.textContent).toContain("Which environment should deploy?");
+
+    await selectOptionWithKeyboard(user, panel, "Production");
+    await user.click(
+      within(panel).getByRole("button", { name: /next|submit|answer/i }),
+    );
+    // Answering the first question must not resolve the whole request before
+    // the second one is answered.
+    expect(dispatched(client, "approval_respond")).toHaveLength(0);
+    expect(
+      await screen.findByText("Explain the rollout rationale"),
+    ).toBeInTheDocument();
+
+    const rationale = within(panel).getByRole("textbox");
+    // A whitespace-only free-text answer is still blank and never submits.
+    await user.type(rationale, "   ");
+    await user.click(
+      within(panel).getByRole("button", { name: /next|submit|answer/i }),
     );
     expect(dispatched(client, "approval_respond")).toHaveLength(0);
 
-    await selectOptionWithKeyboard(user, panel, "Production", progressBefore);
-    await waitFor(() => expect(fieldProgressText()).not.toBe(progressBefore));
-    // Answering the first field must not resolve the question before the
-    // second required answer exists.
-    expect(dispatched(client, "approval_respond")).toHaveLength(0);
-
-    const rationale = within(panel)
-      .getAllByRole("textbox")
-      .at(-1) as HTMLElement;
     await user.clear(rationale);
     await user.type(rationale, "because it is safe  ");
     await user.click(
-      within(panel).getByRole("button", { name: /submit|answer|send/i }),
+      within(panel).getByRole("button", { name: /next|submit|answer/i }),
     );
     await waitFor(() =>
       expect(dispatched(client, "approval_respond")).toHaveLength(1),
@@ -1900,9 +1905,9 @@ describe("Braid workbench app flow", () => {
     const question = await screen.findByText(
       "Which hook families should apply?",
     );
-    const panel = question.closest("fieldset")?.parentElement ?? null;
-    expect(panel).not.toBeNull();
-    const scope = within(panel as HTMLElement);
+    expect(question).toBeInTheDocument();
+    const panel = questionnairePanel();
+    const scope = within(panel);
     // Toggling two options keeps both, and a third click on one of them removes only that one.
     await user.click(scope.getByRole("button", { name: "Session" }));
     await user.click(scope.getByRole("button", { name: "Turn" }));
@@ -1927,7 +1932,7 @@ describe("Braid workbench app flow", () => {
     );
   });
 
-  it("AC-020 answered questions leave one compact, expandable history row", async () => {
+  it("AC-020 answered questions appear as the reader's reply bubble", async () => {
     const _user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1957,29 +1962,24 @@ describe("Braid workbench app flow", () => {
       });
     });
 
-    const summary = await screen.findByText("Answered 2 questions");
-    expect(screen.getAllByText("Answered 2 questions")).toHaveLength(1);
-    expect(document.body.textContent).toMatch(
-      /2\s*(?:answers?|answered|of\s*2)/i,
-    );
-    // Compact: the per-question detail stays collapsed until the reader opens it.
-    expect(screen.queryByText("Which environment should deploy?")).toBeNull();
-    expect(screen.queryByText("because it is safe")).toBeNull();
-
-    fireEvent.click(summary);
-    expect(
-      await screen.findByText("Which environment should deploy?"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Explain the rollout rationale"),
-    ).toBeInTheDocument();
-    expect(screen.getByText("prod")).toBeInTheDocument();
-    expect(screen.getByText("because it is safe")).toBeInTheDocument();
+    // A resolved question is the reader's own reply, so it is a user bubble in
+    // the conversation rather than a separate question widget.
+    const reply = await waitFor(() => {
+      const node = document.querySelector("[data-question-reply]");
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(reply.getAttribute("data-message-author")).toBe("user");
+    expect(document.querySelectorAll("[data-question-reply]")).toHaveLength(1);
+    expect(reply.textContent).toContain("Which environment should deploy?");
+    expect(reply.textContent).toContain("Explain the rollout rationale");
+    expect(reply.textContent).toContain("prod");
+    expect(reply.textContent).toContain("because it is safe");
     // Only submitted answers are shown; an unresolved draft never survives.
     expect(document.body.textContent).not.toContain("draft");
   });
 
-  it("AC-020 external resolution closes the panel and adds one history row", async () => {
+  it("AC-020 external resolution closes the panel and adds one reply bubble", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     const pending = twoFieldQuestionApproval();
@@ -2027,7 +2027,14 @@ describe("Braid workbench app flow", () => {
     });
 
     await waitFor(() => expect(fieldProgressText()).toBeNull());
-    expect(screen.getAllByText("Answered 2 questions")).toHaveLength(1);
+    // The answer appears once, as the reader's own reply bubble.
+    const reply = await waitFor(() => {
+      const node = document.querySelector("[data-question-reply]");
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(document.querySelectorAll("[data-question-reply]")).toHaveLength(1);
+    expect(reply.textContent).toContain("because it is safe");
     // The panel's draft was never submitted: another client resolved it first.
     expect(dispatched(client, "approval_respond")).toHaveLength(0);
   });
