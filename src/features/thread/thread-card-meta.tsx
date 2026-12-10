@@ -171,7 +171,8 @@ export function formatThreadModelName(
         (prefix === providerId.toLowerCase() ||
           prefix === "codex" ||
           prefix === "claude" ||
-          prefix === "opencode")
+          prefix === "opencode" ||
+          prefix === "antigravity")
       ) {
         label =
           rest === "default"

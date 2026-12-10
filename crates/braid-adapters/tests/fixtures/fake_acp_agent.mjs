@@ -10,6 +10,8 @@ const SESSION = "acp-session-1";
 const logPath = process.env.FAKE_ACP_LOG;
 const hold = process.env.FAKE_ACP_HOLD === "1";
 const childPidFile = process.env.FAKE_ACP_CHILD_PID_FILE;
+const fullCaps = process.env.FAKE_ACP_CAPABILITIES === "full";
+const authError = process.env.FAKE_ACP_AUTH_ERROR === "1";
 
 function log(entry) {
   if (!logPath) return;
@@ -24,11 +26,15 @@ function reply(id, result) {
   emit({ jsonrpc: "2.0", id, result });
 }
 
+function replyError(id, code, message) {
+  emit({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
 function update(toolUpdate) {
   emit({
     jsonrpc: "2.0",
     method: "session/update",
-    params: { sessionId: SESSION, update: toolUpdate },
+    params: { sessionId: activeSession, update: toolUpdate },
   });
 }
 
@@ -42,6 +48,7 @@ if (childPidFile) {
   log({ child_pid: child.pid });
 }
 
+let activeSession = SESSION;
 let nextId = 1;
 let permissionId = null;
 let promptId = null;
@@ -66,21 +73,62 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "initialize") {
+    log({ initialize_params: msg.params });
+    const agentCapabilities = fullCaps
+      ? {
+          loadSession: true,
+          promptCapabilities: { image: true, embeddedContext: true },
+          sessionCapabilities: { resume: {}, fork: {}, close: {} },
+        }
+      : {};
     reply(msg.id, {
       protocolVersion: 1,
-      agentCapabilities: {},
+      agentCapabilities,
       authMethods: [],
     });
     return;
   }
 
   if (msg.method === "session/new") {
-    reply(msg.id, { sessionId: SESSION });
+    if (authError) {
+      replyError(msg.id, -32000, "Authentication required");
+      return;
+    }
+    activeSession = SESSION;
+    reply(msg.id, { sessionId: activeSession });
+    return;
+  }
+
+  if (msg.method === "session/resume") {
+    activeSession = msg.params?.sessionId ?? SESSION;
+    log({ resumed_session: activeSession });
+    reply(msg.id, { sessionId: activeSession });
+    return;
+  }
+
+  if (msg.method === "session/load") {
+    activeSession = msg.params?.sessionId ?? SESSION;
+    log({ loaded_session: activeSession });
+    reply(msg.id, {});
+    return;
+  }
+
+  if (msg.method === "session/fork") {
+    const forked = `${msg.params?.sessionId ?? SESSION}-forked`;
+    log({ forked_from: msg.params?.sessionId ?? null, forked_to: forked });
+    reply(msg.id, { sessionId: forked });
+    return;
+  }
+
+  if (msg.method === "session/close") {
+    log({ closed_session: msg.params?.sessionId ?? null });
+    reply(msg.id, {});
     return;
   }
 
   if (msg.method === "session/prompt") {
     promptId = msg.id;
+    log({ prompt_blocks: msg.params?.prompt ?? [] });
     update({
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: "hello from acp" },
@@ -104,14 +152,14 @@ rl.on("line", (line) => {
         jsonrpc: "2.0",
         id: 9001,
         method: "fs/read_text_file",
-        params: { sessionId: SESSION, path: "/tmp/x" },
+        params: { sessionId: activeSession, path: "/tmp/x" },
       });
       emit({
         jsonrpc: "2.0",
         id: 9002,
         method: "elicitation/create",
         params: {
-          sessionId: SESSION,
+          sessionId: activeSession,
           message: "Need input",
           mode: "form",
           requestedSchema: { type: "object", properties: {} },
@@ -119,36 +167,65 @@ rl.on("line", (line) => {
       });
     }
     permissionId = nextId++;
+    const options = fullCaps
+      ? [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ]
+      : [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
+          { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+        ];
     emit({
       jsonrpc: "2.0",
       id: permissionId,
       method: "session/request_permission",
       params: {
-        sessionId: SESSION,
+        sessionId: activeSession,
         toolCallId: "tool-1",
-        options: [
-          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-          { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
-          { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
-        ],
+        options,
       },
     });
     return;
   }
 
   if (msg.id !== undefined && msg.id === permissionId) {
-    const optionId = msg.result?.optionId ?? msg.params?.optionId ?? null;
-    log({ selected_option: optionId });
+    const outcome = msg.result?.outcome;
+    const optionId = outcome?.outcome === "selected" ? outcome.optionId : null;
+    log({ selected_option: optionId, permission_outcome: outcome ?? null });
     // Hold mode deliberately never answers the prompt so cancellation can be observed.
     if (hold || promptAnswered || promptId === null) return;
     promptAnswered = true;
+    const toolContent = fullCaps
+      ? [
+          { type: "content", content: { type: "text", text: "done" } },
+          {
+            type: "diff",
+            path: "/tmp/demo.txt",
+            oldText: "old line",
+            newText: "new line\nsecond line",
+          },
+        ]
+      : [{ type: "content", content: { type: "text", text: "done" } }];
     update({
       sessionUpdate: "tool_call_update",
       toolCallId: "tool-1",
       status: "completed",
-      content: [{ type: "text", text: "done" }],
+      content: toolContent,
+      rawOutput: fullCaps ? { output: "done", exit_code: 0 } : undefined,
     });
-    reply(promptId, { stopReason: "end_turn" });
+    const promptResult = fullCaps
+      ? {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 120,
+            outputTokens: 30,
+            totalTokens: 150,
+          },
+        }
+      : { stopReason: "end_turn" };
+    reply(promptId, promptResult);
     return;
   }
 

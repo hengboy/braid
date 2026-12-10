@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use braid_adapters::acp::AcpAdapter;
+use braid_adapters::antigravity::AntigravityAdapter;
 use braid_adapters::maintenance::ProviderMaintenanceService;
 use braid_adapters::opencode::OpenCodeAdapter;
 use braid_adapters::registry::{AdapterRegistry, RuntimeLimits as AdapterRuntimeLimits};
@@ -193,27 +194,34 @@ pub async fn build_providers(
 ) -> ProviderAssembly {
     let adapter_limits = limits.adapter_limits();
     let watchdog = adapter_limits.watchdog;
-    let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![match &config.opencode_server_url {
-        Some(url) => Arc::new(
-            OpenCodeAdapter::new()
-                .with_server_url(url.clone())
-                .with_watchdog_timeouts(
-                    watchdog.streaming,
-                    watchdog.reasoning,
-                    watchdog.tool_running,
-                )
-                .with_idle_reap_secs(adapter_limits.idle_reap),
-        ),
-        None => Arc::new(
-            OpenCodeAdapter::new()
-                .with_watchdog_timeouts(
-                    watchdog.streaming,
-                    watchdog.reasoning,
-                    watchdog.tool_running,
-                )
-                .with_idle_reap_secs(adapter_limits.idle_reap),
-        ),
-    }];
+    let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![
+        match &config.opencode_server_url {
+            Some(url) => Arc::new(
+                OpenCodeAdapter::new()
+                    .with_server_url(url.clone())
+                    .with_watchdog_timeouts(
+                        watchdog.streaming,
+                        watchdog.reasoning,
+                        watchdog.tool_running,
+                    )
+                    .with_idle_reap_secs(adapter_limits.idle_reap),
+            ),
+            None => Arc::new(
+                OpenCodeAdapter::new()
+                    .with_watchdog_timeouts(
+                        watchdog.streaming,
+                        watchdog.reasoning,
+                        watchdog.tool_running,
+                    )
+                    .with_idle_reap_secs(adapter_limits.idle_reap),
+            ),
+        },
+        Arc::new(AntigravityAdapter::new().with_watchdog_timeouts(
+            watchdog.streaming,
+            watchdog.reasoning,
+            watchdog.tool_running,
+        )),
+    ];
     for agent in &config.acp_agents {
         // The registry keys a provider by a `'static` id, so each configured
         // agent id is interned once for the lifetime of the host instead of

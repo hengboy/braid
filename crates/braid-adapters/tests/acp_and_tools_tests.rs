@@ -1067,3 +1067,191 @@ async fn ac023_acp_is_read_only_for_subagents_and_never_fabricates_child_items()
         "an unsupported steer is refused instead of silently accepted: {steer:?}"
     );
 }
+
+#[tokio::test]
+async fn acp_full_capabilities_selects_option_by_kind_emits_diff_exit_code_and_usage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("full.log");
+    let acp = adapter();
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_CAPABILITIES".to_owned(), "full".to_owned()));
+
+    let (_handle, events) = turn_with(&acp, turn_ctx, Some(approved())).await;
+
+    assert_eq!(
+        selected_option(&log),
+        "allow",
+        "permission selection must match PermissionOptionKind instead of hardcoding allow_once"
+    );
+    let entries = log_lines(&log);
+    let init = entries
+        .iter()
+        .find_map(|entry| entry.get("initialize_params"))
+        .expect("initialize params logged");
+    assert_eq!(init.pointer("/clientInfo/name"), Some(&json!("braid")));
+    assert!(
+        init.pointer("/clientCapabilities/session/configOptions")
+            .is_some(),
+        "initialize must declare session.configOptions capability: {init}"
+    );
+    let outcome = entries
+        .iter()
+        .find_map(|entry| entry.get("permission_outcome"))
+        .expect("permission outcome logged");
+    assert_eq!(
+        outcome,
+        &json!({ "outcome": "selected", "optionId": "allow" })
+    );
+
+    let completed_tool = events.iter().find_map(|event| match event {
+        NormalizedAgentEvent::ToolCompleted {
+            tool_call_id,
+            exit_code,
+            metadata,
+            ..
+        } if tool_call_id == "tool-1" => Some((*exit_code, metadata.clone())),
+        _ => None,
+    });
+    let (exit_code, metadata) = completed_tool.expect("tool-1 completed event");
+    assert_eq!(exit_code, Some(0));
+    let metadata = metadata.expect("diff metadata populated");
+    assert_eq!(metadata.files.len(), 1);
+    assert_eq!(metadata.files[0].path, "/tmp/demo.txt");
+    assert_eq!(metadata.files[0].additions, Some(2));
+    assert_eq!(metadata.files[0].deletions, Some(1));
+    let diff = metadata.files[0].diff.as_deref().expect("rendered diff");
+    assert!(diff.contains("-old line"), "diff missing deletion: {diff}");
+    assert!(diff.contains("+new line"), "diff missing addition: {diff}");
+
+    let usage = events.iter().find_map(|event| match event {
+        NormalizedAgentEvent::TurnCompleted { usage } => usage.clone(),
+        _ => None,
+    });
+    let usage = usage.expect("PromptResponse usage must be propagated");
+    assert_eq!(usage.input_tokens, 120);
+    assert_eq!(usage.output_tokens, 30);
+    assert_eq!(usage.total_tokens, 150);
+}
+
+#[tokio::test]
+async fn acp_resumes_existing_session_via_session_resume_when_advertised() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("resume.log");
+    let acp = adapter();
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx.provider_session_id = Some("existing-acp-session".to_owned());
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_CAPABILITIES".to_owned(), "full".to_owned()));
+
+    let (handle, events) = turn_with(&acp, turn_ctx, Some(approved())).await;
+    assert_eq!(
+        handle.provider_session_id.as_deref(),
+        Some("existing-acp-session")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "resumed turn should complete: {events:?}"
+    );
+    assert!(
+        log_lines(&log).iter().any(|entry| {
+            entry.get("resumed_session").and_then(Value::as_str) == Some("existing-acp-session")
+        }),
+        "agent should have received session/resume"
+    );
+}
+
+#[tokio::test]
+async fn acp_maps_auth_error_code_32000_to_auth_required() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("auth.log");
+    let acp = adapter();
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_AUTH_ERROR".to_owned(), "1".to_owned()));
+
+    let (tx, _rx) = mpsc::channel(16);
+    let err = acp
+        .start_turn(turn_ctx, tx)
+        .await
+        .expect_err("auth error must fail start_turn");
+    assert!(
+        matches!(err, braid_core::ports::AdapterError::AuthRequired(_)),
+        "expected AuthRequired, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn acp_encodes_image_and_file_attachments_in_prompt_blocks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("attachments.log");
+    let img_path = dir.path().join("dot.png");
+    let txt_path = dir.path().join("notes file.txt");
+    std::fs::write(&img_path, b"PNGDATA").expect("write png");
+    std::fs::write(&txt_path, b"hello notes").expect("write txt");
+
+    let acp = adapter();
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_CAPABILITIES".to_owned(), "full".to_owned()));
+    turn_ctx.resolved_attachments = vec![
+        braid_core::ports::ResolvedAttachment {
+            attachment_id: "att-1".to_owned(),
+            filename: "dot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 7,
+            sha256: "abc".to_owned(),
+            path: img_path,
+        },
+        braid_core::ports::ResolvedAttachment {
+            attachment_id: "att-2".to_owned(),
+            filename: "notes file.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            size_bytes: 11,
+            sha256: "def".to_owned(),
+            path: txt_path,
+        },
+    ];
+
+    let (_handle, events) = turn_with(&acp, turn_ctx, Some(approved())).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+    );
+
+    let blocks = log_lines(&log)
+        .into_iter()
+        .find_map(|entry| {
+            entry
+                .get("prompt_blocks")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .expect("prompt blocks logged");
+    assert_eq!(
+        blocks.len(),
+        3,
+        "expected image + resource_link + text: {blocks:?}"
+    );
+    assert_eq!(blocks[0]["type"], json!("image"));
+    assert_eq!(blocks[0]["mimeType"], json!("image/png"));
+    assert_eq!(blocks[0]["data"], json!("UE5HREFUQQ=="));
+    assert_eq!(blocks[1]["type"], json!("resource_link"));
+    assert_eq!(blocks[1]["mimeType"], json!("text/plain"));
+    assert!(
+        blocks[1]["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("file://") && uri.contains("notes%20file.txt")),
+        "expected percent-encoded file URI: {:?}",
+        blocks[1]
+    );
+    assert_eq!(blocks[2]["type"], json!("text"));
+    assert_eq!(blocks[2]["text"], json!("hello"));
+}

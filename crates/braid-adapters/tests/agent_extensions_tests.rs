@@ -333,3 +333,47 @@ fn claude_prefers_a_skill_over_a_same_named_command_file() {
     assert_eq!(matching[0].kind, AgentExtensionKind::Skill);
     assert_eq!(matching[0].source, AgentExtensionSource::Project);
 }
+
+#[test]
+fn antigravity_lists_gemini_and_agents_skills_with_project_precedence() {
+    let home = TempDir::new().expect("home");
+    let project = TempDir::new().expect("project");
+    write(
+        home.path(),
+        ".gemini/config/skills/global-only/SKILL.md",
+        &skill("global-only", "User global skill."),
+    );
+    write(
+        home.path(),
+        ".gemini/config/skills/shared/SKILL.md",
+        &skill("shared", "User copy."),
+    );
+    write(
+        project.path(),
+        ".agents/skills/shared/SKILL.md",
+        &skill("shared", "Project copy."),
+    );
+    write(
+        project.path(),
+        ".agent/skills/legacy-agent/SKILL.md",
+        &skill("legacy-agent", "Legacy project skill."),
+    );
+
+    let list = list_agent_extensions("antigravity", Some(project.path()), Some(home.path()));
+
+    assert!(list.supported);
+    let names: Vec<&str> = list
+        .extensions
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["global-only", "legacy-agent", "shared"]);
+    let shared = list
+        .extensions
+        .iter()
+        .find(|entry| entry.name == "shared")
+        .expect("shared skill");
+    assert_eq!(shared.source, AgentExtensionSource::Project);
+    assert_eq!(shared.description, "Project copy.");
+    assert_eq!(shared.invocation, "/shared");
+}

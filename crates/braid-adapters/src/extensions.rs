@@ -169,6 +169,42 @@ pub fn list_agent_extensions(
                 found.command_dirs(&root.join(".opencode"), AgentExtensionSource::Project);
             }
         }
+        "antigravity" => {
+            if let Some(home) = home {
+                found.skills(
+                    &home.join(".gemini/skills"),
+                    AgentExtensionSource::User,
+                    SkillShape::Directory,
+                    claude_skill_invocation,
+                );
+                found.skills(
+                    &home.join(".gemini/antigravity-cli/skills"),
+                    AgentExtensionSource::User,
+                    SkillShape::Directory,
+                    claude_skill_invocation,
+                );
+                found.skills(
+                    &home.join(".gemini/config/skills"),
+                    AgentExtensionSource::User,
+                    SkillShape::Directory,
+                    claude_skill_invocation,
+                );
+            }
+            if let Some(root) = project_root {
+                found.skills(
+                    &root.join(".agent/skills"),
+                    AgentExtensionSource::Project,
+                    SkillShape::Directory,
+                    claude_skill_invocation,
+                );
+                found.skills(
+                    &root.join(".agents/skills"),
+                    AgentExtensionSource::Project,
+                    SkillShape::Directory,
+                    claude_skill_invocation,
+                );
+            }
+        }
         _ => {
             return AgentExtensionList {
                 extensions: Vec::new(),

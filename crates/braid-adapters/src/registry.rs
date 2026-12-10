@@ -278,6 +278,7 @@ fn display_name(provider_id: &str) -> String {
         "codex" => "Codex".to_owned(),
         "claude" => "Claude Code".to_owned(),
         "claude_sdk" => "Claude Code (SDK Bridge)".to_owned(),
+        "antigravity" => "Antigravity".to_owned(),
         other => other.to_owned(),
     }
 }

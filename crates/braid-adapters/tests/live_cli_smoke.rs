@@ -7,6 +7,7 @@
 use std::process::Command as StdCommand;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use braid_adapters::antigravity::AntigravityAdapter;
 use braid_adapters::claude_cli::ClaudeCliAdapter;
 use braid_adapters::codex::CodexAdapter;
 use braid_adapters::opencode::OpenCodeAdapter;
@@ -510,4 +511,40 @@ async fn opencode_live_streaming_and_supervised_approval() {
         model.model_id, model.display_name, model.reasoning_efforts
     );
     run_suite(adapter, "opencode", "gateway/deepseek-v4.1-flash").await;
+}
+
+#[tokio::test]
+#[ignore = "requires BRAID_LIVE_CLI_SMOKE=1 and authenticated local agy CLI"]
+async fn antigravity_live_streaming_and_supervised_approval() {
+    require_live_opt_in();
+    let adapter = AntigravityAdapter::new();
+    let models = adapter
+        .list_models()
+        .await
+        .unwrap_or_else(|e| panic!("antigravity list_models failed: {e}"));
+    let model = models
+        .iter()
+        .find(|descriptor| descriptor.model_id == "gemini-4-neon")
+        .unwrap_or_else(|| {
+            panic!(
+                "antigravity catalog did not report gemini-4-neon; ids: {:?}",
+                models
+                    .iter()
+                    .map(|descriptor| descriptor.model_id.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert!(
+        !model.display_name.trim().is_empty(),
+        "antigravity catalog entry has an empty display name"
+    );
+    assert!(
+        !model.reasoning_efforts.is_empty(),
+        "antigravity gemini-4-neon entry has no reasoning efforts"
+    );
+    eprintln!(
+        "[live:antigravity] catalog model={} display={} efforts={:?}",
+        model.model_id, model.display_name, model.reasoning_efforts
+    );
+    run_suite(adapter, "antigravity", &model.model_id).await;
 }

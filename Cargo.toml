@@ -19,7 +19,13 @@ braid-protocol = { path = "crates/braid-protocol" }
 braid-pty = { path = "crates/braid-pty" }
 braid-server = { path = "crates/braid-server" }
 
-agent-client-protocol = { version = "=5.4.0", features = ["process", "stdio", "schemars"] }
+agent-client-protocol = { version = "=5.4.0", features = [
+    "process",
+    "stdio",
+    "schemars",
+    "unstable_end_turn_token_usage",
+    "unstable_session_fork",
+] }
 async-trait = "0.1"
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws", "macros", "multipart"] }

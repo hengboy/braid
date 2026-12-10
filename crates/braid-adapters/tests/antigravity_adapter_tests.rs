@@ -1,0 +1,346 @@
+//! Behavior tests for the built-in `AntigravityAdapter` against a deterministic fake `agy` CLI.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use braid_adapters::antigravity::AntigravityAdapter;
+use braid_core::ports::{
+    NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext, TurnHandle,
+};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalOutcome, InteractionMode, PermissionMode, ToolCallStatus, UserMessage,
+};
+use braid_protocol::host::ProviderHealthStatus;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_antigravity_acp.mjs")
+}
+
+fn fake_adapter(env: Vec<(String, String)>) -> AntigravityAdapter {
+    let script = fixture().to_string_lossy().into_owned();
+    AntigravityAdapter::new()
+        .with_program(
+            "node",
+            vec![script.clone(), "acp".to_owned()],
+            vec![script.clone(), "--version".to_owned()],
+            vec![script, "models".to_owned()],
+        )
+        .with_env(env)
+}
+
+fn log_lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read log {}: {error}", path.display()))
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid log json"))
+        .collect()
+}
+
+fn make_ctx(dir: &Path, log: &Path) -> TurnContext {
+    TurnContext {
+        thread_id: "thread-agy".to_owned(),
+        turn_id: "turn-agy".to_owned(),
+        provider_session_id: None,
+        user_message: UserMessage {
+            text: "edit file".to_owned(),
+            attachments: Vec::new(),
+        },
+        model: "claude-opus-5-5".to_owned(),
+        reasoning_effort: Some("medium".to_owned()),
+        permission_mode: PermissionMode::Supervised,
+        interaction_mode: InteractionMode::Normal,
+        cwd: dir.to_path_buf(),
+        env: vec![(
+            "FAKE_AGY_LOG".to_owned(),
+            log.to_string_lossy().into_owned(),
+        )],
+        resolved_attachments: Vec::new(),
+    }
+}
+
+async fn run_turn(
+    adapter: &AntigravityAdapter,
+    ctx: TurnContext,
+    decision: Option<ApprovalDecision>,
+) -> (TurnHandle, Vec<NormalizedAgentEvent>) {
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter.start_turn(ctx, tx).await.expect("start agy turn");
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            if let NormalizedAgentEvent::ApprovalRequested { request_id, .. } = &event
+                && let Some(decision) = &decision
+            {
+                adapter
+                    .respond_approval(&handle, request_id, decision.clone())
+                    .await
+                    .expect("respond approval");
+            }
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+                    | NormalizedAgentEvent::AuthRequired { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn should finish");
+    (handle, events)
+}
+
+#[tokio::test]
+async fn antigravity_capabilities_and_health_and_grouped_models() {
+    let adapter = fake_adapter(Vec::new());
+    assert_eq!(adapter.provider_id(), "antigravity");
+
+    let caps = adapter.capabilities();
+    assert!(caps.supports_active_steering);
+    assert!(caps.supports_active_approval);
+    assert!(caps.supports_reasoning_effort);
+    assert!(caps.supports_plan_mode);
+    assert!(caps.supports_session_resume);
+    assert!(caps.supports_session_fork);
+    assert!(caps.supports_agent_extensions);
+    assert!(!caps.supports_subagent_events);
+    assert_eq!(
+        caps.permission_modes,
+        vec![
+            PermissionMode::Supervised,
+            PermissionMode::AutoAcceptEdits,
+            PermissionMode::FullAccess,
+        ]
+    );
+
+    let health = adapter.probe_health().await;
+    assert_eq!(health.status, ProviderHealthStatus::Ready);
+    assert_eq!(health.detail.as_deref(), Some("1.5.27"));
+
+    let models = adapter.list_models().await.expect("list models");
+    let ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5",
+        ]
+    );
+    assert_eq!(
+        models[0].reasoning_efforts,
+        vec!["low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(models[3].reasoning_efforts, vec!["low", "medium", "high"]);
+}
+
+#[tokio::test]
+async fn antigravity_probe_reports_unauthenticated_when_cli_requires_login() {
+    let adapter = fake_adapter(vec![("FAKE_AGY_UNAUTH".to_owned(), "1".to_owned())]);
+    let health = adapter.probe_health().await;
+    assert_eq!(health.status, ProviderHealthStatus::Unauthenticated);
+}
+
+#[tokio::test]
+async fn antigravity_applies_model_effort_permission_and_emits_diff_and_usage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("normal.log");
+    let adapter = fake_adapter(Vec::new());
+    let ctx = make_ctx(dir.path(), &log);
+
+    let (_handle, events) = run_turn(
+        &adapter,
+        ctx,
+        Some(ApprovalDecision {
+            outcome: ApprovalOutcome::Approved,
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedAgentEvent::ReasoningDelta { text } if text == "planning edits"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedAgentEvent::TextDelta { text } if text == "ok:claude-opus-5-5:medium:default"
+    )));
+
+    let tool = events.iter().find_map(|e| match e {
+        NormalizedAgentEvent::ToolCompleted {
+            tool_call_id,
+            status,
+            exit_code,
+            metadata,
+            ..
+        } if tool_call_id == "call-1" => Some((*status, *exit_code, metadata.clone())),
+        _ => None,
+    });
+    let (status, exit_code, metadata) = tool.expect("tool call-1 completed");
+    assert_eq!(status, ToolCallStatus::Completed);
+    assert_eq!(exit_code, Some(0));
+    let files = &metadata.expect("diff metadata").files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "/tmp/agy-out.txt");
+    assert_eq!(files[0].additions, Some(2));
+    assert_eq!(files[0].deletions, Some(1));
+
+    let usage = events.iter().find_map(|e| match e {
+        NormalizedAgentEvent::TurnCompleted { usage } => usage.clone(),
+        _ => None,
+    });
+    let usage = usage.expect("usage populated");
+    assert_eq!(usage.input_tokens, 210);
+    assert_eq!(usage.output_tokens, 45);
+    assert_eq!(usage.total_tokens, 255);
+
+    let entries = log_lines(&log);
+    let reply = entries
+        .iter()
+        .find_map(|entry| entry.get("permission_reply"))
+        .expect("permission reply logged");
+    assert_eq!(
+        reply,
+        &json!({ "outcome": "selected", "optionId": "allow" })
+    );
+}
+
+#[tokio::test]
+async fn antigravity_maps_auto_accept_edits_plan_and_full_access_modes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // AutoAcceptEdits -> session/set_mode("accept-edits"), no user approval needed
+    let log_edits = dir.path().join("edits.log");
+    let adapter = fake_adapter(Vec::new());
+    let mut ctx = make_ctx(dir.path(), &log_edits);
+    ctx.permission_mode = PermissionMode::AutoAcceptEdits;
+    let (_handle, events) = run_turn(&adapter, ctx, None).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        NormalizedAgentEvent::TextDelta { text } if text.ends_with(":accept-edits")
+    )));
+
+    // Plan interaction mode -> session/set_mode("plan")
+    let log_plan = dir.path().join("plan.log");
+    let mut plan_ctx = make_ctx(dir.path(), &log_plan);
+    plan_ctx.interaction_mode = InteractionMode::Plan;
+    let (_handle, plan_events) = run_turn(&adapter, plan_ctx, None).await;
+    assert!(plan_events.iter().any(|e| matches!(
+        e,
+        NormalizedAgentEvent::TextDelta { text } if text.ends_with(":plan")
+    )));
+
+    // FullAccess -> appends --dangerously-skip-permissions
+    let log_full = dir.path().join("full.log");
+    let mut full_ctx = make_ctx(dir.path(), &log_full);
+    full_ctx.permission_mode = PermissionMode::FullAccess;
+    let (_handle, full_events) = run_turn(&adapter, full_ctx, None).await;
+    assert!(
+        full_events
+            .iter()
+            .any(|e| matches!(e, NormalizedAgentEvent::TurnCompleted { .. }))
+    );
+    let argv = log_lines(&log_full)
+        .into_iter()
+        .find_map(|entry| entry.get("argv").and_then(Value::as_array).cloned())
+        .expect("argv logged");
+    assert!(
+        argv.iter()
+            .any(|arg| arg.as_str() == Some("--dangerously-skip-permissions")),
+        "full access must pass --dangerously-skip-permissions: {argv:?}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_supports_session_fork_and_merged_active_steering() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("steer.log");
+    let adapter = fake_adapter(Vec::new());
+
+    // First verify fork_session returns a new forked session id.
+    let forked = adapter
+        .fork_session("agy-session-1")
+        .await
+        .expect("fork session");
+    assert_eq!(forked, "agy-session-1-fork-1");
+
+    // Next verify merged steering: superseded prompt's early end_turn acknowledgement must not
+    // close the turn before the steered prompt's real completion arrives.
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.env.push(("FAKE_AGY_STEER".to_owned(), "1".to_owned()));
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter.start_turn(ctx, tx).await.expect("start steer turn");
+
+    // Wait for initial reasoning chunk to confirm turn is active.
+    let first_event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(event @ NormalizedAgentEvent::ReasoningDelta { .. }) => return event,
+                Some(_) => {}
+                None => panic!("channel closed before reasoning chunk"),
+            }
+        }
+    })
+    .await
+    .expect("reasoning chunk timeout");
+    assert!(matches!(
+        first_event,
+        NormalizedAgentEvent::ReasoningDelta { .. }
+    ));
+
+    let ack = adapter
+        .steer_turn(
+            &handle,
+            SteerInput {
+                text: "add one more detail".to_owned(),
+                attachments: Vec::new(),
+                resolved_attachments: Vec::new(),
+            },
+        )
+        .await
+        .expect("steer turn");
+    assert!(ack.accepted);
+
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("steered turn should complete");
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            NormalizedAgentEvent::TextDelta { text } if text == "merged-steered-answer"
+        )),
+        "steered answer must arrive before turn completion: {events:?}"
+    );
+    let usage = events.iter().find_map(|e| match e {
+        NormalizedAgentEvent::TurnCompleted { usage } => usage.clone(),
+        _ => None,
+    });
+    assert_eq!(
+        usage.expect("steered turn usage").total_tokens,
+        360,
+        "only the final steered prompt response should complete the turn"
+    );
+}

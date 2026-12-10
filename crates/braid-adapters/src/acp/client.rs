@@ -1,0 +1,996 @@
+//! Shared ACP v1 stdio client engine reused by both generic `AcpAdapter` and `AntigravityAdapter`.
+//!
+//! One engine owns process spawning, JSON-RPC handshake (`initialize`, `session/new`,
+//! `session/resume`, `session/load`, `session/set_mode`, `session/set_config_option`,
+//! `session/fork`, `session/close`), streaming frame normalisation, spec-compliant permission
+//! responses, active steering and staged watchdog supervision.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_client_protocol::v1::schema::{
+    CancelNotification, CloseSessionRequest, ForkSessionRequest, LoadSessionRequest,
+    NewSessionRequest, PermissionOption, PromptRequest, ResumeSessionRequest,
+    SessionConfigOptionCategory, SessionUpdate, SetSessionModeRequest,
+    ToolCallStatus as AcpToolCallStatus,
+};
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, SteerAck, SteerInput, TurnContext, TurnHandle,
+};
+use braid_protocol::domain::{
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
+    ToolCallStatus,
+};
+use serde_json::{Value, json};
+use tokio::io::BufReader;
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+use crate::process::{
+    self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WatchdogTimeouts,
+};
+
+use super::protocol::{self, ELICITATION_CREATE, REQUEST_PERMISSION, SESSION_UPDATE};
+
+/// JSON-RPC id of the `initialize` request, always the first frame of an ACP connection.
+const INITIALIZE_ID: u64 = 1;
+
+/// Upper bound on short control-plane RPCs such as `session/fork`.
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Per-turn launch parameters supplied by a concrete ACP-backed provider.
+#[derive(Clone, Debug)]
+pub(crate) struct AcpTurnLaunch {
+    pub provider_id: &'static str,
+    pub command: String,
+    pub args: Vec<String>,
+    pub supports_active_steering: bool,
+    pub apply_session_config: bool,
+    pub desired_model: Option<String>,
+    pub desired_effort: Option<String>,
+}
+
+/// Stored metadata for one pending permission prompt awaiting a human decision.
+struct PendingPermission {
+    raw_id: Value,
+    options: Vec<PermissionOption>,
+}
+
+/// Per-turn state shared by the reader task, watchdog and public adapter methods.
+struct TurnRuntime {
+    process: Arc<ManagedProcess>,
+    stdin: AsyncMutex<ChildStdin>,
+    session: Mutex<Option<String>>,
+    pending: Mutex<HashMap<String, PendingPermission>>,
+    monitor: Arc<ActivityMonitor>,
+    permission_mode: PermissionMode,
+    supports_active_steering: bool,
+    supports_image: bool,
+    supports_close: bool,
+    /// Latest in-flight `session/prompt` JSON-RPC id. Older ids answered early after a steer are
+    /// treated as acceptance acknowledgements rather than turn completion.
+    active_prompt_id: AtomicU64,
+    next_request_id: AtomicU64,
+}
+
+impl TurnRuntime {
+    async fn write(&self, frame: &Value) -> Result<(), AdapterError> {
+        let mut stdin = self.stdin.lock().await;
+        process::write_frame(&mut stdin, frame).await
+    }
+
+    fn session(&self) -> Option<String> {
+        self.session
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+}
+
+/// Live turns and remembered session working directories for one adapter instance.
+#[derive(Default)]
+struct TurnTable {
+    turns: Mutex<HashMap<String, Arc<TurnRuntime>>>,
+    session_cwds: Mutex<HashMap<String, PathBuf>>,
+}
+
+impl TurnTable {
+    fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(turn_id, runtime);
+    }
+
+    fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(turn_id)
+            .cloned()
+    }
+
+    fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(turn_id)
+    }
+
+    fn take_session(&self, session: Option<&str>) -> Vec<Arc<TurnRuntime>> {
+        let Some(session) = session else {
+            return Vec::new();
+        };
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let ids: Vec<String> = turns
+            .iter()
+            .filter(|(_, runtime)| runtime.session().as_deref() == Some(session))
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|turn_id| turns.remove(&turn_id))
+            .collect()
+    }
+
+    fn remember_session_cwd(&self, session_id: &str, cwd: &Path) {
+        self.session_cwds
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(session_id.to_owned(), cwd.to_path_buf());
+    }
+
+    fn session_cwd(&self, session_id: &str) -> Option<PathBuf> {
+        self.session_cwds
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+
+    fn forget_session_cwd(&self, session_id: &str) {
+        self.session_cwds
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
+    }
+}
+
+/// Shared ACP v1 stdio client engine.
+pub(crate) struct AcpClientEngine {
+    watchdog: WatchdogTimeouts,
+    turns: Arc<TurnTable>,
+}
+
+impl AcpClientEngine {
+    pub(crate) fn new() -> Self {
+        Self {
+            watchdog: WatchdogTimeouts::default(),
+            turns: Arc::new(TurnTable::default()),
+        }
+    }
+
+    pub(crate) fn with_watchdog_timeouts(mut self, timeouts: WatchdogTimeouts) -> Self {
+        self.watchdog = timeouts;
+        self
+    }
+
+    /// Starts one ACP turn and wires its streaming reader and watchdog.
+    pub(crate) async fn start_turn(
+        &self,
+        launch: AcpTurnLaunch,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        for stale in self.turns.take_session(ctx.provider_session_id.as_deref()) {
+            stale.monitor.cancel();
+            stale.process.terminate().await;
+        }
+
+        let (process, io) =
+            ManagedProcess::spawn(&launch.command, &launch.args, &ctx.cwd, &ctx.env)?;
+        let monitor = Arc::new(ActivityMonitor::new());
+        process::spawn_stderr_drain(
+            io.stderr,
+            launch.provider_id,
+            Some(StderrAuthProbe {
+                tx: tx.clone(),
+                process: process.clone(),
+                monitor: monitor.clone(),
+            }),
+        );
+
+        let mut stdin = io.stdin;
+        let mut stdout = io.stdout;
+        let mut next_id = INITIALIZE_ID;
+
+        let init_result = match async {
+            let init_req = protocol::build_initialize_request();
+            let init_id = next_id;
+            next_id += 1;
+            process::write_frame(&mut stdin, &protocol::request_frame(init_id, &init_req)?).await?;
+            expect_response(&mut stdout, init_id).await
+        }
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                monitor.cancel();
+                process.terminate().await;
+                return Err(error);
+            }
+        };
+
+        let init_parsed = protocol::parse_initialize_response(&init_result);
+        let supports_resume = init_parsed.as_ref().is_some_and(|resp| {
+            resp.agent_capabilities
+                .session_capabilities
+                .resume
+                .is_some()
+        });
+        let supports_load = init_parsed
+            .as_ref()
+            .is_some_and(|resp| resp.agent_capabilities.load_session);
+        let supports_image = init_parsed
+            .as_ref()
+            .is_some_and(|resp| resp.agent_capabilities.prompt_capabilities.image);
+        let supports_close = init_parsed
+            .as_ref()
+            .is_some_and(|resp| resp.agent_capabilities.session_capabilities.close.is_some());
+
+        let (session, session_result) = match establish_session(
+            &mut stdin,
+            &mut stdout,
+            &mut next_id,
+            ctx.provider_session_id.as_deref(),
+            &ctx.cwd,
+            supports_resume,
+            supports_load,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                monitor.cancel();
+                process.terminate().await;
+                return Err(error);
+            }
+        };
+
+        self.turns.remember_session_cwd(&session, &ctx.cwd);
+
+        if launch.apply_session_config
+            && let Some(ref result) = session_result
+            && let Err(error) = apply_session_configuration(
+                &mut stdin,
+                &mut stdout,
+                &mut next_id,
+                &session,
+                result,
+                &launch,
+                &ctx,
+            )
+            .await
+        {
+            monitor.cancel();
+            process.terminate().await;
+            return Err(error);
+        }
+
+        send(
+            &tx,
+            NormalizedAgentEvent::TurnStarted {
+                provider_session_id: Some(session.clone()),
+            },
+        )
+        .await;
+
+        let prompt_blocks = match protocol::build_prompt_blocks(
+            &ctx.user_message.text,
+            &ctx.resolved_attachments,
+            supports_image,
+        ) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                monitor.cancel();
+                process.terminate().await;
+                return Err(error);
+            }
+        };
+
+        let prompt_id = next_id;
+        next_id += 1;
+        let prompt = PromptRequest::new(session.clone(), prompt_blocks);
+        if let Err(error) =
+            process::write_frame(&mut stdin, &protocol::request_frame(prompt_id, &prompt)?).await
+        {
+            monitor.cancel();
+            process.terminate().await;
+            return Err(error);
+        }
+
+        let runtime = Arc::new(TurnRuntime {
+            process: process.clone(),
+            stdin: AsyncMutex::new(stdin),
+            session: Mutex::new(Some(session.clone())),
+            pending: Mutex::new(HashMap::new()),
+            monitor: monitor.clone(),
+            permission_mode: ctx.permission_mode,
+            supports_active_steering: launch.supports_active_steering,
+            supports_image,
+            supports_close,
+            active_prompt_id: AtomicU64::new(prompt_id),
+            next_request_id: AtomicU64::new(next_id),
+        });
+
+        let reader_runtime = runtime.clone();
+        let reader_tx = tx.clone();
+        let reader_monitor = monitor.clone();
+        let reader_turns = self.turns.clone();
+        let reader_turn_id = ctx.turn_id.clone();
+        let provider = launch.provider_id;
+        self.turns.insert(ctx.turn_id.clone(), runtime.clone());
+        tokio::spawn(async move {
+            loop {
+                if reader_monitor.is_cancelled() {
+                    break;
+                }
+                let line = match process::read_line(&mut stdout).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                reader_monitor.touch();
+                if handle_frame(&reader_runtime, &frame, &reader_tx).await {
+                    break;
+                }
+            }
+            process::fail_on_closed_stream(
+                &reader_monitor,
+                &reader_runtime.process,
+                &reader_tx,
+                provider,
+            )
+            .await;
+            if let Some(finished) = reader_turns.remove(&reader_turn_id) {
+                finished.process.terminate().await;
+            }
+        });
+        process::spawn_streaming_watchdog(monitor, process, self.watchdog, tx, launch.provider_id);
+
+        Ok(TurnHandle {
+            thread_id: ctx.thread_id,
+            turn_id: ctx.turn_id,
+            provider_session_id: Some(session),
+        })
+    }
+
+    /// Injects a follow-up prompt into an active turn when the provider supports merged steering.
+    pub(crate) async fn steer_turn(
+        &self,
+        provider_id: &'static str,
+        handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        if !runtime.supports_active_steering {
+            return Err(AdapterError::Unsupported(format!(
+                "{provider_id} does not support steering an ACP turn"
+            )));
+        }
+        let session = runtime
+            .session()
+            .ok_or_else(|| AdapterError::Internal("ACP turn has no session id".to_owned()))?;
+        let blocks = protocol::build_prompt_blocks(
+            &input.text,
+            &input.resolved_attachments,
+            runtime.supports_image,
+        )?;
+        let new_id = runtime.next_request_id.fetch_add(1, Ordering::SeqCst);
+        let previous_id = runtime.active_prompt_id.swap(new_id, Ordering::SeqCst);
+        let prompt = PromptRequest::new(session, blocks);
+        let frame = match protocol::request_frame(new_id, &prompt) {
+            Ok(frame) => frame,
+            Err(error) => {
+                runtime
+                    .active_prompt_id
+                    .store(previous_id, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        if let Err(error) = runtime.write(&frame).await {
+            runtime
+                .active_prompt_id
+                .store(previous_id, Ordering::SeqCst);
+            return Err(error);
+        }
+        runtime.monitor.touch();
+        Ok(SteerAck { accepted: true })
+    }
+
+    /// Cancels an active turn by notifying the agent and terminating its process group.
+    pub(crate) async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        let Some(runtime) = self.turns.remove(&handle.turn_id) else {
+            return Ok(());
+        };
+        runtime.monitor.cancel();
+        if let Some(session) = runtime.session() {
+            let notification = CancelNotification::new(session);
+            if let Ok(frame) = protocol::notification_frame(&notification) {
+                let _ = runtime.write(&frame).await;
+            }
+        }
+        runtime.process.terminate().await;
+        Ok(())
+    }
+
+    /// Answers a pending `session/request_permission` prompt with a spec-compliant ACP reply.
+    pub(crate) async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let pending = runtime
+            .pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id)
+            .ok_or_else(|| AdapterError::Protocol(format!("no pending approval {request_id}")))?;
+        let option_id = protocol::select_permission_option_id(&pending.options, &decision);
+        runtime
+            .write(&protocol::permission_selected_reply(
+                pending.raw_id,
+                &option_id,
+            ))
+            .await?;
+        runtime.monitor.resume();
+        Ok(())
+    }
+
+    /// Forks an existing persisted ACP session using a short-lived control process.
+    pub(crate) async fn fork_session(
+        &self,
+        provider_id: &'static str,
+        command: &str,
+        args: &[String],
+        session_id: &str,
+        env: &[(String, String)],
+    ) -> Result<String, AdapterError> {
+        let cwd = self
+            .turns
+            .session_cwd(session_id)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let (process, io) = ManagedProcess::spawn(command, args, &cwd, env)?;
+        process::spawn_stderr_drain(io.stderr, provider_id, None);
+        let mut stdin = io.stdin;
+        let mut stdout = io.stdout;
+
+        let outcome = tokio::time::timeout(CONTROL_RPC_TIMEOUT, async {
+            let init_req = protocol::build_initialize_request();
+            process::write_frame(
+                &mut stdin,
+                &protocol::request_frame(INITIALIZE_ID, &init_req)?,
+            )
+            .await?;
+            let init_res = expect_response(&mut stdout, INITIALIZE_ID).await?;
+            let supports_fork = protocol::parse_initialize_response(&init_res)
+                .is_some_and(|resp| resp.agent_capabilities.session_capabilities.fork.is_some());
+            if !supports_fork {
+                return Err(AdapterError::Unsupported(format!(
+                    "{provider_id} did not advertise session/fork capability"
+                )));
+            }
+            let fork_req = ForkSessionRequest::new(session_id.to_owned(), cwd.clone());
+            let fork_id = INITIALIZE_ID + 1;
+            process::write_frame(&mut stdin, &protocol::request_frame(fork_id, &fork_req)?).await?;
+            let fork_res = expect_response(&mut stdout, fork_id).await?;
+            let forked = protocol::extract_session_id(&fork_res).ok_or_else(|| {
+                AdapterError::Protocol("session/fork response carried no sessionId".to_owned())
+            })?;
+            Ok(forked)
+        })
+        .await;
+
+        process.terminate().await;
+
+        match outcome {
+            Ok(Ok(forked)) => {
+                self.turns.remember_session_cwd(&forked, &cwd);
+                Ok(forked)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(AdapterError::Protocol(format!(
+                "{provider_id} timed out during session/fork"
+            ))),
+        }
+    }
+
+    /// Closes any active turn bound to `session_id` and terminates its child process.
+    pub(crate) async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        self.turns.forget_session_cwd(session_id);
+        for runtime in self.turns.take_session(Some(session_id)) {
+            runtime.monitor.cancel();
+            if runtime.supports_close {
+                let close_id = runtime.next_request_id.fetch_add(1, Ordering::SeqCst);
+                let close_req = CloseSessionRequest::new(session_id.to_owned());
+                if let Ok(frame) = protocol::request_frame(close_id, &close_req) {
+                    let _ = runtime.write(&frame).await;
+                }
+            }
+            runtime.process.terminate().await;
+        }
+        Ok(())
+    }
+}
+
+async fn establish_session(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    next_id: &mut u64,
+    existing_session: Option<&str>,
+    cwd: &Path,
+    supports_resume: bool,
+    supports_load: bool,
+) -> Result<(String, Option<Value>), AdapterError> {
+    match existing_session {
+        Some(existing) if supports_resume => {
+            let id = *next_id;
+            *next_id += 1;
+            let req = ResumeSessionRequest::new(existing.to_owned(), cwd.to_path_buf());
+            process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
+            let result = expect_response(stdout, id).await?;
+            Ok((existing.to_owned(), Some(result)))
+        }
+        Some(existing) if supports_load => {
+            let id = *next_id;
+            *next_id += 1;
+            let req = LoadSessionRequest::new(existing.to_owned(), cwd.to_path_buf());
+            process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
+            let result = expect_response(stdout, id).await?;
+            Ok((existing.to_owned(), Some(result)))
+        }
+        Some(existing) => Ok((existing.to_owned(), None)),
+        None => {
+            let id = *next_id;
+            *next_id += 1;
+            let req = NewSessionRequest::new(cwd.to_path_buf());
+            process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
+            let result = expect_response(stdout, id).await?;
+            let session_id = protocol::extract_session_id(&result).ok_or_else(|| {
+                AdapterError::Protocol("session/new response carried no sessionId".to_owned())
+            })?;
+            Ok((session_id, Some(result)))
+        }
+    }
+}
+
+async fn apply_session_configuration(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    next_id: &mut u64,
+    session_id: &str,
+    session_result: &Value,
+    launch: &AcpTurnLaunch,
+    ctx: &TurnContext,
+) -> Result<(), AdapterError> {
+    let modes = protocol::parse_modes(session_result);
+    if let Some(target_mode) =
+        protocol::resolve_target_mode(modes.as_ref(), ctx.permission_mode, ctx.interaction_mode)
+    {
+        let id = *next_id;
+        *next_id += 1;
+        let req = SetSessionModeRequest::new(session_id.to_owned(), target_mode.clone());
+        process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
+        match expect_response(stdout, id).await {
+            Ok(_) => {}
+            Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    provider = launch.provider_id,
+                    mode = %target_mode,
+                    %error,
+                    "ACP session/set_mode failed; continuing with session mode"
+                );
+            }
+        }
+    }
+
+    let mut config_options = protocol::parse_config_options(session_result).unwrap_or_default();
+    if let Some(desired_model) = launch.desired_model.as_deref()
+        && let Some(model_opt) = protocol::find_select_config_option(
+            &config_options,
+            SessionConfigOptionCategory::Model,
+            "model",
+        )
+        && model_opt.current_value != desired_model
+        && model_opt
+            .allowed_values
+            .iter()
+            .any(|candidate| candidate == desired_model)
+    {
+        let id = *next_id;
+        *next_id += 1;
+        let frame = protocol::set_config_option_frame(id, session_id, &model_opt.id, desired_model);
+        process::write_frame(stdin, &frame).await?;
+        match expect_response(stdout, id).await {
+            Ok(result) => {
+                if let Some(updated) = protocol::parse_config_options(&result) {
+                    config_options = updated;
+                }
+            }
+            Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    provider = launch.provider_id,
+                    model = %desired_model,
+                    %error,
+                    "ACP session/set_config_option(model) failed; continuing with default model"
+                );
+            }
+        }
+    }
+
+    if let Some(desired_effort) = launch.desired_effort.as_deref()
+        && let Some(effort_opt) = protocol::find_select_config_option(
+            &config_options,
+            SessionConfigOptionCategory::ThoughtLevel,
+            "thought_level",
+        )
+        && effort_opt.current_value != desired_effort
+        && effort_opt
+            .allowed_values
+            .iter()
+            .any(|candidate| candidate == desired_effort)
+    {
+        let id = *next_id;
+        *next_id += 1;
+        let frame =
+            protocol::set_config_option_frame(id, session_id, &effort_opt.id, desired_effort);
+        process::write_frame(stdin, &frame).await?;
+        match expect_response(stdout, id).await {
+            Ok(_) => {}
+            Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    provider = launch.provider_id,
+                    effort = %desired_effort,
+                    %error,
+                    "ACP session/set_config_option(thought_level) failed; continuing"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads frames until the response answering `id` arrives and returns its `result`.
+async fn expect_response(
+    stdout: &mut BufReader<ChildStdout>,
+    id: u64,
+) -> Result<Value, AdapterError> {
+    loop {
+        let Some(line) = process::read_line(stdout)
+            .await
+            .map_err(|error| AdapterError::Io(error.to_string()))?
+        else {
+            return Err(AdapterError::Protocol(
+                "agent closed stdout before answering".to_owned(),
+            ));
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if frame.get("id").and_then(Value::as_u64) != Some(id) {
+            continue;
+        }
+        if let Some(error) = frame.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("agent rejected the request");
+            if protocol::is_auth_error(error) {
+                return Err(AdapterError::AuthRequired(message.to_owned()));
+            }
+            return Err(AdapterError::Protocol(format!("{message} (id {id})")));
+        }
+        return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
+    }
+}
+
+async fn send(tx: &mpsc::Sender<NormalizedAgentEvent>, event: NormalizedAgentEvent) {
+    let _ = tx.send(event).await;
+}
+
+/// Translates one incoming frame, returning `true` when the reader must stop.
+async fn handle_frame(
+    runtime: &TurnRuntime,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) -> bool {
+    if let Some(method) = frame.get("method").and_then(Value::as_str) {
+        match method {
+            SESSION_UPDATE => {
+                if let Some(update) = protocol::compaction_update(frame)
+                    && runtime.session().as_deref() == Some(update.0.as_str())
+                {
+                    send(tx, update.1).await;
+                    return false;
+                }
+                if let Some((session, update)) = protocol::session_update(frame)
+                    && runtime.session().as_deref() == Some(session.as_str())
+                {
+                    apply_update(runtime, frame, &update, tx).await;
+                }
+            }
+            REQUEST_PERMISSION => request_permission(runtime, frame, tx).await,
+            ELICITATION_CREATE => decline_elicitation(runtime, frame).await,
+            _ => unknown_request(runtime, frame).await,
+        }
+        return false;
+    }
+
+    if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+        if id == runtime.active_prompt_id.load(Ordering::SeqCst) {
+            finish_prompt(runtime, frame, tx).await;
+            return true;
+        }
+        tracing::debug!(
+            id,
+            active = runtime.active_prompt_id.load(Ordering::SeqCst),
+            "ignored superseded ACP prompt acknowledgement after steering"
+        );
+    }
+    false
+}
+
+/// Publishes a permission request and remembers both the agent's JSON-RPC id and offered options.
+async fn request_permission(
+    runtime: &TurnRuntime,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    let Some(raw_id) = frame.get("id").cloned() else {
+        return;
+    };
+    let request_id = match &raw_id {
+        Value::String(id) => id.clone(),
+        other => other.to_string(),
+    };
+    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+    let (tool_name, command, options) = protocol::extract_permission_request(&params);
+
+    if runtime.permission_mode == PermissionMode::FullAccess {
+        let decision = ApprovalDecision {
+            outcome: ApprovalOutcome::Approved,
+            ..Default::default()
+        };
+        let option_id = protocol::select_permission_option_id(&options, &decision);
+        let reply = protocol::permission_selected_reply(raw_id, &option_id);
+        if let Err(error) = runtime.write(&reply).await {
+            tracing::debug!(%error, "failed to auto-allow an ACP permission request");
+        }
+        return;
+    }
+
+    runtime
+        .pending
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(request_id.clone(), PendingPermission { raw_id, options });
+    runtime.monitor.pause();
+    send(
+        tx,
+        NormalizedAgentEvent::ApprovalRequested {
+            request_id,
+            kind: ApprovalKind::ToolApproval,
+            request: ApprovalRequest {
+                tool_name,
+                command,
+                payload: params,
+            },
+        },
+    )
+    .await;
+}
+
+async fn decline_elicitation(runtime: &TurnRuntime, frame: &Value) {
+    let Some(raw_id) = frame.get("id").cloned() else {
+        return;
+    };
+    let mode = frame
+        .pointer("/params/mode")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    tracing::debug!(
+        mode,
+        "declining an ACP elicitation this host does not support"
+    );
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "result": { "action": "decline" },
+    });
+    if let Err(error) = runtime.write(&reply).await {
+        tracing::debug!(%error, "failed to decline an ACP elicitation");
+    }
+}
+
+async fn unknown_request(runtime: &TurnRuntime, frame: &Value) {
+    let (Some(raw_id), Some(method)) = (
+        frame.get("id").cloned(),
+        frame.get("method").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "error": { "code": -32601, "message": format!("method not found: {method}") },
+    });
+    if let Err(error) = runtime.write(&reply).await {
+        tracing::debug!(%error, %method, "failed to answer an unknown ACP request");
+    }
+}
+
+async fn finish_prompt(
+    runtime: &TurnRuntime,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    if runtime.monitor.is_cancelled() {
+        return;
+    }
+    runtime.monitor.finish();
+    match frame.get("error") {
+        Some(error) => {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("agent reported a failed prompt")
+                .to_owned();
+            if protocol::is_auth_error(error) {
+                send(tx, NormalizedAgentEvent::AuthRequired { message }).await;
+            } else {
+                send(
+                    tx,
+                    NormalizedAgentEvent::TurnFailed {
+                        error_code: "provider_error".to_owned(),
+                        message,
+                    },
+                )
+                .await;
+            }
+        }
+        None => {
+            let usage = frame.get("result").and_then(protocol::extract_prompt_usage);
+            send(tx, NormalizedAgentEvent::TurnCompleted { usage }).await;
+        }
+    }
+}
+
+async fn apply_update(
+    runtime: &TurnRuntime,
+    raw_frame: &Value,
+    update: &SessionUpdate,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    match update {
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            if let agent_client_protocol::v1::schema::ContentBlock::Text(text) = &chunk.content
+                && !text.text.is_empty()
+            {
+                runtime.monitor.set_stage(ActivityStage::Streaming);
+                send(
+                    tx,
+                    NormalizedAgentEvent::TextDelta {
+                        text: text.text.clone(),
+                    },
+                )
+                .await;
+            }
+        }
+        SessionUpdate::AgentThoughtChunk(chunk) => {
+            if let agent_client_protocol::v1::schema::ContentBlock::Text(text) = &chunk.content
+                && !text.text.is_empty()
+            {
+                runtime.monitor.set_stage(ActivityStage::Reasoning);
+                send(
+                    tx,
+                    NormalizedAgentEvent::ReasoningDelta {
+                        text: text.text.clone(),
+                    },
+                )
+                .await;
+            }
+        }
+        SessionUpdate::ToolCall(call) => {
+            runtime.monitor.set_stage(ActivityStage::ToolRunning);
+            let input = protocol::extract_tool_call_input(raw_frame, call.raw_input.as_ref());
+            send(
+                tx,
+                NormalizedAgentEvent::ToolStarted {
+                    tool_call_id: call.tool_call_id.to_string(),
+                    name: call.name.clone().unwrap_or_else(|| call.title.clone()),
+                    input,
+                },
+            )
+            .await;
+        }
+        SessionUpdate::ToolCallUpdate(update) => {
+            runtime.monitor.set_stage(ActivityStage::ToolRunning);
+            let tool_call_id = update.tool_call_id.to_string();
+            let (preview, exit_code, metadata) = protocol::extract_tool_update_details(update);
+            match update.fields.status {
+                Some(AcpToolCallStatus::Completed) => {
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ToolCompleted {
+                            tool_call_id,
+                            status: ToolCallStatus::Completed,
+                            output_preview: preview,
+                            exit_code,
+                            metadata,
+                        },
+                    )
+                    .await;
+                }
+                Some(AcpToolCallStatus::Failed) => {
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ToolCompleted {
+                            tool_call_id,
+                            status: ToolCallStatus::Failed,
+                            output_preview: preview,
+                            exit_code,
+                            metadata,
+                        },
+                    )
+                    .await;
+                }
+                _ => {
+                    if let Some(chunk) = preview {
+                        send(
+                            tx,
+                            NormalizedAgentEvent::ToolOutput {
+                                tool_call_id,
+                                chunk,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        SessionUpdate::UsageUpdate(_)
+        | SessionUpdate::AvailableCommandsUpdate(_)
+        | SessionUpdate::CurrentModeUpdate(_)
+        | SessionUpdate::ConfigOptionUpdate(_)
+        | SessionUpdate::SessionInfoUpdate(_) => {
+            // Valid ACP session-state notifications; acknowledged without emitting noise.
+        }
+        _ => {}
+    }
+}

@@ -15,6 +15,8 @@ export function providerFallbackName(providerId: string): string {
       return "Claude SDK";
     case "opencode":
       return "OpenCode";
+    case "antigravity":
+      return "Antigravity";
     default:
       return providerId;
   }

@@ -45,18 +45,21 @@ pub fn classify(name: &str, input: &Value) -> ClassifiedTool {
         ToolCallCategory::FileChange => path
             .as_deref()
             .map(|path| short_title(&format!("Edit {path}"))),
-        ToolCallCategory::FileSearch => string_field(input, &["pattern", "query"])
-            .map(|pattern| short_title(&format!("Search {pattern}"))),
-        ToolCallCategory::WebSearch => {
-            string_field(input, &["query"]).map(|query| short_title(&format!("Search {query}")))
+        ToolCallCategory::FileSearch => {
+            string_field(input, &["pattern", "query", "Pattern", "Query"])
+                .map(|pattern| short_title(&format!("Search {pattern}")))
         }
+        ToolCallCategory::WebSearch => string_field(input, &["query", "Query"])
+            .map(|query| short_title(&format!("Search {query}"))),
         ToolCallCategory::WebFetch => {
-            string_field(input, &["url"]).map(|url| short_title(&format!("Fetch {url}")))
+            string_field(input, &["url", "Url"]).map(|url| short_title(&format!("Fetch {url}")))
         }
         ToolCallCategory::TodoList => Some("Update todos".to_owned()),
-        ToolCallCategory::Subagent => string_field(input, &["prompt", "description"])
-            .map(short_title)
-            .or_else(|| Some("Subagent".to_owned())),
+        ToolCallCategory::Subagent => {
+            string_field(input, &["prompt", "description", "Role", "Prompt"])
+                .map(short_title)
+                .or_else(|| Some("Subagent".to_owned()))
+        }
         ToolCallCategory::ContextCompaction => Some("Context compacted".to_owned()),
         ToolCallCategory::Skill => string_field(input, &["skill", "name"])
             .map(|skill| short_title(&format!("Skill {skill}"))),
@@ -97,15 +100,31 @@ fn category_for_name(name: &str) -> ToolCallCategory {
     match normalized.as_str() {
         "bash" | "shell" | "localshell" | "commandexecution" | "execcommand" | "runcommand"
         | "command" => ToolCallCategory::Command,
-        "read" | "readfile" | "fileread" => ToolCallCategory::FileRead,
-        "write" | "edit" | "multiedit" | "applypatch" | "filechange" | "writefile" => {
-            ToolCallCategory::FileChange
+        "read" | "readfile" | "fileread" | "viewfile" | "viewfileoutline" | "viewcodeitem"
+        | "listdir" => ToolCallCategory::FileRead,
+        "write"
+        | "edit"
+        | "editfile"
+        | "multiedit"
+        | "applypatch"
+        | "filechange"
+        | "writefile"
+        | "writetofile"
+        | "replacefilecontent"
+        | "multireplacefilecontent"
+        | "sedfile"
+        | "notebookedit" => ToolCallCategory::FileChange,
+        "grep" | "grepsearch" | "glob" | "filesearch" | "findbyname" => {
+            ToolCallCategory::FileSearch
         }
-        "grep" | "glob" | "filesearch" => ToolCallCategory::FileSearch,
-        "websearch" => ToolCallCategory::WebSearch,
-        "webfetch" => ToolCallCategory::WebFetch,
-        "todowrite" | "todolist" | "todos" => ToolCallCategory::TodoList,
-        "task" | "subagent" => ToolCallCategory::Subagent,
+        "websearch" | "searchweb" => ToolCallCategory::WebSearch,
+        "webfetch" | "readurlcontent" | "openbrowserurl" | "readbrowserpage" => {
+            ToolCallCategory::WebFetch
+        }
+        "todowrite" | "todolist" | "todos" | "updatesteps" => ToolCallCategory::TodoList,
+        "task" | "subagent" | "invokesubagent" | "definesubagent" | "managesubagents" => {
+            ToolCallCategory::Subagent
+        }
         "compact" | "compaction" | "contextcompaction" => ToolCallCategory::ContextCompaction,
         "skill" => ToolCallCategory::Skill,
         _ => ToolCallCategory::Unknown,
@@ -114,7 +133,7 @@ fn category_for_name(name: &str) -> ToolCallCategory {
 
 /// Command text carried by a command-like input, whether it arrived as one string or an argv list.
 fn command_text(input: &Value) -> Option<String> {
-    match input.get("command") {
+    match input.get("command").or_else(|| input.get("CommandLine")) {
         Some(Value::String(text)) => (!text.is_empty()).then(|| text.clone()),
         Some(Value::Array(parts)) => {
             let joined = parts
@@ -130,15 +149,27 @@ fn command_text(input: &Value) -> Option<String> {
 
 /// First path-looking field of a file tool input.
 fn file_path(input: &Value) -> Option<String> {
-    string_field(input, &["path", "filePath", "file_path", "filename"])
-        .map(str::to_owned)
-        .or_else(|| {
-            let changes = input.get("changes")?.as_array()?;
-            changes
-                .iter()
-                .find_map(|change| change.get("path").and_then(Value::as_str))
-                .map(str::to_owned)
-        })
+    string_field(
+        input,
+        &[
+            "path",
+            "Path",
+            "filePath",
+            "file_path",
+            "filename",
+            "TargetFile",
+            "AbsolutePath",
+            "DirectoryPath",
+        ],
+    )
+    .map(str::to_owned)
+    .or_else(|| {
+        let changes = input.get("changes")?.as_array()?;
+        changes
+            .iter()
+            .find_map(|change| change.get("path").and_then(Value::as_str))
+            .map(str::to_owned)
+    })
 }
 
 /// First non-empty string field among `keys`.
@@ -257,7 +288,7 @@ fn metadata_for(
             }
         }
         ToolCallCategory::FileSearch => {
-            if let Some(pattern) = string_field(input, &["pattern", "query"]) {
+            if let Some(pattern) = string_field(input, &["pattern", "query", "Pattern", "Query"]) {
                 metadata.search = Some(ToolSearchMetadata {
                     pattern: bounded_metadata(pattern),
                     matches: string_list(input, &["matches", "files", "results"])
@@ -269,7 +300,7 @@ fn metadata_for(
         }
         ToolCallCategory::WebSearch => {
             metadata.web = Some(ToolWebMetadata {
-                query: string_field(input, &["query"]).map(bounded_metadata),
+                query: string_field(input, &["query", "Query"]).map(bounded_metadata),
                 url: None,
                 results: web_results(input),
                 content: None,
@@ -278,7 +309,7 @@ fn metadata_for(
         ToolCallCategory::WebFetch => {
             metadata.web = Some(ToolWebMetadata {
                 query: None,
-                url: string_field(input, &["url"]).map(bounded_metadata),
+                url: string_field(input, &["url", "Url"]).map(bounded_metadata),
                 results: Vec::new(),
                 content: string_field(input, &["content"]).map(bounded_metadata),
             });
@@ -374,4 +405,37 @@ fn unsigned_field(input: &Value, key: &str) -> Option<u32> {
         .get(key)
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn classifies_antigravity_tool_names_and_pascal_case_arguments() {
+        let cmd = classify("run_command", &json!({ "CommandLine": "cargo test" }));
+        assert_eq!(cmd.category, ToolCallCategory::Command);
+        assert_eq!(cmd.title.as_deref(), Some("cargo test"));
+        assert_eq!(cmd.display_input.as_deref(), Some("cargo test"));
+
+        let read = classify("view_file", &json!({ "AbsolutePath": "/repo/src/main.rs" }));
+        assert_eq!(read.category, ToolCallCategory::FileRead);
+        assert_eq!(read.title.as_deref(), Some("Read /repo/src/main.rs"));
+
+        let edit = classify("edit_file", &json!({ "Path": "/repo/src/lib.rs" }));
+        assert_eq!(edit.category, ToolCallCategory::FileChange);
+        assert_eq!(edit.title.as_deref(), Some("Edit /repo/src/lib.rs"));
+
+        let search = classify("grep_search", &json!({ "Query": "Antigravity" }));
+        assert_eq!(search.category, ToolCallCategory::FileSearch);
+        assert_eq!(search.title.as_deref(), Some("Search Antigravity"));
+
+        let web = classify("search_web", &json!({ "Query": "ACP v1" }));
+        assert_eq!(web.category, ToolCallCategory::WebSearch);
+
+        let sub = classify("invoke_subagent", &json!({ "Role": "Code Reviewer" }));
+        assert_eq!(sub.category, ToolCallCategory::Subagent);
+        assert_eq!(sub.title.as_deref(), Some("Code Reviewer"));
+    }
 }
