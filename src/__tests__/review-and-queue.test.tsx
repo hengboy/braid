@@ -873,7 +873,7 @@ describe("review workbench, queue and attachments", () => {
     );
 
     await user.click(
-      screen.getAllByRole("button", { name: /^cancel$/i })[0] ?? q1,
+      screen.getAllByRole("button", { name: /^delete$/i })[0] ?? q1,
     );
     await user.click(screen.getByRole("button", { name: /move down/i }));
     await user.click(

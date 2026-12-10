@@ -431,8 +431,8 @@ export function QueueBar({
                       size="sm"
                       variant="ghost"
                       className={cn(ROW_ACTION, "hover:text-danger")}
-                      aria-label="Cancel"
-                      title="Cancel queued message"
+                      aria-label="Delete"
+                      title="Delete queued message"
                       onClick={() =>
                         onCommand({
                           method: "queued_turn_cancel",
