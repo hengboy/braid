@@ -8284,6 +8284,54 @@ describe("session detail work log and tool evidence", () => {
     expect(screen.getByText("cargo test")).toBeInTheDocument();
   });
 
+  it("names the skill on a collapsed skill entry without repeating a title that carries it", async () => {
+    const user = userEvent.setup();
+    await seedCompletedTurn([
+      evidenceTool({
+        tool_call_id: "skill-titled",
+        name: "Skill",
+        category: "skill",
+        title: "Run review skill",
+        metadata: {
+          files: [],
+          todos: [],
+          skill: { name: "review-skill", arguments: '{"scope":"auth"}' },
+        },
+      }),
+      evidenceTool({
+        tool_call_id: "skill-named-title",
+        name: "Skill",
+        category: "skill",
+        title: "Skill planning",
+        metadata: {
+          files: [],
+          todos: [],
+          skill: { name: "planning", arguments: null },
+        },
+      }),
+    ]);
+    await openWorkLog(user, "turn-detail");
+
+    const titledRow = document.querySelector(
+      '[data-tool-call-id="skill-titled"]',
+    ) as HTMLElement | null;
+    expect(titledRow, "skill entry row").not.toBeNull();
+    expect(titledRow?.textContent).toContain("Run review skill");
+    expect(
+      titledRow?.textContent,
+      "the collapsed row shows the skill name beside its title",
+    ).toContain("review-skill");
+
+    const namedTitleRow = document.querySelector(
+      '[data-tool-call-id="skill-named-title"]',
+    ) as HTMLElement | null;
+    expect(namedTitleRow?.textContent).toContain("Skill planning");
+    expect(
+      namedTitleRow?.textContent,
+      "a title that already carries the skill name stays unchanged",
+    ).not.toContain("· planning");
+  });
+
   it("AC-006 shows command text, output, exit 1 in bounded monospace with a copy action", async () => {
     const user = userEvent.setup();
     const writeText = vi.fn(async (_text: string): Promise<void> => {});

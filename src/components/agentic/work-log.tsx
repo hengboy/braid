@@ -262,13 +262,23 @@ function entryTitle(tool: ToolCallProgress): string {
 
 /**
  * One-line detail of a tool whose row has no derived title, so a generic provider name such as
- * `execute` still tells the reader what the call touched.
+ * `execute` still tells the reader what the call touched. A skill row always names its skill, even
+ * when the provider title does not already contain it.
  */
 function entryDetail(tool: ToolCallProgress): string | null {
-  if (tool.title?.trim()) {
+  const category = tool.category ?? "unknown";
+  const title = tool.title?.trim();
+  const skillName = tool.metadata?.skill?.name?.trim();
+  if (
+    category === "skill" &&
+    skillName &&
+    !title?.toLowerCase().includes(skillName.toLowerCase())
+  ) {
+    return skillName;
+  }
+  if (title) {
     return null;
   }
-  const category = tool.category ?? "unknown";
   switch (category) {
     case "file_read":
     case "file_change":
@@ -280,7 +290,7 @@ function entryDetail(tool: ToolCallProgress): string | null {
     case "web_fetch":
       return tool.metadata?.web?.url?.trim() || null;
     case "skill":
-      return tool.metadata?.skill?.name?.trim() || null;
+      return null;
     case "todo_list":
       return tool.metadata?.todos?.length
         ? `${tool.metadata.todos.length} steps`
@@ -445,7 +455,12 @@ function EntryRow({
           {entryTitle(tool)}
         </span>
         {detail ? (
-          <span className="hidden max-w-[45%] min-w-0 shrink-0 truncate text-xs text-muted-foreground/60 sm:block">
+          <span
+            className={cn(
+              "max-w-[45%] min-w-0 shrink-0 truncate text-xs text-muted-foreground/60",
+              category === "skill" ? "block" : "hidden sm:block",
+            )}
+          >
             · {detail}
           </span>
         ) : null}
