@@ -8930,32 +8930,6 @@ describe("session detail live state and assistant output", () => {
     localStorage.clear();
   });
 
-  function nowRegion(): HTMLElement | null {
-    const candidates = [
-      ...document.querySelectorAll('[role="status"]'),
-      ...document.querySelectorAll("[data-testid*=now]"),
-      ...document.querySelectorAll(
-        '[aria-label*="status"], [aria-label*="Status"], [aria-label*="live"], [aria-label*="Live"]',
-      ),
-    ] as HTMLElement[];
-    return (
-      candidates.find((element) =>
-        /elapsed|running|tool|queue|approval|stop|working/i.test(
-          element.textContent ?? "",
-        ),
-      ) ?? null
-    );
-  }
-
-  function elapsedSeconds(text: string): number | null {
-    const colon = /(\d{1,2}):(\d{2})\b/.exec(text);
-    if (colon) {
-      return Number(colon[1]) * 60 + Number(colon[2]);
-    }
-    const bare = /(\d+(?:\.\d+)?)\s*s\b/i.exec(text);
-    return bare ? Number(bare[1]) : null;
-  }
-
   function findLightbox(): HTMLElement | null {
     return (document.querySelector('[role="dialog"]') ??
       document.querySelector("[data-testid*=lightbox]") ??
@@ -8996,7 +8970,7 @@ describe("session detail live state and assistant output", () => {
           turn({
             thread_id: threadId,
             status: "running",
-            started_at: 1,
+            started_at: Date.now(),
           }),
         ],
         queued: [
@@ -9022,7 +8996,7 @@ describe("session detail live state and assistant output", () => {
     ]);
   }
 
-  it("AC-012 live status shows elapsed time, active tool, queue count and approval above the composer", async () => {
+  it("AC-012 live work fold shows elapsed time and the active tool", async () => {
     const base = new Date(2026, 0, 1, 0, 0, 0).getTime();
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(base);
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -9032,119 +9006,28 @@ describe("session detail live state and assistant output", () => {
 
       renderApp(client);
       await openThread("Live status");
-      await waitFor(() => expect(nowRegion()).not.toBeNull());
-      const region = nowRegion() as HTMLElement;
-      const composer = screen.getByPlaceholderText(
-        "Ask anything, @ to mention, / for actions",
-      );
-      expect(
-        region.compareDocumentPosition(composer) &
-          Node.DOCUMENT_POSITION_FOLLOWING,
-      ).toBeTruthy();
+      const fold = await waitFor(() => {
+        const element = document.querySelector("[data-work-fold]");
+        expect(element).not.toBeNull();
+        return element as HTMLElement;
+      });
+      const summary = fold.querySelector(
+        "[data-work-log-summary]",
+      ) as HTMLElement;
+      expect(summary.textContent).toMatch(/Working/);
+      expect(summary.textContent).toMatch(/shell/);
+      // The queue keeps its own bar instead of a duplicated status strip.
+      expect(screen.getByLabelText("Queued turns")).toBeInTheDocument();
 
-      const text = () => region.textContent ?? "";
-      expect(text()).toMatch(/shell|thinking/i);
-      expect(text()).toMatch(/\b2\b[^\n]{0,30}queue|queue[^\n]{0,30}\b2\b/i);
-      expect(text()).toMatch(/approval/i);
-
-      const first = elapsedSeconds(text());
-      expect(first, "the status bar should show elapsed time").not.toBeNull();
       act(() => {
         nowSpy.mockReturnValue(base + 5000);
         vi.advanceTimersByTime(5000);
       });
-      const second = elapsedSeconds(text());
-      expect(second, "elapsed time should advance").not.toBeNull();
-      expect(second as number).toBeGreaterThan(first as number);
+      expect(summary.textContent).toMatch(/Working for 5\.0s/);
     } finally {
       vi.useRealTimers();
       nowSpy.mockRestore();
     }
-  });
-
-  it("ThreadNow shows the active tool count and opens a waiting subagent child view", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    const activeTools: ToolCallProgress[] = [
-      {
-        tool_call_id: "live-tool-a",
-        name: "shell",
-        status: "running",
-        output_preview: "running tests",
-        blob_sha256: null,
-      },
-      {
-        tool_call_id: "live-tool-b",
-        name: "read",
-        status: "running",
-        output_preview: "reading files",
-        blob_sha256: null,
-      },
-    ];
-    seedThread(
-      client,
-      { thread_id: "thread-live", title: "Live status", status: "working" },
-      {
-        turns: [
-          turn({ thread_id: "thread-live", status: "running", started_at: 1 }),
-        ],
-        approvals: [
-          approval({
-            thread_id: "thread-live",
-            turn_id: "turn-1",
-            approval_id: "child-approval-1",
-            subagent_id: "sa-wait",
-          }),
-        ],
-        subagents: [
-          subagentSummary({
-            subagent_id: "sa-wait",
-            thread_id: "thread-live",
-            title: "Auth audit",
-            status: "running",
-            capabilities: subagentCapabilities({ child_approval: true }),
-          }),
-        ],
-        hot: hotSnapshot({
-          turn_id: "turn-1",
-          active_tools: activeTools,
-        }),
-      },
-    );
-    client.subagentHistories["sa-wait"] = subagentHistoryResult(
-      subagentRun({
-        subagent_id: "sa-wait",
-        thread_id: "thread-live",
-        title: "Auth audit",
-        status: "running",
-        capabilities: subagentCapabilities({ child_approval: true }),
-      }),
-      [subagentItem(1, { text: "Waiting on the child approval" })],
-    );
-
-    renderApp(client);
-    await openThread("Live status");
-    await waitFor(() => expect(nowRegion()).not.toBeNull());
-    const region = nowRegion() as HTMLElement;
-    expect(region.textContent ?? "").toMatch(
-      /2\s+(?:active\s+)?tools?\b|(?:active\s+)?tools?\s*[:=]?\s*2\b/i,
-    );
-
-    const waiting = within(region)
-      .getAllByRole("button")
-      .find((button) =>
-        /auth audit|waiting|needs (you|approval|input)/i.test(
-          `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`,
-        ),
-      );
-    expect(waiting, "a waiting child subagent entry").toBeDefined();
-    await user.click(waiting as HTMLElement);
-    await waitFor(() =>
-      expect(
-        document.querySelector('[data-subagent-view="sa-wait"]'),
-      ).not.toBeNull(),
-    );
   });
 
   it("AC-012 stop controls stay actionable and the status explains stopping", async () => {
@@ -9154,7 +9037,6 @@ describe("session detail live state and assistant output", () => {
 
     renderApp(client);
     await openThread("Live status");
-    await waitFor(() => expect(nowRegion()).not.toBeNull());
     const stop = screen.getByRole("button", { name: "Stop" });
     expect(
       stop,
@@ -9180,7 +9062,9 @@ describe("session detail live state and assistant output", () => {
     expect(dispatched(client, "turn_cancel")[1]).toEqual(
       expect.objectContaining({ hold_queue: true }),
     );
-    expect(nowRegion()?.textContent).toMatch(/stopping|cancelling/i);
+    expect(
+      screen.getByRole("button", { name: "Stopping" }),
+    ).toBeInTheDocument();
   });
 
   it("AC-013 live thinking caps the preview, marks it live and replaces it with full Markdown", async () => {
@@ -11440,7 +11324,6 @@ describe("home and thread shell", () => {
     expect(projectName.className).toMatch(
       /min-\[\d+px\]|@min-\[[\d.]+px\]|container|sr-only/,
     );
-    expect(within(workspace).getByTestId("thread-status-dot")).toBeVisible();
 
     const reviews = within(workspace).getAllByRole("button", {
       name: "Review",

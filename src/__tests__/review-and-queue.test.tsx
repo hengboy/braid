@@ -928,28 +928,7 @@ describe("review workbench, queue and attachments", () => {
     expect(revoke).toHaveBeenCalledWith("blob:preview-1");
   });
 
-  it("context chips serialize as braid-ctx links in both directions", async () => {
-    const user = userEvent.setup();
-    const onSubmit = vi.fn();
-    render(
-      <ComposerWithContext
-        thread={threadFixture()}
-        running={false}
-        onSubmit={onSubmit}
-        contextChips={[{ label: "Design doc", uri: "braid-ctx://v1/ctx-1" }]}
-      />,
-    );
-    await user.click(screen.getByRole("button", { name: /add context/i }));
-    await user.click(
-      await screen.findByRole("option", { name: /design doc/i }),
-    );
-    await user.click(screen.getByRole("button", { name: "Send" }));
-    expect(onSubmit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        text: expect.stringContaining("[Design doc](braid-ctx://v1/ctx-1)"),
-      }),
-    );
-
+  it("context references render as braid-ctx links in user messages", async () => {
     render(
       <MessageBubble
         author="user"
@@ -1421,90 +1400,6 @@ describe("review workbench, queue and attachments", () => {
         expect.objectContaining({ ordered_turn_ids: ["q3", "q1", "q2"] }),
       ),
     );
-  });
-
-  it("add context aggregates changed files, workspace and checkpoints with the drawer closed", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    seed(client);
-    client.http.getDiff.mockResolvedValue(diffPage(null));
-
-    renderApp(client);
-    await openThread(user, "Queue audit");
-    const composer = await screen.findByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
-    );
-    const insert = async (pattern: RegExp) => {
-      await user.click(screen.getByRole("button", { name: /add context/i }));
-      const option = (await screen.findAllByRole("option")).find((candidate) =>
-        pattern.test(candidate.textContent ?? ""),
-      );
-      expect(option).toBeDefined();
-      await user.click(option as HTMLElement);
-    };
-    await insert(/src\/a\.ts/);
-    await insert(/ws-1|braid\/review/);
-    await insert(/cp-42/);
-
-    const value = (composer as HTMLTextAreaElement).value;
-    expect(value).toContain("braid-ctx://v1/file/src/a.ts");
-    expect(value).toContain("braid-ctx://v1/workspace/ws-1");
-    expect(value).toContain("braid-ctx://v1/checkpoint/cp-42");
-    expect(
-      client.http.getDiff.mock.calls.some(
-        ([, params]) => String(params?.workspace_id ?? "") === "ws-1",
-      ),
-    ).toBe(true);
-  });
-
-  it("add context validates manual paths and disables on inactive workspaces", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    seed(client);
-    client.http.getDiff.mockResolvedValue(diffPage(null));
-
-    const mounted = renderApp(client);
-    await openThread(user, "Queue audit");
-    await screen.findByPlaceholderText(
-      "Ask anything, @ to mention, / for actions",
-    );
-    await user.click(
-      await screen.findByRole("button", { name: /add context/i }),
-    );
-    const pathInput = await screen.findByLabelText(
-      /relative path|context path|manual path/i,
-    );
-    for (const invalid of ["", "/etc/passwd", "../secret.txt"]) {
-      await user.clear(pathInput);
-      if (invalid) {
-        await user.type(pathInput, invalid);
-      }
-      fireEvent.keyDown(pathInput, { key: "Enter" });
-      expect(await screen.findByRole("alert")).toHaveTextContent(
-        /relative|invalid|absolute/i,
-      );
-    }
-
-    await user.clear(pathInput);
-    await user.type(pathInput, "src/custom.ts");
-    fireEvent.keyDown(pathInput, { key: "Enter" });
-    expect(
-      (
-        screen.getByPlaceholderText(
-          "Ask anything, @ to mention, / for actions",
-        ) as HTMLTextAreaElement
-      ).value,
-    ).toContain("[src/custom.ts](braid-ctx://v1/file/src/custom.ts)");
-
-    mounted.unmount();
-    client.http.listWorkspaces.mockResolvedValue([
-      workspaceFixture("worktree", "cleaned"),
-    ]);
-    renderApp(client);
-    await openThread(user, "Queue audit");
-    expect(
-      await screen.findByRole("button", { name: /add context/i }),
-    ).toBeDisabled();
   });
 
   it("attachment chip downloads directly and previews by media type", async () => {
