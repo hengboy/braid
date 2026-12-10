@@ -8,6 +8,8 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { MarkdownText } from "../components/agentic/markdown-text";
 import { MessageBubble } from "../components/agentic/message-bubble";
+import { formatWorkDuration } from "../components/agentic/work-log";
+import { codeLanguageLabel, highlightLanguage } from "../lib/code-highlight";
 
 type XssWindow = Window & { __braidXss?: number };
 
@@ -413,5 +415,142 @@ describe("image lightbox", () => {
     expect(
       container.querySelector('img[src^="javascript:"], img[src^="data:"]'),
     ).toBeNull();
+  });
+
+  it("renders GitHub alerts and bold keyword contrast inside chat-markdown", () => {
+    const { container } = render(
+      <MarkdownText
+        text={[
+          "Key **Invariant** with `inline_token`.",
+          "",
+          "> [!WARNING]",
+          "> Check rollback boundaries before merging.",
+        ].join("\n")}
+      />,
+    );
+
+    expect(container.querySelector(".chat-markdown")).not.toBeNull();
+    const bold = screen.getByText("Invariant");
+    expect(bold.tagName).toBe("STRONG");
+    expect(bold.className).toMatch(/font-bold/);
+    const alert = container.querySelector('[data-alert-kind="warning"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toContain("Warning");
+    expect(alert?.textContent).toContain(
+      "Check rollback boundaries before merging.",
+    );
+  });
+
+  it("folds reasoning and tools into Worked for above the assistant answer", () => {
+    const { container } = render(
+      <MessageBubble
+        author="assistant"
+        text="Final polished answer."
+        reasoning="Step 1: inspect timeline layout."
+        startedAt={1_000}
+        finishedAt={13_000}
+        tools={[
+          {
+            tool_call_id: "t-1",
+            name: "bash",
+            category: "command",
+            title: "pnpm test",
+            status: "completed",
+            output_preview: null,
+            blob_sha256: null,
+            started_at: 2_000,
+            finished_at: 8_000,
+          },
+        ]}
+      />,
+    );
+
+    const foldButton = screen.getByRole("button", { name: /worked for 12s/i });
+    expect(foldButton).toHaveAttribute("aria-expanded", "false");
+    expect(foldButton.textContent).toContain("Worked for 12s");
+    expect(foldButton.textContent).toContain("Ran 1 command");
+    // Reasoning stays hidden until the Worked-for fold is expanded.
+    expect(
+      screen.queryByText(/Step 1: inspect timeline layout\./),
+    ).not.toBeInTheDocument();
+
+    const answerNode = screen.getByText("Final polished answer.");
+    // Worked-for disclosure renders above the assistant answer.
+    expect(
+      Boolean(
+        foldButton.compareDocumentPosition(answerNode) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+
+    fireEvent.click(foldButton);
+    expect(foldButton).toHaveAttribute("aria-expanded", "true");
+    const reasoningDetails = container.querySelector(
+      "details[data-work-reasoning]",
+    ) as HTMLDetailsElement | null;
+    expect(reasoningDetails).not.toBeNull();
+    expect(reasoningDetails?.open).toBe(false);
+    expect(screen.getByText("pnpm test")).toBeInTheDocument();
+  });
+
+  it("formats work durations cleanly across ms, s, m and h without 60s rollover", () => {
+    expect(formatWorkDuration(0, 420)).toBe("420ms");
+    expect(formatWorkDuration(0, 1_240)).toBe("1.2s");
+    expect(formatWorkDuration(0, 9_960)).toBe("10s");
+    expect(formatWorkDuration(0, 59_600)).toBe("1m");
+    expect(formatWorkDuration(0, 135_000)).toBe("2m 15s");
+    expect(formatWorkDuration(0, 3_725_000)).toBe("1h 2m 5s");
+  });
+
+  it("maps extended code languages and labels cleanly", () => {
+    expect(highlightLanguage("dockerfile")).toBe("docker");
+    expect(highlightLanguage("c++")).toBe("cpp");
+    expect(highlightLanguage("patch")).toBe("diff");
+    expect(codeLanguageLabel("dockerfile")).toBe("Dockerfile");
+    expect(codeLanguageLabel("sql")).toBe("SQL");
+    expect(codeLanguageLabel("")).toBe("code");
+  });
+
+  it("extracts fence title metadata for code block headers", () => {
+    const { container } = render(
+      <MarkdownText
+        text={[
+          "```tsx title=src/components/agentic/work-log.tsx",
+          "export const answer = 42;",
+          "```",
+        ].join("\n")}
+      />,
+    );
+
+    const block = container.querySelector(
+      '.chat-markdown-codeblock[data-language="tsx"]',
+    );
+    expect(block).not.toBeNull();
+    expect(block?.textContent).toContain("src/components/agentic/work-log.tsx");
+  });
+
+  it("ignores inline code <details> mentions before a real disclosure block", () => {
+    const { container } = render(
+      <MarkdownText
+        text={[
+          "Inline mention of `<details>` stays intact.",
+          "",
+          "```rust",
+          "fn keep_me() {}",
+          "```",
+          "",
+          "<details>",
+          "<summary>Real disclosure</summary>",
+          "Disclosure body.",
+          "</details>",
+        ].join("\n")}
+      />,
+    );
+
+    expect(
+      container.querySelector('.chat-markdown-codeblock[data-language="rust"]'),
+    ).not.toBeNull();
+    expect(screen.getByText("fn keep_me() {}")).toBeInTheDocument();
+    expect(screen.getByText("Real disclosure")).toBeInTheDocument();
   });
 });

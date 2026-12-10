@@ -29,7 +29,7 @@ type WorkerScope = {
 
 const scope = self as unknown as WorkerScope;
 
-const THEME = "github-light";
+const THEME = "github-dark-default";
 
 /**
  * Grammars that ship as their own chunk, keyed by the language id a caller
@@ -43,12 +43,24 @@ const LANGUAGE_LOADERS = {
   jsx: () => import("shiki/langs/jsx.mjs"),
   json: () => import("shiki/langs/json.mjs"),
   css: () => import("shiki/langs/css.mjs"),
+  scss: () => import("shiki/langs/scss.mjs"),
   html: () => import("shiki/langs/html.mjs"),
+  xml: () => import("shiki/langs/xml.mjs"),
+  vue: () => import("shiki/langs/vue.mjs"),
   markdown: () => import("shiki/langs/markdown.mjs"),
   rust: () => import("shiki/langs/rust.mjs"),
   python: () => import("shiki/langs/python.mjs"),
   go: () => import("shiki/langs/go.mjs"),
+  java: () => import("shiki/langs/java.mjs"),
+  kotlin: () => import("shiki/langs/kotlin.mjs"),
+  swift: () => import("shiki/langs/swift.mjs"),
+  c: () => import("shiki/langs/c.mjs"),
+  cpp: () => import("shiki/langs/cpp.mjs"),
+  sql: () => import("shiki/langs/sql.mjs"),
+  graphql: () => import("shiki/langs/graphql.mjs"),
   shellscript: () => import("shiki/langs/shellscript.mjs"),
+  docker: () => import("shiki/langs/docker.mjs"),
+  diff: () => import("shiki/langs/diff.mjs"),
   yaml: () => import("shiki/langs/yaml.mjs"),
   toml: () => import("shiki/langs/toml.mjs"),
 } satisfies Record<string, () => Promise<{ default: LanguageRegistration[] }>>;
@@ -63,7 +75,7 @@ function getCore(): Promise<HighlighterCore> {
   if (!corePromise) {
     corePromise = createHighlighterCore({
       engine: createJavaScriptRegexEngine(),
-      themes: [() => import("shiki/themes/github-light.mjs")],
+      themes: [() => import("shiki/themes/github-dark-default.mjs")],
     });
   }
   return corePromise;

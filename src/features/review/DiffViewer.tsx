@@ -229,18 +229,21 @@ function HighlightedLine({
   return (
     <span>
       {lineTokens
-        ? lineTokens.map((token, index) => (
-            <span
-              key={`${index}-${token.content}`}
-              style={{
-                color: token.color,
-                fontStyle:
-                  token.fontStyle && token.fontStyle > 0 ? "italic" : undefined,
-              }}
-            >
-              {token.content}
-            </span>
-          ))
+        ? lineTokens.map((token, index) => {
+            const styleBits = token.fontStyle ?? 0;
+            return (
+              <span
+                key={`${index}-${token.content}`}
+                style={{
+                  color: token.color,
+                  fontStyle: (styleBits & 1) !== 0 ? "italic" : undefined,
+                  fontWeight: (styleBits & 2) !== 0 ? 600 : undefined,
+                }}
+              >
+                {token.content}
+              </span>
+            );
+          })
         : line.text}
     </span>
   );

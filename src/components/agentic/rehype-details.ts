@@ -13,9 +13,50 @@ export type DetailsSegment =
 
 type Fence = { char: string; length: number } | null;
 
-const DETAILS_OPEN = /<details(?:\s+open)?\s*>/i;
+const DETAILS_OPEN = /<details(?:\s+open)?\s*>/gi;
 const DETAILS_CLOSE = /<\/details\s*>/i;
 const SUMMARY = /<summary\s*>([\s\S]*?)<\/summary\s*>/i;
+
+/**
+ * Finds the first `<details>` opener on `line` that does not sit inside an
+ * inline backtick code span (for example, `` `<details>` `` in prose or tables).
+ */
+function findDetailsOpener(line: string): RegExpExecArray | null {
+  const codeSpans: Array<[number, number]> = [];
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < line.length && line[tickEnd] === "`") {
+        tickEnd += 1;
+      }
+      const ticks = line.slice(i, tickEnd);
+      const closeIndex = line.indexOf(ticks, tickEnd);
+      if (closeIndex !== -1) {
+        codeSpans.push([i, closeIndex + ticks.length]);
+        i = closeIndex + ticks.length;
+        continue;
+      }
+      i = tickEnd;
+      continue;
+    }
+    i += 1;
+  }
+
+  DETAILS_OPEN.lastIndex = 0;
+  let match = DETAILS_OPEN.exec(line);
+  while (match) {
+    const start = match.index;
+    const insideCode = codeSpans.some(
+      ([spanStart, spanEnd]) => start >= spanStart && start < spanEnd,
+    );
+    if (!insideCode) {
+      return match;
+    }
+    match = DETAILS_OPEN.exec(line);
+  }
+  return null;
+}
 
 /**
  * Advances the fenced-code state for one line. `delimiter` reports whether the
@@ -157,7 +198,7 @@ export function splitDetailsSegments(text: string): DetailsSegment[] {
       index += 1;
       continue;
     }
-    const opener = DETAILS_OPEN.exec(line);
+    const opener = findDetailsOpener(line);
     const parsed = opener ? parseDetails(lines, index, opener) : null;
     if (opener && parsed) {
       const prefix = line.slice(0, opener.index);

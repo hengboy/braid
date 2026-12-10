@@ -1,4 +1,12 @@
-import { isValidElement, type ReactNode, useState } from "react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Info,
+  Lightbulb,
+  Link2,
+  OctagonAlert,
+} from "lucide-react";
+import { Children, isValidElement, type ReactNode, useState } from "react";
 import type { Components } from "react-markdown";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -156,82 +164,189 @@ function SafeDetails({ segment }: { segment: DetailsBlock }) {
   return (
     <details
       open={segment.open}
-      className="my-2 rounded-md border border-border bg-surface-muted px-2 py-1"
+      className="my-2.5 rounded-lg border border-border/60 bg-surface/65 px-3 py-2"
     >
-      <summary className="cursor-pointer text-xs text-muted-foreground">
-        <MarkdownText text={segment.summary} className="inline text-xs" />
+      <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+        <MarkdownText text={segment.summary} inline className="text-xs" />
       </summary>
-      <div className="mt-1">
+      <div className="mt-2 border-t border-border/45 pt-2">
         <MarkdownText text={segment.body} className="text-xs" />
       </div>
     </details>
   );
 }
 
+type GitHubAlertKind = "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION";
+
+const GITHUB_ALERT_META: Record<
+  GitHubAlertKind,
+  {
+    label: string;
+    borderClass: string;
+    titleClass: string;
+    bgClass: string;
+    Icon: typeof Info;
+  }
+> = {
+  NOTE: {
+    label: "Note",
+    borderClass: "border-l-accent",
+    titleClass: "text-accent",
+    bgClass: "bg-accent/[0.06]",
+    Icon: Info,
+  },
+  TIP: {
+    label: "Tip",
+    borderClass: "border-l-success",
+    titleClass: "text-success",
+    bgClass: "bg-success/[0.06]",
+    Icon: Lightbulb,
+  },
+  IMPORTANT: {
+    label: "Important",
+    borderClass: "border-l-accent",
+    titleClass: "text-accent",
+    bgClass: "bg-accent/[0.08]",
+    Icon: AlertCircle,
+  },
+  WARNING: {
+    label: "Warning",
+    borderClass: "border-l-warning",
+    titleClass: "text-warning",
+    bgClass: "bg-warning/[0.06]",
+    Icon: AlertTriangle,
+  },
+  CAUTION: {
+    label: "Caution",
+    borderClass: "border-l-danger",
+    titleClass: "text-danger",
+    bgClass: "bg-danger/[0.06]",
+    Icon: OctagonAlert,
+  },
+};
+
+const ALERT_MARKER_PATTERN =
+  /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(?:\n|$)/i;
+
+/**
+ * Extracts a GitHub-style alert marker (`[!NOTE]`, `[!TIP]`, etc.) from the
+ * leading paragraph of a blockquote without dropping the rest of its content.
+ */
+function parseGitHubAlert(children: ReactNode): {
+  kind: GitHubAlertKind;
+  body: ReactNode;
+} | null {
+  const items = Children.toArray(children);
+  const firstElementIndex = items.findIndex((item) => isValidElement(item));
+  if (firstElementIndex < 0) {
+    return null;
+  }
+  const firstElement = items[firstElementIndex];
+  if (!isValidElement<{ children?: ReactNode }>(firstElement)) {
+    return null;
+  }
+  const firstChildren = Children.toArray(firstElement.props.children);
+  const lead = firstChildren[0];
+  if (typeof lead !== "string") {
+    return null;
+  }
+  const match = ALERT_MARKER_PATTERN.exec(lead);
+  if (!match) {
+    return null;
+  }
+  const kind = match[1].toUpperCase() as GitHubAlertKind;
+  const remainder = lead.slice(match[0].length);
+  const nextFirstChildren = [
+    ...(remainder ? [remainder] : []),
+    ...firstChildren.slice(1),
+  ];
+  const nextItems = [...items];
+  if (nextFirstChildren.length > 0) {
+    nextItems[firstElementIndex] = (
+      <p
+        key="alert-lead"
+        className="my-1.5 leading-relaxed first:mt-0 last:mb-0"
+      >
+        {nextFirstChildren}
+      </p>
+    );
+  } else {
+    nextItems.splice(firstElementIndex, 1);
+  }
+  return { kind, body: nextItems };
+}
+
+function MarkdownBlockquote({ children }: { children?: ReactNode }) {
+  const alert = parseGitHubAlert(children);
+  if (alert) {
+    const meta = GITHUB_ALERT_META[alert.kind];
+    const Icon = meta.Icon;
+    return (
+      <blockquote
+        data-alert-kind={alert.kind.toLowerCase()}
+        className={cn(
+          "my-2.5 rounded-r-md border-l-2 px-3 py-2",
+          meta.borderClass,
+          meta.bgClass,
+        )}
+      >
+        <div
+          className={cn(
+            "mb-1 flex items-center gap-1.5 text-xs font-semibold",
+            meta.titleClass,
+          )}
+        >
+          <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>{meta.label}</span>
+        </div>
+        <div className="text-foreground/85">{alert.body}</div>
+      </blockquote>
+    );
+  }
+  return <blockquote>{children}</blockquote>;
+}
+
 const components: Components = {
-  h1: ({ children }) => (
-    <h1 className="mt-3 mb-1 font-semibold text-base text-foreground first:mt-0">
-      {children}
-    </h1>
-  ),
-  h2: ({ children }) => (
-    <h2 className="mt-3 mb-1 font-semibold text-sm text-foreground first:mt-0">
-      {children}
-    </h2>
-  ),
-  h3: ({ children }) => (
-    <h3 className="mt-2 mb-1 font-semibold text-sm text-foreground first:mt-0">
-      {children}
-    </h3>
-  ),
-  h4: ({ children }) => (
-    <h4 className="mt-2 mb-1 font-semibold text-sm text-foreground first:mt-0">
-      {children}
-    </h4>
-  ),
-  h5: ({ children }) => (
-    <h5 className="mt-2 mb-1 font-semibold text-sm text-foreground first:mt-0">
-      {children}
-    </h5>
-  ),
-  h6: ({ children }) => (
-    <h6 className="mt-2 mb-1 font-semibold text-sm text-foreground first:mt-0">
-      {children}
-    </h6>
-  ),
-  p: ({ children }) => (
-    <p className="my-1.5 leading-relaxed first:mt-0 last:mb-0">{children}</p>
-  ),
+  h1: ({ children }) => <h1>{children}</h1>,
+  h2: ({ children }) => <h2>{children}</h2>,
+  h3: ({ children }) => <h3>{children}</h3>,
+  h4: ({ children }) => <h4>{children}</h4>,
+  h5: ({ children }) => <h5>{children}</h5>,
+  h6: ({ children }) => <h6>{children}</h6>,
+  p: ({ children }) => <p>{children}</p>,
   strong: ({ children }) => (
-    <strong className="font-semibold">{children}</strong>
+    <strong className="font-bold text-foreground">{children}</strong>
   ),
   em: ({ children }) => <em className="italic">{children}</em>,
-  ul: ({ children }) => (
-    <ul className="my-1.5 list-disc space-y-0.5 pl-5">{children}</ul>
-  ),
-  ol: ({ children }) => (
-    <ol className="my-1.5 list-decimal space-y-0.5 pl-5">{children}</ol>
-  ),
-  li: ({ children }) => (
-    <li className="marker:text-muted-foreground">{children}</li>
-  ),
+  ul: ({ children }) => <ul>{children}</ul>,
+  ol: ({ children }) => <ol>{children}</ol>,
+  li: ({ children }) => <li>{children}</li>,
   blockquote: ({ children }) => (
-    <blockquote className="my-2 border-l-2 border-border-strong pl-3 text-muted-foreground">
-      {children}
-    </blockquote>
+    <MarkdownBlockquote>{children}</MarkdownBlockquote>
   ),
-  hr: () => <hr className="my-3 border-border" />,
-  pre: ({ children }) => {
+  hr: () => <hr />,
+  pre: ({ node, children }) => {
     const child = Array.isArray(children) ? children[0] : children;
     const props = isValidElement(child)
-      ? (child.props as { className?: string; children?: ReactNode })
+      ? (child.props as {
+          className?: string;
+          children?: ReactNode;
+        })
       : null;
+    const codeNode = node?.children?.[0] as
+      | { data?: { meta?: unknown } }
+      | undefined;
     const language =
-      /language-([\w-]+)/.exec(props?.className ?? "")?.[1] ?? "";
+      /language-([^\s]+)/.exec(props?.className ?? "")?.[1] ?? "";
+    const meta =
+      typeof codeNode?.data?.meta === "string" ? codeNode.data.meta : "";
+    const titleMatch = /(?:^|\s)title=(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(meta);
+    const title = titleMatch?.[1] ?? titleMatch?.[2] ?? titleMatch?.[3];
     return (
       <CodeBlock
         code={textOf(props?.children ?? children)}
         language={language}
+        title={title}
       />
     );
   },
@@ -241,10 +356,8 @@ const components: Components = {
     return (
       <code
         className={cn(
-          "font-mono text-xs",
-          isBlock
-            ? "block whitespace-pre text-foreground"
-            : "rounded bg-surface-raised px-1 py-0.5 text-foreground",
+          "font-mono",
+          isBlock && "block text-xs whitespace-pre text-foreground",
         )}
       >
         {children}
@@ -252,39 +365,44 @@ const components: Components = {
     );
   },
   table: ({ children }) => (
-    <div className="my-2 overflow-x-auto">
-      <table className="w-full border-collapse text-left text-xs">
-        {children}
-      </table>
+    <div className="chat-markdown-table-container overflow-x-auto">
+      <table>{children}</table>
     </div>
   ),
-  thead: ({ children }) => (
-    <thead className="border-b border-border-strong text-foreground">
-      {children}
-    </thead>
-  ),
+  thead: ({ children }) => <thead>{children}</thead>,
   tbody: ({ children }) => <tbody>{children}</tbody>,
-  tr: ({ children }) => (
-    <tr className="border-b border-border/60 last:border-b-0">{children}</tr>
-  ),
-  th: ({ children }) => <th className="px-2 py-1 font-semibold">{children}</th>,
-  td: ({ children }) => <td className="px-2 py-1 align-top">{children}</td>,
+  tr: ({ children }) => <tr>{children}</tr>,
+  th: ({ children }) => <th>{children}</th>,
+  td: ({ children }) => <td>{children}</td>,
   a: ({ href, children }) => {
     const target = safeHref(href);
     if (target === null) {
       return <span>{children}</span>;
     }
+    if (/^braid-ctx:/i.test(target)) {
+      return (
+        <a
+          className="inline-flex items-center gap-1 rounded-md border border-accent/25 bg-accent/10 px-1.5 py-0.5 align-baseline font-mono text-[0.82em] font-medium text-accent no-underline transition-colors hover:border-accent/45 hover:bg-accent/15 hover:no-underline"
+          href={target}
+          rel="noopener noreferrer"
+        >
+          <Link2 className="size-3 shrink-0 opacity-80" aria-hidden="true" />
+          <span>{children}</span>
+        </a>
+      );
+    }
     return (
-      <a
-        className="text-accent underline underline-offset-2"
-        href={target}
-        rel="noopener noreferrer"
-      >
+      <a href={target} rel="noopener noreferrer">
         {children}
       </a>
     );
   },
   img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
+};
+
+const inlineComponents: Components = {
+  ...components,
+  p: ({ children }) => <span className="inline">{children}</span>,
 };
 
 const URL_TRANSFORM = (url: string) => safeHref(url) ?? "";
@@ -304,14 +422,21 @@ const URL_TRANSFORM = (url: string) => safeHref(url) ?? "";
 export function MarkdownText({
   text,
   className,
+  inline = false,
 }: {
   text: string;
   className?: string;
+  inline?: boolean;
 }) {
   const segments = splitDetailsSegments(text);
+  const Root = inline ? "span" : "div";
   return (
-    <div
-      className={cn("min-w-0 break-words text-sm text-foreground", className)}
+    <Root
+      className={cn(
+        "chat-markdown min-w-0 break-words",
+        inline ? "inline" : "block",
+        className,
+      )}
     >
       {segments.map((segment, index) =>
         segment.kind === "details" ? (
@@ -320,13 +445,13 @@ export function MarkdownText({
           <Markdown
             key={index}
             remarkPlugins={[remarkGfm]}
-            components={components}
+            components={inline ? inlineComponents : components}
             urlTransform={URL_TRANSFORM}
           >
             {escapeLineLeadingHtml(segment.text)}
           </Markdown>
         ),
       )}
-    </div>
+    </Root>
   );
 }

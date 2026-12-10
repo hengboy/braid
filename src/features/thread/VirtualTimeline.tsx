@@ -11,7 +11,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { GitFork, Minimize2 } from "lucide-react";
+import { ChevronRight, GitFork, Lightbulb, Minimize2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   ApprovalCard,
@@ -634,49 +634,46 @@ function ForkDivider({
   );
 }
 
-/** Newest reasoning lines the live thinking preview keeps before expansion. */
-const THINKING_PREVIEW_LINES = 4;
-
 /**
- * Streaming reasoning of the active turn. The preview shows at most the four
- * newest non-empty lines beside a live marker; activating the row replaces the
- * preview with the full reasoning through the Markdown renderer, so no line is
- * ever shown twice.
+ * Streaming reasoning of the active turn. Collapsed by default into a single
+ * subtle t3code-style "Thinking" row with a shimmer sweep; clicking expands
+ * the full live reasoning rendered as Markdown without duplicating content.
  */
 function LiveThinking({ reasoning }: { reasoning: string }) {
   const [expanded, setExpanded] = useState(false);
-  const lines = reasoning
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim().length > 0);
-  const preview = lines.slice(-THINKING_PREVIEW_LINES);
   return (
-    <div className="rounded-md border border-border bg-surface-muted px-2 py-1 text-xs">
-      <div className="flex items-center gap-2">
-        <Badge tone="info">Live</Badge>
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((current) => !current)}
-        >
-          {expanded ? "Hide full reasoning" : "Show full reasoning"}
-        </Button>
-      </div>
-      {expanded ? (
-        <MarkdownText
-          text={reasoning}
-          className="mt-1 text-xs text-muted-foreground"
+    <div data-live-thinking className="flex flex-col gap-1 px-1">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-label={expanded ? "Hide full reasoning" : "Show full reasoning"}
+        onClick={() => setExpanded((current) => !current)}
+        className="group/thinking flex min-h-7 w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-sm leading-relaxed text-muted-foreground transition-colors hover:bg-surface-muted/45 hover:text-foreground"
+      >
+        <span className="flex w-6 shrink-0 items-center justify-center">
+          <Lightbulb
+            aria-hidden="true"
+            className="size-3.5 text-muted-foreground/80"
+          />
+        </span>
+        <span className="braid-thinking-shimmer font-normal">Thinking</span>
+        <span className="sr-only">Live</span>
+        <ChevronRight
+          aria-hidden="true"
+          className={cn(
+            "ml-auto size-3.5 shrink-0 text-muted-foreground/60 transition-transform",
+            expanded && "rotate-90 text-muted-foreground",
+          )}
         />
-      ) : (
-        <ul className="mt-1 flex flex-col gap-0.5 text-muted-foreground">
-          {preview.map((line, index) => (
-            <li key={`${index}-${line}`} className="truncate">
-              {line}
-            </li>
-          ))}
-        </ul>
-      )}
+      </button>
+      {expanded ? (
+        <div className="ms-7 max-h-80 overflow-auto border-l border-border/50 py-1 pl-3 select-text">
+          <MarkdownText
+            text={reasoning}
+            className="text-xs leading-relaxed text-muted-foreground"
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -992,7 +989,7 @@ export function VirtualTimeline({
         </Button>
       ) : null;
     return (
-      <div data-turn-id={turn.turn_id} className="flex flex-col gap-2.5 py-2.5">
+      <div data-turn-id={turn.turn_id} className="flex flex-col gap-3 py-3">
         <MessageBubble
           author="user"
           text={turn.user_message.text}
@@ -1007,6 +1004,7 @@ export function VirtualTimeline({
             tools={turn.tool_calls}
             startedAt={turn.started_at}
             finishedAt={turn.finished_at}
+            status={turn.status}
             blobSha256={turn.assistant_blob_sha256}
             getBlob={onGetBlob ?? unavailableBlob}
             onOpenDiff={onOpenDiff}
@@ -1109,10 +1107,7 @@ export function VirtualTimeline({
         return null;
       }
       return (
-        <div className="flex flex-col gap-2 py-1">
-          {hot.text ? (
-            <MessageBubble author="assistant" text={hot.text} />
-          ) : null}
+        <div className="flex flex-col gap-2 py-2">
           {hot.reasoning ? <LiveThinking reasoning={hot.reasoning} /> : null}
           {hot.active_tools.length > 0 && onGetBlob ? (
             <WorkLog
@@ -1120,7 +1115,11 @@ export function VirtualTimeline({
               getBlob={onGetBlob}
               onOpenDiff={onOpenDiff}
               defaultExpanded
+              live
             />
+          ) : null}
+          {hot.text ? (
+            <MessageBubble author="assistant" text={hot.text} />
           ) : null}
           {hot.overflow_blob_sha256 && onGetBlob ? (
             <BlobOutput

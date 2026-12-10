@@ -1,22 +1,43 @@
 import type { ToolCallCategory, ToolCallProgress } from "@braid/protocol-ts";
-import { ChevronDown } from "lucide-react";
+import {
+  AlertCircle,
+  Bot,
+  ChevronRight,
+  Eye,
+  FilePenLine,
+  Globe,
+  Lightbulb,
+  ListTodo,
+  Loader2,
+  Search,
+  Sparkles,
+  Terminal,
+  Wrench,
+  X,
+} from "lucide-react";
 import { useState } from "react";
 import { cn } from "../../lib/utils";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
-import { TOOL_CATEGORY_LABEL, ToolCallInspector } from "./tool-call-inspector";
+import { MarkdownText } from "./markdown-text";
+import { ToolCallInspector } from "./tool-call-inspector";
 
 export type WorkLogProps = {
   tools: ToolCallProgress[];
-  getBlob: (sha256: string) => Promise<Blob>;
+  /** Optional persisted reasoning summary folded inside the same turn work block. */
+  reasoning?: string | null;
+  getBlob?: (sha256: string) => Promise<Blob>;
   /** Opens the review drawer focused on one changed path. */
   onOpenDiff?: (path: string) => void;
   /** Turn timestamps used when no tool reported its own. */
   startedAt?: number | null;
   finishedAt?: number | null;
+  /** Turn status used to choose the fold label ("Worked for" vs "Stopped after"). */
+  status?: string;
   /** Starts expanded; the live work log uses this, persisted turns do not. */
   defaultExpanded?: boolean;
+  /** Live active stream mode: keeps the running tool rows lightweight. */
+  live?: boolean;
 };
 
 /** Entries painted on the first page of an expanded work log. */
@@ -25,26 +46,26 @@ const PAGE_SIZE = 20;
 const MAX_WINDOW = 30;
 
 type CountKey =
-  | "file_read"
-  | "file_change"
   | "command"
+  | "file_change"
+  | "file_read"
+  | "file_search"
   | "web_search"
   | "web_fetch"
-  | "file_search"
-  | "todo_list"
   | "subagent"
+  | "todo_list"
   | "skill"
   | "dynamic";
 
 const COUNT_LABEL: Record<CountKey, [string, string]> = {
-  file_read: ["read", "reads"],
-  file_change: ["edit", "edits"],
   command: ["command", "commands"],
+  file_change: ["edit", "edits"],
+  file_read: ["read", "reads"],
+  file_search: ["search", "searches"],
   web_search: ["web search", "web searches"],
   web_fetch: ["fetch", "fetches"],
-  file_search: ["search", "searches"],
-  todo_list: ["todo", "todos"],
   subagent: ["subagent", "subagents"],
+  todo_list: ["todo", "todos"],
   skill: ["skill", "skills"],
   dynamic: ["dynamic tool", "dynamic tools"],
 };
@@ -78,21 +99,47 @@ function plural(count: number, [one, many]: [string, string]): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-/** Formats an elapsed millisecond span without ever emitting `NaN`. */
-function formatDuration(start: number, end: number): string {
+/** Formats an elapsed millisecond span cleanly (ms / 1.2s / 12s / 2m 15s / 1h 2m). */
+export function formatWorkDuration(start: number, end: number): string {
   const span = Math.max(0, end - start);
   if (span < 1000) {
     return `${Math.round(span)}ms`;
   }
-  if (span < 60_000) {
-    return `${(span / 1000).toFixed(1)}s`;
+  if (span < 10_000) {
+    const tenths = Math.round(span / 100) / 10;
+    if (tenths < 10) {
+      return `${tenths.toFixed(1)}s`;
+    }
+    return "10s";
   }
-  const minutes = Math.floor(span / 60_000);
-  const seconds = Math.round((span % 60_000) / 1000);
-  return `${minutes}m ${seconds}s`;
+  const totalSeconds = Math.round(span / 1000);
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (totalMinutes < 60) {
+    return seconds > 0 ? `${totalMinutes}m ${seconds}s` : `${totalMinutes}m`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (minutes > 0 && seconds > 0) {
+    return `${hours}h ${minutes}m ${seconds}s`;
+  }
+  if (minutes > 0) {
+    return `${hours}h ${minutes}m`;
+  }
+  return seconds > 0 ? `${hours}h ${seconds}s` : `${hours}h`;
 }
 
-function elapsedLabel(tools: ToolCallProgress[]): string {
+function elapsedDuration(
+  tools: ToolCallProgress[],
+  startedAt?: number | null,
+  finishedAt?: number | null,
+): string | null {
+  if (startedAt != null && finishedAt != null) {
+    return formatWorkDuration(startedAt, finishedAt);
+  }
   const starts = tools
     .map((tool) => tool.started_at)
     .filter((value): value is number => typeof value === "number");
@@ -100,23 +147,23 @@ function elapsedLabel(tools: ToolCallProgress[]): string {
     .map((tool) => tool.finished_at)
     .filter((value): value is number => typeof value === "number");
   if (starts.length === 0 && finishes.length === 0) {
-    return "no duration";
+    return null;
   }
   const start = starts.length > 0 ? Math.min(...starts) : Math.min(...finishes);
   const end = finishes.length > 0 ? Math.max(...finishes) : Math.max(...starts);
-  return formatDuration(start, end);
+  return formatWorkDuration(start, end);
 }
 
-function summaryParts(tools: ToolCallProgress[]): string[] {
+function collectCounts(tools: ToolCallProgress[]): Record<CountKey, number> {
   const counts: Record<CountKey, number> = {
-    file_read: 0,
-    file_change: 0,
     command: 0,
+    file_change: 0,
+    file_read: 0,
+    file_search: 0,
     web_search: 0,
     web_fetch: 0,
-    file_search: 0,
-    todo_list: 0,
     subagent: 0,
+    todo_list: 0,
     skill: 0,
     dynamic: 0,
   };
@@ -126,9 +173,69 @@ function summaryParts(tools: ToolCallProgress[]): string[] {
       counts[key] += 1;
     }
   }
+  return counts;
+}
+
+function summaryParts(counts: Record<CountKey, number>): string[] {
   return (Object.keys(counts) as CountKey[])
     .filter((key) => counts[key] > 0)
     .map((key) => plural(counts[key], COUNT_LABEL[key]));
+}
+
+function naturalClause(key: CountKey, count: number): string {
+  switch (key) {
+    case "command":
+      return count === 1 ? "ran 1 command" : `ran ${count} commands`;
+    case "file_change":
+      return count === 1 ? "changed 1 file" : `changed ${count} files`;
+    case "file_read":
+      return count === 1 ? "read 1 file" : `read ${count} files`;
+    case "file_search":
+      return count === 1 ? "searched code" : `searched code ${count} times`;
+    case "web_search":
+      return count === 1
+        ? "searched the web"
+        : `searched the web ${count} times`;
+    case "web_fetch":
+      return count === 1 ? "fetched 1 page" : `fetched ${count} pages`;
+    case "subagent":
+      return count === 1 ? "ran 1 subagent" : `ran ${count} subagents`;
+    case "todo_list":
+      return "updated tasks";
+    case "skill":
+      return count === 1 ? "used 1 skill" : `used ${count} skills`;
+    case "dynamic":
+      return count === 1 ? "used 1 tool" : `used ${count} tools`;
+  }
+}
+
+function capitalize(text: string): string {
+  return text ? `${text[0].toUpperCase()}${text.slice(1)}` : text;
+}
+
+/** Builds a concise t3code-style natural summary of at most two action clauses. */
+function naturalSummary(
+  counts: Record<CountKey, number>,
+  hasReasoning: boolean,
+): string {
+  const active = (Object.keys(counts) as CountKey[]).filter(
+    (key) => counts[key] > 0,
+  );
+  if (active.length === 0) {
+    return hasReasoning ? "Thought" : "";
+  }
+  const clauses = active
+    .slice(0, 2)
+    .map((key) => naturalClause(key, counts[key]));
+  const extraCount = active
+    .slice(2)
+    .reduce((total, key) => total + counts[key], 0);
+  const sentence =
+    clauses.length === 2 ? `${clauses[0]} and ${clauses[1]}` : clauses[0];
+  if (extraCount > 0) {
+    return `${capitalize(sentence)} (+${extraCount})`;
+  }
+  return capitalize(sentence);
 }
 
 /** Chronological order by `started_at`, keeping input order for equal times. */
@@ -150,56 +257,189 @@ function entryTitle(tool: ToolCallProgress): string {
   return tool.title?.trim() || tool.name?.trim() || "Tool call";
 }
 
+function flattenThoughtPreview(reasoning: string): string {
+  const flat = reasoning
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[#>*_`~[\]]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!flat) {
+    return "Thought";
+  }
+  return flat.length > 120 ? `${flat.slice(0, 120)}…` : flat;
+}
+
+function ToolCategoryIcon({
+  category,
+  status,
+}: {
+  category: ToolCallCategory;
+  status: ToolCallProgress["status"];
+}) {
+  if (status === "running") {
+    return (
+      <Loader2
+        aria-hidden="true"
+        className="size-3.5 shrink-0 animate-spin text-accent"
+      />
+    );
+  }
+  const iconClass = cn(
+    "size-3.5 shrink-0",
+    status === "failed" ? "text-danger/85" : "text-muted-foreground/75",
+  );
+  if (status === "failed" && category === "unknown") {
+    return <AlertCircle aria-hidden="true" className={iconClass} />;
+  }
+  switch (category) {
+    case "command":
+      return <Terminal aria-hidden="true" className={iconClass} />;
+    case "file_read":
+      return <Eye aria-hidden="true" className={iconClass} />;
+    case "file_change":
+      return <FilePenLine aria-hidden="true" className={iconClass} />;
+    case "file_search":
+      return <Search aria-hidden="true" className={iconClass} />;
+    case "web_search":
+    case "web_fetch":
+      return <Globe aria-hidden="true" className={iconClass} />;
+    case "todo_list":
+      return <ListTodo aria-hidden="true" className={iconClass} />;
+    case "subagent":
+      return <Bot aria-hidden="true" className={iconClass} />;
+    case "skill":
+      return <Sparkles aria-hidden="true" className={iconClass} />;
+    default:
+      return <Wrench aria-hidden="true" className={iconClass} />;
+  }
+}
+
+function fileDiffTotals(
+  tool: ToolCallProgress,
+): { additions: number; deletions: number } | null {
+  const files = tool.metadata?.files;
+  if (!files || files.length === 0) {
+    return null;
+  }
+  let additions = 0;
+  let deletions = 0;
+  for (const file of files) {
+    additions += file.additions ?? 0;
+    deletions += file.deletions ?? 0;
+  }
+  return { additions, deletions };
+}
+
+function ThoughtEntryRow({ reasoning }: { reasoning: string }) {
+  const [open, setOpen] = useState(false);
+  const preview = flattenThoughtPreview(reasoning);
+  return (
+    <details
+      data-work-reasoning
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      className="group/thought rounded-md text-xs text-muted-foreground"
+    >
+      <summary className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-md px-1 py-0.5 select-none transition-colors hover:bg-surface-muted/45 hover:text-foreground [&::-webkit-details-marker]:hidden">
+        <span className="flex w-6 shrink-0 items-center justify-center">
+          <Lightbulb
+            aria-hidden="true"
+            className="size-3.5 text-muted-foreground/75"
+          />
+        </span>
+        <span className="shrink-0 font-medium text-muted-foreground">
+          Reasoning
+        </span>
+        {!open && preview !== "Thought" ? (
+          <span className="min-w-0 flex-1 truncate text-muted-foreground/75">
+            · {preview}
+          </span>
+        ) : (
+          <span className="min-w-0 flex-1" />
+        )}
+        <ChevronRight
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground/65 transition-transform group-open/thought:rotate-90"
+        />
+      </summary>
+      <div className="ms-7 mt-1 max-h-96 overflow-auto border-l border-border/50 py-1 pl-3 select-text">
+        <MarkdownText
+          text={reasoning}
+          className="text-xs leading-relaxed text-muted-foreground"
+        />
+      </div>
+    </details>
+  );
+}
+
 function EntryRow({
   tool,
   getBlob,
   onOpenDiff,
 }: {
   tool: ToolCallProgress;
-  getBlob: (sha256: string) => Promise<Blob>;
+  getBlob?: (sha256: string) => Promise<Blob>;
   onOpenDiff?: (path: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const category = tool.category ?? "unknown";
-  // A row written before the classified vocabulary has no typed evidence, so
-  // its preview and spilled output stay visible without a second expansion.
-  const legacy = !tool.category || tool.category === "unknown";
+  // A row written before the classified vocabulary has neither category nor
+  // structured input/metadata, so its preview stays visible without a second click.
+  const legacy = !tool.category && !tool.input && !tool.metadata;
+  const failed = tool.status === "failed";
+  const diffTotals = category === "file_change" ? fileDiffTotals(tool) : null;
+
   return (
-    <li
-      data-tool-call-id={tool.tool_call_id}
-      className="rounded-md border border-border/60 bg-surface/40"
-    >
+    <li data-tool-call-id={tool.tool_call_id} className="min-w-0">
       <button
         type="button"
         aria-expanded={open}
-        className="flex w-full items-center gap-2 px-2 py-1 text-left"
+        className="group/work-entry flex min-h-7 w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-surface-muted/45"
         onClick={() => setOpen((current) => !current)}
       >
-        <ChevronDown
-          aria-hidden="true"
+        <span className="flex w-6 shrink-0 items-center justify-center">
+          <ToolCategoryIcon category={category} status={tool.status} />
+        </span>
+        <span
           className={cn(
-            "size-3.5 shrink-0 text-muted-foreground transition-transform",
-            open ? "rotate-0" : "-rotate-90",
+            "min-w-0 flex-1 truncate text-[13px] leading-relaxed",
+            failed
+              ? "font-medium text-danger"
+              : "text-muted-foreground group-hover/work-entry:text-foreground",
           )}
-        />
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+        >
           {entryTitle(tool)}
         </span>
-        <span className="shrink-0 text-[0.65rem] text-muted-foreground">
-          {TOOL_CATEGORY_LABEL[category]}
-        </span>
-        <Badge tone={tool.status === "failed" ? "danger" : "neutral"}>
-          {tool.status}
-        </Badge>
+        {diffTotals ? (
+          <span className="inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums">
+            <span className="text-success">+{diffTotals.additions}</span>
+            <span className="text-danger">-{diffTotals.deletions}</span>
+          </span>
+        ) : null}
+        {failed ? (
+          <span className="inline-flex shrink-0 items-center gap-0.5 text-2xs font-medium text-danger">
+            <X className="size-3" aria-hidden="true" />
+            <span>failed</span>
+          </span>
+        ) : tool.status === "cancelled" ? (
+          <span className="shrink-0 text-2xs text-warning">cancelled</span>
+        ) : null}
+        <ChevronRight
+          aria-hidden="true"
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground/60 transition-transform",
+            open && "rotate-90 text-muted-foreground",
+          )}
+        />
       </button>
       {legacy ? (
-        <div className="flex flex-col gap-1 border-t border-border/40 px-2 py-1">
+        <div className="ms-7 mt-1 flex flex-col gap-1 border-l border-border/50 py-1 pl-3">
           {tool.output_preview ? (
-            <pre className="max-h-40 overflow-auto break-all whitespace-pre-wrap font-mono text-xs text-muted-foreground">
+            <pre className="chat-code-scroll max-h-40 overflow-auto break-all whitespace-pre-wrap font-mono text-xs text-muted-foreground">
               {tool.output_preview}
             </pre>
           ) : null}
-          {tool.blob_sha256 ? (
+          {tool.blob_sha256 && getBlob ? (
             <BlobOutput
               sha256={tool.blob_sha256}
               label="Expand output"
@@ -209,7 +449,7 @@ function EntryRow({
         </div>
       ) : null}
       {open ? (
-        <div className="max-h-80 overflow-auto border-t border-border/40 px-2 py-2">
+        <div className="ms-7 mt-1 max-h-80 overflow-auto border-l border-border/50 py-1.5 pl-3">
           <ToolCallInspector
             tool={tool}
             getBlob={getBlob}
@@ -222,23 +462,30 @@ function EntryRow({
 }
 
 /**
- * Collapsed one-line summary of a turn's tool calls. Expanding it mounts the
- * entries in chronological order, each independently expandable, inside a
- * bounded window. Entry rows stay unmounted while the log is collapsed, so a
- * long turn never pays for a hidden list.
+ * Collapsed turn work fold ("Worked for xx") combining reasoning and tool
+ * calls above the assistant answer. Expanding mounts the entries in
+ * chronological order, each independently expandable, inside a bounded window.
+ * Entry rows stay unmounted while collapsed, so a long turn never pays for a
+ * hidden list.
  */
 export function WorkLog({
   tools,
+  reasoning,
   getBlob,
   onOpenDiff,
   startedAt,
   finishedAt,
+  status,
   defaultExpanded = false,
+  live = false,
 }: WorkLogProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [windowStart, setWindowStart] = useState<number | null>(null);
 
-  if (tools.length === 0) {
+  const trimmedReasoning = reasoning?.trim() || "";
+  const hasReasoning = trimmedReasoning.length > 0;
+
+  if (tools.length === 0 && !hasReasoning) {
     return null;
   }
 
@@ -249,55 +496,76 @@ export function WorkLog({
     windowStart === null ? initialStart : Math.min(windowStart, initialStart);
   const windowSize = Math.min(MAX_WINDOW, total);
   const entries = ordered.slice(start, start + windowSize);
-  const parts = summaryParts(tools).join(" · ");
-  const duration =
-    startedAt != null && finishedAt != null
-      ? formatDuration(startedAt, finishedAt)
-      : elapsedLabel(tools);
+  const counts = collectCounts(tools);
+  const parts = summaryParts(counts).join(" · ");
+  const summaryText = naturalSummary(counts, hasReasoning);
+  const duration = elapsedDuration(tools, startedAt, finishedAt);
+  const isStopped = status === "cancelled" || status === "interrupted";
+  const foldTitle = live
+    ? summaryText || "Working"
+    : isStopped
+      ? duration
+        ? `Stopped after ${duration}`
+        : "Stopped"
+      : duration
+        ? `Worked for ${duration}`
+        : "Worked";
+
+  const ariaLabel = `${foldTitle}. Work log: ${parts || (hasReasoning ? "reasoning" : "no tool calls")}. Elapsed ${duration ?? "no duration"}.`;
 
   return (
-    <div className="flex flex-col gap-1.5">
-      <button
-        type="button"
-        data-work-log-summary
-        aria-expanded={expanded}
-        aria-label={`Work log: ${parts || "no tool calls"}. Elapsed ${duration}.`}
-        className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border/60 bg-surface-muted px-2 py-1 text-left text-xs text-muted-foreground hover:text-foreground"
-        onClick={() => setExpanded((current) => !current)}
-      >
-        <ChevronDown
-          aria-hidden="true"
-          className={cn(
-            "size-3.5 shrink-0 transition-transform",
-            expanded ? "rotate-0" : "-rotate-90",
-          )}
-        />
-        <span className="font-medium text-foreground">Work log</span>{" "}
-        <span className="min-w-0">{parts || "No tool calls"}</span>{" "}
-        <span className="ml-auto shrink-0 font-mono">{duration}</span>
-      </button>
+    <div className="flex flex-col gap-1" data-work-fold>
+      <div className="border-b border-border/50 pb-1.5">
+        <button
+          type="button"
+          data-work-log-summary
+          aria-expanded={expanded}
+          aria-label={ariaLabel}
+          className="group/work-fold flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/70"
+          onClick={() => setExpanded((current) => !current)}
+        >
+          <span className="shrink-0 font-normal">{foldTitle}</span>
+          <ChevronRight
+            aria-hidden="true"
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground/75 transition-transform group-hover/work-fold:text-foreground",
+              expanded && "rotate-90",
+            )}
+          />
+          {summaryText && !live ? (
+            <span className="ml-auto min-w-0 truncate text-xs text-muted-foreground/70">
+              {summaryText}
+            </span>
+          ) : null}
+        </button>
+      </div>
       {expanded ? (
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-1 py-1">
+          {hasReasoning ? (
+            <ThoughtEntryRow reasoning={trimmedReasoning} />
+          ) : null}
           {start > 0 ? (
             <Button
               size="sm"
-              variant="outline"
-              className="self-start"
+              variant="ghost"
+              className="h-6 self-start px-2 text-xs text-muted-foreground hover:text-foreground"
               onClick={() => setWindowStart(Math.max(0, start - PAGE_SIZE))}
             >
               Show earlier entries
             </Button>
           ) : null}
-          <ul className="flex min-w-0 flex-col gap-1.5">
-            {entries.map((tool) => (
-              <EntryRow
-                key={tool.tool_call_id}
-                tool={tool}
-                getBlob={getBlob}
-                onOpenDiff={onOpenDiff}
-              />
-            ))}
-          </ul>
+          {entries.length > 0 ? (
+            <ul className="flex min-w-0 flex-col gap-0.5">
+              {entries.map((tool) => (
+                <EntryRow
+                  key={tool.tool_call_id}
+                  tool={tool}
+                  getBlob={getBlob}
+                  onOpenDiff={onOpenDiff}
+                />
+              ))}
+            </ul>
+          ) : null}
         </div>
       ) : null}
     </div>

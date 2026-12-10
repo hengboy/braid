@@ -1,4 +1,5 @@
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { Check, Copy, WrapText } from "lucide-react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   codeLanguageLabel,
   type HighlightToken,
@@ -12,28 +13,90 @@ export type CodeBlockProps = {
   code: string;
   /** Info string of the fence, empty when the author wrote none. */
   language?: string;
+  /** Optional filename or title shown in the code block header. */
+  title?: string;
   className?: string;
 };
 
 type CopyState = "idle" | "copied" | "failed";
 
+/** Shiki FontStyle bitmask flags (Italic=1, Bold=2, Underline=4). */
+const FONT_STYLE_ITALIC = 1;
+const FONT_STYLE_BOLD = 2;
+const FONT_STYLE_UNDERLINE = 4;
+
 /** Renders one highlighted source row, falling back to its plain text. */
-function HighlightedRow({ tokens }: { tokens: HighlightToken[] }) {
+export function HighlightedRow({ tokens }: { tokens: HighlightToken[] }) {
   return (
     <>
-      {tokens.map((token, index) => (
-        <span
-          key={`${index}-${token.content}`}
-          style={{
-            color: token.color,
-            fontStyle:
-              token.fontStyle && token.fontStyle > 0 ? "italic" : undefined,
-          }}
-        >
-          {token.content}
-        </span>
-      ))}
+      {tokens.map((token, index) => {
+        const styleBits = token.fontStyle ?? 0;
+        return (
+          <span
+            key={`${index}-${token.content}`}
+            style={{
+              color: token.color,
+              fontStyle:
+                (styleBits & FONT_STYLE_ITALIC) !== 0 ? "italic" : undefined,
+              fontWeight: (styleBits & FONT_STYLE_BOLD) !== 0 ? 600 : undefined,
+              textDecoration:
+                (styleBits & FONT_STYLE_UNDERLINE) !== 0
+                  ? "underline"
+                  : undefined,
+            }}
+          >
+            {token.content}
+          </span>
+        );
+      })}
     </>
+  );
+}
+
+/**
+ * Standalone progressive syntax-highlighted code surface without chrome,
+ * shared by inline tool inspectors (commands, diffs, JSON arguments).
+ */
+export function HighlightedCode({
+  code,
+  language,
+  className,
+}: {
+  code: string;
+  language: string;
+  className?: string;
+}) {
+  const [tokens, setTokens] = useState<HighlightToken[][] | null>(null);
+  const source = useMemo(() => code.replace(/\n$/, ""), [code]);
+
+  useEffect(() => {
+    setTokens(null);
+    if (!language.trim() || !source) {
+      return;
+    }
+    const request = requestHighlight(language, source.split("\n"));
+    let cancelled = false;
+    void request.result.then((lines) => {
+      if (!cancelled && lines) {
+        setTokens(lines);
+      }
+    });
+    return () => {
+      cancelled = true;
+      request.cancel();
+    };
+  }, [language, source]);
+
+  return (
+    <code className={cn("font-mono", className)}>
+      {tokens
+        ? tokens.map((line, index) => (
+            <span key={index} className="block">
+              {line.length > 0 ? <HighlightedRow tokens={line} /> : "\n"}
+            </span>
+          ))
+        : source}
+    </code>
   );
 }
 
@@ -42,12 +105,26 @@ function HighlightedRow({ tokens }: { tokens: HighlightToken[] }) {
  * toggle. Highlighting is progressive: the block stays plain monospace until
  * the shared worker answers, and the wrap toggle only changes this block.
  */
-export function CodeBlock({ code, language = "", className }: CodeBlockProps) {
+export function CodeBlock({
+  code,
+  language = "",
+  title,
+  className,
+}: CodeBlockProps) {
   const [wrap, setWrap] = useState(false);
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [tokens, setTokens] = useState<HighlightToken[][] | null>(null);
+  const resetTimerRef = useRef<number | null>(null);
   const source = useMemo(() => code.replace(/\n$/, ""), [code]);
-  const label = codeLanguageLabel(language);
+  const label = title?.trim() || codeLanguageLabel(language);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setTokens(null);
@@ -75,7 +152,15 @@ export function CodeBlock({ code, language = "", className }: CodeBlockProps) {
       return;
     }
     clipboard.writeText(source).then(
-      () => setCopyState("copied"),
+      () => {
+        setCopyState("copied");
+        if (resetTimerRef.current !== null) {
+          window.clearTimeout(resetTimerRef.current);
+        }
+        resetTimerRef.current = window.setTimeout(() => {
+          setCopyState("idle");
+        }, 1500);
+      },
       () => setCopyState("failed"),
     );
   };
@@ -95,57 +180,67 @@ export function CodeBlock({ code, language = "", className }: CodeBlockProps) {
 
   return (
     <div
+      data-language={language || undefined}
+      data-wrap={wrap ? "true" : "false"}
       className={cn(
-        "my-2 overflow-hidden rounded-md border border-border",
+        "chat-markdown-codeblock my-2.5 overflow-hidden rounded-lg border border-border/60 bg-surface/85",
         className,
       )}
     >
-      <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-muted px-2 py-1">
-        <span className="font-mono text-[0.65rem] tracking-wide text-muted-foreground uppercase">
+      <div className="flex items-center justify-between gap-2 border-b border-border/45 bg-surface-muted/45 px-3 py-1.5 select-none">
+        <span className="truncate font-mono text-2xs tracking-wide text-muted-foreground">
           {label}
         </span>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1" role="toolbar">
           {copyState === "failed" ? (
-            <span role="status" className="text-[0.65rem] text-danger">
+            <span role="status" className="text-2xs text-danger">
               Copy failed
             </span>
           ) : null}
           {copyState === "copied" ? (
-            <span
-              role="status"
-              className="text-[0.65rem] text-muted-foreground"
-            >
+            <span role="status" className="text-2xs text-success">
               Copied
             </span>
           ) : null}
           <Button
             size="sm"
             variant="ghost"
-            className="h-5 px-1.5 text-[0.65rem]"
-            onClick={copy}
+            className={cn(
+              "h-6 gap-1 px-1.5 text-2xs text-muted-foreground hover:text-foreground",
+              wrap && "bg-surface-raised/70 text-foreground",
+            )}
+            aria-pressed={wrap}
+            onClick={() => setWrap((current) => !current)}
           >
-            Copy
+            <WrapText className="size-3" aria-hidden="true" />
+            <span>Wrap</span>
           </Button>
           <Button
             size="sm"
             variant="ghost"
-            className="h-5 px-1.5 text-[0.65rem]"
-            aria-pressed={wrap}
-            onClick={() => setWrap((current) => !current)}
+            className="h-6 gap-1 px-1.5 text-2xs text-muted-foreground hover:text-foreground"
+            onClick={copy}
           >
-            Wrap
+            {copyState === "copied" ? (
+              <Check className="size-3 text-success" aria-hidden="true" />
+            ) : (
+              <Copy className="size-3" aria-hidden="true" />
+            )}
+            <span>Copy</span>
           </Button>
         </div>
       </div>
       <pre
         className={cn(
-          "bg-surface-muted px-3 py-2 font-mono text-xs text-foreground",
+          "chat-code-scroll bg-transparent px-3.5 py-3 font-mono text-[length:var(--font-size-code)] leading-[1.6] text-foreground/92",
           wrap
             ? "break-words whitespace-pre-wrap"
             : "overflow-x-auto whitespace-pre",
         )}
       >
-        <code className="font-mono text-xs">{rows}</code>
+        <code className="font-mono text-[length:var(--font-size-code)]">
+          {rows}
+        </code>
       </pre>
     </div>
   );

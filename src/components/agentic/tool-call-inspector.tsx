@@ -3,11 +3,21 @@ import type {
   ToolCallProgress,
   ToolFileChange,
 } from "@braid/protocol-ts";
+import {
+  Check,
+  CheckCircle2,
+  Circle,
+  Copy,
+  ExternalLink,
+  FileDiff,
+  Loader2,
+} from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { isHttpUrl } from "@/lib/url";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { BlobOutput } from "./blob-output";
+import { HighlightedCode } from "./code-block";
 import {
   FilePreview,
   normalizeWorkspacePath,
@@ -43,13 +53,13 @@ export const TOOL_CATEGORY_LABEL: Record<ToolCallCategory, string> = {
 
 /** Reads a possibly-missing string, falling back to a neutral label. */
 function valueOr(value: string | null | undefined, fallback: string): string {
-  return value && value.trim() ? value : fallback;
+  return value?.trim() ? value : fallback;
 }
 
 function Section({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex flex-col gap-1">
-      <span className="text-[0.65rem] font-medium tracking-[0.06em] text-muted-foreground uppercase">
+      <span className="text-3xs font-medium tracking-[0.06em] text-muted-foreground/85 uppercase">
         {label}
       </span>
       {children}
@@ -57,10 +67,26 @@ function Section({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-function CodeBlock({ text }: { text: string }) {
+function looksLikeJson(text: string): boolean {
+  const trimmed = text.trim();
   return (
-    <pre className="max-h-40 overflow-auto break-all whitespace-pre-wrap rounded-md bg-surface-muted p-2 font-mono text-xs text-foreground">
-      {text}
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  );
+}
+
+function EvidenceCode({ text, language }: { text: string; language?: string }) {
+  return (
+    <pre className="chat-code-scroll max-h-40 overflow-auto break-all whitespace-pre-wrap rounded-md border border-border/45 bg-surface/80 px-2.5 py-2 font-mono text-xs leading-relaxed text-foreground/90 select-text">
+      {language ? (
+        <HighlightedCode
+          code={text}
+          language={language}
+          className="text-xs leading-relaxed"
+        />
+      ) : (
+        text
+      )}
     </pre>
   );
 }
@@ -92,34 +118,45 @@ function CommandEvidence({
   return (
     <>
       <Section label="Command">
-        <CodeBlock text={command} />
+        <EvidenceCode
+          text={command}
+          language={tool.input ? "shellscript" : undefined}
+        />
         <div className="flex items-center gap-2">
           <Button
             size="sm"
-            variant="outline"
-            className="self-start"
+            variant="ghost"
+            className="h-6 gap-1 self-start px-2 text-2xs text-muted-foreground hover:text-foreground"
             disabled={!tool.input}
             onClick={() => void copy()}
           >
-            Copy command
+            {copied === "ok" ? (
+              <Check className="size-3 text-success" aria-hidden="true" />
+            ) : (
+              <Copy className="size-3" aria-hidden="true" />
+            )}
+            <span>Copy command</span>
           </Button>
           {copied === "ok" ? (
-            <span className="text-xs text-muted-foreground">Copied</span>
+            <span className="text-2xs text-success">Copied</span>
           ) : null}
           {copied === "failed" ? (
-            <span className="text-xs text-danger">Copy failed</span>
+            <span className="text-2xs text-danger">Copy failed</span>
           ) : null}
         </div>
       </Section>
       <Section label="Terminal output">
         {tool.output_preview ? (
-          <CodeBlock text={tool.output_preview} />
+          <EvidenceCode text={tool.output_preview} />
         ) : (
           <EmptyNote text={NO_CONTENT} />
         )}
       </Section>
       {tool.exit_code != null ? (
-        <Badge tone={tool.exit_code === 0 ? "success" : "danger"}>
+        <Badge
+          className="self-start"
+          tone={tool.exit_code === 0 ? "success" : "danger"}
+        >
           exit {tool.exit_code}
         </Badge>
       ) : (
@@ -150,7 +187,7 @@ function FileReadEvidence({
   return (
     <>
       <Section label="File path">
-        <CodeBlock text={valueOr(path, NOT_PROVIDED)} />
+        <EvidenceCode text={valueOr(path, NOT_PROVIDED)} />
       </Section>
       <Section label="File preview">
         {path ? (
@@ -161,7 +198,7 @@ function FileReadEvidence({
       </Section>
       <Section label="Content preview">
         {tool.output_preview ? (
-          <CodeBlock text={tool.output_preview} />
+          <EvidenceCode text={tool.output_preview} />
         ) : (
           <EmptyNote text={NO_CONTENT} />
         )}
@@ -187,25 +224,28 @@ function FileChangeRow({
   const workspaceRoot = useWorkspaceRoot();
   const path = normalizeWorkspacePath(file.path, workspaceRoot) ?? file.path;
   return (
-    <div className="flex flex-col gap-1 rounded-md border border-border/60 p-2">
+    <div className="flex flex-col gap-1.5 rounded-lg border border-border/50 bg-surface/50 p-2.5">
       <div className="flex flex-wrap items-center gap-2">
-        <CodeBlock text={path} />
-        <Badge tone="success">+{file.additions ?? 0}</Badge>
-        <Badge tone="danger">-{file.deletions ?? 0}</Badge>
+        <EvidenceCode text={path} />
+        <span className="inline-flex items-center gap-1.5 font-mono text-xs tabular-nums">
+          <Badge tone="success">+{file.additions ?? 0}</Badge>
+          <Badge tone="danger">-{file.deletions ?? 0}</Badge>
+        </span>
       </div>
       {file.diff ? (
-        <CodeBlock text={file.diff} />
+        <EvidenceCode text={file.diff} language="diff" />
       ) : (
         <EmptyNote text="No diff text available." />
       )}
       <Button
         size="sm"
-        variant="outline"
-        className="self-start"
+        variant="ghost"
+        className="h-6 gap-1.5 self-start px-2 text-2xs text-muted-foreground hover:text-foreground"
         disabled={!onOpenDiff}
         onClick={() => onOpenDiff?.(path)}
       >
-        Open diff for {path}
+        <FileDiff className="size-3" aria-hidden="true" />
+        <span>Open diff for {path}</span>
       </Button>
     </div>
   );
@@ -243,15 +283,15 @@ function FileSearchEvidence({ tool }: { tool: ToolCallProgress }) {
   return (
     <>
       <Section label="Pattern">
-        <CodeBlock
+        <EvidenceCode
           text={valueOr(search?.pattern ?? tool.input, NOT_PROVIDED)}
         />
       </Section>
       <Section label="Matches">
         {search && search.matches.length > 0 ? (
-          <ul className="max-h-40 overflow-auto rounded-md bg-surface-muted p-2 font-mono text-xs text-foreground">
+          <ul className="chat-code-scroll max-h-40 overflow-auto rounded-md border border-border/45 bg-surface/80 p-2 font-mono text-xs leading-relaxed text-foreground/90">
             {search.matches.map((match) => (
-              <li key={match} className="break-all">
+              <li key={match} className="break-all py-0.5">
                 {match}
               </li>
             ))}
@@ -269,7 +309,7 @@ function WebSearchEvidence({ tool }: { tool: ToolCallProgress }) {
   return (
     <>
       <Section label="Query">
-        <CodeBlock text={valueOr(web?.query ?? tool.input, NOT_PROVIDED)} />
+        <EvidenceCode text={valueOr(web?.query ?? tool.input, NOT_PROVIDED)} />
       </Section>
       <Section label="Results">
         {web && web.results.length > 0 ? (
@@ -281,9 +321,13 @@ function WebSearchEvidence({ tool }: { tool: ToolCallProgress }) {
                     href={result.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="break-all text-accent underline"
+                    className="inline-flex items-center gap-1 break-all font-medium text-accent hover:underline"
                   >
-                    {result.title || result.url}
+                    <span>{result.title || result.url}</span>
+                    <ExternalLink
+                      className="size-3 shrink-0 opacity-75"
+                      aria-hidden="true"
+                    />
                   </a>
                 ) : (
                   <span className="break-all font-mono text-xs">
@@ -291,7 +335,7 @@ function WebSearchEvidence({ tool }: { tool: ToolCallProgress }) {
                   </span>
                 )}
                 {result.snippet ? (
-                  <p className="text-xs text-muted-foreground">
+                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
                     {result.snippet}
                   </p>
                 ) : null}
@@ -318,12 +362,16 @@ function WebFetchEvidence({ tool }: { tool: ToolCallProgress }) {
               href={url}
               target="_blank"
               rel="noopener noreferrer"
-              className="break-all font-mono text-xs text-accent underline"
+              className="inline-flex items-center gap-1 break-all font-mono text-xs text-accent hover:underline"
             >
-              {url}
+              <span>{url}</span>
+              <ExternalLink
+                className="size-3 shrink-0 opacity-75"
+                aria-hidden="true"
+              />
             </a>
           ) : (
-            <CodeBlock text={url} />
+            <EvidenceCode text={url} />
           )
         ) : (
           <EmptyNote text={NOT_PROVIDED} />
@@ -331,7 +379,7 @@ function WebFetchEvidence({ tool }: { tool: ToolCallProgress }) {
       </Section>
       <Section label="Fetched content">
         {web?.content ? (
-          <CodeBlock text={web.content} />
+          <EvidenceCode text={web.content} />
         ) : (
           <EmptyNote text={NO_CONTENT} />
         )}
@@ -358,10 +406,26 @@ function TodoEvidence({ tool }: { tool: ToolCallProgress }) {
           {todos.map((todo) => (
             <li
               key={todo.text}
-              className="flex items-center justify-between gap-2 rounded-md border border-border/60 px-2 py-1"
+              className="flex items-center justify-between gap-2 rounded-md border border-border/45 bg-surface/50 px-2.5 py-1.5"
             >
-              <span className="min-w-0 break-all text-xs text-foreground">
-                {todo.text}
+              <span className="flex min-w-0 items-center gap-2 break-all text-xs text-foreground/90">
+                {todo.status === "completed" ? (
+                  <CheckCircle2
+                    className="size-3.5 shrink-0 text-success"
+                    aria-hidden="true"
+                  />
+                ) : todo.status === "in_progress" ? (
+                  <Loader2
+                    className="size-3.5 shrink-0 text-accent"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Circle
+                    className="size-3.5 shrink-0 text-muted-foreground/70"
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{todo.text}</span>
               </span>
               <Badge
                 tone={
@@ -386,11 +450,14 @@ function SubagentEvidence({ tool }: { tool: ToolCallProgress }) {
   return (
     <>
       <Section label="Subagent">
-        <CodeBlock text={valueOr(tool.title ?? tool.name, NOT_PROVIDED)} />
+        <EvidenceCode text={valueOr(tool.title ?? tool.name, NOT_PROVIDED)} />
       </Section>
       <Section label="Prompt">
         {tool.input ? (
-          <CodeBlock text={tool.input} />
+          <EvidenceCode
+            text={tool.input}
+            language={looksLikeJson(tool.input) ? "json" : undefined}
+          />
         ) : (
           <EmptyNote text={NOT_PROVIDED} />
         )}
@@ -401,14 +468,18 @@ function SubagentEvidence({ tool }: { tool: ToolCallProgress }) {
 
 function SkillEvidence({ tool }: { tool: ToolCallProgress }) {
   const skill = tool.metadata?.skill;
+  const args = skill?.arguments ?? tool.input;
   return (
     <>
       <Section label="Skill">
-        <CodeBlock text={valueOr(skill?.name ?? tool.name, NOT_PROVIDED)} />
+        <EvidenceCode text={valueOr(skill?.name ?? tool.name, NOT_PROVIDED)} />
       </Section>
       <Section label="Arguments">
-        {(skill?.arguments ?? tool.input) ? (
-          <CodeBlock text={skill?.arguments ?? tool.input ?? ""} />
+        {args ? (
+          <EvidenceCode
+            text={args}
+            language={looksLikeJson(args) ? "json" : undefined}
+          />
         ) : (
           <EmptyNote text="No arguments provided." />
         )}
@@ -423,11 +494,14 @@ function GenericEvidence({ tool }: { tool: ToolCallProgress }) {
   return (
     <>
       <Section label="Tool">
-        <CodeBlock text={valueOr(tool.name, "unknown")} />
+        <EvidenceCode text={valueOr(tool.name, "unknown")} />
       </Section>
       <Section label="Arguments">
         {tool.input ? (
-          <CodeBlock text={tool.input} />
+          <EvidenceCode
+            text={tool.input}
+            language={looksLikeJson(tool.input) ? "json" : undefined}
+          />
         ) : (
           <EmptyNote text="No arguments provided." />
         )}
@@ -450,6 +524,8 @@ const PREVIEW_CATEGORIES: ReadonlySet<ToolCallCategory> = new Set([
   "web_search",
   "web_fetch",
   "todo_list",
+  "dynamic",
+  "unknown",
 ]);
 
 /**
@@ -464,7 +540,7 @@ export function ToolCallInspector({
 }: ToolCallInspectorProps) {
   const category = tool.category ?? "unknown";
   return (
-    <div className="flex flex-col gap-2 text-xs">
+    <div className="flex flex-col gap-2.5 text-xs">
       {category === "command" ? (
         <CommandEvidence tool={tool} getBlob={getBlob} />
       ) : null}
@@ -492,7 +568,7 @@ export function ToolCallInspector({
       ) : null}
       {PREVIEW_CATEGORIES.has(category) && tool.output_preview ? (
         <Section label="Output">
-          <CodeBlock text={tool.output_preview} />
+          <EvidenceCode text={tool.output_preview} />
         </Section>
       ) : null}
       {tool.blob_sha256 &&

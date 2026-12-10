@@ -3454,12 +3454,13 @@ describe("Braid workbench app flow", () => {
         "Three modules were refactored with rollback support.",
       ),
     ).toBeInTheDocument();
-    const reasoning = screen.getByText(
-      "Chose the reversible design after comparing two options.",
-    );
-    expect(reasoning.closest("details")).not.toBeNull();
-    // The work log is collapsed by default; expand it before the persisted
-    // tool preview becomes visible.
+    // Both reasoning and the work log stay folded inside the "Worked for"
+    // disclosure until expanded.
+    expect(
+      screen.queryByText(
+        "Chose the reversible design after comparing two options.",
+      ),
+    ).not.toBeInTheDocument();
     const historyRoot = document.querySelector(
       '[data-turn-id="turn-history"]',
     ) as HTMLElement | null;
@@ -3468,6 +3469,10 @@ describe("Braid workbench app flow", () => {
       name: /work log|work summary|tool activity|tool calls|tools|activities/i,
     });
     await user.click(summary);
+    const reasoning = screen.getByText(
+      "Chose the reversible design after comparing two options.",
+    );
+    expect(reasoning.closest("details")).not.toBeNull();
     expect(screen.getByText("first lines of the file")).toBeInTheDocument();
 
     for (const button of screen
@@ -8185,13 +8190,15 @@ describe("session detail work log and tool evidence", () => {
     });
     expect(summaries, "exactly one work-log summary").toHaveLength(1);
     const summaryText = summaries[0]!.textContent ?? "";
-    expect(mentions(summaryText, 2, /read/i), "two reads").toBe(true);
-    expect(mentions(summaryText, 1, /(change|edit)/i), "one edit").toBe(true);
-    expect(mentions(summaryText, 1, /(command|shell)/i), "one command").toBe(
+    const summaryLabel = summaries[0]!.getAttribute("aria-label") ?? "";
+    expect(summaryText).toMatch(/worked for/i);
+    expect(hasDuration(summaryText), "elapsed duration").toBe(true);
+    expect(mentions(summaryLabel, 2, /read/i), "two reads").toBe(true);
+    expect(mentions(summaryLabel, 1, /(change|edit)/i), "one edit").toBe(true);
+    expect(mentions(summaryLabel, 1, /(command|shell)/i), "one command").toBe(
       true,
     );
-    expect(mentions(summaryText, 1, /web/i), "one web search").toBe(true);
-    expect(hasDuration(summaryText), "elapsed duration").toBe(true);
+    expect(mentions(summaryLabel, 1, /web/i), "one web search").toBe(true);
 
     const titles = [
       "Read auth module",
@@ -9284,7 +9291,9 @@ describe("session detail live state and assistant output", () => {
 
     const collapsible: HTMLElement | null =
       root.querySelector("details") ??
-      within(root).queryByRole("button", { name: /reasoning|thinking/i });
+      within(root).queryByRole("button", {
+        name: /reasoning|thinking|worked/i,
+      });
     expect(
       collapsible,
       "persisted reasoning should be collapsed",
@@ -9295,6 +9304,10 @@ describe("session detail live state and assistant output", () => {
     } else {
       expect(collapsible).toHaveAttribute("aria-expanded", "false");
       await user.click(collapsible as HTMLElement);
+      const innerDetails = root.querySelector("details");
+      if (innerDetails && !innerDetails.open) {
+        await user.click(innerDetails.querySelector("summary") as HTMLElement);
+      }
     }
 
     expect(within(root).getByText("Chosen").closest("strong")).not.toBeNull();
