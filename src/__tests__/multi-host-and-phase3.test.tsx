@@ -2617,10 +2617,15 @@ function SwitchingApp({ harness }: { harness: InboxHarness }) {
   );
 }
 
-/** Opens approvals via sidebar footer (works from thread detail where composer host is hidden). */
+/** Opens approvals through the command palette (thread detail hides the composer host). */
 async function openApprovals(): Promise<void> {
-  const footer = await screen.findByRole("button", { name: /^Approvals/i });
-  fireEvent.click(footer);
+  fireEvent.keyDown(document, { key: "k", metaKey: true });
+  const palette = await screen.findByRole("dialog", {
+    name: "Command palette",
+  });
+  fireEvent.click(
+    within(palette).getByRole("option", { name: "Open approvals" }),
+  );
 }
 
 async function openInbox(): Promise<HTMLElement> {

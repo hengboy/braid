@@ -424,17 +424,14 @@ describe("sidebar tool pages", () => {
     expect(actionGroups).toHaveLength(1);
     const actionGroup = actionGroups[0];
     const actionButtons = within(actionGroup).getAllByRole("button");
-    expect(actionButtons).toHaveLength(5);
-    for (const name of [
-      "Usage",
-      "Pull requests",
-      "Issues",
-      "Settings",
-      "Approvals",
-    ]) {
+    expect(actionButtons).toHaveLength(4);
+    for (const name of ["Settings", "Pull requests", "Issues", "Usage"]) {
       const button = within(actionGroup).getByRole("button", { name });
       expect(button).toHaveAttribute("title", name);
     }
+    expect(
+      within(actionGroup).queryByRole("button", { name: "Approvals" }),
+    ).toBeNull();
     for (const button of actionButtons) {
       expect(button.textContent).toBe("");
     }
@@ -1312,7 +1309,7 @@ function providerRow(settings: HTMLElement, providerId: string): HTMLElement {
   return row;
 }
 
-describe("provider and desktop update chrome", () => {
+describe("provider update chrome", () => {
   beforeEach(() => {
     localStorage.clear();
     platformHarness.mode = "web";
@@ -1589,111 +1586,6 @@ describe("provider and desktop update chrome", () => {
     expect(dispatched(client, "provider_update_start")).toHaveLength(0);
   });
 
-  it("shows arch warning, notes and download progress and relaunches in desktop mode", async () => {
-    const user = userEvent.setup();
-    platformHarness.mode = "tauri";
-    platformHarness.getDesktopEnvironment.mockResolvedValue({
-      os: "macos",
-      arch: "x86_64",
-      appleSilicon: true,
-    });
-    platformHarness.checkAppUpdate.mockResolvedValue({
-      currentVersion: "1.0.0",
-      version: "2.0.0",
-      date: null,
-      releaseNotes: "Fixes the sidebar.",
-    });
-    const download = deferred<void>();
-    platformHarness.downloadAndInstallAppUpdate.mockImplementation(
-      async (onProgress) => {
-        onProgress?.({ downloaded: 50, contentLength: 100 });
-        return download.promise;
-      },
-    );
-    const client = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    programUpdates(client, { check: () => ({ providers: [] }) });
-    renderApp(client);
-    const rootSidebar = await sidebar();
-
-    expect(
-      await within(rootSidebar).findByText(/x86_64.*apple silicon/i),
-    ).toBeInTheDocument();
-    await user.click(
-      within(rootSidebar).getByRole("button", { name: "App update" }),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "App update" });
-    expect(dialog).toHaveTextContent("2.0.0");
-    expect(dialog).toHaveTextContent("Fixes the sidebar.");
-
-    await user.click(
-      within(dialog).getByRole("button", { name: /download and install/i }),
-    );
-    expect(platformHarness.downloadAndInstallAppUpdate).toHaveBeenCalledTimes(
-      1,
-    );
-    expect(
-      await within(dialog).findByRole("progressbar", {
-        name: /app update download/i,
-      }),
-    ).toHaveAttribute("aria-valuenow", "50");
-
-    download.resolve();
-    await user.click(
-      await within(dialog).findByRole("button", { name: "Relaunch" }),
-    );
-    expect(platformHarness.relaunchApp).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders no desktop update chrome in browser mode and keeps failures usable", async () => {
-    const user = userEvent.setup();
-    platformHarness.mode = "web";
-    platformHarness.checkAppUpdate.mockResolvedValue({
-      currentVersion: "1.0.0",
-      version: "2.0.0",
-      date: null,
-      releaseNotes: "Fixes the sidebar.",
-    });
-    const client = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, descriptor());
-    programUpdates(client, { check: () => ({ providers: [] }) });
-    const view = renderApp(client);
-    const rootSidebar = await sidebar();
-    expect(
-      within(rootSidebar).queryByRole("button", { name: "App update" }),
-    ).toBeNull();
-    expect(
-      within(rootSidebar).queryByText(/x86_64.*apple silicon/i),
-    ).toBeNull();
-    view.unmount();
-
-    platformHarness.mode = "tauri";
-    platformHarness.getDesktopEnvironment.mockResolvedValue({
-      os: "macos",
-      arch: "x86_64",
-      appleSilicon: true,
-    });
-    platformHarness.checkAppUpdate.mockRejectedValue(
-      new Error("release feed unavailable"),
-    );
-    const failing = createFakeClient();
-    failing.store.setHostDescriptor(HOST_ID, descriptor());
-    programUpdates(failing, { check: () => ({ providers: [] }) });
-    renderApp(failing);
-    const secondSidebar = await sidebar();
-    await waitFor(() =>
-      expect(
-        within(secondSidebar).getByText(/release feed unavailable/i),
-      ).toBeInTheDocument(),
-    );
-    await user.click(
-      within(secondSidebar).getByRole("button", { name: "Settings" }),
-    );
-    expect(
-      await screen.findByRole("dialog", { name: "Settings" }),
-    ).toBeInTheDocument();
-  });
-
   it("auto-dismisses the pill unless hovered or focused", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const client = createFakeClient();
@@ -1759,107 +1651,6 @@ describe("provider and desktop update chrome", () => {
     expect(
       screen.queryByRole("button", { name: "Provider updates" }),
     ).toBeNull();
-  });
-
-  it("runs provider updates before the app install in Update Everything", async () => {
-    const user = userEvent.setup();
-    platformHarness.mode = "tauri";
-    platformHarness.getDesktopEnvironment.mockResolvedValue({
-      os: "macos",
-      arch: "arm64",
-      appleSilicon: false,
-    });
-    platformHarness.checkAppUpdate.mockResolvedValue({
-      currentVersion: "1.0.0",
-      version: "2.0.0",
-      date: null,
-      releaseNotes: "Fixes the sidebar.",
-    });
-    const updateFinished = deferred<UpdateJob>();
-    let statusCalls = 0;
-    const client = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, {
-      ...descriptor(),
-      available_providers: [offer("codex", "Codex")],
-    });
-    programUpdates(client, {
-      check: () => ({ providers: [behind()] }),
-      start: () => ({ status: "accepted", job_id: "job-1" }),
-      status: () => {
-        statusCalls += 1;
-        return statusCalls === 1 ? job("running") : updateFinished.promise;
-      },
-    });
-    renderApp(client);
-    const rootSidebar = await sidebar();
-    await user.click(
-      await within(rootSidebar).findByRole("button", {
-        name: "Update everything",
-      }),
-    );
-    const dialog = await screen.findByRole("dialog", {
-      name: "Update everything",
-    });
-    expect(dialog).toHaveTextContent(/codex/i);
-    expect(dialog).toHaveTextContent("2.0.0");
-
-    await user.click(
-      within(dialog).getByRole("button", { name: "Run updates" }),
-    );
-    await waitFor(() =>
-      expect(dispatched(client, "provider_update_start")).toHaveLength(1),
-    );
-    expect(platformHarness.downloadAndInstallAppUpdate).not.toHaveBeenCalled();
-
-    updateFinished.resolve(job("succeeded", "installed codex 2.0.0"));
-    await waitFor(() =>
-      expect(platformHarness.downloadAndInstallAppUpdate).toHaveBeenCalledTimes(
-        1,
-      ),
-    );
-  });
-
-  it("stops before the app install when a provider update fails", async () => {
-    const user = userEvent.setup();
-    platformHarness.mode = "tauri";
-    platformHarness.getDesktopEnvironment.mockResolvedValue({
-      os: "macos",
-      arch: "arm64",
-      appleSilicon: false,
-    });
-    platformHarness.checkAppUpdate.mockResolvedValue({
-      currentVersion: "1.0.0",
-      version: "2.0.0",
-      date: null,
-      releaseNotes: "Fixes the sidebar.",
-    });
-    const client = createFakeClient();
-    client.store.setHostDescriptor(HOST_ID, {
-      ...descriptor(),
-      available_providers: [offer("codex", "Codex")],
-    });
-    programUpdates(client, {
-      check: () => ({ providers: [behind()] }),
-      start: () => ({ status: "accepted", job_id: "job-1" }),
-      status: () => job("failed", "error: update aborted"),
-    });
-    renderApp(client);
-    const rootSidebar = await sidebar();
-    await user.click(
-      await within(rootSidebar).findByRole("button", {
-        name: "Update everything",
-      }),
-    );
-    const dialog = await screen.findByRole("dialog", {
-      name: "Update everything",
-    });
-    await user.click(
-      within(dialog).getByRole("button", { name: "Run updates" }),
-    );
-    expect(
-      await within(dialog).findByText("error: update aborted"),
-    ).toBeInTheDocument();
-    expect(platformHarness.downloadAndInstallAppUpdate).not.toHaveBeenCalled();
   });
 });
 

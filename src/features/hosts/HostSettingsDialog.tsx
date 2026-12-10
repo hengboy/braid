@@ -148,7 +148,7 @@ export function HostSettingsDialog({
       }
     } catch (error) {
       if (sequence.current === current) {
-        setLoadError(failureOr(error, "The request failed."));
+        setLoadError(failureOr(error, ""));
       }
     } finally {
       if (sequence.current === current) {
@@ -199,7 +199,7 @@ export function HostSettingsDialog({
     try {
       await onRevoke?.(tokenId);
     } catch (error) {
-      setRevokeError(failureOr(error, "The request failed."));
+      setRevokeError(failureOr(error, ""));
       setRevokingId(null);
       return;
     }
@@ -222,7 +222,7 @@ export function HostSettingsDialog({
       const { blob, filename } = await download();
       saveDownload(blob, filename);
     } catch (error) {
-      setExportError(failureOr(error, "The request failed."));
+      setExportError(failureOr(error, ""));
     } finally {
       setExporting(false);
     }
@@ -249,7 +249,7 @@ export function HostSettingsDialog({
     } catch (error) {
       setProjectErrors((current) => ({
         ...current,
-        [projectId]: failureOr(error, "The request failed."),
+        [projectId]: failureOr(error, ""),
       }));
     } finally {
       setUpdatingProjects((current) => {

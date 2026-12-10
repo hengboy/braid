@@ -74,8 +74,6 @@ import { useEscapeDismiss } from "../components/ui/escape-layer";
 import { buildPaletteItems, CommandPalette } from "../features/command-palette";
 import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarProviderUpdatePill } from "../features/host-status/SidebarProviderUpdatePill";
-import { SidebarUpdatePill } from "../features/host-status/SidebarUpdatePill";
-import { UpdateEverythingDialog } from "../features/host-status/UpdateEverythingDialog";
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
 import {
   GlobalApprovalInbox,
@@ -701,7 +699,6 @@ export function App({ client, manager }: AppProps) {
   );
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
-  const [updateEverythingOpen, setUpdateEverythingOpen] = useState(false);
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const collapsedProjectIds = useMemo<Record<string, boolean>>(() => {
     const map: Record<string, boolean> = {};
@@ -951,11 +948,7 @@ export function App({ client, manager }: AppProps) {
       togglePalette: () => setPaletteOpen((current) => !current),
       // A blocking modal already owns the keyboard; Mod+K stays inert.
       paletteBlocked:
-        settingsOpen ||
-        approvalsOpen ||
-        hostDialog !== null ||
-        newProjectOpen ||
-        updateEverythingOpen,
+        settingsOpen || approvalsOpen || hostDialog !== null || newProjectOpen,
     };
   });
   useEffect(() => {
@@ -3130,24 +3123,13 @@ export function App({ client, manager }: AppProps) {
         />
       </div>
       <SidebarFooter
-        pendingApprovals={totalPendingApprovals}
         capabilities={descriptor?.capabilities}
         activeTool={toolPage}
         onOpenTool={setToolPage}
         undoNotice={undoNotice ? { summary: undoNotice.summary } : null}
         onUndo={undoArrangement}
         onOpenSettings={openSettings}
-        onOpenApprovals={() => setApprovalsOpen(true)}
       />
-      {platformMode === "tauri" ? (
-        <SidebarUpdatePill
-          center={updateCenter}
-          onOpenUpdateEverything={() => {
-            updateCenter.clearEverythingError();
-            setUpdateEverythingOpen(true);
-          }}
-        />
-      ) : null}
     </aside>
   );
 
@@ -3689,17 +3671,6 @@ export function App({ client, manager }: AppProps) {
           setSettingsOpen(false);
           setFocusedProjectId(null);
         }}
-      />
-      <UpdateEverythingDialog
-        open={updateEverythingOpen}
-        onClose={() => setUpdateEverythingOpen(false)}
-        providers={updateCenter.behindProviders}
-        appUpdate={updateCenter.appUpdate}
-        running={updateCenter.everythingRunning}
-        error={updateCenter.everythingError}
-        onRun={() =>
-          updateCenter.runUpdateEverything(updateCenter.behindProviders)
-        }
       />
       {hostDialog ? (
         <RemoteHostDialog

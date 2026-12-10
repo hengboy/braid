@@ -1330,8 +1330,8 @@ describe("Braid workbench app flow", () => {
       within(sidebar).queryByRole("checkbox", { name: /auto worktree/i }),
     ).not.toBeInTheDocument();
     expect(
-      within(sidebar).getByRole("button", { name: "Approvals" }),
-    ).toBeInTheDocument();
+      within(sidebar).queryByRole("button", { name: "Approvals" }),
+    ).toBeNull();
     expect(
       within(sidebar).queryByRole("button", { name: /switch host:/i }),
     ).not.toBeInTheDocument();
@@ -2021,8 +2021,7 @@ describe("Braid workbench app flow", () => {
     expect(back).toBeEnabled();
   });
 
-  it("exposes Settings and Approvals in the sidebar footer", async () => {
-    const user = userEvent.setup();
+  it("keeps Settings in the sidebar footer and leaves approvals to the host switcher", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
@@ -2035,12 +2034,9 @@ describe("Braid workbench app flow", () => {
     expect(
       within(sidebar).getByRole("button", { name: "Settings" }),
     ).toBeInTheDocument();
-    await user.click(
-      within(sidebar).getByRole("button", { name: "Approvals" }),
-    );
     expect(
-      await screen.findByRole("region", { name: "Approval inbox" }),
-    ).toBeInTheDocument();
+      within(sidebar).queryByRole("button", { name: "Approvals" }),
+    ).toBeNull();
   });
 
   it("creates_project_and_thread", async () => {
@@ -7858,7 +7854,7 @@ describe("Step 8 arrangement handlers at App level", () => {
     expect(dispatched(client, "thread_pin")[0]).not.toHaveProperty("host_id");
   });
 
-  it("keeps filter, collapse, history and approval flows working with section rows", async () => {
+  it("keeps filter, collapse and history working with section rows", async () => {
     const user = userEvent.setup();
     const client = arrangementClient();
     const other: Project = {
@@ -7883,45 +7879,6 @@ describe("Step 8 arrangement handlers at App level", () => {
     expect(within(sidebar).queryByText("Arrange one")).toBeNull();
     expect(
       within(sidebar).getByText("No conversations yet."),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /approvals/i }));
-    const sheet = await screen.findByRole("dialog");
-    await user.keyboard("{Escape}");
-    expect(sheet).not.toBeInTheDocument();
-    expect(dispatched(client, "approval_respond")).toEqual([]);
-  });
-});
-
-// The browser build never mounts the desktop updater: no app update control,
-// no architecture warning and no Update Everything entry, while the ordinary
-// footer stays usable.
-describe("browser app update boundary", () => {
-  beforeEach(() => {
-    localStorage.clear();
-    platformHarness.mode = "web";
-  });
-
-  it("renders no desktop app update surface in browser mode", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-
-    expect(
-      within(sidebar).queryByRole("button", { name: "App update" }),
-    ).toBeNull();
-    expect(
-      within(sidebar).queryByRole("button", { name: "Update everything" }),
-    ).toBeNull();
-    expect(within(sidebar).queryByText(/apple silicon/i)).toBeNull();
-
-    await user.click(within(sidebar).getByRole("button", { name: "Usage" }));
-    expect(
-      await screen.findByRole("region", { name: "Usage" }),
     ).toBeInTheDocument();
   });
 });
@@ -9456,11 +9413,12 @@ describe("subagent rows and child view", () => {
   async function openApprovals(
     user: ReturnType<typeof userEvent.setup>,
   ): Promise<HTMLElement> {
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
+    await user.keyboard("{Meta>}k{/Meta}");
+    const palette = await screen.findByRole("dialog", {
+      name: "Command palette",
     });
     await user.click(
-      within(sidebar).getByRole("button", { name: "Approvals" }),
+      within(palette).getByRole("option", { name: "Open approvals" }),
     );
     return waitFor(() => {
       const inbox = document.querySelector(

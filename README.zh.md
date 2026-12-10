@@ -504,18 +504,17 @@ cargo tauri build                                # 需要 Tauri CLI
 - **工具页。** Usage 按 provider、模型与项目聚合 `proj_turns.usage_json`，周期钳制在 `1..=365` 天，
   并解析项目名与 No Project 标签。Pull requests 与 Issues 按项目读取实时代码托管数据，分别以
   `supports_pr_sync` 与 `supports_issue_sync` 为门控；缺少对应能力位的旧对等宿主隐藏该入口，而缺失或
-  未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。页脚把 Usage、
-  Pull requests、Issues、Settings 与 Approvals 保持为一行纯图标按钮，每个按钮都有无障碍名称与匹配的
-  title，待处理审批徽标位于 Approvals 图标上。
+  未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。页脚把 Settings、
+  Pull requests、Issues 与 Usage 组成左对齐的纯图标按钮组，每个按钮都有无障碍名称与匹配的 title，
+  右半部分暂时留白；审批入口保留在撰写器的主机切换器与命令面板中。
 - **Provider 维护。** 只有编译内置的描述符可以执行：`codex update`、`claude update` 与
   `opencode upgrade`。客户端看到确切的命令，并只能通过确认其摘要来启动；一个宿主级槽位串行执行，
   任务上限十五分钟并保留 16 KiB 输出尾部，只有更新后的健康探测达到至少期望的最新版本才报告成功。
   ACP 智能体与 Claude Agent SDK 桥接没有描述符，报告不支持。
-- **桌面更新。** 桌面外壳注册 Tauri updater 与 process 插件，授予 `updater:default` 与
+- **桌面更新。** 桌面外壳仍注册 Tauri updater 与 process 插件，授予 `updater:default` 与
   `process:allow-restart`，并通过 `desktop_environment` 报告操作系统、架构与 Apple Silicon 硬件标志。
-  设置 → Providers 显示版本、状态、命令确认、任务输出与不支持的行；侧边栏提示条提供 provider 与应用
-  更新、发布说明、字节进度、重新启动，以及遇到首个失败即停止的 Update everything 流程。浏览器构建从
-  不渲染这些控件。
+  侧边栏只呈现 provider 更新：braid 自身的应用更新检查、下载安装与重新启动控件不再暴露。设置 →
+  Providers 显示版本、状态、命令确认、任务输出与不支持的行；浏览器构建从不渲染更新控件。
 
 ## 会话 Hook
 

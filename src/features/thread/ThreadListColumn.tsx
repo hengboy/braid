@@ -784,7 +784,7 @@ export function ThreadListColumn({
             "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
           )}
         >
-          <span className="min-w-0 flex-1 truncate">Archived</span>
+          <span className="min-w-0 flex-1 truncate uppercase">Archived</span>
           <span
             aria-hidden="true"
             className="shrink-0 text-xs tabular-nums text-muted-foreground/80"

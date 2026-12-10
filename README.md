@@ -49,8 +49,8 @@ hosts. The session view adds a categorised work log, live work state, workspace-
 multi-field questions, parent-stream subagents, worktree setup, compaction and model-switch
 dividers, and a guarded conversation fork. The sidebar is one project-grouped list with a fixed
 Archived section above the footer, durable pin and snooze, bounded title-and-message search, Usage,
-Pull requests and Issues tool pages, transient undo and composer references; supported provider CLIs
-and, where release infrastructure exists, the signed desktop app update from the same surface. The
+Pull requests and Issues tool pages, transient undo and composer references, and supported provider
+CLI update checks. The
 database schema stays additive, so an older build
 keeps reading its own rows.
 
@@ -596,9 +596,10 @@ Archived section above the footer.
   Pull requests and Issues read live forge data per project and gate on `supports_pr_sync` and
   `supports_issue_sync`; an older peer without a bit hides that entry, and a missing or
   unauthenticated `gh`, a non-GitHub remote or a timeout renders an explicit unavailable state
-  instead of a page failure. The footer keeps Usage, Pull requests, Issues, Settings and Approvals as
-  icon-only buttons in one row, each with an accessible name and a matching title, with the
-  pending-approval badge on the Approvals icon.
+  instead of a page failure. The footer keeps Settings, Pull requests, Issues and Usage as a
+  left-aligned group of icon-only buttons, each with an accessible name and a matching title, and
+  leaves its right half empty; approvals stay reachable from the composer host switcher and the
+  command palette.
 - **Provider maintenance.** Only compiled descriptors can run: `codex update`, `claude update` and
   `opencode upgrade`. A client sees the exact command and starts it only by confirming its digest;
   one host-wide slot runs at most one job, bounded to fifteen minutes with a 16 KiB output tail, and
@@ -606,10 +607,10 @@ Archived section above the footer.
   version. ACP agents and the Claude Agent SDK bridge have no descriptor and report unsupported.
 - **Desktop update.** The desktop shell registers the Tauri updater and process plugins, grants
   `updater:default` and `process:allow-restart`, and reports OS, architecture and the Apple-Silicon
-  hardware flag through `desktop_environment`. Settings → Providers shows versions, state, command
-  confirmation, job output and unsupported rows; the sidebar pills offer provider and app updates,
-  release notes, byte progress, relaunch and an Update everything flow that stops on the first
-  failure. A browser build never renders these controls.
+  hardware flag through `desktop_environment`. The sidebar surfaces provider updates only: braid's
+  own app-update check, download/install and relaunch controls are not exposed. Settings → Providers
+  shows versions, state, command confirmation, job output and unsupported rows, and a browser build
+  never renders update controls.
 
 ## Session hooks
 
@@ -808,10 +809,10 @@ site; the client-runtime regression test enumerates every prototype method of al
 - Provider updates execute a real, compiled command against a globally installed CLI and are
   reported, never rolled back; ACP agents and the Claude Agent SDK bridge stay unsupported because
   they have no update descriptor.
-- The signed desktop update needs a release endpoint and signing key supplied at build time through
-  the documented `src-tauri/tauri.updater.example.json` shape; the committed config holds neither,
-  and a real signed download/install/relaunch smoke remains an external release-infrastructure gap
-  that CI does not exercise.
+- The signed desktop update path stays registered in the shell, but no UI consumes the app-update
+  check or install flow; the release endpoint and signing key remain build-time inputs through the
+  documented `src-tauri/tauri.updater.example.json` shape, and CI still does not exercise a signed
+  download.
 - Sidebar search is a bounded `LIKE` read over titles and persisted turn text (at most 50 rows); it
   is not full-text search. Usage covers at most the trailing 365 days. Pull-request and issue pages
   need an authenticated `gh` and a GitHub remote, and otherwise show their explicit unavailable state.

@@ -8,8 +8,6 @@ import type {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { describeError } from "@/lib/errors";
 import { providerFallbackName } from "@/lib/providers";
-import type { AppUpdateInfo, DesktopEnvironment } from "@/platform";
-import { getPlatform, platformMode } from "@/platform";
 
 /** One provider row of the update surfaces, with its display label. */
 export type ProviderUpdateRow = ProviderUpdateCheck & {
@@ -45,23 +43,10 @@ export type UpdateCenter = {
   providerError: string | null;
   startError: ProviderStartError | null;
   runningProviderId: string | null;
-  environment: DesktopEnvironment | null;
-  environmentError: string | null;
-  appUpdate: AppUpdateInfo | null;
-  appUpdateError: string | null;
-  appInstalling: boolean;
-  appInstalled: boolean;
-  appProgress: number | null;
-  everythingRunning: boolean;
-  everythingError: string | null;
   checkProviders: () => Promise<void>;
   startProviderUpdate: (
     check: ProviderUpdateCheck,
   ) => Promise<ProviderUpdateOutcome>;
-  installAppUpdate: () => Promise<boolean>;
-  relaunchApp: () => Promise<void>;
-  runUpdateEverything: (providers: ProviderUpdateRow[]) => Promise<boolean>;
-  clearEverythingError: () => void;
 };
 
 /** Reads a bare DTO, or the `data` member of a command envelope. */
@@ -230,10 +215,9 @@ function delay(ms: number): Promise<void> {
 }
 
 /**
- * Provider and desktop app update state for exactly one active host. Every
- * check, job and progress answer is tied to a sequence number, so a late reply
- * from a previous host or an earlier attempt can never overwrite the current
- * host's surfaces.
+ * Provider update state for exactly one active host. Every check and job
+ * answer is tied to a sequence number, so a late reply from a previous host or
+ * an earlier attempt can never overwrite the current host's surfaces.
  */
 export function useUpdateCenter(
   client: UpdateCenterClient,
@@ -248,17 +232,6 @@ export function useUpdateCenter(
   const [runningProviderId, setRunningProviderId] = useState<string | null>(
     null,
   );
-  const [environment, setEnvironment] = useState<DesktopEnvironment | null>(
-    null,
-  );
-  const [environmentError, setEnvironmentError] = useState<string | null>(null);
-  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
-  const [appUpdateError, setAppUpdateError] = useState<string | null>(null);
-  const [appInstalling, setAppInstalling] = useState(false);
-  const [appInstalled, setAppInstalled] = useState(false);
-  const [appProgress, setAppProgress] = useState<number | null>(null);
-  const [everythingRunning, setEverythingRunning] = useState(false);
-  const [everythingError, setEverythingError] = useState<string | null>(null);
   const sequence = useRef(0);
 
   const checkProviders = useCallback(async () => {
@@ -280,7 +253,9 @@ export function useUpdateCenter(
         return;
       }
       setChecks(null);
-      setCheckError(describeError(error, "The request failed."));
+      // A check that fails without a message stays silent instead of showing
+      // generic request copy.
+      setCheckError(describeError(error, "") || null);
     } finally {
       if (seq === sequence.current) {
         setChecking(false);
@@ -299,63 +274,11 @@ export function useUpdateCenter(
     setProviderError(null);
     setStartError(null);
     setRunningProviderId(null);
-    setAppUpdate(null);
-    setAppUpdateError(null);
-    setAppInstalling(false);
-    setAppInstalled(false);
-    setAppProgress(null);
-    setEverythingRunning(false);
-    setEverythingError(null);
     void checkProviders();
     return () => {
       sequence.current += 1;
     };
   }, [client, checkProviders]);
-
-  // Desktop environment and the signed release feed are optional platform
-  // capabilities. Browser mode never probes them, so no app update chrome can
-  // appear there even if the browser reaches a desktop host.
-  useEffect(() => {
-    if (platformMode !== "tauri") {
-      setEnvironment(null);
-      setEnvironmentError(null);
-      setAppUpdate(null);
-      setAppUpdateError(null);
-      return;
-    }
-    let active = true;
-    void getPlatform()
-      .then(async (platform) => {
-        try {
-          const env = await platform.getDesktopEnvironment?.();
-          if (active && env) {
-            setEnvironment(env);
-          }
-        } catch (error) {
-          if (active) {
-            setEnvironmentError(describeError(error, "The request failed."));
-          }
-        }
-        try {
-          const update = await platform.checkAppUpdate?.();
-          if (active) {
-            setAppUpdate(update ?? null);
-          }
-        } catch (error) {
-          if (active) {
-            setAppUpdateError(describeError(error, "The request failed."));
-          }
-        }
-      })
-      .catch((error: unknown) => {
-        if (active) {
-          setAppUpdateError(describeError(error, "The request failed."));
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [client.hostId]);
 
   const pollJob = useCallback(
     async (jobId: string, seq: number): Promise<UpdateJob | null> => {
@@ -429,88 +352,15 @@ export function useUpdateCenter(
           error: job?.status === "failed" ? job.output_tail : null,
         };
       } catch (error) {
-        const message = describeError(error, "The request failed.");
+        const message = describeError(error, "");
         if (seq === sequence.current) {
-          setProviderError(message);
+          setProviderError(message || null);
           setRunningProviderId(null);
         }
-        return { ok: false, job: null, error: message };
+        return { ok: false, job: null, error: message || null };
       }
     },
     [client, pollJob],
-  );
-
-  const installAppUpdate = useCallback(async (): Promise<boolean> => {
-    setAppUpdateError(null);
-    setAppInstalling(true);
-    setAppInstalled(false);
-    setAppProgress(0);
-    try {
-      const platform = await getPlatform();
-      if (!platform.downloadAndInstallAppUpdate) {
-        throw new Error("App updates are unavailable in this environment.");
-      }
-      await platform.downloadAndInstallAppUpdate((progress) => {
-        setAppProgress(
-          progress.contentLength && progress.contentLength > 0
-            ? Math.min(
-                100,
-                Math.round(
-                  (progress.downloaded / progress.contentLength) * 100,
-                ),
-              )
-            : null,
-        );
-      });
-      setAppInstalled(true);
-      return true;
-    } catch (error) {
-      setAppUpdateError(describeError(error, "The request failed."));
-      return false;
-    } finally {
-      setAppInstalling(false);
-    }
-  }, []);
-
-  const relaunchApp = useCallback(async () => {
-    try {
-      const platform = await getPlatform();
-      await platform.relaunchApp?.();
-    } catch (error) {
-      setAppUpdateError(describeError(error, "The request failed."));
-    }
-  }, []);
-
-  const runUpdateEverything = useCallback(
-    async (providers: ProviderUpdateRow[]): Promise<boolean> => {
-      setEverythingError(null);
-      setEverythingRunning(true);
-      try {
-        for (const provider of providers) {
-          const outcome = await startProviderUpdate(provider);
-          if (!outcome.ok) {
-            setEverythingError(
-              outcome.error?.trim() ||
-                outcome.job?.output_tail.trim() ||
-                `${provider.display_name} could not be updated.`,
-            );
-            return false;
-          }
-        }
-        if (!appUpdate) {
-          return true;
-        }
-        const installed = await installAppUpdate();
-        if (!installed) {
-          setEverythingError("The desktop app update could not be installed.");
-          return false;
-        }
-        return true;
-      } finally {
-        setEverythingRunning(false);
-      }
-    },
-    [appUpdate, installAppUpdate, startProviderUpdate],
   );
 
   const rows = providerRows(descriptor, checks);
@@ -527,20 +377,7 @@ export function useUpdateCenter(
     providerError,
     startError,
     runningProviderId,
-    environment,
-    environmentError,
-    appUpdate,
-    appUpdateError,
-    appInstalling,
-    appInstalled,
-    appProgress,
-    everythingRunning,
-    everythingError,
     checkProviders,
     startProviderUpdate,
-    installAppUpdate,
-    relaunchApp,
-    runUpdateEverything,
-    clearEverythingError: () => setEverythingError(null),
   };
 }

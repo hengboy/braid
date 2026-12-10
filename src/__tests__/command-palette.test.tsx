@@ -557,7 +557,7 @@ describe("App command palette integration", () => {
     ).toBeVisible();
   });
 
-  it("Mod+K does nothing while Settings, Approvals or New Project dialog is open", async () => {
+  it("Mod+K does nothing while Settings or New Project dialog is open", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -578,21 +578,6 @@ describe("App command palette integration", () => {
     await waitFor(() =>
       expect(
         screen.queryByRole("dialog", { name: "Settings" }),
-      ).not.toBeInTheDocument(),
-    );
-
-    await user.click(
-      within(sidebar).getByRole("button", { name: "Approvals" }),
-    );
-    await screen.findByRole("dialog", { name: "Approval inbox" });
-    await user.keyboard("{Meta>}k{/Meta}");
-    expect(
-      screen.queryByRole("dialog", { name: "Command palette" }),
-    ).not.toBeInTheDocument();
-    await user.keyboard("{Escape}");
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("dialog", { name: "Approval inbox" }),
       ).not.toBeInTheDocument(),
     );
 
