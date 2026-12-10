@@ -1805,6 +1805,25 @@ export function App({ client, manager }: AppProps) {
       />
     ) : null;
 
+  // The workspace breadcrumb names the project the pane shows: the selected
+  // thread's project, or the pending New Thread target while a draft is open.
+  // The pending target is what the composer below it shows, so a startup or
+  // toolbar draft names No Project there instead of the fallback selection.
+  // The hidden No Project space is absent from `knownProjects` and carries the
+  // composer's own fixed label until the host reports its row; a real project
+  // no list knows yet stays unnamed instead of showing a raw id.
+  const headerProjectId = selectedThread?.project_id ?? newThreadProjectTarget;
+  const headerProjectName = headerProjectId
+    ? headerProjectId === NO_PROJECT_ID
+      ? (noProjectProject?.name ?? "No Project")
+      : knownProjects.find((project) => project.project_id === headerProjectId)
+          ?.name
+    : undefined;
+  const headerProject =
+    headerProjectId && headerProjectName
+      ? { projectId: headerProjectId, projectName: headerProjectName }
+      : null;
+
   const workspaceBody =
     toolBody ??
     (knownProjects.length > 0 ||
@@ -1852,12 +1871,10 @@ export function App({ client, manager }: AppProps) {
         onOpenFork={openForkThread}
         reviewOpen={drawerOpen}
         onToggleReview={toggleDrawer}
-        projectName={
-          knownProjects.find(
-            (project) =>
-              project.project_id ===
-              (selectedThread?.project_id ?? selectedProjectId),
-          )?.name
+        projectId={headerProject?.projectId}
+        projectName={headerProject?.projectName}
+        onNewThreadInProject={(projectId) =>
+          void newThreadForProject(projectId, "auto")
         }
         hosts={
           desktopHosts
@@ -1877,6 +1894,7 @@ export function App({ client, manager }: AppProps) {
         activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
         onSelectHost={desktopHosts?.selectHost}
         macTitlebar={macTitlebar}
+        macTitlebarInset={macTitlebar && !sidebarVisible}
         hostSwitcher={hostSwitcherNode}
         hostsOpen={hostsOpen}
         onToggleHosts={

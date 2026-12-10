@@ -19,7 +19,7 @@ import type {
   TurnHotSnapshot,
   Workspace,
 } from "@braid/protocol-ts";
-import { Folder, PanelRight, Pencil } from "lucide-react";
+import { PanelRight } from "lucide-react";
 import {
   type ReactNode,
   useCallback,
@@ -33,6 +33,7 @@ import { PendingQuestionPanel } from "@/components/agentic/pending-question-pane
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { cn } from "@/lib/utils";
 import {
   Composer,
   type ComposerDraft,
@@ -42,6 +43,7 @@ import {
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SubagentPanel } from "./SubagentPanel";
+import { ProjectBadge } from "./thread-card-meta";
 import { isUnstartedThread } from "./thread-sections";
 import { VirtualTimeline } from "./VirtualTimeline";
 
@@ -91,6 +93,17 @@ export type ThreadWorkspaceProps = {
   onToggleReview: () => void;
   /** Display name of the thread's project, shown in the workspace breadcrumb. */
   projectName?: string;
+  /**
+   * Id of the project the breadcrumb names, including the hidden No Project
+   * space. The breadcrumb renders only when an id and a name are present.
+   */
+  projectId?: string | null;
+  /**
+   * Runs the sidebar project-group `New Thread` action for that project: a
+   * click on the breadcrumb name resumes that project's unstarted draft or
+   * creates a thread in it.
+   */
+  onNewThreadInProject?: (projectId: string) => void;
   /** Known hosts for the composer context control. */
   hosts?: { hostId: string; displayName: string }[];
   activeHostId?: string;
@@ -107,6 +120,12 @@ export type ThreadWorkspaceProps = {
   pendingApprovals?: number;
   /** Reserves the macOS overlay title bar row and drag region on the top bar. */
   macTitlebar?: boolean;
+  /**
+   * Whether the macOS traffic-light inset still applies to the workspace top
+   * bar. The inset belongs to the window's left edge, so it is only reserved
+   * while the sidebar pane is hidden and the workspace reaches that edge.
+   */
+  macTitlebarInset?: boolean;
   /** Known projects and the selected one for the composer context control. */
   projects?: Project[];
   selectedProjectId?: string | null;
@@ -175,6 +194,64 @@ export function ThreadStatusBadge({ status }: { status: ThreadStatus }) {
 }
 
 /**
+ * Project identity of the workspace top bar. It reuses the sidebar's
+ * `ProjectBadge`, so a real project shows the same monogram square and the
+ * hidden No Project space shows the same dashed folder outline as the sidebar
+ * header. A project with a known id and a click handler becomes the sidebar
+ * `New Thread` entry point for that project.
+ */
+function HeaderProjectEntry({
+  projectId,
+  projectName,
+  onNewThreadInProject,
+}: {
+  projectId?: string | null;
+  projectName: string;
+  onNewThreadInProject?: (projectId: string) => void;
+}) {
+  const badge = (
+    <ProjectBadge
+      projectId={projectId ?? projectName}
+      projectName={projectName}
+    />
+  );
+  const label = "text-sm text-muted-foreground";
+  return (
+    <>
+      {projectId && onNewThreadInProject ? (
+        <button
+          type="button"
+          aria-label={`New thread in ${projectName}`}
+          title={`New thread in ${projectName}`}
+          onClick={() => onNewThreadInProject(projectId)}
+          className={cn(
+            "inline-flex min-w-0 max-w-40 items-center gap-1.5 rounded-sm transition-colors",
+            "hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            label,
+          )}
+        >
+          {badge}
+          <span className="min-w-0 truncate">{projectName}</span>
+        </button>
+      ) : (
+        <span
+          className={cn(
+            "inline-flex min-w-0 max-w-40 items-center gap-1.5",
+            label,
+          )}
+        >
+          {badge}
+          <span className="min-w-0 truncate">{projectName}</span>
+        </span>
+      )}
+      <span aria-hidden="true" className="text-sm text-muted-foreground">
+        /
+      </span>
+    </>
+  );
+}
+
+/**
  * Right-hand workbench pane for one thread: header controls, the virtualized
  * timeline, the queue bar and the composer. The review drawer is a sibling
  * pane, so this component only offers its toggle and stays the scroll owner of
@@ -209,6 +286,8 @@ export function ThreadWorkspace({
   reviewOpen,
   onToggleReview,
   projectName,
+  projectId,
+  onNewThreadInProject,
   hosts,
   activeHostId,
   onSelectHost,
@@ -218,6 +297,7 @@ export function ThreadWorkspace({
   hostSwitcher,
   pendingApprovals,
   macTitlebar = false,
+  macTitlebarInset = false,
   projects,
   selectedProjectId,
   onSelectProject,
@@ -251,6 +331,24 @@ export function ThreadWorkspace({
   const [questionErrors, setQuestionErrors] = useState<Record<string, string>>(
     {},
   );
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  /** Set by Escape so the input's blur does not commit the abandoned draft. */
+  const cancellingTitleEdit = useRef(false);
+
+  // The title editor takes the caret with its text selected, so typing
+  // replaces the old name and Enter saves it.
+  const editingTitle = titleDraft !== null;
+  useEffect(() => {
+    if (!editingTitle) {
+      return;
+    }
+    const input = titleInputRef.current;
+    if (!input) {
+      return;
+    }
+    input.focus();
+    input.select();
+  }, [editingTitle]);
 
   const threadId = thread?.thread_id ?? null;
   /** Local composer input kept per unstarted thread across workspace switches. */
@@ -412,25 +510,16 @@ export function ThreadWorkspace({
         >
           {projectName || macTitlebar ? (
             <div
-              className="flex items-center gap-1.5 border-b border-border px-4 py-2"
+              className="flex items-center gap-1.5 border-b border-border py-2 pr-4 pl-2"
               data-tauri-drag-region={macTitlebar ? "deep" : undefined}
+              style={macTitlebarInset ? { paddingLeft: "88px" } : undefined}
             >
               {projectName ? (
-                <>
-                  <Folder
-                    aria-hidden="true"
-                    className="size-3.5 shrink-0 text-muted-foreground"
-                  />
-                  <span className="max-w-40 truncate text-xs text-muted-foreground">
-                    {projectName}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="text-xs text-muted-foreground"
-                  >
-                    /
-                  </span>
-                </>
+                <HeaderProjectEntry
+                  projectId={projectId}
+                  projectName={projectName}
+                  onNewThreadInProject={onNewThreadInProject}
+                />
               ) : null}
               <span className="min-w-0 truncate text-sm font-semibold">
                 New thread
@@ -582,11 +671,39 @@ export function ThreadWorkspace({
     if (titleDraft === null) {
       return;
     }
+    cancellingTitleEdit.current = false;
     const next = titleDraft.trim();
     setTitleDraft(null);
     if (next && next !== thread.title) {
       onRenameThread?.(thread.thread_id, next);
     }
+  };
+
+  /** Starts the inline edit from a click on the title itself. */
+  const beginTitleEdit = () => {
+    if (!onRenameThread) {
+      return;
+    }
+    cancellingTitleEdit.current = false;
+    setTitleDraft(thread.title);
+  };
+
+  /**
+   * Escape abandons the edit without a rename. The flag stops the following
+   * blur from committing the draft it is about to clear.
+   */
+  const cancelTitleEdit = () => {
+    cancellingTitleEdit.current = true;
+    setTitleDraft(null);
+  };
+
+  /** A blur commits, except right after Escape already abandoned the edit. */
+  const handleTitleBlur = () => {
+    if (cancellingTitleEdit.current) {
+      cancellingTitleEdit.current = false;
+      return;
+    }
+    commitTitle();
   };
 
   return (
@@ -596,67 +713,52 @@ export function ThreadWorkspace({
         className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       >
         <div
-          className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-4 py-2"
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border py-2 pr-4 pl-2"
           data-tauri-drag-region={macTitlebar ? "deep" : undefined}
-          style={macTitlebar ? { paddingLeft: "88px" } : undefined}
+          style={macTitlebarInset ? { paddingLeft: "88px" } : undefined}
         >
           <div className="flex min-w-0 flex-1 basis-full items-center gap-1.5 min-[901px]:basis-auto">
             {projectName ? (
-              <>
-                <Folder
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 text-muted-foreground"
-                />
-                <span className="max-w-40 truncate text-xs text-muted-foreground">
-                  {projectName}
-                </span>
-                <span
-                  aria-hidden="true"
-                  className="text-xs text-muted-foreground"
-                >
-                  /
-                </span>
-              </>
+              <HeaderProjectEntry
+                projectId={projectId}
+                projectName={projectName}
+                onNewThreadInProject={onNewThreadInProject}
+              />
             ) : null}
             {titleDraft === null ? (
-              <h1 className="min-w-0 truncate text-sm font-semibold">
-                {thread.title.trim() || "New thread"}
+              <h1 className="min-w-0 shrink truncate text-sm font-semibold">
+                {onRenameThread ? (
+                  <button
+                    type="button"
+                    aria-label="Rename thread"
+                    title="Click to rename"
+                    onClick={beginTitleEdit}
+                    className="block max-w-full truncate rounded-sm text-left transition-colors hover:text-foreground/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                  >
+                    {thread.title.trim() || "New thread"}
+                  </button>
+                ) : (
+                  thread.title.trim() || "New thread"
+                )}
               </h1>
             ) : (
-              <form
-                className="flex min-w-0 items-center gap-1"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  commitTitle();
+              <input
+                ref={titleInputRef}
+                aria-label="Thread title"
+                className="h-7 min-w-0 flex-1 rounded-md border border-border bg-surface px-2 text-sm font-semibold text-foreground transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-invalid:border-danger aria-invalid:focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-45"
+                value={titleDraft}
+                onChange={(event) => setTitleDraft(event.target.value)}
+                onBlur={handleTitleBlur}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    commitTitle();
+                  } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    cancelTitleEdit();
+                  }
                 }}
-              >
-                <input
-                  aria-label="Thread title"
-                  className="h-7 min-w-0 rounded-md border border-border bg-surface px-2 text-sm text-foreground transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-invalid:border-danger aria-invalid:focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-45"
-                  value={titleDraft}
-                  onChange={(event) => setTitleDraft(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      commitTitle();
-                    } else if (event.key === "Escape") {
-                      event.preventDefault();
-                      setTitleDraft(null);
-                    }
-                  }}
-                />
-                <Button size="sm" type="submit">
-                  Save
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  type="button"
-                  onClick={() => setTitleDraft(null)}
-                >
-                  Cancel
-                </Button>
-              </form>
+              />
             )}
           </div>
           <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground">
@@ -671,16 +773,6 @@ export function ThreadWorkspace({
                 <PanelRight aria-hidden="true" className="size-3.5" />
               </Button>
             )}
-            {titleDraft === null && onRenameThread ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                aria-label="Rename thread"
-                onClick={() => setTitleDraft(thread.title)}
-              >
-                <Pencil aria-hidden="true" className="size-3.5" />
-              </Button>
-            ) : null}
           </div>
         </div>
 

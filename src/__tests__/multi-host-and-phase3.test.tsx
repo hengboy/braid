@@ -1605,10 +1605,9 @@ describe("real App workbench wiring", () => {
     ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /rename thread/i }));
-    fireEvent.change(screen.getByRole("textbox", { name: /thread title/i }), {
-      target: { value: "Renamed thread" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    const titleInput = screen.getByRole("textbox", { name: /thread title/i });
+    fireEvent.change(titleInput, { target: { value: "Renamed thread" } });
+    fireEvent.keyDown(titleInput, { key: "Enter", code: "Enter" });
     await waitFor(() =>
       expect(h.client.submit).toHaveBeenCalledWith(
         expect.objectContaining({

@@ -365,7 +365,14 @@ describe("Braid workbench app flow — part 3", () => {
 
     await openThread("Queued work");
     expect(await screen.findByText("Queued")).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(2);
+    // A queued row's own control deletes it; the header no longer renders a
+    // Save/Cancel pair beside an inline title editor.
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(
+      within(
+        screen.getByRole("region", { name: /queued turns/i }),
+      ).getAllByRole("button", { name: "Delete" }).length,
+    ).toBeGreaterThan(0);
     expect(
       screen.getByRole("button", { name: "Resume queue" }),
     ).toBeInTheDocument();

@@ -1,3 +1,4 @@
+import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type {
   Activity,
   Project,
@@ -729,8 +730,10 @@ describe("home and thread shell", () => {
     const primary = await within(workspace).findByRole("button", {
       name: /^add project$/i,
     });
+    // The empty-state entry is exactly `No Project`; the header's dashed
+    // breadcrumb is `New thread in No Project`.
     const secondary = within(workspace).getByRole("button", {
-      name: /no project|start a no project/i,
+      name: /^no project$/i,
     });
     expect(primary).toBeEnabled();
     expect(secondary).toBeEnabled();
@@ -768,7 +771,7 @@ describe("home and thread shell", () => {
       name: /thread workspace/i,
     });
     await user.click(
-      await within(workspace).findByRole("button", { name: /no project/i }),
+      await within(workspace).findByRole("button", { name: /^no project$/i }),
     );
     await waitFor(() =>
       expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
@@ -823,17 +826,210 @@ describe("home and thread shell", () => {
     expect(within(workspace).queryByTestId("thread-branch")).toBeNull();
     expect(within(workspace).queryByTestId("thread-worktree")).toBeNull();
 
+    // The project entry reuses the sidebar's badge: the monogram square for a
+    // real project and the dashed folder for the hidden No Project space.
+    const projectEntry = within(workspace).getByRole("button", {
+      name: "New thread in braid",
+    });
+    expect(
+      projectEntry
+        .querySelector('[data-project-badge="proj-1"]')
+        ?.tagName.toLowerCase(),
+    ).toBe("span");
+    expect(projectEntry.className.split(/\s+/)).toEqual(
+      expect.arrayContaining(["text-sm", "text-muted-foreground"]),
+    );
+
     const reviews = within(workspace).getAllByRole("button", {
       name: "Review",
     });
     expect(reviews).toHaveLength(1);
     expect(reviews[0]).toHaveAttribute("aria-expanded");
+    // The title itself owns the rename action; the pencil button is gone.
     expect(
       within(workspace).getByRole("button", { name: "Rename thread" }),
     ).toBeInTheDocument();
     expect(
       within(workspace).getByRole("button", { name: "Stop" }),
     ).toBeInTheDocument();
+  });
+
+  it("AC-014: the title itself opens inline rename and Enter, Escape and blur decide the outcome", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(client, { title: "Auth refactor" });
+
+    renderApp(client);
+    await openThread("Auth refactor");
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+
+    // A click on the heading's own button opens the editor; no separate pencil
+    // control exists beside it.
+    await user.click(
+      within(workspace).getByRole("button", { name: "Rename thread" }),
+    );
+    const input = within(workspace).getByRole("textbox", {
+      name: "Thread title",
+    });
+    expect(input).toHaveFocus();
+    expect(
+      within(workspace).queryByRole("button", { name: /^save$/i }),
+    ).toBeNull();
+    expect(
+      within(workspace).queryByRole("button", { name: /^cancel$/i }),
+    ).toBeNull();
+
+    // Escape abandons the edit without a rename.
+    await user.clear(input);
+    await user.type(input, "Discarded{Escape}");
+    expect(
+      within(workspace).queryByRole("textbox", { name: "Thread title" }),
+    ).toBeNull();
+    expect(dispatched(client, "thread_rename")).toHaveLength(0);
+
+    // Enter commits the new title.
+    await user.click(
+      within(workspace).getByRole("button", { name: "Rename thread" }),
+    );
+    await user.clear(
+      within(workspace).getByRole("textbox", { name: "Thread title" }),
+    );
+    await user.type(
+      within(workspace).getByRole("textbox", { name: "Thread title" }),
+      "Renamed header{Enter}",
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_rename")).toEqual([
+        expect.objectContaining({
+          method: "thread_rename",
+          title: "Renamed header",
+        }),
+      ]),
+    );
+
+    // Moving focus away commits too, and a blank or unchanged title sends
+    // nothing.
+    await user.click(
+      within(workspace).getByRole("button", { name: "Rename thread" }),
+    );
+    const blurInput = within(workspace).getByRole("textbox", {
+      name: "Thread title",
+    });
+    await user.clear(blurInput);
+    await user.type(blurInput, "Renamed by blur");
+    await user.click(within(workspace).getByRole("button", { name: "Review" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_rename")).toHaveLength(2),
+    );
+    expect(dispatched(client, "thread_rename")[1]).toEqual(
+      expect.objectContaining({ title: "Renamed by blur" }),
+    );
+  });
+
+  it("AC-014: the draft top bar names the pending New Thread target, matching the composer below", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+
+    renderApp(client);
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+
+    // A startup draft targets No Project even though the navigation selection
+    // falls back to the first known project; the bar must agree with the
+    // composer's own project control and show the scratch space's dashed
+    // folder, not a real project's monogram.
+    const projectEntry = await within(workspace).findByRole("button", {
+      name: "New thread in No Project",
+    });
+    expect(
+      within(workspace).queryByRole("button", {
+        name: "New thread in braid",
+      }),
+    ).toBeNull();
+    expect(
+      projectEntry.querySelector(`[data-project-badge="${NO_PROJECT_ID}"]`),
+    ).toHaveAttribute("stroke-dasharray", "3 2");
+  });
+
+  it("AC-014: a sidebar project header click moves the draft top bar to that project", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([]);
+
+    renderApp(client);
+    // Collapsing the only project group through its header names that project
+    // as the pending New Thread target without opening a conversation.
+    const header = await waitFor(() => {
+      const found = document.querySelector(
+        '[data-folder-header][data-project-id="proj-1"]',
+      );
+      if (!(found instanceof HTMLElement)) {
+        throw new Error("project header missing");
+      }
+      return found;
+    });
+    await user.click(header);
+    await user.click(header);
+
+    const workspace = screen.getByRole("region", {
+      name: /thread workspace/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(workspace).getByRole("button", { name: "New thread in braid" }),
+      ).toBeInTheDocument(),
+    );
+  });
+
+  it("AC-014: the hidden No Project space shows the dashed folder in the header and the project name starts a new thread there", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.getNoProject.mockResolvedValue(noProjectProject());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockImplementation(async (projectId: string) =>
+      projectId === NO_PROJECT_ID
+        ? [thread({ project_id: NO_PROJECT_ID, title: "Scratch work" })]
+        : [],
+    );
+    seedThread(
+      client,
+      { project_id: NO_PROJECT_ID, title: "Scratch work" },
+      { turns: [persistedTurn()] },
+    );
+
+    renderApp(client);
+    await openThread("Scratch work");
+    const workspace = await screen.findByRole("region", {
+      name: /thread workspace/i,
+    });
+    const projectEntry = within(workspace).getByRole("button", {
+      name: "New thread in No Project",
+    });
+    const badge = projectEntry.querySelector(
+      `[data-project-badge="${NO_PROJECT_ID}"]`,
+    );
+    expect(badge?.tagName.toLowerCase()).toBe("svg");
+    expect(badge).toHaveAttribute("stroke-dasharray", "3 2");
+
+    // The project name is the sidebar project-group New Thread action.
+    await user.click(projectEntry);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create")[0]?.project_id).toBe(
+        NO_PROJECT_ID,
+      ),
+    );
   });
 });
 
