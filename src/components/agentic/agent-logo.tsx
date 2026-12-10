@@ -1,9 +1,10 @@
-import { useId } from "react";
+import { type ReactNode, useId } from "react";
 
 /**
- * Inline brand marks for the agent providers a host can offer. Codex and Claude
- * carry their brand colours, the remaining marks keep `currentColor` so they
- * follow the workbench theme, and no mark depends on a remote asset.
+ * Inline brand marks for the agent providers a host can offer. Codex, Claude
+ * and Antigravity carry their brand colours, the remaining marks keep
+ * `currentColor` so they follow the workbench theme, and no mark depends on a
+ * remote asset.
  */
 type AgentBrand = "codex" | "claude" | "opencode" | "antigravity" | "generic";
 
@@ -48,8 +49,102 @@ const CLAUDE_PATH =
 
 const OPENCODE_PATH = "M16 6H8v12h8V6zm4 16H4V2h16v20z";
 
+/**
+ * Antigravity's arch silhouette, normalised from the official favicon into the
+ * shared 24-unit viewBox. The coloured mark reuses the same outline as its mask
+ * so the monochrome and coloured forms never drift apart.
+ */
 const ANTIGRAVITY_PATH =
-  "M12 2.4c-.6 0-1.15.36-1.4.92L4.2 18.6c-.42 1 .32 2.1 1.4 2.1.54 0 1.04-.3 1.3-.78l2.06-3.82c.65-1.2 1.85-1.95 3.04-1.95s2.39.75 3.04 1.95l2.06 3.82c.26.48.76.78 1.3.78 1.08 0 1.82-1.1 1.4-2.1L13.4 3.32A1.52 1.52 0 0 0 12 2.4Zm0 4.55 2.45 5.85a4.9 4.9 0 0 0-4.9 0L12 6.95Z";
+  "M20.19 20.61C21.31 21.45 22.99 20.89 21.45 19.35C16.83 14.87 17.81 2.55 12.07 2.55C6.33 2.55 7.31 14.87 2.69 19.35C1.01 21.03 2.83 21.45 3.95 20.61C8.29 17.67 8.01 12.49 12.07 12.49C16.13 12.49 15.85 17.67 20.19 20.61Z";
+
+/** Maps the favicon's own coordinate space onto the 24-unit viewBox. */
+const ANTIGRAVITY_TRANSFORM =
+  "translate(12 12.5) scale(0.235) translate(-55.574 -57.82)";
+
+/**
+ * The official mark is a blue silhouette lit by six blurred colour blobs
+ * clipped to its own outline. Each entry keeps the favicon's shape and blur
+ * radius, and the duplicates that contributed no visible colour were dropped.
+ */
+const ANTIGRAVITY_BLOBS: ReadonlyArray<{
+  blur: number;
+  shape: ReactNode;
+}> = [
+  {
+    blur: 18.8078,
+    shape: (
+      <ellipse
+        cx="96.491"
+        cy="35.1231"
+        rx="29.5007"
+        ry="30.1492"
+        transform="rotate(76.9243 96.491 35.1231)"
+        fill="#FC413D"
+      />
+    ),
+  },
+  {
+    blur: 15.9884,
+    shape: (
+      <ellipse
+        cx="9.02988"
+        cy="41.6647"
+        rx="30.832"
+        ry="39.9417"
+        transform="rotate(74.1257 9.02988 41.6647)"
+        fill="#00B95C"
+      />
+    ),
+  },
+  {
+    blur: 13.7698,
+    shape: (
+      <ellipse
+        cx="33.5661"
+        cy="35.4043"
+        rx="33.5661"
+        ry="35.4043"
+        transform="matrix(-0.409539 0.912293 -0.912294 -0.409537 101.25 -15.1674)"
+        fill="#FBBC04"
+      />
+    ),
+  },
+  {
+    blur: 12.297,
+    shape: (
+      <path
+        d="M2.56802 149.695C-15.8116 142.48 15.5987 83.1163 23.4093 63.2203C31.22 43.3244 52.4514 33.0447 70.831 40.26C89.2107 47.4753 110.996 87.2162 103.185 107.112C95.3742 127.008 20.9477 156.91 2.56802 149.695Z"
+        fill="#3186FF"
+      />
+    ),
+  },
+  {
+    blur: 9.29385,
+    shape: (
+      <ellipse
+        cx="92.611"
+        cy="23.7962"
+        rx="44.2411"
+        ry="27.5016"
+        transform="rotate(34.0763 92.611 23.7962)"
+        fill="#FC413D"
+      />
+    ),
+  },
+  {
+    blur: 11.5027,
+    shape: (
+      <ellipse
+        cx="23.4949"
+        cy="29.5887"
+        rx="23.7071"
+        ry="13.7869"
+        transform="rotate(112.516 23.4949 29.5887)"
+        fill="#FFEE48"
+      />
+    ),
+  },
+];
 
 /** A four-point spark for any provider without a dedicated brand. */
 function GenericMark() {
@@ -89,17 +184,46 @@ function CodexMark() {
 }
 
 function AntigravityMark() {
-  const gradientId = `antigravity-gradient-${useId().replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+  const key = useId().replace(/[^a-zA-Z0-9_-]/g, "-");
+  const maskId = `antigravity-mask-${key}`;
   return (
     <>
       <defs>
-        <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#4285F4" />
-          <stop offset="50%" stopColor="#8B6BFF" />
-          <stop offset="100%" stopColor="#34A853" />
-        </linearGradient>
+        <mask
+          id={maskId}
+          maskUnits="userSpaceOnUse"
+          x="0"
+          y="0"
+          width="24"
+          height="24"
+        >
+          <path d={ANTIGRAVITY_PATH} fill="#fff" />
+        </mask>
+        {ANTIGRAVITY_BLOBS.map((blob, index) => (
+          <filter
+            key={blob.blur}
+            id={`antigravity-blur-${key}-${index}`}
+            x="-100%"
+            y="-100%"
+            width="300%"
+            height="300%"
+          >
+            <feGaussianBlur stdDeviation={blob.blur} />
+          </filter>
+        ))}
       </defs>
-      <path d={ANTIGRAVITY_PATH} fill={`url(#${gradientId})`} />
+      <g mask={`url(#${maskId})`}>
+        <g transform={ANTIGRAVITY_TRANSFORM}>
+          {ANTIGRAVITY_BLOBS.map((blob, index) => (
+            <g
+              key={blob.blur}
+              filter={`url(#antigravity-blur-${key}-${index})`}
+            >
+              {blob.shape}
+            </g>
+          ))}
+        </g>
+      </g>
     </>
   );
 }

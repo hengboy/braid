@@ -277,6 +277,72 @@ describe("brand marks and provider health indicators", () => {
     ).not.toBeNull();
   });
 
+  it("Antigravity mark masks the official arch and lights it with blobs", () => {
+    const view = render(
+      <>
+        <AgentLogo providerId="antigravity" labeled />
+        <AgentLogo providerId="antigravity" labeled />
+      </>,
+    );
+    const marks = Array.from(
+      view.container.querySelectorAll('[data-agent-logo="antigravity"]'),
+    );
+    expect(marks).toHaveLength(2);
+
+    for (const mark of marks) {
+      expect(mark).toHaveAttribute("role", "img");
+      expect(mark).toHaveAttribute("aria-label", "Antigravity");
+    }
+
+    const [first, second] = marks;
+    if (!first || !second) throw new Error("two Antigravity marks expected");
+    const arch = first.querySelector("mask path")?.getAttribute("d") ?? "";
+    expect(arch.startsWith("M20.19 20.61")).toBe(true);
+    expect(arch.trim().endsWith("Z")).toBe(true);
+
+    const filters = Array.from(first.querySelectorAll("filter feGaussianBlur"));
+    expect(filters).toHaveLength(6);
+    expect(filters.map((blur) => blur.getAttribute("stdDeviation"))).toEqual([
+      "18.8078",
+      "15.9884",
+      "13.7698",
+      "12.297",
+      "9.29385",
+      "11.5027",
+    ]);
+
+    const blobFills = Array.from(first.querySelectorAll("g[filter] > *")).map(
+      (shape) => shape.getAttribute("fill"),
+    );
+    expect(blobFills).toEqual([
+      "#FC413D",
+      "#00B95C",
+      "#FBBC04",
+      "#3186FF",
+      "#FC413D",
+      "#FFEE48",
+    ]);
+
+    const maskId = (element: Element) =>
+      element
+        .querySelector("g[mask]")
+        ?.getAttribute("mask")
+        ?.match(/url\(#([^)]+)\)/)?.[1] ?? null;
+    expect(maskId(first)).toBeTruthy();
+    expect(maskId(second)).toBeTruthy();
+    expect(maskId(first)).not.toBe(maskId(second));
+
+    view.rerender(<AgentLogo providerId="antigravity" labeled />);
+    const survivor = view.container.querySelector(
+      '[data-agent-logo="antigravity"]',
+    );
+    expect(survivor).not.toBeNull();
+    const survivorMask = survivor ? maskId(survivor) : null;
+    expect(
+      survivorMask ? document.getElementById(survivorMask) : null,
+    ).not.toBeNull();
+  });
+
   it("Claude mark uses terracotta fill with labeled image role", () => {
     const view = render(<AgentLogo providerId="claude" labeled />);
     const mark = view.container.querySelector('[data-agent-logo="claude"]');
