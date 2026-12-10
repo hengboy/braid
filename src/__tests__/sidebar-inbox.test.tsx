@@ -2440,7 +2440,7 @@ describe("project groups, sections and row interactions", () => {
     const archiveButton = within(card("row")).getByRole("button", {
       name: "Archive thread",
     });
-    expect(archiveButton).toHaveTextContent("Archive");
+    expect(archiveButton.textContent).toBe("");
 
     await user.click(
       within(card("row")).getByRole("button", { name: "Thread actions" }),

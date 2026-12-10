@@ -1,5 +1,6 @@
 import type { Thread } from "@braid/protocol-ts";
 import {
+  Archive,
   ArchiveRestore,
   ArrowLeftRight,
   Brain,
@@ -567,13 +568,12 @@ export function ThreadRow({
                   onUnarchive?.(thread.thread_id);
                 }}
                 className={cn(
-                  "inline-flex h-5 items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium text-muted-foreground transition-colors",
+                  "inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors",
                   "hover:bg-surface-raised hover:text-foreground",
                   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
                 )}
               >
-                <ArchiveRestore aria-hidden="true" className="size-3" />
-                <span>Restore</span>
+                <ArchiveRestore aria-hidden="true" className="size-3.5" />
               </button>
             ) : (
               <>
@@ -602,13 +602,12 @@ export function ThreadRow({
                     onArchive?.(thread.thread_id);
                   }}
                   className={cn(
-                    "inline-flex h-5 items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium text-muted-foreground transition-colors",
+                    "inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors",
                     "hover:bg-surface-raised hover:text-foreground",
                     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
                   )}
                 >
-                  <Check aria-hidden="true" className="size-3.5" />
-                  <span>Archive</span>
+                  <Archive aria-hidden="true" className="size-3.5" />
                 </button>
               </>
             )}

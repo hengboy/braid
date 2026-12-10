@@ -6,7 +6,7 @@ import type {
   Thread,
   Workspace,
 } from "@braid/protocol-ts";
-import { ChevronDown, ChevronRight, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, SquarePen } from "lucide-react";
 import {
   type DragEvent,
   type MouseEvent,
@@ -646,7 +646,10 @@ export function ThreadListColumn({
                                   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
                                 )}
                               >
-                                <Plus aria-hidden="true" className="size-3.5" />
+                                <SquarePen
+                                  aria-hidden="true"
+                                  className="size-3.5"
+                                />
                               </button>
                             ) : null}
                             {showProjectMenu ? (
