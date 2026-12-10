@@ -1389,7 +1389,7 @@ describe("Braid workbench app flow", () => {
       within(header).queryByRole("button", { name: /switch host:/i }),
     ).not.toBeInTheDocument();
     expect(
-      within(header).getByRole("button", { name: "Braid home" }),
+      within(header).getByRole("button", { name: "Search threads" }),
     ).toBeInTheDocument();
 
     const workspace = await screen.findByRole("region", {
@@ -1954,7 +1954,7 @@ describe("Braid workbench app flow", () => {
     });
   });
 
-  it("drives Back, Forward, Braid home and Alt arrows over thread selections", async () => {
+  it("drives Back, Forward, New Thread and Alt arrows over thread selections", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const other: Project = {
@@ -1986,7 +1986,7 @@ describe("Braid workbench app flow", () => {
     await useFolderView(user, sidebar);
     const back = screen.getByRole("button", { name: "Back" });
     const forward = screen.getByRole("button", { name: "Forward" });
-    const home = screen.getByRole("button", { name: "Braid home" });
+    const newThread = screen.getByRole("button", { name: "New Thread" });
     const projectContext = async (name: string) => {
       const pane = await screen.findByRole("region", {
         name: /thread workspace/i,
@@ -1995,7 +1995,7 @@ describe("Braid workbench app flow", () => {
     };
     expect(back).toBeDisabled();
     expect(forward).toBeDisabled();
-    expect(home).toBeInTheDocument();
+    expect(newThread).toBeInTheDocument();
     expect(
       await within(sidebar).findByText("Alpha thread"),
     ).toBeInTheDocument();
@@ -2031,7 +2031,7 @@ describe("Braid workbench app flow", () => {
       await within(await threadPane()).findByText("Alpha thread"),
     ).toBeInTheDocument();
 
-    await user.click(home);
+    await user.click(newThread);
     expect(
       screen.getByText("Hey, what should we build today?"),
     ).toBeInTheDocument();
@@ -2598,7 +2598,7 @@ describe("Braid workbench app flow", () => {
     };
 
     // The project control belongs to the home draft composer (AC-007).
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
     await chooseLabelledOption(user, /^project$/i, /other/i);
     expect(await within(sidebar).findByText("Beta thread")).toBeInTheDocument();
     expect(within(sidebar).getByText("Alpha thread")).toBeInTheDocument();
@@ -2781,7 +2781,7 @@ describe("Braid workbench app flow", () => {
     ]);
 
     renderApp(client);
-    await user.click(await screen.findByRole("button", { name: "Braid home" }));
+    await user.click(await screen.findByRole("button", { name: "New Thread" }));
     await chooseLabelledOption(user, /^project$/i, /braid/i);
     const branch = await screen.findByLabelText("Branch");
     branch.focus();
@@ -2843,7 +2843,7 @@ describe("Braid workbench app flow", () => {
     ]);
 
     renderApp(client);
-    await user.click(await screen.findByRole("button", { name: "Braid home" }));
+    await user.click(await screen.findByRole("button", { name: "New Thread" }));
     await chooseLabelledOption(user, /^project$/i, /braid/i);
     const branch = await screen.findByLabelText("Branch");
     await waitFor(() => expect(branch).toHaveTextContent("feature/current"));
@@ -3566,7 +3566,7 @@ describe("Braid workbench app flow", () => {
     // draft before submitting the second message. Plan mode is absent from the
     // combined composer, so mode changes keep interaction_mode normal.
     await screen.findByRole("heading", { name: "Auth refactor" });
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
 
     await choosePermissions(user, "Supervised");
     expect(
@@ -3654,7 +3654,7 @@ describe("Braid workbench app flow", () => {
     );
 
     await screen.findByRole("heading", { name: "Auth refactor" });
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
 
     await choosePermissions(user, "Auto");
     expect(trigger).toHaveTextContent("Auto");
@@ -5178,7 +5178,7 @@ describe("composer model cascade", () => {
     );
 
     await screen.findByRole("heading", { name: "Auth refactor" });
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
 
     // The level annotated Default still selects itself: the trigger reads
     // Medium and the submit carries the raw lowercase value.
@@ -6403,7 +6403,7 @@ describe("composer project registration and No Project context", () => {
     });
     await useFolderView(user, sidebar);
 
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
     const listbox = await composerProjectOptions(user);
     const optionNames = within(listbox)
       .queryAllByRole("option")
@@ -6424,7 +6424,7 @@ describe("composer project registration and No Project context", () => {
       expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
     );
     expect(client.http.getNoProject).toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
     await waitFor(() => expect(projectTriggerText()).toContain("No Project"));
 
     await waitFor(() =>
@@ -6454,7 +6454,7 @@ describe("composer project registration and No Project context", () => {
     );
     renderApp(client);
 
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
     await selectNoProject(user);
     await waitFor(() =>
       expect(client.http.ensureNoProject).toHaveBeenCalledTimes(1),
@@ -6503,7 +6503,7 @@ describe("composer project registration and No Project context", () => {
     });
     const mounted = renderApp(client);
 
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
     const listbox = await composerProjectOptions(user);
     await user.click(
       within(listbox).getByRole("option", { name: /^New Project$/i }),
@@ -6546,7 +6546,7 @@ describe("composer project registration and No Project context", () => {
     const rejected = fixtureClient();
     rejected.http.createProject.mockRejectedValue(new Error("403 Forbidden"));
     renderApp(rejected);
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
     const rejectedListbox = await composerProjectOptions(user);
     await user.click(
       within(rejectedListbox).getByRole("option", { name: /^New Project$/i }),
@@ -6593,7 +6593,7 @@ describe("composer project registration and No Project context", () => {
     });
 
     const mounted = renderApp(client);
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
     const listbox = await composerProjectOptions(user);
     await user.click(
       within(listbox).getByRole("option", { name: /^New Project$/i }),
@@ -6639,7 +6639,7 @@ describe("composer project registration and No Project context", () => {
         expect.objectContaining({ project_id: "proj-1", name: "braid" }),
       ]),
     );
-    await user.click(await screen.findByRole("button", { name: "Braid home" }));
+    await user.click(await screen.findByRole("button", { name: "New Thread" }));
     const cancelledListbox = await composerProjectOptions(user);
     await user.click(
       within(cancelledListbox).getByRole("option", { name: /^New Project$/i }),
@@ -11522,7 +11522,7 @@ describe("Step 3 draft landing and composer context", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("Braid home returns to the No Project draft from an open thread", async () => {
+  it("New Thread returns to the No Project draft from an open thread", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -11536,7 +11536,7 @@ describe("Step 3 draft landing and composer context", () => {
     expect(
       await screen.findByRole("heading", { name: "Open thread" }),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
     const workspace = screen.getByRole("region", { name: /thread workspace/i });
     await waitFor(() =>
       expect(
@@ -12503,7 +12503,7 @@ describe("Step 4 unified Add Project modal entries and Sources navigation", () =
     const user = userEvent.setup();
     const client = projectClient();
     renderApp(client);
-    await user.click(screen.getByRole("button", { name: "Braid home" }));
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
     const trigger = await screen.findByRole("button", { name: /^project$/i });
     await user.click(trigger);
     const listbox = await screen.findByRole("listbox");

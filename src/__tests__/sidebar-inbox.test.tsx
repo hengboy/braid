@@ -337,8 +337,8 @@ async function openThread(
   await screen.findByRole("region", { name: "Thread workspace" });
 }
 
-function homeButton(): HTMLElement {
-  return screen.getByRole("button", { name: "Braid home" });
+function newThreadButton(): HTMLElement {
+  return screen.getByRole("button", { name: "New Thread" });
 }
 
 function sidebar(): Promise<HTMLElement> {
@@ -1938,7 +1938,7 @@ describe("project groups, sections and row interactions", () => {
     renderApp(client);
     await sidebar();
     await waitFor(() => expect(card(beta.thread_id)).not.toBeNull());
-    await user.click(homeButton());
+    await user.click(newThreadButton());
     expect(
       within(threadWorkspace()).getByText("Hey, what should we build today?"),
     ).toBeInTheDocument();

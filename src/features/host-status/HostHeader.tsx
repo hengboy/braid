@@ -13,8 +13,6 @@ export type HostHeaderProps = {
   canGoForward?: boolean;
   onBack?: () => void;
   onForward?: () => void;
-  /** Returns to the empty thread workspace from anywhere in the workbench. */
-  onHome?: () => void;
   /** Collapses the desktop sidebar pane. */
   onCollapse?: () => void;
   /** Opens the conversation search dialog. */
@@ -26,10 +24,10 @@ const iconControlClass =
   "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
 
 /**
- * Sidebar brand and history row. The larger Braid mark is the home action,
- * the collapse control sits beside it, and the bounded history controls follow;
- * host status and switching live in the composer. The right edge opens the
- * conversation search dialog instead of carrying a persistent search field.
+ * Sidebar navigation row. The collapse control leads, the bounded history
+ * controls follow, and host status and switching live in the composer. The
+ * right edge opens the conversation search dialog instead of carrying a
+ * persistent search field; the New Thread toolbar button owns the home action.
  */
 export function HostHeader({
   macTitlebar = false,
@@ -37,7 +35,6 @@ export function HostHeader({
   canGoForward = false,
   onBack,
   onForward,
-  onHome,
   onCollapse,
   onSearch,
 }: HostHeaderProps) {
@@ -53,24 +50,10 @@ export function HostHeader({
     >
       <button
         type="button"
-        aria-label="Braid home"
-        title="Braid home"
-        onClick={onHome}
-        className={cn(iconControlClass, "size-9")}
-      >
-        <img
-          src="/favicon.svg"
-          alt=""
-          aria-hidden="true"
-          className="size-9 shrink-0 invert opacity-90"
-        />
-      </button>
-      <button
-        type="button"
         aria-label="Collapse sidebar"
         title="Collapse sidebar"
         onClick={onCollapse}
-        className={cn(iconControlClass, "ml-0.5")}
+        className={iconControlClass}
       >
         <PanelLeft aria-hidden="true" className="size-4" />
       </button>

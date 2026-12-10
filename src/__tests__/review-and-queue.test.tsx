@@ -674,7 +674,7 @@ describe("review workbench, queue and attachments", () => {
     );
     expect(sidebar.querySelectorAll("[data-thread-card]")).toHaveLength(1);
     const sidebarHeader = within(sidebar)
-      .getByRole("button", { name: "Braid home" })
+      .getByRole("button", { name: "Search threads" })
       .closest("header");
     if (!(sidebarHeader instanceof HTMLElement)) {
       throw new Error("sidebar header is missing");

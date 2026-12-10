@@ -654,8 +654,8 @@ export function App({ client, manager }: AppProps) {
     null,
   );
   /**
-   * The Braid mark selected the No Project draft, hiding any thread. A fresh
-   * launch starts here so the operator can chat without picking a history row.
+   * The home draft hides any thread and tool page. A fresh launch starts here
+   * so the operator can chat without picking a history row.
    */
   const [atHome, setAtHome] = useState(true);
   /**
@@ -841,12 +841,13 @@ export function App({ client, manager }: AppProps) {
     }
   };
 
-  /** Returns the Braid mark to the No Project draft workspace. */
+  /** Returns the New Thread action to the No Project draft workspace. */
   const goToHome = () => {
     setAtHome(true);
     setNewThreadProjectId(NO_PROJECT_ID);
     setExplicitThreadId(null);
     setExplicitProjectId(null);
+    setToolPage(null);
     setHistory((current) => goHome(current));
   };
 
@@ -1168,8 +1169,8 @@ export function App({ client, manager }: AppProps) {
     },
     null,
   );
-  // The draft hides any conversation, so a fresh launch and every Braid home
-  // return select no historical row. An explicit thread navigation still
+  // The draft hides any conversation, so a fresh launch and every home return
+  // select no historical row. An explicit thread navigation still
   // selects its row, and a host switch without a jump lands back on the draft.
   const selectedThreadId = atHome
     ? null
@@ -2972,7 +2973,6 @@ export function App({ client, manager }: AppProps) {
           canGoForward={historyAvailability.canForward}
           onBack={navigateBack}
           onForward={navigateForward}
-          onHome={goToHome}
           onCollapse={() => setSidebarCollapsed(true)}
           onSearch={() => setSearchOpen(true)}
         />
@@ -2990,10 +2990,7 @@ export function App({ client, manager }: AppProps) {
           size="sm"
           variant="secondary"
           title="New thread"
-          onClick={() => {
-            setToolPage(null);
-            goToHome();
-          }}
+          onClick={goToHome}
           className="w-full shrink-0 justify-start gap-1.5"
         >
           <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />

@@ -140,8 +140,8 @@ async function sidebar(): Promise<HTMLElement> {
 }
 
 function hostActionBar(side: HTMLElement): HTMLElement {
-  const home = within(side).getByRole("button", { name: "Braid home" });
-  const bar = home.closest("header") ?? home.parentElement;
+  const search = within(side).getByRole("button", { name: "Search threads" });
+  const bar = search.closest("header") ?? search.parentElement;
   if (!(bar instanceof HTMLElement)) {
     throw new Error("host action bar is missing");
   }
@@ -268,7 +268,6 @@ describe("macOS titlebar row", () => {
       expect(control).not.toHaveAttribute("data-tauri-drag-region");
     }
     // clicking header controls still works
-    within(bar).getByRole("button", { name: "Braid home" }).click();
     within(bar).getByRole("button", { name: "Back" }).click();
     within(bar).getByRole("button", { name: "Forward" }).click();
 

@@ -6,7 +6,7 @@
  * A thread entry keeps the host and project beside the thread id, so restoring
  * an entry can name the workspace it belongs to instead of guessing from the
  * current selection. The home entry stands for the empty thread workspace that
- * the Braid mark opens.
+ * the New Thread action opens.
  */
 
 /** Entries kept before the oldest selection drops off the front. */

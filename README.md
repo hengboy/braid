@@ -528,13 +528,14 @@ endpoint or a credential.
 The sidebar is the primary navigation surface: one project-grouped conversation list with a fixed
 Archived section above the footer.
 
-- **Header, host switching and startup.** The sidebar top bar pairs a larger Braid home mark with
-  Back, Forward and Collapse sidebar controls; host status and switching live in the composer
-  context bar's `Switch host: <display name>` trigger, which opens the upward-anchored host
-  switcher panel in desktop mode, shows the host name and readiness dot as static text in a
-  browser, and leaves a standalone composer on its legacy Host listbox. Startup, the Braid mark and
-  a host switch without an explicit thread jump land on the No Project draft with no historical
-  thread auto-selected, while an explicit thread row still opens that conversation.
+- **Header, host switching and startup.** The sidebar top bar pairs Back, Forward and Collapse
+  sidebar controls; the always-visible `New Thread` toolbar button below it returns to the No
+  Project draft. Host status and switching live in the composer context bar's `Switch host: <display
+  name>` trigger, which opens the upward-anchored host switcher panel in desktop mode, shows the
+  host name and readiness dot as static text in a browser, and leaves a standalone composer on its
+  legacy Host listbox. Startup, `New Thread` and a host switch without an explicit thread jump land
+  on the No Project draft with no historical thread auto-selected, while an explicit thread row
+  still opens that conversation.
 - **Draft composer.** Host, Project and Branch render in the initial draft and in a 0-turn empty
   thread; the draft names the target project's current main-checkout branch, refreshed from Git by
   the host's workspace listing. A populated or busy thread detail hides the Host, Project and
@@ -579,7 +580,7 @@ Archived section above the footer.
   highlight and Enter opens a result, and an active search replaces the scrollable list while the
   fixed Archived header stays in place. The project filter narrows the project groups and the live
   Archived projection and shows a No Project choice only while that space has threads; header
-  back/forward, `Alt+ArrowLeft`/`Alt+ArrowRight` and the Braid mark step through a bounded 50-entry
+  back/forward, `Alt+ArrowLeft`/`Alt+ArrowRight` and `New Thread` step through a bounded 50-entry
   thread history. `Mod+B` and the desktop collapse control persist `layout.sidebarCollapsed`, and an
   eight-second undo notice reverses the latest accepted arrangement, also through `Mod+Z`. The
   sidebar has no view switch or Working-shelf preference: `sidebar.mode`, `sidebar.workingShelf` and

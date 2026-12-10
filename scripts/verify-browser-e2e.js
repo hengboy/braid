@@ -548,8 +548,10 @@ async function selectHost(page, name) {
   if (!(await switcher.isVisible())) {
     const trigger = page.locator('[aria-label^="Switch host:"]');
     if ((await trigger.count()) === 0 || !(await trigger.first().isVisible())) {
-      // Thread detail hides the composer context bar; return to Braid home draft.
-      await page.getByRole("button", { name: "Braid home" }).click();
+      // Thread detail hides the composer context bar; return to the No Project draft.
+      await page
+        .getByRole("button", { name: "New Thread", exact: true })
+        .click();
     }
     await page.locator('[aria-label^="Switch host:"]').first().click();
   }
@@ -1273,7 +1275,7 @@ async function runPureBrowserProfile({
     mkdirSync(composerProjectPath, { recursive: true });
     // The registration control lives in the home draft composer; a selected
     // thread detail view hides the whole context strip.
-    await page.getByRole("button", { name: "Braid home", exact: true }).click();
+    await page.getByRole("button", { name: "New Thread", exact: true }).click();
     const composerProject = page.getByRole("button", {
       name: "Project",
       exact: true,
@@ -2867,7 +2869,7 @@ async function runDesktopBridgeProfile({
       .locator('section[data-testid="host-switcher"]')
       .waitFor({ state: "attached", timeout: DEFAULT_TIMEOUT });
     // Host trigger is in the composer context bar (fresh draft/home view).
-    await page.getByRole("button", { name: "Braid home" }).click();
+    await page.getByRole("button", { name: "New Thread", exact: true }).click();
     await page.locator('[aria-label^="Switch host:"]').first().click();
     await page
       .locator('section[data-testid="host-switcher"]')
@@ -3518,7 +3520,9 @@ async function openApprovalInbox(page) {
   if (!(await switcher.isVisible())) {
     const trigger = page.locator('[aria-label^="Switch host:"]');
     if ((await trigger.count()) === 0 || !(await trigger.first().isVisible())) {
-      await page.getByRole("button", { name: "Braid home" }).click();
+      await page
+        .getByRole("button", { name: "New Thread", exact: true })
+        .click();
     }
     await page.locator('[aria-label^="Switch host:"]').first().click();
   }
@@ -3936,7 +3940,7 @@ async function selectProject(page, name) {
   // A thread detail view hides the composer context strip, so the composer
   // project control is only observable from the home draft view.
   if ((await page.locator('button[aria-label="Project"]').count()) === 0) {
-    await page.getByRole("button", { name: "Braid home", exact: true }).click();
+    await page.getByRole("button", { name: "New Thread", exact: true }).click();
   }
   const expanded = (await row.getAttribute("aria-expanded")) === "true";
   const selected = await page.evaluate((projectName) => {

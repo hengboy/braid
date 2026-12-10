@@ -103,10 +103,10 @@ function callIdentifies(call: unknown[] | undefined, needle: string): boolean {
   );
 }
 
-/** Opens the composer Host popover from the Braid home draft. */
+/** Opens the composer Host popover from the No Project draft. */
 async function openHostPopover(): Promise<void> {
-  const home = screen.queryByRole("button", { name: "Braid home" });
-  if (home) fireEvent.click(home);
+  const newThread = screen.queryByRole("button", { name: "New Thread" });
+  if (newThread) fireEvent.click(newThread);
   const trigger = await screen.findByRole("button", { name: /switch host:/i });
   fireEvent.click(trigger);
 }
@@ -1768,7 +1768,7 @@ describe("real App workbench wiring", () => {
   it("AC-004: composer Host trigger opens upward switcher, shows pending badge, and closes on Escape/outside/host switch/Approvals", async () => {
     const h = createWiredHarness("thread-2");
     renderWiredApp(h);
-    fireEvent.click(screen.getByRole("button", { name: "Braid home" }));
+    fireEvent.click(screen.getByRole("button", { name: "New Thread" }));
     const pane = await screen.findByRole("region", {
       name: "Thread workspace",
     });
@@ -2810,7 +2810,7 @@ describe("complete approval inbox and questionnaire answering", () => {
       name: "Thread workspace",
       hidden: true,
     });
-    // openApprovals() navigates to Braid home draft to reach composer Host trigger.
+    // openApprovals() navigates to the No Project draft to reach composer Host trigger.
     expect(pane).toBeInTheDocument();
 
     fireEvent.click(
