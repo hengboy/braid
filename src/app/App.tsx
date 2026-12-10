@@ -95,22 +95,19 @@ import {
 } from "../features/projects/SidebarFooter";
 import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
 import { WorkbenchPanel } from "../features/review";
-import type { ComposerDraft } from "../features/thread/Composer";
 import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadCompletion } from "../features/thread/thread-completion";
-import {
-  groupThreadsByProject,
-  isUnstartedThread,
-  newestFirst,
-} from "../features/thread/thread-sections";
+import { groupThreadsByProject } from "../features/thread/thread-sections";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
-import { describeError, failureOf } from "../lib/errors";
+import { describeError } from "../lib/errors";
 import type { TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
+import { createdThreadFromCommand, nextCommandId } from "./command-results";
 import { planTrayAction } from "./tray-menu";
 import { useDesktopEnvironment } from "./use-desktop-environment";
+import { useProjectActions } from "./use-project-actions";
 import { useThreadArrangements } from "./use-thread-arrangements";
 import { jumpThread, useThreadNavigation } from "./use-thread-navigation";
 import { useTrayMenu } from "./use-tray-menu";
@@ -349,13 +346,6 @@ type HostDialogState = {
   hostId?: string;
 };
 
-let commandCounter = 0;
-
-function nextCommandId(): string {
-  commandCounter += 1;
-  return `cmd-${Date.now()}-${commandCounter}`;
-}
-
 const ACTIVE_STATUSES = new Set<Turn["status"]>([
   "preparing",
   "running",
@@ -403,22 +393,6 @@ function isThreadSubscribeResult(
       typeof thread.thread_id === "string" &&
       Array.isArray(record.turns),
   );
-}
-
-/**
- * Reads the thread a thread-creating command returned. The host answers with
- * the committed row either bare, directly under `data`, or nested as
- * `data.thread`.
- */
-function createdThreadFromCommand(result: unknown): Thread | null {
-  const direct = asRecord(result);
-  const data = asRecord(direct?.data);
-  for (const candidate of [direct, data, asRecord(data?.thread)]) {
-    if (candidate && typeof candidate.thread_id === "string") {
-      return candidate as unknown as Thread;
-    }
-  }
-  return null;
 }
 
 /** Placeholder workspace for a thread whose workspace row is not loaded yet. */
@@ -754,11 +728,6 @@ export function App({ client, manager }: AppProps) {
   }, []);
 
   const [commandError, setCommandError] = useState<string | null>(null);
-  /** The one project awaiting delete confirmation; the command runs only after. */
-  const [pendingProjectDelete, setPendingProjectDelete] = useState<{
-    projectId: string;
-    name: string;
-  } | null>(null);
 
   const drawerOpen = preferences.drawer?.open ?? false;
   const drawerTab = preferences.drawer?.tab ?? "diff";
@@ -896,13 +865,10 @@ export function App({ client, manager }: AppProps) {
     [filterProjectIds, knownProjects],
   );
   const {
-    atHome,
     setAtHome,
     explicitThreadId,
     setExplicitThreadId,
-    explicitProjectId,
     setExplicitProjectId,
-    newThreadProjectId,
     setNewThreadProjectId,
     selectedProjectId,
     selectedThreadId,
@@ -915,7 +881,6 @@ export function App({ client, manager }: AppProps) {
     goToHome,
     navigateBack,
     navigateForward,
-    pendingJump,
     setPendingJump,
   } = useThreadNavigation({
     client,
@@ -1311,407 +1276,43 @@ export function App({ client, manager }: AppProps) {
     [client],
   );
 
-  /**
-   * Adopts a project the host just registered: it joins the visible list when
-   * absent, becomes the New Thread and composer target, and the composite
-   * thread and workspace reads refresh for the row that did not exist before.
-   */
-  const adoptProject = async (created: Project) => {
-    const current =
-      client.store.getState().hosts[client.hostId]?.projects ?? [];
-    if (!current.some((project) => project.project_id === created.project_id)) {
-      client.store.setProjects(client.hostId, [...current, created]);
-    }
-    setExplicitProjectId(created.project_id);
-    setNewThreadProjectId(created.project_id);
-    await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: [...threadKeys.all(client.hostId), "composite"],
-      }),
-      queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(client.hostId, created.project_id)
-          .queryKey,
-      }),
-    ]);
-  };
-
-  const createProject = async (request: CreateProjectRequest) => {
-    const created = await client.http.createProject(request);
-    await adoptProject(created);
-  };
-
-  /**
-   * Selects the hidden "No Project" scratch space, ensuring it exists on a host
-   * that has not created it yet. It never joins the visible project list. It
-   * resolves after the hidden space exists and answers `false` when the ensure
-   * failed, so a caller that starts a thread there waits for the row.
-   */
-  const selectNoProject = async (): Promise<boolean> => {
-    try {
-      const existing = await client.http.getNoProject?.();
-      const hidden = existing ?? (await client.http.ensureNoProject?.());
-      if (!hidden) {
-        setCommandError("This host cannot open the No Project space.");
-        return false;
-      }
-      queryClient.setQueryData(noProjectKey, hidden);
-      setAtHome(false);
-      setNewThreadProjectId(NO_PROJECT_ID);
-      setExplicitProjectId(NO_PROJECT_ID);
-      setExplicitThreadId(null);
-      return true;
-    } catch (error) {
-      setCommandError(describeError(error));
-      return false;
-    }
-  };
-
-  /**
-   * Opens the unified Add Project modal on its Sources view. The native
-   * directory picker belongs to the modal's Local folder source, so every
-   * entry point - sidebar, filter, composer, home and command palette - takes
-   * the same keyboard-first path.
-   */
-  const openNewProject = () => {
-    setNewProjectOpen(true);
-  };
-
-  /** Registers a directory chosen in the dialog and selects the new project. */
-  const createProjectFromDialog = async (request: {
-    name: string;
-    root_path: string;
-  }) => {
-    // A rejection propagates to the dialog, which keeps itself open and shows
-    // the host's message inline; no store state changes before success.
-    await createProject(request as CreateProjectRequest);
-  };
-
-  /** Loads the host's new-project defaults for the dialog probe. */
-  const loadProjectDefaults = async (): Promise<{
-    default_projects_dir: string | null;
-  }> => {
-    const load = client.http.getProjectDefaults;
-    if (!load) {
-      throw new Error("New project creation is not supported on this host.");
-    }
-    const defaults = await load();
-    return { default_projects_dir: defaults.default_projects_dir ?? null };
-  };
-
-  /** Initializes a new local Git project and adopts the returned project. */
-  const initProjectFromDialog = async (request: InitProjectRequest) => {
-    const init = client.http.initProject;
-    if (!init) {
-      throw new Error("New project creation is not supported on this host.");
-    }
-    const created = await init(request);
-    await adoptProject(created);
-  };
-
-  const toggleAutoWorktree = async (
-    projectId: string,
-    enabled: boolean,
-  ): Promise<void> => {
-    const update = client.http.updateProject;
-    if (!update) {
-      throw new Error("project updates are unavailable");
-    }
-    const updated = await update(projectId, { auto_worktree: enabled });
-    const current =
-      client.store.getState().hosts[client.hostId]?.projects ?? [];
-    client.store.setProjects(
-      client.hostId,
-      current.map((project) =>
-        project.project_id === projectId ? updated : project,
-      ),
-    );
-  };
-
-  /**
-   * Ensures the hidden No Project space exists and caches it. Callers that
-   * create a thread there wait for the row first, because the host refuses a
-   * create for a project that does not exist yet.
-   */
-  const ensureNoProjectSpace = async (): Promise<boolean> => {
-    try {
-      if (queryClient.getQueryData(noProjectKey)) {
-        return true;
-      }
-      const hidden = await client.http.ensureNoProject?.();
-      if (!hidden) {
-        setCommandError("This host cannot open the No Project space.");
-        return false;
-      }
-      queryClient.setQueryData(noProjectKey, hidden);
-      return true;
-    } catch (error) {
-      setCommandError(describeError(error));
-      return false;
-    }
-  };
-
-  /** Creates the thread row and opens its detail for an already-ready project. */
-  const createThreadInProject = async (
-    projectId: string,
-    workspaceMode: "auto" | "worktree" | "main",
-  ) => {
-    let result: unknown;
-    try {
-      result = await client.submit({
-        method: "thread_create",
-        project_id: projectId,
-        provider: resolvedComposerDefaults.providerId,
-        model: resolvedComposerDefaults.modelId,
-        reasoning_effort: resolvedComposerDefaults.reasoningEffort,
-        permission_mode: resolvedComposerDefaults.permissionMode,
-        interaction_mode: "normal",
-        workspace_mode: workspaceMode,
-        command_id: nextCommandId(),
-      });
-    } catch (error) {
-      setCommandError(describeError(error));
-      return;
-    }
-    const created = createdThreadFromCommand(result);
-    if (!created) {
-      // A rejected command is a receipt, not a thrown error: the host answers
-      // `status: "rejected"` with the reason, so a caller that only catches
-      // exceptions would drop the failure and leave the click silent.
-      const failure = failureOf(result);
-      if (failure || asRecord(result)?.status === "rejected") {
-        setCommandError(failure ?? "The host rejected the new thread.");
-      }
-      return;
-    }
-    const current = client.store.getState().hosts[client.hostId]?.threads ?? [];
-    if (!current.some((thread) => thread.thread_id === created.thread_id)) {
-      client.store.setThreads(client.hostId, projectId, [...current, created]);
-    }
-    setExplicitProjectId(projectId);
-    setExplicitThreadId(created.thread_id);
-    // `thread_created` is committed to the new thread's own stream, which this
-    // client subscribes to only after selecting the thread. Merging the command
-    // result shows the row now, and this mutation refresh reconciles it with the
-    // committed projection.
-    await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: threadKeys.all(client.hostId),
-      }),
-      // An isolated worktree row is persisted together with the thread, but the
-      // command result carries only the thread, so the project's workspace
-      // projection must refetch for the new branch badge to appear without a
-      // reload.
-      queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
-      }),
-    ]);
-  };
-
-  /**
-   * Newest conversation of a project that has not sent its first message. The
-   * New Thread entry points resume this row so repeated clicks do not stack
-   * identical empty conversations, and its typed input and posture stay on the
-   * same thread instead of being lost with the discarded row.
-   */
-  const unstartedThreadInProject = (projectId: string): Thread | null => {
-    const rows = (threadsByProject[projectId] ?? []).filter((thread) =>
-      isUnstartedThread(thread, host?.turnsByThread[thread.thread_id]),
-    );
-    return newestFirst(rows)[0] ?? null;
-  };
-
-  const newThreadForProject = async (
-    projectId: string,
-    workspaceMode: "auto" | "worktree" | "main",
-  ) => {
-    revealProject(projectId);
-    setNewThreadProjectId(projectId);
-    // Only the mode-agnostic entry points resume a draft; an explicit worktree
-    // or main-checkout request always creates the conversation it asked for.
-    if (workspaceMode === "auto") {
-      const existing = unstartedThreadInProject(projectId);
-      if (existing) {
-        selectThread(existing.thread_id, projectId);
-        return;
-      }
-    }
-    if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
-      return;
-    }
-    setAtHome(false);
-    await createThreadInProject(projectId, workspaceMode);
-  };
-
-  const newThread = async (workspaceMode: "auto" | "worktree" | "main") => {
-    if (!newThreadProjectTarget) {
-      return;
-    }
-    await newThreadForProject(newThreadProjectTarget, workspaceMode);
-  };
-
-  /**
-   * Starts a thread in an explicit project when one is supplied, so a caller
-   * that just changed the pending target does not depend on that state update
-   * having flushed before the command dispatches. An explicit hidden target is
-   * already ensured by its caller; the pending-target path still ensures it.
-   */
-  const newThreadInProject = async (
-    workspaceMode: "auto" | "worktree" | "main",
-    projectId?: string,
-  ) => {
-    const target = projectId ?? newThreadProjectTarget;
-    if (!target) {
-      return;
-    }
-    if (projectId === undefined) {
-      await newThreadForProject(target, workspaceMode);
-      return;
-    }
-    revealProject(target);
-    setNewThreadProjectId(target);
-    if (workspaceMode === "auto") {
-      const existing = unstartedThreadInProject(target);
-      if (existing) {
-        selectThread(existing.thread_id, target);
-        return;
-      }
-    }
-    setAtHome(false);
-    await createThreadInProject(target, workspaceMode);
-  };
-
-  /** Deletes a project; its committed event drops the rows and their threads. */
-  const deleteProject = async (projectId: string) => {
-    await runCommand({ method: "project_delete", project_id: projectId });
-  };
-
-  /** Opens the confirmation for one project instead of deleting it at once. */
-  const requestProjectDelete = (projectId: string) => {
-    const project = projects.find((item) => item.project_id === projectId);
-    setPendingProjectDelete({ projectId, name: project?.name ?? projectId });
-  };
-
-  const confirmProjectDelete = async () => {
-    const pending = pendingProjectDelete;
-    if (!pending) {
-      return;
-    }
-    setPendingProjectDelete(null);
-    await deleteProject(pending.projectId);
-  };
-
-  /** Reveals a local checkout through the desktop shell's file manager. */
-  const revealProjectInFileManager = async (project: Project) => {
-    try {
-      const platform = await getPlatform();
-      await platform.revealInFileManager(project.root_path);
-    } catch (error) {
-      setCommandError(describeError(error));
-    }
-  };
-
-  const submitMessage = (draft: ComposerDraft): Promise<boolean> => {
-    if (selectedThread) {
-      void runCommand({
-        method: "message_submit",
-        thread_id: selectedThread.thread_id,
-        message: { text: draft.text, attachments: draft.attachments },
-        dispatch_mode: draft.dispatchMode,
-        delivery_intent: draft.deliveryIntent,
-        interaction_mode: draft.interactionMode,
-        permission_mode: draft.permissionMode,
-        provider: draft.provider,
-        model: draft.model,
-        reasoning_effort: draft.reasoningEffort,
-      });
-      return Promise.resolve(true);
-    }
-    const targetProjectId = newThreadProjectTarget;
-    if (!targetProjectId) {
-      return Promise.resolve(false);
-    }
-    return startThreadFromDraft(targetProjectId, draft);
-  };
-
-  /**
-   * Creates a thread for a draft submission and sends its first message. The
-   * hidden No Project space is ensured first, because the host rejects a
-   * thread_create for a project row that does not exist yet. A failure leaves
-   * the draft untouched and reports through the dismissible command error.
-   */
-  const startThreadFromDraft = async (
-    projectId: string,
-    draft: ComposerDraft,
-  ): Promise<boolean> => {
-    try {
-      if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
-        return false;
-      }
-      const result = await runCommand({
-        method: "thread_create",
-        project_id: projectId,
-        provider: draft.provider,
-        model: draft.model,
-        reasoning_effort: draft.reasoningEffort,
-        permission_mode: draft.permissionMode,
-        interaction_mode: draft.interactionMode,
-        workspace_mode: "auto",
-      });
-      if (asRecord(result)?.ok === false) {
-        return false;
-      }
-      const created = createdThreadFromCommand(result);
-      if (!created) {
-        const failure = failureOf(result);
-        if (failure || asRecord(result)?.status === "rejected") {
-          setCommandError(failure ?? "The host rejected the new thread.");
-        }
-        return false;
-      }
-      const current =
-        client.store.getState().hosts[client.hostId]?.threads ?? [];
-      if (!current.some((thread) => thread.thread_id === created.thread_id)) {
-        client.store.setThreads(client.hostId, projectId, [
-          ...current,
-          created,
-        ]);
-      }
-      const submitted = await runCommand({
-        method: "message_submit",
-        thread_id: created.thread_id,
-        message: { text: draft.text, attachments: draft.attachments },
-        dispatch_mode: draft.dispatchMode,
-        delivery_intent: draft.deliveryIntent,
-        interaction_mode: draft.interactionMode,
-        permission_mode: draft.permissionMode,
-        provider: draft.provider,
-        model: draft.model,
-        reasoning_effort: draft.reasoningEffort,
-      });
-      if (asRecord(submitted)?.ok === false) {
-        setCommandError(
-          describeError(
-            asRecord(submitted)?.error ?? "The message could not be sent.",
-          ),
-        );
-        return false;
-      }
-      // Navigation follows the accepted submit: the created row stays in the
-      // store, but a rejected first message must leave the draft mounted so its
-      // text and attachments survive for a retry.
-      setNewThreadProjectId(projectId);
-      setExplicitProjectId(projectId);
-      setExplicitThreadId(created.thread_id);
-      setAtHome(false);
-      void queryClient.invalidateQueries({
-        queryKey: threadKeys.all(client.hostId),
-      });
-      return true;
-    } catch (error) {
-      setCommandError(describeError(error));
-      return false;
-    }
-  };
+  const {
+    createProject,
+    openNewProject,
+    selectNoProject,
+    createProjectFromDialog,
+    loadProjectDefaults,
+    initProjectFromDialog,
+    toggleAutoWorktree,
+    newThreadForProject,
+    newThread,
+    newThreadInProject,
+    pendingProjectDelete,
+    requestProjectDelete,
+    confirmProjectDelete,
+    cancelProjectDelete,
+    revealProjectInFileManager,
+    submitMessage,
+  } = useProjectActions({
+    client,
+    queryClient,
+    noProjectKey,
+    resolvedComposerDefaults,
+    newThreadProjectTarget,
+    selectedThread,
+    projects,
+    revealProject,
+    runCommand,
+    selectThread,
+    setAtHome,
+    setNewThreadProjectId,
+    setExplicitProjectId,
+    setExplicitThreadId,
+    setCommandError,
+    setNewProjectOpen,
+    threadsByProject,
+    turnsByThread: host?.turnsByThread,
+  });
 
   const renameThread = (threadId: string, title: string) => {
     // Renaming acts on a row, so that row stays the visible thread even when
@@ -2845,7 +2446,7 @@ export function App({ client, manager }: AppProps) {
         open={pendingProjectDelete !== null}
         onOpenChange={(next) => {
           if (!next) {
-            setPendingProjectDelete(null);
+            cancelProjectDelete();
           }
         }}
         title="Delete project"
@@ -2859,7 +2460,7 @@ export function App({ client, manager }: AppProps) {
           <Button
             size="sm"
             variant="secondary"
-            onClick={() => setPendingProjectDelete(null)}
+            onClick={() => cancelProjectDelete()}
           >
             Cancel
           </Button>
