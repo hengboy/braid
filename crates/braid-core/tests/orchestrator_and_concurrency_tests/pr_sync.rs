@@ -1,7 +1,5 @@
 use super::*;
 
-use super::*;
-
 use braid_core::ports::{PortError, PullRequestPort, PullRequestSyncRequest};
 use braid_core::runtime::RuntimePorts;
 use braid_protocol::error::ErrorCode;
