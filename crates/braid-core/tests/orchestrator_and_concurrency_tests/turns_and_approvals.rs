@@ -1,0 +1,1437 @@
+use super::*;
+
+// REQ-003 / AC-005: a permission-only override persists full access and leaves normal intact.
+#[tokio::test]
+async fn full_access_override_preserves_normal_interaction_and_reaches_provider() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let response = rig
+        .submit(
+            "mode-permission-only",
+            message(
+                &rig.tid,
+                "run it directly",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                Some(PermissionMode::FullAccess),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let stored = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(stored.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(stored.interaction_mode, InteractionMode::Normal);
+
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(
+        events.iter().any(|entry| matches!(
+            &entry.event,
+            ServerEvent::ThreadUpdated { thread }
+                if thread.permission_mode == PermissionMode::FullAccess
+                    && thread.interaction_mode == InteractionMode::Normal
+        )),
+        "a thread update carrying full access and normal must be emitted"
+    );
+
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            async move { !provider.contexts().is_empty() }
+        })
+        .await
+    );
+    let contexts: Vec<TurnContext> = rig.provider.contexts();
+    let context = contexts.last().expect("turn context");
+    assert_eq!(context.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(context.interaction_mode, InteractionMode::Normal);
+    rig.handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: switching provider drops the stale session and closes it on the old adapter.
+#[tokio::test]
+async fn provider_switch_clears_stale_session_id_and_closes_prior_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let alpha = Arc::new(MockProvider::new("alpha", caps(true, true, true)));
+    let beta = Arc::new(MockProvider::new("beta", caps(true, true, true)));
+    alpha.queue_turn(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    beta.queue_turn(gated());
+    let (storage, handle) = runtime(dir.path(), vec![alpha.clone(), beta.clone()]).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "switch-thread-create",
+        &pid,
+        "alpha",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+
+    let first = handle
+        .submit(envelope(
+            "switch-first",
+            message(
+                &tid,
+                "first turn",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    alpha.release_start();
+    let storage_for_session = storage.clone();
+    let tid_for_session = tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_for_session.clone();
+            let tid = tid_for_session.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|thread| thread.provider_session_id)
+                    .is_some()
+            }
+        })
+        .await
+    );
+    let prior_session = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists")
+        .provider_session_id
+        .expect("first turn established a provider session");
+
+    let switched = handle
+        .submit(envelope(
+            "switch-second",
+            message(
+                &tid,
+                "resume on beta",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                Some("beta"),
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("switch submit");
+    assert_eq!(switched.data["dispatch"], "queue_after_active");
+    let cancelled = handle
+        .submit(envelope(
+            "switch-release",
+            Command::TurnCancel {
+                thread_id: tid.clone(),
+                turn_id: first_id,
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("cancel first turn");
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+
+    assert!(
+        wait_until(|| {
+            let beta = beta.clone();
+            async move { beta.start_calls() >= 1 }
+        })
+        .await
+    );
+    let after_switch = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        after_switch.provider_session_id, None,
+        "a switched thread must not carry the replaced provider's session"
+    );
+    assert_eq!(
+        alpha.close_session_calls(),
+        vec![prior_session],
+        "the replaced provider must close exactly its prior session"
+    );
+    handle.shutdown().await;
+}
+
+// REQ-003 / AC-005: shutdown closes an active session and closes nothing when idle.
+#[tokio::test]
+async fn shutdown_closes_active_session_and_idle_shutdown_closes_nothing() {
+    let active = Rig::new(caps(true, true, true), Some(gated())).await;
+    let submitted = active.send("shutdown-first", "hold this turn").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(active.active(&turn_id).await);
+    let session_id = format!("mock-session-{turn_id}");
+    active.handle.shutdown().await;
+    assert_eq!(active.provider.close_session_calls(), vec![session_id]);
+
+    let idle = Rig::new(caps(true, true, true), None).await;
+    idle.handle.shutdown().await;
+    assert!(idle.provider.close_session_calls().is_empty());
+}
+
+// A fresh turn exposes per-session environment through the provider context.
+#[tokio::test]
+async fn fresh_turn_context_has_empty_session_environment() {
+    let rig = Rig::new(caps(true, true, true), None).await;
+    let submitted = rig.send("env-fresh", "hello").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    assert!(rig.status(&turn_id, TurnStatus::Completed).await);
+    let contexts: Vec<TurnContext> = rig.provider.contexts();
+    let context = contexts.last().expect("turn context");
+    assert!(
+        context.env.is_empty(),
+        "a fresh turn must start with no session-specific environment"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-005(c): a submission made while a real cancellation is in flight must be forced into the
+// queue, not steered into or started alongside the stopping turn.
+#[tokio::test]
+async fn stopping_teardown_forces_queued_submission_end_to_end() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            gate_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let first = rig.send("stop-first", "hold this turn").await;
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.active(&first_id).await);
+    rig.provider.release_start();
+    assert!(rig.status(&first_id, TurnStatus::Running).await);
+
+    let handle = rig.handle.clone();
+    let cancel_thread = rig.tid.clone();
+    let cancel_turn = first_id.clone();
+    let cancel_task = tokio::spawn(async move {
+        handle
+            .submit(envelope(
+                "stop-cancel",
+                Command::TurnCancel {
+                    thread_id: cancel_thread,
+                    turn_id: cancel_turn,
+                    hold_queue: false,
+                },
+            ))
+            .await
+            .expect("cancel submit")
+    });
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            async move { provider.cancel_calls() >= 1 }
+        })
+        .await,
+        "the provider cancel must be in flight"
+    );
+
+    let cancel_response = cancel_task.await.expect("cancel task join");
+    assert_eq!(cancel_response.status, CommandStatus::Accepted);
+
+    let handle = rig.handle.clone();
+    let submit_thread = rig.tid.clone();
+    let submit_task = tokio::spawn(async move {
+        handle
+            .submit(envelope(
+                "stop-during-teardown",
+                message(
+                    &submit_thread,
+                    "during teardown",
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .await
+            .expect("message submit")
+    });
+    let response = submit_task.await.expect("submit task join");
+    assert_eq!(
+        response.data["dispatch"], "queue_after_active",
+        "a submission during stopping teardown must be forced into the queue"
+    );
+    let queued_id = response.data["queued_turn_id"]
+        .as_str()
+        .expect("queued turn id")
+        .to_owned();
+    let queued = rig
+        .storage
+        .get_turn(&queued_id)
+        .await
+        .expect("queued lookup")
+        .expect("queued turn exists");
+    assert_eq!(queued.status, TurnStatus::Queued);
+    assert_eq!(queued.user_message.text, "during teardown");
+    assert!(queued.steer_when_ready_turn_id.is_none());
+    assert_eq!(
+        rig.provider.start_calls(),
+        1,
+        "no turn may start during teardown"
+    );
+
+    rig.provider.release_cancel();
+    assert!(rig.status(&first_id, TurnStatus::Cancelled).await);
+    rig.handle.shutdown().await;
+}
+
+// AC-005(d): auto delivery against a preparing, steering-capable turn stages until ready.
+#[tokio::test]
+async fn auto_delivery_against_preparing_turn_stages_in_policy() {
+    let preparing = ActiveTurn {
+        turn_id: "turn-preparing".to_owned(),
+        status: TurnStatus::Preparing,
+        provider: "codex".to_owned(),
+        stopping: false,
+    };
+    let request = DispatchRequest {
+        requested: DispatchMode::StartImmediately,
+        intent: DeliveryIntent::Auto,
+        provider: None,
+        text: "auto message".to_owned(),
+    };
+    assert_eq!(
+        decide(Some(&preparing), &caps(true, true, true), &request, "codex"),
+        DispatchDecision::StageForReady {
+            target_turn_id: "turn-preparing".to_owned(),
+        },
+        "start_immediately + auto against a preparing turn must stage, not steer early"
+    );
+}
+
+#[tokio::test]
+async fn auto_delivery_against_preparing_turn_stages_and_steers_when_ready() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let first = rig.send("auto-first", "target turn").await;
+    let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&target_id, TurnStatus::Preparing).await);
+
+    let staged = rig.send("auto-staged", "stage auto").await;
+    assert_eq!(
+        staged.data["dispatch"], "stage_for_ready",
+        "auto delivery against a preparing turn must stage rather than steer early"
+    );
+    let staged_id = staged.data["queued_turn_id"]
+        .as_str()
+        .expect("staged turn id")
+        .to_owned();
+    let staged_row = rig
+        .storage
+        .get_turn(&staged_id)
+        .await
+        .expect("staged lookup")
+        .expect("staged turn exists");
+    assert_eq!(staged_row.status, TurnStatus::Queued);
+    assert_eq!(
+        staged_row.steer_when_ready_turn_id.as_deref(),
+        Some(target_id.as_str())
+    );
+
+    rig.provider.release_start();
+    assert!(rig.status(&target_id, TurnStatus::Running).await);
+    assert!(rig.steered("stage auto").await);
+    let after = rig
+        .storage
+        .get_turn(&staged_id)
+        .await
+        .expect("staged lookup after ready")
+        .expect("staged turn exists");
+    assert!(after.steer_when_ready_turn_id.is_none());
+    assert_ne!(after.status, TurnStatus::Queued);
+    rig.handle.shutdown().await;
+}
+
+// AC-005(e): only the first of several staged messages joins the ready turn; the rest become
+// ordinary ordered queued turns with no dangling stage marker.
+#[tokio::test]
+async fn multiple_staged_steers_converge_to_one_steer_and_one_ordered_queued_turn() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let first = rig.send("multi-first", "target turn").await;
+    let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&target_id, TurnStatus::Preparing).await);
+
+    let a = rig.steer("multi-stage-a", "first staged").await;
+    let b = rig.steer("multi-stage-b", "second staged").await;
+    assert_eq!(a.data["dispatch"], "stage_for_ready");
+    assert_eq!(b.data["dispatch"], "stage_for_ready");
+    let a_id = a.data["queued_turn_id"].as_str().expect("id").to_owned();
+    let b_id = b.data["queued_turn_id"].as_str().expect("id").to_owned();
+
+    rig.provider.release_start();
+    assert!(rig.status(&target_id, TurnStatus::Running).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let inputs = rig.provider.steer_inputs();
+    assert_eq!(
+        inputs.len(),
+        1,
+        "exactly one staged message may be steered into the ready turn"
+    );
+    assert_eq!(inputs[0].text, "first staged");
+
+    let turns = rig
+        .storage
+        .list_turns(&rig.tid)
+        .await
+        .expect("turns after ready");
+    let a_after = turns
+        .iter()
+        .find(|turn| turn.turn_id == a_id)
+        .expect("first staged after");
+    let b_after = turns
+        .iter()
+        .find(|turn| turn.turn_id == b_id)
+        .expect("second staged after");
+    assert!(a_after.steer_when_ready_turn_id.is_none());
+    assert_ne!(a_after.status, TurnStatus::Queued);
+    assert_eq!(
+        b_after.status,
+        TurnStatus::Queued,
+        "the second staged message must become an ordinary queued turn"
+    );
+    assert!(b_after.steer_when_ready_turn_id.is_none());
+    let position = b_after.queue_position.expect("monotonic queue position");
+    let max_other = turns
+        .iter()
+        .filter(|turn| turn.turn_id != b_id && turn.status == TurnStatus::Queued)
+        .filter_map(|turn| turn.queue_position)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        position > max_other,
+        "the demoted turn must sort after existing queued turns"
+    );
+    let orphaned = turns
+        .iter()
+        .filter(|turn| turn.steer_when_ready_turn_id.as_deref() == Some(target_id.as_str()))
+        .count();
+    assert_eq!(orphaned, 0, "no staged row may be left orphaned");
+    rig.handle.shutdown().await;
+}
+
+// AC-005(e): when the staged target completes, the demoted second message must dequeue on its own
+// instead of remaining queued forever with a dangling stage marker. The mock always reports
+// TurnStarted before TurnCompleted, so the drivable ending is ready-then-complete.
+#[tokio::test]
+async fn demoted_second_staged_message_starts_after_target_completes() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            gate_start: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let first = rig.send("complete-first", "target turn").await;
+    let target_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&target_id, TurnStatus::Preparing).await);
+
+    let a = rig.steer("complete-stage-a", "first staged").await;
+    let b = rig.steer("complete-stage-b", "second staged").await;
+    assert_eq!(a.data["dispatch"], "stage_for_ready");
+    assert_eq!(b.data["dispatch"], "stage_for_ready");
+    let b_id = b.data["queued_turn_id"].as_str().expect("id").to_owned();
+
+    rig.provider.release_start();
+    assert!(rig.status(&target_id, TurnStatus::Completed).await);
+    assert!(
+        rig.start_calls(2).await,
+        "the demoted second staged message must start as its own turn"
+    );
+    let second = rig
+        .storage
+        .get_turn(&b_id)
+        .await
+        .expect("second lookup")
+        .expect("second turn exists");
+    assert!(matches!(
+        second.status,
+        TurnStatus::Preparing | TurnStatus::Running | TurnStatus::Completed
+    ));
+    assert!(second.steer_when_ready_turn_id.is_none());
+    assert_eq!(second.user_message.text, "second staged");
+    let orphaned = rig
+        .storage
+        .list_turns(&rig.tid)
+        .await
+        .expect("turns")
+        .iter()
+        .any(|turn| turn.steer_when_ready_turn_id.as_deref() == Some(target_id.as_str()));
+    assert!(!orphaned, "no staged row may retain a dangling marker");
+    rig.handle.shutdown().await;
+}
+
+// AC-006: an answered question is stored as answered, attributed to the client, and delivered to
+// the provider as a structured answer rather than a tool-approval decision.
+#[tokio::test]
+async fn answered_question_persists_answer_and_calls_respond_user_input() {
+    let rig = QuestionRig::new(question_script()).await;
+    let submitted = rig.send("question-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    assert_eq!(approval.kind, ApprovalKind::UserInputQuestion);
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "question-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                    answers: None,
+                    answers_grouped: None,
+                },
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one respond_user_input call"
+    );
+
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Answered);
+    assert_ne!(stored.status, ApprovalStatus::Approved);
+    assert_eq!(stored.resolved_by_client.as_deref(), Some("web-ui"));
+    assert_eq!(
+        stored.decision.as_ref().and_then(|d| d.answer.as_deref()),
+        Some("option-b")
+    );
+
+    let answers = rig.provider.user_input_answers();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].0, request_id);
+    assert_eq!(
+        answers[0].1.answers.first().map(|answer| answer.as_str()),
+        Some("option-b")
+    );
+    assert!(
+        rig.provider
+            .tool_decisions()
+            .iter()
+            .all(|(id, _)| id != &request_id),
+        "no tool-approval decision may be sent for the answered question"
+    );
+
+    rig.wait_for_completion(&turn_id).await;
+    assert!(pending_approvals(&rig.storage, &rig.tid).await.is_empty());
+    assert!(
+        rig.handle
+            .subscribe_thread(&rig.tid, 0)
+            .await
+            .expect("subscribe")
+            .approvals
+            .is_empty()
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-006 regression guard: the existing tool-approval path still persists Approved and still
+// reaches the provider through respond_approval.
+#[tokio::test]
+async fn approved_tool_approval_still_calls_respond_approval() {
+    let rig = QuestionRig::new(approval_script(false)).await;
+    let submitted = rig.send("tool-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    assert_eq!(approval.kind, ApprovalKind::ToolApproval);
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "tool-approve",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: Some("cli-1".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.tool_decisions().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one respond_approval call"
+    );
+
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Approved);
+    assert_eq!(stored.resolved_by_client.as_deref(), Some("cli-1"));
+    let decisions = rig.provider.tool_decisions();
+    assert_eq!(decisions[0].0, request_id);
+    assert_eq!(decisions[0].1.outcome, ApprovalOutcome::Approved);
+    assert!(rig.provider.user_input_answers().is_empty());
+
+    rig.wait_for_completion(&turn_id).await;
+    assert!(pending_approvals(&rig.storage, &rig.tid).await.is_empty());
+    rig.handle.shutdown().await;
+}
+
+// AC-006: a second response for the same approval id is already accepted and sends no extra
+// provider response on either the question or the tool-approval path.
+#[tokio::test]
+async fn duplicate_resolution_sends_no_second_provider_response() {
+    let question = QuestionRig::new(question_script()).await;
+    question.send("dup-question-submit").await;
+    let question_approval = question.wait_for_pending().await;
+    let first = question
+        .submit(
+            "dup-question-first",
+            Command::ApprovalRespond {
+                thread_id: question.tid.clone(),
+                approval_id: question_approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                    answers: None,
+                    answers_grouped: None,
+                },
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let provider = question.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await
+    );
+    let second = question
+        .submit(
+            "dup-question-second",
+            Command::ApprovalRespond {
+                thread_id: question.tid.clone(),
+                approval_id: question_approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                    answers: None,
+                    answers_grouped: None,
+                },
+                client_id: Some("other-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(second.status, CommandStatus::AlreadyAccepted);
+    assert_eq!(second.data["already_resolved"], true);
+    assert_eq!(question.provider.user_input_answers().len(), 1);
+    assert!(question.provider.tool_decisions().is_empty());
+    question.handle.shutdown().await;
+
+    let tool = QuestionRig::new(approval_script(false)).await;
+    tool.send("dup-tool-submit").await;
+    let tool_approval = tool.wait_for_pending().await;
+    let first = tool
+        .submit(
+            "dup-tool-first",
+            Command::ApprovalRespond {
+                thread_id: tool.tid.clone(),
+                approval_id: tool_approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: None,
+            },
+        )
+        .await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let provider = tool.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.tool_decisions().len() == 1 }
+        })
+        .await
+    );
+    let second = tool
+        .submit(
+            "dup-tool-second",
+            Command::ApprovalRespond {
+                thread_id: tool.tid.clone(),
+                approval_id: tool_approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: Some("other-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(second.status, CommandStatus::AlreadyAccepted);
+    assert_eq!(second.data["already_resolved"], true);
+    assert_eq!(tool.provider.tool_decisions().len(), 1);
+    assert!(tool.provider.user_input_answers().is_empty());
+    tool.handle.shutdown().await;
+}
+
+// REQ-014 / AC-019: a two-field question resolves only when one non-blank answer per required
+// field arrives, and the provider receives both answers in field order.
+#[tokio::test]
+async fn two_field_question_resolves_with_ordered_answers() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    let submitted = rig.send("two-field-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    assert_eq!(approval.kind, ApprovalKind::UserInputQuestion);
+    assert_eq!(
+        approval.request.payload["questions"]
+            .as_array()
+            .expect("question list")
+            .len(),
+        2,
+        "the pending payload must carry both required fields: {:?}",
+        approval.request.payload
+    );
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "two-field-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one structured answer"
+    );
+    let answers = rig.provider.user_input_answers();
+    assert_eq!(answers[0].0, request_id);
+    assert_eq!(
+        answers[0].1.answers,
+        vec!["option-b".to_owned(), "option-d".to_owned()],
+        "both answers must reach the provider in field order"
+    );
+    assert!(
+        rig.provider.tool_decisions().is_empty(),
+        "an answered question must not be sent as a tool-approval decision"
+    );
+
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Answered);
+    assert_eq!(
+        decision_answers(stored.decision.as_ref().expect("decision")),
+        json!(["option-b", "option-d"]),
+        "the persisted decision must keep the ordered answers"
+    );
+
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
+}
+
+// REQ-014 / AC-019: a multi-select question submits every selected value per field while the
+// ordered single-value projection and the history row stay aligned with the asked questions.
+#[tokio::test]
+async fn grouped_answers_reach_the_provider_and_the_history_row() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    let submitted = rig.send("grouped-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "grouped-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_groups(&[&["option-a", "option-b"], &["option-d"]]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one structured answer"
+    );
+    let answers = rig.provider.user_input_answers();
+    assert_eq!(answers[0].0, request_id);
+    assert_eq!(
+        answers[0].1.groups,
+        vec![
+            vec!["option-a".to_owned(), "option-b".to_owned()],
+            vec!["option-d".to_owned()],
+        ],
+        "every selected value must reach the provider per field"
+    );
+    assert_eq!(
+        answers[0].1.answers,
+        vec!["option-a".to_owned(), "option-d".to_owned()],
+        "the single-value projection keeps one answer per field"
+    );
+
+    let activities = user_question_activities(&rig.storage, &rig.tid).await;
+    let questions = activities[0]["payload"]["questions"]
+        .as_array()
+        .expect("question history");
+    assert_eq!(
+        questions[0]["answer"],
+        json!("option-a, option-b"),
+        "the history row joins a multi-select answer for display"
+    );
+
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
+}
+
+// A provider that rejects a resolved answer must fail the turn at once: the approval is already
+// reported as delivered, so without this the turn would only end when the silence watchdog fired.
+#[tokio::test]
+async fn refused_question_delivery_fails_the_turn_immediately() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    rig.provider.fail_user_input.store(true, Ordering::SeqCst);
+    let submitted = rig.send("delivery-fail-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    let response = rig
+        .submit(
+            "delivery-fail-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let turn = rig
+            .storage
+            .get_turn(&turn_id)
+            .await
+            .expect("turn lookup")
+            .expect("turn exists");
+        if turn.status == TurnStatus::Failed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a refused answer must fail the turn instead of leaving it running: {turn:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    rig.handle.shutdown().await;
+}
+
+// REQ-014 / AC-019 counterexample: an empty selection group for a required field never resolves
+// the question, even though the other field is answered.
+#[tokio::test]
+async fn empty_group_for_a_required_field_leaves_the_question_pending() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    rig.send("empty-group-submit").await;
+    let approval = rig.wait_for_pending().await;
+
+    let response = rig
+        .submit(
+            "empty-group-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_groups(&[&[], &["option-d"]]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_ne!(
+        response.data["status"],
+        json!("answered"),
+        "an empty required group must not report the question answered: {:?}",
+        response.data
+    );
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Pending);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(rig.provider.user_input_answers().is_empty());
+    rig.handle.shutdown().await;
+}
+
+// REQ-014 / AC-019 counterexample: fewer answers than required fields, or a whitespace-only
+// answer, never resolves the question and never reaches the provider.
+#[tokio::test]
+async fn partial_or_blank_answers_leave_the_question_pending() {
+    for case in [vec!["option-b"], vec!["option-b", "   "]] {
+        let rig = QuestionRig::new(two_field_question_script()).await;
+        rig.send("partial-submit").await;
+        let approval = rig.wait_for_pending().await;
+
+        let response = rig
+            .submit(
+                "partial-answer",
+                Command::ApprovalRespond {
+                    thread_id: rig.tid.clone(),
+                    approval_id: approval.approval_id.clone(),
+                    decision: answered_with_answers(&case),
+                    client_id: Some("web-ui".to_owned()),
+                },
+            )
+            .await;
+        assert_ne!(
+            response.data["status"],
+            json!("answered"),
+            "a partial answer must not report the question answered: {:?} for {case:?}",
+            response.data
+        );
+
+        let stored = rig
+            .storage
+            .get_approval(&approval.approval_id)
+            .await
+            .expect("approval lookup")
+            .expect("approval exists");
+        assert_eq!(
+            stored.status,
+            ApprovalStatus::Pending,
+            "a partial answer must leave the approval pending: {case:?}"
+        );
+
+        // Give any stray provider delivery a chance to arrive before asserting that none did.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            rig.provider.user_input_answers().is_empty(),
+            "no partial answer may reach the provider: {case:?}"
+        );
+        assert!(
+            user_question_activities(&rig.storage, &rig.tid)
+                .await
+                .is_empty(),
+            "an unresolved question must not commit a history activity: {case:?}"
+        );
+        rig.handle.shutdown().await;
+    }
+}
+
+// REQ-014 / AC-019 legacy path: a one-field question still resolves from the single `answer`
+// field, and the submitted answer is recorded as a one-element ordered answer list.
+#[tokio::test]
+async fn legacy_single_answer_resolves_and_is_recorded() {
+    let rig = QuestionRig::new(question_script()).await;
+    let submitted = rig.send("legacy-answer-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+
+    let response = rig
+        .submit(
+            "legacy-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: ApprovalDecision {
+                    outcome: ApprovalOutcome::Answered,
+                    modified_input: None,
+                    answer: Some("option-b".to_owned()),
+                    answers: None,
+                    answers_grouped: None,
+                },
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive the single legacy answer"
+    );
+    assert_eq!(
+        rig.provider.user_input_answers()[0].1.answers,
+        vec!["option-b".to_owned()],
+        "the legacy single answer must arrive as a one-element ordered list"
+    );
+
+    let activities = user_question_activities(&rig.storage, &rig.tid).await;
+    assert_eq!(activities.len(), 1, "{activities:?}");
+    assert_eq!(activities[0]["payload"]["answers"], json!(["option-b"]));
+
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
+}
+
+// REQ-014 / AC-020: resolving an answered question commits exactly one resolved `user_question`
+// history activity in the same transaction as the approval resolution, and a replayed decision
+// never duplicates it.
+#[tokio::test]
+async fn answered_question_commits_one_history_activity_and_replays_do_not_duplicate_it() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    let submitted = rig.send("history-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+
+    let response = rig
+        .submit(
+            "history-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    // The command returns only after its transaction commits, so an immediate read shows the
+    // approval resolution and the history activity landing together.
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Answered);
+
+    let activities = user_question_activities(&rig.storage, &rig.tid).await;
+    assert_eq!(
+        activities.len(),
+        1,
+        "one resolved question must commit exactly one history activity: {activities:?}"
+    );
+    let activity = &activities[0];
+    assert_eq!(activity["thread_id"], json!(rig.tid.clone()));
+    assert_eq!(activity["turn_id"], json!(turn_id.clone()));
+    let activity_id = activity["activity_id"]
+        .as_str()
+        .expect("a committed history activity carries an id");
+    assert!(!activity_id.is_empty());
+    assert_ne!(activity_id, approval.approval_id);
+    assert_eq!(
+        activity["payload"]["answers"],
+        json!(["option-b", "option-d"]),
+        "the history activity must carry the submitted answers in order"
+    );
+    let payload = activity["payload"].to_string();
+    assert!(
+        payload.contains("zeta") && payload.contains("alpha"),
+        "the history activity must carry both questions: {payload}"
+    );
+    assert!(
+        payload.contains("Which branch?") && payload.contains("Which reviewer?"),
+        "the history activity must carry the question text: {payload}"
+    );
+    assert!(
+        !payload.contains("draft"),
+        "the history activity must not carry unresolved draft text: {payload}"
+    );
+
+    // A replay from another connected client is already accepted and writes nothing.
+    let replay = rig
+        .submit(
+            "history-answer-replay",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("other-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        replay.status,
+        CommandStatus::AlreadyAccepted,
+        "{:?}",
+        replay.data
+    );
+    assert_eq!(
+        user_question_activities(&rig.storage, &rig.tid).await.len(),
+        1,
+        "a replayed decision must not duplicate the history activity"
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "a replay must not send a second provider answer"
+    );
+    assert_eq!(rig.provider.user_input_answers().len(), 1);
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_of_waiting_approval_turn_persists_output_and_releases_waiters() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("cleanup-cancel-submit").await;
+    let approval = rig.approval().await;
+    assert_eq!(
+        turn_status(&rig.storage, &turn_id).await,
+        Some(TurnStatus::WaitingApproval),
+        "the turn must be awaiting the approval before cancellation"
+    );
+
+    let cancelled = rig
+        .submit(
+            "cleanup-cancel",
+            Command::TurnCancel {
+                thread_id: rig.tid.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: true,
+            },
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+
+    assert_terminal_cleanup(
+        &rig.storage,
+        &rig.handle,
+        &rig.tid,
+        &turn_id,
+        &approval.approval_id,
+        TurnStatus::Cancelled,
+    )
+    .await;
+
+    let late = rig
+        .submit(
+            "cleanup-cancel-late-respond",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: decision(ApprovalOutcome::Approved),
+                client_id: None,
+            },
+        )
+        .await;
+    assert_eq!(late.status, CommandStatus::AlreadyAccepted);
+    assert!(
+        rig.provider.approval_decisions().is_empty(),
+        "a late response must not reach the provider"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_waiting_approval_turn_persists_output_and_releases_waiters() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("cleanup-fail-submit").await;
+    let approval = rig.approval().await;
+
+    rig.provider
+        .emit(NormalizedAgentEvent::TurnFailed {
+            error_code: "provider_error".to_owned(),
+            message: "boom".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+
+    assert_terminal_cleanup(
+        &rig.storage,
+        &rig.handle,
+        &rig.tid,
+        &turn_id,
+        &approval.approval_id,
+        TurnStatus::Failed,
+    )
+    .await;
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_aborted_waiting_approval_turn_persists_output_and_releases_waiters() {
+    let rig = CleanupRig::new(buffered_cleanup_script()).await;
+    let turn_id = rig.send("cleanup-auth-submit").await;
+    let approval = rig.approval().await;
+
+    rig.provider
+        .emit(NormalizedAgentEvent::AuthRequired {
+            message: "login expired".to_owned(),
+        })
+        .await;
+    rig.wait_turn(&turn_id, TurnStatus::Failed).await;
+    let storage = rig.storage.clone();
+    let tid = rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::AuthRequired)
+            }
+        })
+        .await,
+        "auth abort must move the thread to auth_required"
+    );
+
+    assert_terminal_cleanup(
+        &rig.storage,
+        &rig.handle,
+        &rig.tid,
+        &turn_id,
+        &approval.approval_id,
+        TurnStatus::Failed,
+    )
+    .await;
+    assert_eq!(
+        rig.storage
+            .get_turn(&turn_id)
+            .await
+            .expect("turn lookup")
+            .expect("turn exists")
+            .error_code
+            .as_deref(),
+        Some("auth_required")
+    );
+    let types = committed_event_types(&rig.storage, &rig.tid).await;
+    assert!(types.iter().any(|event_type| event_type == "auth_required"));
+    assert!(types.iter().any(|event_type| event_type == "activity"));
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "activity")
+            .await
+            .iter()
+            .any(|payload| payload["activity"]["kind"].as_str() == Some("auth_required"))
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-003: the first accepted message puts its gen_title effect in the committed state before the
+// command returns; a rejected message and later messages on the same thread add nothing.
+#[tokio::test]
+async fn first_message_commits_exactly_one_gen_title_effect() {
+    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
+    let rejected = rig.send("outbox-empty", "   ").await;
+    assert_eq!(rejected.status, CommandStatus::Rejected);
+    assert!(gen_title_payloads(&rig.storage).await.is_empty());
+
+    let text = "Derive this title\nsecond line is not part of it";
+    let accepted = rig.send("outbox-first", text).await;
+    assert_eq!(accepted.status, CommandStatus::Accepted);
+    let payloads = gen_title_payloads(&rig.storage).await;
+    assert_eq!(
+        payloads.len(),
+        1,
+        "the first message must leave exactly one gen_title effect without any manual outbox pass"
+    );
+    assert_eq!(payloads[0]["thread_id"].as_str(), Some(rig.tid.as_str()));
+    assert_eq!(payloads[0]["text"].as_str(), Some(text));
+
+    let second = rig.queue("outbox-second", "a later message").await;
+    assert_eq!(second.status, CommandStatus::Accepted);
+    assert_eq!(
+        gen_title_payloads(&rig.storage).await.len(),
+        1,
+        "a second message on the same thread must not enqueue another gen_title"
+    );
+    rig.handle.shutdown().await;
+}
+
+// AC-003: the runtime polls outbox effects itself and publishes the derived title on the thread
+// stream; no test code calls run_outbox_once.
+#[tokio::test]
+async fn background_outbox_derives_and_broadcasts_thread_title() {
+    let rig = Rig::new_background(caps(true, true, true), Some(gated())).await;
+    let first_line = "Automatic title from first message";
+    let accepted = rig
+        .send("bg-title-first", &format!("{first_line}\nsecond line"))
+        .await;
+    assert_eq!(accepted.status, CommandStatus::Accepted);
+
+    let storage = rig.storage.clone();
+    let tid = rig.tid.clone();
+    let expected = first_line.to_owned();
+    assert!(
+        wait_until(move || {
+            let storage = storage.clone();
+            let tid = tid.clone();
+            let expected = expected.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.title == expected)
+            }
+        })
+        .await,
+        "the background outbox must update the persisted title without a manual outbox pass"
+    );
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{}", rig.tid), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|entry| matches!(
+                &entry.event,
+                ServerEvent::ThreadUpdated { thread } if thread.title.as_str() == first_line
+            ))
+            .count(),
+        1,
+        "the committed thread stream must carry one thread_updated with the derived title"
+    );
+    rig.handle.shutdown().await;
+}
