@@ -1770,93 +1770,134 @@ export function Composer({
             </div>
           ) : null}
 
-          <textarea
-            ref={textareaRef}
-            className={cn(
-              "field-sizing-content max-h-48 min-h-12 w-full resize-none border-0 bg-transparent px-1 py-2 text-sm text-foreground",
-              "placeholder:text-muted-foreground",
-              "focus-visible:outline-none",
-            )}
-            placeholder="Ask anything, @ to mention, / for actions"
-            value={text}
-            aria-label="Message"
-            disabled={readOnly}
-            onDragOver={(event) => {
-              if (!readOnly && hasThreadDrag(event.dataTransfer)) {
-                event.preventDefault();
-                event.dataTransfer.dropEffect = "move";
-              }
-            }}
-            onDrop={(event) => {
-              if (readOnly) {
-                return;
-              }
-              const ids = readThreadDragIds(event.dataTransfer);
-              if (ids.length === 0) {
-                return;
-              }
-              event.preventDefault();
-              const references = ids.map(threadReference).join(" ");
-              setText((current) =>
-                current.trim().length === 0
-                  ? references
-                  : `${current.trimEnd()} ${references}`,
-              );
-            }}
-            onChange={(event) => {
-              setText(event.target.value);
-              setCaret(
-                event.target.selectionStart ?? event.target.value.length,
-              );
-            }}
-            onSelect={(event) =>
-              setCaret(
-                event.currentTarget.selectionStart ??
-                  event.currentTarget.value.length,
-              )
-            }
-            onClick={(event) =>
-              setCaret(
-                event.currentTarget.selectionStart ??
-                  event.currentTarget.value.length,
-              )
-            }
-            onKeyDown={(event) => {
-              if (extensionOpen && extensionsSupported) {
-                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          <div className="flex items-start gap-1.5">
+            {selectedExtensions.length > 0 ? (
+              <div
+                data-testid="composer-extensions"
+                className="flex max-h-[4.5rem] max-w-[70%] shrink-0 flex-wrap items-center gap-1 overflow-y-auto pt-1.5"
+              >
+                {selectedExtensions.map((entry) => (
+                  <span
+                    key={`${entry.kind}:${entry.name}`}
+                    data-extension-kind={entry.kind}
+                    title={`${entry.kind} · ${entry.name}`}
+                    className="inline-flex h-6 max-w-full items-center gap-1 rounded-full border border-accent/30 bg-accent/10 pr-0.5 pl-1.5 text-xs text-foreground"
+                  >
+                    {entry.kind === "command" ? (
+                      <SquareSlash
+                        aria-hidden="true"
+                        className="size-3 shrink-0 text-accent"
+                      />
+                    ) : (
+                      <Sparkles
+                        aria-hidden="true"
+                        className="size-3 shrink-0 text-accent"
+                      />
+                    )}
+                    <span className="max-w-48 truncate font-medium">
+                      {entry.name}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${entry.name}`}
+                      className="rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-accent/20 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                      onClick={() => removeExtension(entry)}
+                    >
+                      <X aria-hidden="true" className="size-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+
+            <textarea
+              ref={textareaRef}
+              className={cn(
+                "field-sizing-content max-h-48 min-h-12 min-w-0 flex-1 resize-none border-0 bg-transparent px-1 py-2 text-sm text-foreground",
+                "placeholder:text-muted-foreground",
+                "focus-visible:outline-none",
+              )}
+              placeholder="Ask anything, @ to mention, / for actions"
+              value={text}
+              aria-label="Message"
+              disabled={readOnly}
+              onDragOver={(event) => {
+                if (!readOnly && hasThreadDrag(event.dataTransfer)) {
                   event.preventDefault();
-                  const count = visibleExtensions.length;
-                  if (count > 0) {
-                    const delta = event.key === "ArrowDown" ? 1 : -1;
-                    setExtensionActive(
-                      (activeExtensionIndex + delta + count) % count,
-                    );
-                  }
+                  event.dataTransfer.dropEffect = "move";
+                }
+              }}
+              onDrop={(event) => {
+                if (readOnly) {
                   return;
                 }
-                if (event.key === "Enter" || event.key === "Tab") {
-                  const entry = visibleExtensions[activeExtensionIndex];
-                  if (entry) {
+                const ids = readThreadDragIds(event.dataTransfer);
+                if (ids.length === 0) {
+                  return;
+                }
+                event.preventDefault();
+                const references = ids.map(threadReference).join(" ");
+                setText((current) =>
+                  current.trim().length === 0
+                    ? references
+                    : `${current.trimEnd()} ${references}`,
+                );
+              }}
+              onChange={(event) => {
+                setText(event.target.value);
+                setCaret(
+                  event.target.selectionStart ?? event.target.value.length,
+                );
+              }}
+              onSelect={(event) =>
+                setCaret(
+                  event.currentTarget.selectionStart ??
+                    event.currentTarget.value.length,
+                )
+              }
+              onClick={(event) =>
+                setCaret(
+                  event.currentTarget.selectionStart ??
+                    event.currentTarget.value.length,
+                )
+              }
+              onKeyDown={(event) => {
+                if (extensionOpen && extensionsSupported) {
+                  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                     event.preventDefault();
-                    chooseExtension(entry);
+                    const count = visibleExtensions.length;
+                    if (count > 0) {
+                      const delta = event.key === "ArrowDown" ? 1 : -1;
+                      setExtensionActive(
+                        (activeExtensionIndex + delta + count) % count,
+                      );
+                    }
+                    return;
+                  }
+                  if (event.key === "Enter" || event.key === "Tab") {
+                    const entry = visibleExtensions[activeExtensionIndex];
+                    if (entry) {
+                      event.preventDefault();
+                      chooseExtension(entry);
+                      return;
+                    }
+                  }
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setExtensionOpen(false);
                     return;
                   }
                 }
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  setExtensionOpen(false);
+                if (event.key !== "Enter") {
                   return;
                 }
-              }
-              if (event.key !== "Enter") {
-                return;
-              }
-              if (!event.shiftKey) {
-                event.preventDefault();
-                send();
-              }
-            }}
-          />
+                if (!event.shiftKey) {
+                  event.preventDefault();
+                  send();
+                }
+              }}
+            />
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">

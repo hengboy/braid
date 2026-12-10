@@ -239,6 +239,30 @@ describe("composer agent extensions", () => {
     ).toBeInTheDocument();
   });
 
+  it("renders the selected skill and command as pills beside the text field", async () => {
+    const user = userEvent.setup();
+    renderComposer();
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "/rev");
+    await screen.findByRole("listbox", { name: "Skills and commands" });
+    await user.keyboard("{Enter}{Escape}");
+
+    const pills = screen.getByTestId("composer-extensions");
+    // The pill lives in the same row as the text field instead of a separate
+    // block above the message content.
+    expect(pills.parentElement).toBe(composer.parentElement);
+    const pill = pills.querySelector('[data-extension-kind="command"]');
+    expect(pill).not.toBeNull();
+    // The styled pill names the command with an icon, not the raw `/command:`
+    // token the agent receives.
+    expect(within(pills).getByText("review").className).toContain(
+      "font-medium",
+    );
+    expect(pills.textContent).not.toContain("/command:");
+    expect(pill?.querySelector("svg")).not.toBeNull();
+  });
+
   it("sends the agent-native invocation ahead of the draft", async () => {
     const user = userEvent.setup();
     const { onSubmit } = renderComposer();
