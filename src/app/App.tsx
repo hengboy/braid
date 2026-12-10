@@ -105,7 +105,11 @@ import { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { useThreadCompletion } from "../features/thread/thread-completion";
-import { groupThreadsByProject } from "../features/thread/thread-sections";
+import {
+  groupThreadsByProject,
+  isUnstartedThread,
+  newestFirst,
+} from "../features/thread/thread-sections";
 import { IssuesPanel, PullRequestsPanel, UsagePanel } from "../features/tools";
 import { describeError, failureOf } from "../lib/errors";
 import type { TrayAction } from "../platform";
@@ -1803,12 +1807,34 @@ export function App({ client, manager }: AppProps) {
     ]);
   };
 
+  /**
+   * Newest conversation of a project that has not sent its first message. The
+   * New Thread entry points resume this row so repeated clicks do not stack
+   * identical empty conversations, and its typed input and posture stay on the
+   * same thread instead of being lost with the discarded row.
+   */
+  const unstartedThreadInProject = (projectId: string): Thread | null => {
+    const rows = (threadsByProject[projectId] ?? []).filter((thread) =>
+      isUnstartedThread(thread, host?.turnsByThread[thread.thread_id]),
+    );
+    return newestFirst(rows)[0] ?? null;
+  };
+
   const newThreadForProject = async (
     projectId: string,
     workspaceMode: "auto" | "worktree" | "main",
   ) => {
     revealProject(projectId);
     setNewThreadProjectId(projectId);
+    // Only the mode-agnostic entry points resume a draft; an explicit worktree
+    // or main-checkout request always creates the conversation it asked for.
+    if (workspaceMode === "auto") {
+      const existing = unstartedThreadInProject(projectId);
+      if (existing) {
+        selectThread(existing.thread_id, projectId);
+        return;
+      }
+    }
     if (projectId === NO_PROJECT_ID && !(await ensureNoProjectSpace())) {
       return;
     }
@@ -1843,6 +1869,13 @@ export function App({ client, manager }: AppProps) {
     }
     revealProject(target);
     setNewThreadProjectId(target);
+    if (workspaceMode === "auto") {
+      const existing = unstartedThreadInProject(target);
+      if (existing) {
+        selectThread(existing.thread_id, target);
+        return;
+      }
+    }
     setAtHome(false);
     await createThreadInProject(target, workspaceMode);
   };

@@ -85,6 +85,22 @@ export type ComposerDraft = {
   attachments: string[];
 };
 
+/**
+ * Local state of a conversation that has not sent its first message. The
+ * workspace remounts the composer when it switches threads, so an unstarted
+ * draft restores its message, attachments, picked agent extensions and posture
+ * instead of falling back to the thread row's creation-time settings.
+ */
+export type ComposerInputState = {
+  text: string;
+  attachments: AttachmentInfo[];
+  selectedExtensions: AgentExtensionEntry[];
+  providerId: string;
+  modelId: string;
+  reasoningEffort: string;
+  permissionMode: PermissionMode;
+};
+
 export type ComposerProps = {
   thread: Thread;
   descriptor?: HostDescriptor;
@@ -161,6 +177,10 @@ export type ComposerProps = {
   defaults?: ResolvedComposerDefaults;
   /** Records an explicit selection so the next draft starts from it. */
   onDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
+  /** Restores the local input captured for this unstarted draft. */
+  initialInput?: ComposerInputState;
+  /** Captures local input so an unstarted draft survives a remount. */
+  onInputChange?: (input: ComposerInputState) => void;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -443,25 +463,33 @@ export function Composer({
   hideContextBar = false,
   defaults,
   onDefaultsChange,
+  initialInput,
+  onInputChange,
 }: ComposerProps) {
   const [providerId, setProviderId] = useState(
-    defaults?.providerId ?? thread.provider,
+    initialInput?.providerId ?? defaults?.providerId ?? thread.provider,
   );
-  const [modelId, setModelId] = useState(defaults?.modelId ?? thread.model);
+  const [modelId, setModelId] = useState(
+    initialInput?.modelId ?? defaults?.modelId ?? thread.model,
+  );
   const [reasoning, setReasoning] = useState(
-    defaults
-      ? (defaults.reasoningEffort ?? "")
-      : (thread.reasoning_effort ?? ""),
+    initialInput?.reasoningEffort ??
+      (defaults
+        ? (defaults.reasoningEffort ?? "")
+        : (thread.reasoning_effort ?? "")),
   );
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
-    defaults?.permissionMode ??
+    initialInput?.permissionMode ??
+      defaults?.permissionMode ??
       (isSupportedPermissionMode(thread.permission_mode)
         ? thread.permission_mode
         : "supervised"),
   );
-  const [text, setText] = useState("");
+  const [text, setText] = useState(initialInput?.text ?? "");
   const [caret, setCaret] = useState(0);
-  const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
+  const [attachments, setAttachments] = useState<AttachmentInfo[]>(
+    initialInput?.attachments ?? [],
+  );
   const [extensionOpen, setExtensionOpen] = useState(false);
   const [extensionQuery, setExtensionQuery] = useState("");
   const [extensionEntries, setExtensionEntries] = useState<
@@ -473,7 +501,7 @@ export function Composer({
   // invocation when the message is sent.
   const [selectedExtensions, setSelectedExtensions] = useState<
     AgentExtensionEntry[]
-  >([]);
+  >(initialInput?.selectedExtensions ?? []);
   // Caret position to restore after a selection rewrites the controlled value.
   const [pendingCaret, setPendingCaret] = useState<number | null>(null);
   const [modelOpen, setModelOpen] = useState(false);
@@ -517,6 +545,9 @@ export function Composer({
   const extensionRequestRef = useRef<string | null>(null);
   const providerIdRef = useRef(providerId);
   providerIdRef.current = providerId;
+  // The provider of the previous render, so a restored draft is not cleared by
+  // the mount-time run of the provider-change effect below.
+  const extensionProviderRef = useRef(providerId);
 
   useEffect(() => {
     const dismissOutside = (event: PointerEvent) => {
@@ -675,6 +706,10 @@ export function Composer({
   // A different agent loads a different catalog, and its invocation syntax
   // differs too, so the draft never keeps a selection across a switch.
   useEffect(() => {
+    if (extensionProviderRef.current === providerId) {
+      return;
+    }
+    extensionProviderRef.current = providerId;
     setSelectedExtensions([]);
     setExtensionEntries(null);
     setExtensionOpen(false);
@@ -682,6 +717,29 @@ export function Composer({
     setExtensionLoading(false);
     extensionRequestRef.current = null;
   }, [providerId]);
+
+  // The workspace remounts this composer when it switches conversations, so an
+  // unstarted draft hands its local input back to the owner after every edit.
+  useEffect(() => {
+    onInputChange?.({
+      text,
+      attachments,
+      selectedExtensions,
+      providerId,
+      modelId,
+      reasoningEffort: reasoning,
+      permissionMode,
+    });
+  }, [
+    attachments,
+    modelId,
+    onInputChange,
+    permissionMode,
+    providerId,
+    reasoning,
+    selectedExtensions,
+    text,
+  ]);
 
   // A slash token at the caret opens the menu and asks the host once per
   // provider; later opens reuse the loaded list.

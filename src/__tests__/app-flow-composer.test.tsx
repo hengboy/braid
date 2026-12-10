@@ -19,6 +19,7 @@ import {
   cascadeDescriptor,
   chooseLabelledOption,
   choosePermissions,
+  clickProjectNewThread,
   createFakeClient,
   dispatched,
   effortDescriptor,
@@ -2158,5 +2159,109 @@ describe("composer defaults restore and persistence", () => {
     expect(label).toContain("High");
     expect(modeLabel()).toContain("Full Access");
     expect(storedDefaults()).toEqual(before);
+  });
+});
+
+describe("project New Thread draft reuse", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function unstarted(overrides: Partial<Thread> = {}): Thread {
+    return thread({ title: "", status: "idle", ...overrides });
+  }
+
+  async function chooseClaudeSonnetHigh(
+    user: ReturnType<typeof userEvent.setup>,
+  ): Promise<void> {
+    await user.click(screen.getByRole("button", { name: "Models" }));
+    const agents = await screen.findByRole("listbox", { name: "Agents" });
+    await user.click(
+      within(agents).getByRole("option", { name: "Claude Code" }),
+    );
+    const models = screen.getByRole("listbox", { name: "Models" });
+    await user.click(within(models).getByRole("option", { name: "Sonnet" }));
+    const efforts = await screen.findByRole("listbox", {
+      name: "Thinking effort",
+    });
+    await user.click(within(efforts).getByRole("option", { name: "High" }));
+  }
+
+  it("resumes the newest unstarted conversation from the project row action", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      thread({
+        thread_id: "thread-started",
+        title: "Auth refactor",
+        updated_at: 1,
+      }),
+      unstarted({ thread_id: "thread-draft-old", updated_at: 2 }),
+      unstarted({ thread_id: "thread-draft-new", updated_at: 3 }),
+    ]);
+    renderApp(client);
+    await screen.findByText("Auth refactor");
+
+    await clickProjectNewThread(user, "braid");
+
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-thread-id="thread-draft-new"]'),
+      ).toHaveAttribute("aria-current", "true"),
+    );
+    expect(
+      document.querySelector('[data-thread-id="thread-draft-old"]'),
+    ).not.toHaveAttribute("aria-current");
+  });
+
+  it("restores the draft's text, model, effort, permission and branch after a switch", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, cascadeDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([
+      unstarted({ thread_id: "thread-draft", updated_at: 2 }),
+      thread({
+        thread_id: "thread-started",
+        title: "Auth refactor",
+        updated_at: 1,
+      }),
+    ]);
+    renderApp(client);
+    await screen.findByText("Auth refactor");
+
+    const draftRow = document.querySelector(
+      '[data-thread-id="thread-draft"]',
+    ) as HTMLElement;
+    await user.click(
+      within(draftRow).getByRole("button", { name: "New thread" }),
+    );
+    const composer = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    await user.type(composer, "keep this draft");
+    await chooseClaudeSonnetHigh(user);
+    await choosePermissions(user, "Full Access");
+
+    await openThread("Auth refactor");
+    await clickProjectNewThread(user, "braid");
+
+    const restored = await screen.findByPlaceholderText(
+      "Ask anything, @ to mention, / for actions",
+    );
+    expect(restored).toHaveValue("keep this draft");
+    const model = screen.getByRole("button", { name: "Models" });
+    expect(model).toHaveTextContent("Sonnet");
+    expect(model).toHaveTextContent("High");
+    expect(
+      screen.getByRole("button", { name: "Local Permissions" }),
+    ).toHaveTextContent("Full Access");
+    expect(screen.getByRole("button", { name: "Branch" })).toHaveTextContent(
+      "braid/review",
+    );
+    expect(dispatched(client, "thread_create")).toHaveLength(0);
   });
 });

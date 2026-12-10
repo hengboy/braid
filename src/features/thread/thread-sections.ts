@@ -1,5 +1,5 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
-import type { Project, Thread } from "@braid/protocol-ts";
+import type { Project, Thread, Turn } from "@braid/protocol-ts";
 
 /** Highest-signal status color shared by rows and project headers. */
 export type StatusDot = "danger" | "warning" | "accent" | "none";
@@ -39,6 +39,26 @@ const IN_FLIGHT_STATUSES: ReadonlySet<Thread["status"]> = new Set([
 /** Whether one thread status means a run is still in flight. */
 export function isRunInFlight(status: Thread["status"]): boolean {
   return IN_FLIGHT_STATUSES.has(status);
+}
+
+/**
+ * Whether a thread is still waiting for its first message. The host titles a
+ * conversation from its first message, so an idle untitled row is a draft that
+ * New Thread can resume instead of stacking another empty conversation beside
+ * it. Known turns always win over the title, and a row that left idle (error,
+ * interruption or another attention state) is never treated as untouched.
+ */
+export function isUnstartedThread(
+  thread: Thread,
+  turns?: readonly Turn[],
+): boolean {
+  if (turns !== undefined && turns.length > 0) {
+    return false;
+  }
+  return (
+    thread.title.trim().length === 0 &&
+    (thread.status === "idle" || thread.status === "unknown")
+  );
 }
 
 function isSnoozed(thread: Thread, nowMs: number): boolean {

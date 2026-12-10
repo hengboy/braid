@@ -1,4 +1,4 @@
-import type { Project, Thread, ThreadStatus } from "@braid/protocol-ts";
+import type { Project, Thread, ThreadStatus, Turn } from "@braid/protocol-ts";
 import { describe, expect, it } from "vitest";
 import {
   ARCHIVED_INITIAL_COUNT,
@@ -7,6 +7,7 @@ import {
   disambiguateProjectPaths,
   groupThreadsByProject,
   highestPriorityDot,
+  isUnstartedThread,
   newestFirst,
   nextArchivedCount,
   orderGroupThreads,
@@ -343,5 +344,58 @@ describe("flat project grouping and ordering", () => {
 
     expect(ids(newestFirst(rows))).toEqual(["new", "mid", "old"]);
     expect(ids(rows)).toEqual(["old", "new", "mid"]);
+  });
+});
+
+describe("unstarted conversation classification", () => {
+  function turn(): Turn {
+    return {
+      turn_id: "turn-1",
+      thread_id: "draft",
+      ordinal: 1,
+      status: "completed",
+      queue_position: null,
+      steer_when_ready_turn_id: null,
+      provider: "codex",
+      model: "codex-model",
+      reasoning_effort: null,
+      user_message: { text: "hello", attachments: [] },
+      usage: null,
+      error_code: null,
+      created_at: 1,
+      started_at: 1,
+      finished_at: 2,
+      tool_calls: [],
+    };
+  }
+
+  function draft(overrides: Partial<Thread> = {}): Thread {
+    return thread("draft", "proj-a", { title: "", ...overrides });
+  }
+
+  it("treats an untitled idle row without turns as unstarted", () => {
+    expect(isUnstartedThread(draft())).toBe(true);
+    expect(isUnstartedThread(draft(), [])).toBe(true);
+    expect(isUnstartedThread(draft({ status: "unknown" }))).toBe(true);
+  });
+
+  it("never treats a titled, non-idle or turned row as unstarted", () => {
+    expect(isUnstartedThread(thread("titled", "proj-a"))).toBe(false);
+    expect(isUnstartedThread(draft(), [turn()])).toBe(false);
+    for (const status of [
+      "preparing",
+      "working",
+      "waiting_approval",
+      "interrupted",
+      "error",
+      "auth_required",
+    ] satisfies ThreadStatus[]) {
+      expect(isUnstartedThread(draft({ status }))).toBe(false);
+    }
+  });
+
+  it("lets a known empty turn list confirm the draft and a known turn list deny it", () => {
+    expect(isUnstartedThread(draft(), [])).toBe(true);
+    expect(isUnstartedThread(draft({ title: "Named" }), [])).toBe(false);
   });
 });

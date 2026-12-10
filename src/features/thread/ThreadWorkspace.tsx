@@ -22,17 +22,30 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { Folder, GitBranch, GitFork, PanelRight, Pencil } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { approvalFailureMessage } from "@/components/agentic/approval-card";
 import { PendingQuestionPanel } from "@/components/agentic/pending-question-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { isHttpUrl } from "@/lib/url";
-import { Composer, type ComposerDraft, type ContextChip } from "./Composer";
+import {
+  Composer,
+  type ComposerDraft,
+  type ComposerInputState,
+  type ContextChip,
+} from "./Composer";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SubagentPanel } from "./SubagentPanel";
+import { isUnstartedThread } from "./thread-sections";
 import { VirtualTimeline } from "./VirtualTimeline";
 
 export type ThreadWorkspaceProps = {
@@ -333,6 +346,22 @@ export function ThreadWorkspace({
   );
 
   const threadId = thread?.thread_id ?? null;
+  /** Local composer input kept per unstarted thread across workspace switches. */
+  const composerInputsRef = useRef(new Map<string, ComposerInputState>());
+  const unstartedThread = thread ? isUnstartedThread(thread, turns) : false;
+  const rememberComposerInput = useCallback(
+    (input: ComposerInputState) => {
+      if (!threadId || !unstartedThread) {
+        return;
+      }
+      composerInputsRef.current.set(threadId, input);
+    },
+    [threadId, unstartedThread],
+  );
+  const initialComposerInput =
+    unstartedThread && threadId
+      ? composerInputsRef.current.get(threadId)
+      : undefined;
   // The workspace stays mounted across a host's thread switch, so the inline
   // title edit, the in-flight stop and the resolution history reset with the
   // selected thread.
@@ -958,6 +987,8 @@ export function ThreadWorkspace({
               onRefreshProviders={onRefreshProviders}
               onLoadAgentExtensions={onLoadAgentExtensions}
               onDefaultsChange={onComposerDefaultsChange}
+              initialInput={initialComposerInput}
+              onInputChange={rememberComposerInput}
             />
           </div>
         )}
