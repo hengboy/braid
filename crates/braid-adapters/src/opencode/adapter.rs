@@ -13,7 +13,7 @@
 //! turn instead of leaving it hanging. One managed child is shared by every turn of an adapter so a
 //! resumed session keeps its server; `close_session` terminates it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -416,6 +416,9 @@ pub struct OpenCodeAdapter {
     managed: AsyncMutex<Option<Arc<ManagedServer>>>,
     watchdog: WatchdogTimeouts,
     turns: Arc<TurnTable>,
+    /// Sessions whose previous turn received an interrupt whose asynchronous terminal frame may
+    /// still arrive after the next turn subscribes to the shared event stream.
+    pending_interrupts: Mutex<HashSet<String>>,
     /// Idle budget after which a managed server with no active turn is reaped.
     idle_reap: Duration,
     /// Time a managed server was last spawned or reused, so a fresh sink is never reaped at once.
@@ -444,6 +447,7 @@ impl OpenCodeAdapter {
             managed: AsyncMutex::new(None),
             watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
+            pending_interrupts: Mutex::new(HashSet::new()),
             idle_reap: process::DEFAULT_IDLE_REAP,
             last_used: Mutex::new(Instant::now()),
         }
@@ -789,12 +793,26 @@ impl OpenCodeAdapter {
         Ok(())
     }
 
+    fn mark_pending_interrupt(&self, session_id: &str) {
+        self.pending_interrupts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(session_id.to_owned());
+    }
+
+    fn take_pending_interrupt(&self, session_id: &str) -> bool {
+        self.pending_interrupts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id)
+    }
+
     async fn send_prompt(
         &self,
         endpoint: &ServerEndpoint,
         session_id: &str,
         ctx: &TurnContext,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<Option<String>, AdapterError> {
         let mut body = json!({
             "text": &ctx.user_message.text,
         });
@@ -812,15 +830,16 @@ impl OpenCodeAdapter {
             );
         }
         let path = format!("/api/session/{session_id}/prompt");
-        self.call(
-            endpoint,
-            reqwest::Method::POST,
-            &path,
-            Some(&body),
-            "prompt",
-        )
-        .await?;
-        Ok(())
+        let response = self
+            .call(
+                endpoint,
+                reqwest::Method::POST,
+                &path,
+                Some(&body),
+                "prompt",
+            )
+            .await?;
+        Ok(protocol::prompt_inbox_id(&response))
     }
 }
 
@@ -958,7 +977,16 @@ impl ProviderAdapter for OpenCodeAdapter {
                 provider_session_id: Some(session_id.clone()),
             })
             .await;
-        self.send_prompt(&endpoint, &session_id, &ctx).await?;
+        let had_pending_interrupt = ctx
+            .provider_session_id
+            .as_deref()
+            .is_some_and(|session| self.take_pending_interrupt(session));
+        let inbox_id = self.send_prompt(&endpoint, &session_id, &ctx).await?;
+        let gate = match inbox_id {
+            Some(inbox_id) => TurnGate::AwaitingInboxDelivery { inbox_id },
+            None if had_pending_interrupt => TurnGate::IgnoringStaleInterrupt,
+            None => TurnGate::Open,
+        };
 
         let runtime = Arc::new(TurnRuntime {
             endpoint: endpoint.clone(),
@@ -978,6 +1006,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             endpoint,
             runtime: runtime.clone(),
             session_id: session_id.clone(),
+            gate,
             decoder,
             pending,
             tx: tx.clone(),
@@ -1033,14 +1062,18 @@ impl ProviderAdapter for OpenCodeAdapter {
             return Ok(());
         };
         let path = format!("/api/session/{session}/interrupt");
-        self.call(
-            &runtime.endpoint,
-            reqwest::Method::POST,
-            &path,
-            None,
-            "interrupt",
-        )
-        .await?;
+        let response = self
+            .call(
+                &runtime.endpoint,
+                reqwest::Method::POST,
+                &path,
+                None,
+                "interrupt",
+            )
+            .await?;
+        if protocol::interrupt_acknowledged(&response) {
+            self.mark_pending_interrupt(&session);
+        }
         Ok(())
     }
 
@@ -1187,6 +1220,7 @@ impl ProviderAdapter for OpenCodeAdapter {
     }
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
+        self.take_pending_interrupt(session_id);
         for runtime in self.turns.take_session(session_id) {
             runtime.monitor.cancel();
             if let Some(abort) = runtime
@@ -1244,6 +1278,21 @@ impl ProviderAdapter for OpenCodeAdapter {
     }
 }
 
+/// Guards a turn against frames that belong to the previous execution on the same session.
+///
+/// OpenCode interrupts asynchronously on a shared session event bus. When a turn restarts on the
+/// same provider session, the interrupted run's trailing frames — including its terminal
+/// `session.execution.interrupted` — can arrive after the new stream subscribed.
+enum TurnGate {
+    /// Every frame for this session belongs to the active turn.
+    Open,
+    /// Drops frames until OpenCode delivers the exact prompt inbox id returned by `POST /prompt`.
+    AwaitingInboxDelivery { inbox_id: String },
+    /// Fallback for servers that do not return `data.id` on `POST /prompt`: drops one leading
+    /// `session.execution.interrupted` after a `cancel()` on the same session before new progress.
+    IgnoringStaleInterrupt,
+}
+
 /// Reads the event stream of one turn and publishes its normalised events.
 ///
 /// The turn stays tracked after its terminal event so a permission or form reply that arrives later
@@ -1253,13 +1302,14 @@ struct TurnReader {
     endpoint: Arc<ServerEndpoint>,
     runtime: Arc<TurnRuntime>,
     session_id: String,
+    gate: TurnGate,
     decoder: protocol::SseDecoder,
     pending: Vec<String>,
     tx: mpsc::Sender<NormalizedAgentEvent>,
 }
 
 impl TurnReader {
-    async fn run<S, B>(self, mut stream: S)
+    async fn run<S, B>(mut self, mut stream: S)
     where
         S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
         B: AsRef<[u8]>,
@@ -1269,7 +1319,14 @@ impl TurnReader {
             if self.runtime.monitor.is_cancelled() {
                 break;
             }
-            terminal = ingest(&self.runtime, &self.session_id, &payload, &self.tx).await;
+            terminal = ingest(
+                &self.runtime,
+                &self.session_id,
+                &mut self.gate,
+                &payload,
+                &self.tx,
+            )
+            .await;
             if terminal {
                 break;
             }
@@ -1283,7 +1340,14 @@ impl TurnReader {
                 break;
             };
             for payload in decoder.push(&String::from_utf8_lossy(chunk.as_ref())) {
-                terminal = ingest(&self.runtime, &self.session_id, &payload, &self.tx).await;
+                terminal = ingest(
+                    &self.runtime,
+                    &self.session_id,
+                    &mut self.gate,
+                    &payload,
+                    &self.tx,
+                )
+                .await;
                 if terminal || self.runtime.monitor.is_cancelled() {
                     break;
                 }
@@ -1313,6 +1377,7 @@ impl TurnReader {
 async fn ingest(
     runtime: &TurnRuntime,
     session_id: &str,
+    gate: &mut TurnGate,
     payload: &str,
     tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) -> bool {
@@ -1320,6 +1385,40 @@ async fn ingest(
         return false;
     };
     runtime.monitor.touch();
+    match gate {
+        TurnGate::Open => {}
+        TurnGate::AwaitingInboxDelivery { inbox_id } => {
+            if protocol::inbox_delivered(&frame, session_id) == Some(inbox_id.as_str()) {
+                *gate = TurnGate::Open;
+                return false;
+            }
+            if protocol::inbox_cancelled(&frame, session_id) == Some(inbox_id.as_str()) {
+                *gate = TurnGate::Open;
+                finish_open_children(runtime, SubagentStatus::Failed, tx).await;
+                runtime.monitor.finish();
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnFailed {
+                        error_code: "execution_interrupted".to_owned(),
+                        message: "opencode prompt was cancelled before delivery".to_owned(),
+                    })
+                    .await;
+                return true;
+            }
+            return false;
+        }
+        TurnGate::IgnoringStaleInterrupt => {
+            if protocol::is_execution_interrupted(&frame, session_id) {
+                *gate = TurnGate::Open;
+                return false;
+            }
+            if protocol::is_execution_started(&frame, session_id)
+                || protocol::inbox_delivered(&frame, session_id).is_some()
+                || protocol::translate(&frame, session_id).is_some()
+            {
+                *gate = TurnGate::Open;
+            }
+        }
+    }
     if let Some(usage) = protocol::usage_update(&frame, session_id) {
         runtime.record_usage(&Some(usage));
         return false;

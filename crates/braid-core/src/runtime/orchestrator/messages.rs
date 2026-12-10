@@ -415,16 +415,14 @@ impl Actor {
                             "turn `{target_turn_id}` is no longer active"
                         ))
                     })?;
-                sqlx::query(
-                    "UPDATE proj_turns SET status = 'cancelled', finished_at = ? WHERE turn_id = ?",
+                self.cancel_active_turn_for_restart(
+                    transaction,
+                    &thread.thread_id,
+                    &target,
+                    now,
+                    &mut outcome,
                 )
-                .bind(now)
-                .bind(&target.turn_id)
-                .execute(&mut **transaction)
                 .await?;
-                let mut cancelled = target;
-                cancelled.status = TurnStatus::Cancelled;
-                cancelled.finished_at = Some(now);
 
                 let turn = build_turn(
                     &thread.thread_id,
@@ -460,12 +458,6 @@ impl Actor {
                 let cwd = thread_cwd(transaction, &thread_after).await?;
 
                 outcome.events.push((
-                    "turn_updated",
-                    ServerEvent::TurnUpdated {
-                        turn: cancelled.clone(),
-                    },
-                ));
-                outcome.events.push((
                     "turn_started",
                     ServerEvent::TurnStarted { turn: turn.clone() },
                 ));
@@ -489,7 +481,7 @@ impl Actor {
                     ));
                 }
                 outcome.actions.push(Action::Cancel {
-                    turn_id: cancelled.turn_id,
+                    turn_id: target.turn_id,
                 });
                 outcome.actions.push(Action::Dispatch {
                     thread: Box::new(thread_after.clone()),
@@ -1136,18 +1128,19 @@ impl Actor {
                 })?;
             }
             dispatch_policy::DispatchDecision::RestartActive { target_turn_id } => {
-                sqlx::query(
-                    "UPDATE proj_turns SET status = 'cancelled', finished_at = ? \
-                     WHERE turn_id = ? AND status IN ('preparing', 'running', 'waiting_approval')",
-                )
-                .bind(now)
-                .bind(&target_turn_id)
-                .execute(&mut **transaction)
-                .await?;
-                if let Some(cancelled) = load_turn(transaction, &target_turn_id).await? {
-                    outcome
-                        .events
-                        .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
+                if let Some(target) = turns
+                    .iter()
+                    .find(|item| item.turn_id == target_turn_id && is_active(item.status))
+                    .cloned()
+                {
+                    self.cancel_active_turn_for_restart(
+                        transaction,
+                        thread_id,
+                        &target,
+                        now,
+                        &mut outcome,
+                    )
+                    .await?;
                 }
                 sqlx::query(
                     "UPDATE proj_turns SET status = 'preparing', queue_position = NULL, \
@@ -1288,5 +1281,65 @@ impl Actor {
             }
         }
         Ok(outcome)
+    }
+
+    /// Cancels an active turn being superseded by `RestartActive`, preserving its in-flight
+    /// outputs and closing its pending approvals and child runs before the replacement starts.
+    async fn cancel_active_turn_for_restart(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        target: &Turn,
+        now: i64,
+        outcome: &mut Outcome,
+    ) -> Result<(), CoreError> {
+        let outputs = self.snapshot_outputs(thread_id, &target.turn_id).await;
+        let cancelled = Storage::update_turn_outputs_in_tx(
+            transaction,
+            &target.turn_id,
+            TurnStatus::Cancelled,
+            outputs.assistant_message.as_deref(),
+            outputs.reasoning_summary.as_deref(),
+            outputs.assistant_blob_sha256.as_deref(),
+            &outputs.tool_calls,
+            None,
+            target.error_code.as_deref(),
+            now,
+        )
+        .await?;
+        let approvals =
+            cancel_pending_approvals(transaction, thread_id, &target.turn_id, now).await?;
+        let closed_children = subagents::close_turn_child_runs(
+            transaction,
+            &target.turn_id,
+            SubagentStatus::Cancelled,
+            now,
+        )
+        .await?;
+        outcome
+            .events
+            .push(("turn_updated", ServerEvent::TurnUpdated { turn: cancelled }));
+        for run in closed_children {
+            outcome.events.push((
+                "subagent_completed",
+                ServerEvent::SubagentCompleted {
+                    thread_id: run.thread_id.clone(),
+                    run,
+                },
+            ));
+        }
+        for approval in &approvals {
+            outcome.events.push((
+                "approval_resolved",
+                ServerEvent::ApprovalResolved {
+                    approval: approval.clone(),
+                },
+            ));
+        }
+        outcome.terminal_cleanup = Some(TerminalCleanup {
+            thread_id: thread_id.to_owned(),
+            cancelled_approvals: approvals,
+        });
+        Ok(())
     }
 }

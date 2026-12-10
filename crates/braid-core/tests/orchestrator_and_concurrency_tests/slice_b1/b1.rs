@@ -1638,6 +1638,95 @@ async fn b1_promote_restart_active_preserves_queue_held() {
     rig.handle.shutdown().await;
 }
 
+// RestartActive must preserve the superseded turn's in-flight output snapshot and cancel its
+// pending approvals before starting the promoted turn.
+#[tokio::test]
+async fn b1_promote_restart_active_snapshots_outputs_and_cancels_approvals() {
+    let script = MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::TextDelta {
+                text: "partial work before steer".to_owned(),
+            },
+            NormalizedAgentEvent::ApprovalRequested {
+                request_id: "req-restart-approval".to_owned(),
+                kind: ApprovalKind::ToolApproval,
+                request: ApprovalRequest {
+                    tool_name: Some("shell".to_owned()),
+                    command: Some("ls".to_owned()),
+                    payload: json!({}),
+                },
+            },
+        ],
+        await_approval: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    };
+    let rig = PortsRig::new(caps(false, true, true), Some(script)).await;
+    let first = rig
+        .submit(
+            "p-restart-snap-first",
+            message(
+                &rig.tid,
+                "first",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await;
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(wait_status(&rig.storage, &first_id, TurnStatus::WaitingApproval).await);
+    assert_eq!(pending_approvals(&rig.storage, &rig.tid).await.len(), 1);
+
+    insert_turn(
+        &rig.storage,
+        &rig.tid,
+        "r-snap-q1",
+        2,
+        TurnStatus::Queued,
+        Some(1),
+        None,
+        "steer queued",
+        &[],
+    )
+    .await;
+
+    let response = rig
+        .submit(
+            "p-restart-snap-promote",
+            Command::QueuedTurnPromoteToSteer {
+                thread_id: rig.tid.clone(),
+                turn_id: "r-snap-q1".to_owned(),
+            },
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let result: PromoteToSteerResult =
+        serde_json::from_value(response.data).expect("promote result DTO");
+    assert_eq!(result.dispatch, PromoteDispatchOutcome::RestartActive);
+
+    let cancelled = rig
+        .storage
+        .get_turn(&first_id)
+        .await
+        .expect("cancelled turn")
+        .expect("exists");
+    assert_eq!(cancelled.status, TurnStatus::Cancelled);
+    assert_eq!(
+        cancelled.assistant_message.as_deref(),
+        Some("partial work before steer"),
+        "RestartActive must snapshot the superseded turn's streamed output"
+    );
+    assert!(
+        pending_approvals(&rig.storage, &rig.tid).await.is_empty(),
+        "RestartActive must cancel the superseded turn's pending approvals"
+    );
+    assert!(wait_status(&rig.storage, "r-snap-q1", TurnStatus::Completed).await);
+    rig.handle.shutdown().await;
+}
+
 // REQ-009 / AC-016: idle promotion starts immediately and clears a held queue.
 #[tokio::test]
 async fn b1_promote_start_immediately_clears_queue_held() {

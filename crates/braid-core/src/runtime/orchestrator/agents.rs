@@ -157,8 +157,8 @@ impl Actor {
             }
             NormalizedAgentEvent::TurnFailed {
                 error_code,
-                message: _,
-            } => self.agent_turn_failed(turn, error_code, now).await,
+                message,
+            } => self.agent_turn_failed(turn, error_code, message, now).await,
             NormalizedAgentEvent::AuthRequired { message } => {
                 self.agent_auth_required(turn, message, now).await
             }
@@ -1010,6 +1010,7 @@ impl Actor {
         &self,
         turn: Turn,
         error_code: String,
+        message: String,
         now: i64,
     ) -> Result<(), CoreError> {
         // One terminal transition per turn: a failure that follows an auth abort or a completion
@@ -1019,6 +1020,13 @@ impl Actor {
         }
         let thread_id = turn.thread_id.clone();
         let turn_id = turn.turn_id.clone();
+        tracing::warn!(
+            thread_id = %thread_id,
+            turn_id = %turn_id,
+            error_code = %error_code,
+            message = %message,
+            "agent turn failed"
+        );
         let outputs = self.snapshot_outputs(&thread_id, &turn_id).await;
 
         let mut transaction = self.storage.write_pool().begin().await?;

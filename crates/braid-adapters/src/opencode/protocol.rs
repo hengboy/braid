@@ -673,6 +673,62 @@ pub fn session_id_of(response: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Reads the inbox identifier a `POST /api/session/{id}/prompt` response carries.
+///
+/// OpenCode v2 returns `{"data": {"id": "msg_...", ...}}` where `data.id` matches the `inboxID`
+/// emitted by `session.inbox.delivered` and `session.inbox.cancelled`. Minimal or legacy responses
+/// without `data.id` yield `None`.
+pub fn prompt_inbox_id(response: &Value) -> Option<String> {
+    non_blank(response.get("data").and_then(|data| data.get("id"))).map(str::to_owned)
+}
+
+/// Reports whether an interrupt response indicates an active execution was signalled to stop.
+///
+/// OpenCode v2 answers `{"interrupted": false}` when the session was already idle and will not
+/// broadcast an asynchronous `session.execution.interrupted`. Any other answer (including `true`
+/// or an empty body) conservatively assumes an interrupt frame may still arrive on the stream.
+pub fn interrupt_acknowledged(response: &Value) -> bool {
+    response.get("interrupted").and_then(Value::as_bool) != Some(false)
+}
+
+/// Returns the delivered inbox id when `frame` is `session.inbox.delivered` for `session_id`.
+pub fn inbox_delivered<'a>(frame: &'a Value, session_id: &str) -> Option<&'a str> {
+    if frame.get("type").and_then(Value::as_str) != Some("session.inbox.delivered") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    if data.get("sessionID").and_then(Value::as_str) != Some(session_id) {
+        return None;
+    }
+    non_blank(data.get("inboxID"))
+}
+
+/// Returns the cancelled inbox id when `frame` is `session.inbox.cancelled` for `session_id`.
+pub fn inbox_cancelled<'a>(frame: &'a Value, session_id: &str) -> Option<&'a str> {
+    if frame.get("type").and_then(Value::as_str) != Some("session.inbox.cancelled") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    if data.get("sessionID").and_then(Value::as_str) != Some(session_id) {
+        return None;
+    }
+    non_blank(data.get("inboxID"))
+}
+
+/// Reports whether `frame` is `session.execution.interrupted` for `session_id`.
+pub fn is_execution_interrupted(frame: &Value, session_id: &str) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some("session.execution.interrupted")
+        && frame_session(frame) == Some(session_id)
+}
+
+/// Reports whether `frame` marks a new execution starting on `session_id`.
+pub fn is_execution_started(frame: &Value, session_id: &str) -> bool {
+    matches!(
+        frame.get("type").and_then(Value::as_str),
+        Some("session.execution.started" | "session.step.started")
+    ) && frame_session(frame) == Some(session_id)
+}
+
 /// Builds the permission reply body for one decision.
 ///
 /// A plain approval grants the single request, an approval whose modified input is `always` stores

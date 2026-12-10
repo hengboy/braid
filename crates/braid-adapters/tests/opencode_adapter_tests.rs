@@ -102,6 +102,10 @@ struct MockState {
     model_reads: Arc<AtomicUsize>,
     /// When configured, `/api/provider` returns this snapshot once `model_reads >= threshold`.
     provider_after_model_reads: Arc<Mutex<Option<(usize, Value)>>>,
+    /// Optional sequence of custom `POST /api/session/{id}/prompt` JSON responses.
+    prompt_responses: Arc<Mutex<VecDeque<Value>>>,
+    /// Optional sequence of custom `POST /api/session/{id}/interrupt` JSON responses.
+    interrupt_responses: Arc<Mutex<VecDeque<Value>>>,
 }
 
 fn auth_ok(state: &MockState, headers: &HeaderMap) -> bool {
@@ -232,7 +236,13 @@ async fn prompt(
     for event in script {
         let _ = state.events.send(event);
     }
-    Json(json!({ "ok": true })).into_response()
+    let response = state
+        .prompt_responses
+        .lock()
+        .await
+        .pop_front()
+        .unwrap_or_else(|| json!({ "ok": true }));
+    Json(response).into_response()
 }
 
 async fn permission_reply(
@@ -294,6 +304,9 @@ async fn interrupt(
         String::new(),
     )
     .await;
+    if let Some(response) = state.interrupt_responses.lock().await.pop_front() {
+        return Json(response).into_response();
+    }
     StatusCode::OK.into_response()
 }
 
@@ -445,6 +458,8 @@ async fn start_mock(password: &str, script: Vec<String>, recovered: &str) -> Moc
         provider: Arc::new(Mutex::new(None)),
         model_reads: Arc::new(AtomicUsize::new(0)),
         provider_after_model_reads: Arc::new(Mutex::new(None)),
+        prompt_responses: Arc::new(Mutex::new(VecDeque::new())),
+        interrupt_responses: Arc::new(Mutex::new(VecDeque::new())),
     };
     let app = Router::new()
         .route("/api/event", get(event_stream))
@@ -3493,4 +3508,186 @@ async fn session_creation_sends_permission_rules_per_mode() {
             "permission rules sent for {mode:?}: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn restart_ignores_stale_interrupt_until_new_inbox_is_delivered() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Mirrors real OpenCode v2 restart-active timing on a shared session: the prompt returns an
+    // inbox id (`data.id`), the previous execution's trailing delta and `execution.interrupted`
+    // arrive on the new SSE stream before `session.inbox.delivered` for the new prompt, and only
+    // frames after that delivery belong to the restarted turn.
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.inbox.enqueued","data":{"sessionID":"session-1","inboxID":"msg_turn2"}}).to_string(),
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-old","ordinal":0,"delta":"stale-old-output"}}).to_string(),
+            json!({"type":"session.execution.interrupted","data":{"sessionID":"session-1","reason":"user"}}).to_string(),
+            json!({"type":"session.execution.started","data":{"sessionID":"session-1"}}).to_string(),
+            json!({"type":"session.inbox.delivered","data":{"sessionID":"session-1","inboxID":"msg_turn2"}}).to_string(),
+            json!({"type":"session.step.started","data":{"sessionID":"session-1","assistantMessageID":"msg-new"}}).to_string(),
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-new","ordinal":0,"delta":"fresh answer"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    server.state.prompt_responses.lock().await.push_back(json!({
+        "data": {
+            "id": "msg_turn2",
+            "sessionID": "session-1",
+            "type": "user",
+            "delivery": "steer",
+        }
+    }));
+
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut restarted = ctx(dir.path(), Some("session-1"));
+    restarted.turn_id = "turn-2".to_owned();
+    adapter
+        .start_turn(restarted, tx)
+        .await
+        .expect("start restarted turn");
+
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "stale interrupt from prior execution must not fail the restarted turn: {events:?}"
+    );
+    let texts: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["fresh answer"],
+        "only text emitted after inbox delivery belongs to the restarted turn: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "restarted turn must complete normally after stale interrupt: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn prompt_cancelled_before_delivery_fails_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.inbox.enqueued","data":{"sessionID":"session-1","inboxID":"msg_cancel"}}).to_string(),
+            json!({"type":"session.inbox.cancelled","data":{"sessionID":"session-1","inboxID":"msg_cancel"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    server.state.prompt_responses.lock().await.push_back(json!({
+        "data": {
+            "id": "msg_cancel",
+            "sessionID": "session-1",
+            "type": "user",
+            "delivery": "steer",
+        }
+    }));
+
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), Some("session-1")), tx)
+        .await
+        .expect("start turn whose inbox item gets cancelled");
+
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnFailed { error_code, .. }
+                if error_code == "execution_interrupted"
+        )),
+        "cancelling the submitted inbox item before delivery must fail the turn: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_then_restart_without_inbox_id_ignores_one_stale_interrupt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Turn 1 starts on `session-1` and stays open until cancelled.
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"working"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    server
+        .state
+        .interrupt_responses
+        .lock()
+        .await
+        .push_back(json!({ "interrupted": true }));
+
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx1, mut rx1) = mpsc::channel(64);
+    let mut turn1 = ctx(dir.path(), None);
+    turn1.turn_id = "turn-1".to_owned();
+    let handle1 = adapter.start_turn(turn1, tx1).await.expect("start turn 1");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(event) = rx1.recv().await {
+            if matches!(event, NormalizedAgentEvent::TextDelta { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn 1 should stream before cancel");
+
+    adapter.cancel(&handle1).await.expect("cancel turn 1");
+
+    // Turn 2 restarts on the same session without `data.id` in the prompt answer; the server
+    // still emits Turn 1's trailing `session.execution.interrupted` first, followed by Turn 2.
+    *server.state.script.lock().await = vec![
+        json!({"type":"session.execution.interrupted","data":{"sessionID":"session-1","reason":"user"}}).to_string(),
+        json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-2","ordinal":0,"delta":"restarted ok"}}).to_string(),
+        json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+    ];
+    let (tx2, mut rx2) = mpsc::channel(64);
+    let mut turn2 = ctx(dir.path(), Some("session-1"));
+    turn2.turn_id = "turn-2".to_owned();
+    adapter.start_turn(turn2, tx2).await.expect("start turn 2");
+
+    let events = collect_to_completion(&mut rx2).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "fallback gate must swallow one leading stale interrupt after cancel: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text } if text == "restarted ok"
+        )),
+        "turn 2 output was lost after stale interrupt: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn 2 must complete normally: {events:?}"
+    );
 }
