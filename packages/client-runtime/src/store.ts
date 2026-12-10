@@ -1753,7 +1753,13 @@ export function createBraidStore(): BraidStoreApi {
       }));
     },
     setPreferences(patch) {
-      const preferences = mergePreferences(store.getState().preferences, patch);
+      const current = store.getState().preferences;
+      const preferences = mergePreferences(current, patch);
+      // A submission or picker often re-applies the posture already stored; skipping the
+      // unchanged write avoids a full workbench re-render right after the submit keystroke.
+      if (JSON.stringify(preferences) === JSON.stringify(current)) {
+        return;
+      }
       store.setState({ preferences });
       const { followUpBehavior } = store.getState();
       writePreferences({ ...preferences, followUpBehavior });

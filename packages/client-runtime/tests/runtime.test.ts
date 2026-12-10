@@ -1440,6 +1440,35 @@ describe("client runtime", () => {
     );
   });
 
+  it("preferences_skip_unchanged_writes_and_notifications", () => {
+    const store = createBraidStore();
+    const subscriber = vi.fn();
+    const unsubscribe = store.subscribe(subscriber);
+    const defaults = {
+      providerId: "codex",
+      modelId: "gpt-5-codex",
+      reasoningEffort: "high",
+      permissionMode: "supervised" as const,
+    };
+    store.setPreferences({ composerDefaults: defaults });
+    subscriber.mockClear();
+    const stored = window.localStorage.getItem("braid.preferences");
+
+    // A submit re-applies the posture it already committed; it must not wake every
+    // workbench subscriber or rewrite storage on the keystroke path.
+    store.setPreferences({
+      composerDefaults: { ...defaults },
+    });
+    expect(subscriber).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem("braid.preferences")).toBe(stored);
+
+    store.setPreferences({
+      composerDefaults: { ...defaults, modelId: "gpt-5-codex-mini" },
+    });
+    expect(subscriber).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
   it("composer_defaults_malformed_rejected_valid_siblings_survive", () => {
     window.localStorage.setItem(
       "braid.preferences",
