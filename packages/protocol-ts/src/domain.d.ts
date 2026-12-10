@@ -53,7 +53,15 @@ export type ApprovalDecision = { outcome: ApprovalOutcome, modified_input: unkno
 /**
  * One answer per structured question, in question order.
  */
-answers?: Array<string> | null, };
+answers?: Array<string> | null, 
+/**
+ * Every selected value per structured question, in question order.
+ *
+ * Present only for a question whose field accepts more than one value, so a single-choice
+ * answer keeps the legacy flat `answers` (and `answer`) shape. A host that does not know this
+ * field still reads the single-value projection in `answers`.
+ */
+answers_grouped?: Array<Array<string>> | null, };
 
 /**
  * Kind of human interaction an approval row represents.

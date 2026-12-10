@@ -186,6 +186,8 @@ export interface PermissionRespondParams {
   behavior: "allow" | "deny";
   /** Replacement tool input used when the host approves with edits. */
   updated_input?: Record<string, unknown>;
+  /** Ordered selected values per question, in question order. */
+  answers?: string[][];
 }
 
 export interface TurnStartResult {

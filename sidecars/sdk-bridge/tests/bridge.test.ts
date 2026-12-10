@@ -568,6 +568,80 @@ test("supervised turns request permission and resolve allow or deny per turn", a
   ).toBe(true);
 });
 
+test("AskUserQuestion answers are replayed as updatedInput", async () => {
+  const results: PermissionResult[] = [];
+  const events: TurnEvent[] = [];
+  const requested = deferred<PermissionRequest>();
+  const input = {
+    questions: [
+      {
+        question: "Which scope should this use?",
+        header: "Scope",
+        multiSelect: true,
+        options: [
+          { label: "Both", description: "Run both paths" },
+          { label: "One", description: "Run a single path" },
+        ],
+      },
+      {
+        question: "What should it be called?",
+        header: "Name",
+        multiSelect: false,
+        options: [{ label: "release", description: "A release" }],
+      },
+    ],
+  };
+
+  const options: SessionManagerOptions = {
+    createMcpServer: () => ({}),
+    queryFn: ({ options }) => {
+      return (async function* () {
+        const call = options.canUseTool as CanUseToolFn;
+        results.push(
+          await call("AskUserQuestion", input, {
+            signal: options.abortController.signal,
+          }),
+        );
+        yield successResult();
+      })();
+    },
+  };
+
+  const manager = new SessionManager(options);
+  const turn = manager.startTurn(paramsFor("turn-question", "/q"), (event) => {
+    events.push(event);
+    const request = permissionRequest(event);
+    if (request) requested.resolve(request);
+  });
+
+  const request = await withTimeout(
+    requested.promise,
+    2000,
+    "question request",
+  );
+  expect(request.tool_name).toBe("AskUserQuestion");
+  // The first question is multi-select and the second is single-select, so the multi one keeps
+  // every selected label while the single one collapses to its first value.
+  await (manager as any).respondPermission(
+    "turn-question",
+    request.request_id,
+    "allow",
+    undefined,
+    [["Both", "One"], ["release"]],
+  );
+  await withTimeout(turn, 2000, "question turn");
+  expect(results[0]).toEqual({
+    behavior: "allow",
+    updatedInput: {
+      ...input,
+      answers: {
+        "Which scope should this use?": ["Both", "One"],
+        "What should it be called?": "release",
+      },
+    },
+  });
+});
+
 test("full_access canUseTool auto-allows without a permission event", async () => {
   const captured: QueryOptions[] = [];
   const results: PermissionResult[] = [];

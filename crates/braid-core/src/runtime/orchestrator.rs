@@ -6774,6 +6774,7 @@ async fn cancel_pending_approvals(
         modified_input: None,
         answer: None,
         answers: None,
+        answers_grouped: None,
     };
     let decision_json = serde_json::to_string(&decision)?;
     let mut cancelled = Vec::with_capacity(rows.len());
@@ -7079,8 +7080,17 @@ fn user_question_activity(
         .enumerate()
         .map(|(index, field)| {
             let mut question = json!({ "id": field.id.clone(), "text": field.text.clone() });
-            if let Some(answer) = submission.answers.get(index) {
-                question["answer"] = json!(answer);
+            // A multi-select field records every selected value; the display string joins them for
+            // a reader that only shows one line per question.
+            if let Some(group) = submission.groups.get(index) {
+                let selected: Vec<&str> = group
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .collect();
+                if !selected.is_empty() {
+                    question["answer"] = json!(selected.join(", "));
+                }
             }
             question
         })

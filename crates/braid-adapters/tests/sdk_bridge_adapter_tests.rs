@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use braid_adapters::bridge::ClaudeSdkBridgeAdapter;
 use braid_adapters::registry::AdapterRegistry;
-use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext};
+use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext, UserInputAnswers};
 use braid_core::testing::MockProvider;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
@@ -187,6 +187,62 @@ async fn drain_to_completion(rx: &mut mpsc::Receiver<NormalizedAgentEvent>, labe
             Err(_) => panic!("{label} did not complete in time"),
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ask_user_question_round_trips_ordered_answers_to_the_sidecar() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("question.log");
+    let exit_marker = dir.path().join("question.exit");
+    let adapter = bridge_adapter(&log, &exit_marker);
+    let (tx, mut rx) = mpsc::channel(32);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), "turn-question-1", Vec::new()), tx)
+        .await
+        .expect("start question turn");
+
+    let (request_id, kind, request) = next_approval(&mut rx, "question").await;
+    assert_eq!(request_id, "perm-q");
+    assert_eq!(kind, ApprovalKind::UserInputQuestion);
+    assert_eq!(request.tool_name.as_deref(), Some("AskUserQuestion"));
+    assert_eq!(
+        request.payload["questions"][0]["question"],
+        serde_json::json!("Which scope should this use?")
+    );
+
+    adapter
+        .respond_user_input(
+            &handle,
+            "perm-q",
+            UserInputAnswers {
+                answers: vec!["Both".into(), "release".into()],
+                groups: vec![vec!["Both".into(), "One".into()], vec!["release".into()]],
+            },
+        )
+        .await
+        .expect("respond_user_input should succeed");
+    drain_to_completion(&mut rx, "question").await;
+
+    let lines = log_lines(&log);
+    let response = lines
+        .iter()
+        .find(|entry| {
+            entry.get("event").and_then(Value::as_str) == Some("permission.respond")
+                && entry.pointer("/params/request_id").and_then(Value::as_str) == Some("perm-q")
+        })
+        .unwrap_or_else(|| panic!("permission.respond should be logged: {lines:?}"));
+    assert_eq!(
+        response.get("params"),
+        Some(&serde_json::json!({
+            "turn_id": "turn-question-1",
+            "request_id": "perm-q",
+            "behavior": "allow",
+            "answers": [["Both", "One"], ["release"]],
+        })),
+        "ordered answers must reach the sidecar: {response}"
+    );
+    let _ = (handle, exit_marker);
 }
 
 #[cfg(unix)]

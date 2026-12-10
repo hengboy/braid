@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use braid_core::ports::{AdapterError, ResolvedAttachment};
+use braid_core::ports::{AdapterError, ResolvedAttachment, UserInputAnswers};
 use braid_protocol::domain::{
     ApprovalRequest, ToolCallMetadata, ToolCallStatus, ToolFileChange, ToolSearchMetadata,
     ToolSkillMetadata, ToolWebMetadata, ToolWebResult, TurnUsage,
@@ -102,17 +102,281 @@ pub(crate) fn turn_input(text: &str, attachments: &[ResolvedAttachment]) -> Valu
     Value::Array(input)
 }
 
-/// Whether `method` is a server-initiated approval request.
-pub(crate) fn is_approval_method(method: &str) -> bool {
-    matches!(
-        method,
+/// The approval family a server-initiated request belongs to.
+///
+/// Each family validates a different reply shape: the current v2 item requests take a
+/// `{"decision": ...}` body, the v2 permissions request takes `{permissions, scope}`, and a legacy
+/// v1 request takes a `ReviewDecision` string such as `approved` or `denied`. Returning `None`
+/// keeps an unknown `*requestApproval` name out of the approval path instead of answering it with
+/// the wrong body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalFamily {
+    /// A `{"decision": "accept"|"acceptForSession"|"decline"|"cancel"}` reply.
+    Decision,
+    /// A `{permissions, scope}` reply granting the requested additional permissions.
+    Permissions,
+    /// A bare `ReviewDecision` string such as `approved` or `denied`.
+    ReviewDecision,
+}
+
+/// Classifies a server-initiated approval request by the reply body it validates.
+pub(crate) fn approval_family(method: &str) -> Option<ApprovalFamily> {
+    match method {
+        "item/commandExecution/requestApproval"
+        | "Item/commandExecution/requestApproval"
+        | "item/fileChange/requestApproval"
+        | "Item/fileChange/requestApproval" => Some(ApprovalFamily::Decision),
+        "item/permissions/requestApproval" | "Item/permissions/requestApproval" => {
+            Some(ApprovalFamily::Permissions)
+        }
         "ExecCommandApproval"
-            | "execCommandApproval"
-            | "ApplyPatchApproval"
-            | "applyPatchApproval"
-            | "Item/commandExecution/requestApproval"
-            | "Item/fileChange/requestApproval"
-    ) || method.ends_with("requestApproval")
+        | "execCommandApproval"
+        | "ApplyPatchApproval"
+        | "applyPatchApproval" => Some(ApprovalFamily::ReviewDecision),
+        _ => None,
+    }
+}
+
+/// Builds the reply body for one approval family and client decision.
+///
+/// A permissions request always grants what the provider asked for when the client approves, so
+/// the payload's `permissions` object is echoed back with a turn-scoped grant; a denial grants
+/// nothing. Only this narrow path is answered: a request whose payload cannot be read is answered
+/// with an empty grant, which the provider reports as "nothing granted" instead of leaving the
+/// permission request waiting forever.
+pub(crate) fn approval_reply(
+    family: ApprovalFamily,
+    params: &Value,
+    approved: bool,
+    session_wide: bool,
+) -> Value {
+    match family {
+        ApprovalFamily::Decision => json!({
+            "decision": if !approved {
+                "decline"
+            } else if session_wide {
+                "acceptForSession"
+            } else {
+                "accept"
+            },
+        }),
+        ApprovalFamily::Permissions => json!({
+            "permissions": if approved {
+                params
+                    .get("permissions")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            },
+            "scope": if session_wide { "session" } else { "turn" },
+        }),
+        ApprovalFamily::ReviewDecision => json!({
+            "decision": if !approved {
+                "denied"
+            } else if session_wide {
+                "approved_for_session"
+            } else {
+                "approved"
+            },
+        }),
+    }
+}
+
+/// Whether `method` is a server-initiated structured user-input request.
+pub(crate) fn is_user_input_method(method: &str) -> bool {
+    method == "item/tool/requestUserInput"
+}
+
+/// Whether `method` is an MCP server's request for structured user input.
+pub(crate) fn is_elicitation_method(method: &str) -> bool {
+    method == "mcpServer/elicitation/request"
+}
+
+/// Builds the question payload of a form-mode MCP elicitation, or nothing when the request uses a
+/// mode this host cannot render.
+///
+/// The MCP form schema is an object whose properties are primitive fields; each property becomes one
+/// ordered question with the field's own title/description and enum choices, and an array-typed
+/// enum becomes a multi-select field.
+pub(crate) fn elicitation_payload(params: &Value) -> Option<Value> {
+    if params.get("mode").and_then(Value::as_str) != Some("form") {
+        return None;
+    }
+    let schema = params.get("requestedSchema")?;
+    let properties = schema.get("properties")?.as_object()?;
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|required| required.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let questions: Vec<Value> = properties
+        .iter()
+        .map(|(key, property)| {
+            let options = elicitation_options(property);
+            let multiple = property.get("type").and_then(Value::as_str) == Some("array");
+            json!({
+                "id": key,
+                "text": property
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|title| !title.trim().is_empty())
+                    .or_else(|| property.get("description").and_then(Value::as_str))
+                    .unwrap_or(key),
+                "required": required.iter().any(|name| name == key),
+                "multiSelect": multiple,
+                "options": options,
+            })
+        })
+        .collect();
+    Some(json!({
+        "questions": questions,
+        "message": params.get("message").cloned().unwrap_or(Value::Null),
+        "serverName": params.get("serverName").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// Reads the offered choices of one elicitation property.
+///
+/// A single-select enum uses `enum` or `oneOf[{const,title}]`; a multi-select enum keeps the same
+/// shape under `items`, and the optional titled `anyOf` spelling is read as well.
+fn elicitation_options(property: &Value) -> Vec<Value> {
+    let schema = if property.get("type").and_then(Value::as_str) == Some("array") {
+        property.get("items").unwrap_or(property)
+    } else {
+        property
+    };
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        return values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|value| json!({ "value": value, "label": value }))
+            .collect();
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(items) = schema.get(key).and_then(Value::as_array) {
+            return items
+                .iter()
+                .filter_map(|item| {
+                    let value = item.get("const").and_then(Value::as_str)?;
+                    let label = item.get("title").and_then(Value::as_str).unwrap_or(value);
+                    Some(json!({ "value": value, "label": label }))
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Builds the accepted reply of a form-mode MCP elicitation from the ordered answers.
+pub(crate) fn elicitation_response(params: &Value, answers: &UserInputAnswers) -> Value {
+    let mut content = serde_json::Map::new();
+    if let Some(properties) = params
+        .get("requestedSchema")
+        .and_then(|schema| schema.get("properties"))
+        .and_then(Value::as_object)
+    {
+        for (index, (key, property)) in properties.iter().enumerate() {
+            let Some(group) = answers.groups.get(index) else {
+                continue;
+            };
+            let selected: Vec<&String> = group
+                .iter()
+                .filter(|value| !value.trim().is_empty())
+                .collect();
+            if selected.is_empty() {
+                continue;
+            }
+            content.insert(key.clone(), elicitation_value(property, &selected));
+        }
+    }
+    json!({
+        "action": "accept",
+        "content": Value::Object(content),
+        "_meta": Value::Null,
+    })
+}
+
+/// Coerces the selected strings of one elicitation field to the type its schema declares.
+fn elicitation_value(property: &Value, selected: &[&String]) -> Value {
+    match property.get("type").and_then(Value::as_str) {
+        Some("array") => Value::Array(
+            selected
+                .iter()
+                .map(|value| Value::String((*value).clone()))
+                .collect(),
+        ),
+        Some("boolean") => Value::Bool(selected[0].trim().eq_ignore_ascii_case("true")),
+        Some("integer") => selected[0]
+            .trim()
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| json!(selected[0])),
+        Some("number") => selected[0]
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| json!(selected[0])),
+        _ => json!(selected[0]),
+    }
+}
+
+/// Builds a non-accepting reply for an elicitation this host cannot render.
+pub(crate) fn elicitation_declined(action: &str) -> Value {
+    json!({ "action": action, "content": Value::Null, "_meta": Value::Null })
+}
+
+/// Reads the ordered question ids of a `request_user_input` request.
+///
+/// The server validates the reply against its own question ids, so the ids are kept in the order
+/// the questions were asked; the submitted answers follow that same order.
+pub(crate) fn user_input_question_ids(params: &Value) -> Vec<String> {
+    params
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|questions| {
+            questions
+                .iter()
+                .filter_map(|question| question.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Normalises a `request_user_input` request into the provider-neutral shape.
+pub(crate) fn user_input_request(params: &Value) -> ApprovalRequest {
+    ApprovalRequest {
+        tool_name: Some("request_user_input".to_owned()),
+        command: None,
+        payload: params.clone(),
+    }
+}
+
+/// Builds the reply mapping each asked question id to its ordered answers.
+pub(crate) fn user_input_response(question_ids: &[String], answers: &UserInputAnswers) -> Value {
+    let mut response = serde_json::Map::new();
+    for (index, question_id) in question_ids.iter().enumerate() {
+        let group = answers.groups.get(index);
+        let selected: Vec<&String> = group
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(|value| !value.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let value = if selected.is_empty() {
+            let answer = answers.answers.get(index).cloned().unwrap_or_default();
+            json!({ "answers": [answer] })
+        } else {
+            json!({ "answers": selected })
+        };
+        response.insert(question_id.clone(), value);
+    }
+    json!({ "answers": Value::Object(response) })
 }
 
 /// Stringifies a JSON-RPC id so it can travel as the normalised `request_id`.
@@ -131,8 +395,15 @@ pub(crate) fn approval_request(method: &str, params: &Value) -> ApprovalRequest 
     let tool_name = match method {
         "ExecCommandApproval" | "execCommandApproval" => Some("exec_command".to_owned()),
         "ApplyPatchApproval" | "applyPatchApproval" => Some("apply_patch".to_owned()),
-        "Item/commandExecution/requestApproval" => Some("command_execution".to_owned()),
-        "Item/fileChange/requestApproval" => Some("file_change".to_owned()),
+        "Item/commandExecution/requestApproval" | "item/commandExecution/requestApproval" => {
+            Some("command_execution".to_owned())
+        }
+        "Item/fileChange/requestApproval" | "item/fileChange/requestApproval" => {
+            Some("file_change".to_owned())
+        }
+        "Item/permissions/requestApproval" | "item/permissions/requestApproval" => {
+            Some("request_permissions".to_owned())
+        }
         other => Some(other.to_owned()),
     };
     ApprovalRequest {

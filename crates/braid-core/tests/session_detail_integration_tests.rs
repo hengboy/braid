@@ -416,6 +416,7 @@ async fn scripted_turn_persists_evidence_and_recovers_a_live_child() {
                     modified_input: None,
                     answer: None,
                     answers: None,
+                    answers_grouped: None,
                 },
                 client_id: Some("test-client".to_owned()),
             },

@@ -294,6 +294,39 @@ async function runFirstTurn() {
     });
   }
 
+  if (process.env.FAKE_CLAUDE_QUESTION === "1") {
+    emit({
+      type: "control_request",
+      request_id: "req-q",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "AskUserQuestion",
+        input: {
+          questions: [
+            {
+              question: "Which scope should this use?",
+              header: "Scope",
+              multiSelect: true,
+              options: [
+                { label: "Both", description: "Run both paths" },
+                { label: "One", description: "Run a single path" },
+              ],
+            },
+            {
+              question: "What should it be called?",
+              header: "Name",
+              multiSelect: false,
+              options: [{ label: "release", description: "A release" }],
+            },
+          ],
+        },
+      },
+    });
+    await new Promise((resolve) => {
+      resolveControl = resolve;
+    });
+  }
+
   if (process.env.FAKE_CLAUDE_AUTH_ERROR === "1") {
     emit(authErrorResult());
     return;

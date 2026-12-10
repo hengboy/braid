@@ -374,17 +374,29 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
                 .or_else(|| frame.get("input"))
                 .cloned()
                 .unwrap_or(Value::Null);
+            let tool_name = string_field(&params, frame, "tool_name").map(str::to_owned);
+            // A clarifying question arrives through the SDK's `canUseTool` callback exactly like a
+            // tool permission; its answer must travel back as `updatedInput`, not as a bare allow.
+            let is_question = tool_name.as_deref() == Some("AskUserQuestion");
             NormalizedAgentEvent::ApprovalRequested {
                 request_id: string_field(&params, frame, "request_id")
                     .unwrap_or_default()
                     .to_owned(),
-                kind: ApprovalKind::ToolApproval,
+                kind: if is_question {
+                    ApprovalKind::UserInputQuestion
+                } else {
+                    ApprovalKind::ToolApproval
+                },
                 request: ApprovalRequest {
-                    tool_name: string_field(&params, frame, "tool_name").map(str::to_owned),
-                    command: input
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
+                    tool_name,
+                    command: if is_question {
+                        None
+                    } else {
+                        input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    },
                     payload: input,
                 },
             }
@@ -724,13 +736,34 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
 
     async fn respond_user_input(
         &self,
-        _handle: &TurnHandle,
-        _request_id: &str,
-        _answers: UserInputAnswers,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::Unsupported(
-            "claude_sdk does not route structured answers".to_owned(),
-        ))
+        let sidecar = self.sidecar.lock().await.clone();
+        let Some(sidecar) = sidecar else {
+            return Err(AdapterError::Internal(
+                "Claude SDK bridge sidecar is not running".to_owned(),
+            ));
+        };
+        // The sidecar owns the original question input, so it maps the ordered answers onto the
+        // SDK's `updatedInput` shape before resolving `canUseTool`.
+        let sent = sidecar
+            .send(json!({
+                "jsonrpc": "2.0",
+                "method": "permission.respond",
+                "params": {
+                    "turn_id": handle.turn_id,
+                    "request_id": request_id,
+                    "behavior": "allow",
+                    "answers": answers.groups,
+                },
+            }))
+            .await;
+        if let Some(sink) = sidecar.sink(&handle.turn_id) {
+            sink.monitor.resume();
+        }
+        sent
     }
 
     /// Terminates the shared sidecar and releases every turn it still served.

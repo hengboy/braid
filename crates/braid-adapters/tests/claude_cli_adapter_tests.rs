@@ -7,7 +7,7 @@ use std::time::Duration;
 use braid_adapters::claude_cli::ClaudeCliAdapter;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, SteerInput,
-    TurnContext,
+    TurnContext, UserInputAnswers,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
@@ -618,6 +618,78 @@ async fn answered_decision_keeps_the_single_answer_text_on_the_control_response(
     assert!(
         has_string_value(&response, "allow"),
         "an answered decision allows the request: {response}"
+    );
+}
+
+#[tokio::test]
+async fn ask_user_question_returns_ordered_answers_in_updated_input() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("question.log");
+    let cli = adapter(&log).with_env("FAKE_CLAUDE_QUESTION", "1");
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = cli
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start question turn");
+
+    let (request_id, kind, request) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested {
+                    request_id,
+                    kind,
+                    request,
+                }) => break (request_id, kind, request),
+                Some(_) => {}
+                None => panic!("event stream closed before the question request"),
+            }
+        }
+    })
+    .await
+    .expect("question request should arrive");
+    assert_eq!(request_id, "req-q");
+    assert_eq!(kind, ApprovalKind::UserInputQuestion);
+    assert_eq!(
+        request.payload["questions"][0]["question"],
+        json!("Which scope should this use?"),
+        "the question payload must carry the CLI's questions: {request:?}"
+    );
+
+    cli.respond_user_input(
+        &handle,
+        "req-q",
+        UserInputAnswers {
+            answers: vec!["Both".into(), "release".into()],
+            groups: vec![vec!["Both".into(), "One".into()], vec!["release".into()]],
+        },
+    )
+    .await
+    .expect("respond_user_input should succeed");
+
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn did not complete after the question answer: {events:?}"
+    );
+
+    let response = log_lines(&log)
+        .into_iter()
+        .find(|entry| entry.get("type").and_then(Value::as_str) == Some("control_response"))
+        .expect("control_response should be logged");
+    assert_eq!(
+        response.pointer("/response/response/updatedInput/answers"),
+        Some(&json!({
+            "Which scope should this use?": ["Both", "One"],
+            "What should it be called?": "release",
+        })),
+        "the answers must be keyed by the CLI's own question text: {response}"
+    );
+    assert_eq!(
+        response.pointer("/response/response/updatedInput/questions/0/question"),
+        Some(&json!("Which scope should this use?")),
+        "the original questions must be replayed with the answers: {response}"
     );
 }
 

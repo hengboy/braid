@@ -52,6 +52,7 @@ const INITIALIZE_ID: u64 = 1;
 /// Method names the adapter answers itself instead of streaming them as events.
 const SESSION_UPDATE: &str = "session/update";
 const REQUEST_PERMISSION: &str = "session/request_permission";
+const ELICITATION_CREATE: &str = "elicitation/create";
 
 /// Per-turn state shared by the reader, the watchdog and the public adapter calls.
 struct TurnRuntime {
@@ -528,7 +529,8 @@ async fn handle_frame(
                 }
             }
             REQUEST_PERMISSION => request_permission(runtime, frame, tx).await,
-            _ => {}
+            ELICITATION_CREATE => decline_elicitation(runtime, frame).await,
+            _ => unknown_request(runtime, frame).await,
         }
         return false;
     }
@@ -635,6 +637,53 @@ async fn request_permission(
         },
     )
     .await;
+}
+
+/// Declines an elicitation the host does not advertise, so the agent's request never waits forever.
+///
+/// Braid's `initialize` advertises no elicitation capability, so a conforming agent never sends
+/// one; this reply only keeps a non-conforming agent from hanging on an unanswered request.
+async fn decline_elicitation(runtime: &TurnRuntime, frame: &Value) {
+    let Some(raw_id) = frame.get("id").cloned() else {
+        return;
+    };
+    let mode = frame
+        .pointer("/params/mode")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    tracing::debug!(
+        mode,
+        "declining an ACP elicitation this host does not support"
+    );
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "result": { "action": "decline" },
+    });
+    if let Err(error) = runtime.write(&reply).await {
+        tracing::debug!(%error, "failed to decline an ACP elicitation");
+    }
+}
+
+/// Answers one agent-initiated request this adapter does not implement with a JSON-RPC error.
+///
+/// A notification has no id and stays ignored; a request with an id must be answered or the agent
+/// keeps waiting for a reply that never comes.
+async fn unknown_request(runtime: &TurnRuntime, frame: &Value) {
+    let (Some(raw_id), Some(method)) = (
+        frame.get("id").cloned(),
+        frame.get("method").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "error": { "code": -32601, "message": format!("method not found: {method}") },
+    });
+    if let Err(error) = runtime.write(&reply).await {
+        tracing::debug!(%error, %method, "failed to answer an unknown ACP request");
+    }
 }
 
 /// Ends the turn with the prompt response, unless the turn was already cancelled.

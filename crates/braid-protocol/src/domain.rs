@@ -456,6 +456,14 @@ pub struct ApprovalDecision {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub answers: Option<Vec<String>>,
+    /// Every selected value per structured question, in question order.
+    ///
+    /// Present only for a question whose field accepts more than one value, so a single-choice
+    /// answer keeps the legacy flat `answers` (and `answer`) shape. A host that does not know this
+    /// field still reads the single-value projection in `answers`.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub answers_grouped: Option<Vec<Vec<String>>>,
 }
 
 /// Progress of a single tool invocation inside an active turn.

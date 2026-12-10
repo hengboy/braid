@@ -226,23 +226,33 @@ export class SessionManager {
    *
    * The request must belong to `turnId`; an unknown, foreign or already
    * answered request is left alone and reports `false`. An allow without
-   * `updatedInput` replays the original tool input.
+   * `updatedInput` replays the original tool input. When `answers` is present
+   * for an `AskUserQuestion` request, the original questions are replayed with
+   * the ordered answers in the SDK's `updatedInput.answers` shape.
    */
   respondPermission(
     turnId: string,
     requestId: JsonRpcId,
     behavior: "allow" | "deny",
     updatedInput?: Record<string, unknown>,
+    answers?: string[][],
   ): boolean {
     const key = String(requestId);
     const pending = this.pendingPermissions.get(key);
     if (!pending || pending.turnId !== turnId) return false;
     this.pendingPermissions.delete(key);
-    pending.resolve(
-      behavior === "allow"
-        ? { behavior: "allow", updatedInput: updatedInput ?? pending.input }
-        : deniedPermission("Permission denied by the host"),
-    );
+    if (behavior === "allow") {
+      pending.resolve({
+        behavior: "allow",
+        updatedInput:
+          updatedInput ??
+          (answers
+            ? questionUpdatedInput(pending.input, answers)
+            : pending.input),
+      });
+    } else {
+      pending.resolve(deniedPermission("Permission denied by the host"));
+    }
     return true;
   }
 
@@ -315,6 +325,37 @@ export class SessionManager {
 
 function deniedPermission(message: string): PermissionResult {
   return { behavior: "deny", message };
+}
+
+/**
+ * Builds the SDK `updatedInput` for a clarifying-question answer.
+ *
+ * The SDK keys the map by each question's own text and accepts one label or,
+ * for a multi-select question, an array. An answer that was not submitted
+ * contributes no key instead of an invented one.
+ */
+function questionUpdatedInput(
+  input: Record<string, unknown>,
+  answers: string[][],
+): Record<string, unknown> {
+  const questions = Array.isArray(input.questions) ? input.questions : [];
+  const mapped: Record<string, string | string[]> = {};
+  questions.forEach((question, index) => {
+    const group = answers[index];
+    const selected = Array.isArray(group)
+      ? group.filter(
+          (value) => typeof value === "string" && value.trim() !== "",
+        )
+      : [];
+    if (selected.length === 0) return;
+    const record =
+      question && typeof question === "object"
+        ? (question as Record<string, unknown>)
+        : {};
+    const key = String(record.question ?? record.header ?? index);
+    mapped[key] = record.multiSelect === true ? selected : selected[0];
+  });
+  return { ...input, answers: mapped };
 }
 
 /** The SDK expects an array of callback matchers per hook event. */

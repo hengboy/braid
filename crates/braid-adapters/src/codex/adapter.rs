@@ -17,8 +17,8 @@ use braid_core::ports::{
     TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
-    SubagentCapabilities, SubagentItemKind, SubagentStatus,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
+    PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -57,12 +57,25 @@ struct ChildThreadState {
     completed: bool,
 }
 
+/// One pending approval together with the reply shape its provider request validates.
+struct PendingApproval {
+    raw_id: Value,
+    family: protocol::ApprovalFamily,
+    params: Value,
+}
+
 /// Per-turn state shared by the reader, watchdog and public adapter calls.
 struct TurnRuntime {
     thread_id: String,
     process: Arc<ManagedProcess>,
     stdin: AsyncMutex<ChildStdin>,
     pending: Mutex<HashMap<String, Value>>,
+    /// Ordered question ids of each pending `request_user_input`, keyed by request id.
+    pending_questions: Mutex<HashMap<String, Vec<String>>>,
+    /// Params of each pending form-mode MCP elicitation, keyed by request id.
+    pending_elicitations: Mutex<HashMap<String, Value>>,
+    /// Pending approvals with the reply family and payload each one validates, keyed by request id.
+    pending_approvals: Mutex<HashMap<String, PendingApproval>>,
     /// Replies awaited by adapter-initiated requests, keyed by JSON-RPC id.
     awaited: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>,
     monitor: Arc<ActivityMonitor>,
@@ -638,6 +651,9 @@ impl ProviderAdapter for CodexAdapter {
             process: process.clone(),
             stdin: AsyncMutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
+            pending_questions: Mutex::new(HashMap::new()),
+            pending_elicitations: Mutex::new(HashMap::new()),
+            pending_approvals: Mutex::new(HashMap::new()),
             awaited: Mutex::new(HashMap::new()),
             monitor: monitor.clone(),
             next_id: AtomicU64::new(3),
@@ -829,35 +845,65 @@ impl ProviderAdapter for CodexAdapter {
             .turns
             .get(&handle.turn_id)
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let pending = runtime
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id)
+            .ok_or_else(|| AdapterError::Protocol(format!("no pending approval {request_id}")))?;
+        let approved = matches!(
+            decision.outcome,
+            ApprovalOutcome::Approved | ApprovalOutcome::Answered
+        );
+        // "Always" in the client vocabulary means the provider should stop asking for the same call
+        // within this session, which is exactly what each family's session-wide value expresses.
+        let session_wide =
+            decision.modified_input.as_ref().and_then(Value::as_str) == Some("always");
+        let result =
+            protocol::approval_reply(pending.family, &pending.params, approved, session_wide);
+        let written = runtime
+            .write(&protocol::response(pending.raw_id, result))
+            .await;
+        runtime.monitor.resume();
+        written
+    }
+
+    async fn respond_user_input(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
         let raw_id = runtime
             .pending
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(request_id)
-            .ok_or_else(|| AdapterError::Protocol(format!("no pending approval {request_id}")))?;
-        let allowed = matches!(
-            decision.outcome,
-            ApprovalOutcome::Approved | ApprovalOutcome::Answered
-        );
-        let result = if allowed {
-            json!({ "decision": "allow" })
-        } else {
-            json!({ "decision": "deny" })
+            .ok_or_else(|| AdapterError::Protocol(format!("no pending question {request_id}")))?;
+        let question_ids = runtime
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id)
+            .unwrap_or_default();
+        // A form-mode MCP elicitation keeps its request params, which carry the schema the reply's
+        // typed content is built from.
+        let elicitation = runtime
+            .pending_elicitations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id);
+        let result = match elicitation {
+            Some(params) => protocol::elicitation_response(&params, &answers),
+            None => protocol::user_input_response(&question_ids, &answers),
         };
-        runtime.write(&protocol::response(raw_id, result)).await?;
+        let written = runtime.write(&protocol::response(raw_id, result)).await;
         runtime.monitor.resume();
-        Ok(())
-    }
-
-    async fn respond_user_input(
-        &self,
-        _handle: &TurnHandle,
-        _request_id: &str,
-        _answers: UserInputAnswers,
-    ) -> Result<(), AdapterError> {
-        Err(AdapterError::Unsupported(
-            "codex app-server has no structured user-input request".to_owned(),
-        ))
+        written
     }
 }
 
@@ -896,16 +942,98 @@ async fn handle_frame(
         return false;
     }
 
-    if protocol::is_approval_method(method) {
+    if protocol::is_user_input_method(method) {
         runtime.monitor.pause();
         let raw_id = frame.get("id").cloned().unwrap_or(Value::Null);
         let request_id = protocol::id_to_string(&raw_id);
-        let request = protocol::approval_request(method, &params);
         runtime
             .pending
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .insert(request_id.clone(), raw_id);
+        runtime
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                request_id.clone(),
+                protocol::user_input_question_ids(&params),
+            );
+        send(
+            tx,
+            NormalizedAgentEvent::ApprovalRequested {
+                request_id,
+                kind: ApprovalKind::UserInputQuestion,
+                request: protocol::user_input_request(&params),
+            },
+        )
+        .await;
+        return false;
+    }
+
+    if protocol::is_elicitation_method(method) {
+        let raw_id = frame.get("id").cloned().unwrap_or(Value::Null);
+        let request_id = protocol::id_to_string(&raw_id);
+        // A form this host can render becomes an ordinary question; a URL or OpenAI-specific form
+        // is declined so the MCP tool call continues instead of waiting for an answer forever.
+        let Some(payload) = protocol::elicitation_payload(&params) else {
+            let mode = params
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            tracing::warn!(
+                %request_id,
+                mode,
+                "declining an MCP elicitation this host cannot render"
+            );
+            let reply = protocol::elicitation_declined("decline");
+            let _ = runtime.write(&protocol::response(raw_id, reply)).await;
+            return false;
+        };
+        runtime.monitor.pause();
+        runtime
+            .pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(request_id.clone(), raw_id);
+        runtime
+            .pending_elicitations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(request_id.clone(), params.clone());
+        send(
+            tx,
+            NormalizedAgentEvent::ApprovalRequested {
+                request_id,
+                kind: ApprovalKind::UserInputQuestion,
+                request: ApprovalRequest {
+                    tool_name: Some("mcp_elicitation".to_owned()),
+                    command: None,
+                    payload,
+                },
+            },
+        )
+        .await;
+        return false;
+    }
+
+    if let Some(family) = protocol::approval_family(method) {
+        runtime.monitor.pause();
+        let raw_id = frame.get("id").cloned().unwrap_or(Value::Null);
+        let request_id = protocol::id_to_string(&raw_id);
+        let request = protocol::approval_request(method, &params);
+        runtime
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                request_id.clone(),
+                PendingApproval {
+                    raw_id,
+                    family,
+                    params: params.clone(),
+                },
+            );
         send(
             tx,
             NormalizedAgentEvent::ApprovalRequested {
@@ -1052,7 +1180,28 @@ async fn handle_frame(
             runtime.process.terminate().await;
             true
         }
-        _ => false,
+        _ => {
+            unknown_server_request(runtime, frame, method).await;
+            false
+        }
+    }
+}
+
+/// Answers one server-initiated request this adapter does not implement with a JSON-RPC error.
+///
+/// A notification has no id and stays ignored; a request with an id must be answered or the
+/// provider keeps waiting for a reply that never comes.
+async fn unknown_server_request(runtime: &TurnRuntime, frame: &Value, method: &str) {
+    let Some(raw_id) = frame.get("id").cloned() else {
+        return;
+    };
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "error": { "code": -32601, "message": format!("method not found: {method}") },
+    });
+    if let Err(error) = runtime.write(&reply).await {
+        tracing::debug!(%error, %method, "failed to answer an unknown server request");
     }
 }
 

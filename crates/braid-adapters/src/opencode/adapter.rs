@@ -24,8 +24,8 @@ use braid_core::ports::{
     TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, PermissionMode, SubagentCapabilities, SubagentItemKind,
-    SubagentStatus, TurnUsage,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, PermissionMode, SubagentCapabilities,
+    SubagentItemKind, SubagentStatus, TurnUsage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -258,8 +258,8 @@ struct TurnRuntime {
     streamed_text: Mutex<String>,
     /// Token accounting of the last completion frame seen on the stream.
     last_usage: Mutex<Option<TurnUsage>>,
-    /// Ordered field keys of each structured form observed for this turn, keyed by form id.
-    form_fields: Mutex<HashMap<String, Vec<String>>>,
+    /// Ordered fields of each structured form observed for this turn, keyed by form id.
+    form_fields: Mutex<HashMap<String, Vec<protocol::FormField>>>,
     /// Child sessions and their launching tool calls.
     subagents: Mutex<SubagentTracker>,
     /// Provider session that owns each pending approval, keyed by request id.
@@ -297,16 +297,16 @@ impl TurnRuntime {
             .clone()
     }
 
-    /// Records the ordered field keys of a form so its reply can map answers back to them.
-    fn record_form(&self, form_id: &str, keys: Vec<String>) {
+    /// Records the ordered fields of a form so its reply can map answers back to them.
+    fn record_form(&self, form_id: &str, fields: Vec<protocol::FormField>) {
         self.form_fields
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .insert(form_id.to_owned(), keys);
+            .insert(form_id.to_owned(), fields);
     }
 
-    /// Returns the recorded field keys of one form, empty when it was never observed.
-    fn form_fields(&self, form_id: &str) -> Vec<String> {
+    /// Returns the recorded fields of one form, empty when it was never observed.
+    fn form_fields(&self, form_id: &str) -> Vec<protocol::FormField> {
         self.form_fields
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -1107,7 +1107,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             .turns
             .get(&handle.turn_id)
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
-        let Some(session) = session_for(&runtime, handle) else {
+        let Some(session) = runtime
+            .approval_session(request_id)
+            .or_else(|| session_for(&runtime, handle))
+        else {
             return Err(AdapterError::Internal(
                 "form reply needs a provider session".to_owned(),
             ));
@@ -1127,6 +1130,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         // staged silence budget.
         runtime.monitor.resume();
         replied?;
+        runtime.take_approval_session(request_id);
         Ok(())
     }
 
@@ -1265,6 +1269,17 @@ async fn ingest(
             .await;
         return false;
     }
+    if let Some((request_id, request)) = protocol::form_request(&frame) {
+        let child = request
+            .payload
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if child != session_id && runtime.subagents(|tracker| tracker.is_child(&child)) {
+            return ingest_child_form(runtime, &child, request_id, request, tx).await;
+        }
+    }
     if let Some(frame_session) = protocol::frame_session(&frame)
         && frame_session != session_id
         && runtime.subagents(|tracker| tracker.is_child(frame_session))
@@ -1296,7 +1311,7 @@ async fn ingest(
         request,
     } = &event
     {
-        runtime.record_form(request_id, protocol::form_field_keys(&request.payload));
+        runtime.record_form(request_id, protocol::form_fields(&request.payload));
     }
     if let NormalizedAgentEvent::ApprovalRequested { request_id, .. } = &event {
         runtime.record_approval_session(request_id, session_id);
@@ -1343,6 +1358,33 @@ async fn ingest(
     };
     let _ = tx.send(event).await;
     terminal
+}
+
+/// Projects one child session's `form.created` frame onto the parent stream as a child question.
+///
+/// The child form names its session inside the form payload, so without this projection it would
+/// be dropped as a foreign-session frame and the child would wait for an answer that never comes.
+async fn ingest_child_form(
+    runtime: &TurnRuntime,
+    child_session: &str,
+    request_id: String,
+    request: ApprovalRequest,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) -> bool {
+    if runtime.subagents(|tracker| tracker.accepts_approval(child_session)) {
+        runtime.record_form(&request_id, protocol::form_fields(&request.payload));
+        runtime.record_approval_session(&request_id, child_session);
+        runtime.monitor.pause();
+        let _ = tx
+            .send(NormalizedAgentEvent::ChildApprovalRequested {
+                subagent_id: child_session.to_owned(),
+                request_id,
+                kind: ApprovalKind::UserInputQuestion,
+                request,
+            })
+            .await;
+    }
+    false
 }
 
 /// Projects one frame of a known child session onto the parent stream.

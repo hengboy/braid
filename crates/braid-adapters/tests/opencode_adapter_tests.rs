@@ -763,9 +763,7 @@ async fn approvals_and_forms_reply_to_the_correct_paths() {
                                 .respond_user_input(
                                     &handle,
                                     &request_id,
-                                    UserInputAnswers {
-                                        answers: vec!["Alice".into()],
-                                    },
+                                    UserInputAnswers::single(vec!["Alice".into()]),
                                 )
                                 .await
                                 .expect("respond user input");
@@ -857,9 +855,7 @@ async fn approval_and_form_replies_use_v2_decision_and_answer_bodies() {
                                 .respond_user_input(
                                     &handle,
                                     "form-1",
-                                    UserInputAnswers {
-                                        answers: vec!["Alice".into()],
-                                    },
+                                    UserInputAnswers::single(vec!["Alice".into()]),
                                 )
                                 .await
                                 .expect("respond user input");
@@ -947,9 +943,10 @@ async fn two_field_form_reply_maps_ordered_answers_to_recorded_field_keys() {
                         .respond_user_input(
                             &handle,
                             &request_id,
-                            UserInputAnswers {
-                                answers: vec!["first answer".into(), "second answer".into()],
-                            },
+                            UserInputAnswers::single(vec![
+                                "first answer".into(),
+                                "second answer".into(),
+                            ]),
                         )
                         .await
                         .expect("respond with both answers");
@@ -983,6 +980,197 @@ async fn two_field_form_reply_maps_ordered_answers_to_recorded_field_keys() {
         answer.get("alpha"),
         Some(&json!("second answer")),
         "the second submitted answer maps to the second recorded field: {body}"
+    );
+}
+
+// The v2 server validates each answer against the field's declared type, so a multiselect answer
+// must be an array and an integer, number or boolean answer must not arrive as a string.
+#[tokio::test]
+async fn form_reply_encodes_each_answer_as_its_field_type() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"form.created","data":{"form":{"id":"form-3","sessionID":"session-1","title":"Release","fields":[{"key":"scope","type":"multiselect"},{"key":"tags","type":"multiselect","required":false},{"key":"count","type":"integer"},{"key":"ratio","type":"number"},{"key":"publish","type":"boolean"},{"key":"name","type":"string"}]}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start typed form turn");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested {
+                    request_id, kind, ..
+                }) => {
+                    assert_eq!(kind, ApprovalKind::UserInputQuestion);
+                    adapter
+                        .respond_user_input(
+                            &handle,
+                            &request_id,
+                            UserInputAnswers {
+                                answers: vec![
+                                    "both".into(),
+                                    " ".into(),
+                                    "3".into(),
+                                    "0.5".into(),
+                                    "true".into(),
+                                    "Alice".into(),
+                                ],
+                                groups: vec![
+                                    vec!["both".into(), "each".into()],
+                                    vec![],
+                                    vec!["3".into()],
+                                    vec!["0.5".into()],
+                                    vec!["true".into()],
+                                    vec!["Alice".into()],
+                                ],
+                            },
+                        )
+                        .await
+                        .expect("respond with typed answers");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the form request"),
+            }
+        }
+    })
+    .await
+    .expect("the form request should arrive within the timeout");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let form = requests
+        .iter()
+        .find(|entry| entry.path == "/api/session/session-1/form/form-3/reply")
+        .unwrap_or_else(|| panic!("form reply should be recorded: {requests:?}"));
+    let body: Value = serde_json::from_str(&form.body).expect("form reply body should be JSON");
+    assert_eq!(
+        body,
+        json!({
+            "answer": {
+                "scope": ["both", "each"],
+                "tags": [],
+                "count": 3,
+                "ratio": 0.5,
+                "publish": true,
+                "name": "Alice"
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn child_form_surfaces_as_a_child_question_and_replies_to_the_child_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_tool_started(
+                "tool-task-1",
+                "task",
+                json!({ "prompt": "Inspect the repo", "description": "Explore the repo" }),
+            ),
+            child_session_created(),
+            json!({
+                "type": "form.created",
+                "data": {
+                    "form": {
+                        "id": "form-child",
+                        "sessionID": "session-child",
+                        "title": "Scope",
+                        "fields": [{
+                            "key": "name",
+                            "type": "multiselect",
+                            "options": [
+                                { "value": "a", "label": "A" },
+                                { "value": "b", "label": "B" }
+                            ]
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start child form turn");
+
+    let mut request = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while request.is_none() {
+            match rx.recv().await {
+                Some(event @ NormalizedAgentEvent::ChildApprovalRequested { .. }) => {
+                    request = Some(event)
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the child form"),
+            }
+        }
+    })
+    .await
+    .expect("child form approval should arrive");
+    match request.expect("child approval captured") {
+        NormalizedAgentEvent::ChildApprovalRequested {
+            subagent_id,
+            request_id,
+            kind,
+            request,
+        } => {
+            assert_eq!(subagent_id, "session-child");
+            assert_eq!(request_id, "form-child");
+            assert_eq!(kind, ApprovalKind::UserInputQuestion);
+            assert_eq!(
+                request.payload["fields"][0]["key"],
+                json!("name"),
+                "the child form payload must reach the client: {request:?}"
+            );
+        }
+        other => panic!("expected ChildApprovalRequested, got {other:?}"),
+    }
+
+    adapter
+        .respond_user_input(
+            &handle,
+            "form-child",
+            UserInputAnswers {
+                answers: vec!["a".into()],
+                groups: vec![vec!["a".into(), "b".into()]],
+            },
+        )
+        .await
+        .expect("respond to the child question");
+    let _ = collect_to_completion(&mut rx).await;
+
+    let requests = server.state.requests.lock().await;
+    let form = requests
+        .iter()
+        .find(|entry| entry.path == "/api/session/session-child/form/form-child/reply")
+        .unwrap_or_else(|| panic!("child form reply should be recorded: {requests:?}"));
+    let body: Value = serde_json::from_str(&form.body).expect("form reply body should be JSON");
+    assert_eq!(
+        body,
+        json!({ "answer": { "name": ["a", "b"] } }),
+        "the reply must target the child session with every selected value"
     );
 }
 

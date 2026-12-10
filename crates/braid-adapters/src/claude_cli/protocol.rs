@@ -3,7 +3,7 @@
 //! A turn is a pair of newline-delimited JSON streams: user and control-response frames on stdin,
 //! system/assistant/user/result/control-request frames on stdout.
 
-use braid_core::ports::{AdapterError, ResolvedAttachment};
+use braid_core::ports::{AdapterError, ResolvedAttachment, UserInputAnswers};
 use braid_protocol::domain::TurnUsage;
 use serde_json::{Value, json};
 use tokio::io::BufReader;
@@ -94,6 +94,75 @@ pub(crate) fn control_response(request_id: &str, allow: bool, answer: Option<&st
 /// Builds a `control_request` frame for the CLI's control channel.
 pub(crate) fn control_request(request_id: &str, request: Value) -> Value {
     json!({ "type": "control_request", "request_id": request_id, "request": request })
+}
+
+/// Builds the `answers` map of an `AskUserQuestion` reply.
+///
+/// The CLI keys the map by each question's own `question` text and accepts either one label or an
+/// array for a multi-select question. Questions are zipped with the ordered answers the client
+/// submitted, so a missing answer contributes no key instead of an invented one.
+pub(crate) fn question_answers(questions: &[Value], answers: &UserInputAnswers) -> Value {
+    let mut map = serde_json::Map::new();
+    for (index, (question, answer)) in questions.iter().zip(answers.answers.iter()).enumerate() {
+        let Some(key) = question
+            .get("question")
+            .and_then(Value::as_str)
+            .or_else(|| question.get("header").and_then(Value::as_str))
+            .filter(|key| !key.is_empty())
+        else {
+            continue;
+        };
+        let multi = question
+            .get("multiSelect")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let selected: Vec<&String> = answers
+            .groups
+            .get(index)
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(|value| !value.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let value = if multi {
+            if selected.is_empty() {
+                json!([])
+            } else {
+                json!(selected)
+            }
+        } else {
+            json!(answer)
+        };
+        map.insert(key.to_owned(), value);
+    }
+    Value::Object(map)
+}
+
+/// Builds the allow reply of an `AskUserQuestion` control request.
+///
+/// The tool runs with `updatedInput` carrying the original questions and the answered map, which is
+/// how the SDK hands a clarifying answer back to the model.
+pub(crate) fn question_control_response(
+    request_id: &str,
+    questions: Value,
+    answers: Value,
+) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "allow",
+                "updatedInput": {
+                    "questions": questions,
+                    "answers": answers,
+                },
+            },
+        },
+    })
 }
 
 /// Waits for the `control_response` matching `request_id` and returns its payload.

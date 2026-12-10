@@ -95,6 +95,27 @@ lines.on("line", (line) => {
         },
         leavePending,
       );
+    } else if (turnId.includes("question")) {
+      notification("permission.requested", turnId, {
+        request_id: "perm-q",
+        tool_name: "AskUserQuestion",
+        input: {
+          questions: [
+            {
+              question: "Which scope should this use?",
+              header: "Scope",
+              multiSelect: true,
+              options: [{ label: "Both", description: "Run both paths" }],
+            },
+            {
+              question: "What should it be called?",
+              header: "Name",
+              multiSelect: false,
+              options: [{ label: "release", description: "A release" }],
+            },
+          ],
+        },
+      });
     } else if (turnId.includes("a")) {
       notification("text.delta", turnId, { text: "A start" });
     } else {
@@ -111,7 +132,7 @@ lines.on("line", (line) => {
   if (method === "permission.respond") {
     log({ event: "permission.respond", params });
     const respondedTurn = String(params.turn_id ?? "");
-    if (respondedTurn.includes("perm")) {
+    if (respondedTurn.includes("perm") || respondedTurn.includes("question")) {
       if (params.behavior === "allow") {
         notification("text.delta", respondedTurn, { text: "done" });
         notification("turn.completed", respondedTurn, {

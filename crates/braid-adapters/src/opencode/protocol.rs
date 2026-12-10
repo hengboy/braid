@@ -524,6 +524,29 @@ pub fn child_permission(frame: &Value, child_session: &str) -> Option<(String, A
     ))
 }
 
+/// Reads one `form.created` frame into its form id and approval request.
+///
+/// A form names its session inside `data.form` rather than at `data.sessionID`, so the parent's
+/// generic session filter never sees a child's form; the caller decides whether the named session
+/// is the parent or a known child.
+pub fn form_request(frame: &Value) -> Option<(String, ApprovalRequest)> {
+    if frame.get("type").and_then(Value::as_str) != Some("form.created") {
+        return None;
+    }
+    let form = frame.get("data")?.get("form")?;
+    Some((
+        form.get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        ApprovalRequest {
+            tool_name: None,
+            command: None,
+            payload: form.clone(),
+        },
+    ))
+}
+
 /// A terminal child-session execution frame.
 pub struct ChildTerminal {
     pub status: SubagentStatus,
@@ -671,18 +694,62 @@ pub fn permission_reply(decision: &ApprovalDecision) -> Value {
     }
 }
 
-/// Reads the ordered field keys of a structured form payload.
+/// Value type a form field expects in its reply.
 ///
-/// A form is the raw `data.form` object, so its questions are `fields[].key`. The keys are kept in
-/// the order the server asked them, which is the order the submitted answers follow.
-pub fn form_field_keys(form: &Value) -> Vec<String> {
+/// The v2 server validates every answered field against its own type, so a reply that sends a
+/// plain string for a `multiselect`, `number`, `integer` or `boolean` field is rejected with
+/// `FormInvalidAnswerError` and the turn keeps waiting. Unknown and absent types fall back to the
+/// string form, which is what a provider-neutral question payload carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormFieldType {
+    String,
+    Number,
+    Integer,
+    Boolean,
+    MultiSelect,
+}
+
+impl FormFieldType {
+    fn from_wire(value: Option<&str>) -> Self {
+        match value {
+            Some("number") => Self::Number,
+            Some("integer") => Self::Integer,
+            Some("boolean") => Self::Boolean,
+            Some("multiselect") => Self::MultiSelect,
+            _ => Self::String,
+        }
+    }
+}
+
+/// One question of a structured form: the key the server expects and the value type it validates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormField {
+    pub key: String,
+    pub field_type: FormFieldType,
+}
+
+/// Reads the ordered fields of a structured form payload.
+///
+/// A form is the raw `data.form` object, so its questions are `fields[].key` with `fields[].type`.
+/// The fields are kept in the order the server asked them, which is the order the submitted
+/// answers follow.
+pub fn form_fields(form: &Value) -> Vec<FormField> {
     form.get("fields")
         .and_then(Value::as_array)
         .map(|fields| {
             fields
                 .iter()
-                .filter_map(|field| field.get("key").and_then(Value::as_str))
-                .map(str::to_owned)
+                .filter_map(|field| {
+                    field
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(|key| FormField {
+                            key: key.to_owned(),
+                            field_type: FormFieldType::from_wire(
+                                field.get("type").and_then(Value::as_str),
+                            ),
+                        })
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -690,15 +757,59 @@ pub fn form_field_keys(form: &Value) -> Vec<String> {
 
 /// Builds the form reply body for the answers of one structured question.
 ///
-/// The v2 server expects an `answer` object keyed by the form's own field keys, so the recorded
-/// keys are zipped with the submitted answers in order. A form that was never observed contributes
-/// no key rather than an invented one.
-pub fn form_reply(fields: &[String], answers: &UserInputAnswers) -> Value {
+/// The v2 server expects an `answer` object keyed by the form's own field keys, with each value
+/// shaped by the field's type: an array of strings for `multiselect`, a number for `number` and
+/// `integer`, a boolean for `boolean`, and a string otherwise. The recorded fields are zipped with
+/// the submitted answers in order. A form that was never observed contributes no key rather than
+/// an invented one.
+pub fn form_reply(fields: &[FormField], answers: &UserInputAnswers) -> Value {
     let mut answer = serde_json::Map::new();
-    for (key, value) in fields.iter().zip(answers.answers.iter()) {
-        answer.insert(key.clone(), Value::String(value.clone()));
+    for (index, (field, value)) in fields.iter().zip(answers.answers.iter()).enumerate() {
+        let group = answers.groups.get(index).map_or(&[][..], Vec::as_slice);
+        answer.insert(
+            field.key.clone(),
+            form_value(field.field_type, value, group),
+        );
     }
     json!({ "answer": Value::Object(answer) })
+}
+
+/// Encodes one submitted answer as the value the field's type validates.
+///
+/// A value that cannot be parsed as its declared type stays a string: the server then rejects it
+/// with its own message instead of the host silently inventing a default.
+fn form_value(field_type: FormFieldType, value: &str, group: &[String]) -> Value {
+    match field_type {
+        FormFieldType::String => Value::String(value.to_owned()),
+        FormFieldType::MultiSelect => {
+            let selected: Vec<&String> = group
+                .iter()
+                .filter(|value| !value.trim().is_empty())
+                .collect();
+            if selected.is_empty() {
+                json!([])
+            } else {
+                json!(selected)
+            }
+        }
+        FormFieldType::Boolean => match value.trim().to_ascii_lowercase().as_str() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(value.to_owned()),
+        },
+        FormFieldType::Integer => value
+            .trim()
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(value.to_owned())),
+        FormFieldType::Number => value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(value.to_owned())),
+    }
 }
 
 /// Extracts the text of the last assistant message in a session-history response.

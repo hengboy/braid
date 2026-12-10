@@ -63,7 +63,10 @@ pub(crate) struct QuestionField {
 /// The ordered answers a decision submits for one structured question.
 pub(crate) struct QuestionSubmission {
     pub(crate) fields: Vec<QuestionField>,
+    /// The single-value projection, one entry per field in question order.
     pub(crate) answers: Vec<String>,
+    /// Every selected value per field, in question order.
+    pub(crate) groups: Vec<Vec<String>>,
 }
 
 /// Reads the fields of a recorded structured question.
@@ -106,35 +109,58 @@ pub(crate) fn question_fields(payload: &Value) -> Vec<QuestionField> {
 
 /// The ordered answers a decision submits for a structured question.
 ///
-/// `answers` is authoritative when the client sent it, and the legacy single `answer` becomes a
-/// one-element list otherwise. An answered decision that leaves a required field blank or
-/// unanswered yields `None`, so the command path can keep the approval pending and the provider
-/// path can refuse to resume with a partial answer.
+/// `answers_grouped` is authoritative when the client sent it, then the flat `answers`, and the
+/// legacy single `answer` becomes a one-element list otherwise. The flat list is always a
+/// one-value-per-field projection so a host or history reader that only understands it still works.
+/// An answered decision that leaves a required field blank, or selects nothing for it, yields
+/// `None`, so the command path can keep the approval pending and the provider path can refuse to
+/// resume with a partial answer.
 pub(crate) fn question_submission(
     payload: &Value,
     decision: &ApprovalDecision,
 ) -> Option<QuestionSubmission> {
-    let answers = decision
-        .answers
-        .clone()
-        .unwrap_or_else(|| vec![decision.answer.clone().unwrap_or_default()]);
+    let groups = decision.answers_grouped.clone().unwrap_or_else(|| {
+        decision
+            .answers
+            .clone()
+            .unwrap_or_else(|| vec![decision.answer.clone().unwrap_or_default()])
+            .into_iter()
+            .map(|answer| {
+                if answer.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![answer]
+                }
+            })
+            .collect()
+    });
+    let answers = groups
+        .iter()
+        .map(|group| group.first().cloned().unwrap_or_default())
+        .collect::<Vec<_>>();
     let fields = question_fields(payload);
     if decision.outcome == ApprovalOutcome::Answered {
         let satisfied = if fields.is_empty() {
-            answers.iter().any(|answer| !answer.trim().is_empty())
+            groups
+                .iter()
+                .any(|group| group.iter().any(|answer| !answer.trim().is_empty()))
         } else {
             fields.iter().enumerate().all(|(index, field)| {
                 !field.required
-                    || answers
+                    || groups
                         .get(index)
-                        .is_some_and(|answer| !answer.trim().is_empty())
+                        .is_some_and(|group| group.iter().any(|answer| !answer.trim().is_empty()))
             })
         };
         if !satisfied {
             return None;
         }
     }
-    Some(QuestionSubmission { fields, answers })
+    Some(QuestionSubmission {
+        fields,
+        answers,
+        groups,
+    })
 }
 
 /// Owns every running turn of this host.
@@ -289,6 +315,8 @@ impl ActiveRunSupervisor {
                     sink.agent_event(forward_turn.clone(), event).await;
                     let adapter = forward_adapter.clone();
                     let handle = forward_handle.clone();
+                    let failure_sink = sink.clone();
+                    let failure_turn = forward_turn.clone();
                     tokio::spawn(async move {
                         let Ok(decision) = decision.await else {
                             return;
@@ -313,6 +341,7 @@ impl ActiveRunSupervisor {
                                         &request_id,
                                         UserInputAnswers {
                                             answers: submission.answers,
+                                            groups: submission.groups,
                                         },
                                     )
                                     .await
@@ -324,12 +353,27 @@ impl ActiveRunSupervisor {
                             }
                         };
                         if let Err(error) = result {
+                            // The durable approval already reports the answer as delivered, so a
+                            // provider that refused it would otherwise look idle until the silence
+                            // watchdog fired. Failing the turn here surfaces the real cause at once.
                             tracing::warn!(
                                 %request_id,
                                 kind = kind.as_str(),
                                 %error,
                                 "delivering a resolved approval to the provider failed"
                             );
+                            failure_sink
+                                .agent_event(
+                                    failure_turn,
+                                    NormalizedAgentEvent::TurnFailed {
+                                        error_code: "approval_delivery_failed".to_owned(),
+                                        message: format!(
+                                            "the provider did not accept the {} answer: {error}",
+                                            kind.as_str()
+                                        ),
+                                    },
+                                )
+                                .await;
                         }
                     });
                     continue;
@@ -568,6 +612,7 @@ impl ActiveRunSupervisor {
                 modified_input: None,
                 answer: None,
                 answers: None,
+                answers_grouped: None,
             };
             sqlx::query(
                 "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, resolved_at = ? \

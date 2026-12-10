@@ -147,6 +147,47 @@ async fn turn_with(
 }
 
 #[tokio::test]
+async fn acp_answers_unknown_and_elicitation_requests_instead_of_hanging() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("probe.log");
+    let acp = adapter();
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_PROBE_REQUESTS".to_owned(), "1".to_owned()));
+    let (_handle, events) = turn_with(&acp, turn_ctx, Some(approved())).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "the turn must still complete: {events:?}"
+    );
+
+    let probes: Vec<Value> = log_lines(&log)
+        .into_iter()
+        .filter_map(|entry| entry.get("probe_response").cloned())
+        .collect();
+    let unknown = probes
+        .iter()
+        .find(|entry| entry.get("id") == Some(&json!(9001)))
+        .expect("the unknown request must be answered");
+    assert_eq!(
+        unknown.pointer("/error/code"),
+        Some(&json!(-32601)),
+        "an unimplemented request gets a method-not-found reply: {unknown}"
+    );
+    let elicitation = probes
+        .iter()
+        .find(|entry| entry.get("id") == Some(&json!(9002)))
+        .expect("the elicitation request must be answered");
+    assert_eq!(
+        elicitation.pointer("/result/action"),
+        Some(&json!("decline")),
+        "an unsupported elicitation is declined instead of ignored: {elicitation}"
+    );
+}
+
+#[tokio::test]
 async fn acp_streams_text_reasoning_tools_and_permission() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("stream.log");

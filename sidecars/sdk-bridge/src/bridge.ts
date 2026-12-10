@@ -79,6 +79,7 @@ export async function createNdjsonBridge(
           params.request_id,
           params.behavior,
           params.updated_input,
+          params.answers,
         ),
       });
       return;

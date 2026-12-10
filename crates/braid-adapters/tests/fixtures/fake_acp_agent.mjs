@@ -97,6 +97,27 @@ rl.on("line", (line) => {
       status: "pending",
       rawInput: { command: "echo hi" },
     });
+    if (process.env.FAKE_ACP_PROBE_REQUESTS === "1") {
+      // Requests the host does not implement: it must answer both instead of leaving the agent
+      // waiting forever.
+      emit({
+        jsonrpc: "2.0",
+        id: 9001,
+        method: "fs/read_text_file",
+        params: { sessionId: SESSION, path: "/tmp/x" },
+      });
+      emit({
+        jsonrpc: "2.0",
+        id: 9002,
+        method: "elicitation/create",
+        params: {
+          sessionId: SESSION,
+          message: "Need input",
+          mode: "form",
+          requestedSchema: { type: "object", properties: {} },
+        },
+      });
+    }
     permissionId = nextId++;
     emit({
       jsonrpc: "2.0",
@@ -128,6 +149,11 @@ rl.on("line", (line) => {
       content: [{ type: "text", text: "done" }],
     });
     reply(promptId, { stopReason: "end_turn" });
+    return;
+  }
+
+  if (msg.method === undefined && msg.id !== undefined && [9001, 9002].includes(msg.id)) {
+    log({ probe_response: msg });
     return;
   }
 

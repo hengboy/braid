@@ -12,7 +12,7 @@ use std::time::Duration;
 use braid_adapters::codex::CodexAdapter;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, SteerInput,
-    TurnContext, TurnHandle,
+    TurnContext, TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
@@ -556,10 +556,247 @@ async fn approval_round_trip(method: &str) {
                     .unwrap_or(false)
         })
         .expect("approval response should be logged");
-    let wire = response.to_string();
+    // The legacy v1 approval family answers a bare `ReviewDecision`; the v2 item family answers
+    // `{"decision": "accept"}`. Both spellings of consent are accepted here so this test keeps
+    // covering whichever family the fixture asked with.
+    let decision = response
+        .pointer("/result/decision")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     assert!(
-        wire.contains("allow") || wire.to_lowercase().contains("approv"),
-        "approval response should carry an allow/approved decision: {response}"
+        matches!(
+            decision,
+            "approved" | "accept" | "approved_for_session" | "acceptForSession"
+        ),
+        "approval response should carry an approval decision: {response}"
+    );
+}
+
+#[tokio::test]
+async fn request_user_input_carries_ordered_answers_in_the_provider_response() {
+    let dir = temp_dir("user-input");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log).with_env("FAKE_CODEX_QUESTION", "1");
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let event = next_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(event, NormalizedAgentEvent::ApprovalRequested { .. })
+    })
+    .await
+    .expect("request_user_input must surface an ApprovalRequested event");
+    let NormalizedAgentEvent::ApprovalRequested {
+        request_id,
+        kind,
+        request,
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(request_id, "901");
+    assert_eq!(kind, ApprovalKind::UserInputQuestion);
+    assert_eq!(
+        request.payload["questions"][0]["id"],
+        json!("q0"),
+        "the question payload must carry the provider's ids: {request:?}"
+    );
+
+    adapter
+        .respond_user_input(
+            &handle,
+            "901",
+            UserInputAnswers {
+                answers: vec!["Both".into(), "release".into()],
+                groups: vec![vec!["Both".into(), "One".into()], vec!["release".into()]],
+            },
+        )
+        .await
+        .expect("respond_user_input should succeed");
+    assert!(
+        next_until(&mut rx, Duration::from_secs(5), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "turn should complete after the question answer"
+    );
+
+    let frames = log_frames(&log);
+    let response = frames
+        .iter()
+        .find(|frame| {
+            frame.get("method").is_none()
+                && frame
+                    .get("id")
+                    .map(|id| id.to_string().trim_matches('"') == "901")
+                    .unwrap_or(false)
+        })
+        .expect("question response should be logged");
+    assert_eq!(
+        response.get("result"),
+        Some(&json!({
+            "answers": {
+                "q0": { "answers": ["Both", "One"] },
+                "q1": { "answers": ["release"] }
+            }
+        })),
+        "the response must map ordered answers back to the asked ids: {response}"
+    );
+}
+
+#[tokio::test]
+async fn permissions_approval_grants_the_requested_profile_and_scope() {
+    let dir = temp_dir("permissions");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log).with_env("FAKE_CODEX_PERMISSIONS", "1");
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let event = next_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(event, NormalizedAgentEvent::ApprovalRequested { .. })
+    })
+    .await
+    .expect("item/permissions/requestApproval must surface an ApprovalRequested event");
+    let NormalizedAgentEvent::ApprovalRequested {
+        request_id,
+        kind,
+        request,
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(request_id, "902");
+    assert_eq!(kind, ApprovalKind::ToolApproval);
+    assert_eq!(request.tool_name.as_deref(), Some("request_permissions"));
+    assert_eq!(
+        request.payload["permissions"]["network"]["enabled"],
+        json!(true),
+        "the requested profile must reach the client: {request:?}"
+    );
+
+    // "Always" asks for the session-scoped grant, which each approval family expresses differently.
+    adapter
+        .respond_approval(
+            &handle,
+            "902",
+            ApprovalDecision {
+                outcome: ApprovalOutcome::Approved,
+                modified_input: Some(json!("always")),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("respond_approval should succeed");
+    assert!(
+        next_until(&mut rx, Duration::from_secs(5), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "turn should complete after the permissions answer"
+    );
+
+    let frames = log_frames(&log);
+    let response = frames
+        .iter()
+        .find(|frame| {
+            frame.get("method").is_none()
+                && frame
+                    .get("id")
+                    .map(|id| id.to_string().trim_matches('"') == "902")
+                    .unwrap_or(false)
+        })
+        .expect("permissions response should be logged");
+    assert_eq!(
+        response.get("result"),
+        Some(&json!({
+            "permissions": {
+                "network": { "enabled": true },
+                "fileSystem": { "read": ["/tmp/read"], "write": ["/tmp/write"] },
+            },
+            "scope": "session",
+        })),
+        "approving must grant the requested profile at the asked scope: {response}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_form_elicitation_accepts_typed_content() {
+    let dir = temp_dir("elicitation");
+    let log = dir.join("frames.log");
+    let adapter = adapter(&log).with_env("FAKE_CODEX_ELICITATION", "1");
+    let (handle, mut rx) = start(&adapter, &dir, None).await;
+
+    let event = next_until(&mut rx, Duration::from_secs(5), |event| {
+        matches!(event, NormalizedAgentEvent::ApprovalRequested { .. })
+    })
+    .await
+    .expect("mcpServer/elicitation/request must surface an ApprovalRequested event");
+    let NormalizedAgentEvent::ApprovalRequested {
+        request_id,
+        kind,
+        request,
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(request_id, "903");
+    assert_eq!(kind, ApprovalKind::UserInputQuestion);
+    assert_eq!(request.tool_name.as_deref(), Some("mcp_elicitation"));
+    assert_eq!(
+        request.payload["questions"][0]["id"],
+        json!("targets"),
+        "the schema properties become question fields: {request:?}"
+    );
+    assert_eq!(
+        request.payload["questions"][0]["multiSelect"],
+        json!(true),
+        "an array enum becomes a multi-select field: {request:?}"
+    );
+
+    adapter
+        .respond_user_input(
+            &handle,
+            "903",
+            UserInputAnswers {
+                answers: vec!["staging".into(), "true".into()],
+                groups: vec![
+                    vec!["staging".into(), "production".into()],
+                    vec!["true".into()],
+                ],
+            },
+        )
+        .await
+        .expect("respond_user_input should succeed");
+    assert!(
+        next_until(&mut rx, Duration::from_secs(5), |event| {
+            matches!(event, NormalizedAgentEvent::TurnCompleted { .. })
+        })
+        .await
+        .is_some(),
+        "turn should complete after the elicitation answer"
+    );
+
+    let frames = log_frames(&log);
+    let response = frames
+        .iter()
+        .find(|frame| {
+            frame.get("method").is_none()
+                && frame
+                    .get("id")
+                    .map(|id| id.to_string().trim_matches('"') == "903")
+                    .unwrap_or(false)
+        })
+        .expect("elicitation response should be logged");
+    assert_eq!(
+        response.get("result"),
+        Some(&json!({
+            "action": "accept",
+            "content": {
+                "confirm": true,
+                "targets": ["staging", "production"],
+            },
+            "_meta": Value::Null,
+        })),
+        "the content must keep each field's schema type: {response}"
     );
 }
 
@@ -662,7 +899,14 @@ async fn approval_spelling_round_trip(method: &str, approve: bool) {
         1,
         "{method} must produce exactly one response frame: {responses:?}"
     );
-    let expected = if approve { "allow" } else { "deny" };
+    let expected = match (approve, method.contains('/')) {
+        // The v2 item family answers `{"decision": "accept"|"decline"}`.
+        (true, true) => "accept",
+        (false, true) => "decline",
+        // The legacy v1 family answers a bare `ReviewDecision`.
+        (true, false) => "approved",
+        (false, false) => "denied",
+    };
     assert_eq!(
         responses[0]
             .pointer("/result/decision")

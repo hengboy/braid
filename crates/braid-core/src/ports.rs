@@ -248,6 +248,19 @@ pub struct LightweightRequest {
 pub struct UserInputAnswers {
     /// One answer per asked question, in question order.
     pub answers: Vec<String>,
+    /// Every selected value per asked question, in question order.
+    ///
+    /// A single-choice answer is one one-element group; an adapter that only supports one value per
+    /// question reads `answers` instead. Both lists stay aligned with the asked questions.
+    pub groups: Vec<Vec<String>>,
+}
+
+impl UserInputAnswers {
+    /// Builds answers whose every question has exactly one selected value.
+    pub fn single(answers: Vec<String>) -> Self {
+        let groups = answers.iter().map(|answer| vec![answer.clone()]).collect();
+        Self { answers, groups }
+    }
 }
 
 /// Failure returned by any provider or secret-store operation.

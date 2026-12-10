@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1206,6 +1207,7 @@ fn decision(outcome: ApprovalOutcome) -> ApprovalDecision {
         modified_input: None,
         answer: None,
         answers: None,
+        answers_grouped: None,
     }
 }
 
@@ -1991,6 +1993,8 @@ struct RecordedResponses {
 struct RecordingProvider {
     inner: Arc<MockProvider>,
     recorded: Mutex<RecordedResponses>,
+    /// When set, a structured answer is recorded but the provider refuses to accept it.
+    fail_user_input: AtomicBool,
 }
 
 impl RecordingProvider {
@@ -1998,6 +2002,7 @@ impl RecordingProvider {
         Arc::new(Self {
             inner: Arc::new(MockProvider::new("codex", capabilities)),
             recorded: Mutex::new(RecordedResponses::default()),
+            fail_user_input: AtomicBool::new(false),
         })
     }
 
@@ -2130,6 +2135,11 @@ impl ProviderAdapter for RecordingProvider {
             .expect("recording lock")
             .user_inputs
             .push((request_id.to_owned(), answers.clone()));
+        if self.fail_user_input.load(Ordering::SeqCst) {
+            return Err(AdapterError::Protocol(
+                "provider rejected the structured answer".to_owned(),
+            ));
+        }
         // The scripted turn waits on the mock's generic approval wake-up. Release it without
         // recording a tool decision, so the two provider response paths stay distinguishable.
         self.inner
@@ -2330,6 +2340,16 @@ fn answered_with_answers(answers: &[&str]) -> ApprovalDecision {
     .expect("an answered decision with ordered answers")
 }
 
+/// Builds an answered decision whose fields each carry every selected value.
+fn answered_with_groups(groups: &[&[&str]]) -> ApprovalDecision {
+    serde_json::from_value(json!({
+        "outcome": "answered",
+        "modified_input": null,
+        "answers_grouped": groups,
+    }))
+    .expect("an answered decision with grouped answers")
+}
+
 /// Every committed `user_question` activity on one thread's event stream, in commit order.
 async fn user_question_activities(storage: &Storage, thread_id: &str) -> Vec<Value> {
     committed_payloads(storage, thread_id, "activity")
@@ -2374,6 +2394,7 @@ async fn answered_question_persists_answer_and_calls_respond_user_input() {
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
                     answers: None,
+                    answers_grouped: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -2506,6 +2527,7 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
                     answers: None,
+                    answers_grouped: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },
@@ -2531,6 +2553,7 @@ async fn duplicate_resolution_sends_no_second_provider_response() {
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
                     answers: None,
+                    answers_grouped: None,
                 },
                 client_id: Some("other-ui".to_owned()),
             },
@@ -2662,6 +2685,165 @@ async fn two_field_question_resolves_with_ordered_answers() {
     rig.handle.shutdown().await;
 }
 
+// REQ-014 / AC-019: a multi-select question submits every selected value per field while the
+// ordered single-value projection and the history row stay aligned with the asked questions.
+#[tokio::test]
+async fn grouped_answers_reach_the_provider_and_the_history_row() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    let submitted = rig.send("grouped-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    let request_id = request_part(&approval.approval_id);
+
+    let response = rig
+        .submit(
+            "grouped-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_groups(&[&["option-a", "option-b"], &["option-d"]]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let provider = rig.provider.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            async move { provider.user_input_answers().len() == 1 }
+        })
+        .await,
+        "provider should receive exactly one structured answer"
+    );
+    let answers = rig.provider.user_input_answers();
+    assert_eq!(answers[0].0, request_id);
+    assert_eq!(
+        answers[0].1.groups,
+        vec![
+            vec!["option-a".to_owned(), "option-b".to_owned()],
+            vec!["option-d".to_owned()],
+        ],
+        "every selected value must reach the provider per field"
+    );
+    assert_eq!(
+        answers[0].1.answers,
+        vec!["option-a".to_owned(), "option-d".to_owned()],
+        "the single-value projection keeps one answer per field"
+    );
+
+    let activities = user_question_activities(&rig.storage, &rig.tid).await;
+    let questions = activities[0]["payload"]["questions"]
+        .as_array()
+        .expect("question history");
+    assert_eq!(
+        questions[0]["answer"],
+        json!("option-a, option-b"),
+        "the history row joins a multi-select answer for display"
+    );
+
+    rig.wait_for_completion(&turn_id).await;
+    rig.handle.shutdown().await;
+}
+
+// A provider that rejects a resolved answer must fail the turn at once: the approval is already
+// reported as delivered, so without this the turn would only end when the silence watchdog fired.
+#[tokio::test]
+async fn refused_question_delivery_fails_the_turn_immediately() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    rig.provider.fail_user_input.store(true, Ordering::SeqCst);
+    let submitted = rig.send("delivery-fail-submit").await;
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let approval = rig.wait_for_pending().await;
+    let response = rig
+        .submit(
+            "delivery-fail-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_answers(&["option-b", "option-d"]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.data
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let turn = rig
+            .storage
+            .get_turn(&turn_id)
+            .await
+            .expect("turn lookup")
+            .expect("turn exists");
+        if turn.status == TurnStatus::Failed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a refused answer must fail the turn instead of leaving it running: {turn:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    rig.handle.shutdown().await;
+}
+
+// REQ-014 / AC-019 counterexample: an empty selection group for a required field never resolves
+// the question, even though the other field is answered.
+#[tokio::test]
+async fn empty_group_for_a_required_field_leaves_the_question_pending() {
+    let rig = QuestionRig::new(two_field_question_script()).await;
+    rig.send("empty-group-submit").await;
+    let approval = rig.wait_for_pending().await;
+
+    let response = rig
+        .submit(
+            "empty-group-answer",
+            Command::ApprovalRespond {
+                thread_id: rig.tid.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: answered_with_groups(&[&[], &["option-d"]]),
+                client_id: Some("web-ui".to_owned()),
+            },
+        )
+        .await;
+    assert_ne!(
+        response.data["status"],
+        json!("answered"),
+        "an empty required group must not report the question answered: {:?}",
+        response.data
+    );
+    let stored = rig
+        .storage
+        .get_approval(&approval.approval_id)
+        .await
+        .expect("approval lookup")
+        .expect("approval exists");
+    assert_eq!(stored.status, ApprovalStatus::Pending);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(rig.provider.user_input_answers().is_empty());
+    rig.handle.shutdown().await;
+}
+
 // REQ-014 / AC-019 counterexample: fewer answers than required fields, or a whitespace-only
 // answer, never resolves the question and never reaches the provider.
 #[tokio::test]
@@ -2740,6 +2922,7 @@ async fn legacy_single_answer_resolves_and_is_recorded() {
                     modified_input: None,
                     answer: Some("option-b".to_owned()),
                     answers: None,
+                    answers_grouped: None,
                 },
                 client_id: Some("web-ui".to_owned()),
             },

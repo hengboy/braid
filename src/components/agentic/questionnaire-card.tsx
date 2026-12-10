@@ -24,6 +24,11 @@ export type QuestionnaireField = {
   required: boolean;
   /** Offered choices, empty for a free-text field. */
   options: QuestionnaireOption[];
+  /**
+   * Whether several options may be selected at once. OpenCode forms mark a field with
+   * `type: "multiselect"`, while Claude's questions carry `multiSelect: true`.
+   */
+  multiple: boolean;
 };
 
 /** Every question and answers read from one approval request. */
@@ -88,7 +93,13 @@ function readOptions(value: unknown): QuestionnaireOption[] {
 function readField(value: unknown, index: number): QuestionnaireField | null {
   if (typeof value === "string") {
     return value.trim().length > 0
-      ? { id: null, text: value, required: true, options: [] }
+      ? {
+          id: null,
+          text: value,
+          required: true,
+          options: [],
+          multiple: false,
+        }
       : null;
   }
   const record = asRecord(value);
@@ -111,6 +122,7 @@ function readField(value: unknown, index: number): QuestionnaireField | null {
     text: labelText ?? `Question ${index + 1}`,
     required: record.required !== false,
     options,
+    multiple: record.multiSelect === true || record.type === "multiselect",
   };
 }
 
@@ -150,6 +162,7 @@ export function readQuestionnaire(approval: Approval): QuestionnaireContent {
         text: question,
         required: true,
         options: offered.length > 0 ? offered : readOptions(payload.choices),
+        multiple: payload.multiSelect === true,
       },
     ],
   };
@@ -163,10 +176,12 @@ export type QuestionnaireFieldsProps = {
 
 /**
  * Ordered question fields shared by the sticky panel and the approval inbox.
- * The reader either picks one offered option or types an answer; a picked
- * option fills that field, typing replaces it, and a blank or whitespace-only
- * required answer never leaves the form. Answers submit in field order, with
- * the legacy single `answer` kept for a one-field payload.
+ * The reader either picks offered options or types an answer; a picked option
+ * fills that field, typing replaces it, and a blank or whitespace-only required
+ * answer never leaves the form. A field marked multi-select keeps every toggled
+ * option, while every other field keeps exactly one. Answers submit in field
+ * order, with the legacy single `answer` and flat `answers` kept for a payload
+ * that only understands one value per field.
  */
 export function QuestionnaireFields({
   approval,
@@ -174,27 +189,53 @@ export function QuestionnaireFields({
 }: QuestionnaireFieldsProps) {
   const { fields } = readQuestionnaire(approval);
   const [drafts, setDrafts] = useState<string[]>(() => fields.map(() => ""));
-  const [selected, setSelected] = useState<(number | null)[]>(() =>
-    fields.map(() => null),
+  const [selected, setSelected] = useState<number[][]>(() =>
+    fields.map(() => []),
   );
 
-  const answerAt = (index: number) => (drafts[index] ?? "").trim();
+  /** Every value the reader chose or typed for one field, in option order. */
+  const groupAt = (index: number): string[] => {
+    const field = fields[index];
+    if (!field) {
+      return [];
+    }
+    const typed = (drafts[index] ?? "").trim();
+    if (typed.length > 0) {
+      return [typed];
+    }
+    return selected[index]
+      .slice()
+      .sort((left, right) => left - right)
+      .map((optionIndex) => field.options[optionIndex]?.value)
+      .filter((value): value is string => Boolean(value && value.trim()));
+  };
   const canSubmit = fields.every(
-    (field, index) => !field.required || answerAt(index).length > 0,
+    (field, index) => !field.required || groupAt(index).length > 0,
   );
   const answered = fields.reduce(
-    (count, _field, index) => count + (answerAt(index) ? 1 : 0),
+    (count, _field, index) => count + (groupAt(index).length > 0 ? 1 : 0),
     0,
   );
 
   const choose = (index: number, optionIndex: number, value: string) => {
+    const multiple = fields[index]?.multiple === true;
     setSelected((current) =>
-      current.map((entry, position) =>
-        position === index ? optionIndex : entry,
-      ),
+      current.map((entry, position) => {
+        if (position !== index) {
+          return entry;
+        }
+        if (!multiple) {
+          return [optionIndex];
+        }
+        return entry.includes(optionIndex)
+          ? entry.filter((selectedIndex) => selectedIndex !== optionIndex)
+          : [...entry, optionIndex];
+      }),
     );
     setDrafts((current) =>
-      current.map((entry, position) => (position === index ? value : entry)),
+      current.map((entry, position) =>
+        position === index ? (multiple ? "" : value) : entry,
+      ),
     );
   };
 
@@ -202,15 +243,20 @@ export function QuestionnaireFields({
     if (!canSubmit) {
       return;
     }
-    const answers = fields.map((_field, index) => answerAt(index));
+    const groups = fields.map((_field, index) => groupAt(index));
+    const answers = groups.map((group) => group[0] ?? "");
     const first = answers[0] ?? "";
+    const multiple = fields.some((field) => field.multiple);
     onRespond({
       outcome: "answered",
       modified_input: null,
       answer: first.length > 0 ? first : null,
       // A structured payload keeps every field answer aligned with its field;
       // a single question relies on the legacy `answer` alone.
-      ...(fields.length > 1 ? { answers } : {}),
+      ...(fields.length > 1 || multiple ? { answers } : {}),
+      // Only a multi-select payload carries the grouped selection, so a
+      // single-choice answer keeps the historical wire shape.
+      ...(multiple ? { answers_grouped: groups } : {}),
     });
   };
 
@@ -231,7 +277,7 @@ export function QuestionnaireFields({
           {field.options.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {field.options.map((option, optionIndex) => {
-                const pressed = selected[index] === optionIndex;
+                const pressed = (selected[index] ?? []).includes(optionIndex);
                 return (
                   <Button
                     // A repeated label still answers differently by position.
@@ -268,7 +314,7 @@ export function QuestionnaireFields({
               );
               setSelected((current) =>
                 current.map((entry, position) =>
-                  position === index ? null : entry,
+                  position === index ? [] : entry,
                 ),
               );
             }}

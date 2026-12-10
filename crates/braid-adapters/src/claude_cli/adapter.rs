@@ -986,13 +986,32 @@ impl ProviderAdapter for ClaudeCliAdapter {
 
     async fn respond_user_input(
         &self,
-        _handle: &TurnHandle,
-        _request_id: &str,
-        _answers: UserInputAnswers,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::Unsupported(
-            "claude stream-json has no structured user-input request".to_owned(),
-        ))
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let request = runtime
+            .pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id)
+            .ok_or_else(|| AdapterError::Protocol(format!("no pending question {request_id}")))?;
+        let input = request.get("input").cloned().unwrap_or(Value::Null);
+        let questions = input
+            .get("questions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let answers = protocol::question_answers(&questions, &answers);
+        let response =
+            protocol::question_control_response(request_id, Value::Array(questions), answers);
+        let written = runtime.write(&response).await;
+        runtime.monitor.resume();
+        written
     }
 }
 
@@ -1252,6 +1271,15 @@ async fn handle_frame(
                 .unwrap_or_default()
                 .to_owned();
             let request = frame.get("request").cloned().unwrap_or(Value::Null);
+            let tool_name = request.get("tool_name").and_then(Value::as_str);
+            // A clarifying question is delivered through the same control channel as a tool
+            // permission, but its allow reply must carry the answered questions back to the SDK.
+            let is_question = tool_name == Some("AskUserQuestion");
+            let payload = if is_question {
+                request.get("input").cloned().unwrap_or(Value::Null)
+            } else {
+                request.clone()
+            };
             runtime.monitor.pause();
             runtime
                 .pending
@@ -1262,14 +1290,19 @@ async fn handle_frame(
                 tx,
                 NormalizedAgentEvent::ApprovalRequested {
                     request_id,
-                    kind: ApprovalKind::ToolApproval,
+                    kind: if is_question {
+                        ApprovalKind::UserInputQuestion
+                    } else {
+                        ApprovalKind::ToolApproval
+                    },
                     request: ApprovalRequest {
-                        tool_name: request
-                            .get("tool_name")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        command: protocol::command_text(request.get("input")),
-                        payload: request,
+                        tool_name: tool_name.map(str::to_owned),
+                        command: if is_question {
+                            None
+                        } else {
+                            protocol::command_text(request.get("input"))
+                        },
+                        payload,
                     },
                 },
             )

@@ -3074,6 +3074,78 @@ describe("Braid workbench app flow", () => {
     );
   });
 
+  it("AC-019 a multi-select field submits every toggled option as one group", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { status: "waiting_approval" },
+      {
+        turns: [turn({ status: "completed", finished_at: 2 })],
+        approvals: [
+          approval({
+            kind: "user_input_question",
+            request: {
+              tool_name: null,
+              command: null,
+              payload: {
+                questions: [
+                  {
+                    id: "hooks",
+                    text: "Which hook families should apply?",
+                    required: true,
+                    multiSelect: true,
+                    options: [
+                      { label: "Session", value: "session" },
+                      { label: "Turn", value: "turn" },
+                      { label: "Git", value: "git" },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+        ],
+      },
+    );
+    client.http.listThreads.mockResolvedValue([
+      thread({ status: "waiting_approval" }),
+    ]);
+
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const question = await screen.findByText(
+      "Which hook families should apply?",
+    );
+    const panel = question.closest("fieldset")?.parentElement ?? null;
+    expect(panel).not.toBeNull();
+    const scope = within(panel as HTMLElement);
+    // Toggling two options keeps both, and a third click on one of them removes only that one.
+    await user.click(scope.getByRole("button", { name: "Session" }));
+    await user.click(scope.getByRole("button", { name: "Turn" }));
+    await user.click(scope.getByRole("button", { name: "Session" }));
+    await user.click(scope.getByRole("button", { name: "Session" }));
+    await user.click(
+      scope.getByRole("button", { name: /submit|answer|send/i }),
+    );
+
+    await waitFor(() =>
+      expect(dispatched(client, "approval_respond")).toHaveLength(1),
+    );
+    expect(dispatched(client, "approval_respond")[0]).toEqual(
+      expect.objectContaining({
+        approval_id: "approval-1",
+        decision: expect.objectContaining({
+          outcome: "answered",
+          answers: ["session"],
+          answers_grouped: [["session", "turn"]],
+        }),
+      }),
+    );
+  });
+
   it("AC-020 answered questions leave one compact, expandable history row", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();

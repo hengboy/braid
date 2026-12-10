@@ -82,6 +82,9 @@ function completeTurn() {
 // Both legacy (`ExecCommandApproval`) and current
 // (`Item/commandExecution/requestApproval`) server-request method names are supported.
 let pendingApproval = null;
+let pendingQuestion = false;
+let pendingPermissions = false;
+let pendingElicitation = false;
 
 function handleTurnStart(id, params) {
   turnText = steerText(params).toLowerCase().includes("markdown showcase")
@@ -120,10 +123,103 @@ function handleTurnStart(id, params) {
     return;
   }
 
+  if (env.FAKE_CODEX_QUESTION === "1") {
+    pendingQuestion = true;
+    send({
+      jsonrpc: "2.0",
+      id: 901,
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: THREAD_ID,
+        turnId: "turn-1",
+        itemId: ITEM_ID,
+        isBlocking: true,
+        autoResolutionMs: null,
+        questions: [
+          {
+            id: "q0",
+            header: "Scope",
+            question: "Which scope should this use?",
+            isOther: true,
+            isSecret: false,
+            options: [
+              { label: "Both", description: "Run both paths" },
+              { label: "One", description: "Run a single path" },
+            ],
+          },
+          {
+            id: "q1",
+            header: "Name",
+            question: "What should it be called?",
+            isOther: true,
+            isSecret: false,
+            options: null,
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (env.FAKE_CODEX_PERMISSIONS === "1") {
+    pendingPermissions = true;
+    send({
+      jsonrpc: "2.0",
+      id: 902,
+      method: "item/permissions/requestApproval",
+      params: {
+        threadId: THREAD_ID,
+        turnId: "turn-1",
+        itemId: ITEM_ID,
+        environmentId: null,
+        startedAtMs: 0,
+        cwd: "/tmp",
+        reason: "Run the release script",
+        permissions: {
+          network: { enabled: true },
+          fileSystem: { read: ["/tmp/read"], write: ["/tmp/write"] },
+        },
+      },
+    });
+    return;
+  }
+
+  if (env.FAKE_CODEX_ELICITATION === "1") {
+    pendingElicitation = true;
+    send({
+      jsonrpc: "2.0",
+      id: 903,
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId: THREAD_ID,
+        turnId: "turn-1",
+        serverName: "release-tools",
+        environmentId: null,
+        mode: "form",
+        _meta: null,
+        message: "Choose how the release should run",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            targets: {
+              type: "array",
+              title: "Targets",
+              items: { type: "string", enum: ["staging", "production"] },
+            },
+            confirm: {
+              type: "boolean",
+              title: "Confirm the release",
+            },
+          },
+          required: ["targets"],
+        },
+      },
+    });
+    return;
+  }
+
   completeTurn();
 }
-
-// Recover the steered text from whichever documented params shape the adapter uses.
 function steerText(params) {
   if (!params) return "";
   const candidates = [
@@ -205,6 +301,21 @@ lines.on("line", (line) => {
   // A response to our pending server request has an id and a result, but no method.
   if (pendingApproval && frame.method === undefined && String(frame.id) === "900") {
     pendingApproval = null;
+    completeTurn();
+    return;
+  }
+  if (pendingQuestion && frame.method === undefined && String(frame.id) === "901") {
+    pendingQuestion = false;
+    completeTurn();
+    return;
+  }
+  if (pendingPermissions && frame.method === undefined && String(frame.id) === "902") {
+    pendingPermissions = false;
+    completeTurn();
+    return;
+  }
+  if (pendingElicitation && frame.method === undefined && String(frame.id) === "903") {
+    pendingElicitation = false;
     completeTurn();
     return;
   }

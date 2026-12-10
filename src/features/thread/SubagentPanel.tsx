@@ -13,6 +13,7 @@ import {
   ApprovalCard,
   approvalFailureMessage,
 } from "@/components/agentic/approval-card";
+import { QuestionnaireCard } from "@/components/agentic/questionnaire-card";
 import {
   formatElapsed,
   SubagentStatusDot,
@@ -316,18 +317,28 @@ export function SubagentPanel({
             .filter((approval) => approval.status !== "pending" || actionable)
             .map((approval) =>
               approval.status === "pending" ? (
-                <ApprovalCard
-                  key={approval.approval_id}
-                  approval={approval}
-                  error={approvalErrors[approval.approval_id] ?? null}
-                  onRespond={(outcome: ApprovalOutcome) =>
-                    respondToApproval(approval, {
-                      outcome,
-                      modified_input: null,
-                      answer: null,
-                    })
-                  }
-                />
+                approval.kind === "user_input_question" ? (
+                  <QuestionnaireCard
+                    key={approval.approval_id}
+                    approval={approval}
+                    onRespond={(decision) =>
+                      respondToApproval(approval, decision)
+                    }
+                  />
+                ) : (
+                  <ApprovalCard
+                    key={approval.approval_id}
+                    approval={approval}
+                    error={approvalErrors[approval.approval_id] ?? null}
+                    onRespond={(outcome: ApprovalOutcome) =>
+                      respondToApproval(approval, {
+                        outcome,
+                        modified_input: null,
+                        answer: null,
+                      })
+                    }
+                  />
+                )
               ) : (
                 <p
                   key={approval.approval_id}

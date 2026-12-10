@@ -734,6 +734,7 @@ async fn late_child_approval_decision_is_cancelled_without_changing_the_run() {
                     modified_input: None,
                     answer: None,
                     answers: None,
+                    answers_grouped: None,
                 },
                 client_id: None,
             },
