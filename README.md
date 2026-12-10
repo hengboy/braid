@@ -825,6 +825,7 @@ site; the client-runtime regression test enumerates every prototype method of al
 | File | Purpose |
 | --- | --- |
 | `MEMORY.md` | current architecture, invariants, commands and conventions — read this before changing behavior |
+| `docs/` | on-demand runtime, host-entry and workbench contracts linked from `MEMORY.md` |
 | `.ai-workflow/AGENTS.md` | workflow contract for agents working in this repository |
 | `.ai-workflow/index/navigation.md` | feature catalog with entry points and responsibilities |
 | `.ai-workflow/notes/implemented/` | decision records with rationale and rejected alternatives |

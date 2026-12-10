@@ -92,7 +92,6 @@ impl Client {
         }
     }
 
-    /// Send one frame.
     async fn send(&mut self, frame: Value) {
         self.ws
             .send(Message::Text(frame.to_string().into()))

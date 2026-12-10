@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   checkDocumentationSurface,
+  findBrokenDocLinks,
   findDuplicatedBaselines,
+  findLinkedDocs,
 } from "../../scripts/check-docs.js";
 
 const MEMORY = "MEMORY.md";
@@ -105,6 +107,30 @@ test("pnpm verify:fast alone does not satisfy the full pnpm verify entry", () =>
   assert.equal(result.ok, false);
   assertSingleMissing(result, README, FULL_ENTRY);
   assertNoMissing(result, README, FAST_ENTRY);
+});
+
+test("docs links are extracted once each and ignore other markdown paths", () => {
+  assert.deepEqual(
+    findLinkedDocs(
+      "Read `docs/runtime-invariants.md` and `docs/workbench-contracts.md`; `MEMORY.md` and `README.md` are not docs links. Again `docs/runtime-invariants.md`.",
+    ),
+    ["docs/runtime-invariants.md", "docs/workbench-contracts.md"],
+  );
+});
+
+test("a MEMORY.md link to a deleted document reports exactly one broken link", () => {
+  const broken = findBrokenDocLinks(
+    "Detail lives in `docs/runtime-invariants.md`; commands stay here.\n",
+    (document) => document !== "docs/runtime-invariants.md",
+  );
+  assert.deepEqual(broken, ["docs/runtime-invariants.md"]);
+});
+
+test("a MEMORY.md without docs links reports no broken link", () => {
+  assert.deepEqual(
+    findBrokenDocLinks("Read `checks/README.md`.", () => false),
+    [],
+  );
 });
 
 test("empty documents report every required needle for their document", () => {

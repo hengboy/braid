@@ -477,6 +477,13 @@ client-runtime tests`). Floors live only in `checks/test-manifest.json`, so
 `findDuplicatedBaselines(memoryText)` makes the stale-number class fail instead
 of needing a later calibration commit.
 
+`MEMORY.md` also links the on-demand detail documents under `docs/`. Each
+backticked `docs/*.md` path it names must exist, so renaming or deleting one
+fails with `check-docs: MEMORY.md links a missing "<document>"` instead of
+leaving the map pointing at nothing. `findLinkedDocs(memoryText)` and
+`findBrokenDocLinks(memoryText, exists)` expose the same rule to the unit
+tests.
+
 ## Architecture and protocol check roots
 
 - `bash scripts/verify-arch-boundaries.sh [--strict-final] [--root <dir>]`

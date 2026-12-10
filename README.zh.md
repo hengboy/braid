@@ -699,6 +699,7 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 | 文件 | 用途 |
 | --- | --- |
 | `MEMORY.md` | 当前架构、不变量、命令与约定 —— 改动行为前先读 |
+| `docs/` | `MEMORY.md` 链接的运行时、宿主入口与工作台契约，按需阅读 |
 | `.ai-workflow/AGENTS.md` | 本仓库内智能体的工作流契约 |
 | `.ai-workflow/index/navigation.md` | 功能目录：入口与职责 |
 | `.ai-workflow/notes/implemented/` | 决策记录、理由与被否决的方案 |

@@ -27,6 +27,10 @@ const DUPLICATED_BASELINE_PATTERNS = [
   /\b\d+ client-runtime tests/i,
 ];
 
+// MEMORY.md links the on-demand detail documents. A rename or deletion must
+// fail here instead of leaving the map pointing at nothing.
+const DOC_LINK_PATTERN = /`(docs\/[^`\s]+\.md)`/g;
+
 const DOCUMENTS = [
   { key: "memory", file: MEMORY },
   { key: "readme", file: README },
@@ -91,6 +95,32 @@ export function checkDocumentationSurface(documents = {}) {
   return { ok: missing.length === 0, missing };
 }
 
+/**
+ * Repo-relative `docs/*.md` paths the memory text links, deduplicated and
+ * sorted so the reported order never depends on prose order.
+ *
+ * @param {string} memoryText
+ * @returns {string[]}
+ */
+export function findLinkedDocs(memoryText) {
+  const text = typeof memoryText === "string" ? memoryText : "";
+  const found = new Set();
+  for (const match of text.matchAll(DOC_LINK_PATTERN)) found.add(match[1]);
+  return [...found].sort();
+}
+
+/**
+ * Linked documents that do not exist. The predicate keeps the unit tests off
+ * the real tree.
+ *
+ * @param {string} memoryText
+ * @param {(document: string) => boolean} exists
+ * @returns {string[]}
+ */
+export function findBrokenDocLinks(memoryText, exists) {
+  return findLinkedDocs(memoryText).filter((document) => !exists(document));
+}
+
 function main() {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const documents = {};
@@ -122,14 +152,25 @@ function main() {
       `check-docs: ${MEMORY} repeats a test floor "${match}"; read it from checks/test-manifest.json`,
     );
   }
+  const brokenLinks = findBrokenDocLinks(documents.memory, (document) =>
+    fs.existsSync(path.join(root, document)),
+  );
+  for (const document of brokenLinks) {
+    console.log(`check-docs: ${MEMORY} links a missing "${document}"`);
+  }
 
   const needles = REQUIREMENTS.reduce(
     (total, requirement) => total + requirement.needles.length,
     0,
   );
-  if (unreadable.length > 0 || !result.ok || duplicated.length > 0) {
+  if (
+    unreadable.length > 0 ||
+    !result.ok ||
+    duplicated.length > 0 ||
+    brokenLinks.length > 0
+  ) {
     console.error(
-      `check-docs: FAILED (${result.missing.length} missing, ${unreadable.length} unreadable, ${duplicated.length} duplicated baseline)`,
+      `check-docs: FAILED (${result.missing.length} missing, ${unreadable.length} unreadable, ${duplicated.length} duplicated baseline, ${brokenLinks.length} broken link)`,
     );
     return 1;
   }
