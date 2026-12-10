@@ -112,6 +112,7 @@ import {
   useSidebarWorkspaces,
 } from "./use-host-projections";
 import { useProjectActions } from "./use-project-actions";
+import { useReviewDrawer } from "./use-review-drawer";
 import { useThreadArrangements } from "./use-thread-arrangements";
 import { jumpThread, useThreadNavigation } from "./use-thread-navigation";
 import { useTrayMenu } from "./use-tray-menu";
@@ -508,7 +509,6 @@ export function App({ client, manager }: AppProps) {
   /** Review panel handle, so the header toggle can widen and restore it. */
   const drawerPanelRef = usePanelRef();
   /** Whether the review panel currently occupies the widened width. */
-  const [drawerExpanded, setDrawerExpanded] = useState(false);
   const [paired, setPaired] = useState(false);
   const [layoutMeasured, setLayoutMeasured] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
@@ -621,15 +621,6 @@ export function App({ client, manager }: AppProps) {
     });
   };
 
-  /** Widens or restores the review panel from its header control. */
-  const toggleDrawerWidth = () => {
-    const next = !drawerExpanded;
-    setDrawerExpanded(next);
-    drawerPanelRef.current?.resize(
-      `${next ? DRAWER_EXPANDED_PERCENT : DEFAULT_DRAWER_PERCENT}%`,
-    );
-  };
-
   // A narrow viewport turns the sidebar into an overlay instead of a pane. The
   // media query is observed so a resize across the breakpoint re-lays out the
   // shell without a reload; widening restores the pane, whose `Show sidebar`
@@ -719,14 +710,6 @@ export function App({ client, manager }: AppProps) {
 
   const [commandError, setCommandError] = useState<string | null>(null);
 
-  const drawerOpen = preferences.drawer?.open ?? false;
-  const drawerTab = preferences.drawer?.tab ?? "diff";
-  /** Changed file a tool row asked the review drawer to reveal. */
-  const [focusedDiffPath, setFocusedDiffPath] = useState<string | null>(null);
-  /** Retained setup PTY a timeline row asked the Terminal tab to attach. */
-  const [focusedPtySession, setFocusedPtySession] = useState<string | null>(
-    null,
-  );
   const sidebarPercent = preferences.layout?.sidebarPercent;
 
   const {
@@ -928,6 +911,36 @@ export function App({ client, manager }: AppProps) {
         (thread) => thread.workspace_id === workspace.workspace_id,
       ).length === 1,
   );
+
+  const {
+    drawerOpen,
+    drawerTab,
+    drawerExpanded,
+    focusedDiffPath,
+    focusedPtySession,
+    setFocusedPtySession,
+    drawerProjectId,
+    drawerTargetVisible,
+    drawerFiles,
+    toggleDrawer,
+    changeDrawerTab,
+    openDiff,
+    openTerminalSession,
+    toggleDrawerWidth,
+    openSurface,
+    closeNarrowDrawer,
+  } = useReviewDrawer({
+    client,
+    preferences,
+    toolPage,
+    selectedThread,
+    selectedProjectId,
+    workspace,
+    knownProjects,
+    defaultDrawerPercent: DEFAULT_DRAWER_PERCENT,
+    expandedDrawerPercent: DRAWER_EXPANDED_PERCENT,
+    drawerPanelRef,
+  });
 
   const checkpointsQuery = useQuery({
     queryKey: checkpointKeys.list(client.hostId, selectedThreadId ?? "")
@@ -1200,38 +1213,6 @@ export function App({ client, manager }: AppProps) {
     });
   };
 
-  const toggleDrawer = () => {
-    if (drawerOpen) {
-      setFocusedDiffPath(null);
-      setFocusedPtySession(null);
-    }
-    client.store.setPreferences({
-      drawer: { open: !drawerOpen, tab: drawerTab },
-    });
-  };
-
-  const changeDrawerTab = (tab: string) => {
-    if (tab !== "diff") {
-      setFocusedDiffPath(null);
-    }
-    client.store.setPreferences({ drawer: { tab } });
-  };
-
-  /** Opens the drawer on the Diff tab with one changed file in focus. */
-  const openDiff = (path: string) => {
-    setFocusedDiffPath(path);
-    client.store.setPreferences({ drawer: { open: true, tab: "diff" } });
-  };
-
-  /**
-   * Opens the drawer's Terminal tab on a retained session a timeline row named,
-   * so a worktree setup PTY reuses the drawer's single terminal surface.
-   */
-  const openTerminalSession = (sessionId: string) => {
-    setFocusedPtySession(sessionId);
-    client.store.setPreferences({ drawer: { open: true, tab: "terminal" } });
-  };
-
   /** Closes the running setup action's PTY on the host. */
   const closeTerminalSession = (sessionId: string) => {
     const close = client.http.closePtySession;
@@ -1332,9 +1313,7 @@ export function App({ client, manager }: AppProps) {
   // top-bar toggle and is not affected. A modal sheet or dialog handles the
   // same key first and consumes it, so these layers stay quiet behind one.
   useEscapeDismiss(hostsOpen, () => setHostsOpen(false));
-  useEscapeDismiss(narrow && drawerOpen, () =>
-    client.store.setPreferences({ drawer: { open: false, tab: drawerTab } }),
-  );
+  useEscapeDismiss(narrow && drawerOpen, closeNarrowDrawer);
   useEscapeDismiss(narrow && sidebarOpen, () => setSidebarOpen(false));
 
   const pair = async (pairingCode: string) => {
@@ -1931,73 +1910,6 @@ export function App({ client, manager }: AppProps) {
       />
     ));
 
-  // The panel follows the selected thread when there is one and otherwise the
-  // selected project, so a draft can browse the project root before a thread
-  // exists. The hidden No Project space and a tool page keep it closed.
-  const drawerProjectId =
-    selectedThread?.project_id ?? selectedProjectId ?? null;
-  const drawerTargetVisible =
-    toolPage === null &&
-    drawerOpen &&
-    drawerProjectId !== null &&
-    drawerProjectId !== NO_PROJECT_ID;
-  const drawerFilesRoot =
-    workspace?.worktree_path ||
-    knownProjects.find((project) => project.project_id === drawerProjectId)
-      ?.root_path ||
-    "";
-  const listFs = client.http.listFs;
-  const projectFileRead = client.http.getProjectFile;
-  const workspaceFileRead = client.http.getWorkspaceFile;
-  const workspaceSearch = client.http.searchWorkspaceFiles;
-  const projectSearch = client.http.searchProjectFiles;
-  const drawerWorkspaceId =
-    workspace?.workspace_id && workspace.worktree_path
-      ? workspace.workspace_id
-      : "";
-  const drawerFiles = useMemo(() => {
-    if (!drawerTargetVisible || !drawerFilesRoot || !listFs) {
-      return undefined;
-    }
-    const root = drawerFilesRoot.replace(/\/+$/, "") || drawerFilesRoot;
-    const relativePath = (path: string) => {
-      if (path === root) {
-        return "";
-      }
-      return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
-    };
-    return {
-      root: drawerFilesRoot,
-      list: (path?: string) => listFs(path),
-      read: (path: string) => {
-        const target = relativePath(path);
-        if (drawerWorkspaceId && workspaceFileRead) {
-          return workspaceFileRead(drawerWorkspaceId, target);
-        }
-        if (projectFileRead && drawerProjectId) {
-          return projectFileRead(drawerProjectId, target);
-        }
-        return Promise.reject(new Error("file read is unavailable"));
-      },
-      search:
-        drawerWorkspaceId && workspaceSearch
-          ? (query: string) => workspaceSearch(drawerWorkspaceId, query)
-          : projectSearch && drawerProjectId
-            ? (query: string) => projectSearch(drawerProjectId, query)
-            : undefined,
-    };
-  }, [
-    drawerFilesRoot,
-    drawerProjectId,
-    drawerTargetVisible,
-    drawerWorkspaceId,
-    listFs,
-    projectFileRead,
-    projectSearch,
-    workspaceFileRead,
-    workspaceSearch,
-  ]);
-
   const drawerBody = drawerTargetVisible ? (
     <WorkbenchPanel
       open
@@ -2021,12 +1933,6 @@ export function App({ client, manager }: AppProps) {
       files={drawerFiles}
     />
   ) : null;
-
-  /** Opens one workbench surface through the stored drawer preference. */
-  const openSurface = (tab: string) => {
-    changeDrawerTab(tab);
-    client.store.setPreferences({ drawer: { open: true } });
-  };
 
   // Palette entries derive from the same handlers the sidebar, header and
   // drawers already use, so the palette adds no parallel source of truth.
