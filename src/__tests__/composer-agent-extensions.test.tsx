@@ -7,7 +7,11 @@ import type {
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { filterAgentExtensions } from "@/features/thread/agentExtensions";
+import {
+  composeExtensionMessage,
+  filterAgentExtensions,
+  removeExtensionTokens,
+} from "@/features/thread/agentExtensions";
 import { Composer } from "@/features/thread/Composer";
 import { makeHostDescriptor } from "./host-fixtures";
 
@@ -166,6 +170,44 @@ describe("agent extension filtering", () => {
   });
 });
 
+describe("composeExtensionMessage", () => {
+  const review = extensionList.extensions[1];
+
+  it("expands standalone tokens but not the prefix of a longer name", () => {
+    expect(composeExtensionMessage("/command:review", [review])).toBe(
+      "/prompts:review",
+    );
+    expect(composeExtensionMessage("/command:reviewer", [review])).toBe(
+      "/command:reviewer",
+    );
+    expect(composeExtensionMessage("/command:reviews", [review])).toBe(
+      "/command:reviews",
+    );
+  });
+
+  it("expands every occurrence in place", () => {
+    expect(
+      composeExtensionMessage("one /command:review two /command:review", [
+        review,
+      ]),
+    ).toBe("one /prompts:review two /prompts:review");
+  });
+});
+
+describe("removeExtensionTokens", () => {
+  const review = extensionList.extensions[1];
+
+  it("removes the token and one separator space, keeping other text", () => {
+    expect(removeExtensionTokens("/command:review ", [review])).toBe("");
+    expect(removeExtensionTokens("/command:review", [review])).toBe("");
+    expect(removeExtensionTokens("run /command:review ", [review])).toBe("run");
+    expect(removeExtensionTokens("run /command:review args", [review])).toBe(
+      "run args",
+    );
+    expect(removeExtensionTokens("keep me", [review])).toBe("keep me");
+  });
+});
+
 describe("composer agent extensions", () => {
   it("lists skills and commands with type, description and source", async () => {
     const user = userEvent.setup();
@@ -205,7 +247,7 @@ describe("composer agent extensions", () => {
     expect(within(rows[1]).getByTitle("Project")).toBeInTheDocument();
   });
 
-  it("filters as the query grows and inserts an icon-and-name chip", async () => {
+  it("filters as the query grows and inserts the visible token in place", async () => {
     const user = userEvent.setup();
     renderComposer();
     const composer = screen.getByLabelText("Message");
@@ -221,37 +263,32 @@ describe("composer agent extensions", () => {
     expect(
       screen.queryByRole("listbox", { name: "Skills and commands" }),
     ).toBeNull();
-    expect(composer).toHaveValue("");
-    expect(
-      screen.getByRole("button", { name: "Remove review" }),
-    ).toBeInTheDocument();
+    expect(composer).toHaveValue("/command:review ");
+    // The token is ordinary editable text, not a pinned pill beside the field.
+    expect(screen.queryByTestId("composer-extensions")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove review" })).toBeNull();
   });
 
-  it("renders the selected skill and command as pills beside the text field", async () => {
+  it("keeps a mid-message selection where the user typed it", async () => {
     const user = userEvent.setup();
-    renderComposer();
+    const { onSubmit } = renderComposer();
     const composer = screen.getByLabelText("Message");
 
-    await user.type(composer, "/rev");
+    await user.type(composer, "Please review /rev");
     await screen.findByRole("listbox", { name: "Skills and commands" });
-    await user.keyboard("{Enter}{Escape}");
+    await user.keyboard("{Enter}");
 
-    const pills = screen.getByTestId("composer-extensions");
-    // The pill lives in the same row as the text field instead of a separate
-    // block above the message content.
-    expect(pills.parentElement).toBe(composer.parentElement);
-    const pill = pills.querySelector('[data-extension-kind="command"]');
-    expect(pill).not.toBeNull();
-    // The styled pill names the command with an icon, not the raw `/command:`
-    // token the agent receives.
-    expect(within(pills).getByText("review").className).toContain(
-      "font-medium",
+    expect(composer).toHaveValue("Please review /command:review ");
+    await user.type(composer, "src/app.ts{Enter}");
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: "Please review /prompts:review src/app.ts",
+      }),
     );
-    expect(pills.textContent).not.toContain("/command:");
-    expect(pill?.querySelector("svg")).not.toBeNull();
   });
 
-  it("sends the agent-native invocation ahead of the draft", async () => {
+  it("expands the selection to its agent-native invocation on send", async () => {
     const user = userEvent.setup();
     const { onSubmit } = renderComposer();
     const composer = screen.getByLabelText("Message");
@@ -275,12 +312,10 @@ describe("composer agent extensions", () => {
     await screen.findByRole("listbox", { name: "Skills and commands" });
     await user.keyboard("{ArrowDown}{Enter}");
 
-    expect(
-      screen.getByRole("button", { name: "Remove review" }),
-    ).toBeInTheDocument();
+    expect(composer).toHaveValue("/command:review ");
   });
 
-  it("refetches the catalog after the selected agent changes", async () => {
+  it("refetches the catalog and clears the stale token after the agent changes", async () => {
     const user = userEvent.setup();
     const onLoadAgentExtensions = vi.fn(
       async (_providerId: string) => extensionList,
@@ -288,11 +323,11 @@ describe("composer agent extensions", () => {
     renderComposer({ onLoadAgentExtensions });
     const composer = screen.getByLabelText("Message");
 
-    await user.type(composer, "/");
+    await user.type(composer, "/rev");
     await screen.findByRole("listbox", { name: "Skills and commands" });
     expect(onLoadAgentExtensions).toHaveBeenCalledWith("codex");
-    await user.keyboard("{Escape}");
-    await user.clear(composer);
+    await user.keyboard("{Enter}");
+    expect(composer).toHaveValue("/command:review ");
 
     await user.click(screen.getByRole("button", { name: "Models" }));
     const agents = screen.getByRole("listbox", { name: "Agents" });
@@ -301,6 +336,10 @@ describe("composer agent extensions", () => {
     await user.click(
       within(models).getByRole("option", { name: /Claude Model/ }),
     );
+
+    // The previous provider's visible token and its separator are stripped, so
+    // neither the token nor a stale invocation-map entry survives the switch.
+    expect(composer).toHaveValue("");
 
     await user.type(composer, "/");
     await screen.findByRole("listbox", { name: "Skills and commands" });

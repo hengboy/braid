@@ -3,7 +3,7 @@ import type { AgentExtensionEntry } from "@braid/protocol-ts";
 /**
  * The `/query` token currently being typed at the caret.
  *
- * `start` is the index of the slash so a selection can remove exactly the
+ * `start` is the index of the slash so a selection can replace exactly the
  * typed trigger. A slash only starts a token at the beginning of the message or
  * after whitespace, which keeps URLs and paths from opening the menu.
  */
@@ -39,15 +39,21 @@ export function filterAgentExtensions(
   );
 }
 
-/** Removes the typed trigger, returning the text and caret to restore. */
-export function removeSlashTrigger(
+/** Replaces the typed trigger with the entry's visible token, in place. */
+export function insertExtensionToken(
   text: string,
   trigger: SlashTrigger,
+  entry: AgentExtensionEntry,
 ): { text: string; caret: number } {
   const end = trigger.start + 1 + trigger.query.length;
+  const rest = text.slice(end);
+  // Existing whitespace already separates the token from following text; any
+  // other next character needs a space so arguments do not merge into it.
+  const separator = /^\s/.test(rest) ? "" : " ";
+  const body = extensionToken(entry) + separator;
   return {
-    text: text.slice(0, trigger.start) + text.slice(end),
-    caret: trigger.start,
+    text: text.slice(0, trigger.start) + body + rest,
+    caret: trigger.start + body.length,
   };
 }
 
@@ -56,8 +62,109 @@ export function extensionToken(entry: AgentExtensionEntry): string {
   return `/${entry.kind}:${entry.name}`;
 }
 
+/** Characters that can appear inside an extension token. */
+const TOKEN_CHARACTER = /[\w./:-]/;
+
 /**
- * Prefixes the harness-native invocation of every selected extension.
+ * Replaces every delimited occurrence of `token` with `replacement`.
+ *
+ * A boundary is the start or end of the text, or a character outside the token
+ * character class, so a shorter name never expands the prefix of a longer one.
+ */
+function replaceToken(
+  text: string,
+  token: string,
+  replacement: string,
+): string {
+  let result = "";
+  let index = 0;
+  while (index <= text.length) {
+    const at = text.indexOf(token, index);
+    if (at === -1) {
+      return result + text.slice(index);
+    }
+    const before = at === 0 ? "" : text.charAt(at - 1);
+    const end = at + token.length;
+    const after = end >= text.length ? "" : text.charAt(end);
+    if (
+      (before === "" || !TOKEN_CHARACTER.test(before)) &&
+      (after === "" || !TOKEN_CHARACTER.test(after))
+    ) {
+      result += text.slice(index, at) + replacement;
+      index = end;
+    } else {
+      // This is only a piece of a longer token; copy one character and keep
+      // scanning so a later standalone occurrence still matches.
+      result += text.slice(index, at + 1);
+      index = at + 1;
+    }
+  }
+  return result;
+}
+
+/**
+ * Removes every delimited occurrence of `token` plus one separator space.
+ *
+ * A following space is consumed when present; otherwise one preceding space is
+ * removed if it is there. Other text, line breaks and spacing stay untouched.
+ */
+function removeToken(text: string, token: string): string {
+  let result = "";
+  let index = 0;
+  while (index <= text.length) {
+    const at = text.indexOf(token, index);
+    if (at === -1) {
+      return result + text.slice(index);
+    }
+    const before = at === 0 ? "" : text.charAt(at - 1);
+    const end = at + token.length;
+    const after = end >= text.length ? "" : text.charAt(end);
+    if (
+      (before === "" || !TOKEN_CHARACTER.test(before)) &&
+      (after === "" || !TOKEN_CHARACTER.test(after))
+    ) {
+      const between = text.slice(index, at);
+      if (after === " ") {
+        result += between;
+        index = end + 1;
+        // A token at the end of the text leaves its preceding separator
+        // dangling, since nothing follows to need the space.
+        if (index === text.length) {
+          result = result.replace(/ $/, "");
+        }
+      } else if (before === " ") {
+        // Drop the separator space copied just before the token.
+        result = (result + between).replace(/ $/, "");
+        index = end;
+      } else {
+        result += between;
+        index = end;
+      }
+    } else {
+      // This is only a piece of a longer token; copy one character and keep
+      // scanning so a later standalone occurrence still matches.
+      result += text.slice(index, at + 1);
+      index = at + 1;
+    }
+  }
+  return result;
+}
+
+/** Removes every delimited occurrence of the selected tokens from `text`. */
+export function removeExtensionTokens(
+  text: string,
+  entries: AgentExtensionEntry[],
+): string {
+  let result = text;
+  for (const entry of entries) {
+    result = removeToken(result, extensionToken(entry));
+  }
+  return result;
+}
+
+/**
+ * Expands every selected extension token in place to the harness-native
+ * invocation the agent understands, leaving all other text and spacing intact.
  *
  * The agent receives plain text, so this is the only place a skill or command
  * token becomes the syntax its own CLI understands.
@@ -66,9 +173,13 @@ export function composeExtensionMessage(
   text: string,
   selected: AgentExtensionEntry[],
 ): string {
-  const invocations = selected
-    .map((entry) => entry.invocation.trim())
-    .filter((invocation) => invocation.length > 0);
-  const body = text.trim();
-  return [...invocations, body].filter((part) => part.length > 0).join(" ");
+  let result = text;
+  for (const entry of selected) {
+    const invocation = entry.invocation.trim();
+    if (invocation.length === 0) {
+      continue;
+    }
+    result = replaceToken(result, extensionToken(entry), invocation);
+  }
+  return result.trim();
 }

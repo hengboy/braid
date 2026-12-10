@@ -31,7 +31,6 @@ import {
   SquareSlash,
   Star,
   User,
-  X,
 } from "lucide-react";
 import {
   type ReactNode,
@@ -50,8 +49,9 @@ import {
   composeExtensionMessage,
   extensionToken,
   filterAgentExtensions,
+  insertExtensionToken,
   matchSlashTrigger,
-  removeSlashTrigger,
+  removeExtensionTokens,
 } from "./agentExtensions";
 import type { ResolvedComposerDefaults } from "./composerDefaults";
 import {
@@ -704,19 +704,24 @@ export function Composer({
     Math.max(visibleExtensions.length - 1, 0),
   );
   // A different agent loads a different catalog, and its invocation syntax
-  // differs too, so the draft never keeps a selection across a switch.
+  // differs too, so the draft never keeps a selection across a switch. The
+  // previous provider's visible tokens are stripped so one cannot outlive its
+  // map entry and reach a provider whose syntax differs.
   useEffect(() => {
     if (extensionProviderRef.current === providerId) {
       return;
     }
     extensionProviderRef.current = providerId;
+    if (selectedExtensions.length > 0) {
+      setText((current) => removeExtensionTokens(current, selectedExtensions));
+    }
     setSelectedExtensions([]);
     setExtensionEntries(null);
     setExtensionOpen(false);
     setExtensionQuery("");
     setExtensionLoading(false);
     extensionRequestRef.current = null;
-  }, [providerId]);
+  }, [providerId, selectedExtensions]);
 
   // The workspace remounts this composer when it switches conversations, so an
   // unstarted draft hands its local input back to the owner after every edit.
@@ -974,14 +979,14 @@ export function Composer({
       });
   };
 
-  /** Turns one menu row into a draft chip, removing the typed `/query`. */
+  /** Replaces the typed `/query` with the visible token at that position. */
   const chooseExtension = (entry: AgentExtensionEntry) => {
     const trigger = matchSlashTrigger(
       text,
       textareaRef.current?.selectionStart ?? caret,
     );
     if (trigger) {
-      const next = removeSlashTrigger(text, trigger);
+      const next = insertExtensionToken(text, trigger, entry);
       setText(next.text);
       setPendingCaret(next.caret);
     } else {
@@ -997,15 +1002,6 @@ export function Composer({
     );
     setExtensionOpen(false);
     setExtensionQuery("");
-  };
-
-  const removeExtension = (entry: AgentExtensionEntry) => {
-    setSelectedExtensions((current) =>
-      current.filter(
-        (candidate) =>
-          candidate.kind !== entry.kind || candidate.name !== entry.name,
-      ),
-    );
   };
 
   const send = () => {
@@ -1829,45 +1825,6 @@ export function Composer({
           ) : null}
 
           <div className="flex items-start gap-1.5">
-            {selectedExtensions.length > 0 ? (
-              <div
-                data-testid="composer-extensions"
-                className="flex max-h-[4.5rem] max-w-[70%] shrink-0 flex-wrap items-center gap-1 overflow-y-auto pt-1.5"
-              >
-                {selectedExtensions.map((entry) => (
-                  <span
-                    key={`${entry.kind}:${entry.name}`}
-                    data-extension-kind={entry.kind}
-                    title={`${entry.kind} · ${entry.name}`}
-                    className="inline-flex h-6 max-w-full items-center gap-1 rounded-full border border-accent/30 bg-accent/10 pr-0.5 pl-1.5 text-xs text-foreground"
-                  >
-                    {entry.kind === "command" ? (
-                      <SquareSlash
-                        aria-hidden="true"
-                        className="size-3 shrink-0 text-accent"
-                      />
-                    ) : (
-                      <Sparkles
-                        aria-hidden="true"
-                        className="size-3 shrink-0 text-accent"
-                      />
-                    )}
-                    <span className="max-w-48 truncate font-medium">
-                      {entry.name}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label={`Remove ${entry.name}`}
-                      className="rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-accent/20 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
-                      onClick={() => removeExtension(entry)}
-                    >
-                      <X aria-hidden="true" className="size-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-
             <textarea
               ref={textareaRef}
               className={cn(
