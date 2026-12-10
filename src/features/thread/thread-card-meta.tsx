@@ -4,6 +4,7 @@ import type {
   ProviderSummary,
   ThreadStatus,
 } from "@braid/protocol-ts";
+import { Folder } from "lucide-react";
 import { providerFallbackName } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 
@@ -21,8 +22,6 @@ const PROJECT_BADGE_PALETTE = [
   "bg-[oklch(0.57_0.18_345)] text-[oklch(0.98_0.01_345)]",
   "bg-[oklch(0.55_0.14_130)] text-[oklch(0.98_0.01_130)]",
 ] as const;
-
-const SCRATCH_BADGE_CLASS = "bg-surface-raised text-muted-foreground";
 
 const THREAD_STATUS_LABELS: Record<ThreadStatus, string> = {
   idle: "Idle",
@@ -82,9 +81,6 @@ export function projectBadgeTone(
   projectId: string,
   projectName: string,
 ): string {
-  if (projectId === NO_PROJECT_ID) {
-    return SCRATCH_BADGE_CLASS;
-  }
   const key = projectName.trim() || projectId;
   return (
     PROJECT_BADGE_PALETTE[hashString(key) % PROJECT_BADGE_PALETTE.length] ??
@@ -92,7 +88,11 @@ export function projectBadgeTone(
   );
 }
 
-/** Compact square project badge shared by sidebar cards and hover previews. */
+/**
+ * Compact square project badge shared by sidebar cards and hover previews. The
+ * hidden No Project space renders a dashed folder outline instead of a monogram
+ * so the scratch space never claims a project identity.
+ */
 export function ProjectBadge({
   projectId,
   projectName,
@@ -102,8 +102,16 @@ export function ProjectBadge({
   projectName: string;
   className?: string;
 }) {
-  const isScratch = projectId === NO_PROJECT_ID;
-  const monogram = isScratch ? "NP" : projectMonogram(projectName);
+  if (projectId === NO_PROJECT_ID) {
+    return (
+      <Folder
+        aria-hidden="true"
+        data-project-badge={projectId}
+        strokeDasharray="3 2"
+        className={cn("size-4 shrink-0 text-muted-foreground", className)}
+      />
+    );
+  }
   return (
     <span
       aria-hidden="true"
@@ -114,7 +122,7 @@ export function ProjectBadge({
         className,
       )}
     >
-      {monogram}
+      {projectMonogram(projectName)}
     </span>
   );
 }

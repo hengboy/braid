@@ -1481,6 +1481,18 @@ describe("project groups, sections and row interactions", () => {
     expect(card("s1")).toHaveTextContent("No Project");
     expect(list.querySelector("[data-folder-header]")).toBeNull();
 
+    // The hidden scratch space renders a dashed folder outline, not a monogram.
+    const scratchBadge = card("s1").querySelector(
+      `[data-project-badge="${NO_PROJECT_ID}"]`,
+    );
+    expect(scratchBadge?.tagName.toLowerCase()).toBe("svg");
+    expect(scratchBadge).toHaveAttribute("stroke-dasharray", "3 2");
+    expect(
+      card("a1")
+        .querySelector('[data-project-badge="proj-a"]')
+        ?.tagName.toLowerCase(),
+    ).toBe("span");
+
     // Old arrangement headings and controls are gone.
     for (const old of ["Pinned", "Active", "Working"]) {
       expect(screen.queryByRole("region", { name: old })).toBeNull();
