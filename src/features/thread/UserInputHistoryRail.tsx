@@ -29,9 +29,10 @@ function formatMessageTime(createdAt: number): string | null {
 
 /**
  * Vertical quick-navigation strip for the thread's user messages. One dot per
- * committed prompt sits beside the sidebar; the first dot keeps full contrast
+ * committed prompt sits beside the sidebar; the first dot keeps more contrast
  * while the rest stay muted until hovered or focused. Hovering a dot previews
- * the prompt, and selecting it scrolls the virtualized timeline to that turn.
+ * the prompt and the start of the agent reply, and selecting it scrolls the
+ * virtualized timeline to that turn.
  */
 export function UserInputHistoryRail({
   turns,
@@ -53,11 +54,12 @@ export function UserInputHistoryRail({
     <nav
       aria-label="User message history"
       data-testid="user-input-history-rail"
-      className="flex w-8 shrink-0 flex-col overflow-y-auto border-r border-border/50 py-3"
+      className="flex w-8 shrink-0 flex-col overflow-y-auto py-3"
     >
       <div className="m-auto flex flex-col items-center gap-1">
         {messages.map((turn, index) => {
           const text = turn.user_message.text.trim();
+          const reply = turn.assistant_message?.trim() ?? "";
           const attachments = turn.user_message.attachments.length;
           const time = formatMessageTime(turn.created_at);
           const first = index === 0;
@@ -72,19 +74,19 @@ export function UserInputHistoryRail({
               className="w-72"
               content={
                 <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-muted-foreground">
-                      User message {index + 1}
+                  {time ? (
+                    <span className="text-[11px] text-muted-foreground">
+                      {time}
                     </span>
-                    {time ? (
-                      <span className="shrink-0 text-[11px] text-muted-foreground">
-                        {time}
-                      </span>
-                    ) : null}
-                  </div>
-                  <p className="max-h-48 overflow-hidden whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground">
+                  ) : null}
+                  <p className="line-clamp-3 whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground">
                     {text || "Attachment-only message"}
                   </p>
+                  {reply ? (
+                    <p className="line-clamp-3 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
+                      {reply}
+                    </p>
+                  ) : null}
                   {attachments > 0 ? (
                     <span className="text-[11px] text-muted-foreground">
                       {attachments}{" "}
@@ -107,8 +109,8 @@ export function UserInputHistoryRail({
                   className={cn(
                     "size-2 rounded-full transition-[background-color,opacity]",
                     first
-                      ? "bg-foreground"
-                      : "bg-muted-foreground/40 opacity-50 group-hover/dot:bg-foreground group-hover/dot:opacity-100 group-focus-visible/dot:bg-foreground group-focus-visible/dot:opacity-100",
+                      ? "bg-muted-foreground/70 group-hover/dot:bg-muted-foreground/80"
+                      : "bg-muted-foreground/30 opacity-60 group-hover/dot:bg-muted-foreground/80 group-hover/dot:opacity-100 group-focus-visible/dot:bg-muted-foreground/80 group-focus-visible/dot:opacity-100",
                   )}
                 />
               </button>

@@ -763,6 +763,7 @@ describe("review workbench, queue and attachments", () => {
           turn_id: "rail-2",
           ordinal: 2,
           created_at: 2,
+          assistant_message: "second rail answer",
           user_message: {
             text: "second rail prompt",
             attachments: ["att-1"],
@@ -799,6 +800,8 @@ describe("review workbench, queue and attachments", () => {
         { timeout: 2000 },
       );
       expect(popup.textContent).toContain("second rail prompt");
+      expect(popup.textContent).toContain("second rail answer");
+      expect(popup.textContent).not.toContain("User message");
       expect(popup.textContent).toContain("1 attachment");
 
       await user.click(dots[1] as HTMLElement);
