@@ -758,6 +758,69 @@ describe("review workbench, queue and attachments", () => {
     ).toHaveLength(1);
   });
 
+  it("indexes user prompts in a rail, previews them and scrolls to the message", async () => {
+    const user = userEvent.setup();
+    const scrollTo = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: scrollTo,
+    });
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "rail-1",
+          user_message: { text: "first rail prompt", attachments: [] },
+        }),
+        turnFixture({
+          turn_id: "rail-2",
+          ordinal: 2,
+          created_at: 2,
+          user_message: {
+            text: "second rail prompt",
+            attachments: ["att-1"],
+          },
+        }),
+      ];
+
+      const mounted = render(<Timeline turns={[]} />);
+      expect(
+        screen.queryByRole("navigation", { name: /user message history/i }),
+        "a thread without user messages keeps the rail hidden",
+      ).toBeNull();
+
+      mounted.rerender(<Timeline turns={turns} />);
+      const rail = await screen.findByRole("navigation", {
+        name: /user message history/i,
+      });
+      const dots = within(rail).getAllByRole("button", {
+        name: /jump to message/i,
+      });
+      expect(dots).toHaveLength(2);
+      expect(dots[0]).not.toHaveAttribute("data-muted");
+      expect(dots[1]).toHaveAttribute("data-muted", "true");
+
+      await user.hover(dots[1] as HTMLElement);
+      const popup = await waitFor(
+        () => {
+          const element = document.querySelector(
+            "[data-preview-card-popup]",
+          ) as HTMLElement | null;
+          expect(element, "the hover preview card opens").not.toBeNull();
+          return element as HTMLElement;
+        },
+        { timeout: 2000 },
+      );
+      expect(popup.textContent).toContain("second rail prompt");
+      expect(popup.textContent).toContain("1 attachment");
+
+      await user.click(dots[1] as HTMLElement);
+      await waitFor(() => expect(scrollTo).toHaveBeenCalled());
+    } finally {
+      delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+    }
+  });
+
   it("timeline collapses rolled-back turns", async () => {
     render(
       <Timeline

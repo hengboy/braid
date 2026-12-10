@@ -31,6 +31,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { UserInputHistoryRail } from "./UserInputHistoryRail";
 import { WorktreeSetupCard } from "./WorktreeSetupCard";
 
 export type VirtualTimelineProps = {
@@ -814,6 +815,17 @@ export function VirtualTimeline({
         }));
   const totalSize = virtualizer.getTotalSize() || rows.length * ROW_ESTIMATE;
 
+  /** Brings one user turn's row to the top of the timeline. */
+  const scrollToTurn = (turnId: string) => {
+    const index = rows.findIndex(
+      (row) => row.type === "turn" && row.turn.turn_id === turnId,
+    );
+    if (index < 0) {
+      return;
+    }
+    virtualizer.scrollToIndex(index, { align: "start" });
+  };
+
   const totalRows = rows.length;
   useEffect(() => {
     const element = scrollRef.current;
@@ -1180,75 +1192,81 @@ export function VirtualTimeline({
       fetcher={workspaceFileFetcher}
       workspaceRoot={workspace?.worktree_path ?? null}
     >
-      <div
-        ref={scrollRef}
-        data-testid="virtual-timeline-scroll"
-        className="min-h-0 flex-1 overflow-y-auto px-3 sm:px-4"
-      >
+      <div className="flex min-h-0 flex-1">
+        <UserInputHistoryRail turns={turns} onSelect={scrollToTurn} />
         <div
-          className="relative mx-auto w-full max-w-3xl"
-          style={{ height: `${totalSize}px` }}
+          ref={scrollRef}
+          data-testid="virtual-timeline-scroll"
+          className="min-h-0 flex-1 overflow-y-auto px-3 sm:px-4"
         >
-          {items.map((item) => {
-            const row = rows[item.index];
-            if (!row) {
-              return null;
-            }
-            return (
-              <div
-                key={turnKey(row)}
-                data-index={item.index}
-                ref={virtualizer.measureElement}
-                className="absolute top-0 left-0 w-full"
-                style={{ transform: `translateY(${item.start}px)` }}
-              >
-                {renderRow(row)}
-              </div>
-            );
-          })}
-        </div>
-        <Dialog
-          open={pendingRestore !== null}
-          onOpenChange={(open) => {
-            if (!open) {
-              setPendingRestore(null);
-            }
-          }}
-          title="Restore skipped files"
-          description="This checkpoint left some files out. Skipped paths that were never captured stay untouched on disk, while any of them that also exist in the target tree are overwritten and cannot be undone."
-        >
-          <div className="flex flex-col gap-2">
-            <ul className="max-h-40 overflow-auto font-mono text-xs text-foreground">
-              {(pendingRestore?.skippedFiles ?? []).map((file) => (
-                <li key={file}>{file}</li>
-              ))}
-            </ul>
-            <div className="flex justify-end gap-2">
-              <Button variant="outline" onClick={() => setPendingRestore(null)}>
-                Cancel
-              </Button>
-              <Button
-                onClick={() => {
-                  const pending = pendingRestore;
-                  setPendingRestore(null);
-                  if (!pending || !onCommand) {
-                    return;
-                  }
-                  void onCommand({
-                    method: "checkpoint_restore",
-                    thread_id: pending.threadId,
-                    target_turn_id: pending.targetTurnId,
-                    restore_mode: pending.mode,
-                    checkpoint_id: pending.checkpointId,
-                    confirm_skipped_files: true,
-                  });
-                }}
-              >
-                Confirm restore
-              </Button>
-            </div>
+          <div
+            className="relative mx-auto w-full max-w-3xl"
+            style={{ height: `${totalSize}px` }}
+          >
+            {items.map((item) => {
+              const row = rows[item.index];
+              if (!row) {
+                return null;
+              }
+              return (
+                <div
+                  key={turnKey(row)}
+                  data-index={item.index}
+                  ref={virtualizer.measureElement}
+                  className="absolute top-0 left-0 w-full"
+                  style={{ transform: `translateY(${item.start}px)` }}
+                >
+                  {renderRow(row)}
+                </div>
+              );
+            })}
           </div>
-        </Dialog>
+          <Dialog
+            open={pendingRestore !== null}
+            onOpenChange={(open) => {
+              if (!open) {
+                setPendingRestore(null);
+              }
+            }}
+            title="Restore skipped files"
+            description="This checkpoint left some files out. Skipped paths that were never captured stay untouched on disk, while any of them that also exist in the target tree are overwritten and cannot be undone."
+          >
+            <div className="flex flex-col gap-2">
+              <ul className="max-h-40 overflow-auto font-mono text-xs text-foreground">
+                {(pendingRestore?.skippedFiles ?? []).map((file) => (
+                  <li key={file}>{file}</li>
+                ))}
+              </ul>
+              <div className="flex justify-end gap-2">
+                <Button
+                  variant="outline"
+                  onClick={() => setPendingRestore(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  onClick={() => {
+                    const pending = pendingRestore;
+                    setPendingRestore(null);
+                    if (!pending || !onCommand) {
+                      return;
+                    }
+                    void onCommand({
+                      method: "checkpoint_restore",
+                      thread_id: pending.threadId,
+                      target_turn_id: pending.targetTurnId,
+                      restore_mode: pending.mode,
+                      checkpoint_id: pending.checkpointId,
+                      confirm_skipped_files: true,
+                    });
+                  }}
+                >
+                  Confirm restore
+                </Button>
+              </div>
+            </div>
+          </Dialog>
+        </div>
       </div>
     </FilePreviewProvider>
   );
