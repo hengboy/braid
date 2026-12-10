@@ -61,7 +61,7 @@
       "expires_on": "2027-05-26"
     },
     {
-      "path": "crates/braid-core/tests/orchestrator_and_concurrency_tests/slice_b1.rs",
+      "path": "crates/braid-core/tests/orchestrator_and_concurrency_tests/slice_b1/mod.rs",
       "kind": "rust-allow",
       "max_count": 2,
       "owner": "backend",
