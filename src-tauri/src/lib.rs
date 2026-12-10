@@ -391,6 +391,7 @@ async fn start_host(
         pairing,
         blobs,
         identity,
+        hooks,
     } = assembly::open_host_state(&data_dir).await?;
     let limits = HostLimits::from_config(&config);
     let max_attachment_bytes = config.max_attachment_bytes;
@@ -419,7 +420,7 @@ async fn start_host(
         storage.clone(),
         Arc::clone(&providers.providers),
         blobs.clone(),
-        assembly::runtime_config(&config, limits, trust_store_path.clone()),
+        assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks),
         ports.clone(),
     )
     .await

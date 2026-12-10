@@ -8,7 +8,7 @@
 //! address, credential source, secret store, peer registry, static assets,
 //! startup output and shutdown trigger.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use braid_core::config::HostConfig;
 use braid_core::error::CoreError;
 use braid_core::host_identity::HostIdentity;
 use braid_core::ports::{ProviderAdapter, ProviderMaintenance, ProviderRegistry};
+use braid_core::runtime::hooks::HookSpec;
 use braid_core::runtime::{EventBus, RuntimeConfig, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_git::{
@@ -99,6 +100,8 @@ pub struct OpenedHostState {
     pub blobs: BlobStore,
     /// Stable host identity, carrying the configured display name.
     pub identity: HostIdentity,
+    /// Host-level command hooks loaded from `<data dir>/hooks.toml`.
+    pub hooks: Vec<HookSpec>,
 }
 
 /// The step of the host-state sequence that failed.
@@ -143,6 +146,8 @@ impl std::error::Error for HostStateError {
 pub async fn open_host_state(data_dir: &Path) -> Result<OpenedHostState, HostStateError> {
     let config = HostConfig::load_from(&HostConfig::path_in(data_dir))
         .map_err(HostStateError::Configuration)?;
+    let hooks = braid_core::runtime::hooks::load_hooks(&data_dir.join("hooks.toml"))
+        .map_err(HostStateError::Configuration)?;
     let storage = Storage::open(StorageConfig {
         data_dir: data_dir.to_path_buf(),
         ..StorageConfig::default()
@@ -162,6 +167,7 @@ pub async fn open_host_state(data_dir: &Path) -> Result<OpenedHostState, HostSta
         pairing,
         blobs,
         identity,
+        hooks,
     })
 }
 
@@ -259,7 +265,9 @@ pub async fn build_providers(
 pub fn runtime_config(
     config: &HostConfig,
     limits: HostLimits,
-    trust_store_path: PathBuf,
+    data_dir: &Path,
+    host_id: String,
+    hooks: Vec<HookSpec>,
 ) -> RuntimeConfig {
     RuntimeConfig {
         outbox_poll_interval: Duration::from_millis(limits.outbox_poll_interval_ms),
@@ -268,7 +276,10 @@ pub fn runtime_config(
         checkpoint_max_untracked: config.checkpoint_max_untracked,
         checkpoint_max_count: config.checkpoint_max_count,
         checkpoint_max_age_days: config.checkpoint_max_age_days,
-        trust_store_path,
+        trust_store_path: data_dir.join("trusted_actions.json"),
+        host_id: Some(host_id),
+        data_dir: data_dir.to_path_buf(),
+        hooks,
         lightweight_generation_timeout: Duration::from_secs(
             config.lightweight_generation_timeout_secs,
         ),

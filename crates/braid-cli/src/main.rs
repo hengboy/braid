@@ -6,6 +6,7 @@
 //! administer paired devices against that same data directory.
 
 mod embedded_web;
+mod hooks;
 mod logging;
 mod secret_file;
 mod tools;
@@ -63,6 +64,12 @@ enum Command {
         #[command(subcommand)]
         action: tools::ToolsAction,
     },
+    /// Inspect, test or log host-level command hooks.
+    Hooks {
+        /// Hook administration action.
+        #[command(subcommand)]
+        action: hooks::HooksAction,
+    },
 }
 
 /// Options of `braid serve`.
@@ -106,6 +113,7 @@ async fn main() -> Result<()> {
         Command::Pair => run_pair(&data_dir).await,
         Command::Auth { action } => run_auth(action, &data_dir).await,
         Command::Tools { action } => tools::run_tools(action, &data_dir).await,
+        Command::Hooks { action } => hooks::run_hooks(action, &data_dir).await,
     };
     log_handle.flush();
     result
@@ -131,6 +139,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         pairing,
         blobs,
         identity,
+        hooks,
     } = assembly::open_host_state(&data_dir).await?;
 
     let secrets = FileSecretStore::new(data_dir.join("secret"));
@@ -189,7 +198,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         storage.clone(),
         Arc::clone(&providers.providers),
         blobs.clone(),
-        assembly::runtime_config(&config, limits, trust_store_path.clone()),
+        assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks),
         ports.clone(),
     )
     .await

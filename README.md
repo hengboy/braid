@@ -611,6 +611,28 @@ Archived section above the footer.
   release notes, byte progress, relaunch and an Update everything flow that stops on the first
   failure. A browser build never renders these controls.
 
+## Session hooks
+
+The host reads `<data dir>/hooks.toml` at startup and turns session lifecycle events into
+observer-only external commands; `hooks.example.toml` shows approval, question, turn-end and opt-in
+development-automation entries.
+
+- Events cover `thread.started`, `thread.idle`, `thread.archived`, `thread.deleted`,
+  `thread.status_changed`, `prompt.submitted`, `turn.started`, `turn.ended`,
+  `approval.waiting/resolved`, `question.waiting/resolved`, `action_approval.waiting/resolved` and
+  `auth.required`; waiting for an approval and waiting for a selection are separate events.
+- Each matching hook is enqueued as a `run_hook` outbox effect inside the host transaction and runs
+  on a dedicated worker. The command reads a `braid.hook.v1` JSON envelope from standard input,
+  receives event identity through `BRAID_*` variables, and runs in the thread workspace for
+  `cwd = "thread"` or the data directory for `cwd = "host"`.
+- Hooks only observe. A timeout, non-zero exit or large output is recorded and retried, never
+  failing a turn, approval or card. `hooks.toml` is host-level only; repository-provided
+  project-level hooks are out of scope.
+- Thread-card status text and icons remain a `ThreadStatus` projection; `thread.status_changed` is
+  an event for external notifications and cannot override the card.
+- `braid hooks list`, `braid hooks test approval.waiting` and `braid hooks log` list configuration,
+  run a synthetic payload and read recent deliveries.
+
 ## Data directory
 
 Everything a host persists lives under `~/.braid` (created with owner-only permissions):
@@ -623,6 +645,7 @@ Everything a host persists lives under `~/.braid` (created with owner-only permi
 | `blobs/` | content-addressed attachments and spilled turn output, created on first write |
 | `secret` | optional operator-supplied secret document, `0600`, holding the auth secret and peer tokens |
 | `config.toml` | optional host configuration override |
+| `hooks.toml` | optional host-level session hook commands; absent means disabled |
 | `logs/` | redacted rotating logs and the bounded diagnostics tail |
 | `worktrees/` | default isolated worktree root |
 | `tools/` | installed registry tools, each verified and extracted atomically |

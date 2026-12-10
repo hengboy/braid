@@ -46,6 +46,7 @@ use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
+use crate::runtime::hooks::{HookRegistry, RunHookHandler};
 use crate::runtime::subagents::{self, SubagentCursor};
 use crate::runtime::supervisor::{ActiveRunSupervisor, QuestionSubmission, question_submission};
 use crate::runtime::tool_activity::classify;
@@ -159,6 +160,23 @@ impl Runtime {
             }),
         );
 
+        // External hooks run on their own outbox worker. The main worker only claims its own
+        // effect types, so a hook that sits at its timeout cannot delay a checkpoint or PR refresh.
+        let hooks = HookRegistry::new(
+            config.hooks.clone(),
+            config.host_id.clone(),
+            config.data_dir.clone(),
+        );
+        let hook_outbox = OutboxWorker::new(storage.clone(), OUTBOX_LEASE);
+        hook_outbox.register(
+            "run_hook",
+            Arc::new(RunHookHandler {
+                handle: tokio::runtime::Handle::current(),
+                storage: storage.clone(),
+                hooks: hooks.clone(),
+            }),
+        );
+
         // Adapter-owned background loops release completed provider subprocesses once their idle
         // budget elapses, so a finished session does not keep a child alive for the host lifetime.
         providers.start_maintenance();
@@ -170,6 +188,8 @@ impl Runtime {
             router: router.clone(),
             supervisor: supervisor.clone(),
             outbox: outbox.clone(),
+            hook_outbox: hook_outbox.clone(),
+            hooks,
             blobs,
             ports,
             trust: crate::trust::TrustStore::new(config.trust_store_path.clone()),
@@ -189,6 +209,11 @@ impl Runtime {
             config.outbox_poll_interval,
             stop_rx.clone(),
         )));
+        background.push(tokio::spawn(run_outbox_loop(
+            hook_outbox.clone(),
+            config.outbox_poll_interval,
+            stop_rx.clone(),
+        )));
         background.push(tokio::spawn(run_maintenance_loop(
             storage.clone(),
             outbox.clone(),
@@ -203,6 +228,7 @@ impl Runtime {
             router,
             supervisor,
             outbox,
+            hook_outbox,
             background,
         })
     }
@@ -305,6 +331,7 @@ pub struct RuntimeHandle {
     router: Arc<ApprovalRouter>,
     supervisor: Arc<ActiveRunSupervisor>,
     outbox: OutboxWorker,
+    hook_outbox: OutboxWorker,
     background: Arc<BackgroundTasks>,
 }
 
@@ -387,6 +414,11 @@ impl RuntimeHandle {
             return Ok(None);
         };
         self.storage.outbox_effect_type(&effect_id).await
+    }
+
+    /// Claim and run at most one external hook, returning the hook effect's id.
+    pub async fn run_hook_once(&self) -> Result<Option<String>, CoreError> {
+        self.hook_outbox.run_once(crate::now_ms()).await
     }
 
     /// Stop the actor, cancel every supervised provider turn and join the background loops.
@@ -611,6 +643,8 @@ struct Actor {
     router: Arc<ApprovalRouter>,
     supervisor: Arc<ActiveRunSupervisor>,
     outbox: OutboxWorker,
+    hook_outbox: OutboxWorker,
+    hooks: Arc<HookRegistry>,
     blobs: BlobStore,
     ports: Arc<RuntimePorts>,
     trust: crate::trust::TrustStore,
@@ -1335,6 +1369,100 @@ impl Actor {
         Ok(None)
     }
 
+    /// Enqueue external hooks and built-in lifecycle effects for one committed event.
+    ///
+    /// Both calls run inside the command transaction, so an event and the work it schedules are
+    /// committed together. External hooks use the dedicated hook outbox; built-in effects keep
+    /// their original outbox types and dedupe keys.
+    async fn enqueue_hooks_for_event(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        seq: i64,
+        event: &ServerEvent,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        self.hooks
+            .enqueue_in_tx(transaction, &self.hook_outbox, thread_id, seq, event, now)
+            .await?;
+        self.enqueue_builtin_effects(transaction, event, now).await
+    }
+
+    async fn enqueue_builtin_effects(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        event: &ServerEvent,
+        _now: i64,
+    ) -> Result<(), CoreError> {
+        match event {
+            // The first turn is the only one that derives a title, exactly as the old direct call
+            // did on the message-submit path.
+            ServerEvent::TurnStarted { turn } if turn.ordinal == 1 => {
+                // A promoted first turn after a restart must not derive a second title when the
+                // first delivery already ran. Any row with this dedupe key counts as delivered.
+                let already: Option<String> = sqlx::query_scalar(
+                    "SELECT effect_id FROM outbox_effects \
+                     WHERE effect_type = 'gen_title' AND dedupe_key = ? LIMIT 1",
+                )
+                .bind(&turn.thread_id)
+                .fetch_optional(&mut **transaction)
+                .await?;
+                if already.is_none() {
+                    self.outbox
+                        .enqueue_in_tx(
+                            transaction,
+                            "gen_title",
+                            Some(&turn.thread_id),
+                            json!({
+                                "thread_id": turn.thread_id.clone(),
+                                "text": turn.user_message.text.clone(),
+                            }),
+                            TITLE_RETRIES,
+                        )
+                        .await?;
+                }
+            }
+            // A completed turn captures one checkpoint and refreshes the pull-request stack unless
+            // the thread belongs to the hidden No Project space.
+            ServerEvent::TurnCompleted { turn } => {
+                let hidden_project: i64 = sqlx::query_scalar(
+                    "SELECT p.hidden FROM proj_threads t \
+                     JOIN proj_projects p ON p.project_id = t.project_id WHERE t.thread_id = ?",
+                )
+                .bind(&turn.thread_id)
+                .fetch_optional(&mut **transaction)
+                .await?
+                .unwrap_or(0);
+                if hidden_project == 0 {
+                    self.outbox
+                        .enqueue_in_tx(
+                            transaction,
+                            "create_checkpoint",
+                            Some(&turn.turn_id),
+                            json!({
+                                "thread_id": turn.thread_id.clone(),
+                                "turn_id": turn.turn_id.clone(),
+                                "checkpoint_id": uuid::Uuid::now_v7().to_string(),
+                            }),
+                            3,
+                        )
+                        .await?;
+                    self.outbox
+                        .enqueue_in_tx(
+                            transaction,
+                            "sync_pr",
+                            Some(&format!("thread:{}", turn.thread_id)),
+                            json!({ "thread_id": turn.thread_id.clone() }),
+                            PR_SYNC_RETRIES,
+                        )
+                        .await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Insert events, advance the thread watermark, store the receipt and publish after commit.
     async fn finalize(
         &self,
@@ -1347,6 +1475,8 @@ impl Actor {
         let mut envelopes = Vec::with_capacity(events.len());
         for (event_type, event) in events {
             let seq = append_event(&mut transaction, thread_id, event_type, event, now).await?;
+            self.enqueue_hooks_for_event(&mut transaction, thread_id, seq, event, now)
+                .await?;
             envelopes.push(EventEnvelope {
                 seq,
                 stream_id: thread_stream_id(thread_id),
@@ -1553,6 +1683,17 @@ impl Actor {
                     Vec::new()
                 }
             };
+            if let Err(error) = self
+                .hooks
+                .enqueue_detached(&self.hook_outbox, &notice.event, crate::now_ms())
+                .await
+            {
+                tracing::warn!(
+                    workspace_id = %notice.workspace_id,
+                    %error,
+                    "workspace-scoped hook could not be enqueued"
+                );
+            }
             self.bus
                 .publish_workspace_event(&notice.workspace_id, &thread_ids, notice.event);
         }
@@ -2844,7 +2985,6 @@ impl Actor {
             dispatch_policy::decide(active_turn.as_ref(), &caps, &request, &thread.provider);
 
         let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
-        let first_turn = turns.is_empty();
         let model = params.model.clone().unwrap_or_else(|| thread.model.clone());
         let effort = params
             .reasoning_effort
@@ -2923,22 +3063,6 @@ impl Actor {
                     cwd,
                     handoff: handoff.as_ref().map(|handoff| handoff.summary.clone()),
                 });
-                if first_turn {
-                    // The follow-up work commits with the turn that schedules it, so a crash cannot
-                    // persist one without the other.
-                    self.outbox
-                        .enqueue_in_tx(
-                            transaction,
-                            "gen_title",
-                            Some(&thread.thread_id),
-                            json!({
-                                "thread_id": thread.thread_id.clone(),
-                                "text": params.message.text.clone(),
-                            }),
-                            TITLE_RETRIES,
-                        )
-                        .await?;
-                }
                 outcome.data = json!({
                     "dispatch": "start_immediately",
                     "turn_id": turn.turn_id,
@@ -6140,44 +6264,6 @@ impl Actor {
         .await?;
         if claimed.rows_affected() == 0 {
             return Ok(());
-        }
-        // A hidden-space turn runs in the shared scratch root rather than a Git checkout, so it
-        // captures no checkpoint and refreshes no pull-request stack.
-        let hidden_project: i64 = sqlx::query_scalar(
-            "SELECT p.hidden FROM proj_threads t \
-             JOIN proj_projects p ON p.project_id = t.project_id WHERE t.thread_id = ?",
-        )
-        .bind(&thread_id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .unwrap_or(0);
-        if hidden_project == 0 {
-            // One deduped snapshot per completed turn. The checkpoint id is fixed here so a retried
-            // outbox pass reuses the same reference instead of leaving an orphan behind.
-            self.outbox
-                .enqueue_in_tx(
-                    &mut transaction,
-                    "create_checkpoint",
-                    Some(&turn_id),
-                    json!({
-                        "thread_id": &thread_id,
-                        "turn_id": &turn_id,
-                        "checkpoint_id": uuid::Uuid::now_v7().to_string(),
-                    }),
-                    3,
-                )
-                .await?;
-            // The stack above the thread's branch may have changed while the turn ran, so the same
-            // transaction schedules a read-only refresh that can never fail the completed turn.
-            self.outbox
-                .enqueue_in_tx(
-                    &mut transaction,
-                    "sync_pr",
-                    Some(&format!("thread:{thread_id}")),
-                    json!({ "thread_id": &thread_id }),
-                    PR_SYNC_RETRIES,
-                )
-                .await?;
         }
         let completed = Storage::update_turn_outputs_in_tx(
             &mut transaction,

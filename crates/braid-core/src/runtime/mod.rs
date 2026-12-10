@@ -10,6 +10,7 @@ pub mod approval_router;
 pub mod dispatch_policy;
 pub mod event_bus;
 pub mod handoff;
+pub mod hooks;
 pub mod hot_buffer;
 pub mod orchestrator;
 pub mod subagents;
@@ -208,6 +209,12 @@ pub struct RuntimeConfig {
     pub checkpoint_max_age_days: u64,
     /// File holding the operator's trusted Quick Action digests.
     pub trust_store_path: PathBuf,
+    /// Stable host identity written into every hook envelope.
+    pub host_id: Option<String>,
+    /// Host data directory used as the `host` hook working directory.
+    pub data_dir: PathBuf,
+    /// Host-level external hooks loaded from `<data dir>/hooks.toml`.
+    pub hooks: Vec<hooks::HookSpec>,
     /// Upper bound on one fast-model short-text generation call.
     pub lightweight_generation_timeout: Duration,
 }
@@ -230,6 +237,11 @@ impl Default for RuntimeConfig {
             // Trust records live beside the rest of the host state, so a host that never supplies a
             // path still keeps them under the data directory.
             trust_store_path: crate::storage::default_data_dir().join("trusted_actions.json"),
+            // A test runtime that never configures hooks keeps an empty list, so it can never run
+            // a command from the operator's real data directory.
+            host_id: None,
+            data_dir: crate::storage::default_data_dir(),
+            hooks: Vec::new(),
             // Short generated text must never hold a command or effect open indefinitely, so the
             // default budget falls back to local text after fifteen seconds.
             lightweight_generation_timeout: Duration::from_secs(15),

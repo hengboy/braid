@@ -517,6 +517,25 @@ cargo tauri build                                # 需要 Tauri CLI
   更新、发布说明、字节进度、重新启动，以及遇到首个失败即停止的 Update everything 流程。浏览器构建从
   不渲染这些控件。
 
+## 会话 Hook
+
+宿主在启动时读取 `<数据目录>/hooks.toml`，把会话生命周期事件作为只读观察者交给外部命令；
+`hooks.example.toml` 给出审批、提问、轮次结束通知和可选的开发自动化示例。
+
+- 事件覆盖 `thread.started`、`thread.idle`、`thread.archived`、`thread.deleted`、
+  `thread.status_changed`、`prompt.submitted`、`turn.started`、`turn.ended`、
+  `approval.waiting/resolved`、`question.waiting/resolved`、`action_approval.waiting/resolved`
+  与 `auth.required`；等待审批和等待选择是两条独立事件。
+- 每条 Hook 在宿主事务内以 `run_hook` outbox 任务入队，由独立 worker 执行；命令从标准输入读取
+  `braid.hook.v1` JSON，`BRAID_EVENT` 等变量描述事件，`cwd = "thread"` 在会话工作区运行，
+  `cwd = "host"` 在数据目录运行。
+- Hook 只观察、不阻塞、不改变状态；超时、非零退出或输出过大只记录并重试，不影响轮次、审批或卡片。
+  `hooks.toml` 只允许宿主级配置，仓库内的项目级 Hook 不属于当前能力。
+- 会话卡片的状态图标与文字仍由 `ThreadStatus` 前端投影决定；`thread.status_changed` 只是给外部通知
+  使用的事件，不能覆盖卡片。
+- `braid hooks list`、`braid hooks test approval.waiting` 与 `braid hooks log` 分别列出配置、用合成
+  载荷试跑和读取最近投递。
+
 ## 数据目录
 
 宿主持久化的全部内容都位于 `~/.braid`（以仅属主可访问的权限创建）：
@@ -529,6 +548,7 @@ cargo tauri build                                # 需要 Tauri CLI
 | `blobs/` | 内容寻址的附件与被溢出的轮次输出，首次写入时创建 |
 | `secret` | 可选的运维侧密钥文档，权限 `0600`，保存认证密钥与对等宿主令牌 |
 | `config.toml` | 可选的宿主配置覆盖 |
+| `hooks.toml` | 可选的宿主级会话 Hook 命令；缺失表示不启用 |
 | `logs/` | 脱敏的轮转日志与有上限的诊断尾部 |
 | `worktrees/` | 默认的隔离 worktree 根目录 |
 | `tools/` | 已安装的注册表工具，每个都经校验并原子解包 |

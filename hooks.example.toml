@@ -1,0 +1,66 @@
+# Braid session hooks
+#
+# Copy this file to `<data dir>/hooks.toml`. The host reads it once at startup and refuses to start
+# when the document is malformed, an event is unknown or a hook id is duplicated. Every hook is an
+# observer: it receives one JSON event on standard input and can never change a turn, an approval or
+# a thread card.
+#
+# `cwd = "thread"` runs in the thread's workspace checkout and falls back to the data directory for
+# an event without a thread. `cwd = "host"` runs in the data directory. An absolute path is used as
+# written. `timeout_secs` is clamped to 1..=60 and defaults to 10.
+#
+# Available events:
+#   thread.started, thread.idle, thread.archived, thread.deleted, thread.status_changed
+#   prompt.submitted, turn.started, turn.ended
+#   approval.waiting, approval.resolved, question.waiting, question.resolved
+#   action_approval.waiting, action_approval.resolved, auth.required
+
+# Desktop notification when a tool approval waits (macOS example; use `notify-send` on Linux).
+[[hooks]]
+id = "notify-approval"
+event = "approval.waiting"
+command = "/usr/bin/osascript"
+args = ["-e", "display notification \"Approval needed\" with title \"Braid\""]
+cwd = "host"
+timeout_secs = 10
+
+# The same notification for a structured question.
+[[hooks]]
+id = "notify-question"
+event = "question.waiting"
+command = "/usr/bin/osascript"
+args = ["-e", "display notification \"Input needed\" with title \"Braid\""]
+cwd = "host"
+timeout_secs = 10
+
+# Forward every finished turn to an external webhook. The payload is the same JSON event.
+[[hooks]]
+id = "webhook-turn-ended"
+event = "turn.ended"
+command = "/usr/bin/curl"
+args = [
+  "-sS",
+  "-X", "POST",
+  "-H", "Content-Type: application/json",
+  "--data-binary", "@-",
+  "https://example.invalid/braid/hooks",
+]
+cwd = "host"
+timeout_secs = 10
+enabled = false
+
+# Opt-in development automation. Keep it disabled until you want every completed turn to run the
+# project's own checks; a failing command is recorded and retried, and never fails the turn.
+[[hooks]]
+id = "lint-after-turn"
+event = "turn.ended"
+command = "pnpm"
+args = ["lint"]
+cwd = "thread"
+timeout_secs = 60
+enabled = false
+
+# Per-hook environment entries are passed to the command. Braid's own BRAID_* variables are added
+# after these entries, so a hook can never spoof the event identity.
+[hooks.env]
+# BRAID_NOTIFY_TOKEN = "replace-me"
