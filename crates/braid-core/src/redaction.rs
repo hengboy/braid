@@ -11,6 +11,13 @@
 //! `Authorization` header from a `Cookie`, a JSON key from its value, or a URL user name from its
 //! password, and identifiers that Braid itself prints survive unchanged: standard hyphenated UUIDs
 //! and the `braid.v1` subprotocol.
+//!
+//! Redaction is also idempotent: a word that already carries the `[redacted]` marker is kept
+//! byte-identical. That matters because the diagnostics bundle re-redacts a log tail that the
+//! rotating sink already redacted, so a second pass must not wrap the marker or append stray
+//! punctuation.
+
+use std::borrow::Cow;
 
 /// Placeholder substituted for any value that looks like a credential.
 const REDACTED: &str = "[redacted]";
@@ -40,6 +47,7 @@ pub fn redact(value: &str) -> String {
 /// Rewrite one line, masking credentials in place and preserving its layout.
 fn redact_line(line: &str) -> String {
     let line = redact_urls(line);
+    let line = line.as_ref();
     let mut output = String::with_capacity(line.len());
     let mut state = LineState::default();
     let mut start = 0;
@@ -47,12 +55,12 @@ fn redact_line(line: &str) -> String {
         match line[start..].find([' ', '\t']) {
             Some(offset) => {
                 let end = start + offset;
-                output.push_str(&state.redact_word(&line[start..end]));
+                state.redact_word_into(&line[start..end], &mut output);
                 output.push_str(&line[end..=end]);
                 start = end + 1;
             }
             None => {
-                output.push_str(&state.redact_word(&line[start..]));
+                state.redact_word_into(&line[start..], &mut output);
                 break;
             }
         }
@@ -82,19 +90,39 @@ struct LineState {
 }
 
 impl LineState {
-    /// Rewrite one whitespace-delimited word, consulting and updating the line context.
-    fn redact_word(&mut self, word: &str) -> String {
+    /// Rewrite one whitespace-delimited word into `output`, consulting and updating the line
+    /// context.
+    ///
+    /// Writing straight into the caller's buffer keeps an ordinary word allocation-free; only a
+    /// word carrying embedded JSON is rewritten through its own temporary string.
+    fn redact_word_into(&mut self, word: &str, output: &mut String) {
         if word.is_empty() {
-            return String::new();
+            return;
         }
+        // The marker is opaque. Its own letters look like a credential value, so re-scanning a
+        // masked word would append punctuation or wrap the marker again. The diagnostics bundle
+        // re-redacts an already redacted log tail, so a word that carries the marker stays
+        // byte-identical and consumes the context that would otherwise rewrite it.
+        if word.contains('[') && word.contains(REDACTED) {
+            self.mask_next = false;
+            self.pending_value = false;
+            self.pending_key = false;
+            self.after_server = false;
+            self.after_pairing = false;
+            output.push_str(word);
+            return;
+        }
+        let quoted;
         let word = if word.contains('"') {
-            mask_embedded_json(word)
+            quoted = mask_embedded_json(word);
+            quoted.as_str()
         } else {
-            word.to_owned()
+            word
         };
-        let (prefix, core, suffix) = split_edges(&word);
+        let (prefix, core, suffix) = split_edges(word);
         if core.is_empty() {
-            return word;
+            output.push_str(word);
+            return;
         }
 
         if self.cookie_header {
@@ -103,7 +131,8 @@ impl LineState {
             if suffix.starts_with(':') {
                 self.cookie_header = false;
             } else {
-                return mask_cookie_pair(prefix, core, suffix);
+                push_cookie_pair(prefix, core, suffix, output);
+                return;
             }
         }
 
@@ -114,9 +143,11 @@ impl LineState {
             // so that word stays readable and the following word is masked.
             if is_scheme(core) || (suffix.starts_with(':') && is_credential_name(core)) {
                 self.mask_next = true;
-                return word;
+                output.push_str(word);
+                return;
             }
-            return format!("{prefix}{REDACTED}{suffix}");
+            push_mask(prefix, suffix, output);
+            return;
         }
 
         let pending_key = std::mem::take(&mut self.pending_key);
@@ -124,37 +155,44 @@ impl LineState {
         if following {
             self.after_server = false;
             self.after_pairing = false;
-            if is_scheme(core) {
+            if is_scheme(core) || is_auth_label(core) {
                 self.mask_next = true;
-                return word;
+                output.push_str(word);
+                return;
             }
-            return format!("{prefix}{REDACTED}{suffix}");
+            push_mask(prefix, suffix, output);
+            return;
         }
 
         // `key = value`: the assignment operator usually sits in its own word.
         if core == "=" {
             self.pending_value = pending_key;
-            return word;
+            output.push_str(word);
+            return;
         }
 
         // Two-word labels such as `server password` and `pairing code`.
         if self.after_server && is_password_word(core) {
             self.mask_next = true;
-            return word;
+            output.push_str(word);
+            return;
         }
         if self.after_pairing && is_pairing_code_word(core) {
             self.mask_next = true;
-            return word;
+            output.push_str(word);
+            return;
         }
 
         // Header labels and quoted JSON keys end in a colon and introduce the value that follows.
         if suffix.starts_with(':') && is_cookie_header(core) {
             self.cookie_header = true;
-            return word;
+            output.push_str(word);
+            return;
         }
         if (suffix == "\":" || suffix.starts_with(':')) && is_credential_name(core) {
             self.mask_next = true;
-            return word;
+            output.push_str(word);
+            return;
         }
 
         // `name=value` assignments keep the field name and mask only the value.
@@ -164,18 +202,33 @@ impl LineState {
             let credential = name.eq_ignore_ascii_case(SESSION_COOKIE) || is_credential_name(name);
             if credential && !value.starts_with('=') {
                 if !value.is_empty() {
-                    return format!("{prefix}{name}={REDACTED}{suffix}");
+                    output.push_str(prefix);
+                    output.push_str(name);
+                    output.push('=');
+                    output.push_str(REDACTED);
+                    output.push_str(suffix);
+                    return;
                 }
                 if suffix.starts_with('"') || suffix.starts_with('\'') {
-                    return format!("{prefix}{name}={}", mask_quoted(suffix));
+                    output.push_str(prefix);
+                    output.push_str(name);
+                    output.push('=');
+                    push_quoted(suffix, output);
+                    return;
                 }
                 self.pending_value = true;
-                return word;
+                output.push_str(word);
+                return;
             }
             // An ordinary label still masks a value whose own shape is a credential, so a bare
             // `b64=`-style assignment cannot smuggle a token past the shape check.
             if is_secret_like(value) {
-                return format!("{prefix}{name}={REDACTED}{suffix}");
+                output.push_str(prefix);
+                output.push_str(name);
+                output.push('=');
+                output.push_str(REDACTED);
+                output.push_str(suffix);
+                return;
             }
         }
 
@@ -184,13 +237,18 @@ impl LineState {
         if let Some(value) = core.strip_prefix("auth.")
             && !value.is_empty()
         {
-            return format!("{prefix}auth.{REDACTED}{suffix}");
+            output.push_str(prefix);
+            output.push_str("auth.");
+            output.push_str(REDACTED);
+            output.push_str(suffix);
+            return;
         }
 
         // A bare credential key such as the key side of a spaced TOML assignment.
         if suffix.is_empty() && is_credential_name(core) {
             self.pending_key = true;
-            return word;
+            output.push_str(word);
+            return;
         }
 
         self.after_server = is_server_word(core);
@@ -198,49 +256,95 @@ impl LineState {
 
         if is_scheme(core) {
             self.mask_next = true;
-            return word;
+            output.push_str(word);
+            return;
         }
         if is_secret_like(core) {
-            return format!("{prefix}{REDACTED}{suffix}");
+            push_mask(prefix, suffix, output);
+            return;
         }
-        word
+        output.push_str(word);
     }
 }
 
+/// Write `prefix + [redacted] + suffix` without an intermediate string.
+fn push_mask(prefix: &str, suffix: &str, output: &mut String) {
+    output.push_str(prefix);
+    output.push_str(REDACTED);
+    output.push_str(suffix);
+}
+
 /// Mask the value of one cookie pair while keeping the cookie name readable.
-fn mask_cookie_pair(prefix: &str, core: &str, suffix: &str) -> String {
+fn push_cookie_pair(prefix: &str, core: &str, suffix: &str, output: &mut String) {
     if let Some((name, value)) = core.split_once('=')
         && is_field_name(name)
         && !value.is_empty()
         && !value.starts_with('=')
     {
-        return format!("{prefix}{name}={REDACTED}{suffix}");
+        output.push_str(prefix);
+        output.push_str(name);
+        output.push('=');
+        output.push_str(REDACTED);
+        output.push_str(suffix);
+        return;
     }
-    format!("{prefix}{REDACTED}{suffix}")
+    push_mask(prefix, suffix, output);
 }
 
 /// Whether `name` is a field whose value carries a credential.
 ///
 /// A dash and an underscore are equivalent inside a field name, and any environment-style name
-/// ending in a credential suffix is masked as well.
+/// ending in a credential suffix is masked as well. The comparison normalizes bytes in place
+/// instead of allocating a lowercased copy, because this runs once per log word.
 fn is_credential_name(name: &str) -> bool {
-    let normalized = name.replace('-', "_").to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "authorization"
-            | "cookie"
-            | "set_cookie"
-            | "password"
-            | "token"
-            | "pairing_code"
-            | "secret"
-            | "api_key"
-            | "access_token"
-            | "refresh_token"
-    ) || normalized.ends_with("_token")
-        || normalized.ends_with("_key")
-        || normalized.ends_with("_secret")
-        || normalized.ends_with("_password")
+    const NAMES: [&str; 10] = [
+        "authorization",
+        "cookie",
+        "set_cookie",
+        "password",
+        "token",
+        "pairing_code",
+        "secret",
+        "api_key",
+        "access_token",
+        "refresh_token",
+    ];
+    const SUFFIXES: [&str; 4] = ["_token", "_key", "_secret", "_password"];
+    NAMES.iter().any(|candidate| normalized_eq(name, candidate))
+        || SUFFIXES
+            .iter()
+            .any(|suffix| normalized_ends_with(name, suffix))
+}
+
+/// Compare `value` with `expected`, treating `-` as `_` and ASCII letters case-insensitively.
+fn normalized_eq(value: &str, expected: &str) -> bool {
+    let value = value.as_bytes();
+    let expected = expected.as_bytes();
+    value.len() == expected.len()
+        && value
+            .iter()
+            .zip(expected)
+            .all(|(left, right)| normalize_byte(*left) == *right)
+}
+
+/// Whether `value` ends with `suffix` under the same normalization as [`normalized_eq`].
+fn normalized_ends_with(value: &str, suffix: &str) -> bool {
+    let value = value.as_bytes();
+    let suffix = suffix.as_bytes();
+    value.len() >= suffix.len()
+        && value[value.len() - suffix.len()..]
+            .iter()
+            .zip(suffix)
+            .all(|(left, right)| normalize_byte(*left) == *right)
+}
+
+/// Fold a credential-name byte so `-` matches `_` and ASCII letters match their lowercase form.
+fn normalize_byte(byte: u8) -> u8 {
+    match byte {
+        b'-' => b'_',
+        b'A'..=b'Z' => byte + 32,
+        _ => byte,
+    }
 }
 
 /// Whether `name` is a `Cookie` or `Set-Cookie` header whose value holds named pairs.
@@ -270,28 +374,44 @@ fn is_pairing_word(word: &str) -> bool {
 
 /// Whether `word` is an authentication scheme marker introducing a credential.
 fn is_scheme(word: &str) -> bool {
-    matches!(word.to_ascii_lowercase().as_str(), "bearer" | "basic")
+    word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic")
 }
 
-/// Mask a quoted string that directly follows an assignment operator.
+/// Whether `word` is the bare `auth.` prefix that introduces a WebSocket subprotocol token.
+///
+/// Keeping the prefix readable when it follows another label makes redaction idempotent: the
+/// diagnostics bundle re-redacts an already redacted log tail, and masking the prefix on the first
+/// pass would turn the second pass into `[[redacted]]` while leaving the real value behind.
+fn is_auth_label(word: &str) -> bool {
+    word == "auth."
+}
+
+/// Write a quoted string that directly follows an assignment operator.
 ///
 /// `text` starts with the opening quote, so both quotes survive and only the enclosed value is
 /// replaced.
-fn mask_quoted(text: &str) -> String {
+fn push_quoted(text: &str, output: &mut String) {
     let Some(quote) = text
         .chars()
         .next()
         .filter(|quote| *quote == '"' || *quote == '\'')
     else {
-        return format!("{REDACTED}{text}");
+        output.push_str(REDACTED);
+        output.push_str(text);
+        return;
     };
     let rest = &text[quote.len_utf8()..];
     match rest.find(quote) {
-        Some(close) => format!(
-            "{quote}{REDACTED}{quote}{}",
-            &rest[close + quote.len_utf8()..]
-        ),
-        None => format!("{quote}{REDACTED}"),
+        Some(close) => {
+            output.push(quote);
+            output.push_str(REDACTED);
+            output.push(quote);
+            output.push_str(&rest[close + quote.len_utf8()..]);
+        }
+        None => {
+            output.push(quote);
+            output.push_str(REDACTED);
+        }
     }
 }
 
@@ -416,7 +536,13 @@ fn json_value_span(word: &str, from: usize, key: &str) -> Option<(usize, usize, 
 }
 
 /// Mask URL userinfo passwords and credential query parameters.
-fn redact_urls(line: &str) -> String {
+///
+/// A line without a URL scheme borrows the input instead of copying it, which is the common case
+/// for a log line.
+fn redact_urls(line: &str) -> Cow<'_, str> {
+    if !line.contains("://") {
+        return Cow::Borrowed(line);
+    }
     let mut output = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(scheme_end) = rest.find("://") {
@@ -430,7 +556,7 @@ fn redact_urls(line: &str) -> String {
         rest = remainder;
     }
     output.push_str(rest);
-    output
+    Cow::Owned(output)
 }
 
 /// Mask one URL token, keeping the scheme, user name, host and path readable.
